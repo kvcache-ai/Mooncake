@@ -4204,6 +4204,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return BatchPutWithReplicas(keys, batched_slices, config, stager,
+                                group_by_target, nullptr);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithReplicas(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target,
+    std::vector<std::vector<Replica::Descriptor>>* out_replicas) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4291,7 +4301,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    auto results = CollectResults(ops);
+    if (out_replicas != nullptr) {
+        out_replicas->assign(ops.size(), {});
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (results[i]) {
+                (*out_replicas)[i] = ops[i].replicas;
+            }
+        }
+    }
+    return results;
 }
 
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated

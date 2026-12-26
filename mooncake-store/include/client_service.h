@@ -410,6 +410,13 @@ class Client {
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithReplicas(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target,
+        std::vector<std::vector<Replica::Descriptor>>* out_replicas);
+
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
      */

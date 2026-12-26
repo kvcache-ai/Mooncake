@@ -457,6 +457,24 @@ class PyClient {
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
+    virtual std::pair<std::vector<int>, std::vector<std::string>>
+    batch_put_from_with_handles(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{},
+        int64_t /*lease_ttl_ms*/ = 300000) {
+        return {batch_put_from(keys, buffers, sizes, config),
+                std::vector<std::string>(keys.size())};
+    }
+
+    virtual std::vector<int64_t> batch_get_into_by_handles(
+        const std::vector<std::string> &keys,
+        const std::vector<std::string> & /*handles*/,
+        const std::vector<void *> &buffers,
+        const std::vector<size_t> &sizes) {
+        return batch_get_into(keys, buffers, sizes);
+    }
+
     virtual std::vector<int> batch_put_from_multi_buffers(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,

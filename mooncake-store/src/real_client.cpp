@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "replica_handle.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
@@ -6254,6 +6255,115 @@ std::vector<int> RealClient::batch_put_from(
     return results;
 }
 
+std::pair<std::vector<int>, std::vector<std::string>>
+RealClient::batch_put_from_with_handles(
+    const std::vector<std::string> &keys, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const ReplicateConfig &config,
+    int64_t lease_ttl_ms) {
+    const size_t n = keys.size();
+    std::vector<int> py_results(n, toInt(ErrorCode::INVALID_PARAMS));
+    std::vector<std::string> handles(n);
+    if (!client_ || config.prefer_alloc_in_same_node ||
+        n != buffers.size() || n != sizes.size()) {
+        return {std::move(py_results), std::move(handles)};
+    }
+    if (n == 0) {
+        return {{}, {}};
+    }
+    std::vector<std::vector<mooncake::Slice>> ordered_batched_slices;
+    ordered_batched_slices.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        ordered_batched_slices.emplace_back(
+            split_into_slices(buffers[i], sizes[i]));
+    }
+    std::vector<std::vector<Replica::Descriptor>> out_replicas;
+    auto res = client_->BatchPutWithReplicas(
+        keys, ordered_batched_slices, config, {}, /*group_by_target=*/true,
+        &out_replicas);
+    for (size_t i = 0; i < n; ++i) {
+        py_results[i] = to_py_ret(res[i]);
+        if (res[i] && i < out_replicas.size()) {
+            handles[i] = replica_handle::EncodeReplicaHandle(
+                keys[i], out_replicas[i], lease_ttl_ms);
+        }
+    }
+    return {std::move(py_results), std::move(handles)};
+}
+
+std::vector<int64_t> RealClient::batch_get_into_by_handles(
+    const std::vector<std::string> &keys,
+    const std::vector<std::string> &handles,
+    const std::vector<void *> &buffers, const std::vector<size_t> &sizes) {
+    const size_t n = keys.size();
+    std::vector<int64_t> out(n, toInt(ErrorCode::INVALID_PARAMS));
+    if (!client_ || n != handles.size() || n != buffers.size() ||
+        n != sizes.size()) {
+        return out;
+    }
+    if (n == 0) {
+        return {};
+    }
+
+    std::vector<size_t> fast_idx;
+    std::vector<std::string> fast_keys;
+    std::vector<void *> fast_bufs;
+    std::vector<size_t> fast_sizes;
+    std::vector<tl::expected<QueryResult, ErrorCode>> fast_qrs;
+    std::vector<size_t> fb_idx;
+
+    fast_idx.reserve(n);
+    fast_keys.reserve(n);
+    fast_bufs.reserve(n);
+    fast_sizes.reserve(n);
+    fast_qrs.reserve(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        auto decoded = replica_handle::DecodeReplicaHandle(keys[i], handles[i]);
+        if (decoded.has_value()) {
+            fast_idx.push_back(i);
+            fast_keys.push_back(keys[i]);
+            fast_bufs.push_back(buffers[i]);
+            fast_sizes.push_back(sizes[i]);
+            fast_qrs.emplace_back(std::move(*decoded));
+        } else {
+            fb_idx.push_back(i);
+        }
+    }
+
+    if (!fast_idx.empty()) {
+        auto fast_res = batch_get_into_internal(
+            fast_keys, fast_bufs, fast_sizes, fast_qrs,
+            LocalDiskOffloadReader{}, /*group_by_target=*/true);
+        for (size_t j = 0; j < fast_idx.size(); ++j) {
+            if (fast_res[j].has_value() && *fast_res[j] >= 0) {
+                out[fast_idx[j]] = *fast_res[j];
+            } else {
+                // Transparently fall back to Master on RDMA/eviction error.
+                fb_idx.push_back(fast_idx[j]);
+            }
+        }
+    }
+
+    if (!fb_idx.empty()) {
+        std::vector<std::string> fb_keys;
+        std::vector<void *> fb_bufs;
+        std::vector<size_t> fb_sizes;
+        fb_keys.reserve(fb_idx.size());
+        fb_bufs.reserve(fb_idx.size());
+        fb_sizes.reserve(fb_idx.size());
+        for (size_t idx : fb_idx) {
+            fb_keys.push_back(keys[idx]);
+            fb_bufs.push_back(buffers[idx]);
+            fb_sizes.push_back(sizes[idx]);
+        }
+        auto fb_res = batch_get_into_internal(fb_keys, fb_bufs, fb_sizes);
+        for (size_t j = 0; j < fb_idx.size(); ++j) {
+            out[fb_idx[j]] = to_py_ret(fb_res[j]);
+        }
+    }
+    return out;
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_dummy_helper(
     const std::vector<std::string> &keys,
@@ -7290,7 +7400,7 @@ RealClient::batch_get_into_internal(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes,
     const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
-    const LocalDiskOffloadReader &local_disk_reader) {
+    const LocalDiskOffloadReader &local_disk_reader, bool group_by_target) {
     [[maybe_unused]] auto start_time = std::chrono::steady_clock::now();
     // Validate preconditions
     if (!client_) {
@@ -7489,8 +7599,8 @@ RealClient::batch_get_into_internal(
     }
     if (!valid_operations.empty()) {
         // Execute batch transfer
-        const auto batch_get_results =
-            client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+        const auto batch_get_results = client_->BatchGet(
+            batch_keys, batch_query_results, batch_slices, group_by_target);
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {

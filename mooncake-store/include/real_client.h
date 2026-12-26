@@ -274,6 +274,19 @@ class RealClient : public PyClient {
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
         const ReplicateConfig &config = ReplicateConfig{});
 
+    std::pair<std::vector<int>, std::vector<std::string>>
+    batch_put_from_with_handles(
+        const std::vector<std::string> &keys,
+        const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{},
+        int64_t lease_ttl_ms = 300000) override;
+
+    std::vector<int64_t> batch_get_into_by_handles(
+        const std::vector<std::string> &keys,
+        const std::vector<std::string> &handles,
+        const std::vector<void *> &buffers,
+        const std::vector<size_t> &sizes) override;
+
     /**
      * @brief Put object data directly from multiple pre-allocated buffers for
      * multiple keys (batch version)
@@ -829,7 +842,8 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<void *> &buffers, const std::vector<size_t> &sizes,
         const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results,
-        const LocalDiskOffloadReader &local_disk_reader);
+        const LocalDiskOffloadReader &local_disk_reader,
+        bool group_by_target = false);
 
     std::vector<tl::expected<int64_t, ErrorCode>>
     batch_get_into_multi_buffers_internal(
