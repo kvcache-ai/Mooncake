@@ -122,7 +122,7 @@ class HighPerformanceTcpClient::Lane
     }
 
     void resolve(uint64_t epoch) {
-        armTimer(config_.connect_timeout_ms, epoch);
+        armTimer(config_.connect_timeout_ms);
         auto self = shared_from_this();
         resolver_.async_resolve(
             key_.host, std::to_string(key_.port),
@@ -192,7 +192,6 @@ class HighPerformanceTcpClient::Lane
                     self->finishIoError(option_error);
                     return;
                 }
-                self->cancelTimer();
                 self->parent_->connections_created_.fetch_add(
                     1, std::memory_order_relaxed);
                 self->writeHeader(epoch);
@@ -212,32 +211,53 @@ class HighPerformanceTcpClient::Lane
     }
 
     void writeHeader(uint64_t epoch) {
-        armTimer(config_.progress_timeout_ms, epoch);
+        armTimer(config_.progress_timeout_ms);
         auto self = shared_from_this();
+        if (current_->opcode == HighPerformanceTcpOpcode::kWrite) {
+            const size_t first_chunk = static_cast<size_t>(
+                std::min<uint64_t>(config_.chunk_size, current_->length));
+            const size_t expected =
+                kHighPerformanceTcpRequestSize + first_chunk;
+            std::array<asio::const_buffer, 2> buffers = {
+                asio::buffer(request_bytes_),
+                asio::buffer(current_->local_addr, first_chunk)};
+            asio::async_write(
+                socket_, buffers,
+                [self, epoch, first_chunk, expected](
+                    const std::error_code& error, size_t bytes) {
+                    self->runHandler(epoch, [&] {
+                        // Any reported byte makes replay conservative: the
+                        // peer may subsequently observe a complete request.
+                        self->remote_write_outcome_unknown_ = bytes > 0;
+                        if (self->finishForcedIfAny()) return;
+                        if (error || bytes != expected) {
+                            self->finishIoError(
+                                error ? error : asio::error::operation_aborted);
+                            return;
+                        }
+                        self->body_offset_ = first_chunk;
+                        self->armTimer(self->config_.progress_timeout_ms);
+                        if (self->body_offset_ == self->current_->length) {
+                            self->readResponse(epoch);
+                        } else {
+                            self->writeBodyChunk(epoch);
+                        }
+                    });
+                });
+            return;
+        }
         asio::async_write(
             socket_, asio::buffer(request_bytes_),
             [self, epoch](const std::error_code& error, size_t bytes) {
                 self->runHandler(epoch, [&] {
-                    if (self->current_->opcode ==
-                        HighPerformanceTcpOpcode::kWrite) {
-                        // Any reported header byte makes replay conservative:
-                        // the peer may subsequently observe a complete request.
-                        self->remote_write_outcome_unknown_ = bytes > 0;
-                    }
                     if (self->finishForcedIfAny()) return;
                     if (error || bytes != kHighPerformanceTcpRequestSize) {
                         self->finishIoError(
                             error ? error : asio::error::operation_aborted);
                         return;
                     }
-                    self->armTimer(self->config_.progress_timeout_ms, epoch);
-                    if (self->current_->opcode ==
-                        HighPerformanceTcpOpcode::kWrite) {
-                        self->body_offset_ = 0;
-                        self->writeBodyChunk(epoch);
-                    } else {
-                        self->readResponse(epoch);
-                    }
+                    self->armTimer(self->config_.progress_timeout_ms);
+                    self->readResponse(epoch);
                 });
             });
     }
@@ -262,7 +282,7 @@ class HighPerformanceTcpClient::Lane
                         return;
                     }
                     self->body_offset_ += bytes;
-                    self->armTimer(self->config_.progress_timeout_ms, epoch);
+                    self->armTimer(self->config_.progress_timeout_ms);
                     self->writeBodyChunk(epoch);
                 });
             });
@@ -280,7 +300,7 @@ class HighPerformanceTcpClient::Lane
                             error ? error : asio::error::operation_aborted);
                         return;
                     }
-                    self->armTimer(self->config_.progress_timeout_ms, epoch);
+                    self->armTimer(self->config_.progress_timeout_ms);
                     HighPerformanceTcpResponseFrame response;
                     const Status decoded = DecodeHighPerformanceTcpResponse(
                         self->response_bytes_.data(),
@@ -335,21 +355,32 @@ class HighPerformanceTcpClient::Lane
                         return;
                     }
                     self->body_offset_ += bytes;
-                    self->armTimer(self->config_.progress_timeout_ms, epoch);
+                    self->armTimer(self->config_.progress_timeout_ms);
                     self->readBodyChunk(epoch);
                 });
             });
     }
 
-    void armTimer(uint64_t timeout_ms, uint64_t epoch) {
+    void scheduleTimer(std::chrono::steady_clock::time_point target) {
+        // Keep the existing wait armed when the new deadline is at or after it:
+        // on expiry the callback checks active_deadline_ and re-arms if needed.
+        // Re-arm immediately only when no timer is armed or the new deadline is
+        // earlier (e.g. a shorter idle or connect timeout).
+        if (timer_armed_ && target >= armed_deadline_) return;
         const uint64_t generation = ++timer_generation_;
-        timer_.expires_after(std::chrono::milliseconds(timeout_ms));
+        timer_armed_ = true;
+        armed_deadline_ = target;
+        timer_.expires_at(target);
         auto self = shared_from_this();
-        timer_.async_wait(
-            [self, epoch, generation](const std::error_code& error) {
-                if (error == asio::error::operation_aborted) return;
-                if (error || !self->matches(epoch) ||
-                    generation != self->timer_generation_) {
+        timer_.async_wait([self, generation](const std::error_code& error) {
+            if (error == asio::error::operation_aborted) return;
+            if (error || generation != self->timer_generation_) return;
+            self->timer_armed_ = false;
+            const auto now = std::chrono::steady_clock::now();
+            if (self->current_.has_value()) {
+                if (!self->progress_active_) return;
+                if (now < self->active_deadline_) {
+                    self->scheduleTimer(self->active_deadline_);
                     return;
                 }
                 self->forced_terminal_ = TIMEOUT;
@@ -358,10 +389,36 @@ class HighPerformanceTcpClient::Lane
                 // The active resolve/socket callback completes the operation.
                 // This makes timeout sticky without releasing the caller buffer
                 // before the canceled I/O handler has quiesced.
-            });
+                return;
+            }
+            if (self->idle_active_ && self->queue_.empty() &&
+                self->socket_.is_open()) {
+                if (now < self->active_deadline_) {
+                    self->scheduleTimer(self->active_deadline_);
+                    return;
+                }
+                self->idle_active_ = false;
+                // Only the client knows that no request is in transit. Closing
+                // here releases receiver capacity without racing a reused WRITE
+                // against server-side eviction. The next operation reconnects.
+                self->closeDirty();
+            }
+        });
+    }
+
+    void armTimer(uint64_t timeout_ms) {
+        idle_active_ = false;
+        progress_active_ = true;
+        active_deadline_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(timeout_ms);
+        scheduleTimer(active_deadline_);
     }
 
     void cancelTimer() {
+        progress_active_ = false;
+        idle_active_ = false;
+        if (!timer_armed_) return;
+        timer_armed_ = false;
         ++timer_generation_;
         try {
             timer_.cancel();
@@ -370,21 +427,17 @@ class HighPerformanceTcpClient::Lane
     }
 
     void armIdleTimer() {
-        if (current_ || !queue_.empty() || !socket_.is_open()) return;
-        const uint64_t generation = ++timer_generation_;
-        timer_.expires_after(
-            std::chrono::milliseconds(config_.idle_connection_timeout_ms));
-        auto self = shared_from_this();
-        timer_.async_wait([self, generation](const std::error_code& error) {
-            if (error || generation != self->timer_generation_ ||
-                self->current_ || !self->queue_.empty()) {
-                return;
-            }
-            // Only the client knows that no request is in transit. Closing
-            // here releases receiver capacity without racing a reused WRITE
-            // against server-side eviction. The next operation reconnects.
-            self->closeDirty();
-        });
+        if (current_ || !queue_.empty()) return;
+        if (!socket_.is_open()) {
+            cancelTimer();
+            return;
+        }
+        progress_active_ = false;
+        idle_active_ = true;
+        active_deadline_ =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(config_.idle_connection_timeout_ms);
+        scheduleTimer(active_deadline_);
     }
 
     bool matches(uint64_t epoch) const {
@@ -419,7 +472,6 @@ class HighPerformanceTcpClient::Lane
     }
 
     void finishClean() {
-        cancelTimer();
         remote_write_outcome_unknown_ = false;
         finishCurrent(COMPLETED, current_->length, true);
     }
@@ -427,8 +479,12 @@ class HighPerformanceTcpClient::Lane
     void finishCurrent(
         TransferStatusEnum terminal, size_t bytes, bool keep_stream,
         std::optional<HighPerformanceTcpStatus> remote_status = std::nullopt) {
-        cancelTimer();
-        if (!keep_stream) closeDirty();
+        if (!keep_stream) {
+            cancelTimer();
+            closeDirty();
+        } else {
+            progress_active_ = false;
+        }
         Operation operation = std::move(*current_);
         if (terminal == FAILED && remote_write_outcome_unknown_ &&
             !remote_status.has_value()) {
@@ -473,6 +529,11 @@ class HighPerformanceTcpClient::Lane
     std::array<uint8_t, kHighPerformanceTcpResponseSize> response_bytes_{};
     uint64_t operation_epoch_{0};
     uint64_t timer_generation_{0};
+    bool timer_armed_{false};
+    bool progress_active_{false};
+    bool idle_active_{false};
+    std::chrono::steady_clock::time_point armed_deadline_{};
+    std::chrono::steady_clock::time_point active_deadline_{};
     uint64_t body_offset_{0};
     bool remote_write_outcome_unknown_{false};
     std::optional<TransferStatusEnum> forced_terminal_;
