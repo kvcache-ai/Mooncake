@@ -4845,26 +4845,8 @@ auto MasterService::BatchReplicaClear(
 
             if (enable_ha_) {
                 if (enable_oplog_) {
-                    auto reservation = ReserveBatchOpLogSlot();
-                    if (!reservation) {
-                        continue;
-                    }
-                    std::vector<ReplicaID> removed_ids;
-                    metadata.VisitReplicas(
-                        &Replica::fn_is_completed,
-                        [&removed_ids](Replica& replica) {
-                            removed_ids.push_back(replica.id());
-                            replica.mark_removed();
-                        });
                     auto persist_result =
-                        AppendReservedOpLogWithDurableFinalize(
-                            std::move(reservation.value()), OpType::REMOVE,
-                            normalized_tenant.value(), key, {},
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
-                                FinalizeRemovedReplicasAfterDurable(
-                                    durable_entry, removed_ids);
-                            });
+                        MarkRemovedAndPersist(normalized_tenant, key, metadata);
                     if (!persist_result) {
                         continue;
                     }
@@ -4921,11 +4903,13 @@ auto MasterService::BatchReplicaClear(
                             return match_replica_on_segment(r);
                         });
                     std::vector<ReplicaID> removed_ids;
+                    // A segment allocator can expire independently of the
+                    // key lock. Keep the selection made for the OpLog entry.
+                    std::vector<Replica*> replicas_to_remove;
                     metadata.VisitReplicas(
-                        match_replica_on_segment,
-                        [&removed_ids](Replica& replica) {
+                        match_replica_on_segment, [&](Replica& replica) {
                             removed_ids.push_back(replica.id());
-                            replica.mark_removed();
+                            replicas_to_remove.push_back(&replica);
                         });
 
                     tl::expected<uint64_t, ErrorCode> persist_result;
@@ -4952,6 +4936,9 @@ auto MasterService::BatchReplicaClear(
                     }
                     if (!persist_result) {
                         continue;
+                    }
+                    for (auto* replica : replicas_to_remove) {
+                        replica->mark_removed();
                     }
                     cleared_keys.emplace_back(key);
                     VLOG(1) << "BatchReplicaClear: tenant=" << normalized_tenant
@@ -6926,12 +6913,10 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         DurableFinalizeCallback finalize;
         if (defer_removal) {
             std::vector<ReplicaID> removed_ids;
-            metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
-                removed_ids.push_back(r.id());
-                r.mark_removed();
-            });
-            metadata.ClearPendingSoftPinIfNoViableReplica();
-            metadata.ClearSessionTagIfNoViableReplica();
+            metadata.VisitReplicas(target_pred,
+                                   [&removed_ids](const Replica& r) {
+                                       removed_ids.push_back(r.id());
+                                   });
             finalize = [this, removed_ids = std::move(removed_ids)](
                            const OpLogEntry& durable_entry) {
                 FinalizeRemovedReplicasAfterDurable(durable_entry, removed_ids);
@@ -6949,6 +6934,10 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
             return tl::make_unexpected(persist_result.error());
         }
         if (defer_removal) {
+            metadata.VisitReplicas(
+                target_pred, [](Replica& replica) { replica.mark_removed(); });
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
             return {};
         }
     }
@@ -7642,10 +7631,10 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             return tl::make_unexpected(reservation.error());
         }
         std::vector<ReplicaID> removed_ids;
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& replica) {
-            removed_ids.push_back(replica.id());
-            replica.mark_removed();
-        });
+        metadata.VisitReplicas(target_pred,
+                               [&removed_ids](const Replica& replica) {
+                                   removed_ids.push_back(replica.id());
+                               });
 
         tl::expected<uint64_t, ErrorCode> persist_result;
         if (remaining.empty()) {
@@ -7672,6 +7661,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        metadata.VisitReplicas(
+            target_pred, [](Replica& replica) { replica.mark_removed(); });
         return true;
     }
 
@@ -11328,9 +11319,8 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             }
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(is_evictable_nof_replica,
-                                   [&removed_ids](Replica& replica) {
+                                   [&removed_ids](const Replica& replica) {
                                        removed_ids.push_back(replica.id());
-                                       replica.mark_removed();
                                    });
             const size_t removed_count = removed_ids.size();
             tl::expected<uint64_t, ErrorCode> persist_result;
@@ -11362,6 +11352,9 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", skipping eviction";
                 continue;
             }
+            metadata.VisitReplicas(
+                is_evictable_nof_replica,
+                [](Replica& replica) { replica.mark_removed(); });
             total_freed_size += metadata.TotalLength() * removed_count;
             evicted_count++;
             continue;

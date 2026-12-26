@@ -7586,6 +7586,94 @@ TEST_F(MasterServiceHATest, RemoveAllFinalizesAfterDurable) {
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
 }
 
+TEST_F(MasterServiceHATest, PutRevokePreservesPendingWriteOnOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("put_revoke_oplog_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+
+    auto mounted = PrepareSimpleSegment(service);
+    const std::string key = "put_revoke_key";
+    const std::string session_id = "put_revoke_session";
+    ReplicateConfig write_config;
+    write_config.soft_pin_action = SoftPinAction::ENABLE;
+    write_config.session_ids = std::vector<std::string>{session_id};
+    ASSERT_TRUE(service.PutStart(mounted.client_id, key, kDefaultTenant, 1024,
+                                 write_config));
+
+    writer->RejectNextCommit();
+    auto revoked = service.PutRevoke(mounted.client_id, key, kDefaultTenant,
+                                     ReplicaType::MEMORY);
+    ASSERT_FALSE(revoked);
+    EXPECT_EQ(revoked.error(), ErrorCode::PERSISTENT_FAIL);
+
+    const MasterServiceTestPeer::ObjectIdentity object_id{kDefaultTenant, key};
+    {
+        auto hold = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(hold);
+        const auto& metadata = hold->metadata();
+        EXPECT_TRUE(metadata.HasReplica(&Replica::fn_is_processing));
+        EXPECT_TRUE(metadata.pending_soft_pin_action);
+        EXPECT_TRUE(metadata.pending_session_tag);
+    }
+    ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
+                               ReplicaType::MEMORY));
+    EXPECT_TRUE(service.GetReplicaList(key, kDefaultTenant));
+    {
+        auto hold = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(hold);
+        EXPECT_TRUE(hold->metadata().GetCommittedSoftPinTimeout());
+        EXPECT_EQ(hold->metadata().session_id, session_id);
+    }
+    EXPECT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
+}
+
+TEST_F(MasterServiceHATest, BatchReplicaClearPreservesReplicasOnOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("batch_clear_oplog_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+
+    const std::string segment_name = "batch_clear_first";
+    auto mounted = PrepareSimpleSegment(service, segment_name);
+    PrepareSimpleSegment(service, "batch_clear_second",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    ReplicateConfig write_config;
+    write_config.replica_num = 2;
+    for (const std::string& segment : {std::string{}, segment_name}) {
+        SCOPED_TRACE(segment.empty() ? "all segments" : segment);
+        const std::string key = segment.empty() ? "clear_all" : "clear_segment";
+        ASSERT_TRUE(service.PutStart(mounted.client_id, key, kDefaultTenant,
+                                     1024, write_config));
+        ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
+                                   ReplicaType::MEMORY));
+
+        writer->RejectNextCommit();
+        auto cleared =
+            service.BatchReplicaClear({key}, mounted.client_id, segment);
+        ASSERT_TRUE(cleared);
+        EXPECT_TRUE(cleared->empty());
+
+        auto replicas = service.GetReplicaList(key, kDefaultTenant);
+        EXPECT_TRUE(replicas);
+        if (replicas) {
+            EXPECT_EQ(replicas->replicas.size(), 2u);
+        }
+        EXPECT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
+    }
+}
+
 TEST_F(MasterServiceHATest, BatchReplicaClearAllWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_clear_all_cluster";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
@@ -7810,6 +7898,41 @@ TEST_F(MasterServiceHATest, BatchReplicaClearSegmentReleasesAfterDurable) {
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
 }
 
+TEST_F(MasterServiceHATest, EvictDiskReplicaPreservesReplicaOnOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("disk_evict_oplog_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+
+    auto mounted = PrepareSimpleSegment(service);
+    const std::string key = "disk_evict_key";
+    PutObject(service, mounted.client_id, key);
+    Replica local_disk_replica(mounted.client_id, 1024, "local_disk_endpoint",
+                               ReplicaStatus::COMPLETE);
+    ASSERT_TRUE(service.AddReplica(mounted.client_id, key, kDefaultTenant,
+                                   local_disk_replica));
+
+    writer->RejectNextCommit();
+    auto evicted = service.EvictDiskReplica(
+        mounted.client_id, key, kDefaultTenant, ReplicaType::LOCAL_DISK);
+    ASSERT_FALSE(evicted);
+    EXPECT_EQ(evicted.error(), ErrorCode::PERSISTENT_FAIL);
+
+    auto replicas = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(replicas);
+    EXPECT_TRUE(std::any_of(replicas->replicas.begin(),
+                            replicas->replicas.end(),
+                            [](const Replica::Descriptor& desc) {
+                                return desc.is_local_disk_replica();
+                            }));
+    EXPECT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
+}
+
 TEST_F(MasterServiceHATest, EvictDiskReplicaWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_disk_evict_cluster";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
@@ -7916,6 +8039,47 @@ TEST_F(MasterServiceHATest, EvictDiskReplicaReleasesLocalDiskAfterDurable) {
     EXPECT_EQ(1024, GetLocalDiskUsedBytesForTesting(service, segment_name));
     ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment_name));
+}
+
+TEST_F(MasterServiceHATest, NoFBatchEvictPreservesReplicaOnOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("nof_evict_oplog_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+
+    const std::string key = "nof_evict_key";
+    Replica::Descriptor replica;
+    replica.id = 1;
+    replica.status = ReplicaStatus::COMPLETE;
+    NoFDescriptor nof_descriptor;
+    nof_descriptor.buffer_descriptor = {4096, 0x12345000, "nvmeof",
+                                        "nof_evict_endpoint"};
+    replica.descriptor_variant = std::move(nof_descriptor);
+    StandbyObjectMetadata metadata;
+    metadata.client_id = generate_uuid();
+    metadata.size = 4096;
+    metadata.replicas.push_back(std::move(replica));
+    const StandbyObjectEntry object{kDefaultTenant.value(), key,
+                                    std::move(metadata)};
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({object}, 0, {}));
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, key,
+                               std::chrono::system_clock::time_point{});
+
+    writer->RejectNextCommit();
+    MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(1.0, 1.0);
+
+    auto replicas = service.GetReplicaList(key, kDefaultTenant);
+    EXPECT_TRUE(replicas);
+    if (replicas) {
+        ASSERT_EQ(replicas->replicas.size(), 1u);
+        EXPECT_TRUE(replicas->replicas.front().is_nof_replica());
+    }
+    EXPECT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
 }
 
 TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
