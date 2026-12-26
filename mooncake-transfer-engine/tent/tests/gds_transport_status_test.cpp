@@ -169,18 +169,25 @@ TEST(GdsTransportStatusTest, PublicStatusReportsCompletedBytesWhilePending) {
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    batch.io_params[0].u.batch.size = 1024;
+    batch.io_params[1].u.batch.size = 2048;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
     batch.io_param_ranges.push_back(IOParamRange{0, 2, 0, PENDING, PENDING});
-    reported_events = {makeEvent(CUFILE_COMPLETE, 1024, 0),
-                       makeEvent(CUFILE_PENDING, 0, 1)};
+    reported_events = {makeEvent(CUFILE_PENDING, 0, 1),
+                       makeEvent(CUFILE_COMPLETE, 1024, 0)};
 
     TransferStatus status{INITIAL, 0};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, PENDING);
     EXPECT_EQ(status.transferred_bytes, 1024);
     EXPECT_EQ(batch.io_param_ranges[0].transferred_bytes, 1024);
+
+    reported_events = {makeEvent(CUFILE_COMPLETE, 0, 1)};
+    ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(status.transferred_bytes, 1024);
 }
 
 TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
@@ -189,17 +196,19 @@ TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    batch.io_params[0].u.batch.size = 4096;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
     batch.io_param_ranges.push_back(IOParamRange{0, 2, 0, PENDING, PENDING});
-    reported_events = {makeEvent(CUFILE_FAILED, 0, 0),
+    reported_events = {makeEvent(CUFILE_COMPLETE, 2048, 0),
                        makeEvent(CUFILE_PENDING, 0, 1)};
     cancel_call_count = 0;
 
     TransferStatus status{INITIAL, 0};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 0);
     EXPECT_EQ(batch.io_param_ranges[0].known_failure, FAILED);
     EXPECT_FALSE(batch.reusable);
     EXPECT_EQ(cancel_call_count, 1);
@@ -208,10 +217,11 @@ TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
     EXPECT_EQ(status.s, PENDING);
     EXPECT_EQ(cancel_call_count, 1);
 
-    reported_events = {makeEvent(CUFILE_FAILED, 0, 0),
+    reported_events = {makeEvent(CUFILE_COMPLETE, 2048, 0),
                        makeEvent(CUFILE_CANCELED, 0, 1)};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(status.transferred_bytes, 0);
     EXPECT_TRUE(batch.reusable);
     EXPECT_EQ(cancel_call_count, 1);
 }
@@ -248,6 +258,7 @@ TEST(GdsTransportStatusTest, ReusesHandleOnlyAfterWholeBatchIsTerminal) {
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    batch.io_params[1].u.batch.size = 1024;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
