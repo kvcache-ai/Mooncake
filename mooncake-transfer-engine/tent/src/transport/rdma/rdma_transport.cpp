@@ -513,6 +513,7 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
     // few ahead so their misses overlap instead of following one another.
     constexpr size_t kPrefetchAhead = 8;
     auto& tasks = rdma_batch->task_list;
+    auto task_storage = RdmaTaskStorage::Get().local();
     for (size_t i = 0; i < tasks.size(); ++i) {
         auto* task = tasks[i];
         if (i + kPrefetchAhead < tasks.size())
@@ -523,7 +524,7 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
         // goes back without a locked read-modify-write per task, which would
         // keep this loop's cache misses from overlapping.
         if (task->ref_count.load(std::memory_order_acquire) == 1)
-            RdmaTaskStorage::Get().deallocate(task);
+            task_storage.deallocate(task);
         else
             task->deref();
     }
@@ -535,12 +536,13 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
     // does not rule this out -- a timeout resolves a slice while its work
     // request is live. Hand those over; the batch itself is freed now.
     std::vector<OrphanSlice> orphans;
+    auto slice_storage = RdmaSliceStorage::Get().local();
     auto release_slice = [&](RdmaSlice* slice) {
         if (slice->completions_owed.load(std::memory_order_acquire) > 0) {
             slice->next = nullptr;  // it leaves the chain behind
             orphans.push_back({slice, 0});
         } else {
-            RdmaSliceStorage::Get().deallocate(slice);
+            slice_storage.deallocate(slice);
         }
     };
     if (!rdma_batch->slices.empty()) {
@@ -646,6 +648,16 @@ Status RdmaTransport::submitTransferTasks(
     static std::atomic<int> g_caller_threads(0);
     thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
     int next_worker_idx = tl_caller_id;
+    // Consecutive single-slice requests go to one worker in runs. Their
+    // tasks and slices are a few cache lines each and lie next to each other
+    // in memory, so a worker then walks straight through its own lines
+    // instead of sharing every one of them with the next worker. A short
+    // list still spreads over all workers.
+    const size_t run_length = std::clamp<size_t>(
+        request_list.size() / (2 * num_workers), 1, first_watermark);
+    size_t in_run = 0;
+    auto task_storage = RdmaTaskStorage::Get().local();
+    auto slice_storage = RdmaSliceStorage::Get().local();
     for (auto& request : request_list) {
         bool flush_ready = false;
         auto opcode = request.opcode;
@@ -655,11 +667,12 @@ Status RdmaTransport::submitTransferTasks(
         if (opcode == Request::WRITE ||
             Platform::getLoader().getMemoryType(request.source) == MTYPE_CUDA)
             max_slice_count = 32;
-        auto* task = RdmaTaskStorage::Get().allocate();
+        auto* task = task_storage.allocate();
         rdma_batch->task_list.push_back(task);
         task->request = request;
         task->device_mask = rdma_batch->device_mask;
-        task->qp_pool = rdma_batch->qp_pool;  // RFC #2568 step 3
+        if (!rdma_batch->qp_pool.empty())
+            task->qp_pool = rdma_batch->qp_pool;  // RFC #2568 step 3
         task->num_slices = 0;
         task->status_word = PENDING;
         task->transferred_bytes = 0;
@@ -694,6 +707,7 @@ Status RdmaTransport::submitTransferTasks(
 
         const bool large_single_slice =
             num_slices == 1 && request.length > kSmallSliceBytes;
+        const bool in_runs = num_slices == 1 && !large_single_slice;
         if (large_single_slice)
             next_worker_idx =
                 leastBusyWorker(*workers_, slice_lists, tl_caller_id);
@@ -710,7 +724,7 @@ Status RdmaTransport::submitTransferTasks(
             // device charged or posted, no lane, no endpoint, not linked.
             // Only what differs from that is written, with plain stores, as
             // nothing else can see the slice before the hand-off.
-            auto slice = RdmaSliceStorage::Get().allocate();
+            auto slice = slice_storage.allocate();
             rdma_batch->slices.push_back(slice);
             slice->source_addr = (char*)request.source + offset;
             slice->target_addr = request.target_offset + offset;
@@ -732,7 +746,10 @@ Status RdmaTransport::submitTransferTasks(
             list.num_slices++;
             if (static_cast<size_t>(list.num_slices) >= watermarks[part_id])
                 flush_ready = true;
-            next_worker_idx++;
+            if (!in_runs || ++in_run == run_length) {
+                next_worker_idx++;
+                in_run = 0;
+            }
             if (list.first) {
                 tail->next = slice;
                 tail = slice;
@@ -812,7 +829,8 @@ void RdmaTransport::reapOrphanSlices(bool on_tick) {
 
 Status RdmaTransport::getTransferStatus(SubBatchRef batch, int task_id,
                                         TransferStatus& status) {
-    auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
+    // Runs for every task of every poll, so without a checked cast.
+    auto rdma_batch = static_cast<RdmaSubBatch*>(batch);
     if (task_id < 0 || task_id >= (int)rdma_batch->task_list.size()) {
         return Status::InvalidArgument("Invalid task ID" LOC_MARK);
     }

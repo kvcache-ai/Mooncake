@@ -87,44 +87,45 @@ SlabBase::ThreadLocal &SlabBase::getThreadLocalSlow() {
     return *tl_slabs[slab_index_];
 }
 
-void *SlabBase::allocate() {
-    auto &tl_slice = getThreadLocal();
-    void *object = nullptr;
-    if (tl_slice.dequeue(object)) return object;
+SlabBase::ThreadLocal *SlabBase::findThreadLocal() noexcept {
+    try {
+        return &getThreadLocal();
+    } catch (...) {
+        return nullptr;
+    }
+}
 
+void *SlabBase::refill(ThreadLocal &local) {
     std::lock_guard<std::mutex> global_lock(state_->mutex);
-    while (tl_slice.size() < kTransferBatchSize && !state_->free_list.empty()) {
-        tl_slice.enqueue(state_->free_list.back());
+    while (local.size() < kTransferBatchSize && !state_->free_list.empty()) {
+        local.enqueue(state_->free_list.back());
         state_->free_list.pop_back();
     }
 
-    if (tl_slice.empty()) {
+    if (local.empty()) {
         void *slab = malloc(kAllocateBatchSize * block_size_);
         if (!slab) return nullptr;
         state_->alloc_list.push_back(slab);
         for (size_t i = 0; i < kAllocateBatchSize; ++i)
-            tl_slice.enqueue(static_cast<char *>(slab) + i * block_size_);
+            local.enqueue(static_cast<char *>(slab) + i * block_size_);
     }
 
-    tl_slice.dequeue(object);
+    void *object = nullptr;
+    local.dequeue(object);
     return object;
 }
 
-void SlabBase::deallocate(void *object) {
-    if (!object) return;
+void SlabBase::spill(void *object, ThreadLocal &local) {
     try {
-        auto &tl_slice = getThreadLocal();
-        if (tl_slice.full()) {
-            std::lock_guard<std::mutex> global_lock(state_->mutex);
-            state_->free_list.reserve(state_->free_list.size() +
-                                      kTransferBatchSize);
-            for (size_t i = 0; i < kTransferBatchSize; ++i) {
-                void *item = nullptr;
-                if (!tl_slice.dequeue(item)) break;
-                state_->free_list.push_back(item);
-            }
+        std::lock_guard<std::mutex> global_lock(state_->mutex);
+        state_->free_list.reserve(state_->free_list.size() +
+                                  kTransferBatchSize);
+        for (size_t i = 0; i < kTransferBatchSize; ++i) {
+            void *item = nullptr;
+            if (!local.dequeue(item)) break;
+            state_->free_list.push_back(item);
         }
-        tl_slice.enqueue(object);
+        local.enqueue(object);
     } catch (...) {
         // Deallocation may run from destructors; never terminate on OOM.
         // The underlying slab chunk remains tracked in state_->alloc_list.

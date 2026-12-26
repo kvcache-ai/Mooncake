@@ -1371,6 +1371,57 @@ TEST_F(RdmaSliceMetadataLifetimeTest,
     }
 }
 
+// Neighbouring small requests go to the same worker, so that workers do not
+// take turns on the cache lines of neighbouring tasks and slices, while a list
+// of a few requests still uses every worker.
+TEST_F(RdmaSliceMetadataLifetimeTest, SmallRequestsGoToTheWorkersInRuns) {
+    ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+    constexpr int kLanes = 4;
+    auto& params = RdmaTransportTestPeer::params(transport_);
+    params->endpoint.max_qp_wr = 64;  // the first chunk is 64 / kLanes slices
+    params->workers.num_workers = kLanes;
+    RdmaTransportTestPeer::destroyWorkerContexts(*workers_);
+    RdmaTransportTestPeer::makeWorkerContexts(*workers_, kLanes, true);
+    struct {
+        size_t requests, run;
+    } const cases[] = {{8, 1}, {64, 8}, {256, 16}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.requests);
+        ASSERT_TRUE(transport_.allocateSubBatch(batch_, c.requests).ok());
+        ASSERT_TRUE(transport_
+                        .submitTransferTasks(
+                            batch_, std::vector<Request>(c.requests, request_))
+                        .ok());
+        auto* batch = static_cast<RdmaSubBatch*>(batch_);
+        ASSERT_EQ(batch->slices.size(), c.requests);
+        std::vector<size_t> per_lane(kLanes, 0);
+        for (size_t i = 0; i < c.requests; ++i) {
+            const int lane = batch->slices[i]->owner_worker;
+            ++per_lane[lane];
+            if (i == 0) continue;
+            const bool same_run = i % c.run != 0;
+            EXPECT_EQ(lane == batch->slices[i - 1]->owner_worker, same_run)
+                << "request " << i;
+        }
+        EXPECT_EQ(per_lane, std::vector<size_t>(kLanes, c.requests / kLanes));
+
+        for (int lane = 0; lane < kLanes; ++lane) {
+            auto& worker =
+                RdmaTransportTestPeer::workerContext(*workers_, lane);
+            std::vector<RdmaSliceList> chunks;
+            worker.queues[PRIO_HIGH].pop(chunks);
+        }
+        for (auto* slice : batch->slices) {
+            auto& worker = RdmaTransportTestPeer::workerContext(
+                *workers_, slice->owner_worker);
+            RdmaTransportTestPeer::discountFromOwner(*workers_, worker, slice);
+            RdmaTransportTestPeer::releaseSliceQuota(*workers_, slice, 0, 0);
+            updateSliceStatus(slice, COMPLETED);
+        }
+        ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());
+    }
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest,
        CompleteTaskPrecedesPublicationAndRejectedChunksResolve) {
     ASSERT_TRUE(transport_.freeSubBatch(batch_).ok());

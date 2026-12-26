@@ -54,6 +54,23 @@ std::shared_ptr<RailMonitor> getOrCreateRail(
     return rail;
 }
 
+template <class T>
+void prefetchForWrite(const T* object) {
+    const char* begin = reinterpret_cast<const char*>(object);
+    for (size_t offset = 0; offset < sizeof(T); offset += 64)
+        __builtin_prefetch(begin + offset, 1);
+}
+
+// The thread that submitted a list wrote its slices and tasks last, so their
+// lines are all misses for the worker. Bring in what the next two slices need
+// while the current one is resolved.
+void prefetchAfter(const RdmaSlice* slice) {
+    const RdmaSlice* next = slice->next;
+    if (!next) return;
+    prefetchForWrite(next->task);
+    if (next->next) prefetchForWrite(next->next);
+}
+
 RailMonitor& getOrCreateRail(
     std::unordered_map<std::string, std::unique_ptr<RailMonitor>>& rails,
     const std::string& machine_id) {
@@ -870,6 +887,7 @@ void Workers::asyncPostSend() {
                 slice = slice->next;
                 continue;
             }
+            prefetchAfter(slice);
             auto status = generatePostPath(slice);
             if (!status.ok()) {
                 VLOG(1) << "Failed to generate post path for slice " << slice
