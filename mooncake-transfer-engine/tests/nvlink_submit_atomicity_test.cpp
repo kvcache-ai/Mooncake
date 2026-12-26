@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/serialization.h"
@@ -37,7 +38,9 @@
 // Set by a test to make the caller-sync cudaEventSynchronize fail.
 static cudaError_t g_event_sync_result = cudaSuccess;
 static bool g_fail_completion_record = false;
+static cudaError_t g_stream_sync_result = cudaSuccess;
 static int g_stream_drains = 0;
+static int g_stream_destroys = 0;
 static int g_event_sync_calls = 0;
 static int g_event_destroys = 0;
 // Set by a test to keep copies in flight (cudaErrorNotReady) or fail them.
@@ -81,7 +84,7 @@ cudaError_t __wrap_cudaEventQuery(cudaEvent_t) { return g_stream_query_result; }
 
 cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) {
     ++g_stream_drains;
-    return cudaSuccess;
+    return g_stream_sync_result;
 }
 
 cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) {
@@ -100,7 +103,10 @@ cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) {
+    ++g_stream_destroys;
+    return cudaSuccess;
+}
 
 cudaError_t __wrap_cudaStreamQuery(cudaStream_t) {
     return g_stream_query_result;
@@ -252,6 +258,7 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
     void TearDown() override {
         g_event_sync_result = cudaSuccess;
         g_fail_completion_record = false;
+        g_stream_sync_result = cudaSuccess;
         g_stream_drains = 0;
         g_stream_query_result = cudaSuccess;
     }
@@ -511,6 +518,46 @@ TEST_F(NvlinkSubmitAtomicityTest, FailedCompletionMarkerDrainsAcceptedCopies) {
     expectEveryTaskFailed(batch_id, tasks);
 }
 
+TEST_F(NvlinkSubmitAtomicityTest, FailedMarkerAndDrainOutliveSubmitter) {
+    auto requests = resolvableRequests();
+    auto batch = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch, requests);
+    g_fail_completion_record = true;
+    g_stream_sync_result = cudaErrorUnknown;
+    g_stream_query_result = cudaErrorNotReady;
+    const int destroyed = g_stream_destroys;
+    // Thread exit must not destroy the only remaining drain handle.
+    std::thread submitter(
+        [&] { EXPECT_TRUE(transport_->submitTransferTask(tasks).ok()); });
+    submitter.join();
+    ASSERT_EQ(g_stream_drains, 1);
+    EXPECT_EQ(g_stream_destroys, destroyed);
+    EXPECT_EQ(policy_->copied_dsts, expectedDestinations());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        ASSERT_EQ(poll(batch, i), TransferStatusEnum::WAITING);
+        EXPECT_EQ(tasks[i]->failed_slice_count, 0u);
+        EXPECT_FALSE(tasks[i]->is_finished);
+    }
+    g_stream_query_result = cudaErrorUnknown;
+    EXPECT_EQ(poll(batch, 1), TransferStatusEnum::WAITING);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 0u);
+
+    // Only a successful drain permits retirement. The original failure
+    // applies to every slice, even if a later query would fail again.
+    g_stream_query_result = cudaSuccess;
+    EXPECT_EQ(poll(batch, 1), TransferStatusEnum::FAILED);
+    EXPECT_EQ(g_stream_destroys, destroyed);
+    g_stream_query_result = cudaErrorNotReady;
+    EXPECT_EQ(poll(batch, 0), TransferStatusEnum::FAILED);
+    EXPECT_EQ(poll(batch, 2), TransferStatusEnum::FAILED);
+    expectEveryTaskFailed(batch, tasks);
+    transport_->reclaimIdleMappings(0);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+    EXPECT_EQ(g_stream_destroys, destroyed + 1);
+}
+
 TEST_F(NvlinkSubmitAtomicityTest,
        IpcMappingsAreOpenedAndCachedPerSourceDevice) {
     publishRemoteBuffer(1);
@@ -624,6 +671,33 @@ TEST_F(NvlinkSubmitAtomicityTest, FailedReleaseStillDestroysEvent) {
     EXPECT_EQ(g_event_destroys, destroyed + 1);
     EXPECT_EQ(g_current_device, 1);
     g_current_device = 0;
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, QueryErrorThenRetireDefersMappingRelease) {
+    auto batch = batches_->allocateBatchID(1);
+    g_stream_query_result = cudaErrorUnknown;
+    ASSERT_EQ(submitRemoteAndPoll(batch), TransferStatusEnum::WAITING);
+    auto& task = Transport::toBatchDesc(batch).task_list[0];
+    EXPECT_FALSE(task.is_finished);
+    EXPECT_EQ(task.failed_slice_count, 0u);
+    auto* slice = task.slice_list.front();
+    const int destroyed = g_event_destroys;
+    // Force defensive retirement before the event can be synchronized.
+    g_event_sync_result = cudaErrorUnknown;
+    slice->cleanup_callback(slice);
+    slice->markFailed();
+    ASSERT_TRUE(batches_->freeBatchID(batch).ok());
+    transport_->reclaimIdleMappings(0);
+    g_stream_query_result = cudaErrorNotReady;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(closeCalls(), 0u);
+    EXPECT_EQ(g_event_destroys, destroyed);
+
+    g_stream_query_result = cudaSuccess;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+    EXPECT_EQ(g_event_destroys, destroyed + 1);
 }
 
 TEST_F(NvlinkSubmitAtomicityTest, FailedDrainKeepsPinUntilReclaimCanRetry) {
