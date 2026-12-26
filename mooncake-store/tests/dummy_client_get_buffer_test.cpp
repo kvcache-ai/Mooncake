@@ -12,8 +12,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,6 +58,10 @@ static void RegisterRpcHandlers(coro_rpc::coro_rpc_server &server,
         &rc);
     server.register_handler<&RealClient::batch_get_into_dummy_helper>(&rc);
     server.register_handler<&RealClient::batch_put_from_dummy_helper>(&rc);
+    server.register_handler<
+        &RealClient::batch_get_into_multi_buffers_dummy_helper>(&rc);
+    server.register_handler<
+        &RealClient::batch_put_from_multi_buffers_dummy_helper>(&rc);
     server.register_handler<&RealClient::allocate_buffer_dummy>(&rc);
     server.register_handler<&RealClient::acquire_hot_cache>(&rc);
     server.register_handler<&RealClient::release_hot_cache>(&rc);
@@ -455,6 +462,109 @@ TEST_F(DummyClientGetBufferTest, BatchQueryPreservesObjectChecksum) {
     ASSERT_TRUE(dummy_results[0].has_value());
     EXPECT_EQ(dummy_results[0]->object_checksum,
               real_results[0]->object_checksum);
+}
+
+static bool HasOperationSample(const std::string &metrics,
+                               const std::string &metric, const std::string &op,
+                               int value) {
+    std::istringstream input(metrics);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.starts_with("mooncake_transfer_" + metric + "{") &&
+            line.find("op_name=\"" + op + "\"") != std::string::npos) {
+            return line.ends_with(" " + std::to_string(value));
+        }
+    }
+    return false;
+}
+
+TEST_F(DummyClientGetBufferTest, RealClientRecordsBatchOperations) {
+    ASSERT_TRUE(SetupStack());
+    std::vector<char> data(64, 'a');
+    ASSERT_EQ(dummy_client_->register_buffer(data.data(), data.size()), 0);
+    const std::vector<void *> buffers{data.data(), data.data() + 16};
+    const std::vector<size_t> sizes{16, 16};
+    EXPECT_EQ(dummy_client_->batch_put_from({"a", "b"}, buffers, sizes),
+              (std::vector<int>{0, 0}));
+    auto read = dummy_client_->batch_get_into({"a", "missing"}, buffers, sizes);
+    ASSERT_EQ(read.size(), 2);
+    EXPECT_EQ(read[0], 16);
+    EXPECT_LT(read[1], 0);
+    // A failed batch still contributes one completion and no payload.
+    read = dummy_client_->batch_get_into({"missing"}, {data.data()}, {16});
+    ASSERT_EQ(read.size(), 1);
+    EXPECT_LT(read[0], 0);
+
+    const std::vector<std::vector<void *>> nested{buffers};
+    EXPECT_EQ(
+        dummy_client_->batch_put_from_multi_buffers({"c"}, nested, {sizes}),
+        (std::vector<int>{0}));
+    EXPECT_EQ(dummy_client_->batch_get_into_multi_buffers({"c"}, nested,
+                                                          {sizes}, false),
+              (std::vector<int>{32}));
+    EXPECT_EQ(dummy_client_->unregister_buffer(data.data()), 0);
+
+    // Inspect the serving RealClient, not the caller's DummyClient metrics.
+    const auto metrics = real_client_->client_->SerializeMetrics();
+    ASSERT_TRUE(metrics.has_value());
+    auto expect_sample = [&](const std::string &metric, const std::string &op,
+                             int value) {
+        EXPECT_TRUE(HasOperationSample(*metrics, metric, op, value))
+            << metric << " for " << op << " expected " << value;
+    };
+    auto check = [&](const std::string &direction, const std::string &op,
+                     int count, int bytes) {
+        expect_sample(direction + "_operation_count", op, count);
+        expect_sample(direction + "_operation_bytes", op, bytes);
+        expect_sample(direction + "_operation_latency_count", op, count);
+        expect_sample(direction + "_operation_inflight_count", op, 0);
+    };
+    check("write", "batch_put_from", 1, 32);
+    check("read", "batch_get_into", 2, 16);
+    check("write", "batch_put_from_multi_buffers", 1, 32);
+    check("read", "batch_get_into_multi_buffers", 1, 32);
+}
+
+TEST_F(DummyClientGetBufferTest, RealClientCountsBlockedBatchRead) {
+    ASSERT_TRUE(SetupStack());
+    auto buffer = dummy_client_->allocate_client_buffer(32);
+    ASSERT_TRUE(buffer.has_value());
+    auto *data = static_cast<char *>(buffer->ptr());
+
+    std::unique_lock lock(real_client_->dummy_client_mutex_);
+    auto read = std::async(std::launch::async, [&] {
+        return dummy_client_->batch_get_into({"missing_a", "missing_b"},
+                                             {data, data + 16}, {16, 16});
+    });
+    auto has_sample = [&](int count) {
+        const auto metrics = real_client_->client_->SerializeMetrics();
+        return metrics &&
+               HasOperationSample(*metrics, "read_operation_inflight_count",
+                                  "batch_get_into", count);
+    };
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool observed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        observed = has_sample(1);
+        if (observed || read.wait_for(std::chrono::milliseconds(10)) ==
+                            std::future_status::ready)
+            break;
+    }
+    lock.unlock();
+    EXPECT_TRUE(observed);
+    const auto results = read.get();
+    ASSERT_EQ(results.size(), 2);
+    EXPECT_LT(results[0], 0);
+    EXPECT_LT(results[1], 0);
+    EXPECT_TRUE(has_sample(0));
+
+    // A failed embedded read must decrement inflight without recording success.
+    EXPECT_EQ(real_client_->get_buffer("missing_a"), nullptr);
+    const auto metrics = real_client_->client_->SerializeMetrics();
+    ASSERT_TRUE(metrics.has_value());
+    EXPECT_TRUE(HasOperationSample(*metrics, "read_operation_inflight_count",
+                                   "get_buffer", 0));
 }
 
 TEST_F(DummyClientGetBufferTest, ExternalHostRegistrationLifecycle) {
