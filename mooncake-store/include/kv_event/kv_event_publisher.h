@@ -38,7 +38,7 @@ class KvEventPublisher {
                            std::string_view tenant_id,
                            std::string_view group_id,
                            std::string_view session_id, uint8_t removed_mask,
-                           uint8_t stored_mask);
+                           uint8_t stored_mask, uint32_t part_count = 1);
 
     void PublishCleared(std::string_view tenant_id = "");
 
@@ -67,6 +67,9 @@ class KvEventPublisher {
         std::string tenant_id;
         std::string group_id;
         std::string session_id{};
+        // How many parts the object's content is split into. Only a stored
+        // event carries it.
+        uint32_t part_count{1};
     };
 
     void PushEventLocked(PendingEvent&& event);
@@ -107,7 +110,7 @@ class KvEventPublisher {
     bool enabled() const { return false; }
 
     void PublishTransition(std::string_view, std::string_view, std::string_view,
-                           std::string_view, uint8_t, uint8_t) {}
+                           std::string_view, uint8_t, uint8_t, uint32_t = 1) {}
     void PublishCleared(std::string_view = "") {}
     bool PublishClearedIfUnchanged(std::string_view,
                                    const std::atomic<uint64_t>& epoch,

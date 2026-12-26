@@ -36,16 +36,26 @@ class LocalDiskUnitPolicy final : public EvictionPolicy {
         Plan plan;
         bool removes_readable = false;
         bool keeps_readable = false;
-        for (const auto& replica : meta.GetAllReplicas()) {
-            if (Targets(replica)) {
-                if (replica.is_busy()) {
-                    return tl::make_unexpected(SkipReason::kReplicaBusy);
-                }
-                plan.release.push_back(replica.id());
-                removes_readable |= checks_.readable(replica);
-            } else {
-                keeps_readable |= checks_.readable(replica);
+        bool busy = false;
+        meta.ForEachPart([&](size_t, const ObjectPart& part) {
+            if (busy) {
+                return;
             }
+            for (const auto& replica : part.replicas()) {
+                if (Targets(replica)) {
+                    if (replica.is_busy()) {
+                        busy = true;
+                        return;
+                    }
+                    plan.release.push_back(replica.id());
+                    removes_readable |= checks_.readable(replica);
+                } else {
+                    keeps_readable |= checks_.readable(replica);
+                }
+            }
+        });
+        if (busy) {
+            return tl::make_unexpected(SkipReason::kReplicaBusy);
         }
         if (plan.release.empty()) {
             return tl::make_unexpected(SkipReason::kNothingToRelease);
