@@ -20,7 +20,11 @@ if(NOT USE_CXI)
   list(APPEND _te_rust_env MOONCAKE_WITHOUT_LIBFABRIC=1)
 endif()
 if(USE_TENT)
-  list(APPEND _te_rust_env MOONCAKE_WITH_TENT=1)
+  # Both libraries can be present after building the TENT tests.
+  list(APPEND _te_rust_env
+       MOONCAKE_WITH_TENT=$<TARGET_PROPERTY:tent_backend,NAME>)
+else()
+  list(APPEND _te_rust_env MOONCAKE_WITH_TENT=0)
 endif()
 if(ENABLE_ASAN)
   list(APPEND _te_rust_env MOONCAKE_LINK_ASAN=1)
