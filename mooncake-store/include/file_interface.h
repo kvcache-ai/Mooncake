@@ -288,10 +288,6 @@ class UringFile : public StorageFile {
     /// After a failed ring call: keep the errno of its first failed CQE.
     void record_ring_errno();
 
-    /// Allocate / free an O_DIRECT aligned bounce buffer.
-    void *alloc_aligned_buffer(size_t size) const;
-    void free_aligned_buffer(void *ptr) const;
-
     /// Return true if @p buf falls entirely within the shared registered
     /// buffer.
     bool in_registered_buffer(const void *buf, size_t len) const;
