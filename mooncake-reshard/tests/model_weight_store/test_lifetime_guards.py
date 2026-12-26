@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import ctypes
+
 import pytest
 
 from mooncake.reshard.lifetime import TerminalTransferState
+from mooncake.reshard.weight.manifest import (
+    ParallelRank,
+    PlacementFragment,
+    RuntimeBindingFragment,
+    TensorDescriptor,
+)
 from mooncake.reshard.weight.store import WeightStore, WeightStoreError
 
 from .helpers import (
     FakeReplicateConfig,
     InMemoryStore,
+    RuntimeParticipant,
     allocation_guards_for_bindings,
+    make_runtime_inputs,
     make_weight_store,
     source_manifests,
     target_manifests,
@@ -284,3 +294,253 @@ def test_load_rejects_foreign_registration_lease_without_consuming_it() -> None:
 
     assert owner_store.registered == set()
     assert token.released_states == [TerminalTransferState.COMPLETED]
+
+
+def test_register_weight_buffers_releases_pin_when_blocked_by_pending_cleanup() -> None:
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    plan = weight_store.plan_upload(sources.placement, sources.bindings)
+    initial_guards = allocation_guards_for_bindings((sources.binding,))
+    fragment = sources.binding.fragments[0]
+    store.unregister_results[fragment.address] = -9
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        weight_store.upload(
+            plan,
+            sources.placement,
+            sources.binding,
+            source_allocation_guards=initial_guards,
+        )
+
+    (pending_id,) = weight_store.pending_registration_ids()
+    blocked_guards = allocation_guards_for_bindings((sources.binding,))
+    with pytest.raises(WeightStoreError, match="blocked by pending registration"):
+        weight_store.register_weight_buffers(
+            sources.binding,
+            fragment_ids=(fragment.fragment_id,),
+            allocation_guards=blocked_guards,
+            side="source",
+        )
+
+    blocked_token = next(iter(blocked_guards.values())).tokens[0]
+    assert blocked_token.released_states == [TerminalTransferState.ABORTED]
+
+    store.unregister_results.pop(fragment.address)
+    weight_store.drain_pending_registration(pending_id)
+    assert weight_store.pending_registration_ids() == ()
+    assert store.registered == set()
+
+
+def test_register_weight_buffers_releases_pin_on_address_capacity_mismatch() -> None:
+    owner = (ctypes.c_ubyte * 8)(*range(8))
+    address = ctypes.addressof(owner)
+    tensors = (
+        TensorDescriptor(
+            tensor_id="a.weight",
+            global_shape=(4,),
+            dtype="uint8",
+            itemsize=1,
+            shard_dims=(),
+            layout_fingerprint="test:contiguous:v1",
+            parallel_axes=(),
+        ),
+        TensorDescriptor(
+            tensor_id="b.weight",
+            global_shape=(8,),
+            dtype="uint8",
+            itemsize=1,
+            shard_dims=(),
+            layout_fingerprint="test:contiguous:v1",
+            parallel_axes=(),
+        ),
+    )
+    placement_fragments = (
+        PlacementFragment(
+            placement_fragment_id="placement-a",
+            tensor_id="a.weight",
+            global_offset=(0,),
+            local_shape=(4,),
+            nbytes=4,
+            rank=ParallelRank(),
+        ),
+        PlacementFragment(
+            placement_fragment_id="placement-b",
+            tensor_id="b.weight",
+            global_offset=(0,),
+            local_shape=(8,),
+            nbytes=8,
+            rank=ParallelRank(),
+        ),
+    )
+    binding_fragments = (
+        RuntimeBindingFragment(
+            placement_fragment_id="placement-a",
+            fragment_id="fragment-a",
+            address=address,
+            nbytes=4,
+            worker_id="source",
+            endpoint="source:12345",
+            device="cuda:0",
+            itemsize=1,
+            local_shape=(4,),
+            strides_bytes=(1,),
+            storage_address=address,
+            storage_nbytes=8,
+            storage_offset_bytes=0,
+            owner=owner,
+        ),
+        RuntimeBindingFragment(
+            placement_fragment_id="placement-b",
+            fragment_id="fragment-b",
+            address=address,
+            nbytes=8,
+            worker_id="source",
+            endpoint="source:12345",
+            device="cuda:0",
+            itemsize=1,
+            local_shape=(8,),
+            strides_bytes=(1,),
+            storage_address=address,
+            storage_nbytes=8,
+            storage_offset_bytes=0,
+            owner=owner,
+        ),
+    )
+    source = make_runtime_inputs(
+        resource_id="qwen",
+        revision="rev",
+        weight_generation=1,
+        placement_set_id="capacity-mismatch",
+        tensors=tensors,
+        participants=(
+            RuntimeParticipant(
+                participant_id="source",
+                rank=ParallelRank(),
+                placement_fragments=placement_fragments,
+                binding_fragments=binding_fragments,
+                instance_id="source",
+            ),
+        ),
+    )
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    guards = allocation_guards_for_bindings((source.binding,))
+
+    with pytest.raises(WeightStoreError, match="address capacity mismatch"):
+        weight_store.register_weight_buffers(
+            source.binding,
+            fragment_ids=("fragment-a", "fragment-b"),
+            allocation_guards=guards,
+            side="source",
+        )
+
+    token = next(iter(guards.values())).tokens[0]
+    assert token.released_states == [TerminalTransferState.ABORTED]
+    assert store.register_calls == 0
+    assert store.registered == set()
+
+
+def test_drain_pending_registration_retry_after_token_release_failure() -> None:
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    plan = weight_store.plan_upload(sources.placement, sources.bindings)
+    guards = allocation_guards_for_bindings((sources.binding,))
+    address = sources.binding.fragments[0].address
+    store.unregister_results[address] = -9
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        weight_store.upload(
+            plan,
+            sources.placement,
+            sources.binding,
+            source_allocation_guards=guards,
+        )
+
+    (pending_id,) = weight_store.pending_registration_ids()
+    token = next(iter(guards.values())).tokens[0]
+    original_release = token.release_after_terminal
+    fail_once = True
+
+    def flaky_release(terminal_state: TerminalTransferState) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("transient allocator release error")
+        original_release(terminal_state)
+
+    token.release_after_terminal = flaky_release  # type: ignore[method-assign]
+    store.unregister_results.pop(address)
+
+    with pytest.raises(
+        WeightStoreError, match="pending Store allocation lifetime release failed"
+    ):
+        weight_store.drain_pending_registration(pending_id)
+
+    assert store.registered == set()
+    assert store.unregister_calls == 2
+    assert token.released_states == []
+    assert weight_store.pending_registration_ids() == (pending_id,)
+
+    weight_store.drain_pending_registration(pending_id)
+
+    assert store.unregister_calls == 2
+    assert token.released_states == [TerminalTransferState.COMPLETED]
+    assert weight_store.pending_registration_ids() == ()
+
+
+def test_lease_close_token_release_failure_closes_and_quarantines_without_reunregister() -> (
+    None
+):
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    plan = weight_store.plan_upload(sources.placement, sources.bindings)
+    guards = allocation_guards_for_bindings((sources.binding,))
+    fragment = sources.binding.fragments[0]
+    lease = weight_store.register_weight_buffers(
+        sources.binding,
+        fragment_ids=(fragment.fragment_id,),
+        allocation_guards=guards,
+        side="source",
+    )
+    token = next(iter(guards.values())).tokens[0]
+    original_release = token.release_after_terminal
+    fail_once = True
+
+    def flaky_release(terminal_state: TerminalTransferState) -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("transient allocator release error")
+        original_release(terminal_state)
+
+    token.release_after_terminal = flaky_release  # type: ignore[method-assign]
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        lease.close()
+
+    assert lease.closed is True
+    assert store.registered == set()
+    assert store.unregister_calls == 1
+    assert token.released_states == []
+    (pending_id,) = weight_store.pending_registration_ids()
+
+    # Closing an already-closed lease is a no-op and does not double-unregister.
+    lease.close()
+    assert store.unregister_calls == 1
+
+    weight_store.drain_pending_registration(pending_id)
+
+    assert store.unregister_calls == 1
+    assert token.released_states == [TerminalTransferState.COMPLETED]
+    assert weight_store.pending_registration_ids() == ()
+
+    with pytest.raises(WeightStoreError, match="Store registration lease is closed"):
+        weight_store.upload(
+            plan,
+            sources.placement,
+            sources.binding,
+            registration_lease=lease,
+        )
