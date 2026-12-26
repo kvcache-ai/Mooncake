@@ -102,6 +102,11 @@ Status XpuPlatform::free(void* ptr, size_t size) {
             return Status::InternalError("XPU device free failed" LOC_MARK);
         return Status::OK();
     }
+    if (be.hasPreparedHostOverlap(ptr, size)) {
+        return Status::InvalidArgument(
+            "Cannot free XPU-prepared host memory before releasing "
+            "it" LOC_MARK);
+    }
     return CpuPlatform::free(ptr, size);
 }
 
@@ -145,6 +150,25 @@ Status XpuPlatform::freePinnedHost(void* ptr, size_t size) {
     (void)size;
     if (backend().freeHost(ptr) != 0)
         return Status::InternalError("XPU pinned host free failed" LOC_MARK);
+    return Status::OK();
+}
+
+XpuPlatform::HostPrepareStatus XpuPlatform::prepareHost(void* addr,
+                                                        size_t length) {
+    switch (backend().prepareHost(addr, length)) {
+        case XpuSyclBackend::kHostPrepareOk:
+            return HostPrepareStatus::kPrepared;
+        case XpuSyclBackend::kHostPrepareSkipped:
+            return HostPrepareStatus::kSkipped;
+        default:
+            return HostPrepareStatus::kFailed;
+    }
+}
+
+Status XpuPlatform::releaseHost(void* addr, size_t length) {
+    if (backend().releaseHost(addr, length) != 0) {
+        return Status::InternalError("XPU host DMA release failed" LOC_MARK);
+    }
     return Status::OK();
 }
 

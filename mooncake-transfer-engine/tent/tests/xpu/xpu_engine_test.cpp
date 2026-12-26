@@ -119,6 +119,9 @@ class FailOnceXpuTransport : public tent::Transport {
     tent::Status removeMemoryBuffer(tent::BufferDesc& desc) override {
         return delegate_->removeMemoryBuffer(desc);
     }
+    bool tracksLocalBuffer(const tent::BufferDesc& desc) const override {
+        return delegate_->tracksLocalBuffer(desc);
+    }
     std::atomic<bool> failed{false};
 
    private:
@@ -200,6 +203,26 @@ class TransferEngineImplTestPeer {
             engine.transport_list_[tent::XPU]);
         engine.swapTransportForTest(tent::XPU, wrapped);
         return wrapped;
+    }
+    static size_t preparedHostCount(tent::TransferEngineImpl& engine) {
+        auto* xpu = dynamic_cast<tent::XpuTransport*>(
+            engine.transport_list_[tent::XPU].get());
+        if (!xpu) return 0;
+        std::lock_guard<std::mutex> lock(xpu->host_lock_);
+        return xpu->prepared_host_buffers_.size();
+    }
+    static bool hasPreparedHost(tent::TransferEngineImpl& engine, void* addr,
+                                size_t length) {
+        auto* xpu = dynamic_cast<tent::XpuTransport*>(
+            engine.transport_list_[tent::XPU].get());
+        if (!xpu) return false;
+        std::lock_guard<std::mutex> lock(xpu->host_lock_);
+        const auto target = reinterpret_cast<uint64_t>(addr);
+        return std::any_of(
+            xpu->prepared_host_buffers_.begin(),
+            xpu->prepared_host_buffers_.end(), [&](const auto& entry) {
+                return entry.addr == target && entry.length == length;
+            });
     }
 };
 namespace tent {
@@ -1531,6 +1554,130 @@ TEST_F(XpuParallelBatchSubmitTest, SameHostPeerNonContiguousReadAndWrite) {
     ASSERT_TRUE(initiator_->openSegment(peer_id, peer_->getSegmentName()).ok());
     ASSERT_NO_FATAL_FAILURE(verifyStridedRoundTrip(*peer_, peer_id));
     EXPECT_TRUE(initiator_->closeSegment(peer_id).ok());
+}
+
+TEST_F(XpuParallelBatchSubmitTest, StagingPoolsAndOptInHostBuffersPrepareDma) {
+    auto* xpu_platform = dynamic_cast<XpuPlatform*>(&Platform::getLoader());
+    ASSERT_NE(xpu_platform, nullptr);
+
+    // Probe whether this runtime supports Level Zero host DMA preparation
+    // (true on Intel GPUs, kSkipped on OpenCL CPU fallback).
+    MemoryOptions probe_opts;
+    probe_opts.location = "cpu:0";
+    void* probe_host = nullptr;
+    ASSERT_TRUE(xpu_platform->allocate(&probe_host, 4096, probe_opts).ok());
+    const bool supports_prepare = xpu_platform->prepareHost(probe_host, 4096) ==
+                                  XpuPlatform::HostPrepareStatus::kPrepared;
+    if (supports_prepare) {
+        EXPECT_TRUE(xpu_platform->releaseHost(probe_host, 4096).ok());
+    }
+    EXPECT_TRUE(xpu_platform->free(probe_host, 4096).ok());
+
+    auto make_staged_cfg = [](bool host_register) {
+        auto c = std::make_shared<Config>();
+        c->set("metadata_type", "p2p");
+        c->set("metadata_servers", "");
+        c->set("rpc_server_hostname", "127.0.0.1");
+        c->set("rpc_server_port", "0");
+        c->set("log_level", "warning");
+        c->set("transports/tcp/enable", true);
+        c->set("transports/rdma/enable", false);
+        c->set("transports/shm/enable", false);
+        c->set("transports/io_uring/enable", false);
+        c->set("transports/mpcomm/enable", false);
+        c->set("transports/xpu/enable", true);
+        c->set("transports/xpu/disable_ipc", true);
+        c->set("transports/xpu/host_register", host_register);
+        return c;
+    };
+
+    // 1. Default (`host_register=false`): user DRAM buffers stay unpinned,
+    // while ProxyManager's internal staging pool (`options.internal=true`) is
+    // automatically prepared for DMA on Level Zero.
+    auto eng_a = std::make_unique<TransferEngineImpl>(make_staged_cfg(false));
+    auto eng_b = std::make_unique<TransferEngineImpl>(make_staged_cfg(false));
+    ASSERT_TRUE(eng_a->available());
+    ASSERT_TRUE(eng_b->available());
+
+    void *dev_a = nullptr, *host_b = nullptr;
+    MemoryOptions dev_opts, host_opts;
+    dev_opts.location = "xpu:0";
+    host_opts.location = "cpu:0";
+    ASSERT_TRUE(eng_a->allocateLocalMemory(&dev_a, kLength, dev_opts).ok());
+    ASSERT_TRUE(eng_a->registerLocalMemory({dev_a}, {kLength}, dev_opts).ok());
+    ASSERT_TRUE(eng_b->allocateLocalMemory(&host_b, kLength, host_opts).ok());
+    ASSERT_TRUE(
+        eng_b->registerLocalMemory({host_b}, {kLength}, host_opts).ok());
+    EXPECT_FALSE(
+        TransferEngineImplTestPeer::hasPreparedHost(*eng_b, host_b, kLength));
+
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(eng_a->openSegment(peer_id, eng_b->getSegmentName()).ok());
+    Request staged{};
+    staged.opcode = Request::WRITE;
+    staged.source = dev_a;
+    staged.target_id = peer_id;
+    staged.target_offset = reinterpret_cast<uint64_t>(host_b);
+    staged.length = kLength;
+    auto batch = eng_a->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    ASSERT_TRUE(eng_a->submitTransfer(batch, {staged}).ok());
+    TransferStatus status{};
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    do {
+        ASSERT_TRUE(eng_a->progressBatch(batch, status).ok());
+        if (status.s != PENDING) break;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_EQ(status.s, COMPLETED);
+    EXPECT_TRUE(eng_a->freeBatch(batch).ok());
+    if (supports_prepare) {
+        EXPECT_GE(TransferEngineImplTestPeer::preparedHostCount(*eng_a), 1u);
+    } else {
+        EXPECT_EQ(TransferEngineImplTestPeer::preparedHostCount(*eng_a), 0u);
+    }
+    EXPECT_TRUE(eng_a->unregisterLocalMemory(dev_a, kLength).ok());
+    EXPECT_TRUE(eng_a->freeLocalMemory(dev_a).ok());
+    EXPECT_TRUE(eng_b->unregisterLocalMemory(host_b, kLength).ok());
+    EXPECT_TRUE(eng_b->freeLocalMemory(host_b).ok());
+    eng_a.reset();
+    eng_b.reset();
+
+    // 2. Opt-in (`transports/xpu/host_register=true`): caller DRAM buffers are
+    // prepared on registration for direct local XPU<->DRAM KV offload,
+    // non-identical overlapping sub-ranges fall back cleanly without breaking
+    // the outer import, and balanced unregistration releases DMA tracking.
+    auto opt_in = std::make_unique<TransferEngineImpl>(make_staged_cfg(true));
+    ASSERT_TRUE(opt_in->available());
+    void* pinned_dram = nullptr;
+    ASSERT_TRUE(
+        opt_in->allocateLocalMemory(&pinned_dram, kLength, host_opts).ok());
+    ASSERT_TRUE(
+        opt_in->registerLocalMemory({pinned_dram}, {kLength}, host_opts).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
+                                                          kLength),
+              supports_prepare);
+
+    ASSERT_TRUE(
+        opt_in->registerLocalMemory({pinned_dram}, {kLength / 2}, host_opts)
+            .ok());
+    EXPECT_FALSE(TransferEngineImplTestPeer::hasPreparedHost(
+        *opt_in, pinned_dram, kLength / 2));
+    EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
+                                                          kLength),
+              supports_prepare);
+    EXPECT_TRUE(opt_in->unregisterLocalMemory(pinned_dram, kLength / 2).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::hasPreparedHost(*opt_in, pinned_dram,
+                                                          kLength),
+              supports_prepare);
+
+    if (supports_prepare) {
+        EXPECT_TRUE(opt_in->freeLocalMemory(pinned_dram).IsInvalidArgument());
+    }
+    EXPECT_TRUE(opt_in->unregisterLocalMemory(pinned_dram, kLength).ok());
+    EXPECT_FALSE(TransferEngineImplTestPeer::hasPreparedHost(
+        *opt_in, pinned_dram, kLength));
+    EXPECT_TRUE(opt_in->freeLocalMemory(pinned_dram).ok());
 }
 
 }  // namespace
