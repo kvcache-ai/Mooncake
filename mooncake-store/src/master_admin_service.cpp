@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -23,17 +24,16 @@
 #include <ylt/struct_json/json_writer.h>
 #include <ylt/util/tl/expected.hpp>
 
+#include "admin_service_port.h"
 #include "allocator.h"
 #include "ha_metric_manager.h"
 #include "http_body_limit.h"
 #include "master_metric_manager.h"
-#include "rpc_service.h"
+#include "metrics_reporter.h"
 #include "types.h"
 #include "version.h"
 
 namespace mooncake {
-
-const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
 
@@ -262,12 +262,13 @@ tl::expected<HttpTenantQuotaPolicyRequest, std::string> ParseQuotaPolicyBody(
 
 }  // namespace
 
-MasterAdminServer::MasterAdminServer(uint16_t http_port,
-                                     bool enable_metric_reporting,
+MasterAdminServer::MasterAdminServer(uint16_t http_port, AdminRuntime& runtime,
+                                     const MetricsReporter& reporter,
                                      std::string http_host)
     : http_port_(http_port),
       http_host_(std::move(http_host)),
-      enable_metric_reporting_(enable_metric_reporting),
+      runtime_(runtime),
+      reporter_(reporter),
       http_server_(4, http_port, http_host_) {
     // Copied onto each connection at accept time.
     http_server_.set_max_http_body_size(kMaxHttpBodyBytes);
@@ -290,38 +291,6 @@ bool MasterAdminServer::Start() {
     }
 
     started_.store(true);
-    if (enable_metric_reporting_) {
-        metric_report_timer_ = metric_report_scheduler_.CreateTimer(
-            [this](TimerScheduler::Timer& self) {
-                RefreshStorageMetrics();
-                const auto snapshot = SnapshotState();
-                std::ostringstream log_stream;
-                log_stream << "Master Admin Metrics: role="
-                           << ha::MasterRuntimeRoleToString(snapshot.state)
-                           << ", state="
-                           << ha::MasterRuntimeStateToString(snapshot.state)
-                           << ", service_ready="
-                           << (snapshot.service_available ? "true" : "false")
-                           << ", master={"
-                           << MasterMetricManager::instance()
-                                  .get_summary_string_and_update_snapshot()
-                           << "}"
-                           << ", ha={"
-                           << HAMetricManager::instance().get_summary_string()
-                           << "}";
-                if (snapshot.leader_view.has_value()) {
-                    log_stream
-                        << ", leader=" << snapshot.leader_view->leader_address
-                        << ", view_version="
-                        << snapshot.leader_view->view_version;
-                }
-                LOG(INFO) << log_stream.str();
-                self.Enable(std::chrono::seconds(kMetricReportIntervalSeconds));
-            });
-        metric_report_timer_->Enable();
-        metric_report_scheduler_.Start();
-    }
-
     LOG(INFO) << "Master admin server started on port " << http_server_.port();
     return true;
 }
@@ -330,93 +299,11 @@ void MasterAdminServer::Stop() {
     if (started_.exchange(false)) {
         http_server_.stop();
     }
-    metric_report_scheduler_.Stop();
-    metric_report_timer_.reset();
-    std::function<ha::MasterRuntimeState()> prev_provider;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = {};
-    }
-}
-
-void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
-    std::function<ha::MasterRuntimeState()> prev_provider;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = {};
-        state_ = state;
-    }
-}
-
-void MasterAdminServer::SetRuntimeStateProvider(
-    std::function<ha::MasterRuntimeState()> provider) {
-    std::function<ha::MasterRuntimeState()> prev_provider;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        prev_provider = std::move(runtime_state_provider_);
-        runtime_state_provider_ = std::move(provider);
-    }
-}
-
-void MasterAdminServer::SetObservedLeader(
-    const std::optional<ha::MasterView>& leader_view) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    leader_view_ = leader_view;
-}
-
-void MasterAdminServer::SetServiceDelegate(
-    std::shared_ptr<WrappedMasterService> service) {
-    std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    bool clear_storage_metrics = false;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        service_ = std::move(service);
-        if (!service_) {
-            service_available_ = false;
-        }
-        clear_storage_metrics = !service_available_;
-    }
-    if (clear_storage_metrics) {
-        MasterMetricManager::instance().project_storage_usage({});
-    }
-}
-
-void MasterAdminServer::SetServiceAvailable(bool available) {
-    std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    bool service_available = false;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        service_available_ = available && service_ != nullptr;
-        service_available = service_available_;
-    }
-    if (!service_available) {
-        MasterMetricManager::instance().project_storage_usage({});
-    }
-}
-
-MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
-    RuntimeSnapshot snapshot;
-    std::function<ha::MasterRuntimeState()> state_provider;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        snapshot = RuntimeSnapshot{
-            .state = state_,
-            .leader_view = leader_view_,
-            .service = service_,
-            .service_available = service_available_,
-        };
-        state_provider = runtime_state_provider_;
-    }
-    if (state_provider) {
-        snapshot.state = state_provider();
-    }
-    return snapshot;
+    runtime_.SetRuntimeStateProvider({});
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
-    RefreshStorageMetrics();
+    reporter_.RefreshOnce();
     std::string metrics = AppendMetricSections(
         MasterMetricManager::instance().serialize_metrics(),
         HAMetricManager::instance().serialize_metrics());
@@ -428,7 +315,7 @@ std::string MasterAdminServer::BuildMetricsText() const {
 }
 
 std::string MasterAdminServer::BuildTenantQuotaMetricsText() const {
-    auto service = GetActiveService();
+    auto service = runtime_.GetActiveService();
     if (!service) {
         return "";
     }
@@ -501,22 +388,6 @@ std::string MasterAdminServer::BuildTenantQuotaMetricsText() const {
     return tenant_metrics.str();
 }
 
-std::string MasterAdminServer::BuildMetricsSummaryText() const {
-    RefreshStorageMetrics();
-    const auto snapshot = SnapshotState();
-    std::ostringstream oss;
-    oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
-        << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
-        << ", service_ready=" << (snapshot.service_available ? "true" : "false")
-        << ", master={" << MasterMetricManager::instance().get_summary_string()
-        << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
-    if (snapshot.leader_view.has_value()) {
-        oss << ", leader=" << snapshot.leader_view->leader_address
-            << ", view_version=" << snapshot.leader_view->view_version;
-    }
-    return oss.str();
-}
-
 struct HttpHealthResponse {
     std::string status;
     std::string role;
@@ -530,7 +401,7 @@ YLT_REFL(HttpHealthResponse, status, role, ha_state, service_ready,
 
 void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
                                      coro_http::coro_http_response& resp) {
-    const auto snapshot = SnapshotState();
+    const auto snapshot = runtime_.SnapshotState();
     HttpHealthResponse payload;
     payload.status = "ok";
     payload.role = ha::MasterRuntimeRoleToString(snapshot.state);
@@ -566,7 +437,7 @@ YLT_REFL(HttpLeaderResponse, present, leader_address, view_version);
 
 void MasterAdminServer::HandleLeader(coro_http::coro_http_request&,
                                      coro_http::coro_http_response& resp) {
-    const auto snapshot = SnapshotState();
+    const auto snapshot = runtime_.SnapshotState();
     HttpLeaderResponse payload;
     payload.present = snapshot.leader_view.has_value();
     if (snapshot.leader_view.has_value()) {
@@ -576,28 +447,10 @@ void MasterAdminServer::HandleLeader(coro_http::coro_http_request&,
     WriteJsonResponse(resp, coro_http::status_type::ok, payload);
 }
 
-std::shared_ptr<WrappedMasterService> MasterAdminServer::GetActiveService()
-    const {
-    const auto snapshot = SnapshotState();
-    if (!snapshot.service_available) {
-        return nullptr;
-    }
-    return snapshot.service;
-}
-
-void MasterAdminServer::RefreshStorageMetrics() const {
-    std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    const auto runtime = SnapshotState();
-    const auto storage = runtime.service_available && runtime.service
-                             ? runtime.service->GetStorageUsageSnapshot()
-                             : TieredStorageUsageSnapshot{};
-    MasterMetricManager::instance().project_storage_usage(storage);
-}
-
 template <typename Handler>
 void MasterAdminServer::WithActiveService(coro_http::coro_http_response& resp,
                                           Handler&& handler) const {
-    auto service = GetActiveService();
+    auto service = runtime_.GetActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "service plane is not active");
         return;
@@ -615,12 +468,12 @@ void MasterAdminServer::HandleMetricsSummary(
     coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
     resp.add_header("Content-Type", "text/plain; version=0.0.4");
     resp.set_status_and_content(coro_http::status_type::ok,
-                                BuildMetricsSummaryText());
+                                reporter_.BuildSummaryText());
 }
 
 void MasterAdminServer::HandleRole(coro_http::coro_http_request&,
                                    coro_http::coro_http_response& resp) {
-    const auto snapshot = SnapshotState();
+    const auto snapshot = runtime_.SnapshotState();
     resp.add_header("Content-Type", "text/plain; charset=utf-8");
     resp.set_status_and_content(coro_http::status_type::ok,
                                 ha::MasterRuntimeRoleToString(snapshot.state));
@@ -628,35 +481,21 @@ void MasterAdminServer::HandleRole(coro_http::coro_http_request&,
 
 void MasterAdminServer::HandleHaStatus(coro_http::coro_http_request&,
                                        coro_http::coro_http_response& resp) {
-    const auto snapshot = SnapshotState();
+    const auto snapshot = runtime_.SnapshotState();
     resp.add_header("Content-Type", "text/plain; charset=utf-8");
     resp.set_status_and_content(coro_http::status_type::ok,
                                 ha::MasterRuntimeStateToString(snapshot.state));
 }
 
-struct HttpKvEventsStatusResponse {
-    bool enabled{false};
-    uint64_t published_batches{0};
-    uint64_t published_events{0};
-    uint64_t dropped_events{0};
-    uint64_t skipped_keyless_events{0};
-};
-YLT_REFL(HttpKvEventsStatusResponse, enabled, published_batches,
-         published_events, dropped_events, skipped_keyless_events);
+YLT_REFL(AdminKvEventStatus, enabled, published_batches, published_events,
+         dropped_events, skipped_keyless_events);
 
 void MasterAdminServer::HandleKvEventsStatus(
     coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
-    WithActiveService(
-        resp, [&](const std::shared_ptr<WrappedMasterService>& service) {
-            const auto stats = service->GetKvEventStats();
-            HttpKvEventsStatusResponse payload;
-            payload.enabled = service->KvEventsEnabled();
-            payload.published_batches = stats.published_batches;
-            payload.published_events = stats.published_events;
-            payload.dropped_events = stats.dropped_events;
-            payload.skipped_keyless_events = stats.skipped_keyless_events;
-            WriteJsonResponse(resp, coro_http::status_type::ok, payload);
-        });
+    WithActiveService(resp, [&](const auto& service) {
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          service->GetKvEventStatus());
+    });
 }
 
 void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
@@ -881,7 +720,7 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
         co_return;
     }
     const int shard_count = body["shard_count"].asInt();
-    auto service = GetActiveService();
+    auto service = runtime_.GetActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "Master service is not available");
         co_return;
@@ -1515,7 +1354,7 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
     }
 
     WithActiveService(resp, [&](auto service) {
-        // Empty tenant_id => clear all tenants; pass "" so WrappedMasterService
+        // Empty tenant_id => clear all tenants; pass "" so AdminServicePort
         // dispatches to the global (broadcast) RemoveAll, not the "default"
         // tenant-scoped one.
         long count = service->RemoveAll(force, tenant_id);

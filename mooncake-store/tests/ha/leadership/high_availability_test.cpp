@@ -60,6 +60,8 @@ DEFINE_bool(ha_supervisor_child, false,
 DEFINE_int32(ha_supervisor_rpc_port, 0, "Child supervisor RPC port");
 DEFINE_int32(ha_supervisor_admin_port, 0, "Child supervisor admin port");
 DEFINE_string(ha_supervisor_cluster_id, "", "Child supervisor cluster ID");
+DEFINE_bool(ha_supervisor_enable_metrics, false,
+            "Enable periodic metrics reporting in the child supervisor");
 DEFINE_bool(ha_supervisor_enable_oplog, false,
             "Child supervisor enables the batch OpLog");
 DEFINE_string(
@@ -264,7 +266,7 @@ class SupervisorChildProcess {
         return true;
     }
 
-    bool Start() {
+    bool Start(bool enable_metrics = false) {
         // The parent may run client threads, so build everything the child
         // needs before fork(); between fork and exec the child only calls
         // dup2, execv and _exit.
@@ -284,6 +286,9 @@ class SupervisorChildProcess {
             "--ha_supervisor_leader_lease_ttl_sec=" +
                 std::to_string(leader_lease_ttl_sec_),
         };
+        if (enable_metrics) {
+            args.push_back("--ha_supervisor_enable_metrics=true");
+        }
         if (!shutdown_file_.empty()) {
             args.push_back("--ha_supervisor_shutdown_file=" + shutdown_file_);
         }
@@ -438,7 +443,7 @@ TEST_F(HighAvailabilityTest,
 int RunSupervisorChild() {
     MasterServiceSupervisorConfig config;
     config.metrics = MetricsBootstrapConfig{
-        .enabled = false,
+        .enabled = FLAGS_ha_supervisor_enable_metrics,
         .port = static_cast<uint32_t>(FLAGS_ha_supervisor_admin_port),
         .host = "127.0.0.1",
     };
@@ -842,10 +847,10 @@ std::string ReadTextFile(const std::string& path) {
 }
 
 bool WaitForLogLine(const std::string& path, const std::string& needle,
-                    std::chrono::milliseconds timeout) {
+                    std::chrono::milliseconds timeout, size_t offset = 0) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (ReadTextFile(path).find(needle) != std::string::npos) {
+        if (ReadTextFile(path).find(needle, offset) != std::string::npos) {
             return true;
         }
         std::this_thread::sleep_for(20ms);
@@ -1541,6 +1546,40 @@ TEST_F(HighAvailabilityTest, ServingLeaderSigtermDrainsAndReleasesLease) {
     EXPECT_TRUE(LogContains(log, kReleasedLine)) << log;
     ExpectBefore(log, kReleasingLine, kReleasedLine);
     EXPECT_FALSE(LogContains(log, "no release attempted")) << log;
+}
+
+TEST_F(HighAvailabilityTest,
+       PeriodicReportsSurviveLeadershipLossAndReelection) {
+    if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
+        GTEST_SKIP() << *skip_reason;
+    }
+
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    const auto cluster_id = ClusterIdFor("reporter-reelection");
+    const auto key = MasterViewKey(cluster_id);
+    const auto log_path = TempPath("reporter-reelection", ".log");
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
+                                 /*enable_oplog=*/false, log_path);
+    ASSERT_TRUE(child.Start(/*enable_metrics=*/true));
+    const auto lease = WaitForWarmingLeaseId(child, key, 20s);
+    ASSERT_TRUE(lease.has_value());
+    ASSERT_TRUE(WaitForServing(child, ports[0].admin, 20s));
+    const std::string report =
+        "Master Admin Metrics: role=leader, state=serving, service_ready=true";
+    ASSERT_TRUE(WaitForLogLine(log_path, report, 20s));
+
+    ASSERT_EQ(EtcdHelper::RevokeLease(*lease), ErrorCode::OK);
+    ASSERT_TRUE(WaitForLogLine(log_path, "Release leadership:", 20s));
+    // Only a fresh periodic tick can satisfy this check in the second term.
+    const auto offset = ReadTextFile(log_path).size();
+    ASSERT_TRUE(WaitForServing(child, ports[0].admin, 20s));
+    ASSERT_TRUE(WaitForLogLine(log_path, report, 20s, offset));
+
+    ASSERT_TRUE(child.Signal(SIGTERM));
+    ExpectExitedWith(child.WaitForExit(10s), 0);
+    EXPECT_FALSE(ReadEtcdKey(key).has_value());
+    EXPECT_TRUE(LogContains(ReadTextFile(log_path), kReleasedLine));
 }
 
 TEST_F(HighAvailabilityTest, StandbySigtermLeavesLeaderUntouched) {

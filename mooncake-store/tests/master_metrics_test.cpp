@@ -13,6 +13,7 @@
 
 #include "common/network.h"
 #include "master_admin_service.h"
+#include "metrics_reporter.h"
 #include "master_service.h"
 #include "segment/status.h"
 #include "segment/usage.h"
@@ -26,6 +27,8 @@ namespace mooncake::test {
 
 class MasterMetricsTest : public ::testing::Test {
    protected:
+    AdminRuntime runtime_;
+    MetricsReporter reporter_{runtime_};
     struct HttpResponse {
         int http_status;
         std::string body;
@@ -38,7 +41,11 @@ class MasterMetricsTest : public ::testing::Test {
 
     std::vector<Replica::Descriptor> replica_list;
 
-    void TearDown() override { google::ShutdownGoogleLogging(); }
+    void TearDown() override {
+        reporter_.Stop();
+        runtime_.SetServiceDelegate(nullptr);
+        google::ShutdownGoogleLogging();
+    }
 
     HttpResponse FetchUrl(int port, const std::string& path) {
         coro_http::coro_http_client client;
@@ -489,11 +496,11 @@ TEST_F(MasterMetricsTest, AdminServerExposesStandbyStateWithoutService) {
     ASSERT_EQ(metrics.get_allocated_mem_size(), 4096);
 
     const int http_port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
-    admin_server.SetRuntimeState(ha::MasterRuntimeState::kStandby);
-    admin_server.SetObservedLeader(ha::MasterView{
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetObservedLeader(ha::MasterView{
         .leader_address = "127.0.0.1:19000",
         .view_version = 7,
     });
@@ -615,12 +622,13 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
                     .has_value());
 
     const int http_port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
-    admin_server.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin_server.SetServiceDelegate(service);
-    admin_server.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto& metrics = MasterMetricManager::instance();
     metrics.reset_allocated_mem_size();
@@ -646,7 +654,7 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     // Losing service availability must clear the old leader projection even
     // while the delegate remains installed. A concurrent refresh is
     // serialized with this transition and cannot restore stale values.
-    admin_server.SetServiceAvailable(false);
+    runtime_.SetServiceAvailable(false);
     EXPECT_EQ(metrics.get_allocated_mem_size(), 0);
     EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
     {
@@ -665,7 +673,7 @@ TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
               std::string::npos);
     EXPECT_EQ(metrics_resp.body.find("segment=\"" + segment.name + "\""),
               std::string::npos);
-    admin_server.SetServiceAvailable(true);
+    runtime_.SetServiceAvailable(true);
     metrics_resp = FetchUrl(http_port, "/metrics");
     EXPECT_EQ(metrics_resp.http_status, 200);
     EXPECT_EQ(metrics.get_allocated_mem_size(), kAllocationSize);
@@ -942,6 +950,22 @@ TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
     ASSERT_EQ(metrics.get_put_start_alloc_failures(),
               allocation_failures_before + 1);
     ASSERT_EQ(metrics.get_put_start_failures(), put_start_failures_before + 1);
+}
+
+TEST_F(MasterMetricsTest, AdminSummaryPreservesPeriodicRateWindow) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.get_summary_string_and_update_snapshot();
+    metrics.inc_put_start_requests(4);
+
+    const auto first = reporter_.BuildSummaryText();
+    const auto second = reporter_.BuildSummaryText();
+    const auto periodic = metrics.get_summary_string_and_update_snapshot();
+    for (const auto* summary : {&first, &second, &periodic}) {
+        EXPECT_NE(summary->find("PutStart="), std::string::npos);
+        EXPECT_EQ(summary->find("PutStart=0.00/0.00"), std::string::npos);
+    }
+    EXPECT_NE(reporter_.BuildSummaryText().find("PutStart=0.00/0.00"),
+              std::string::npos);
 }
 
 TEST_F(MasterMetricsTest, SummaryUsesWindowRatesAndCumulativeEviction) {
@@ -1364,8 +1388,8 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             "# TYPE master_put_start_object_already_exists_total counter"),
         std::string::npos);
     const int port = getFreeTcpPort();
-    MasterAdminServer admin_server(static_cast<uint16_t>(port),
-                                   /*enable_metric_reporting=*/false);
+    MasterAdminServer admin_server(static_cast<uint16_t>(port), runtime_,
+                                   reporter_);
     ASSERT_TRUE(admin_server.Start());
     const auto response = FetchUrl(port, "/metrics");
     EXPECT_EQ(response.http_status, 200);

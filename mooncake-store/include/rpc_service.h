@@ -11,6 +11,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "master_service.h"
+#include "master_admin_adapter.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "master_config.h"
@@ -55,6 +56,12 @@ class WrappedMasterService {
                          const std::string& http_metadata_remote_url = "");
 
     ~WrappedMasterService();
+
+    static std::shared_ptr<AdminServicePort> MakeAdminServicePort(
+        const std::shared_ptr<WrappedMasterService>& owner) {
+        if (!owner) return {};
+        return {owner, &owner->admin_adapter_};
+    }
 
     tl::expected<bool, ErrorCode> ExistKey(
         const std::string& key, const std::string& tenant_id = "default");
@@ -490,6 +497,7 @@ class WrappedMasterService {
 
    private:
     MasterService master_service_;
+    MasterAdminAdapter admin_adapter_{master_service_};
 };
 
 class RpcWorkerPool;
