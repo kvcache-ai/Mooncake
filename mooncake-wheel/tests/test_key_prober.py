@@ -1,6 +1,7 @@
 """CPU/TCP checks of KeyProber against a real Master.
 
-Set MASTER_SERVER to an isolated Master address.
+Set MASTER_SERVER to an isolated Master address, or REAL_CLIENT_ADDRESS
+to run through the client daemon.
 """
 
 import ctypes
@@ -13,6 +14,9 @@ from mooncake.store import KeyProber, MooncakeDistributedStore
 
 
 def _setup(store):
+    daemon = os.getenv("REAL_CLIENT_ADDRESS")
+    if daemon:
+        return store.setup_dummy(16 << 20, 16 << 20, daemon)
     return store.setup(
         "127.0.0.1:0",
         "P2PHANDSHAKE",
@@ -76,6 +80,17 @@ class TestKeyProber(unittest.TestCase):
         self.assertEqual(self._codes(got), [expected, []])
         with self.assertRaises(ValueError):
             self.prober.probe(self.blob, indices, "AllHits")
+
+    def test_touch_across_groups(self):
+        indices = [[3, 0, 3], [4, 5]]
+        got = self.prober.probe(
+            self.blob, indices=indices, policy="touch", candidate_size=3
+        )
+        self.assertEqual(self._codes(got), [[1, 0, 1, 1, 1, 0], [1, 1, 0, 0]])
+        self.assertEqual(self.store.remove(self._key(0, 0, 3), False), 0)
+        self.assertEqual(self.store.remove(self._key(1, 1, 4), False), 0)
+        with self.assertRaises(ValueError):
+            self.prober.probe(self.blob, indices, policy="Touch")
 
     def test_index_forms(self):
         expected = [self.store.batch_is_exist(self._keys(g, range(6))) for g in (0, 1)]

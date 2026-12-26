@@ -10,6 +10,17 @@ namespace mooncake::test {
 class BatchProbePolicyTest : public MasterServiceTest {
    protected:
     static constexpr GrantLeasePolicy kLastPair{ProbeLeaseMode::LastHitOnly, 2};
+    static constexpr GrantLeasePolicy kTouch{ProbeLeaseMode::Touch, 0};
+
+    void SetDeadline(MasterService& service, const std::string& key,
+                     std::chrono::system_clock::time_point deadline) {
+        auto hold = MasterServiceTestPeer::WriteObject(
+            service, {TenantId::Default(), key});
+        ASSERT_TRUE(hold);
+        auto& metadata = hold->metadata();
+        SpinLocker locker(&metadata.lock);
+        metadata.lease_->SetDeadline(deadline);
+    }
 
     std::chrono::system_clock::time_point Deadline(MasterService& service,
                                                    const std::string& key) {
@@ -58,6 +69,210 @@ TEST_F(BatchProbePolicyTest, NonePreservesReadAndSoftPinDeadlines) {
     ExpectResults(service.BatchProbeKey({}, {"key"}, TenantId::Default()),
                   {true});
     EXPECT_EQ(Deadline(service, "key"), leased);
+}
+
+TEST_F(BatchProbePolicyTest, TouchRefreshesOnlyReadableHitsAndPreservesLeases) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
+    const auto ctx = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.soft_pin_action = SoftPinAction::ENABLE;
+    PutCompletedObject(service, ctx.client_id, "hit", config);
+    PutCompletedObject(service, ctx.client_id, "leased", config);
+    ASSERT_TRUE(
+        service.PutStart(ctx.client_id, "writing", tenant, 1024, config));
+    const auto writing = Deadline(service, "writing");
+    const auto soft_pin = GetSoftPinDeadline(service, "hit");
+    ASSERT_TRUE(soft_pin);
+    ExpectResults(service.BatchExistKey({"leased"}, tenant), {true});
+    const auto leased = Deadline(service, "leased");
+
+    const auto before = std::chrono::system_clock::now();
+    SetDeadline(service, "hit", before - std::chrono::seconds(2));
+    ExpectResults(
+        service.BatchProbeKey(
+            kTouch, {"hit", "missing", "writing", "leased", "hit"}, tenant),
+        {true, false, false, true, true});
+    const auto after = std::chrono::system_clock::now();
+    EXPECT_GE(Deadline(service, "hit"), before);
+    EXPECT_LE(Deadline(service, "hit"), after);
+    EXPECT_EQ(GetSoftPinDeadline(service, "hit"), soft_pin);
+    EXPECT_EQ(Deadline(service, "writing"), writing);
+    EXPECT_EQ(Deadline(service, "leased"), leased);
+    EXPECT_GT(leased, after);
+    auto removed = service.Remove("leased", tenant);
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error(), ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_TRUE(service.BatchProbeKey(kTouch, {}, tenant).empty());
+}
+
+// A local prefix hit should survive a one-key eviction, but only a real
+// read lease should prevent reclaiming the last key under further pressure.
+TEST_F(BatchProbePolicyTest, LocalPrefixHitChangesEvictionOrderWithoutPinning) {
+    const auto tenant = TenantId::Default();
+    for (const auto policy :
+         {GrantLeasePolicy{}, kTouch,
+          GrantLeasePolicy{ProbeLeaseMode::LastHitOnly, 1}}) {
+        SCOPED_TRACE(static_cast<int>(policy.lease_mode));
+        MasterService service(MasterServiceConfig::builder()
+                                  .set_default_kv_lease_ttl(60000)
+                                  .build());
+        MasterServiceTestPeer peer(service);
+        peer.StopEvictionThreadForTesting();
+        const auto ctx = PrepareSimpleSegment(service);
+        const auto now = std::chrono::system_clock::now();
+        for (const auto& key : {"k_old", "k_newer"}) {
+            PutCompletedObject(service, ctx.client_id, key, {.replica_num = 1});
+        }
+        // File the keys in distinct expired buckets without waiting.
+        SetDeadline(service, "k_old", now - std::chrono::seconds(2));
+        SetDeadline(service, "k_newer", now - std::chrono::seconds(1));
+        ExpectResults(service.BatchProbeKey(policy, {"k_old"}, tenant), {true});
+        peer.RunBatchEvictForTesting(0.5, 0.5);
+        const bool refreshed = policy.lease_mode != ProbeLeaseMode::None;
+        ExpectResults(service.BatchProbeKey({}, {"k_old", "k_newer"}, tenant),
+                      {refreshed, !refreshed});
+        peer.RunBatchEvictForTesting(1.0, 1.0);
+        ExpectResults(
+            service.BatchProbeKey({}, {"k_old", "k_newer"}, tenant),
+            {policy.lease_mode == ProbeLeaseMode::LastHitOnly, false});
+    }
+}
+
+TEST_F(BatchProbePolicyTest, FullyTouchedPoolCanImmediatelyReclaimMemory) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_memory_allocator(BufferAllocatorType::OFFSET)
+                              .set_default_kv_lease_ttl(60000)
+                              .build());
+    MasterServiceTestPeer peer(service);
+    peer.StopEvictionThreadForTesting();
+    constexpr size_t size = 1024 * 1024;
+    const auto tenant = TenantId::Default();
+    const auto ctx =
+        PrepareSimpleSegment(service, "pool", kDefaultSegmentBase, 4 * size);
+    const std::vector<std::string> keys = {"a", "b", "c", "d"};
+    const auto expired =
+        std::chrono::system_clock::now() - std::chrono::seconds(1);
+    for (const auto& key : keys) {
+        PutCompletedObject(service, ctx.client_id, key, {.replica_num = 1},
+                           size);
+        SetDeadline(service, key, expired);
+    }
+    // PutStart signals pressure to the eviction worker. Drive its round
+    // synchronously so no lease expiry or worker scheduling is required.
+    auto full = service.PutStart(ctx.client_id, "new", tenant, size,
+                                 {.replica_num = 1});
+    ASSERT_FALSE(full);
+    ASSERT_EQ(full.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ExpectResults(service.BatchProbeKey(kTouch, keys, tenant),
+                  {true, true, true, true});
+    const auto touched = Deadline(service, keys.front());
+    EXPECT_GT(touched, expired);
+    EXPECT_LE(touched, std::chrono::system_clock::now());
+    for (const auto& key : keys) {
+        EXPECT_EQ(Deadline(service, key), touched);
+    }
+    peer.RunBatchEvictForTesting(0.25, 0.25);
+    PutCompletedObject(service, ctx.client_id, "new", {.replica_num = 1}, size);
+
+    auto remaining = service.GetAllKeys(tenant);
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->size(), 4u);
+    ExpectResults(service.BatchProbeKey(kTouch, *remaining, tenant),
+                  {true, true, true, true});
+    ASSERT_TRUE(service.Remove(remaining->back(), tenant));
+    remaining->pop_back();
+    auto cleared = service.BatchReplicaClear(*remaining, ctx.client_id, "");
+    ASSERT_TRUE(cleared);
+    EXPECT_EQ(*cleared, *remaining);
+}
+
+TEST_F(BatchProbePolicyTest,
+       TouchRefreshesSharedLeaseAndGroupRemainsEvictable) {
+    MasterService service;
+    MasterServiceTestPeer peer(service);
+    peer.StopEvictionThreadForTesting();
+    const auto ctx = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.group_ids = std::vector<std::string>{"prefix"};
+    for (const auto& key : {"rank0", "rank1"}) {
+        PutCompletedObject(service, ctx.client_id, key, config);
+    }
+    PutCompletedObject(service, ctx.client_id, "cold", {.replica_num = 1});
+    const auto before = std::chrono::system_clock::now();
+    SetDeadline(service, "rank0", before - std::chrono::seconds(2));
+    SetDeadline(service, "cold", before - std::chrono::seconds(1));
+    ExpectResults(service.BatchProbeKey(kTouch, {"rank0"}, tenant), {true});
+    const auto touched = Deadline(service, "rank0");
+    EXPECT_GE(touched, before);
+    EXPECT_EQ(Deadline(service, "rank1"), touched);
+    auto lease = GetGroupLeaseForTest(service, "prefix");
+    ASSERT_TRUE(lease);
+    EXPECT_TRUE(lease->IsExpired(touched));
+    peer.RunBatchEvictForTesting(0.25, 0.25);
+    ExpectResults(service.BatchProbeKey({}, {"rank0", "rank1", "cold"}, tenant),
+                  {true, true, false});
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    ExpectResults(service.BatchProbeKey({}, {"rank0", "rank1"}, tenant),
+                  {false, false});
+}
+
+TEST_F(BatchProbePolicyTest, TouchDoesNotBlockOffloadOnEvict) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
+    config.memory_allocator = BufferAllocatorType::OFFSET;
+    config.default_kv_lease_ttl = 60000;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.StopEvictionThreadForTesting();
+    constexpr size_t size = 1024 * 1024;
+    const auto ctx =
+        PrepareSimpleSegment(service, "pool", kDefaultSegmentBase, size);
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    PutCompletedObject(service, ctx.client_id, "hot", {.replica_num = 1}, size);
+    ExpectResults(service.BatchProbeKey(kTouch, {"hot"}, TenantId::Default()),
+                  {true});
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    auto tasks = service.OffloadObjectHeartbeat(ctx.client_id, true);
+    ASSERT_TRUE(tasks);
+    ASSERT_EQ(tasks->size(), 1u);
+    EXPECT_EQ(tasks->front().key, "hot");
+}
+
+TEST_F(BatchProbePolicyTest, TouchDoesNotPromoteDiskOnlyHit) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.promotion_on_hit = true;
+    config.promotion_admission_threshold = 1;
+    MasterService service(config);
+    const auto ctx = PrepareSimpleSegment(service);
+    const auto tenant = TenantId::Default();
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+    OffloadTaskItem task{
+        .tenant_id = tenant.value(), .key = "cold", .size = 1024};
+    StorageObjectMetadata disk;
+    disk.data_size = task.size;
+    disk.transport_endpoint = "test_segment";
+    ASSERT_TRUE(service.NotifyOffloadSuccess(ctx.client_id, {task}, {disk}));
+
+    ExpectResults(service.BatchProbeKey(kTouch, {"cold"}, tenant), {true});
+    auto pending = service.PromotionObjectHeartbeat(ctx.client_id);
+    ASSERT_TRUE(pending);
+    EXPECT_TRUE(pending->empty());
+
+    // A normal read of the same disk-only object should trigger promotion.
+    auto read = service.GetReplicaList("cold", tenant);
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->replicas.size(), 1u);
+    EXPECT_TRUE(read->replicas.front().is_local_disk_replica());
+    pending = service.PromotionObjectHeartbeat(ctx.client_id);
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(pending->size(), 1u);
 }
 
 TEST_F(BatchProbePolicyTest, SelectsLastCompleteSparseCandidate) {
@@ -130,6 +345,8 @@ TEST_F(BatchProbePolicyTest, IncompleteAndUnreadableCandidatesAreNotLeased) {
                     .has_value());
     ExpectResults(service.BatchProbeKey(kLastPair, keys, TenantId::Default()),
                   {false, false});
+    ExpectResults(service.BatchProbeKey(kTouch, keys, TenantId::Default()),
+                  {false, false});
 }
 
 TEST_F(BatchProbePolicyTest, ValidationDoesNotLeaseAndEmptyInputIsEmpty) {
@@ -142,7 +359,9 @@ TEST_F(BatchProbePolicyTest, ValidationDoesNotLeaseAndEmptyInputIsEmpty) {
                                        {ProbeLeaseMode::LastHitOnly, 3},
                                        {ProbeLeaseMode::LastHitOnly,
                                         std::numeric_limits<uint64_t>::max()},
-                                       {static_cast<ProbeLeaseMode>(99), 1}}) {
+                                       {static_cast<ProbeLeaseMode>(3), 1},
+                                       {static_cast<ProbeLeaseMode>(99), 1},
+                                       {static_cast<ProbeLeaseMode>(255), 1}}) {
         auto result =
             service.BatchProbeKey(policy, {"key", "key"}, TenantId::Default());
         ASSERT_EQ(result.size(), 2u);
@@ -205,8 +424,14 @@ TEST_F(BatchProbePolicyTest, PreservesExistingSharedGroupLease) {
         service.BatchProbeKey({ProbeLeaseMode::LastHitOnly, 1},
                               {"old", "selected"}, TenantId::Default()),
         {true, true});
-    EXPECT_GT(Deadline(service, "old"), before);
-    EXPECT_EQ(Deadline(service, "old"), Deadline(service, "selected"));
+    const auto leased = Deadline(service, "selected");
+    ASSERT_GT(leased, std::chrono::system_clock::now());
+    EXPECT_EQ(Deadline(service, "old"), leased);
+
+    ExpectResults(service.BatchProbeKey(kTouch, {"old"}, TenantId::Default()),
+                  {true});
+    EXPECT_EQ(Deadline(service, "old"), leased);
+    EXPECT_EQ(Deadline(service, "selected"), leased);
 }
 
 TEST_F(BatchProbePolicyTest, TenantIsolationAndErrorsThroughWrapper) {
