@@ -28,7 +28,32 @@ TEST(UtilsTest, StringToByteSize) {
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed.value(), 0);
 
+    parsed = try_string_to_byte_size("infinite");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed.value(), std::numeric_limits<uint64_t>::max());
+
+    // IEC suffixes (case-insensitive, optional whitespace)
+    EXPECT_EQ(try_string_to_byte_size("64KiB"), 64ULL * 1024);
+    EXPECT_EQ(try_string_to_byte_size("256MiB"), 256ULL * 1024 * 1024);
+    EXPECT_EQ(try_string_to_byte_size("8GiB"), 8ULL * 1024 * 1024 * 1024);
+    EXPECT_EQ(try_string_to_byte_size("2 TiB"),
+              2ULL * 1024 * 1024 * 1024 * 1024);
+    EXPECT_EQ(try_string_to_byte_size("1.5 gib"),
+              static_cast<uint64_t>(1.5 * 1024 * 1024 * 1024));
+
+    // Invalid, empty, negative, non-finite, and overflowing values
+    EXPECT_FALSE(try_string_to_byte_size("").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("   ").has_value());
     EXPECT_FALSE(try_string_to_byte_size("-5").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("-0").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("-0MB").has_value());
     EXPECT_FALSE(try_string_to_byte_size("16XB").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("16Ki").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("16MiB extra").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("8 gbs").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("inf").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("-inf").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("nan").has_value());
+    EXPECT_FALSE(try_string_to_byte_size("1e300GB").has_value());
     EXPECT_EQ(string_to_byte_size("-5"), 0);
 }

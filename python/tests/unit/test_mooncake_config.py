@@ -369,9 +369,18 @@ class TestParseSegmentSize(unittest.TestCase):
         self.assertEqual(_parse_segment_size("1.5"), 1)
         self.assertEqual(_parse_segment_size("1e9"), 1000000000)
 
+    def test_iec_suffixes(self):
+        self.assertEqual(_parse_segment_size("64KiB"), 64 * 1024)
+        self.assertEqual(_parse_segment_size("256MiB"), 256 * 1024**2)
+        self.assertEqual(_parse_segment_size("8GiB"), 8 * 1024**3)
+        self.assertEqual(_parse_segment_size("2TiB"), 2 * 1024**4)
+        self.assertEqual(_parse_segment_size("1.5 gib"), int(1.5 * 1024**3))
+
     def test_invalid_string_raises(self):
         with self.assertRaises(ValueError):
             _parse_segment_size("abc")
+        with self.assertRaises(ValueError):
+            _parse_segment_size("8 gbs")
 
     def test_whitespace_handling(self):
         self.assertEqual(_parse_segment_size("  3 gb  "), 3 * 1024**3)
