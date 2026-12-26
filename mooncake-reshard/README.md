@@ -611,6 +611,27 @@ suffix. `GatherPageReader` understands the serialized page format. The Store
 mechanism in `mooncake-store/include/gather_read.h` operates below the range API
 and can optimize the physical transfer independently.
 
+Gather reads are serial by default. To allow up to two concurrent batches
+for a reader, pass `max_inflight_batches=2` when constructing it. The value
+must be a positive integer.
+
+```python
+reader = GatherPageReader(store, binding, scratch, max_inflight_batches=2)
+```
+
+Parallel reads require distinct keys, at least
+32 pages and a previous read on the same binding averaging at least 64 ranges
+per completed page. Each worker needs at least 8 pages and 4 KiB of the
+existing registered scratch. Workers use independent snapshots and share
+the bounded plan and manifest caches. The operation and byte budgets apply
+to each Store call. Use a backend that supports concurrent snapshot reads
+into separate regions of a registered buffer.
+
+Only consume the confirmed prefix. A later worker may have written to slots
+after the first incomplete page. The synchronous call drains submitted work
+before returning. Call `reader.close()` before unregistering buffers to
+release the worker pool.
+
 ### Migration from PR #4762
 
 This is a breaking change for the Store-specific exports from

@@ -669,7 +669,7 @@ fn physical_nof_watermark_uses_provider_capacity_and_existing_gc() {
             mooncake_store_core::ColdBackingState::Materialized
         );
     }
-    assert!(client.storage_owner.hot_replicas.eviction_budget() > 0);
+    assert!(client.storage_owner.hot_replicas.candidate_budget() > 0);
     let health = client
         .storage_owner
         .cold_tier_devices
@@ -1750,7 +1750,7 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
 
     let updated_payload = b"provider-owned-object-v2";
     let updated_route = client
-        .put("object-nof-key", updated_payload)
+        .put_object_with_mode(&ObjectRef::new("object-nof-key"), updated_payload, None, false)
         .expect("object NoF overwrite should succeed");
     assert!(
         updated_route.version > route.version,
@@ -1811,4 +1811,360 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
         .expect("object NoF delete retry should succeed");
     assert!(wait_for_nof_reclaims(&client, || provider.objects.lock().is_empty()));
     assert!(provider.objects.lock().is_empty());
+}
+
+#[test]
+fn nof_only_data_visible_and_hard_pin_reuses_nof_route_with_active_readable_filter() {
+    struct ReadableFilterGuard(String);
+    impl Drop for ReadableFilterGuard {
+        fn drop(&mut self) {
+            mooncake_store_route::update_readable_filter(&self.0, None);
+        }
+    }
+
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(FakeManagedNof::default());
+    let transport = Arc::new(TestTransport::new("nof-readable-filter-e2e-seg"));
+    let target = NofTargetConfig::new(
+        "nof-readable-filter-target",
+        NofBackend::new(backend.clone()).expect("managed NoF backend should build"),
+    )
+    .expect("managed NoF target should build");
+    let mut client = StoreClientBuilder::new(metadata.clone(), "nof-readable-filter-e2e")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(2048))
+        .nof_target(target)
+        .live_client_sync_interval(Duration::ZERO)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let snapshot_policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/nof-readable-filter".to_string()],
+            data_type: "weight".to_string(),
+        });
+
+    // Phase 1: put ordinary & hard-pinned objects and deterministically materialize NoF offloads.
+    let payload_a = [0x41u8; 64];
+    let payload_b = [0x42u8; 64];
+    let payload_snap = [0x43u8; 64];
+    client
+        .put("nof-vis-a", &payload_a)
+        .expect("put a should succeed");
+    client
+        .put("nof-vis-b", &payload_b)
+        .expect("put b should succeed");
+    client
+        .put_with_policy("nof-vis-snap", &payload_snap, &snapshot_policy)
+        .expect("hard-pinned put should succeed");
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(32)
+            .expect("managed NoF offload should run"),
+        3
+    );
+
+    // Phase 2: drop hot replicas to create materialized NoF-only routes.
+    force_cold_only_route(&client, "nof-vis-a");
+    force_cold_only_route(&client, "nof-vis-b");
+    force_cold_only_route(&client, "nof-vis-snap");
+    let nof_only_a = client
+        .query_route("nof-vis-a")
+        .expect("route query a should succeed")
+        .expect("route a should exist");
+    let nof_only_b = client
+        .query_route("nof-vis-b")
+        .expect("route query b should succeed")
+        .expect("route b should exist");
+    let nof_only_snap = client
+        .query_route("nof-vis-snap")
+        .expect("route query snap should succeed")
+        .expect("route snap should exist");
+    for (key, route) in [
+        ("nof-vis-a", &nof_only_a),
+        ("nof-vis-b", &nof_only_b),
+        ("nof-vis-snap", &nof_only_snap),
+    ] {
+        assert!(
+            route.replicas.is_empty(),
+            "{key} should have no hot replicas"
+        );
+        assert!(
+            route.cold_backing.is_none(),
+            "{key} should have no cold_backing"
+        );
+        assert!(
+            route
+                .nof_backing
+                .as_ref()
+                .is_some_and(|b| b.state == mooncake_store_core::ColdBackingState::Materialized),
+            "{key} should have materialized nof_backing"
+        );
+    }
+
+    // Phase 3: activate readable filter (both with self readable and with empty readable set).
+    let namespace = metadata.route_namespace();
+    let _filter_guard = ReadableFilterGuard(namespace.clone());
+    let overwrite_payload = [0x99u8; 64];
+    client
+        .register_buffer(
+            overwrite_payload.as_ptr() as *mut c_void,
+            overwrite_payload.len(),
+        )
+        .expect("overwrite buffer should register");
+
+    for filter in [
+        BTreeSet::from([client.runtime_id().clone()]),
+        BTreeSet::new(),
+    ] {
+        mooncake_store_route::update_readable_filter(&namespace, Some(filter));
+        assert!(
+            mooncake_store_route::is_readable_filter_active(&namespace),
+            "readable filter should be active"
+        );
+
+        assert!(
+            client
+                .is_exist("nof-vis-a")
+                .expect("is_exist should succeed"),
+            "materialized NoF-only route must be visible via is_exist with readable filter active"
+        );
+        assert_eq!(
+            client
+                .batch_is_exist(&[
+                    ObjectRef::new("nof-vis-a"),
+                    ObjectRef::new("nof-vis-b"),
+                    ObjectRef::new("nof-vis-snap"),
+                ])
+                .expect("batch_is_exist should succeed"),
+            vec![true, true, true],
+            "materialized NoF-only routes must be visible via batch_is_exist with readable filter active"
+        );
+        assert_eq!(
+            client
+                .batch_is_readable(&[
+                    ObjectRef::new("nof-vis-a"),
+                    ObjectRef::new("nof-vis-b"),
+                    ObjectRef::new("nof-vis-snap"),
+                ])
+                .expect("batch_is_readable should succeed"),
+            vec![true, true, true]
+        );
+        assert_eq!(
+            client
+                .get_size("nof-vis-a")
+                .expect("get_size should succeed for NoF-only route"),
+            payload_a.len()
+        );
+
+        // Ordinary create-only batch_put_from must conflict without dropping nof_backing.
+        assert!(
+            matches!(
+                client.batch_put_from(&[PutFromRequest::new(
+                    "nof-vis-a",
+                    overwrite_payload.as_ptr().cast(),
+                    overwrite_payload.len(),
+                )]),
+                Err(StoreError::Conflict(_))
+            ),
+            "ordinary batch_put_from must conflict against existing materialized NoF-only route"
+        );
+
+        // Hard-pinned snapshot batch_put_from must recognize materialized NoF-only route as readable.
+        let accepted = client
+            .batch_put_from(&[PutFromRequest::new(
+                "nof-vis-snap",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )
+            .replication(snapshot_policy.clone())])
+            .expect("hard-pinned snapshot batch_put_from should accept readable materialized NoF-only route");
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].version, nof_only_snap.version);
+        assert_eq!(accepted[0].nof_backing, nof_only_snap.nof_backing);
+        assert!(accepted[0].replicas.is_empty());
+    }
+
+    // Stored routes and readable payloads remain intact and un-orphaned.
+    let after_a = client
+        .query_route("nof-vis-a")
+        .expect("query_route a should succeed")
+        .expect("route a should still exist");
+    assert_eq!(after_a.version, nof_only_a.version);
+    assert_eq!(after_a.nof_backing, nof_only_a.nof_backing);
+    assert_eq!(backend.records.lock().len(), 3);
+
+    let mut buffer = vec![0u8; payload_a.len()];
+    assert_eq!(
+        client
+            .get_into("nof-vis-a", &mut buffer)
+            .expect("get_into should succeed for NoF-only route"),
+        payload_a.len()
+    );
+    assert_eq!(buffer, payload_a);
+    assert_eq!(
+        client
+            .batch_get(&[ObjectRef::new("nof-vis-b"), ObjectRef::new("nof-vis-snap")])
+            .expect("batch_get should succeed for NoF-only routes"),
+        vec![payload_b.to_vec(), payload_snap.to_vec()]
+    );
+}
+
+#[test]
+fn deleting_materialized_nof_only_route_hidden_from_is_exist_and_fences_puts() {
+    struct ReadableFilterGuard(String);
+    impl Drop for ReadableFilterGuard {
+        fn drop(&mut self) {
+            mooncake_store_route::update_readable_filter(&self.0, None);
+        }
+    }
+
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let backend = Arc::new(FakeManagedNof::default());
+    let transport = Arc::new(TestTransport::new("nof-deleting-readable-filter-seg"));
+    let target = NofTargetConfig::new(
+        "nof-deleting-readable-filter-target",
+        NofBackend::new(backend).expect("managed NoF backend should build"),
+    )
+    .expect("managed NoF target should build");
+    let mut client = StoreClientBuilder::new(metadata.clone(), "nof-deleting-readable-filter")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(1024))
+        .nof_target(target)
+        .live_client_sync_interval(Duration::ZERO)
+        .build(test_future_expiry_ms())
+        .expect("client build should succeed");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+    client.cold_tier.shutdown();
+
+    let snapshot_policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/nof-deleting".to_string()],
+            data_type: "weight".to_string(),
+        });
+    let payload = [0x55u8; 64];
+    client
+        .put_with_policy("nof-del-key", &payload, &snapshot_policy)
+        .expect("put should succeed");
+    assert_eq!(
+        client
+            .storage_owner
+            .materialize_pending_offloads_bounded(32)
+            .expect("managed NoF offload should run"),
+        1
+    );
+    force_cold_only_route(&client, "nof-del-key");
+
+    // Transition to RouteState::Deleting while keeping materialized nof_backing
+    // (the in-flight/failed provider-delete state written by remove_in_scope).
+    let active_route = client
+        .query_route("nof-del-key")
+        .expect("route query should succeed")
+        .expect("route should exist");
+    let mut deleting_route = active_route.clone();
+    deleting_route.version = active_route.version.next();
+    deleting_route.state = mooncake_store_core::RouteState::Deleting;
+    assert!(
+        client
+            .cas_route(
+                "nof-del-key",
+                Some(active_route.version),
+                Some(&deleting_route),
+            )
+            .expect("deleting CAS should succeed")
+            .applied
+    );
+
+    let scoped_key = client.scoped_key(client.default_tenant(), "nof-del-key");
+    let namespace = metadata.route_namespace();
+    let _filter_guard = ReadableFilterGuard(namespace.clone());
+
+    let overwrite_payload = [0xAAu8; 64];
+    client
+        .register_buffer(
+            overwrite_payload.as_ptr() as *mut c_void,
+            overwrite_payload.len(),
+        )
+        .expect("overwrite buffer should register");
+
+    for filter in [
+        Some(BTreeSet::from([client.runtime_id().clone()])),
+        Some(BTreeSet::new()),
+        None,
+    ] {
+        mooncake_store_route::update_readable_filter(&namespace, filter);
+
+        assert!(
+            !client
+                .is_exist("nof-del-key")
+                .expect("is_exist should succeed"),
+            "Deleting materialized NoF-only route must not appear visible via is_exist"
+        );
+        assert_eq!(
+            client
+                .batch_is_exist(&[ObjectRef::new("nof-del-key")])
+                .expect("batch_is_exist should succeed"),
+            vec![false],
+            "Deleting materialized NoF-only route must not appear visible via batch_is_exist"
+        );
+        assert_eq!(
+            client
+                .batch_is_readable(&[ObjectRef::new("nof-del-key")])
+                .expect("batch_is_readable should succeed"),
+            vec![false]
+        );
+        assert!(matches!(
+            client.get("nof-del-key"),
+            Err(StoreError::NotFound(_))
+        ));
+
+        // Delete fence must remain intact and reject routed batch_put, batch_put_from, and hard-pinned snapshot re-put.
+        assert!(matches!(
+            client.batch_put_scoped_routed(
+                &[PutRequest::new("nof-del-key", &overwrite_payload)],
+                None,
+            ),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            client.batch_put_from(&[PutFromRequest::new(
+                "nof-del-key",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )]),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            client.batch_put_from(&[PutFromRequest::new(
+                "nof-del-key",
+                overwrite_payload.as_ptr().cast(),
+                overwrite_payload.len(),
+            )
+            .replication(snapshot_policy.clone())]),
+            Err(StoreError::Conflict(_))
+        ));
+        let retained = client
+            .route_ops()
+            .load_route(&scoped_key)
+            .expect("load_route should succeed")
+            .expect("Deleting route must remain retained as a delete fence");
+        assert_eq!(retained.version, deleting_route.version);
+        assert_eq!(retained.state, mooncake_store_core::RouteState::Deleting);
+        assert_eq!(retained.nof_backing, deleting_route.nof_backing);
+    }
 }

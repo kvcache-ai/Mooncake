@@ -100,6 +100,8 @@ def _routing_errors(ctx: MooncakePGWorkerContext) -> list:
     for dtype, numel, modulus in (
         (torch.float32, ALL_REDUCE_NUMEL, 61),
         (torch.bfloat16, ALL_REDUCE_NUMEL, 61),
+        # 65,537 int4 vectors exercise the aligned loop and its remainder.
+        (torch.int8, 1024 * 1024 + 16, 31),
         (torch.int8, INT8_NUMEL, 31),
     ):
         tensor = _pattern(numel, rank, dtype, device, modulus)

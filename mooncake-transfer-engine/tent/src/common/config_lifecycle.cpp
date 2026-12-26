@@ -16,50 +16,58 @@
 
 namespace mooncake {
 namespace tent {
-namespace {
-
 // Only runtime candidates need explicit entries. Everything else is
 // bootstrap-only, including new transport namespaces and unknown keys.
-constexpr ConfigFieldSpec kConfigFields[] = {
-    // Fields that can be represented by an immutable runtime generation.
-    {"log_level", ConfigFieldMatch::kExact},
-    {"merge_requests", ConfigFieldMatch::kExact},
-    {"max_failover_attempts", ConfigFieldMatch::kExact},
-    {"enable_auto_failover_on_poll", ConfigFieldMatch::kExact},
-    {"runtime_queue", ConfigFieldMatch::kSubtree},
-    {"policy", ConfigFieldMatch::kSubtree},
-    {"qos", ConfigFieldMatch::kSubtree},
-    {"metrics/report_interval_seconds", ConfigFieldMatch::kExact},
+std::span<const ConfigFieldSpec> configFieldInventory() {
+    const auto& keys = TentConfigKeys::all();
+    static const ConfigFieldSpec fields[] = {
+        // Fields that can be represented by an immutable runtime generation.
+        {keys.log_level.path, ConfigFieldMatch::kExact},
+        {keys.merge_requests.path, ConfigFieldMatch::kExact},
+        {keys.max_failover_attempts.path, ConfigFieldMatch::kExact},
+        {keys.enable_auto_failover_on_poll.path, ConfigFieldMatch::kExact},
+        {"runtime_queue", ConfigFieldMatch::kSubtree},
+        {"policy", ConfigFieldMatch::kSubtree},
+        {"qos", ConfigFieldMatch::kSubtree},
+        {keys.metrics_report_interval.path, ConfigFieldMatch::kExact},
 
-    // RDMA policy and health knobs do not allocate devices, CQs, or QPs and
-    // are candidates for a later staged apply handler.
-    {"transports/rdma/enable_smart_scheduling", ConfigFieldMatch::kExact},
-    {"transports/rdma/numa_penalties", ConfigFieldMatch::kExact},
-    {"transports/rdma/strict_local_numa", ConfigFieldMatch::kExact},
-    {"transports/rdma/closest_tier_only", ConfigFieldMatch::kExact},
-    {"transports/rdma/dest_device_affinity", ConfigFieldMatch::kExact},
-    {"transports/rdma/bandwidth_learning_rate", ConfigFieldMatch::kExact},
-    {"transports/rdma/ewma_min_bandwidth_multiplier", ConfigFieldMatch::kExact},
-    {"transports/rdma/ewma_max_bandwidth_multiplier", ConfigFieldMatch::kExact},
-    {"transports/rdma/score_jitter_range", ConfigFieldMatch::kExact},
-    {"transports/rdma/score_epsilon", ConfigFieldMatch::kExact},
-    {"transports/rdma/enable_priority_filtering", ConfigFieldMatch::kExact},
-    {"transports/rdma/local_rotation_interval_us", ConfigFieldMatch::kExact},
-    {"transports/rdma/priority_promotion_timeout_us", ConfigFieldMatch::kExact},
-    {"transports/rdma/deadline_bw_arbitration", ConfigFieldMatch::kExact},
-    {"transports/rdma/priority_promotion_per_entry", ConfigFieldMatch::kExact},
-    {"transports/rdma/slot_rotation_interval_ms", ConfigFieldMatch::kExact},
-    {"transports/rdma/default_bandwidth_gbps", ConfigFieldMatch::kExact},
-    {"transports/rdma/min_bandwidth_gbps", ConfigFieldMatch::kExact},
-    {"transports/rdma/max_bandwidth_gbps", ConfigFieldMatch::kExact},
-    {"transports/rdma/rail_error_threshold", ConfigFieldMatch::kExact},
-    {"transports/rdma/rail_error_window_secs", ConfigFieldMatch::kExact},
-    {"transports/rdma/rail_cooldown_secs", ConfigFieldMatch::kExact},
-    {"transports/rdma/gdr_error_threshold", ConfigFieldMatch::kExact},
-    {"transports/rdma/gdr_error_window_secs", ConfigFieldMatch::kExact},
-    {"transports/rdma/gdr_cooldown_secs", ConfigFieldMatch::kExact},
-};
+        // RDMA policy and health knobs do not allocate devices, CQs, or QPs and
+        // are candidates for a later staged apply handler.
+        {"transports/rdma/enable_smart_scheduling", ConfigFieldMatch::kExact},
+        {"transports/rdma/numa_penalties", ConfigFieldMatch::kExact},
+        {"transports/rdma/strict_local_numa", ConfigFieldMatch::kExact},
+        {"transports/rdma/closest_tier_only", ConfigFieldMatch::kExact},
+        {"transports/rdma/dest_device_affinity", ConfigFieldMatch::kExact},
+        {"transports/rdma/bandwidth_learning_rate", ConfigFieldMatch::kExact},
+        {"transports/rdma/ewma_min_bandwidth_multiplier",
+         ConfigFieldMatch::kExact},
+        {"transports/rdma/ewma_max_bandwidth_multiplier",
+         ConfigFieldMatch::kExact},
+        {"transports/rdma/score_jitter_range", ConfigFieldMatch::kExact},
+        {"transports/rdma/score_epsilon", ConfigFieldMatch::kExact},
+        {"transports/rdma/enable_priority_filtering", ConfigFieldMatch::kExact},
+        {"transports/rdma/local_rotation_interval_us",
+         ConfigFieldMatch::kExact},
+        {"transports/rdma/priority_promotion_timeout_us",
+         ConfigFieldMatch::kExact},
+        {"transports/rdma/deadline_bw_arbitration", ConfigFieldMatch::kExact},
+        {"transports/rdma/priority_promotion_per_entry",
+         ConfigFieldMatch::kExact},
+        {"transports/rdma/slot_rotation_interval_ms", ConfigFieldMatch::kExact},
+        {"transports/rdma/default_bandwidth_gbps", ConfigFieldMatch::kExact},
+        {"transports/rdma/min_bandwidth_gbps", ConfigFieldMatch::kExact},
+        {"transports/rdma/max_bandwidth_gbps", ConfigFieldMatch::kExact},
+        {"transports/rdma/rail_error_threshold", ConfigFieldMatch::kExact},
+        {"transports/rdma/rail_error_window_secs", ConfigFieldMatch::kExact},
+        {"transports/rdma/rail_cooldown_secs", ConfigFieldMatch::kExact},
+        {"transports/rdma/gdr_error_threshold", ConfigFieldMatch::kExact},
+        {"transports/rdma/gdr_error_window_secs", ConfigFieldMatch::kExact},
+        {"transports/rdma/gdr_cooldown_secs", ConfigFieldMatch::kExact},
+    };
+    return fields;
+}
 
+namespace {
 bool matches(const ConfigFieldSpec& spec, std::string_view path) {
     if (path == spec.path) return true;
     return spec.match == ConfigFieldMatch::kSubtree &&
@@ -70,13 +78,9 @@ bool matches(const ConfigFieldSpec& spec, std::string_view path) {
 
 }  // namespace
 
-std::span<const ConfigFieldSpec> configFieldInventory() {
-    return kConfigFields;
-}
-
 ConfigLifecycle classifyConfigPath(std::string_view path) {
     const ConfigFieldSpec* best_match = nullptr;
-    for (const auto& field : kConfigFields) {
+    for (const auto& field : configFieldInventory()) {
         if (!matches(field, path)) continue;
         if (!best_match || field.path.size() > best_match->path.size()) {
             best_match = &field;
@@ -131,6 +135,14 @@ bool LifecycleConfigView::dumpSubtree(const std::string& key_path,
 
 TentConfigBundle buildTentConfigBundle(const Config& effective_config,
                                        uint64_t generation) {
+    ConfigResolver resolver;
+    return buildTentConfigBundle(effective_config, resolver, generation);
+}
+
+TentConfigBundle buildTentConfigBundle(const Config& effective_config,
+                                       ConfigResolver& resolver,
+                                       uint64_t generation) {
+    const auto& keys = TentConfigKeys::all();
     TentConfigBundle bundle;
     auto frozen = effective_config.freeze();
     bundle.bootstrap = std::make_shared<const BootstrapConfig>(frozen);
@@ -139,10 +151,10 @@ TentConfigBundle buildTentConfigBundle(const Config& effective_config,
     bundle.runtime =
         std::make_shared<const RuntimeConfigSnapshot>(RuntimeConfigSnapshot{
             generation, runtime_config,
-            runtime_config->get("max_failover_attempts",
-                                kDefaultMaxFailoverAttempts),
-            runtime_config->get("enable_auto_failover_on_poll",
-                                kDefaultAutoFailoverOnPoll)});
+            resolver.get(*runtime_config, keys.max_failover_attempts,
+                         kDefaultMaxFailoverAttempts),
+            resolver.get(*runtime_config, keys.enable_auto_failover_on_poll,
+                         kDefaultAutoFailoverOnPoll)});
 
     for (const auto& path : frozen->paths()) {
         if (path.empty()) {

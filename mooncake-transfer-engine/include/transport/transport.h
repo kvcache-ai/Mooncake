@@ -43,6 +43,7 @@
 namespace mooncake {
 
 class RdmaEndPoint;
+class RdmaRegistrationLease;
 class TransferMetadata;
 /// By default, these functions return 0 (or non-null pointer) on success and
 /// return -1 (or null pointer) on failure. The errno is set accordingly on
@@ -220,10 +221,11 @@ class Transport {
 #endif
         std::vector<mr_key_t> dest_rkeys;
         bool from_cache;
+        bool cleanup_on_terminal = false;
 
-        // Optional resource cleanup invoked exactly once before the slice is
-        // deleted or returned to the thread-local cache. The callback must not
-        // delete the slice.
+        // Optional resource cleanup invoked once on cache deallocation, or on
+        // terminal completion when cleanup_on_terminal is set. Must not delete
+        // the slice.
         using CleanupCallback = void (*)(Slice *);
         CleanupCallback cleanup_callback = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -250,6 +252,7 @@ class Transport {
                 RdmaEndPoint *endpoint;  // Endpoint used for this transfer
                 void *dc_target;  // Resolved DcPeerTarget* when DC mode is used
                 RdmaCompletionToken auto_gid_token;
+                RdmaRegistrationLease *registration_lease;
                 int qp_index;
             } rdma;
             struct {
@@ -320,6 +323,7 @@ class Transport {
             // so its store may stay outside the pin.
             CompletionCallbackPin pin(task);
             status = Slice::SUCCESS;
+            if (cleanup_on_terminal) invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
             __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
@@ -438,6 +442,7 @@ class Transport {
                         !__atomic_load_n(&t->completion_published,
                                          __ATOMIC_RELAXED)) {
                         s->status = Slice::SUCCESS;
+                        if (s->cleanup_on_terminal) s->invokeCleanupOnce();
                         __atomic_store_n(&t->transferred_bytes,
                                          block_lengths[k], __ATOMIC_RELAXED);
                         __atomic_store_n(&t->completion_state,
@@ -502,6 +507,7 @@ class Transport {
         void markFailed() {
             CompletionCallbackPin pin(task);
             status = Slice::FAILED;
+            if (cleanup_on_terminal) invokeCleanupOnce();
             TransferTask *t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
             // Another slice may publish the final event or wake an EDC
@@ -513,6 +519,13 @@ class Transport {
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state);
+        }
+
+        void invokeCleanupOnce() {
+            auto cleanup = cleanup_callback;
+            cleanup_callback = nullptr;
+            cleanup_on_terminal = false;
+            if (cleanup) cleanup(this);
         }
 
         static void unsealTaskSubmission(TransferTask *task) {
@@ -681,11 +694,7 @@ class Transport {
         }
 
         void deallocate(Slice *slice) {
-            // Clear before invoking so a cached slice cannot carry a
-            // transport-specific cleanup callback into its next use.
-            auto cleanup = slice->cleanup_callback;
-            slice->cleanup_callback = nullptr;
-            if (cleanup) cleanup(slice);
+            slice->invokeCleanupOnce();
             slice->interned_peer_nic_path = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
             Transport::releaseCongestionPermit(slice);
@@ -879,14 +888,24 @@ class Transport {
         std::atomic<uint64_t> pending{0};
 
         // Keep the normal RDMA post path off task and batch cache lines.
-        // A positive count is only a hint. The per-batch flag decides which
-        // slices to drop. The posting gate orders the increment with workers.
+        // `cancelled_batches` tracks active cancelled batches; `cancel_epoch`
+        // advances once per false->true transition so workers scan queued
+        // slices at most once per cancel event rather than on every post tick.
+        // The posting gate orders these updates with workers.
         inline static std::atomic<size_t> cancelled_batches{0};
+        inline static std::atomic<uint64_t> cancel_epoch{0};
+
+        static uint64_t cancelEpoch() {
+            return cancel_epoch.load(std::memory_order_acquire);
+        }
 
         void markCancelled() {
             cancelled_batches.fetch_add(1, std::memory_order_relaxed);
-            if (cancelled.exchange(true, std::memory_order_release))
+            if (cancelled.exchange(true, std::memory_order_release)) {
                 cancelled_batches.fetch_sub(1, std::memory_order_relaxed);
+                return;
+            }
+            cancel_epoch.fetch_add(1, std::memory_order_release);
         }
 
         ~BatchDesc() {

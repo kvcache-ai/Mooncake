@@ -92,7 +92,7 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
-| `setRdmaNotifyEnabled(enabled)` | *Not available* | Ignored under `MC_USE_TENT` |
+| `setRdmaNotifyEnabled(enabled)` | *Not available* | Under `MC_USE_TENT`, call it before `init()`; it sets `transports/rdma/endpoint/enable_notifications` and takes precedence over `MC_TENT_CONF` |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
@@ -127,6 +127,13 @@ alone does not affect a running transport.
 Compatibility mode still requires every server-local buffer to have a current
 TCP registration and holds its lease for the full copy; it relaxes wire
 identity only, not unregister lifetime safety.
+
+### TPU Worker Configuration
+
+For TPU staging copies, `transports/tpu/max_concurrent_tasks` controls the
+worker thread count of `TpuTransport`'s local HBM ↔ host DRAM copy pool
+(default `4`, valid range `> 0`). A zero or negative value makes `TpuTransport`
+installation return `InvalidArgument`.
 
 ### NVLink CUDA IPC Compatibility
 
@@ -569,6 +576,15 @@ Sends a notification to a specific segment without data transfer.
 - `target_id`: The segment to notify.
 - `notifi`: The notification payload.
 - Return value: `Status::OK()` on success; otherwise a non-OK status.
+
+Over RDMA, every endpoint has a notification QP and a 16 MiB receive buffer, set
+up with the data connection. The first notification an endpoint sends also
+allocates and registers a 16 MiB send buffer, so it takes a few milliseconds
+longer than later ones. Setting `transports/rdma/endpoint/enable_notifications`
+to `false` (default `true`) skips all of this and saves the memory. Notifications
+to and from such an engine then go over RPC when `notification/rpc_fallback` is
+`true` (the default), and fail otherwise. Peers with different settings work
+together: a pair where either side has no notification QP uses RPC.
 
 #### TransferEngine::receiveNotification
 
