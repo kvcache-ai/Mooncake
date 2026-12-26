@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
 use std::ops::Bound;
@@ -12,6 +12,7 @@ use mooncake_store_core::{
     RouteVersion, StoreError,
 };
 
+use super::growth::{GrowingMap, IndexGrowth};
 use super::stored::{
     alloc_key_for, owner_key_for, reuse_fingerprint, AllocKey, AllocationMatch, Interner, OwnerKey,
     StoredRoute,
@@ -159,16 +160,17 @@ fn suspect_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
 
 #[derive(Default)]
 pub struct LocalRouteTable {
-    routes: HashMap<Arc<str>, StoredRoute>,
+    routes: GrowingMap<Arc<str>, StoredRoute>,
+    growth: IndexGrowth,
     intern: Interner,
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
-    allocation_start_index: HashMap<AllocKey, AllocSlot>,
+    allocation_start_index: GrowingMap<AllocKey, AllocSlot>,
     owner_epochs: HashMap<OwnerKey, u64>,
     // Snapshot tokens are taken from this clock. Dropping an owner that no
     // longer has routes must not let the next generation reuse an old token.
     owner_epoch_clock: u64,
-    scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
-    reuse_index: HashMap<u128, AllocSlot>,
+    scope_index: GrowingMap<NamespaceScope, GrowingMap<Arc<str>, ()>>,
+    reuse_index: GrowingMap<u128, AllocSlot>,
     delete_markers: DeleteMarkerStore,
     suspects: LinkedHashMap<ObjectKey, SuspectRoute>,
     suspect_bytes: usize,
@@ -199,6 +201,12 @@ impl LocalRouteTable {
         if let Some(marker) = self.suspects.remove(key) {
             self.suspect_bytes = self.suspect_bytes.saturating_sub(marker.accounted_bytes);
         }
+    }
+
+    /// Take any pending work before releasing the writer guard. Dropping it
+    /// leaves the indexes usable and allows the next write to retry.
+    pub fn take_index_growth(&mut self) -> Option<IndexGrowth> {
+        self.growth.take()?.for_dispatch(self)
     }
 
     pub fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
@@ -364,10 +372,15 @@ impl LocalRouteTable {
     }
 
     pub fn list_routes(&self) -> Vec<ObjectRoute> {
-        self.routes
-            .iter()
-            .map(|(key, route)| self.materialize(key, route))
-            .collect()
+        // The chained iterator's lower bound omits the source during migration.
+        // Preserve the single allocation of a stable HashMap scan.
+        let mut routes = Vec::with_capacity(self.routes.len());
+        routes.extend(
+            self.routes
+                .iter()
+                .map(|(key, route)| self.materialize(key, route)),
+        );
+        routes
     }
 
     pub fn allocation_route_references(
@@ -545,7 +558,7 @@ impl LocalRouteTable {
         self.scope_index
             .get(scope)
             .into_iter()
-            .flat_map(|keys| keys.iter())
+            .flat_map(|keys| keys.keys())
             .filter_map(|key| {
                 self.routes
                     .get(key.as_ref())
@@ -838,13 +851,37 @@ impl LocalRouteTable {
             insert_unique_slot(&mut self.allocation_start_index, start, key);
         }
         if let Some(scope) = route.scope_key(key.as_ref()) {
-            self.scope_index
-                .entry(scope)
-                .or_default()
-                .insert(key.clone());
+            let members = self.scope_index.entry(scope).or_default();
+            members.insert(key.clone(), ());
+            if members.needs_growth() {
+                // Only a scheduled move needs an owned lookup key. Never
+                // retain a reference into the moving scope directory.
+                let scope = route.scope_key(key.as_ref()).expect("scope is present");
+                members.schedule(&mut self.growth, move |table| {
+                    table.scope_index.get_mut(&scope)
+                });
+            }
+            if self.scope_index.needs_growth() {
+                self.scope_index
+                    .schedule(&mut self.growth, |table| Some(&mut table.scope_index));
+            }
         }
         if let Some(fingerprint) = route.reuse_fingerprint() {
             insert_unique_slot(&mut self.reuse_index, fingerprint, key);
+        }
+        if self.routes.needs_growth() {
+            self.routes
+                .schedule(&mut self.growth, |table| Some(&mut table.routes));
+        }
+        if self.reuse_index.needs_growth() {
+            self.reuse_index
+                .schedule(&mut self.growth, |table| Some(&mut table.reuse_index));
+        }
+        if self.allocation_start_index.needs_growth() {
+            self.allocation_start_index
+                .schedule(&mut self.growth, |table| {
+                    Some(&mut table.allocation_start_index)
+                });
         }
     }
 
@@ -959,19 +996,19 @@ impl<'a> Iterator for AllocSlotIter<'a> {
 }
 
 fn insert_unique_slot<K: Eq + Hash>(
-    index: &mut HashMap<K, AllocSlot>,
+    index: &mut GrowingMap<K, AllocSlot>,
     identity: K,
     key: &Arc<str>,
 ) {
     match index.entry(identity) {
-        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().insert(key.clone()),
-        std::collections::hash_map::Entry::Vacant(slot) => {
+        hashbrown::hash_map::Entry::Occupied(mut slot) => slot.get_mut().insert(key.clone()),
+        hashbrown::hash_map::Entry::Vacant(slot) => {
             slot.insert(AllocSlot::one(key.clone()));
         }
     }
 }
 
-fn remove_unique_slot<K: Eq + Hash>(index: &mut HashMap<K, AllocSlot>, identity: &K, key: &str) {
+fn remove_unique_slot<K: Eq + Hash>(index: &mut GrowingMap<K, AllocSlot>, identity: &K, key: &str) {
     let remove = {
         let Some(slot) = index.get_mut(identity) else {
             return;
@@ -998,7 +1035,7 @@ fn remove_ordered_index_key<K: Eq + Hash>(
 }
 
 fn remove_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, HashSet<Arc<str>>>,
+    index: &mut GrowingMap<K, GrowingMap<Arc<str>, ()>>,
     identity: &K,
     key: &str,
 ) {
@@ -1540,6 +1577,404 @@ mod tests {
         }
     }
 
+    // Above the first background threshold but below the synchronous limit.
+    const GROWTH_KEYS: usize = 12_000;
+
+    fn growth_route(i: usize, version: u64) -> ObjectRoute {
+        let mut route = test_route(&ObjectKey::new(format!("tenant::k-{i}")), version);
+        route.namespace = Some(NamespaceScope::new("tenant", "domain", "set"));
+        route.logical_key = Some(format!("k-{i}"));
+        route.canonical_key = Some(format!("tenant/domain/set/k-{i}"));
+        route.sharing_scope = Some("tenant".into());
+        let replica = &mut route.replicas[0];
+        replica.segment_offset = i as u64 * 100 + version * 10_000_000;
+        replica.offset = Some(replica.segment_offset);
+        replica.allocation_id = Some(i as u64 + 1);
+        route
+    }
+
+    #[test]
+    fn reinsertion_preserves_payloads_and_presence_during_growth() {
+        let mut table = LocalRouteTable::default();
+        for i in 0..GROWTH_KEYS {
+            let r = growth_route(i, 1);
+            table.replace(&r.key, Some(&r));
+        }
+        let mut ran = false;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            if ran || !table.routes.migrating() {
+                return;
+            }
+            ran = true;
+            for i in (0..GROWTH_KEYS).step_by(3) {
+                let key = growth_route(i, 1).key;
+                table.replace(&key, None);
+                assert_eq!(table.get_presence(&key).live_version, None);
+                assert_eq!(
+                    table.get_presence(&key).delete_version,
+                    Some(RouteVersion(1))
+                );
+            }
+            for i in (0..GROWTH_KEYS).step_by(3) {
+                let mut r = growth_route(i, 2);
+                let key = r.key.clone();
+                r.key = ObjectKey::new(format!("other::{i}"));
+                table.replace(&key, Some(&r));
+                assert_eq!(table.get(&key).unwrap(), r);
+                assert_eq!(table.get_presence(&key).delete_version, None);
+            }
+        });
+        assert!(ran);
+        for i in 0..GROWTH_KEYS {
+            let v = if i % 3 == 0 { 2 } else { 1 };
+            let mut r = growth_route(i, v);
+            let key = r.key.clone();
+            if v == 2 {
+                r.key = ObjectKey::new(format!("other::{i}"));
+            }
+            assert_eq!(table.get_presence(&key).live_version, Some(r.version));
+            assert_eq!(table.get(&key), Some(r));
+        }
+    }
+
+    #[test]
+    fn batch_replace_respects_live_and_deleted_versions_during_growth() {
+        let mut table = LocalRouteTable::default();
+        for i in 0..GROWTH_KEYS {
+            let route = growth_route(i, 3);
+            table.replace(&route.key, Some(&route));
+        }
+        let mut checked = false;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            if checked || !table.routes.migrating() {
+                return;
+            }
+            let live = growth_route(201, 3);
+            let req = |version, next| RouteCasRequest {
+                key: live.key.clone(),
+                expected: Some(RouteVersion(version)),
+                next,
+            };
+            table.replace_many(&[req(2, None), req(3, Some(growth_route(201, 2)))]);
+            assert_eq!(table.get(&live.key).as_ref(), Some(&live));
+            table.replace_many(&[req(3, None), req(3, Some(live.clone()))]);
+            assert!(table.get(&live.key).is_none());
+            assert_eq!(table.delete_marker(&live.key), Some(RouteVersion(3)));
+            table.replace_many(&[req(3, Some(growth_route(201, 4)))]);
+            checked = true;
+        });
+        assert!(checked);
+        let restored = growth_route(201, 4);
+        assert_eq!(table.get(&restored.key), Some(restored));
+        assert_eq!(table.routes.len(), GROWTH_KEYS);
+        assert_gauges_match_routes(&table);
+    }
+
+    #[test]
+    fn growth_drains_without_writes_and_preserves_owner_pages() {
+        let mut table = LocalRouteTable::default();
+        for i in 0..GROWTH_KEYS {
+            let route = growth_route(i, 1);
+            table.replace(&route.key, Some(&route));
+        }
+        let sample = growth_route(321, 1);
+        let scope = sample.namespace.as_ref().unwrap();
+        let owner = &sample.replicas[0].owner;
+        let first = table.list_by_replica_owner_page(owner, None, 1);
+        let cursor = first.next_cursor.as_deref().unwrap();
+        let epoch = first.snapshot_epoch.unwrap();
+        let mut seen = [false; 4];
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            let active = [
+                table.routes.migrating(),
+                table.allocation_start_index.migrating(),
+                table.scope_index[scope].migrating(),
+                table.reuse_index.migrating(),
+            ];
+            if active != seen && active.iter().any(|v| *v) {
+                assert_eq!(table.get(&sample.key).as_ref(), Some(&sample));
+            }
+            for (flag, now) in seen.iter_mut().zip(active) {
+                *flag |= now;
+            }
+        });
+        assert_eq!(seen, [true; 4]);
+        assert!(!table.routes.migrating());
+        assert!(!table.allocation_start_index.migrating());
+        assert!(!table.scope_index[scope].migrating());
+        assert!(!table.reuse_index.migrating());
+        let page = table
+            .list_by_replica_owner_page_at_epoch(owner, Some(cursor), 1, Some(epoch))
+            .unwrap();
+        assert_eq!(page.snapshot_epoch, Some(epoch));
+        assert!(page.routes[0].key.0.as_str() > cursor);
+        assert_eq!(table.list_in_scope(scope).len(), GROWTH_KEYS);
+        assert_gauges_match_routes(&table);
+    }
+
+    #[test]
+    fn concurrent_index_growth_preserves_routes_and_secondary_indexes() {
+        let mut table = LocalRouteTable::default();
+        let mut expected = HashMap::new();
+        for i in 0..GROWTH_KEYS {
+            let route = growth_route(i, 1);
+            table.replace(&route.key, Some(&route));
+            expected.insert(i, route);
+        }
+        let check = |table: &LocalRouteTable, expected: &HashMap<usize, ObjectRoute>| {
+            let scope = NamespaceScope::new("tenant", "domain", "set");
+            let mut found = table.list_in_scope(&scope);
+            found.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+            let mut routes: Vec<_> = expected.values().cloned().collect();
+            routes.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+            assert_eq!(routes, found);
+            assert_eq!(table.list_routes().len(), expected.len());
+            assert_eq!(table.allocation_start_index.iter().count(), expected.len());
+            assert_gauges_match_routes(table);
+            for route in expected.values() {
+                assert_eq!(table.get(&route.key).as_ref(), Some(route));
+                let start = alloc_key_for(
+                    &table.intern,
+                    &AllocationRouteIdentity {
+                        owner: route.replicas[0].owner.clone(),
+                        segment_name: route.replicas[0].segment_name.clone(),
+                        offset_bytes: route.replicas[0].segment_offset,
+                        length_bytes: route.replicas[0].length,
+                        allocation_id: route.replicas[0].allocation_id.unwrap(),
+                    },
+                )
+                .unwrap();
+                assert!(table.allocation_start_index[&start]
+                    .iter()
+                    .any(|k| k.as_ref() == route.key.0.as_str()));
+                let reuse = route_reuse_identity(route).unwrap();
+                assert_eq!(table.list_reuse_candidates(&reuse), vec![route.clone()]);
+            }
+        };
+        let mut steps = 0;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            steps += 1;
+            // Exercise old and already-moved entries between guard acquisitions.
+            let i = (steps * 1741) % GROWTH_KEYS;
+            let route = growth_route(i, steps as u64 + 2);
+            if steps % 5 == 0 {
+                table.replace(&route.key, None);
+                expected.remove(&i);
+            } else {
+                let version = expected
+                    .get(&i)
+                    .map(|r| r.version)
+                    .or_else(|| table.delete_marker(&route.key));
+                assert!(
+                    table
+                        .compare_and_swap(&route.key, version, Some(&route))
+                        .applied
+                );
+                expected.insert(i, route);
+            }
+            if steps == 100 {
+                check(&table, &expected);
+            }
+        });
+        assert!(steps > 100);
+        check(&table, &expected);
+    }
+
+    fn insert_range(table: &mut LocalRouteTable, range: std::ops::Range<usize>) {
+        for i in range {
+            let route = test_route(&ObjectKey::new(format!("tenant::route-{i}")), 1);
+            table.replace(&route.key, Some(&route));
+        }
+    }
+
+    #[test]
+    fn list_routes_includes_both_maps_during_migration() {
+        let mut table = LocalRouteTable::default();
+        insert_range(&mut table, 0..GROWTH_KEYS);
+        let mut checked = false;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            let remaining = table.routes.remaining_entries();
+            if !checked && (1..=GROWTH_KEYS / 10).contains(&remaining) {
+                let routes = table.list_routes();
+                assert_eq!(routes.len(), GROWTH_KEYS);
+                assert_eq!(routes.capacity(), GROWTH_KEYS);
+                let unique: std::collections::HashSet<_> = routes.iter().map(|r| &r.key).collect();
+                assert_eq!(unique.len(), GROWTH_KEYS);
+                checked = true;
+            }
+        });
+        assert!(checked);
+    }
+
+    #[test]
+    fn growth_skips_cancelled_batches_and_survives_threshold_churn() {
+        // The second eligible table has capacity 28,672 and schedules at 24,576.
+        const TRIGGER: usize = 28_672 - 4096;
+        for delete_at in 0..=2 {
+            let mut table = LocalRouteTable::default();
+            insert_range(&mut table, 0..TRIGGER - 1);
+            drop(table.take_index_growth());
+            let key = ObjectKey::new("tenant::churn");
+            let mut starts = 0;
+            for version in 1..=8 {
+                table.replace(&key, Some(&test_route(&key, version)));
+                if delete_at == 0 {
+                    table.replace(&key, None);
+                    assert!(table.take_index_growth().is_none());
+                    continue;
+                }
+                let work = table.take_index_growth();
+                if delete_at == 1 || work.is_none() {
+                    table.replace(&key, None);
+                }
+                if let Some(work) = work {
+                    starts += 1;
+                    let mut first = true;
+                    work.run(|step| {
+                        step(&mut table);
+                        if first && delete_at == 2 {
+                            table.replace(&key, None);
+                        }
+                        first = false;
+                    });
+                }
+                assert_eq!(table.routes.len(), TRIGGER - 1);
+                assert!(table.get(&key).is_none());
+            }
+            assert_eq!(starts, usize::from(delete_at != 0));
+            assert!(!table.routes.migrating());
+        }
+    }
+
+    #[test]
+    fn growth_cancels_when_deletions_overtake_preparation() {
+        for delete_before_preflight in [true, false] {
+            let mut table = LocalRouteTable::default();
+            insert_range(&mut table, 0..GROWTH_KEYS);
+            let work = table.take_index_growth().unwrap();
+            let mut remove = Some(|table: &mut LocalRouteTable| {
+                for i in 1..GROWTH_KEYS {
+                    table.replace(&ObjectKey::new(format!("tenant::route-{i}")), None);
+                }
+            });
+            if delete_before_preflight {
+                remove.take().unwrap()(&mut table);
+            }
+            work.run(|step| {
+                step(&mut table);
+                // Also test deletion between the first preflight and publication.
+                if let Some(delete) = remove.take() {
+                    delete(&mut table);
+                }
+                assert!(!table.routes.migrating() && !table.reuse_index.migrating());
+            });
+            // The original capacity and the ability to schedule must survive.
+            insert_range(&mut table, GROWTH_KEYS..2 * GROWTH_KEYS);
+            assert!(table.take_index_growth().is_some());
+        }
+    }
+
+    #[test]
+    fn scope_directory_moves_while_members_change_and_scopes_are_reused() {
+        let mut table = LocalRouteTable::default();
+        let scoped = |i: usize, version| {
+            let mut route = growth_route(i, version);
+            route.namespace = Some(NamespaceScope::new("tenant", "domain", format!("set-{i}")));
+            route
+        };
+        for i in 0..GROWTH_KEYS {
+            let route = scoped(i, 1);
+            table.replace(&route.key, Some(&route));
+        }
+        let mut changed = false;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            if !changed && table.scope_index.migrating() {
+                for i in (0..GROWTH_KEYS).step_by(17) {
+                    let route = scoped(i, 2);
+                    let scope = route.namespace.as_ref().unwrap();
+                    table.replace(&route.key, None);
+                    assert!(table.list_in_scope(scope).is_empty());
+                    table.replace(&route.key, Some(&route));
+                }
+                changed = true;
+            }
+        });
+        assert!(changed && !table.scope_index.migrating());
+        assert_eq!(table.scope_index.len(), GROWTH_KEYS);
+        for i in 0..GROWTH_KEYS {
+            let route = scoped(i, if i % 17 == 0 { 2 } else { 1 });
+            assert_eq!(
+                table.list_in_scope(route.namespace.as_ref().unwrap()),
+                vec![route]
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_work_retries_and_stale_work_cannot_resize_a_replacement() {
+        let mut table = LocalRouteTable::default();
+        insert_range(&mut table, 0..GROWTH_KEYS);
+        drop(table.take_index_growth().unwrap());
+        insert_range(&mut table, GROWTH_KEYS..GROWTH_KEYS + 1);
+        let stale = table.take_index_growth().unwrap();
+        let mut replacement = LocalRouteTable::default();
+        insert_range(&mut replacement, 0..GROWTH_KEYS + 100);
+        let mut visits = 0;
+        stale.run(|step| {
+            visits += 1;
+            step(&mut replacement);
+        });
+        // The route and reuse indexes each reject their task on the first visit.
+        assert_eq!(visits, 2);
+        replacement
+            .take_index_growth()
+            .unwrap()
+            .run(|step| step(&mut replacement));
+        assert_eq!(replacement.list_routes().len(), GROWTH_KEYS + 100);
+        assert_gauges_match_routes(&replacement);
+    }
+
+    #[test]
+    fn foreground_can_outgrow_a_pending_resize_and_schedule_the_next_one() {
+        let mut table = LocalRouteTable::default();
+        insert_range(&mut table, 0..GROWTH_KEYS);
+        let stale = table.take_index_growth().unwrap();
+        // Simulate a batch passing the old capacity before publication.
+        insert_range(&mut table, GROWTH_KEYS..16_000);
+        let mut visits = 0;
+        stale.run(|step| {
+            visits += 1;
+            step(&mut table);
+        });
+        // The route and reuse indexes each reject their task on the first visit.
+        assert_eq!(visits, 2);
+        insert_range(&mut table, 16_000..26_000);
+        let mut steps = 0;
+        let mut inserted = false;
+        table.take_index_growth().unwrap().run(|step| {
+            step(&mut table);
+            steps += 1;
+            if !inserted && table.routes.migrating() {
+                inserted = true;
+                // Continue past destination capacity while the source is live.
+                insert_range(&mut table, 26_000..60_000);
+            }
+        });
+        assert!(inserted && steps > 1);
+        assert_eq!(table.list_routes().len(), 60_000);
+        for i in 0..60_000 {
+            let key = ObjectKey::new(format!("tenant::route-{i}"));
+            assert_eq!(table.get(&key), Some(test_route(&key, 1)));
+        }
+        assert_gauges_match_routes(&table);
+    }
+
     #[test]
     fn repeated_owner_scope_and_compatibility_changes_preserve_index_contracts() {
         let mut table = LocalRouteTable::default();
@@ -1686,7 +2121,7 @@ mod tests {
             pointer
         );
         assert_eq!(
-            table.scope_index[&scope].iter().next().unwrap().as_ptr(),
+            table.scope_index[&scope].keys().next().unwrap().as_ptr(),
             pointer
         );
         assert!(table.reuse_index[&reuse_fingerprint(&reuse)].is_inline());
@@ -1882,7 +2317,7 @@ mod tests {
 
     fn assert_gauges_match_routes(table: &LocalRouteTable) {
         let mut expected = RouteGaugeSnapshot::default();
-        for (key, route) in &table.routes {
+        for (key, route) in table.routes.iter() {
             let tenant = key
                 .split_once("::")
                 .or_else(|| key.split_once('/'))
