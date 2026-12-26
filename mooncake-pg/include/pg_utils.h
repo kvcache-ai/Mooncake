@@ -63,6 +63,16 @@ struct BackoffWaiterConfig {
     std::chrono::microseconds max_sleep{100000};  // 100ms
 
     /**
+     * @brief Optional wall-clock busy-wait window before falling back to
+     * spin_limit / yield_limit / sleep.
+     *
+     * Measured with std::chrono::steady_clock rather than counted in
+     * iterations, because PAUSE (x86) and YIELD (Arm) costs differ by orders of
+     * magnitude across CPUs. A value of 0 disables timed spinning.
+     */
+    std::chrono::microseconds spin_duration{0};
+
+    /**
      * @brief Creates a configuration that skips spinning and yielding, using
      * only sleep-based backoff.
      *
@@ -94,7 +104,8 @@ struct BackoffWaiterConfig {
 /**
  * @brief A waiting utility with adaptive backoff strategy.
  *
- * This class provides a three-stage backoff mechanism (Spin -> Yield -> Sleep)
+ * This class provides a multi-stage backoff mechanism
+ * (optional timed Spin -> counted Spin -> Yield -> Sleep)
  * designed for efficiently polling asynchronous operations. It minimizes
  * latency for fast operations by using CPU spinning initially, then
  * progressively reduces CPU usage through thread yielding and exponential sleep
@@ -109,6 +120,8 @@ class BackoffWaiter {
     void reset() noexcept {
         spin_count_ = 0;
         yield_count_ = 0;
+        spin_deadline_ = {};
+        spin_deadline_set_ = false;
         current_sleep_ = config_.init_sleep;
     }
 
@@ -134,6 +147,17 @@ class BackoffWaiter {
      * @endcode
      */
     void step() {
+        if (config_.spin_duration.count() > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!spin_deadline_set_) {
+                spin_deadline_ = now + config_.spin_duration;
+                spin_deadline_set_ = true;
+            }
+            if (now < spin_deadline_) {
+                MOONCAKE_PG_PAUSE();
+                return;
+            }
+        }
         if (spin_count_ < config_.spin_limit) {
             MOONCAKE_PG_PAUSE();
             ++spin_count_;
@@ -196,6 +220,8 @@ class BackoffWaiter {
     BackoffWaiterConfig config_;
     uint32_t spin_count_{0};
     uint32_t yield_count_{0};
+    std::chrono::steady_clock::time_point spin_deadline_{};
+    bool spin_deadline_set_{false};
     std::chrono::microseconds current_sleep_;
 };
 

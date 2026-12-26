@@ -415,6 +415,11 @@ Status Workers::submit(RdmaSliceList& slice_list, int worker_id) {
     return Status::OK();
 }
 
+int64_t Workers::inflightSlices(int worker_id) const {
+    return worker_context_[worker_id].inflight_slices.load(
+        std::memory_order_relaxed);
+}
+
 Status Workers::submit(RdmaSlice* slice) {
     RdmaSliceList slice_list;
     slice_list.first = slice;
@@ -568,6 +573,56 @@ void Workers::releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
         device_selector_->release(charged, slice->length, latency);
 }
 
+void Workers::releaseSliceQuotaInPass(WorkerContext& worker, RdmaSlice* slice,
+                                      uint64_t now_ns, double latency) {
+    auto& run = worker.release_run;
+    if (!run.active || run.now_ns != now_ns) {
+        releaseSliceQuota(slice, now_ns, latency);
+        return;
+    }
+    if (!slice || !device_selector_) return;
+    // The slice gives up both devices now, as releaseSliceQuota() does, so
+    // no other path releases it again; only the shared counters wait for
+    // the rest of the pass.
+    const int posted =
+        slice->posted_dev.exchange(-1, std::memory_order_acq_rel);
+    const int charged =
+        slice->charged_dev.exchange(-1, std::memory_order_acq_rel);
+    if ((posted >= 0 && run.ended_bytes > 0 && posted != run.ended_dev) ||
+        (charged >= 0 && run.released_bytes > 0 && charged != run.released_dev))
+        settleReleases(worker);
+    if (posted >= 0) {
+        run.ended_dev = posted;
+        run.ended_bytes += slice->length;
+    }
+    if (charged >= 0) {
+        run.released_dev = charged;
+        run.released_bytes += slice->length;
+        if (latency > 0.0) {
+            ++run.samples;
+            run.sum_observed_bps += slice->length / latency;
+        }
+    }
+}
+
+void Workers::settleReleases(WorkerContext& worker) {
+    auto& run = worker.release_run;
+    // As releaseSliceQuota() does per slice: the posted backlog first, then
+    // the charge.
+    if (run.ended_bytes > 0)
+        device_selector_->notePostEnded(run.ended_dev, run.ended_bytes,
+                                        run.now_ns);
+    if (run.released_bytes > 0)
+        device_selector_->releaseBatch(run.released_dev, run.released_bytes,
+                                       run.samples, run.sum_observed_bps);
+    run.ended_dev = -1;
+    run.ended_bytes = 0;
+    run.released_dev = -1;
+    run.released_bytes = 0;
+    run.samples = 0;
+    run.sum_observed_bps = 0.0;
+}
+
 Workers::WorkerContext* Workers::ownerContext(const RdmaSlice* slice) {
     if (!worker_context_ || !slice) return nullptr;
     const int lane = slice->owner_worker.load(std::memory_order_relaxed);
@@ -651,8 +706,27 @@ void Workers::notePostedSlice(RdmaSlice* slice) {
 void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
                          uint64_t post_ts) {
     slice->submit_ts = post_ts;
-    notePostedSlice(slice);
+    // Within a submitSlices() call every slice goes to one device, whose
+    // backlog flushPostCharge() charges once, before the post. Each slice
+    // still records the device, so its release goes there.
+    auto& charge = worker.post_charge;
+    if (charge.active && charge.dev == slice->source_dev_id &&
+        device_selector_) {
+        int none = -1;
+        if (slice->posted_dev.compare_exchange_strong(
+                none, slice->source_dev_id, std::memory_order_acq_rel))
+            charge.bytes += slice->length;
+    } else {
+        notePostedSlice(slice);
+    }
     worker.inflight_slice_set.insert(slice);
+}
+
+void Workers::flushPostCharge(WorkerContext& worker) {
+    auto& charge = worker.post_charge;
+    if (charge.bytes == 0 || !device_selector_) return;
+    device_selector_->notePosted(charge.dev, charge.bytes, charge.ts);
+    charge.bytes = 0;
 }
 
 std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
@@ -784,6 +858,10 @@ void Workers::asyncPostSend() {
     size_t round_slices = 0;
     for (const auto& slice_list : result) round_slices += slice_list.num_slices;
     worker.route_memo.active = round_slices > 1;
+    // One device choice for the round's slices: the load each device had
+    // when the round began, plus what the round itself placed.
+    if (device_selector_ && round_slices > 1)
+        device_selector_->beginRound(worker.sel_round);
     for (auto& slice_list : result) {
         if (slice_list.num_slices == 0) continue;
         auto slice = slice_list.first;
@@ -837,6 +915,8 @@ void Workers::asyncPostSend() {
         worker.route_memo.active = false;
         if (worker.route_memo.valid) worker.route_memo.clear();
     }
+    // Settle the round's charges before anything is posted.
+    if (worker.sel_round.active()) device_selector_->endRound(worker.sel_round);
 
     for (auto& entry : worker.requests) {
         auto& path = entry.first;
@@ -910,9 +990,18 @@ void Workers::asyncPostSend() {
         // poller that finds no posted device on the slice would leave the
         // device's backlog holding these bytes for good.
         const uint64_t post_ts = getCurrentTimeInNano();
+        auto& post_charge = worker.post_charge;
+        post_charge.active = device_selector_ != nullptr;
+        post_charge.dev = path.local_device_id;
+        post_charge.bytes = 0;
+        post_charge.ts = post_ts;
         int num_submitted = endpoint->submitSlices(
             slices, tl_wid,
-            [&](RdmaSlice* posted) { markPosted(worker, posted, post_ts); });
+            [&](RdmaSlice* posted) { markPosted(worker, posted, post_ts); },
+            [&]() { flushPostCharge(worker); });
+        // Nothing is left unless submitSlices() returned before posting.
+        flushPostCharge(worker);
+        post_charge.active = false;
         int first_failed = num_submitted;
         for (int id = 0; id < num_submitted; ++id) {
             if (slices[id]->failed) {
@@ -1152,7 +1241,9 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         ewma_sample ? (poll_ts - slice->submit_ts) / 1e9 : 0.0;
     const int dev_id = slice->source_dev_id;
     const uint64_t moved = slice->length;
-    releaseSliceQuota(slice, poll_ts, sample_lat_sec);
+    releaseSliceQuotaInPass(worker, slice, poll_ts, sample_lat_sec);
+    // The pass's releases are all in before its transmit sample below.
+    if (last_in_pass && worker.release_run.active) settleReleases(worker);
     // The transmit estimate is metered from bytes completed over the time
     // the NIC spent busy, so it needs the release above to have taken this
     // slice out of the backlog first -- that is what closes the stretch.
@@ -1347,6 +1438,10 @@ void Workers::asyncPollCq() {
         int nr_poll = cq->poll(kPollCount, wc);
         if (nr_poll <= 0) continue;
         auto poll_ts = getCurrentTimeInNano();
+        // The pass's selector releases, settled per device.
+        auto& release_run = worker.release_run;
+        release_run.active = device_selector_ != nullptr && nr_poll > 0;
+        release_run.now_ns = poll_ts;
 
         if (!use_prefix) {
             // Fast path: batch consecutive IBV_WC_SUCCESS CQEs targeting the
@@ -1375,6 +1470,10 @@ void Workers::asyncPollCq() {
             int last_success_dev = -1;
 
             auto flush_moved = [&]() {
+                // The run's selector releases go first, as
+                // releaseSliceQuota() releases a slice before its bytes
+                // count as completed.
+                if (release_run.active) settleReleases(worker);
                 if (device_selector_ && moved_bytes > 0 && moved_dev >= 0) {
                     device_selector_->noteCompleted(moved_dev, moved_bytes);
                 }
@@ -1471,7 +1570,6 @@ void Workers::asyncPollCq() {
                             (poll_ts - slice->submit_ts) / 1e9;
                         const int dev_id = slice->source_dev_id;
                         const uint64_t len = slice->length;
-                        releaseSliceQuota(slice, poll_ts, sample_lat_sec);
                         if (device_selector_) {
                             if (dev_id != moved_dev) {
                                 flush_moved();
@@ -1480,6 +1578,10 @@ void Workers::asyncPollCq() {
                             moved_bytes += len;
                             last_success_dev = dev_id;
                         }
+                        // After the device check above, so a slice is
+                        // settled with the rest of its device's run.
+                        releaseSliceQuotaInPass(worker, slice, poll_ts,
+                                                sample_lat_sec);
                         const int lane = slice->counted_lane.exchange(
                             -1, std::memory_order_acq_rel);
                         if (lane == self_lane) {
@@ -1500,6 +1602,10 @@ void Workers::asyncPollCq() {
                                  i + 1 == nr_poll);
             }
             flush_run();
+            if (release_run.active) {
+                settleReleases(worker);
+                release_run.active = false;
+            }
             if (device_selector_ && last_success_dev >= 0) {
                 device_selector_->maybeSampleTransmit(last_success_dev,
                                                       poll_ts);
@@ -1537,6 +1643,10 @@ void Workers::asyncPollCq() {
                     i + 1 == nr_poll && index + 1 == completion_prefix.size(),
                     true, true);
             }
+        }
+        if (release_run.active) {
+            settleReleases(worker);
+            release_run.active = false;
         }
     }
 }
@@ -1965,9 +2075,13 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
             rail.localDeviceMask(
                 *target.topo_entry,
                 source.segment->machine_id == target.segment->machine_id);
-        CHECK_STATUS(device_selector_->allocate(
-            slice->length, source.topo_entry->name, slice->source_dev_id,
-            slice->priority, device_mask));
+        if (!worker.sel_round.active() ||
+            !device_selector_->allocateInRound(
+                worker.sel_round, source.topo_entry, slice->length,
+                slice->priority, device_mask, slice->source_dev_id))
+            CHECK_STATUS(device_selector_->allocate(
+                slice->length, source.topo_entry->name, slice->source_dev_id,
+                slice->priority, device_mask));
         slice->charged_dev = slice->source_dev_id;
     }
 

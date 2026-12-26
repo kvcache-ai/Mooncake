@@ -45,16 +45,15 @@ class MetricsConfigLoader {
     // Priority: Config file > Environment variables > Defaults
     static MetricsConfig loadWithDefaults(const Config* config = nullptr);
 
+    static MetricsConfig loadWithDefaults(const Config* config,
+                                          ConfigResolver& resolver);
+
     // Validate configuration
     static bool validateConfig(const MetricsConfig& config,
                                std::string* error_msg = nullptr);
 
     // Get default configuration
     static MetricsConfig getDefaultConfig();
-
-   private:
-    // Apply environment variable overrides to config
-    static void applyEnvironmentOverrides(MetricsConfig& config);
 };
 
 // Configuration keys used in config files and environment variables

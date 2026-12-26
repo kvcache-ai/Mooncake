@@ -61,7 +61,7 @@ Main capabilities:
 Remote read behavior:
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
-- unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
+- unregistered destinations use the full scratch window when uncontended. With other reservations or waiters, the planner targets half the remaining free bytes per chunk, rounding up to a whole object. If no object fits temporarily, reads wait for a release within the original request deadline. Objects too large for any single scratch region still use direct single-object reads
 - `put_from` and `batch_put_from` now preserve the same registered-buffer zero-copy contract for remote writes: the transport request sources point at the caller-registered buffer ranges instead of a scratch copy
 - non-host-readable registered sources such as CUDA buffers are never exposed as CPU slices; routed writes use the registered transfer source directly, reject local/staged fallback placement, and publish replicas without a CPU payload checksum
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
@@ -169,12 +169,18 @@ scan or a retention timeout.
 
 Reads prefer readable hot replicas. When hot replicas are unavailable, an
 owner-routed materialized SSD backing can serve single and batch reads while
-the route retains its hot replica records and version. These mixed-route SSD
-reads use staging without promoting another hot copy; existing reader pins and
-acknowledgements protect and release the staging buffers. Reads resume using
-the retained hot replicas after their owners become readable and republish
-their segment metadata through the existing recovery flow. Cold-only routes
-keep their existing restore promotion behavior.
+the route retains its hot replica records. If no hot replica is readable, the
+existing restore promotion path attempts to append a DRAM replica, subject to
+its queue and memory limits. Promotion preserves the old records and cold
+backing, rechecks hot availability using the reader's membership and suspect
+state, and publishes with a versioned CAS. For mixed routes, the reader queues
+promotion after receiving and validating the SSD payload; the SSD owner does
+not need to observe the hot owner's failure. A
+concurrent replica update prevents the stale promotion from replacing it.
+Reader pins and acknowledgements protect and release staging buffers. Reads
+prefer hot copies again after promotion or recovery of the original owner.
+Cold-only routes keep their existing restore promotion behavior; NoF reads do
+not trigger this promotion.
 
 ### Metadata-only routing
 

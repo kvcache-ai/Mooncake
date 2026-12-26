@@ -351,6 +351,101 @@ TEST(TransportSelectorTest,
     EXPECT_EQ(fabric_selector.select(ctx, transports).transport, TPU);
 }
 
+TEST(TransportSelectorTest, ForceTcpKeepsLocalXpuCopiesOnTheXpuTransport) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/force_tcp", true);
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {XPU, TCP}) {
+        transports[type] = std::make_shared<FakeTransport>(type);
+        auto* fake = static_cast<FakeTransport*>(transports[type].get());
+        fake->setGpuToDram(true);
+        fake->setDramToGpu(true);
+        fake->setGpuToGpu(true);
+    }
+    static_cast<FakeTransport*>(transports[TCP].get())->setDramToDram(true);
+
+    std::vector<TransportType> buffer_transports = {TCP, XPU};
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_segment = true;
+    ctx.local_memory_type = MTYPE_XPU;  // VRAM -> host stage / local DRAM
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.buffer_transports = &buffer_transports;
+    EXPECT_EQ(selector.select(ctx, transports).transport, XPU);
+    EXPECT_EQ(selector.select(ctx, transports, 1).transport, TCP);
+    EXPECT_EQ(selector.select(ctx, transports, 0, TCP).transport, TCP);
+
+    ctx.local_memory_type = MTYPE_CPU;  // host stage / local DRAM -> VRAM
+    ctx.remote_memory_type = MTYPE_XPU;
+    EXPECT_EQ(selector.select(ctx, transports).transport, XPU);
+
+    ctx.local_memory_type = MTYPE_XPU;  // intra-process VRAM -> VRAM
+    ctx.remote_memory_type = MTYPE_XPU;
+    EXPECT_EQ(selector.select(ctx, transports).transport, XPU);
+
+    // Peer segments are network hops: force_tcp still suppresses XPU IPC.
+    ctx.local_segment = false;
+    ctx.xpu_ipc = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, TCP);
+}
+
+TEST(TransportSelectorTest,
+     PolicyAndForceFabricKeepLocalXpuCopiesOnTheXpuTransport) {
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    for (auto type : {XPU, TCP, HP_TCP, RDMA, FABRIC}) {
+        transports[type] = std::make_shared<FakeTransport>(type);
+        auto* fake = static_cast<FakeTransport*>(transports[type].get());
+        fake->setDramToDram(true);
+        if (type != HP_TCP) {
+            fake->setGpuToDram(true);
+            fake->setDramToGpu(true);
+            fake->setGpuToGpu(true);
+        }
+    }
+
+    SelectionContext ctx;
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_segment = true;
+    ctx.local_memory_type = MTYPE_XPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+
+    for (const char* net_policy : {R"({"policy":[{"name":"xpu_rdma",
+             "segment_type":"memory","transports":["rdma"]}]})",
+                                   R"({"policy":[{"name":"xpu_hp_tcp",
+             "segment_type":"memory","transports":["hp_tcp"]}]})"}) {
+        auto policy_conf = std::make_shared<Config>();
+        ASSERT_TRUE(policy_conf->load(net_policy).ok());
+        TransportSelector policy_selector(policy_conf);
+        ctx.local_memory_type = MTYPE_XPU;
+        ctx.remote_memory_type = MTYPE_CPU;
+        EXPECT_EQ(policy_selector.select(ctx, transports).transport, XPU);
+        EXPECT_EQ(policy_selector.select(ctx, transports, 0, TCP).transport,
+                  UNSPEC);
+        ctx.local_memory_type = MTYPE_CPU;
+        ctx.remote_memory_type = MTYPE_XPU;
+        EXPECT_EQ(policy_selector.select(ctx, transports).transport, XPU);
+        ctx.local_memory_type = MTYPE_XPU;
+        ctx.remote_memory_type = MTYPE_XPU;
+        EXPECT_EQ(policy_selector.select(ctx, transports).transport, XPU);
+    }
+
+    auto fabric_conf = std::make_shared<Config>();
+    fabric_conf->set("transports/force_fabric", true);
+    TransportSelector fabric_selector(fabric_conf);
+    ctx.local_memory_type = MTYPE_XPU;
+    ctx.remote_memory_type = MTYPE_CPU;
+    EXPECT_EQ(fabric_selector.select(ctx, transports).transport, XPU);
+    ctx.local_memory_type = MTYPE_CPU;
+    ctx.remote_memory_type = MTYPE_XPU;
+    EXPECT_EQ(fabric_selector.select(ctx, transports).transport, XPU);
+}
+
 TEST(TransportSelectorTest,
      HostStagingRespectsBufferTransportsUnderExplicitPolicy) {
     auto conf = std::make_shared<Config>();
@@ -1340,6 +1435,37 @@ TEST(TransportSelectorTest, NvLinkAvailableSameMachine) {
     auto result = selector.select(ctx, transports);
     EXPECT_EQ(result.transport, NVLINK)
         << "NVLINK should be available for same-machine transfers";
+}
+
+TEST(TransportSelectorTest, NvLinkRequiresPeerExportAcrossProcesses) {
+    auto conf = std::make_shared<Config>();
+    ASSERT_TRUE(
+        conf->load(
+                R"({"policy":[{"name":"prefer_nvlink","segment_type":"memory","transports":["nvlink","rdma"]}]})")
+            .ok());
+    TransportSelector selector(conf);
+
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    transports[NVLINK] = std::make_shared<FakeTransport>(NVLINK);
+    static_cast<FakeTransport*>(transports[NVLINK].get())->setGpuToDram(true);
+    transports[RDMA] = std::make_shared<FakeTransport>(RDMA);
+    static_cast<FakeTransport*>(transports[RDMA].get())->setGpuToDram(true);
+
+    std::vector<TransportType> buffer_transports = {NVLINK, RDMA};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.same_machine = true;
+    ctx.local_memory_type = MTYPE_CUDA;
+    ctx.remote_memory_type = MTYPE_CPU;
+    ctx.buffer_transports = &buffer_transports;
+    ctx.nvlink_peer_ready = false;
+
+    // Cross-process peer buffer without NVLink export must skip NVLINK.
+    EXPECT_EQ(selector.select(ctx, transports).transport, RDMA);
+    // Same-process local segment bypasses relocation and keeps NVLINK.
+    ctx.local_segment = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, NVLINK);
 }
 
 TEST(TransportSelectorTest, HylinkAvailableSameMachine) {

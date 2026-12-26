@@ -189,6 +189,7 @@ static Status convertConfToRdmaParams(std::shared_ptr<Config> conf,
     SET_ENDPOINT(max_qp_wr, params->endpoint.max_qp_wr);
     SET_ENDPOINT(signal_interval, params->endpoint.signal_interval);
     SET_ENDPOINT(max_inline_bytes, params->endpoint.max_inline_bytes);
+    SET_ENDPOINT(enable_notifications, params->endpoint.enable_notifications);
     SET_ENDPOINT(pkey_index, params->endpoint.pkey_index);
     SET_ENDPOINT(hop_limit, params->endpoint.hop_limit);
     SET_ENDPOINT(flow_label, params->endpoint.flow_label);
@@ -415,8 +416,10 @@ Status RdmaTransport::install(std::string& local_segment_name,
     workers_->start();
 
     // Start notification worker thread
-    notify_worker_running_ = true;
-    notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    if (params_->endpoint.enable_notifications) {
+        notify_worker_running_ = true;
+        notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
+    }
 
     installed_ = true;
     caps.dram_to_dram = true;
@@ -574,6 +577,26 @@ Status RdmaTransport::freeSubBatch(SubBatchRef& batch) {
     return Status::OK();
 }
 
+static constexpr uint64_t kSmallSliceBytes = 64 * 1024;
+
+static int leastBusyWorker(const Workers& workers,
+                           const std::vector<RdmaSliceList>& unsent,
+                           int first_worker) {
+    const int num_workers = static_cast<int>(unsent.size());
+    int least_busy = 0;
+    int64_t fewest_slices = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < num_workers; ++i) {
+        const int worker = (first_worker + i) % num_workers;
+        const int64_t slices =
+            unsent[worker].num_slices + workers.inflightSlices(worker);
+        if (slices < fewest_slices) {
+            least_busy = worker;
+            fewest_slices = slices;
+        }
+    }
+    return least_busy;
+}
+
 Status RdmaTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
     auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
@@ -668,6 +691,12 @@ Status RdmaTransport::submitTransferTasks(
                     << "Device quota allocation failed: " << status.message();
             }
         }
+
+        const bool large_single_slice =
+            num_slices == 1 && request.length > kSmallSliceBytes;
+        if (large_single_slice)
+            next_worker_idx =
+                leastBusyWorker(*workers_, slice_lists, tl_caller_id);
 
         uint64_t offset = 0;
         for (uint64_t slice_idx = 0; slice_idx < num_slices; ++slice_idx) {
@@ -814,7 +843,7 @@ bool RdmaTransport::warmupMemory(void* addr, size_t length) {
     // Warm-up is a plain ibv_reg_mr; device memory has no host pages.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_XPU || memory_type == MTYPE_MLU ||
-        memory_type == MTYPE_CUDA)
+        memory_type == MTYPE_CUDA || memory_type == MTYPE_TPU)
         return false;
     unsigned hwc = std::thread::hardware_concurrency();
     if (hwc < 4) return false;
@@ -1099,6 +1128,8 @@ Status RdmaTransport::sendNotification(SegmentID target_id,
     // still reach the peer over the control plane, so they are reported with
     // codes TransferEngineImpl::sendNotification() recognizes as "channel
     // unavailable" rather than as a generic internal error.
+    if (!params_->endpoint.enable_notifications)
+        return Status::RdmaError("RDMA notifications are disabled" LOC_MARK);
     Status failure;
     auto endpoint = getEndpoint(target_id, LOCAL_SEGMENT_ID, &failure);
     if (!endpoint) return notifyStatusForEndpointFailure(failure);

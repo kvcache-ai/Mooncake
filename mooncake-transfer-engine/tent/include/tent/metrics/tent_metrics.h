@@ -191,6 +191,17 @@ class TentMetrics {
     std::string getJsonMetrics();
     std::string getSummaryString();
 
+    // A single consistent observation, including when another engine
+    // initialized us.
+    struct Snapshot {
+        bool initialized;
+        bool enabled;
+        bool http_start_failed;
+        uint16_t port;
+        MetricsConfig config;
+    };
+    Snapshot snapshot();
+
     // Check if initialized
     bool isInitialized() const { return initialized_; }
 
@@ -218,6 +229,7 @@ class TentMetrics {
 
     // Serializes process-wide initialize/shutdown and protects config_.
     std::mutex lifecycle_mutex_;
+    bool http_start_failed_{false};
 
     std::atomic<bool> initialized_{false};
     MetricsConfig config_;

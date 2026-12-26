@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "numa_first_touch.h"
 #include "tent_backend.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
@@ -113,6 +114,27 @@ class TENTConfigTest : public testing::Test {
                 return node;
         }
         return -1;
+    }
+
+    static std::unique_ptr<TransferEngine> makeEngine() {
+        auto conf = std::make_shared<Config>();
+        conf->set("metadata_type", "p2p");
+        conf->set("rpc_server_hostname", "127.0.0.1");
+        conf->set("rpc_server_port", 0);
+        conf->set("log_level", "warning");
+        for (int type = 1; type < kSupportedTransportTypes; ++type) {
+            conf->set("transports/" +
+                          std::string(transportTypeName(
+                              static_cast<TransportType>(type))) +
+                          "/enable",
+                      false);
+        }
+        auto engine = std::make_unique<TransferEngine>(conf);
+        TransferEngineImplTestPeer::install(
+            *engine, RDMA, std::make_shared<RecordingTransport>(RDMA));
+        TransferEngineImplTestPeer::install(
+            *engine, MLU, std::make_shared<RecordingTransport>(MLU));
+        return engine;
     }
 
     std::string saved_transport_, saved_segment_, saved_mix_, saved_backend_;
@@ -283,6 +305,39 @@ TEST(DramNumaNodeSelection, ExplicitNodeMustBeUsable) {
         selectDramNumaNodes(0, false, -1, graceLikeUsable, nodes, error));
 }
 
+TEST_F(TENTConfigTest, DramBuffersAreOnTheNodeTheyAreLabelledWith) {
+    std::string error;
+    std::vector<int> nodes;
+    ASSERT_TRUE(XferBenchConfig::resolveDramNumaNodes(nodes, error)) << error;
+    if (nodes.size() < 2) GTEST_SKIP() << "Needs two NUMA nodes";
+    XferBenchConfig::xport_type.clear();
+    XferBenchConfig::total_buffer_size = 4 << 20;
+
+    for (int node : nodes) {
+        SCOPED_TRACE(node);
+        if (!CpuAffinityGuard(node).pinned())
+            GTEST_SKIP() << "Cannot run on node " << node;
+        const int other_node =
+            node == nodes.front() ? nodes.back() : nodes.front();
+        CpuAffinityGuard run_on_other_node(other_node);
+        if (!run_on_other_node.pinned())
+            GTEST_SKIP() << "Cannot run on node " << other_node;
+        XferBenchConfig::local_numa_id = node;
+        auto engine = makeEngine();
+        ASSERT_TRUE(engine->available());
+        auto* raw_engine = engine.get();
+        auto runner = TENTBenchRunnerTestPeer::make(std::move(engine));
+        ASSERT_EQ(TENTBenchRunnerTestPeer::allocateBuffers(*runner), 0);
+        const auto buffers =
+            TransferEngineImplTestPeer::localBuffers(*raw_engine);
+        ASSERT_EQ(buffers.size(), 1u);
+        EXPECT_EQ(buffers.front().location, "cpu:" + std::to_string(node));
+        const auto maps =
+            numaMapsLineFor(reinterpret_cast<void*>(buffers.front().addr));
+        EXPECT_EQ(parseNumaMapsPlacement(maps).dominant_node, node) << maps;
+    }
+}
+
 TEST_F(TENTConfigTest, UnspecifiedTransportRegistersAllEnabledTransports) {
     const int node = usableNumaNode();
     if (node < 0) GTEST_SKIP() << "No usable NUMA node";
@@ -290,30 +345,9 @@ TEST_F(TENTConfigTest, UnspecifiedTransportRegistersAllEnabledTransports) {
     XferBenchConfig::total_buffer_size = 4096;
     XferBenchConfig::seg_type = "DRAM";
 
-    auto make_engine = [] {
-        auto conf = std::make_shared<Config>();
-        conf->set("metadata_type", "p2p");
-        conf->set("rpc_server_hostname", "127.0.0.1");
-        conf->set("rpc_server_port", 0);
-        conf->set("log_level", "warning");
-        for (int type = 1; type < kSupportedTransportTypes; ++type) {
-            conf->set("transports/" +
-                          std::string(transportTypeName(
-                              static_cast<TransportType>(type))) +
-                          "/enable",
-                      false);
-        }
-        auto engine = std::make_unique<TransferEngine>(conf);
-        TransferEngineImplTestPeer::install(
-            *engine, RDMA, std::make_shared<RecordingTransport>(RDMA));
-        TransferEngineImplTestPeer::install(
-            *engine, MLU, std::make_shared<RecordingTransport>(MLU));
-        return engine;
-    };
-
     {
         XferBenchConfig::xport_type.clear();
-        auto engine = make_engine();
+        auto engine = makeEngine();
         ASSERT_TRUE(engine->available());
         auto* raw_engine = engine.get();
         auto runner = TENTBenchRunnerTestPeer::make(std::move(engine));
@@ -330,7 +364,7 @@ TEST_F(TENTConfigTest, UnspecifiedTransportRegistersAllEnabledTransports) {
 
     {
         XferBenchConfig::xport_type = "rdma";
-        auto engine = make_engine();
+        auto engine = makeEngine();
         ASSERT_TRUE(engine->available());
         auto* raw_engine = engine.get();
         auto runner = TENTBenchRunnerTestPeer::make(std::move(engine));

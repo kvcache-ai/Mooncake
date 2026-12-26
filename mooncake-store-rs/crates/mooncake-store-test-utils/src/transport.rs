@@ -700,9 +700,9 @@ impl FaultConfig {
     }
 }
 
-/// Wraps a `TestTransport` with fault injection controlled by a shared `FaultConfig`.
+/// Wraps a transport with fault injection controlled by a shared `FaultConfig`.
 pub struct FaultyTransport {
-    inner: Arc<TestTransport>,
+    inner: Arc<dyn StoreTransport>,
     pub faults: Arc<FaultConfig>,
 }
 
@@ -711,7 +711,7 @@ impl FaultyTransport {
     ///
     /// Returns the transport and the shared `FaultConfig` handle.  Tests hold
     /// the config handle to inject faults after construction.
-    pub fn new(inner: Arc<TestTransport>) -> (Self, Arc<FaultConfig>) {
+    pub fn new(inner: Arc<dyn StoreTransport>) -> (Self, Arc<FaultConfig>) {
         let faults = Arc::new(FaultConfig::default());
         let transport = Self {
             inner,

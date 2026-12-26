@@ -75,31 +75,6 @@ static std::vector<Topology::NicEntry> listInfiniBandDevices() {
     return devices;
 }
 
-static void filterInfiniBandDevices(std::vector<Topology::NicEntry>& devices,
-                                    std::shared_ptr<Config> conf) {
-    auto whitelist = conf->getArray<std::string>("topology/rdma_whitelist");
-    auto blacklist = conf->getArray<std::string>("topology/rdma_blacklist");
-    std::vector<Topology::NicEntry> new_devices;
-    if (!whitelist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(whitelist.begin(), whitelist.end(), entry.name) !=
-                whitelist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
-    if (!blacklist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(blacklist.begin(), blacklist.end(), entry.name) ==
-                blacklist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
-}
-
 static void discoverAscendTopology(std::vector<Topology::NicEntry>& nic_list,
                                    std::vector<Topology::MemEntry>& mem_list) {
     DIR* dir = opendir("/sys/devices/system/node");
@@ -155,7 +130,7 @@ static void insertFallbackMemEntry(int nic_list_count,
 Status AscendPlatform::probe(std::vector<Topology::NicEntry>& nic_list,
                              std::vector<Topology::MemEntry>& mem_list) {
     auto detected_nic = listInfiniBandDevices();
-    filterInfiniBandDevices(detected_nic, conf);
+    filterInfiniBandDevices(detected_nic);
     for (auto& entry : detected_nic) nic_list.push_back(entry);
     insertFallbackMemEntry((int)nic_list.size(), mem_list);
     discoverAscendTopology(nic_list, mem_list);
