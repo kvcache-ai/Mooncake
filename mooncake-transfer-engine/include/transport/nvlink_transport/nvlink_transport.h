@@ -28,6 +28,11 @@
 namespace mooncake {
 
 class TransferMetadata;
+#ifdef USE_CUDA
+namespace cuda_completion {
+struct Completion;
+}
+#endif
 
 // Backend-specific hooks for the CUDA-compatible IPC transport core.  The
 // transfer bookkeeping and batched-copy algorithm stay in NvlinkTransport;
@@ -131,6 +136,9 @@ class NvlinkTransport : public Transport {
     // A peer buffer mapped into this process. Each slice pins the mapping it
     // copies through until the copy completes; reclaim skips pinned entries.
     struct OpenedShmEntry {
+#ifdef USE_CUDA
+        NvlinkTransport* owner{nullptr};
+#endif
         void* shm_addr;
         uint64_t length;
         int device_id{-1};
@@ -205,6 +213,13 @@ class NvlinkTransport : public Transport {
     // A replaced allocation leaves the lookup at once but stays mapped until
     // no copy pins it, so an in-flight copy never sees it unmapped.
     std::vector<RetiredShmEntry> retired_remap_entries_;
+#ifdef USE_CUDA
+    // A failed drain must outlive the slice, which is about to be reused.
+    void retryPendingDrains(bool shutdown);
+    std::mutex drain_mutex_;
+    std::vector<std::pair<OpenedShmEntry*, cuda_completion::Completion*>>
+        pending_drains_;
+#endif
     RWSpinlock remap_lock_;
     // Serializes imports with reclaim, so their driver calls run outside
     // remap_lock_ and a buffer is never re-imported while it is unmapped.
