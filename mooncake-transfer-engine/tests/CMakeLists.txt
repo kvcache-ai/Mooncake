@@ -722,6 +722,9 @@ if(USE_UB)
     ub_large_seg_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  if(NOT URMA_LIBRARY)
+    target_compile_definitions(ub_large_seg_unit_test PRIVATE MC_TEST_MOCK_URMA)
+  endif()
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
 
   # Device identity when a UB device fails to initialize (#6053). The end-to-end

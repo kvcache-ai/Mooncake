@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,10 @@
 #include "transport/kunpeng_transport/ub_context.h"
 #include "transport/kunpeng_transport/ub_transport.h"
 #include "transport/kunpeng_transport/urma/urma_endpoint.h"
+
+#ifdef MC_TEST_MOCK_URMA
+size_t mockUrmaImportedJettyCount();
+#endif
 
 namespace mooncake {
 
@@ -57,6 +62,11 @@ class UbTransportTestPeer {
     static void addContext(UbTransport& transport,
                            std::shared_ptr<UbContext> context) {
         transport.context_list_.push_back(std::move(context));
+    }
+
+    static void replaceFirstContext(UbTransport& transport,
+                                    std::shared_ptr<UbContext> context) {
+        transport.context_list_.front() = std::move(context);
     }
 
     static int allocateLocalSegmentID(UbTransport& transport) {
@@ -158,7 +168,7 @@ class TestableTransferMetadata : public TransferMetadata {
         : TransferMetadata(std::move(storage_plugin)) {}
 };
 
-class FakeUbContext final : public UbContext {
+class FakeUbContext : public UbContext {
    public:
     struct PostedSlice {
         void* source_addr;
@@ -430,6 +440,301 @@ class UbLargeSegUnitTest : public ::testing::Test {
         return result;
     }
 };
+
+// Exercise the production posting and completion loops with two destinations
+// mapped to shard zero. The gates are released explicitly, with a timeout to
+// keep a failing test from hanging during worker shutdown.
+class RpcGate {
+   public:
+    void enter() {
+        std::unique_lock<std::mutex> lock(mu_);
+        ++entered_;
+        cv_.notify_all();
+        EXPECT_TRUE(cv_.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return released_; }));
+    }
+    bool waitEntered(int count = 1) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return entered_ >= count; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int entered_ = 0;
+    bool released_ = false;
+};
+
+class GatedStorage : public FakeMetadataStoragePlugin {
+   public:
+    RpcGate refresh;
+    bool get(const std::string& key, Json::Value& value) override {
+        if (key.find("slow-peer") != std::string::npos) refresh.enter();
+        return FakeMetadataStoragePlugin::get(key, value);
+    }
+};
+
+class WorkerTestEndpoint : public UbEndPoint {
+   public:
+    WorkerTestEndpoint(RpcGate& gate, std::atomic<Transport::Slice*>& posted)
+        : gate_(gate), posted_(posted) {}
+    int construct(GlobalConfig&) override { return 0; }
+    int deconstruct() override { return 0; }
+    void setPeerNicPath(const std::string& path) override {
+        peer_nic_path_ = path;
+    }
+    int setupConnectionsByActive() override {
+        if (peer_nic_path_.find("slow-peer") != std::string::npos) {
+            gate_.enter();
+            return ERR_ENDPOINT;
+        }
+        status_ = CONNECTED;
+        return 0;
+    }
+    int setupConnectionsByPassive(const HandShakeDesc&,
+                                  HandShakeDesc&) override {
+        if (!active()) return ERR_ENDPOINT;
+        status_ = CONNECTED;
+        return 0;
+    }
+    bool hasOutstandingSlice() const override { return false; }
+    const std::string toString() const override { return peer_nic_path_; }
+    int submitPostSend(std::vector<Transport::Slice*>& slices,
+                       std::vector<Transport::Slice*>& failed) override {
+        // Force one redispatch on an already connected peer.
+        if (peer_nic_path_.find("retry-peer") != std::string::npos &&
+            slices.back()->ub.retry_cnt == 0) {
+            failed.push_back(slices.back());
+        } else {
+            posted_.store(slices.back());
+        }
+        slices.pop_back();
+        return 0;
+    }
+
+   private:
+    void disconnectUnlocked() override {}
+    RpcGate& gate_;
+    std::atomic<Transport::Slice*>& posted_;
+};
+
+class WorkerTestContext : public FakeUbContext {
+   public:
+    using FakeUbContext::FakeUbContext;
+    RpcGate handshake;
+    std::shared_ptr<UbEndPoint> makeEndpoint() override {
+        return std::make_shared<WorkerTestEndpoint>(handshake, posted_);
+    }
+    int poll(int, Transport::Slice**, int& num_failed,
+             std::unordered_map<volatile int*, int>&, int) override {
+        num_failed = 0;
+        auto* slice = posted_.exchange(nullptr);
+        if (!slice) return 0;
+        slice->markSuccess();
+        return 1;
+    }
+    void* retrieveRemoteSeg(const std::string&) override { return this; }
+    ~WorkerTestContext() override {
+        if (event_fd_ >= 0) close(event_fd_);
+    }
+
+   private:
+    int construct(GlobalConfig&) override {
+        event_fd_ = epoll_create1(EPOLL_CLOEXEC);
+        return event_fd_ < 0 ? ERR_CONTEXT : 0;
+    }
+    std::atomic<Transport::Slice*> posted_{nullptr};
+};
+
+TEST_F(UbLargeSegUnitTest, PassiveHandshakeRecoversAfterActiveFailure) {
+    auto context = std::make_shared<WorkerTestContext>(
+        *transport_, topology_->getHcaList().front(), 0);
+    ASSERT_EQ(context->doConstruct(globalConfig()), 0);
+    UbTransportTestPeer::replaceFirstContext(*transport_, context);
+
+    TransferMetadata::HandShakeDesc peer{}, local{};
+    peer.local_nic_path = MakeNicPath("slow-peer", "ub_0");
+    peer.peer_nic_path = context->nicPath();
+    auto failed = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(failed, nullptr);
+    auto generation = failed->tryBeginActiveSetup();
+    ASSERT_TRUE(generation.has_value());
+    failed->finishActiveSetup(*generation, ERR_ENDPOINT);
+    ASSERT_FALSE(failed->active());
+
+    // No outgoing transfer or retry delay should be needed for recovery.
+    ASSERT_EQ(transport_->onSetupConnections(peer, local), 0);
+    auto current = context->endpoint(peer.local_nic_path);
+    ASSERT_NE(current, nullptr);
+    EXPECT_NE(current, failed);
+    EXPECT_TRUE(current->connected());
+    EXPECT_FALSE(failed->active());
+}
+
+bool awaitCount(const volatile uint64_t& count) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+TEST_F(UbLargeSegUnitTest,
+       MetadataRefreshProgressesWhenHandshakePoolIsSaturated) {
+    globalConfig().metacache = true;
+    bindMetadata(std::make_shared<TestableTransferMetadata>(
+        std::make_shared<FakeMetadataStoragePlugin>()));
+    ASSERT_EQ(topology_->parse(R"({"cpu:0":[["ub_0"],[]]})"), 0);
+    WorkerTestContext context(*transport_, "ub_0", 0);
+    ASSERT_EQ(context.doConstruct(globalConfig()), 0);
+    constexpr int kSlowPeers = 4;
+    constexpr uint64_t base = 4096;
+    Transport::Slice slices[kSlowPeers + 1]{};
+    Transport::TransferTask tasks[kSlowPeers + 1]{};
+    UbWorkerPool pool(context);
+    for (int i = 0; i <= kSlowPeers; ++i) {
+        const bool retry = i == kSlowPeers;
+        const auto name =
+            retry ? "retry-peer" : "slow-peer-" + std::to_string(i);
+        auto& slice = slices[i];
+        slice.task = &tasks[i];
+        slice.target_id = 80 + i * 8;
+        slice.ub.dest_addr = base;
+        slice.ub.retry_cnt = 0;
+        slice.ub.max_retry_cnt = retry ? 2 : 1;
+        slice.length = 16;
+        addRemoteSegment(slice.target_id, name, {{base, 4096}});
+        if (retry) {
+            ASSERT_EQ(metadata_->updateLocalSegmentDesc(slice.target_id), 0);
+            auto endpoint = context.endpoint(MakeNicPath(name, "ub_0"));
+            ASSERT_NE(endpoint, nullptr);
+            ASSERT_EQ(endpoint->setupConnectionsByActive(), 0);
+            ASSERT_TRUE(context.handshake.waitEntered(kSlowPeers));
+        }
+        ASSERT_EQ(pool.submitPostSend({&slice}), 0);
+    }
+    EXPECT_TRUE(awaitCount(tasks[kSlowPeers].success_slice_count));
+    context.handshake.release();
+}
+
+TEST_F(UbLargeSegUnitTest, PostingAndPollingContinueDuringPeerRpcs) {
+    auto storage = std::make_shared<GatedStorage>();
+    bindMetadata(std::make_shared<TestableTransferMetadata>(storage));
+    ASSERT_EQ(topology_->parse(R"({"cpu:0":[["ub_0"],[]]})"), 0);
+    constexpr uint64_t base = 4096;
+    addRemoteSegment(8, "slow-peer", {{base, 4096}});
+    addRemoteSegment(16, "healthy-peer", {{base, 4096}});
+    WorkerTestContext context(*transport_, "ub_0", 0);
+    ASSERT_EQ(context.doConstruct(globalConfig()), 0);
+
+    Transport::Slice slices[3]{};
+    Transport::TransferTask tasks[3]{};
+    UbWorkerPool pool(context);
+    auto submit = [&](int i, Transport::SegmentID target) {
+        slices[i].task = &tasks[i];
+        slices[i].ub.dest_addr = base;
+        slices[i].ub.max_retry_cnt = 2;
+        slices[i].target_id = target;
+        slices[i].length = 16;
+        return pool.submitPostSend({&slices[i]});
+    };
+    ASSERT_EQ(submit(0, 8), 0);
+    ASSERT_TRUE(context.handshake.waitEntered());
+    ASSERT_EQ(submit(1, 16), 0);
+    EXPECT_TRUE(awaitCount(tasks[1].success_slice_count));
+    context.handshake.release();
+
+    ASSERT_TRUE(storage->refresh.waitEntered());
+    ASSERT_EQ(submit(2, 16), 0);
+    EXPECT_TRUE(awaitCount(tasks[2].success_slice_count));
+    storage->refresh.release();
+    EXPECT_TRUE(awaitCount(tasks[0].failed_slice_count));
+}
+
+#ifdef MC_TEST_MOCK_URMA
+class UrmaHandshakeTest : public UbLargeSegUnitTest {
+   protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(UbLargeSegUnitTest::SetUp());
+        globalConfig().metacache = true;
+        ASSERT_TRUE(UrmaContext::init());
+        context =
+            std::make_unique<UrmaContext>(*transport_, "mock_urma_device", 1);
+        ASSERT_EQ(context->doConstruct(globalConfig()), 0);
+        int fd = -1;
+        const auto port = findAvailableTcpPort(fd);
+        ASSERT_NE(port, 0);
+        const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+        const auto name = maybeWrapIpV6(host) + ":" + std::to_string(port);
+        addRemoteSegment(8, name, {});
+        peer.local_nic_path = MakeNicPath(name, "ub_0");
+        peer.peer_nic_path = context->nicPath();
+        peer.jetty_num.assign(globalConfig().num_jetty_per_ep, 1);
+        const int rc = server.startHandshakeDaemon(
+            [this](const Desc&, Desc& reply) {
+                gate.enter();
+                reply = peer;
+                return 0;
+            },
+            port, fd);
+        ASSERT_EQ(rc, 0);
+        endpoint = context->endpoint(peer.local_nic_path);
+        ASSERT_NE(endpoint, nullptr);
+        auto generation = endpoint->tryBeginActiveSetup();
+        ASSERT_TRUE(generation.has_value());
+        active = std::async(std::launch::async, [this, gen = *generation] {
+            int result = endpoint->setupConnectionsByActive();
+            endpoint->finishActiveSetup(gen, result);
+            return result;
+        });
+        ASSERT_TRUE(gate.waitEntered());
+    }
+
+    void TearDown() override {
+        gate.release();
+        if (active.valid()) active.wait();
+        endpoint.reset();
+        context.reset();
+        UrmaContext::uninit();
+    }
+
+    using Desc = TransferMetadata::HandShakeDesc;
+    RpcGate gate;
+    Desc peer{};
+    TransferMetadata server{P2PHANDSHAKE};
+    std::unique_ptr<UrmaContext> context;
+    std::shared_ptr<UbEndPoint> endpoint;
+    std::future<int> active;
+};
+
+TEST_F(UrmaHandshakeTest, PassiveHandshakeWinsDuringActiveRpc) {
+    Desc reply{};
+    ASSERT_EQ(endpoint->setupConnectionsByPassive(peer, reply), 0);
+    ASSERT_TRUE(endpoint->connected());
+    ASSERT_EQ(mockUrmaImportedJettyCount(), peer.jetty_num.size());
+    gate.release();
+    EXPECT_EQ(active.get(), 0);
+    EXPECT_TRUE(endpoint->active());
+    EXPECT_TRUE(endpoint->connected());
+    EXPECT_EQ(mockUrmaImportedJettyCount(), peer.jetty_num.size());
+}
+
+TEST_F(UrmaHandshakeTest, ActiveHandshakeRejectsStaleReplyAfterDeconstruct) {
+    ASSERT_EQ(endpoint->deconstruct(), 0);
+    gate.release();
+    EXPECT_EQ(active.get(), ERR_ENDPOINT);
+    EXPECT_FALSE(endpoint->active());
+    EXPECT_FALSE(endpoint->connected());
+    EXPECT_EQ(mockUrmaImportedJettyCount(), 0u);
+}
+#endif
 
 TEST_F(UbLargeSegUnitTest, UrmaContextBoundaryChecks) {
     UrmaContext urma_ctx(*transport_, "mock_urma_device", 1);
