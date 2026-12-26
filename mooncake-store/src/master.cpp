@@ -477,6 +477,9 @@ DEFINE_uint64(snapshot_interval_seconds, 600,
               "Interval between standby batch OpLog snapshots in seconds");
 DEFINE_string(snapshot_object_store_type, "",
               "Batch OpLog snapshot object store type: local or s3");
+DEFINE_bool(weight_lineage_oplog_capability_confirmed, false,
+            "Confirm every configured OpLog standby supports weight lineage "
+            "entry types before enabling weight upserts");
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
@@ -828,6 +831,10 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                              &master_config.snapshot_interval_seconds, 600);
     default_config.GetString("snapshot_object_store_type",
                              &master_config.snapshot_object_store_type, "");
+    default_config.GetBool(
+        "weight_lineage_oplog_capability_confirmed",
+        &master_config.weight_lineage_oplog_capability_confirmed,
+        FLAGS_weight_lineage_oplog_capability_confirmed);
     default_config.GetInt32("oplog_poll_interval_ms",
                             &master_config.oplog_poll_interval_ms,
                             FLAGS_oplog_poll_interval_ms);
@@ -1406,6 +1413,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.snapshot_object_store_type =
             FLAGS_snapshot_object_store_type;
     }
+    if ((google::GetCommandLineFlagInfo(
+             "weight_lineage_oplog_capability_confirmed", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_lineage_oplog_capability_confirmed =
+            FLAGS_weight_lineage_oplog_capability_confirmed;
+    }
     if ((google::GetCommandLineFlagInfo("oplog_poll_interval_ms", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1736,6 +1750,12 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
     }
+    if (master_config.enable_oplog &&
+        master_config.weight_lineage_oplog_capability_confirmed &&
+        !master_config.weight_management_oplog_capability_confirmed) {
+        LOG(WARNING) << "Ignoring weight_lineage_oplog_capability_confirmed "
+                        "without weight_management_oplog_capability_confirmed";
+    }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
         return 1;
@@ -1856,6 +1876,8 @@ int main(int argc, char* argv[]) {
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
+        << ", weight_lineage_oplog_capability_confirmed="
+        << master_config.weight_lineage_oplog_capability_confirmed
         << ", oplog_prune_chunk_batch_count="
         << master_config.oplog_prune_chunk_batch_count
         << ", oplog_prune_max_batches_per_second="

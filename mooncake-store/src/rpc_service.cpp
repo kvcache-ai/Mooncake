@@ -135,7 +135,13 @@ class BatchErrorLogSampler {
 
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
-    if constexpr (requires { request.identity.tenant_id; }) {
+    if constexpr (requires { request.base_identity.tenant_id; }) {
+        request.base_identity.tenant_id = tenant_id.value();
+        request.target_identity.tenant_id = tenant_id.value();
+        if constexpr (requires { request.import.identity.tenant_id; }) {
+            request.import.identity.tenant_id = tenant_id.value();
+        }
+    } else if constexpr (requires { request.identity.tenant_id; }) {
         request.identity.tenant_id = tenant_id.value();
     } else {
         request.tenant_id = tenant_id.value();
@@ -2264,6 +2270,46 @@ WrappedMasterService::BeginWeightImport(const BeginWeightImportRequest& request,
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
+WrappedMasterService::BeginWeightUpsert(const BeginWeightUpsertRequest& request,
+                                        const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.BeginWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::CommitWeightUpsert(
+    const CommitWeightUpsertRequest& request, const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.CommitWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::AbortWeightUpsert(const AbortWeightUpsertRequest& request,
+                                        const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.AbortWeightUpsert(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightLineageMetadata>
+WrappedMasterService::GetWeightLineage(const GetWeightLineageRequest& request,
+                                       const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), false,
+        [this](const auto& bound) {
+            return master_service_.GetWeightLineage(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
 WrappedMasterService::CommitWeightImport(
     const CommitWeightImportRequest& request, const std::string& tenant_id) {
     return WithWeightRequestTenant(
@@ -2561,6 +2607,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(FetchTasks);
     MOONCAKE_REGISTER_POOLED_RPC(MarkTaskToComplete);
     MOONCAKE_REGISTER_POOLED_RPC(BeginWeightImport);
+    MOONCAKE_REGISTER_POOLED_RPC(BeginWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(CommitWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(AbortWeightUpsert);
+    MOONCAKE_REGISTER_POOLED_RPC(GetWeightLineage);
     MOONCAKE_REGISTER_POOLED_RPC(CommitWeightImport);
     MOONCAKE_REGISTER_POOLED_RPC(AbortWeightImport);
     MOONCAKE_REGISTER_POOLED_RPC(GetWeightRevision);

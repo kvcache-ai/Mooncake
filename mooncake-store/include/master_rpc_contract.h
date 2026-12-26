@@ -276,6 +276,18 @@ class MasterRpcContract {
     BeginWeightImport(const BeginWeightImportRequest& request,
                       const std::string& tenant_id = "default");
     tl::expected<WeightRevisionMetadata, WeightManagementError>
+    BeginWeightUpsert(const BeginWeightUpsertRequest& request,
+                      const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError>
+    CommitWeightUpsert(const CommitWeightUpsertRequest& request,
+                       const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError>
+    AbortWeightUpsert(const AbortWeightUpsertRequest& request,
+                      const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError> GetWeightLineage(
+        const GetWeightLineageRequest& request,
+        const std::string& tenant_id = "default");
+    tl::expected<WeightRevisionMetadata, WeightManagementError>
     CommitWeightImport(const CommitWeightImportRequest& request,
                        const std::string& tenant_id = "default");
     tl::expected<WeightRevisionMetadata, WeightManagementError>
@@ -484,6 +496,10 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CancelDrainJob);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(QuerySegmentStatus);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(QuerySegmentStatusById);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BeginWeightImport);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BeginWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CommitWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(AbortWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetWeightLineage);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CommitWeightImport);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(AbortWeightImport);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetWeightRevision);
