@@ -711,6 +711,63 @@ std::tuple<uint64_t, size_t> MooncakeEpBuffer::get_local_buffer_descriptor()
             static_cast<size_t>(num_ep_buffer_bytes) - control_bytes};
 }
 
+std::tuple<uint64_t, size_t, std::vector<int64_t>, std::vector<int64_t>, int>
+MooncakeEpBuffer::get_next_combine_buffer_descriptor(
+    int num_max_dispatch_tokens_per_rank, int hidden, int num_experts,
+    int rank_bound) const {
+    if (destroyed_ || gdr_buffer == nullptr) {
+        throw std::runtime_error("EP buffer is not available");
+    }
+    if (num_max_dispatch_tokens_per_rank <= 0 || hidden <= 0 ||
+        rank_bound <= 0) {
+        throw std::invalid_argument("invalid combine buffer view");
+    }
+
+    int effective_rank_bound;
+    int num_local_experts;
+    int capacity_experts;
+    size_t control_bytes;
+    if (elastic_enabled_) {
+        if (rank_bound < active_rank_bound_ || rank_bound > num_ranks) {
+            throw std::invalid_argument("invalid elastic combine buffer view");
+        }
+        effective_rank_bound = rank_bound;
+        num_local_experts = num_experts_per_rank_;
+        capacity_experts = num_ranks * num_experts_per_rank_;
+        control_bytes = 2 * static_cast<size_t>(num_ranks) * sizeof(int32_t);
+    } else {
+        if (num_experts <= 0 || num_experts % num_ranks != 0) {
+            throw std::invalid_argument("invalid combine buffer view");
+        }
+        effective_rank_bound = num_ranks;
+        num_local_experts = num_experts / num_ranks;
+        capacity_experts = num_experts;
+        control_bytes = 0;
+    }
+
+    BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
+                      num_ranks, capacity_experts);
+    if (layout.total_bytes + control_bytes >
+        static_cast<size_t>(num_ep_buffer_bytes)) {
+        throw std::invalid_argument(
+            "combine buffer view exceeds EP buffer allocation");
+    }
+
+    const auto& buffer = layout.buffers[buffer_idx];
+    const int64_t tokens_per_expert =
+        static_cast<int64_t>(effective_rank_bound) *
+        num_max_dispatch_tokens_per_rank;
+    const size_t num_elements =
+        static_cast<size_t>(num_local_experts) * tokens_per_expert * hidden;
+    const size_t num_bytes = num_elements * EP_BF16_SIZE;
+    const std::vector<int64_t> shape = {num_local_experts, tokens_per_expert,
+                                        hidden};
+    const std::vector<int64_t> strides = {tokens_per_expert * hidden, hidden,
+                                          1};
+    return {reinterpret_cast<uint64_t>(buffer.rdma_send_data_buffer), num_bytes,
+            shape, strides, buffer_idx};
+}
+
 std::tuple<std::optional<EventHandle>, std::optional<std::function<void()>>>
 MooncakeEpBuffer::dispatch(
     uint64_t x_ptr, uint64_t topk_idx_ptr, uint64_t active_ranks_ptr,

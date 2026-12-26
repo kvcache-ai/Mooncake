@@ -126,12 +126,14 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     const bool is_count_warp = warp_group_id == kNumWarpGroups - 1;
     const bool is_count_worker = is_count_warp && sub_warp_id == 0;
     const bool is_data_warp = warp_group_id < kNumWarpGroups - 1;
-    const int num_send_threads = (kNumWarpGroups - 1) * kNumWarpsPerGroup * 32;
+    constexpr int kNumDataWarps = (kNumWarpGroups - 1) * kNumWarpsPerGroup;
+    const int num_send_threads = kNumDataWarps * 32;
 #else
     const bool is_count_warp = warp_id == num_warps - 1;
     const bool is_count_worker = is_count_warp;
     const bool is_data_warp = warp_id < num_warps - 1;
-    const int num_send_threads = (num_warps - 1) * 32;
+    constexpr int kNumDataWarps = kNumWarpGroups * kNumWarpsPerGroup - 1;
+    const int num_send_threads = kNumDataWarps * 32;
 #endif
 
     // FP8 staffs
@@ -166,6 +168,9 @@ __device__ __forceinline__ void dispatch_kernel_impl(
 
     // Expert counts
     __shared__ int shared_num_tokens_sent_per_expert[kNumWarpGroups];
+    // Per data-warp routing decision for the current token. Every data warp
+    // writes its own entry before the barrier, so no stale state is possible.
+    __shared__ int shared_data_warp_all_p2p[kNumDataWarps];
 
     // There are 2 kinds of execution lanes in this part:
     // 1. Data lanes for FP8 cast and sending top-k tokens.
@@ -198,51 +203,77 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                     ? static_cast<int>(
                           __ldg(topk_idx + token_idx * num_topk + warp_id))
                     : -1;
-            thread_id == 0 ? (*rdma_x_src_idx = token_idx) : 0;
-            if (thread_id < num_padding_scales)
-                rdma_x_scales[num_scales + thread_id] = 0.0f;
+            bool all_p2p = true;
+            if (!kUseFP8) {
+                bool warp_all_p2p = true;
+                if (dst_expert_idx >= 0) {
+                    const auto dst_rank = dst_expert_idx / num_local_experts;
+                    if (active_ranks[dst_rank]) {
+                        // mc_route_put returns the local pointer itself for the
+                        // local rank, so pass a valid non-null buffer pointer.
+                        warp_all_p2p =
+                            mc_route_put(comm_ctx, dst_rank,
+                                         rdma_recv_data_buffer) != nullptr;
+                    }
+                }
+                if (lane_id == 0)
+                    shared_data_warp_all_p2p[warp_id] = warp_all_p2p ? 1 : 0;
+                mc_bar_sync(1, num_threads);
+                for (int warp = 0; warp < kNumDataWarps; ++warp)
+                    all_p2p &= shared_data_warp_all_p2p[warp] != 0;
+            }
+
+            const bool skip_staging = !kUseFP8 && all_p2p;
+            if (!skip_staging) {
+                thread_id == 0 ? (*rdma_x_src_idx = token_idx) : 0;
+                if (thread_id < num_padding_scales)
+                    rdma_x_scales[num_scales + thread_id] = 0.0f;
 
 // FP8 cast
 #pragma unroll
-            for (int i = thread_id; i < hidden_bf16_int4; i += num_threads) {
-                // Read
-                auto int4_value = __ldg(x_int4 + i);
+                for (int i = thread_id; i < hidden_bf16_int4;
+                     i += num_threads) {
+                    // Read
+                    auto int4_value = __ldg(x_int4 + i);
 
-                if (kUseFP8) {
-                    // Calculate local amax
-                    auto bf16_values =
-                        reinterpret_cast<nv_bfloat16*>(&int4_value);
-                    float fp32_values[kNumElemsPerRead];
-                    float amax = kFP8Margin, scale, scale_inv;
+                    if (kUseFP8) {
+                        // Calculate local amax
+                        auto bf16_values =
+                            reinterpret_cast<nv_bfloat16*>(&int4_value);
+                        float fp32_values[kNumElemsPerRead];
+                        float amax = kFP8Margin, scale, scale_inv;
 #pragma unroll
-                    for (int j = 0; j < kNumElemsPerRead; ++j) {
-                        fp32_values[j] = __bfloat162float(bf16_values[j]);
-                        amax = fmaxf(amax, fabsf(fp32_values[j]));
-                    }
+                        for (int j = 0; j < kNumElemsPerRead; ++j) {
+                            fp32_values[j] = __bfloat162float(bf16_values[j]);
+                            amax = fmaxf(amax, fabsf(fp32_values[j]));
+                        }
 
-                    // Reduce amax and scale
-                    EP_STATIC_ASSERT(
-                        kNumElemsPerRead * 32 / kNumPerChannels == 2,
-                        "Invalid vectorization");
-                    amax = half_warp_reduce_max(amax), scale = kFP8Amax / amax,
-                    scale_inv = amax * kFP8AmaxInv;
-                    if (lane_id == 0 or lane_id == 16)
-                        rdma_x_scales[i * kNumElemsPerRead / 128] = scale_inv;
+                        // Reduce amax and scale
+                        EP_STATIC_ASSERT(
+                            kNumElemsPerRead * 32 / kNumPerChannels == 2,
+                            "Invalid vectorization");
+                        amax = half_warp_reduce_max(amax),
+                        scale = kFP8Amax / amax, scale_inv = amax * kFP8AmaxInv;
+                        if (lane_id == 0 or lane_id == 16)
+                            rdma_x_scales[i * kNumElemsPerRead / 128] =
+                                scale_inv;
 
-                    // Cast into send buffer
-                    vec_t int2_value;
-                    auto fp8x2_values =
-                        reinterpret_cast<ep_fp8x2_storage_t*>(&int2_value);
+                        // Cast into send buffer
+                        vec_t int2_value;
+                        auto fp8x2_values =
+                            reinterpret_cast<ep_fp8x2_storage_t*>(&int2_value);
 #pragma unroll
-                    for (int j = 0; j < kNumElemsPerRead; j += 2) {
-                        float2 fp32x2 = {fp32_values[j] * scale,
-                                         fp32_values[j + 1] * scale};
-                        fp8x2_values[j / 2] = ep_cvt_float2_to_fp8x2(fp32x2);
+                        for (int j = 0; j < kNumElemsPerRead; j += 2) {
+                            float2 fp32x2 = {fp32_values[j] * scale,
+                                             fp32_values[j + 1] * scale};
+                            fp8x2_values[j / 2] =
+                                ep_cvt_float2_to_fp8x2(fp32x2);
+                        }
+                        rdma_x_vec[i] = int2_value;
+                    } else {
+                        // Reinterpret-cast is for C++14 compatibility
+                        rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&int4_value);
                     }
-                    rdma_x_vec[i] = int2_value;
-                } else {
-                    // Reinterpret-cast is for C++14 compatibility
-                    rdma_x_vec[i] = *reinterpret_cast<vec_t*>(&int4_value);
                 }
             }
             mc_bar_sync(1, num_threads);
@@ -273,16 +304,31 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                     void* write_dst = mc_route_put(comm_ctx, dst_rank, dst_ptr);
                     if (write_dst != nullptr) {
                         // Local or P2P path — warp-cooperative copy
-                        const auto* src_int4_ptr =
-                            reinterpret_cast<const int4*>(src_ptr);
-                        const auto* dst_int4_ptr =
-                            reinterpret_cast<int4*>(write_dst);
 #ifndef MOONCAKE_EP_USE_MUSA
                         mc_fence();
 #endif
-                        UNROLLED_WARP_COPY(8, lane_id, num_int4_per_msg,
-                                           dst_int4_ptr, src_int4_ptr, mc_ld_nc,
-                                           mc_st_na);
+                        if (skip_staging) {
+                            // Zero-staging path: every effective target of this
+                            // token is local/P2P, so write the header and copy
+                            // directly from the source token.
+                            if (lane_id == 0)
+                                *reinterpret_cast<int*>(write_dst) = token_idx;
+                            const auto* dst_int4_ptr =
+                                reinterpret_cast<const int4*>(
+                                    reinterpret_cast<uint8_t*>(write_dst) +
+                                    sizeof(int4));
+                            UNROLLED_WARP_COPY(8, lane_id, hidden_bf16_int4,
+                                               dst_int4_ptr, x_int4, mc_ld_nc,
+                                               mc_st_na);
+                        } else {
+                            const auto* src_int4_ptr =
+                                reinterpret_cast<const int4*>(src_ptr);
+                            const auto* dst_int4_ptr =
+                                reinterpret_cast<int4*>(write_dst);
+                            UNROLLED_WARP_COPY(8, lane_id, num_int4_per_msg,
+                                               dst_int4_ptr, src_int4_ptr,
+                                               mc_ld_nc, mc_st_na);
+                        }
 #ifndef MOONCAKE_EP_USE_MUSA
                         mc_fence();
 #endif
@@ -330,11 +376,12 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     } else if (is_count_warp) {
 #ifdef MOONCAKE_EP_SPLIT_SEND_RECV
         // Participate in __syncthreads() barriers from data warps.
-        // Each token iteration in the send loop above calls
-        // __syncthreads() once; the count path must match.
+        // BF16 data warps synchronize once for the routing decision and once
+        // after staging; FP8 data warps only synchronize after staging.
         for (int token_idx = sm_id; token_idx < num_tokens;
              token_idx += num_sms) {
             __syncthreads();
+            if (!kUseFP8) __syncthreads();
         }
 #endif
     }
