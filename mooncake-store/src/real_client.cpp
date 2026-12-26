@@ -6278,17 +6278,33 @@ RealClient::batch_put_from_with_handles(const std::vector<std::string> &keys,
             split_into_slices(buffers[i], sizes[i]));
     }
     std::vector<std::vector<Replica::Descriptor>> out_replicas;
-    auto res =
-        client_->BatchPutWithReplicas(keys, ordered_batched_slices, config, {},
-                                      /*group_by_target=*/true, &out_replicas);
-    for (size_t i = 0; i < n; ++i) {
-        py_results[i] = to_py_ret(res[i]);
-        if (res[i] && i < out_replicas.size()) {
-            handles[i] = replica_handle::EncodeReplicaHandle(
-                keys[i], out_replicas[i], lease_ttl_ms);
-        }
-    }
-    return {std::move(py_results), std::move(handles)};
+    std::vector<std::optional<uint64_t>> out_checksums;
+    auto timed = execute_timed_operation<
+        std::pair<std::vector<int>, std::vector<std::string>>>(
+        [&]() {
+            auto res = client_->BatchPutWithReplicas(
+                keys, ordered_batched_slices, config, {},
+                /*group_by_target=*/true, &out_replicas, &out_checksums);
+            for (size_t i = 0; i < n; ++i) {
+                py_results[i] = to_py_ret(res[i]);
+                if (res[i] && i < out_replicas.size()) {
+                    const auto checksum = i < out_checksums.size()
+                                              ? out_checksums[i]
+                                              : std::nullopt;
+                    handles[i] = replica_handle::EncodeReplicaHandle(
+                        keys[i], out_replicas[i], lease_ttl_ms,
+                        client_->tenant_id(), checksum);
+                }
+            }
+            return std::make_pair(std::move(py_results), std::move(handles));
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &ret) {
+            client_->ObserveTransferOperation(
+                TransferOperationKind::kWrite, "batch_put_from_with_handles",
+                sum_successful_sizes(ret.first, sizes), latency_us);
+        });
+    return timed;
 }
 
 std::vector<int64_t> RealClient::batch_get_into_by_handles(
@@ -6305,64 +6321,78 @@ std::vector<int64_t> RealClient::batch_get_into_by_handles(
         return {};
     }
 
-    std::vector<size_t> fast_idx;
-    std::vector<std::string> fast_keys;
-    std::vector<void *> fast_bufs;
-    std::vector<size_t> fast_sizes;
-    std::vector<tl::expected<QueryResult, ErrorCode>> fast_qrs;
-    std::vector<size_t> fb_idx;
+    return execute_timed_operation<std::vector<int64_t>>(
+        [&]() {
+            std::vector<size_t> fast_idx;
+            std::vector<std::string> fast_keys;
+            std::vector<void *> fast_bufs;
+            std::vector<size_t> fast_sizes;
+            std::vector<tl::expected<QueryResult, ErrorCode>> fast_qrs;
+            std::vector<size_t> fb_idx;
 
-    fast_idx.reserve(n);
-    fast_keys.reserve(n);
-    fast_bufs.reserve(n);
-    fast_sizes.reserve(n);
-    fast_qrs.reserve(n);
+            fast_idx.reserve(n);
+            fast_keys.reserve(n);
+            fast_bufs.reserve(n);
+            fast_sizes.reserve(n);
+            fast_qrs.reserve(n);
 
-    for (size_t i = 0; i < n; ++i) {
-        auto decoded = replica_handle::DecodeReplicaHandle(keys[i], handles[i]);
-        if (decoded.has_value()) {
-            fast_idx.push_back(i);
-            fast_keys.push_back(keys[i]);
-            fast_bufs.push_back(buffers[i]);
-            fast_sizes.push_back(sizes[i]);
-            fast_qrs.emplace_back(std::move(*decoded));
-        } else {
-            fb_idx.push_back(i);
-        }
-    }
-
-    if (!fast_idx.empty()) {
-        auto fast_res = batch_get_into_internal(
-            fast_keys, fast_bufs, fast_sizes, fast_qrs,
-            LocalDiskOffloadReader{}, /*group_by_target=*/true);
-        for (size_t j = 0; j < fast_idx.size(); ++j) {
-            if (fast_res[j].has_value() && *fast_res[j] >= 0) {
-                out[fast_idx[j]] = *fast_res[j];
-            } else {
-                // Transparently fall back to Master on RDMA/eviction error.
-                fb_idx.push_back(fast_idx[j]);
+            const bool need_checksum = client_->is_object_checksum_enabled();
+            const std::string &tenant = client_->tenant_id();
+            for (size_t i = 0; i < n; ++i) {
+                auto decoded = replica_handle::DecodeReplicaHandle(
+                    keys[i], handles[i], tenant);
+                if (decoded.has_value() &&
+                    (!need_checksum || decoded->object_checksum.has_value())) {
+                    fast_idx.push_back(i);
+                    fast_keys.push_back(keys[i]);
+                    fast_bufs.push_back(buffers[i]);
+                    fast_sizes.push_back(sizes[i]);
+                    fast_qrs.emplace_back(std::move(*decoded));
+                } else {
+                    fb_idx.push_back(i);
+                }
             }
-        }
-    }
 
-    if (!fb_idx.empty()) {
-        std::vector<std::string> fb_keys;
-        std::vector<void *> fb_bufs;
-        std::vector<size_t> fb_sizes;
-        fb_keys.reserve(fb_idx.size());
-        fb_bufs.reserve(fb_idx.size());
-        fb_sizes.reserve(fb_idx.size());
-        for (size_t idx : fb_idx) {
-            fb_keys.push_back(keys[idx]);
-            fb_bufs.push_back(buffers[idx]);
-            fb_sizes.push_back(sizes[idx]);
-        }
-        auto fb_res = batch_get_into_internal(fb_keys, fb_bufs, fb_sizes);
-        for (size_t j = 0; j < fb_idx.size(); ++j) {
-            out[fb_idx[j]] = to_py_ret(fb_res[j]);
-        }
-    }
-    return out;
+            if (!fast_idx.empty()) {
+                auto fast_res = batch_get_into_internal(
+                    fast_keys, fast_bufs, fast_sizes, fast_qrs,
+                    LocalDiskOffloadReader{}, /*group_by_target=*/true);
+                for (size_t j = 0; j < fast_idx.size(); ++j) {
+                    if (fast_res[j].has_value() && *fast_res[j] >= 0) {
+                        out[fast_idx[j]] = *fast_res[j];
+                    } else {
+                        // Fall back to Master on RDMA/checksum/eviction error.
+                        fb_idx.push_back(fast_idx[j]);
+                    }
+                }
+            }
+
+            if (!fb_idx.empty()) {
+                std::vector<std::string> fb_keys;
+                std::vector<void *> fb_bufs;
+                std::vector<size_t> fb_sizes;
+                fb_keys.reserve(fb_idx.size());
+                fb_bufs.reserve(fb_idx.size());
+                fb_sizes.reserve(fb_idx.size());
+                for (size_t idx : fb_idx) {
+                    fb_keys.push_back(keys[idx]);
+                    fb_bufs.push_back(buffers[idx]);
+                    fb_sizes.push_back(sizes[idx]);
+                }
+                auto fb_res =
+                    batch_get_into_internal(fb_keys, fb_bufs, fb_sizes);
+                for (size_t j = 0; j < fb_idx.size(); ++j) {
+                    out[fb_idx[j]] = to_py_ret(fb_res[j]);
+                }
+            }
+            return out;
+        },
+        [this](const auto &) { return client_ != nullptr; },
+        [&](uint64_t latency_us, const auto &ret) {
+            client_->ObserveTransferOperation(
+                TransferOperationKind::kRead, "batch_get_into_by_handles",
+                sum_positive_results(ret), latency_us);
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>>

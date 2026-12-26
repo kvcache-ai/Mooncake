@@ -4476,6 +4476,16 @@ NB_MODULE(_store, m) {
                const std::vector<size_t> &sizes,
                const ReplicateConfig &config = ReplicateConfig{},
                int64_t lease_ttl_ms = 300000) {
+                if (!self.is_client_initialized()) {
+                    std::vector<int> errs(keys.size(),
+                                          toInt(ErrorCode::INVALID_PARAMS));
+                    py::list empty_handles;
+                    for (size_t i = 0; i < keys.size(); ++i) {
+                        empty_handles.append(py::bytes("", 0));
+                    }
+                    return py::make_tuple(std::move(errs),
+                                          std::move(empty_handles));
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -4506,6 +4516,10 @@ NB_MODULE(_store, m) {
                const std::vector<py::bytes> &py_handles,
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<int64_t>(
+                        keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<std::string> handles;
                 handles.reserve(py_handles.size());
                 for (const auto &b : py_handles) {
