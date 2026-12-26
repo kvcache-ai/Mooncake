@@ -9,14 +9,22 @@ import engine
 class BatchStatusTimeoutBoundaryTest(unittest.TestCase):
     def test_completed_async_batch_succeeds_past_timeout_boundary(self):
         prev_timeout = os.environ.get("MC_TRANSFER_TIMEOUT")
+        prev_force_tcp = os.environ.get("MC_FORCE_TCP")
         # TransferEnginePy clamps MC_TRANSFER_TIMEOUT to a minimum of 5 seconds.
         os.environ["MC_TRANSFER_TIMEOUT"] = "5"
+        # Force TCP so CPU-only runners with USE_CUDA=ON do not auto-install
+        # NVLink transport and fail register_memory() without a CUDA driver.
+        os.environ["MC_FORCE_TCP"] = "1"
 
         def restore_env():
             if prev_timeout is None:
                 os.environ.pop("MC_TRANSFER_TIMEOUT", None)
             else:
                 os.environ["MC_TRANSFER_TIMEOUT"] = prev_timeout
+            if prev_force_tcp is None:
+                os.environ.pop("MC_FORCE_TCP", None)
+            else:
+                os.environ["MC_FORCE_TCP"] = prev_force_tcp
 
         self.addCleanup(restore_env)
 
