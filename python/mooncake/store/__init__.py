@@ -105,16 +105,6 @@ _RS_EXPORTS = frozenset(
         "metrics_text",
         "start_metrics_server",
         "stop_metrics_server",
-        "ParallelAxis",
-        "TensorParallelism",
-        "ReadTarget",
-        "AXIS_DP",
-        "AXIS_TP",
-        "AXIS_EP",
-        "AXIS_PP",
-        "READ_MODE_AS_STORED",
-        "READ_MODE_SHARD",
-        "READ_MODE_FULL",
     }
 )
 
@@ -158,10 +148,42 @@ else:
         f"got {_BACKEND!r}"
     )
 
-__all__ = sorted(_EXPORTS)
+_WEIGHT_EXPORTS = frozenset(
+    {
+        "WeightStore",
+        "WeightStoreWriter",
+        "StoreRegistrationLease",
+        "WeightStoreError",
+        "WeightSnapshotDescriptor",
+        "WeightSnapshotAdapter",
+        "WeightUploadPlan",
+        "WeightLoadPlan",
+        "UploadOperation",
+        "UploadReceipt",
+        "plan_weight_upload",
+        "begin_weight_snapshot",
+    }
+)
+
+__all__ = sorted(_EXPORTS if _BACKEND == "p2p" else _EXPORTS | _WEIGHT_EXPORTS)
 
 
 def __getattr__(name: str):
+    if name in _WEIGHT_EXPORTS:
+        if _BACKEND == "p2p":
+            raise AttributeError(
+                f"{name} is unavailable with MOONCAKE_STORE_BACKEND='p2p'"
+            )
+        if _BACKEND == "rs" and name in {
+            "WeightStore",
+            "WeightStoreWriter",
+            "StoreRegistrationLease",
+            "begin_weight_snapshot",
+        }:
+            module = importlib.import_module("mooncake.store.rs.weight")
+        else:
+            module = importlib.import_module("mooncake.reshard.weight.store")
+        return getattr(module, name)
     if name == "EngramStore" and _BACKEND == "centralized":
         from mooncake.engram import EngramStore
 
@@ -182,4 +204,4 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _EXPORTS)
+    return sorted(set(globals()) | set(__all__))

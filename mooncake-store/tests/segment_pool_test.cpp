@@ -1006,7 +1006,7 @@ TEST(SegmentPoolTest, ConcurrentAllocationsRaceWithLifecycleAndLiveness) {
     for (int i = 0; i < kNumAllocThreads; ++i) {
         readers.emplace_back([&] {
             start_barrier.arrive_and_wait();
-            while (!writers_done.load(std::memory_order_acquire)) {
+            do {
                 ReplicaAllocationRequest req;
                 req.replicas.size = 4096;
                 req.replicas.count = 1;
@@ -1014,7 +1014,7 @@ TEST(SegmentPoolTest, ConcurrentAllocationsRaceWithLifecycleAndLiveness) {
                         pool.AllocateReplicas(req, RandomPlacementPolicy{})) {
                     successful_allocs.fetch_add(1, std::memory_order_relaxed);
                 }
-            }
+            } while (!writers_done.load(std::memory_order_acquire));
         });
     }
 
@@ -1566,6 +1566,29 @@ TEST(SegmentPoolTest, IsFabricEligibleRecognizesSharedCxlAllocatorName) {
     EXPECT_FALSE(read.IsFabricEligible(cxl.name, "fabric-a"));
     EXPECT_FALSE(read.IsFabricEligible("unknown-segment", ""));
     EXPECT_FALSE(read.IsFabricEligible("unknown-segment", "fabric-a"));
+}
+
+TEST(SegmentPoolTest, AllocatableMemoryBytesSumsOnlyMemoryRegions) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false, /*enable_nof=*/true));
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), 0U);
+
+    const UUID client = generate_uuid();
+    const auto mem1 = MakeSegment(0, "mem-cap-1");
+    const auto mem2 = MakeSegment(1, "mem-cap-2");
+    const auto nof = MakeNoFSegment(0, "nof-cap-1");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(mem1, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountSegment(mem2, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountNoFSegment(nof, client), ErrorCode::OK);
+    }
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), mem1.size + mem2.size);
+
+    CommitUnmount(pool, mem1, client);
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), mem2.size);
+
+    CommitUnmount(pool, mem2, client);
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), 0U);
 }
 
 }  // namespace mooncake::test

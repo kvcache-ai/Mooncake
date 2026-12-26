@@ -119,7 +119,7 @@ store = importlib.import_module("mooncake.store")
 assert store._BACKEND == "centralized"
 assert "mooncake._store_rs" not in sys.modules
 assert "mooncake._store_p2p" not in sys.modules
-assert set(expected) == set(store.__all__)
+assert set(expected) == set(store.__all__) - store._WEIGHT_EXPORTS
 assert all(
     getattr(store, name) is getattr(native, name)
     for name in expected
@@ -241,6 +241,9 @@ from mooncake.store.p2p.store import MooncakeDistributedStore as P2PStore
 assert facade._BACKEND == "p2p"
 assert MooncakeDistributedStore is P2PStore
 assert not hasattr(MooncakeDistributedStore, "init_all")
+assert "WeightStore" not in facade.__all__
+assert "WeightStore" not in dir(facade)
+assert not hasattr(facade, "WeightStore")
 assert "Descriptor" not in facade.__all__
 assert not hasattr(facade, "Descriptor")
 assert facade.P2PRouteDescriptor is native.P2PRouteDescriptor
@@ -307,19 +310,11 @@ native.MooncakeDistributedStore = type("RsStore", (), {})
 native.MooncakeHostMemAllocator = type("RsAllocator", (), {})
 native.BufferPool = type("RsBufferPool", (), {})
 native.ReplicateConfig = type("RsReplicateConfig", (), {})
-native.ParallelAxis = type("ParallelAxis", (), {})
-native.TensorParallelism = type("TensorParallelism", (), {})
-native.ReadTarget = type("ReadTarget", (), {})
 native.init_tracing = lambda *args: None
 native.metrics_text = lambda: ""
 native.start_metrics_server = lambda *args: "127.0.0.1:1"
 native.stop_metrics_server = lambda: None
 native.metrics_server_address = lambda: None
-for name, value in {
-    "AXIS_DP": 1, "AXIS_TP": 2, "AXIS_EP": 3, "AXIS_PP": 4,
-    "READ_MODE_AS_STORED": 1, "READ_MODE_SHARD": 2, "READ_MODE_FULL": 3,
-}.items():
-    setattr(native, name, lambda value=value: value)
 sys.modules[native.__name__] = native
 
 store = importlib.import_module("mooncake.store")

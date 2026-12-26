@@ -292,7 +292,7 @@ fn allocator_pressure_batches_pending_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
@@ -366,7 +366,7 @@ fn allocator_pressure_batches_hot_only_cold_victims() {
     assert!(
         client
             .storage_owner
-            .evict_one_for_reservation_blocking(None)
+            .evict_one_for_reservation(None, &[])
             .expect("allocator-pressure eviction should succeed")
     );
     for key in &keys {
@@ -634,10 +634,13 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
 }
 
 #[test]
-fn mixed_route_cold_fallback_preserves_hot_replicas() {
+fn mixed_route_cold_fallback_promotes_and_preserves_hot_replicas() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let cold_root = cold_tier_test_root("mixed-route-preserve-hot");
+    let backend = Arc::new(CountingStorageBackend::new(
+        LocalDirPersistentStorageBackend::new_with_root(cold_root.clone()),
+    ));
     let transport = Arc::new(TestTransport::new("mixed-route-preserve-hot-owner"));
     let owner = StoreClientBuilder::new(metadata.clone(), "mixed-route-preserve-hot-owner")
         .state(ClientLifecycleState::Active)
@@ -650,6 +653,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
             "mixed-route-preserve-hot",
             cold_root.clone(),
         ))
+        .cold_tier_backend_override("mixed-route-preserve-hot", backend.clone())
         .build(test_future_expiry_ms())
         .expect("owner build should succeed");
     owner.register_local_memory().unwrap();
@@ -661,6 +665,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         .build(test_future_expiry_ms())
         .expect("reader build should succeed");
     reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &reader]);
 
     for (client, key, batch) in [
         (&owner, "mixed-route-local-single", false),
@@ -673,6 +678,11 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         wait_for_materialized_cold_backing(&owner, key);
         let route = owner.query_route(key).unwrap().unwrap();
         assert_eq!(route.replicas.len(), 1);
+        let reads_before = backend.read_count();
+        assert_eq!(client.get(key).unwrap(), payload);
+        client.wait_for_restore_promotions();
+        assert_eq!(owner.query_route(key).unwrap().unwrap(), route);
+        assert_eq!(backend.read_count(), reads_before);
         let mut mixed = route.clone();
         mixed.version = route.version.next();
         // Keep the hot record but make its runtime unavailable without waiting for lease expiry.
@@ -684,6 +694,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
                 .applied
         );
 
+        let cold_reads_before = backend.read_count();
         if batch {
             assert_eq!(
                 client.batch_get(&[ObjectRef::new(key)]).unwrap(),
@@ -694,22 +705,63 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         }
         client.wait_for_restore_promotions();
         owner.wait_for_restore_promotions();
+        let promoted = owner.query_route(key).unwrap().unwrap();
         assert_eq!(
-            owner.query_route(key).unwrap().unwrap(),
-            mixed,
-            "cold fallback must preserve every route field, including version and hot replicas"
+            promoted.replicas.len(),
+            mixed.replicas.len() + 1,
+            "cold fallback must append a readable DRAM replica for {key}"
+        );
+        for replica in &mixed.replicas {
+            assert!(
+                promoted.replicas.contains(replica),
+                "old hot record was lost"
+            );
+        }
+        let added = promoted
+            .replicas
+            .iter()
+            .find(|replica| !mixed.replicas.contains(replica))
+            .unwrap();
+        assert_eq!(added.owner, *owner.runtime_id());
+        assert_eq!(added.tier, ReplicaTier::Dram);
+        assert_eq!(promoted.version, mixed.version.next());
+        let mut preserved = promoted.clone();
+        preserved.version = mixed.version;
+        preserved.replicas = mixed.replicas.clone();
+        assert_eq!(
+            preserved, mixed,
+            "promotion must preserve cold backing and identity"
+        );
+        let cold_reads_after = backend.read_count();
+        assert!(
+            cold_reads_after > cold_reads_before,
+            "first read must use cold backing"
+        );
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        assert_eq!(
+            backend.read_count(),
+            cold_reads_after,
+            "second read must use the new hot replica for {key}"
         );
     }
 
     let _ = std::fs::remove_dir_all(cold_root);
 }
 
-fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool) {
+fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool, mixed: bool) {
     let _cold_tier_env = enable_cold_tier_for_test();
-    let key = if batch {
-        "recovered-hot-batch"
-    } else {
-        "recovered-hot-single"
+    let key = match (batch, mixed) {
+        (false, false) => "recovered-hot-single",
+        (true, false) => "recovered-hot-batch",
+        (false, true) => "mixed-recovered-hot-single",
+        (true, true) => "mixed-recovered-hot-batch",
     };
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
@@ -761,18 +813,40 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
         )
         .unwrap();
     assert_eq!(donor.replicas[0].owner, *recovered_owner.runtime_id());
+    let used_before = owner.allocator.lock().usage_bytes().0;
     owner
         .put_with_policy(key, payload, &ReplicationPolicy::new().prefer_local(true))
         .unwrap();
     wait_for_materialized_cold_backing(&owner, key);
     assert!(owner.storage_owner.evict_one_blocking(None).unwrap());
-    let cold = owner.query_route(key).unwrap().unwrap();
+    let mut cold = owner.query_route(key).unwrap().unwrap();
     assert!(cold.replicas.is_empty());
-    let used_before = owner.allocator.lock().usage_bytes().0;
+    if mixed {
+        let mut original = cold.clone();
+        original.version = cold.version.next();
+        original.replicas = donor.replicas.clone();
+        original.replicas[0].owner.epoch = ClientEpoch(original.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(cold.version), Some(&original))
+                .unwrap()
+                .applied
+        );
+        cold = original;
+    }
+    // The offload worker can still pin the evicted replica after publishing the cold route.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.allocator.lock().usage_bytes().0 != used_before {
+        assert!(
+            Instant::now() < deadline,
+            "evicted replica was not released"
+        );
+        sleep(Duration::from_millis(1));
+    }
     let mut recovered = cold.clone();
     recovered.version = cold.version.next();
     // Reuse a real allocation on another active owner with identical bytes.
-    recovered.replicas = donor.replicas;
+    recovered.replicas.extend(donor.replicas);
 
     blocking.arm_blocked_cas();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -787,24 +861,28 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
     });
     if !blocking.wait_until_blocked(Duration::from_secs(5)) {
         blocking.release_blocked_cas();
-        panic!("cold-only promotion must reach its first CAS");
+        read.join().unwrap();
+        panic!("cold fallback promotion must reach its first CAS");
     }
     // The reader must finish before recovery wins the blocked promotion CAS.
     let result = receiver.recv_timeout(Duration::from_secs(5));
     if !matches!(&result, Ok(Ok(bytes)) if bytes == &vec![payload.to_vec()]) {
         blocking.release_blocked_cas();
+        read.join().unwrap();
         panic!("cold read did not return the original payload: {result:?}");
     }
     let reserved = owner.allocator.lock().usage_bytes().0 > used_before;
     let published =
         inner.compare_and_swap_object_route(&cold.key, Some(cold.version), Some(&recovered));
     blocking.release_blocked_cas();
+    read.join().unwrap();
+    reader.wait_for_restore_promotions();
+    owner.wait_for_restore_promotions();
     assert!(
         reserved,
         "promotion must reserve memory before its first CAS"
     );
     assert!(published.unwrap().applied);
-    read.join().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -822,19 +900,29 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
         );
         std::thread::yield_now();
     }
-    assert_eq!(reader.get(key).unwrap(), payload);
     assert_eq!(reader.query_route(key).unwrap().unwrap(), recovered);
+    assert_eq!(reader.get(key).unwrap(), payload);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
-    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false);
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, false);
 }
 
 #[test]
 fn cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
-    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true);
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, false);
+}
+
+#[test]
+fn mixed_route_cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, true);
+}
+
+#[test]
+fn mixed_route_cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, true);
 }
 
 #[test]

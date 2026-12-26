@@ -6,6 +6,9 @@ import mooncake._store_p2p as _native
 
 
 class MooncakeDistributedStore(_native.MooncakeDistributedStore):
+    def _structured_object_backend(self):
+        raise NotImplementedError("P2P Store does not support structured objects")
+
     def setup(self, config: dict) -> int:
         """Set up a P2P Real client using the common Store entry point."""
         if not isinstance(config, dict):

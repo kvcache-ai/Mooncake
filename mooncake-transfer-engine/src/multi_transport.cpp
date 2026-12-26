@@ -108,6 +108,13 @@ bool isClassicRdma(Transport* transport) {
     const auto& ti = typeid(*transport);
     return ti == typeid(RdmaTransport) || ti == typeid(RdmaTwoSidedTransport);
 }
+
+#ifdef USE_ASCEND_DIRECT
+bool isAscendDirect(Transport* transport) {
+    if (transport == nullptr) return false;
+    return typeid(*transport) == typeid(AscendDirectTransport);
+}
+#endif
 }  // namespace
 
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
@@ -365,12 +372,16 @@ Status MultiTransport::tryFreeBatchID(
     // id out of a later drain.
     if (batch_desc.event_enabled) suppressCompletion(&batch_desc);
     if (before_delete) before_delete();
-    // Recycle RDMA slices into the larger internal pool before ~TransferTask()
-    // runs, keeping Transport::ThreadLocalSliceCache in public transport.h
-    // untouched.
+    // Recycle RDMA and Ascend slices/slice_list buffers into internal pools
+    // before ~TransferTask() runs, keeping Transport::ThreadLocalSliceCache
+    // and TransferTask layout in public transport.h untouched.
     Transport* last_transport = nullptr;
     bool last_is_rdma = false;
     RdmaSlicePool* rdma_pool = nullptr;
+#ifdef USE_ASCEND_DIRECT
+    bool last_is_ascend = false;
+    AscendSlicePool* ascend_pool = nullptr;
+#endif
     for (auto& task : batch_desc.task_list) {
         if (task.slice_list.empty()) continue;
         if (task.transport_ != last_transport) {
@@ -379,11 +390,24 @@ Status MultiTransport::tryFreeBatchID(
             if (last_is_rdma && rdma_pool == nullptr) {
                 rdma_pool = &RdmaSlicePool::get();
             }
+#ifdef USE_ASCEND_DIRECT
+            last_is_ascend = !last_is_rdma && isAscendDirect(last_transport);
+            if (last_is_ascend && ascend_pool == nullptr) {
+                ascend_pool = &AscendSlicePool::get();
+            }
+#endif
         }
         if (last_is_rdma) {
             for (auto* slice : task.slice_list) rdma_pool->deallocate(slice);
             rdma_pool->recycleSliceList(task.slice_list);
         }
+#ifdef USE_ASCEND_DIRECT
+        else if (last_is_ascend) {
+            auto& slice_cache = Transport::getSliceCache();
+            for (auto* slice : task.slice_list) slice_cache.deallocate(slice);
+            ascend_pool->recycleSliceList(task.slice_list);
+        }
+#endif
     }
     delete &batch_desc;
 #ifdef CONFIG_USE_BATCH_DESC_SET

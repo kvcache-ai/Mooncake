@@ -279,6 +279,12 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
     }
     auto inner = count == 1 ? ordered_oplog_writer_->Reserve()
                             : ordered_oplog_writer_->ReserveBatch(count);
+    if (!inner && inner.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+        count > config_.max_entries_per_batch) {
+        LOG_EVERY_N(WARNING, 100) << "HA journal group of " << count
+                                  << " entries exceeds oplog_batch_max_entries="
+                                  << config_.max_entries_per_batch;
+    }
     if (!inner) {
         return tl::unexpected(inner.error());
     }

@@ -457,7 +457,9 @@ MIGRATED_PYTHON_MODULES=(
     engine.pyi
     engram.py
     structured_object_store.py
+    _structured_backend.py
     _structured_ranges.py
+    _tensor_destination.py
     _fast_copy.c
     http_metadata_server.py
     _launcher.py
@@ -867,6 +869,10 @@ fi
 # (MPComm builds TMA kernels with USE_CUDA_KERNELS=ON by default), the same
 # corruption risk the EP/PG extensions are kept away from below.
 #
+# The Enflame GCU runtime (libtopsrt.so, libefrt.so) comes from the target
+# TopsRider SDK, matching the other device runtimes excluded below; vendoring
+# it would pin a build-host SDK copy and shadow the installed one.
+#
 # The SYCL, Level Zero and Intel compiler runtimes of an XPU build are
 # excluded too: the XPU EP runs on PyTorch's own sycl::queue, so it must share
 # the one SYCL runtime that PyTorch XPU installs (intel-sycl-rt,
@@ -985,6 +991,8 @@ LD_LIBRARY_PATH="$AUDITWHEEL_LIBRARY_PATH" ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR
     --exclude libmxc-runtime64.so* \
     --exclude libmxkw.so* \
     --exclude libmccl.so* \
+    --exclude libtopsrt.so* \
+    --exclude libefrt.so* \
     -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
 
 # Inject only the selected EP and PG device libraries after auditwheel.
