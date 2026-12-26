@@ -127,7 +127,8 @@ jobs:
             _conductor mooncake_conductor \
             tent_xpu_platform_test tent_xpu_transport_test tent_xpu_engine_test \
             tent_xpu_ipc_process_test pybind_client_test \
-            config_lifecycle_test ep_dispatch_slots_test crc32c_test
+            config_lifecycle_test ep_dispatch_slots_test crc32c_test \
+            tent_c_status_test task_congestion_c_abi_test
         env:
           XPU_IMAGE: *xpu-image
 
@@ -146,10 +147,16 @@ jobs:
             --gtest_output=xml:xpu-ci-output/reports/ep.xml
           "$BUILD_DIR/mooncake-store/tests/crc32c_test" \
             --gtest_output=xml:xpu-ci-output/reports/crc32c.xml
+          # C sources linked to TENT: these catch compile flags (such as -fsycl)
+          # leaking from the XPU platform into C translation units.
+          "$BUILD_DIR/mooncake-transfer-engine/tent/tests/tent_c_status_test" \
+            --gtest_output=xml:xpu-ci-output/reports/tent_c_status.xml
+          "$BUILD_DIR/mooncake-transfer-engine/tests/task_congestion_c_abi_test"
           python scripts/e2e/python/verify_xpu_ci.py reports \
             xpu-ci-output/reports/config.xml \
             xpu-ci-output/reports/ep.xml \
-            xpu-ci-output/reports/crc32c.xml
+            xpu-ci-output/reports/crc32c.xml \
+            xpu-ci-output/reports/tent_c_status.xml
 
       - name: Apply wheel version override
         if: inputs.version_override != ''
