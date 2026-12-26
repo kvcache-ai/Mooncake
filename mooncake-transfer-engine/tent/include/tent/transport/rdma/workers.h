@@ -540,6 +540,8 @@ class Workers {
         };
 
         InflightSliceSet inflight_slice_set;
+        // When asyncPollCq() next looks through that set for timeouts.
+        uint64_t next_expiry_scan_ns = 0;
         std::mutex reclaim_mutex;
         std::vector<RdmaSlice*> reclaimed;
         std::atomic<int64_t> inflight_slices = 0;
@@ -565,9 +567,32 @@ class Workers {
         // so parked entries can never starve behind contending producers.
         std::vector<std::pair<int, RdmaSliceList>> requeue_overflow;
 
-        // Shared ownership keeps the monitor alive while a slice is retained
-        // by an endpoint through delayed teardown.
-        std::unordered_map<std::string, std::shared_ptr<RailMonitor>> rails;
+        // This worker's rail to one machine.
+        struct Rail {
+            // Shared ownership keeps the monitor alive while a slice is
+            // retained by an endpoint through delayed teardown.
+            std::shared_ptr<RailMonitor> monitor =
+                std::make_shared<RailMonitor>();
+
+            // A reference for one slice to keep. It owns the monitor like a
+            // copy of `monitor` would, but through a count that it shares
+            // with few other slices (see kSlicesPerSharedRef).
+            const std::shared_ptr<RailMonitor>& forSlice() {
+                if (left_ == 0) {
+                    auto owner =
+                        std::make_shared<std::shared_ptr<RailMonitor>>(monitor);
+                    ref_ = std::shared_ptr<RailMonitor>(owner, owner->get());
+                    left_ = kSlicesPerSharedRef;
+                }
+                --left_;
+                return ref_;
+            }
+
+           private:
+            std::shared_ptr<RailMonitor> ref_;
+            int left_ = 0;
+        };
+        std::unordered_map<std::string, Rail> rails;
         PerfMetricSummary perf;
         // Route hints of the last slice resolved in this posting round,
         // reused for later slices of the round whose source and target lie
