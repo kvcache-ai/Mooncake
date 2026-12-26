@@ -14,6 +14,7 @@ from .resolved import (
     KVCacheResolvedRange,
     KVCacheResolvedRuntimeBinding,
     KVCacheTransferLimits,
+    _resolved_binding_to_dict,
 )
 from .serde import _load_json_object, _require_exact_fields, _sequence, _string
 from .transfer import KVCacheRuntimeTransferPlan
@@ -51,7 +52,7 @@ def kv_cache_resolved_binding_to_json(binding: KVCacheResolvedRuntimeBinding) ->
     return _dump(
         {
             "schema": "kv-cache-resolved-binding",
-            "binding": asdict(binding),
+            "binding": _resolved_binding_to_dict(binding),
             "digest": binding.digest,
         }
     )
