@@ -1077,13 +1077,17 @@ std::optional<EventHandle> MooncakeElasticBuffer::dispatch(
                                                 num_sms, hybrid_channels_per_sm)
             : 0;
 
-    EP_HOST_ASSERT(x_ptr != 0 && topk_idx_ptr != 0 && active_ranks_ptr != 0);
+    EP_HOST_ASSERT(num_tokens >= 0);
+    EP_HOST_ASSERT(num_tokens == 0 || (x_ptr != 0 && topk_idx_ptr != 0 &&
+                                       dst_buffer_slot_idx_ptr != 0));
+    EP_HOST_ASSERT(active_ranks_ptr != 0);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank_ptr != 0);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_expert_ptr != 0);
-    EP_HOST_ASSERT(dst_buffer_slot_idx_ptr != 0);
-    EP_HOST_ASSERT(recv_x_ptr != 0 && recv_topk_idx_ptr != 0 &&
-                   recv_src_metadata_ptr != 0);
+    EP_HOST_ASSERT(num_recv_tokens == 0 ||
+                   (recv_x_ptr != 0 && recv_topk_idx_ptr != 0 &&
+                    recv_src_metadata_ptr != 0));
     if (use_hybrid) {
+        EP_HOST_ASSERT(dst_buffer_slot_idx_ptr != 0);
         EP_HOST_ASSERT(token_metadata_at_forward_ptr != 0);
         EP_HOST_ASSERT(channel_linked_list_ptr != 0);
     }
@@ -1187,14 +1191,18 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
     int num_experts, int num_max_tokens_per_rank, bool do_expand, int num_sms,
     bool async_with_compute_stream, uint64_t compute_stream_ptr,
     uint64_t combined_x_ptr) {
-    EP_HOST_ASSERT(x_ptr != 0 || (do_expand && num_input_tokens == 0));
-    EP_HOST_ASSERT(topk_idx_ptr != 0);
-    EP_HOST_ASSERT(do_expand ? topk_weights_ptr == 0 : topk_weights_ptr != 0);
+    EP_HOST_ASSERT(num_input_tokens >= 0);
+    EP_HOST_ASSERT(num_combined_tokens >= 0);
+    EP_HOST_ASSERT(num_input_tokens == 0 || x_ptr != 0);
+    EP_HOST_ASSERT(num_combined_tokens == 0 ||
+                   (topk_idx_ptr != 0 && combined_x_ptr != 0));
+    EP_HOST_ASSERT(do_expand
+                       ? topk_weights_ptr == 0
+                       : (num_input_tokens == 0 || num_combined_tokens == 0 ||
+                          topk_weights_ptr != 0));
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank_ptr != 0);
-    EP_HOST_ASSERT(recv_src_metadata_ptr != 0 ||
-                   (do_expand && num_input_tokens == 0));
+    EP_HOST_ASSERT(num_input_tokens == 0 || recv_src_metadata_ptr != 0);
     EP_HOST_ASSERT(active_ranks_ptr != 0);
-    EP_HOST_ASSERT(combined_x_ptr != 0);
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
     auto* topk_weights = reinterpret_cast<float*>(topk_weights_ptr);
