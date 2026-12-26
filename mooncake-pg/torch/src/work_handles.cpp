@@ -1,14 +1,7 @@
 #include <work_handles.h>
+#include <torch_gpu.h>
 #include <torch_utils.h>
 #include <pg_utils.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/core/StreamGuard.h>
-#ifdef MOONCAKE_EP_USE_MUSA
-#include <ATen/musa/MUSAGraphsUtils.muh>
-#else
-#include <ATen/cuda/CUDAGraphsUtils.cuh>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -57,18 +50,11 @@ std::any makeTrackedResources(Resources&&... resources) {
     return std::any(std::make_tuple(std::forward<Resources>(resources)...));
 }
 
-at::cuda::CUDAStream currentStreamForEvent(
-    const std::shared_ptr<c10::Event>& event) {
+TorchGpuStream currentStreamForEvent(const std::shared_ptr<c10::Event>& event) {
     if (event && event->device_index() >= 0) {
-        return at::cuda::getCurrentCUDAStream(event->device_index());
+        return currentGpuStream(event->device_index());
     }
-    return at::cuda::getCurrentCUDAStream();
-}
-
-bool isStreamCapturing(const at::cuda::CUDAStream& stream) {
-    c10::StreamGuard guard(stream.unwrap());
-    return at::cuda::currentStreamCaptureStatus() !=
-           c10::cuda::CaptureStatus::None;
+    return currentGpuStream();
 }
 
 }  // namespace
@@ -301,7 +287,7 @@ bool MooncakeWorkCuda::wait(std::chrono::milliseconds) {
     //    will block the currently active CUDA stream until the operation
     //    is completed (but will not block the CPU)."
     auto current_stream = currentStreamForEvent(event_);
-    event_->block(current_stream);
+    blockStreamOnEvent(*event_, current_stream);
     if (!is_captured_ &&
         !keep_alive_released_.load(std::memory_order_acquire) &&
         !isStreamCapturing(current_stream)) {
@@ -330,18 +316,14 @@ at::Tensor MooncakeWorkCuda::getFailedRanksHint() const {
     // the failed-ranks bitmap before returning the tensor. Captured events
     // express Graph dependencies and cannot be synchronized here; the caller
     // must synchronize the replay stream before querying captured Work.
-    if (!is_captured_ && event_ &&
-        at::cuda::currentStreamCaptureStatus() ==
-            c10::cuda::CaptureStatus::None) {
+    if (!is_captured_ && event_ && !currentStreamCapturing()) {
         event_->synchronize();
     }
     return failed_ranks_hint_.tensor;
 }
 
 bool MooncakeWorkCuda::getLocalSuccess() const {
-    if (!is_captured_ && event_ &&
-        at::cuda::currentStreamCaptureStatus() ==
-            c10::cuda::CaptureStatus::None) {
+    if (!is_captured_ && event_ && !currentStreamCapturing()) {
         event_->synchronize();
     }
     return failed_ranks_hint_.isLocalSuccess();

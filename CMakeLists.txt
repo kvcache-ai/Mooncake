@@ -79,8 +79,15 @@ option(MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 set(EP_PG_STAGING_DIR "${CMAKE_BINARY_DIR}/ep_pg_staging")
 file(REMOVE_RECURSE "${EP_PG_STAGING_DIR}")
 
-if(USE_XPU AND WITH_PG)
-  message(FATAL_ERROR "WITH_PG=ON is not supported on Intel XPU")
+# Mooncake PG moves XPU memory through TENT: the classic Transfer Engine has no
+# Intel XPU transport.
+if(USE_XPU
+   AND WITH_PG
+   AND NOT USE_TENT)
+  message(
+    FATAL_ERROR
+      "WITH_PG=ON on Intel XPU requires USE_TENT=ON. Re-run cmake with -DUSE_TENT=ON."
+  )
 endif()
 # Without TENT only Mooncake EP builds for XPU: the Store's XPU device gets its
 # SYCL flags from TENT's platform library. Checked before the Store's
@@ -240,18 +247,21 @@ endif()
 
 option(EP_USE_IDE "Enable intelligent indexing for IDEs" OFF)
 if(WITH_EP AND USE_XPU)
-  # Mooncake PG is CUDA/MUSA/MACA-only; the XPU EP bootstraps over any
-  # torch.distributed group, so only the EP module is built.
+  # The XPU EP bootstraps over any torch.distributed group and does not need
+  # Mooncake PG, so it is built on its own here.
   message(
     STATUS "WITH_EP enabled on Intel XPU: building the SYCL Mooncake EP module")
   add_subdirectory(mooncake-ep)
-elseif(WITH_EP OR WITH_PG)
+endif()
+if(WITH_PG OR (WITH_EP AND NOT USE_XPU))
   if(WITH_PG)
     add_subdirectory(mooncake-pg)
     include_directories(mooncake-pg/include)
   endif()
 
-  if(EP_USE_IDE AND WITH_EP)
+  if(EP_USE_IDE
+     AND WITH_EP
+     AND NOT USE_XPU)
     message(WARNING "EP_USE_IDE enabled. DO NOT USE IN PRODUCTION!")
     add_subdirectory(mooncake-ep)
     include_directories(mooncake-ep/include)
@@ -271,7 +281,7 @@ elseif(WITH_EP OR WITH_PG)
       find_package(CUDAToolkit REQUIRED)
       message(STATUS "Detected CUDA version: ${CUDAToolkit_VERSION}")
     endif()
-    if(WITH_EP)
+    if(WITH_EP AND NOT USE_XPU)
       message(STATUS "Building Mooncake EP")
       add_subdirectory(mooncake-ep)
       include_directories(mooncake-ep/include)
@@ -303,6 +313,10 @@ elseif(WITH_EP OR WITH_PG)
         ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/mooncake-pg/torch/include/work_handles.h"
         "${EP_PG_STAGING_DIR}/_pg_jit/work_handles.h"
+      COMMAND
+        ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/mooncake-pg/torch/include/torch_gpu.h"
+        "${EP_PG_STAGING_DIR}/_pg_jit/torch_gpu.h"
       COMMAND
         ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/mooncake-pg/torch/include/torch_utils.h"

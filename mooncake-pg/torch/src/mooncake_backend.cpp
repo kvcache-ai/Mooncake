@@ -1,13 +1,7 @@
 #include <mooncake_backend.h>
+#include <torch_gpu.h>
 #include <torch_utils.h>
 
-#include <ATen/cuda/CUDAContext.h>
-#ifdef MOONCAKE_EP_USE_MUSA
-#include <ATen/musa/MUSAGraphsUtils.muh>
-#else
-#include <ATen/cuda/CUDAGraphsUtils.cuh>
-#endif
-#include <c10/cuda/CUDAStream.h>
 #include <c10/util/env.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 
@@ -23,12 +17,6 @@
 
 namespace mooncake {
 namespace {
-
-#ifdef MOONCAKE_EP_USE_MUSA
-constexpr c10::DeviceType kGpuDeviceType = c10::DeviceType::PrivateUse1;
-#else
-constexpr c10::DeviceType kGpuDeviceType = c10::DeviceType::CUDA;
-#endif
 
 constexpr const char* kSingleTensorError =
     "Expecting one tensor only but got multiple.";
@@ -99,12 +87,8 @@ size_t tensorCount(const at::Tensor& tensor) {
     return static_cast<size_t>(tensor.numel());
 }
 
-c10::cuda::CUDAStream currentCudaStream(const at::Tensor& tensor) {
-    return c10::cuda::getCurrentCUDAStream(tensor.device().index());
-}
-
-mooncakePgStream_t convertStream(const c10::cuda::CUDAStream& stream) {
-    return reinterpret_cast<mooncakePgStream_t>(stream.stream());
+TorchGpuStream currentTensorStream(const at::Tensor& tensor) {
+    return currentGpuStream(tensor.device().index());
 }
 
 void validateEqualPeerTensors(const std::vector<at::Tensor>& tensors,
@@ -425,13 +409,13 @@ MooncakeBackend::MooncakeBackend(
                     "active_ranks must be contiguous");
         TORCH_CHECK(activeRanks_.numel() >= max_group_size_,
                     "active_ranks is smaller than max_group_size");
-        TORCH_CHECK(activeRanks_.is_cpu() || activeRanks_.is_cuda(),
+        TORCH_CHECK(activeRanks_.is_cpu() || isGpuTensor(activeRanks_),
                     "active_ranks must be on a CPU or supported GPU device");
     } else {
-        activeRanks_ =
-            at::empty({max_group_size_},
-                      torch::dtype(torch::kInt32)
-                          .device(isCpu_ ? torch::kCPU : torch::kCUDA));
+        activeRanks_ = at::empty(
+            {max_group_size_},
+            torch::dtype(torch::kInt32)
+                .device(isCpu_ ? c10::DeviceType::CPU : kGpuDeviceType));
     }
     // The mirror follows its tensor storage, independently of the communicator
     // device used for collectives.
@@ -464,7 +448,7 @@ MooncakeBackend::MooncakeBackend(
     config.maxGroupSize = max_group_size_;
     config.globalRanks = global_ranks.data();
     config.globalRankCount = global_ranks.size();
-    config.deviceIndex = isCpu_ ? -1 : at::cuda::current_device();
+    config.deviceIndex = isCpu_ ? -1 : currentGpuDevice();
     config.deviceType = isCpu_ ? mooncakePgDeviceCpu : mooncakePgDeviceGpu;
     if (!isCpu_) {
         const auto preferred_backend =
@@ -552,21 +536,18 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::launchCollective(
             std::move(keepAlive), std::move(postCompletion));
     }
 
-    const auto stream = currentCudaStream(streamTensor);
-    checkResult(GpuFn(args..., comm_, convertStream(stream),
+    const auto stream = currentTensorStream(streamTensor);
+    checkGpuCaptureSupported(stream);
+    checkResult(GpuFn(args..., comm_, toPgStream(stream),
                       failed_ranks_hint.data(), failed_ranks_hint_count),
                 operation);
     // Clear a sticky error before recording the completion event and checking
     // capture state on the collective's stream.
-    cudaGetLastError();
+    clearGpuLaunchError();
     if (postCompletion) postCompletion();
     auto event = std::make_shared<c10::Event>(kGpuDeviceType);
     event->record(stream);
-    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream.stream(), &captureStatus);
-    const bool is_captured = captureStatus != cudaStreamCaptureStatusNone ||
-                             at::cuda::currentStreamCaptureStatus() !=
-                                 c10::cuda::CaptureStatus::None;
+    const bool is_captured = isCapturing(stream);
     if (is_captured) {
         work_tracker_->notifyCapture(true);
     } else {
@@ -590,15 +571,15 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::launchP2P(
                           failed_ranks_hint_count, &completion),
                     operation);
     } else {
-        const auto stream = currentCudaStream(streamTensor);
-        checkResult(GpuFn(args..., comm_, convertStream(stream),
-                          failed_ranks_hint.data(), failed_ranks_hint_count,
-                          &completion),
-                    operation);
+        const auto stream = currentTensorStream(streamTensor);
+        checkGpuCaptureSupported(stream);
+        checkResult(
+            GpuFn(args..., comm_, toPgStream(stream), failed_ranks_hint.data(),
+                  failed_ranks_hint_count, &completion),
+            operation);
     }
 
-    if (isCpu_ || at::cuda::currentStreamCaptureStatus() ==
-                      c10::cuda::CaptureStatus::None) {
+    if (isCpu_ || !currentStreamCapturing()) {
         work_tracker_->evictCompleted();
     }
     return c10::make_intrusive<MooncakeP2PWork>(
@@ -627,7 +608,7 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::recv(
         post_completion = [output, target, is_cpu = isCpu_]() mutable {
             at::NoGradGuard no_grad;
             output.copy_(target);
-            if (!is_cpu) currentCudaStream(output).synchronize();
+            if (!is_cpu) currentTensorStream(output).synchronize();
         };
     }
     return launchP2P<mooncakePgRecvCpu, mooncakePgRecvGpu>(
@@ -770,15 +751,15 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::barrier(
             work_tracker_);
     }
 
-    const auto stream = c10::cuda::getCurrentCUDAStream();
+    const auto stream = currentGpuStream();
+    checkGpuCaptureSupported(stream);
     checkResult(
-        mooncakePgBarrierGpu(comm_, convertStream(stream),
+        mooncakePgBarrierGpu(comm_, toPgStream(stream),
                              failed_ranks_hint.data(), failed_ranks_hint_count),
         "mooncakePgBarrierGpu");
     auto event = std::make_shared<c10::Event>(kGpuDeviceType);
     event->record(stream);
-    if (at::cuda::currentStreamCaptureStatus() ==
-        c10::cuda::CaptureStatus::None) {
+    if (!currentStreamCapturing()) {
         work_tracker_->evictCompleted();
     }
     return c10::make_intrusive<MooncakeBarrierWorkCuda>(
