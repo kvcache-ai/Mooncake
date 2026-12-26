@@ -100,6 +100,52 @@ TEST(UbDeviceIdentityTest, FailedDeviceKeepsHandshakeAndTransferAligned) {
     EXPECT_EQ(transport.unregisterLocalMemory(buf.data(), false), 0);
 }
 
+TEST(UbDeviceIdentityTest, RejectsMalformedSegmentBeforePosting) {
+    auto topology = std::make_shared<Topology>();
+    ASSERT_EQ(topology->parse(R"({"cpu:0": [["mock_urma_device"], []]})"), 0);
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = "127.0.0.1";
+    rpc.rpc_port = 0;
+    rpc.sockfd = -1;
+    std::string name = "127.0.0.1:0";
+    ASSERT_EQ(metadata->addRpcMetaEntry(name, rpc), 0);
+    std::vector<uint8_t> buf(4096);
+    UbTransport transport;
+    ASSERT_EQ(transport.install(name, metadata, topology), 0);
+    ASSERT_EQ(transport.registerLocalMemory(buf.data(), buf.size(), "cpu:0",
+                                            true, true),
+              0);
+    auto desc = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(desc, nullptr);
+    ASSERT_EQ(desc->buffers.size(), 1u);
+    ASSERT_EQ(desc->buffers[0].tseg.size(), 1u);
+    auto& encoded = desc->buffers[0].tseg[0];
+    const auto valid = encoded;
+    ASSERT_GT(valid.size(), 2u);
+    Transport::TransferRequest req{};
+    req.opcode = Transport::TransferRequest::WRITE;
+    req.source = buf.data();
+    req.target_id = LOCAL_SEGMENT_ID;
+    req.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    req.length = 1;
+    // Invalid descriptors must settle synchronously, without a worker post.
+    for (const auto& bad :
+         {valid + "00", valid.substr(2), valid.substr(1), "G" + valid.substr(1),
+          valid.substr(0, valid.size() - 1) + "!"}) {
+        encoded = bad;
+        auto batch = transport.allocateBatchID(1);
+        ASSERT_TRUE(transport.submitTransfer(batch, {req}).ok());
+        Transport::TransferStatus status{};
+        ASSERT_TRUE(transport.getTransferStatus(batch, 0, status).ok());
+        ASSERT_EQ(status.s, Transport::FAILED);
+        EXPECT_EQ(status.transferred_bytes, 0u);
+        EXPECT_TRUE(transport.freeBatchID(batch).ok());
+    }
+    encoded = valid;
+    EXPECT_EQ(transport.unregisterLocalMemory(buf.data(), false), 0);
+}
+
 TEST(UbDeviceIdentityTest, SelectDeviceMapsByNameAndSkipsMissingSegments) {
     TransferMetadata::SegmentDesc desc;
     desc.protocol = "ub";
