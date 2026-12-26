@@ -15,12 +15,12 @@
 #ifndef XFER_UTILS_H
 #define XFER_UTILS_H
 
+#include "comma_list.h"
 #include "split_output.h"
 
 #include <string>
 #include <unordered_map>
 #include <cmath>
-#include <sstream>
 #include <iomanip>
 #include <glog/logging.h>
 #include <vector>
@@ -246,8 +246,6 @@ void printStats(size_t block_size, size_t batch_size,
 void printDeadlineGroupStats(const char* group, size_t block_size,
                              size_t batch_size, const XferBenchStats& stats,
                              int num_threads, uint64_t deadline_us);
-
-std::vector<std::string> splitCommaSeparated(const std::string& value);
 
 uint8_t stableDataSeed(uint64_t target_addr);
 
