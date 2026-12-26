@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <cstdint>
 #include <map>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "conductor/prefixindex/cache_layout.h"
 #include "conductor/prefixindex/hash_strategy.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 #include "prefix_indexer_test_peer.h"
@@ -23,7 +25,9 @@ namespace {
 
 using mooncake::conductor::common::PublisherKind;
 using mooncake::conductor::prefixindex::BlockPresenceSnapshot;
+using mooncake::conductor::prefixindex::CacheGroupLayout;
 using mooncake::conductor::prefixindex::CacheHitResult;
+using mooncake::conductor::prefixindex::CacheLayout;
 using mooncake::conductor::prefixindex::ContextKey;
 using mooncake::conductor::prefixindex::EngineClear;
 using mooncake::conductor::prefixindex::EngineMutation;
@@ -31,6 +35,7 @@ using mooncake::conductor::prefixindex::EngineOwner;
 using mooncake::conductor::prefixindex::EngineRegistration;
 using mooncake::conductor::prefixindex::HashBlock;
 using mooncake::conductor::prefixindex::HashProfile;
+using mooncake::conductor::prefixindex::MatchPolicy;
 using mooncake::conductor::prefixindex::PrefixCacheTable;
 using mooncake::conductor::prefixindex::PrefixCacheTableSnapshot;
 using mooncake::conductor::prefixindex::PrefixCacheTableTestPeer;
@@ -40,6 +45,7 @@ using mooncake::conductor::prefixindex::SharedClear;
 using mooncake::conductor::prefixindex::SharedMutation;
 using mooncake::conductor::prefixindex::SharedObjectOwner;
 using mooncake::conductor::prefixindex::StorageTier;
+using mooncake::conductor::prefixindex::TierSlotBitset;
 using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 
 constexpr char kRootDigest[] =
@@ -1984,6 +1990,821 @@ TEST(Capacity, OrderTrackingStaysInSyncWithBlocks) {
     EXPECT_EQ(sizes.write_order, sizes.blocks);
     EXPECT_EQ(sizes.order_pos, sizes.blocks);
     EXPECT_GT(sizes.evicted_by_capacity, 0);
+}
+
+TEST(Query, MultiWordBitsetSlotRecyclingAndMultiStreamMatchOracle) {
+    // Exercise >64 engine slots (spanning multiple 64-bit bitset words),
+    // multi-stream refcounting, vLLM cpu_local eviction on cpu_share,
+    // shared/engine disk coexistence, and Unregister + re-Register slot reuse.
+    std::mt19937 rng(20261211);
+    const ContextKey context = TestContext();
+    const auto tokens = Tokens(256);  // 16 blocks of 16 tokens
+    const auto prefixes = Hashes(tokens);
+    ASSERT_EQ(prefixes.size(), 16u);
+
+    PrefixCacheTable table(0);
+    constexpr int kInstances = 24;
+    constexpr int kRanks = 4;  // 96 slots -> spans word 0 and word 1
+    for (int inst = 0; inst < kInstances; ++inst) {
+        const std::string id = "inst-" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            RegisterOrFail(table, Registration(id, rank));
+        }
+    }
+
+    auto verify_against_oracle = [&](const char* stage) {
+        SCOPED_TRACE(stage);
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+        for (const char* filter :
+             {"inst-0", "inst-15", "inst-16", "inst-23", "absent"}) {
+            EXPECT_EQ(
+                table.Query(context, tokens, std::nullopt, std::string(filter)),
+                ReferenceQuery(table, context, tokens, std::string(filter)));
+        }
+    };
+
+    // Populate multi-stream owners across device, cpu_local, and disk.
+    for (int inst = 0; inst < kInstances; ++inst) {
+        const std::string id = "inst-" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            for (int stream = 0; stream < 3; ++stream) {
+                const std::string s = "s-" + std::to_string(stream);
+                for (size_t b = 0; b < prefixes.size(); ++b) {
+                    for (auto tier :
+                         {StorageTier::kDevice, StorageTier::kCpuLocal,
+                          StorageTier::kDisk}) {
+                        if (rng() % 3 == 0) continue;
+                        auto mut =
+                            Device({prefixes[b]}, DeviceOwner(id, rank, s));
+                        mut.tier = tier;
+                        ASSERT_EQ(table.StoreEngine(mut), "");
+                    }
+                }
+            }
+        }
+    }
+    verify_against_oracle("after initial multi-stream populate");
+
+    // Add shared cpu_share (evicts vLLM cpu_local) and shared disk on subsets.
+    for (size_t b = 0; b < prefixes.size(); ++b) {
+        if (b % 3 == 0) {
+            ASSERT_EQ(table.StoreShared(
+                          Shared({prefixes[b]}, StorageTier::kCpuShare)),
+                      "");
+        }
+        if (b % 4 == 0) {
+            ASSERT_EQ(
+                table.StoreShared(Shared({prefixes[b]}, StorageTier::kDisk,
+                                         SharedOwner("d-obj-a", "d-s", "be"))),
+                "");
+            ASSERT_EQ(
+                table.StoreShared(Shared({prefixes[b]}, StorageTier::kDisk,
+                                         SharedOwner("d-obj-b", "d-s", "be"))),
+                "");
+        }
+    }
+    verify_against_oracle("after shared stores");
+
+    // Remove one stream and clear another stream while leaving stream-2 alive.
+    for (int inst = 0; inst < kInstances; inst += 2) {
+        const std::string id = "inst-" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            auto rem = Device(prefixes, DeviceOwner(id, rank, "s-0"));
+            ASSERT_EQ(table.RemoveEngine(rem), "");
+            rem.tier = StorageTier::kCpuLocal;
+            ASSERT_EQ(table.RemoveEngine(rem), "");
+            auto clr = ClearFor(DeviceOwner(id, rank, "s-1"));
+            clr.tier = std::nullopt;
+            ASSERT_EQ(table.ClearEngine(clr), "");
+        }
+    }
+    verify_against_oracle("after stream removes and clears");
+
+    // Remove one of the two shared disk objects, then clear the second.
+    ASSERT_EQ(table.RemoveShared(Shared(prefixes, StorageTier::kDisk,
+                                        SharedOwner("d-obj-a", "d-s", "be"))),
+              "");
+    verify_against_oracle("after partial shared disk remove");
+    ASSERT_EQ(table.ClearShared(ClearFor(SharedOwner("d-obj-b", "d-s", "be"),
+                                         StorageTier::kDisk)),
+              "");
+    verify_against_oracle("after shared disk clear");
+
+    // Unregister endpoints from both word 0 and word 1, then register new
+    // endpoints that recycle those exact slot IDs — must see zero stale bits.
+    for (int inst : {0, 1, 15, 16, 17, 23}) {
+        const std::string id = "inst-" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            ASSERT_EQ(table.Unregister(context, id, rank), "");
+        }
+    }
+    verify_against_oracle("after unregistering word0 and word1 instances");
+
+    for (int inst = 0; inst < 6; ++inst) {
+        const std::string id = "reused-" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            RegisterOrFail(table, Registration(id, rank));
+        }
+    }
+    verify_against_oracle("after slot recycling without new stores");
+
+    // Store a partial prefix on recycled slots and verify exact match.
+    std::vector<ProjectedPrefix> short_prefix(prefixes.begin(),
+                                              prefixes.begin() + 5);
+    ASSERT_EQ(
+        table.StoreEngine(Device(short_prefix, DeviceOwner("reused-0", 0))),
+        "");
+    ASSERT_EQ(
+        table.StoreEngine(Device(short_prefix, DeviceOwner("reused-5", 3))),
+        "");
+    verify_against_oracle("after storing on recycled slots");
+}
+
+TEST(Query, ConcurrentIngestAndQueryMatchesOracleAfterQuiescence) {
+    for (const auto& profile :
+         {TestProfile(), PickleProfile(), SglangProfile()}) {
+        SCOPED_TRACE(profile.strategy + ":" + profile.algorithm);
+        PrefixCacheTable table(0);
+        const ContextKey context = TestContext();
+        const auto tokens = Tokens(512);
+        std::string err;
+        auto strategy =
+            mooncake::conductor::prefixindex::CreateHashStrategy(profile, &err);
+        ASSERT_TRUE(strategy) << err;
+        std::vector<HashBlock> blocks;
+        ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
+                  "");
+        std::vector<ProjectedPrefix> prefixes;
+        prefixes.reserve(blocks.size());
+        for (const auto& b : blocks) prefixes.push_back(b.projected);
+
+        for (int inst = 0; inst < 18; ++inst) {
+            const std::string id = "inst-" + std::to_string(inst);
+            for (int r = 0; r < 4; ++r) {
+                auto reg = Registration(id, r);
+                reg.profile = profile;
+                RegisterOrFail(table, reg);
+            }
+        }
+
+        // Pre-seed dedicated removal targets in both word 0 (slot 0) and
+        // word 1 (slot 64) so we can verify actual concurrent removals took
+        // effect in addition to overlapping writer store/remove cycles.
+        ASSERT_EQ(table.StoreEngine(
+                      Device(prefixes, DeviceOwner("inst-0", 0, "s-rem"))),
+                  "");
+        ASSERT_EQ(table.StoreEngine(
+                      Device(prefixes, DeviceOwner("inst-16", 0, "s-rem"))),
+                  "");
+
+        std::barrier start_gate(4);
+        std::atomic<bool> stop{false};
+        std::atomic<int> removals_executed{0};
+
+        auto writer = [&](int tid) {
+            const std::string stream = "s-" + std::to_string(tid);
+            start_gate.arrive_and_wait();
+            // Remove the pre-seeded target owned by this writer (word 0 for
+            // tid=0, word 1 for tid=1) concurrently with readers.
+            const std::string rem_inst = tid == 0 ? "inst-0" : "inst-16";
+            EXPECT_EQ(table.RemoveEngine(
+                          Device(prefixes, DeviceOwner(rem_inst, 0, "s-rem"))),
+                      "");
+            removals_executed.fetch_add(1, std::memory_order_relaxed);
+
+            // Visit all 72 (instance, rank) slots (gcd(37, 72) == 1) across
+            // both writers to exercise multi-stream refcounting, and remove
+            // prefixes that this writer stored 24 iterations earlier.
+            for (int iter = 0; iter < 96; ++iter) {
+                const int store_slot = (tid * 37 + iter) % 72;
+                const int store_inst = store_slot / 4;
+                const int store_rank = store_slot % 4;
+                const size_t store_len =
+                    1 + ((iter * 5 + tid) % prefixes.size());
+                std::vector<ProjectedPrefix> store_slice(
+                    prefixes.begin(), prefixes.begin() + store_len);
+                auto store_mut =
+                    Device(store_slice,
+                           DeviceOwner("inst-" + std::to_string(store_inst),
+                                       store_rank, stream));
+                EXPECT_EQ(table.StoreEngine(store_mut), "");
+
+                if (iter >= 24 && iter % 2 == 0) {
+                    const int prev_iter = iter - 24;
+                    const int rem_slot = (tid * 37 + prev_iter) % 72;
+                    const int rem_inst_idx = rem_slot / 4;
+                    const int rem_rank = rem_slot % 4;
+                    const size_t rem_len =
+                        1 + ((prev_iter * 5 + tid) % prefixes.size());
+                    std::vector<ProjectedPrefix> rem_slice(
+                        prefixes.begin(), prefixes.begin() + rem_len);
+                    auto rem_mut = Device(
+                        rem_slice,
+                        DeviceOwner("inst-" + std::to_string(rem_inst_idx),
+                                    rem_rank, stream));
+                    EXPECT_EQ(table.RemoveEngine(rem_mut), "");
+                    removals_executed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        auto reader = [&]() {
+            start_gate.arrive_and_wait();
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto res = table.Query(context, tokens);
+                EXPECT_FALSE(res.empty());
+                for (const auto& [inst, hit] : res) {
+                    EXPECT_LE(hit.device, hit.cpu_local);
+                    EXPECT_LE(hit.cpu_local, hit.cpu_share);
+                    EXPECT_LE(hit.cpu_share, hit.disk);
+                    EXPECT_EQ(hit.longest_match_tokens, hit.disk);
+                }
+            }
+        };
+
+        {
+            std::jthread w1(writer, 0);
+            std::jthread w2(writer, 1);
+            std::jthread r1(reader);
+            std::jthread r2(reader);
+            w1.join();
+            w2.join();
+            stop.store(true, std::memory_order_relaxed);
+            r1.join();
+            r2.join();
+        }
+
+        EXPECT_GT(removals_executed.load(std::memory_order_relaxed), 72);
+        if (auto p0 = PrefixCacheTableTestPeer::Presence(table, context,
+                                                         prefixes.front())) {
+            EXPECT_FALSE(
+                p0->device_owners.contains(DeviceOwner("inst-0", 0, "s-rem")));
+            EXPECT_FALSE(
+                p0->device_owners.contains(DeviceOwner("inst-16", 0, "s-rem")));
+        }
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+    }
+}
+
+TEST(Query, ConcurrentTaggedRegistrationNeverProducesCrossFormatSaltedHit) {
+    // Regression test: when a context starts with an undetected extra-key
+    // format (defaulting to kUntagged) and a concurrent vLLM >= 0.31 engine
+    // registers kTagged while a salted Query hashes unlocked, the query must
+    // re-check extra_key_format under the final lock and never credit the
+    // newly registered tagged engine with untagged blocks.
+    const ContextKey context = TestContext();
+    const std::string salt = "salt-race";
+    const auto tokens = Tokens(1024);
+
+    std::string err;
+    auto untagged_strategy =
+        mooncake::conductor::prefixindex::CreateHashStrategy(
+            TestProfile(), &err,
+            mooncake::conductor::prefixindex::HashDomain::kRaw, std::nullopt,
+            VllmExtraKeyFormat::kUntagged);
+    ASSERT_NE(untagged_strategy, nullptr) << err;
+    std::vector<HashBlock> untagged_blocks;
+    ASSERT_EQ(
+        untagged_strategy->Compute(context, tokens, salt, &untagged_blocks),
+        "");
+
+    auto tagged_strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+        TestProfile(), &err, mooncake::conductor::prefixindex::HashDomain::kRaw,
+        std::nullopt, VllmExtraKeyFormat::kTagged);
+    ASSERT_NE(tagged_strategy, nullptr) << err;
+    std::vector<HashBlock> tagged_blocks;
+    ASSERT_EQ(tagged_strategy->Compute(context, tokens, salt, &tagged_blocks),
+              "");
+    ASSERT_NE(untagged_blocks[0].projected, tagged_blocks[0].projected);
+
+    for (int round = 0; round < 64; ++round) {
+        PrefixCacheTable table(0);
+        auto old_reg = Registration("old-engine", 0);
+        old_reg.extra_key_format = std::nullopt;
+        RegisterOrFail(table, old_reg);
+        ASSERT_EQ(table.StoreEngine(Device({untagged_blocks[0].projected},
+                                           DeviceOwner("old-engine", 0))),
+                  "");
+        ASSERT_EQ(table.StoreShared(Shared({untagged_blocks[0].projected},
+                                           StorageTier::kCpuShare)),
+                  "");
+
+        std::barrier gate(3);
+        std::atomic<bool> done{false};
+        struct ScopeDone {
+            std::atomic<bool>& flag;
+            ~ScopeDone() { flag.store(true, std::memory_order_release); }
+        };
+
+        std::thread registrar([&] {
+            ScopeDone signal_done{done};
+            gate.arrive_and_wait();
+            auto new_reg = Registration("new-tagged-engine", 0);
+            new_reg.extra_key_format = VllmExtraKeyFormat::kTagged;
+            RegisterOrFail(table, new_reg);
+            ASSERT_EQ(
+                table.StoreEngine(Device(
+                    {tagged_blocks[0].projected, tagged_blocks[1].projected},
+                    DeviceOwner("new-tagged-engine", 0))),
+                "");
+        });
+
+        auto reader = [&] {
+            gate.arrive_and_wait();
+            do {
+                const auto res = table.Query(context, tokens, salt);
+                ASSERT_TRUE(res.contains("old-engine"));
+                if (!res.contains("new-tagged-engine")) {
+                    EXPECT_EQ(res.at("old-engine").device, 16);
+                    EXPECT_EQ(res.at("old-engine").cpu_share, 16);
+                } else {
+                    // Post-registration snapshot is permanently kTagged: the
+                    // untagged blocks on old-engine and cpu_share must NEVER
+                    // match either engine.
+                    EXPECT_EQ(res.at("old-engine").device, 0);
+                    EXPECT_EQ(res.at("old-engine").cpu_share, 0);
+                    EXPECT_EQ(res.at("old-engine").disk, 0);
+                    const auto& tagged_hit = res.at("new-tagged-engine");
+                    EXPECT_TRUE(tagged_hit.device == 0 ||
+                                tagged_hit.device == 32);
+                    EXPECT_EQ(tagged_hit.cpu_share, tagged_hit.device);
+                    EXPECT_EQ(tagged_hit.disk, tagged_hit.device);
+                }
+            } while (!done.load(std::memory_order_acquire));
+        };
+
+        std::thread r1(reader);
+        std::thread r2(reader);
+        registrar.join();
+        r1.join();
+        r2.join();
+
+        const auto final_res = table.Query(context, tokens, salt);
+        ASSERT_TRUE(final_res.contains("new-tagged-engine"));
+        EXPECT_EQ(final_res.at("old-engine").disk, 0);
+        EXPECT_EQ(final_res.at("new-tagged-engine").device, 32);
+    }
+}
+
+TEST(Query, LargeClusterHeapBitsetSparseRanksPartialBlocksAndEviction) {
+    // Exercise >1024 slots (exceeding both kInlineWords=16 and
+    // kInlineDepthSlots=128), sparse dp_rank values, empty queries, SGLang
+    // partial blocks, and max_blocks_per_context capacity eviction.
+    const ContextKey context = TestContext();
+    constexpr std::array<int64_t, 4> kSparseRanks{0, 3, 7, 19};
+    constexpr int kInstances = 260;  // 1040 slots -> 17 bitset words
+
+    {
+        PrefixCacheTable table(0);
+        const auto tokens = Tokens(128);  // 8 full blocks of 16
+        const auto prefixes = Hashes(tokens);
+        ASSERT_EQ(prefixes.size(), 8u);
+
+        for (int inst = 0; inst < kInstances; ++inst) {
+            const std::string id = "node-" + std::to_string(inst);
+            for (int64_t rank : kSparseRanks) {
+                RegisterOrFail(table, Registration(id, rank));
+            }
+        }
+
+        // Empty query returns zero-hit results for all 260 instances.
+        const auto empty_hits = table.Query(context, {});
+        EXPECT_EQ(empty_hits, ReferenceQuery(table, context, {}));
+        ASSERT_EQ(empty_hits.size(), static_cast<size_t>(kInstances));
+
+        // Populate varied multi-tier prefixes across word 0, mid words, and
+        // word 16 (slot >= 1024).
+        for (int inst : {0, 1, 15, 16, 63, 64, 128, 255, 256, 259}) {
+            const std::string id = "node-" + std::to_string(inst);
+            for (size_t r = 0; r < kSparseRanks.size(); ++r) {
+                const int64_t rank = kSparseRanks[r];
+                const size_t dev_len = 1 + ((inst + r) % 4);
+                const size_t loc_len = std::min(prefixes.size(), dev_len + 2);
+                const size_t dsk_len = std::min(prefixes.size(), loc_len + 2);
+                std::vector<ProjectedPrefix> dev_p(prefixes.begin(),
+                                                   prefixes.begin() + dev_len);
+                std::vector<ProjectedPrefix> loc_p(prefixes.begin(),
+                                                   prefixes.begin() + loc_len);
+                std::vector<ProjectedPrefix> dsk_p(prefixes.begin(),
+                                                   prefixes.begin() + dsk_len);
+                ASSERT_EQ(
+                    table.StoreEngine(Device(dev_p, DeviceOwner(id, rank))),
+                    "");
+                auto loc_m = Device(loc_p, DeviceOwner(id, rank));
+                loc_m.tier = StorageTier::kCpuLocal;
+                ASSERT_EQ(table.StoreEngine(loc_m), "");
+                auto dsk_m = Device(dsk_p, DeviceOwner(id, rank));
+                dsk_m.tier = StorageTier::kDisk;
+                ASSERT_EQ(table.StoreEngine(dsk_m), "");
+            }
+        }
+        // Shared cpu_share on first 5 blocks.
+        std::vector<ProjectedPrefix> share_p(prefixes.begin(),
+                                             prefixes.begin() + 5);
+        ASSERT_EQ(table.StoreShared(Shared(share_p, StorageTier::kCpuShare)),
+                  "");
+
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+        for (const char* filter :
+             {"node-0", "node-64", "node-256", "node-259", "absent"}) {
+            EXPECT_EQ(
+                table.Query(context, tokens, std::nullopt, std::string(filter)),
+                ReferenceQuery(table, context, tokens, std::string(filter)));
+        }
+
+        // Cold miss (first block missing) with >1024 slots.
+        auto miss_tokens = tokens;
+        miss_tokens[0] ^= 0x5a5a;
+        EXPECT_EQ(table.Query(context, miss_tokens),
+                  ReferenceQuery(table, context, miss_tokens));
+    }
+
+    // SGLang partial block + max_blocks_per_context eviction across >64 slots.
+    {
+        PrefixCacheTable table(/*block_limit=*/12);
+        const auto sglang_profile = SglangProfile();
+        std::string err;
+        auto strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+            sglang_profile, &err);
+        ASSERT_NE(strategy, nullptr) << err;
+
+        // 53 tokens with block_size 16 -> 3 full blocks + 1 partial block (5).
+        const auto tokens = Tokens(53);
+        std::vector<HashBlock> blocks;
+        ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
+                  "");
+        ASSERT_EQ(blocks.size(), 4u);
+        std::vector<ProjectedPrefix> prefixes;
+        for (const auto& b : blocks) prefixes.push_back(b.projected);
+
+        for (int inst = 0; inst < 70; ++inst) {
+            auto reg = Registration("sg-" + std::to_string(inst),
+                                    inst % 2 == 0 ? 0 : 9);
+            reg.profile = sglang_profile;
+            reg.publisher_kind =
+                mooncake::conductor::common::PublisherKind::kSglang;
+            RegisterOrFail(table, reg);
+        }
+
+        // Trigger capacity eviction with unrelated prefixes first, then store
+        // the queried partial-block prefix on both word 0 and word 1 endpoints.
+        for (uint64_t p = 1000; p < 1030; ++p) {
+            ASSERT_EQ(
+                table.StoreEngine(Device({Prefix(p)}, DeviceOwner("sg-0", 0))),
+                "");
+        }
+        ASSERT_EQ(table.StoreEngine(Device(prefixes, DeviceOwner("sg-0", 0))),
+                  "");
+        ASSERT_EQ(table.StoreEngine(Device(prefixes, DeviceOwner("sg-69", 9))),
+                  "");
+
+        const auto hits = table.Query(context, tokens);
+        EXPECT_EQ(hits, ReferenceQuery(table, context, tokens));
+        EXPECT_EQ(hits.at("sg-0").device, 53);
+        EXPECT_EQ(hits.at("sg-69").device, 53);
+        EXPECT_EQ(hits.at("sg-1").device, 0);
+    }
+}
+
+TEST(TierSlotBitset, InlineMultiWordCrossTierAndTrailingTrim) {
+    TierSlotBitset bits;
+    EXPECT_TRUE(bits.Empty());
+    EXPECT_EQ(bits.WordCount(), 0u);
+    EXPECT_TRUE(bits.extra_words.empty());
+    for (size_t tier = 0; tier < TierSlotBitset::kTierCount; ++tier) {
+        EXPECT_FALSE(bits.HasAny(tier));
+        EXPECT_FALSE(bits.Test(tier, 0));
+        EXPECT_FALSE(bits.Test(tier, 255));
+        EXPECT_EQ(bits.Word(tier, 0), 0u);
+        EXPECT_EQ(bits.Word(tier, 4), 0u);
+    }
+    EXPECT_EQ(bits.Words(0), (TierSlotBitset::WordGroup{0, 0, 0}));
+    EXPECT_EQ(bits.Words(4), (TierSlotBitset::WordGroup{0, 0, 0}));
+
+    // Clearing out-of-range slots on an empty bitset is a safe no-op.
+    bits.Clear(TierSlotBitset::kDevice, 512);
+    bits.ClearAllTiers(512);
+    EXPECT_TRUE(bits.Empty());
+    EXPECT_TRUE(bits.extra_words.empty());
+
+    // Slots < 64 stay inline with zero extra_words allocation and independent
+    // per-tier masks.
+    bits.Set(TierSlotBitset::kDevice, 0);
+    bits.Set(TierSlotBitset::kCpuLocal, 1);
+    bits.Set(TierSlotBitset::kDiskEngine, 63);
+    EXPECT_FALSE(bits.Empty());
+    EXPECT_TRUE(bits.extra_words.empty());
+    EXPECT_EQ(bits.WordCount(), 1u);
+    EXPECT_TRUE(bits.Test(TierSlotBitset::kDevice, 0));
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kCpuLocal, 0));
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kDiskEngine, 0));
+    EXPECT_TRUE(bits.Test(TierSlotBitset::kCpuLocal, 1));
+    EXPECT_TRUE(bits.Test(TierSlotBitset::kDiskEngine, 63));
+    EXPECT_EQ(bits.Word(TierSlotBitset::kDevice, 0), uint64_t{1} << 0);
+    EXPECT_EQ(bits.Word(TierSlotBitset::kCpuLocal, 0), uint64_t{1} << 1);
+    EXPECT_EQ(bits.Word(TierSlotBitset::kDiskEngine, 0), uint64_t{1} << 63);
+    EXPECT_EQ(bits.Words(0),
+              (TierSlotBitset::WordGroup{uint64_t{1} << 0, uint64_t{1} << 1,
+                                         uint64_t{1} << 63}));
+    for (size_t tier = 0; tier < TierSlotBitset::kTierCount; ++tier) {
+        EXPECT_TRUE(bits.HasAny(tier));
+    }
+
+    // Slots >= 64 allocate interleaved overflow words (word 1: 64..127,
+    // word 2: 128..191, word 3: 192..255).
+    bits.Set(TierSlotBitset::kDevice, 64);
+    bits.Set(TierSlotBitset::kCpuLocal, 130);
+    bits.Set(TierSlotBitset::kDevice, 255);
+    bits.Set(TierSlotBitset::kDiskEngine, 255);
+    EXPECT_EQ(bits.extra_words.size(), 3u);
+    EXPECT_EQ(bits.WordCount(), 4u);
+    EXPECT_EQ(bits.Words(1),
+              (TierSlotBitset::WordGroup{uint64_t{1} << 0, 0, 0}));
+    EXPECT_EQ(bits.Words(2),
+              (TierSlotBitset::WordGroup{0, uint64_t{1} << 2, 0}));
+    EXPECT_EQ(bits.Words(3), (TierSlotBitset::WordGroup{uint64_t{1} << 63, 0,
+                                                        uint64_t{1} << 63}));
+    EXPECT_EQ(bits.Words(4), (TierSlotBitset::WordGroup{0, 0, 0}));
+
+    // Clearing word 2 while word 3 is still non-zero does not trim extra_words.
+    bits.Clear(TierSlotBitset::kCpuLocal, 130);
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kCpuLocal, 130));
+    EXPECT_EQ(bits.extra_words.size(), 3u);
+
+    // Clearing one tier of word 3 keeps word 3 alive while disk tier holds it.
+    bits.Clear(TierSlotBitset::kDevice, 255);
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kDevice, 255));
+    EXPECT_TRUE(bits.Test(TierSlotBitset::kDiskEngine, 255));
+    EXPECT_EQ(bits.extra_words.size(), 3u);
+
+    // Clearing the last bit in word 3 trims both word 3 and the now-trailing
+    // zero word 2, leaving only word 1.
+    bits.Clear(TierSlotBitset::kDiskEngine, 255);
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kDiskEngine, 255));
+    EXPECT_EQ(bits.extra_words.size(), 1u);
+    EXPECT_EQ(bits.WordCount(), 2u);
+    EXPECT_TRUE(bits.Test(TierSlotBitset::kDevice, 64));
+
+    // ClearAllTiers on the last overflow word trims extra_words back to empty.
+    bits.Set(TierSlotBitset::kCpuLocal, 64);
+    bits.Set(TierSlotBitset::kDiskEngine, 64);
+    bits.ClearAllTiers(64);
+    EXPECT_TRUE(bits.extra_words.empty());
+    EXPECT_EQ(bits.WordCount(), 1u);
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kDevice, 64));
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kCpuLocal, 64));
+    EXPECT_FALSE(bits.Test(TierSlotBitset::kDiskEngine, 64));
+
+    // Clearing remaining inline bits restores full emptiness.
+    bits.Clear(TierSlotBitset::kDevice, 0);
+    EXPECT_FALSE(bits.HasAny(TierSlotBitset::kDevice));
+    EXPECT_TRUE(bits.HasAny(TierSlotBitset::kCpuLocal));
+    EXPECT_TRUE(bits.HasAny(TierSlotBitset::kDiskEngine));
+    bits.Clear(TierSlotBitset::kCpuLocal, 1);
+    bits.ClearAllTiers(63);
+    EXPECT_TRUE(bits.Empty());
+    EXPECT_EQ(bits.WordCount(), 0u);
+    for (size_t tier = 0; tier < TierSlotBitset::kTierCount; ++tier) {
+        EXPECT_FALSE(bits.HasAny(tier));
+    }
+}
+
+TEST(Query, ScaleDownCompactsEngineSlotsAndRecyclesLowestFreeSlot) {
+    const ContextKey context = TestContext();
+    const auto tokens = Tokens(128);  // 8 blocks of 16 tokens
+    const auto prefixes = Hashes(tokens);
+    ASSERT_EQ(prefixes.size(), 8u);
+
+    // Standard context: scale up past 128 slots (200 endpoints), unregister
+    // down to 1 and then 0 endpoints, and verify slot compaction, overflow
+    // bitset trimming, lowest-slot recycling, and exact oracle equivalence.
+    {
+        PrefixCacheTable table(0);
+        // inst-0 has 4 ranks (slots 0..3); inst-1..inst-196 have rank 0
+        // (slots 4..199).
+        for (int rank = 0; rank < 4; ++rank) {
+            RegisterOrFail(table, Registration("inst-0", rank));
+        }
+        for (int inst = 1; inst <= 196; ++inst) {
+            RegisterOrFail(table,
+                           Registration("inst-" + std::to_string(inst), 0));
+        }
+        auto slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 200u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-196").at(0), 199u);
+
+        // Populate blocks across slot 0, slot 1, slot 103 (inst-100), and
+        // slot 199 (inst-196) so overflow extra_words are allocated.
+        ASSERT_EQ(
+            table.StoreEngine(Device({prefixes[0], prefixes[1], prefixes[2]},
+                                     DeviceOwner("inst-0", 0))),
+            "");
+        auto loc_slot1 =
+            Device({prefixes[0], prefixes[1]}, DeviceOwner("inst-0", 1));
+        loc_slot1.tier = StorageTier::kCpuLocal;
+        ASSERT_EQ(table.StoreEngine(loc_slot1), "");
+        auto dsk_slot103 =
+            Device({prefixes[0], prefixes[1], prefixes[2], prefixes[3]},
+                   DeviceOwner("inst-100", 0));
+        dsk_slot103.tier = StorageTier::kDisk;
+        ASSERT_EQ(table.StoreEngine(dsk_slot103), "");
+        ASSERT_EQ(
+            table.StoreEngine(Device(prefixes, DeviceOwner("inst-196", 0))),
+            "");
+        ASSERT_EQ(
+            table.StoreShared(Shared({prefixes[0]}, StorageTier::kCpuShare)),
+            "");
+
+        EXPECT_EQ(PrefixCacheTableTestPeer::BlockExtraWords(table, context,
+                                                            prefixes[0]),
+                  std::optional<size_t>{3u});
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+
+        // Unregister single interior ranks first: next_engine_slot stays 200
+        // and free_engine_slots tracks the freed slots in ascending order.
+        ASSERT_EQ(table.Unregister(context, "inst-0", 1), "");
+        ASSERT_EQ(table.Unregister(context, "inst-100", 0), "");
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 200u);
+        EXPECT_EQ(slots->free_engine_slots, (std::set<uint32_t>{1u, 103u}));
+
+        // Unregister all remaining ranks above slot 0: trailing free slots
+        // 1..199 must compact back down to next_engine_slot == 1.
+        for (int rank = 2; rank < 4; ++rank) {
+            ASSERT_EQ(table.Unregister(context, "inst-0", rank), "");
+        }
+        for (int inst = 1; inst <= 196; ++inst) {
+            if (inst == 100) continue;
+            ASSERT_EQ(
+                table.Unregister(context, "inst-" + std::to_string(inst), 0),
+                "");
+        }
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 1u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+        // Slot 199 was cleared from prefixes[0], trimming extra_words to 0.
+        EXPECT_EQ(PrefixCacheTableTestPeer::BlockExtraWords(table, context,
+                                                            prefixes[0]),
+                  std::optional<size_t>{0u});
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+
+        // Re-registering gets slot 1 (NOT 199).
+        RegisterOrFail(table, Registration("inst-reborn", 0));
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-reborn").at(0), 1u);
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+
+        // Unregister slot 0 while slot 1 stays alive, then re-register: must
+        // recycle lowest free slot 0 (NOT allocate slot 2).
+        ASSERT_EQ(table.Unregister(context, "inst-0", 0), "");
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_EQ(slots->free_engine_slots, (std::set<uint32_t>{0u}));
+
+        RegisterOrFail(table, Registration("inst-lowest", 0));
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-lowest").at(0), 0u);
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+
+        // No stale device hits from old inst-0 on recycled slot 0.
+        ASSERT_EQ(table.StoreEngine(Device({prefixes[0], prefixes[1]},
+                                           DeviceOwner("inst-reborn", 0))),
+                  "");
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+
+        // Unregister every remaining endpoint: next_engine_slot compacts to 0.
+        ASSERT_EQ(table.Unregister(context, "inst-reborn", 0), "");
+        ASSERT_EQ(table.Unregister(context, "inst-lowest", 0), "");
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 0u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+
+        // Fresh registration after full drain starts cleanly at slot 0.
+        RegisterOrFail(table, Registration("inst-fresh", 0));
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-fresh").at(0), 0u);
+        EXPECT_EQ(slots->next_engine_slot, 1u);
+        EXPECT_EQ(table.Query(context, tokens),
+                  ReferenceQuery(table, context, tokens));
+    }
+
+    // Whole-instance multi-rank unregister and lowest-slot recycling across
+    // multiple interior holes.
+    {
+        PrefixCacheTable table(0);
+        for (const char* inst : {"inst-a", "inst-b", "inst-c"}) {
+            for (int rank = 0; rank < 4; ++rank) {
+                RegisterOrFail(table, Registration(inst, rank));
+            }
+        }
+        // Unregister all ranks of inst-a (slots 0..3) and single rank 1 of
+        // inst-b (slot 5).
+        for (int rank = 0; rank < 4; ++rank) {
+            ASSERT_EQ(table.Unregister(context, "inst-a", rank), "");
+        }
+        ASSERT_EQ(table.Unregister(context, "inst-b", 1), "");
+        auto slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 12u);
+        EXPECT_EQ(slots->free_engine_slots,
+                  (std::set<uint32_t>{0u, 1u, 2u, 3u, 5u}));
+
+        // Unregister all ranks of inst-c (slots 8..11): trims trailing slots
+        // 8..11 down to next_engine_slot == 8.
+        for (int rank = 0; rank < 4; ++rank) {
+            ASSERT_EQ(table.Unregister(context, "inst-c", rank), "");
+        }
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 8u);
+        EXPECT_EQ(slots->free_engine_slots,
+                  (std::set<uint32_t>{0u, 1u, 2u, 3u, 5u}));
+
+        // Re-registering must pick lowest free slots (0, 1) rather than LIFO.
+        RegisterOrFail(table, Registration("inst-new", 0));
+        RegisterOrFail(table, Registration("inst-new", 1));
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-new").at(0), 0u);
+        EXPECT_EQ(slots->instance_rank_slots.at("inst-new").at(1), 1u);
+        EXPECT_EQ(slots->free_engine_slots, (std::set<uint32_t>{2u, 3u, 5u}));
+
+        // Unregister remaining ranks of inst-b (slots 4, 6, 7): trailing slots
+        // 2..7 all compact away, leaving next_engine_slot == 2.
+        for (int rank : {0, 2, 3}) {
+            ASSERT_EQ(table.Unregister(context, "inst-b", rank), "");
+        }
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+    }
+
+    // Hybrid context Unregister path also trims trailing free slots and
+    // recycles the lowest free slot.
+    {
+        PrefixCacheTable table(0);
+        auto layout = std::make_shared<CacheLayout>();
+        layout->id = "hybrid-slot-trim";
+        layout->hash_unit_tokens = 16;
+        layout->alignment_tokens = 16;
+        CacheGroupLayout dense;
+        dense.id = "full";
+        dense.match = MatchPolicy::kDense;
+        dense.block_tokens = 16;
+        dense.alignment_tokens = 16;
+        layout->groups.push_back(dense);
+
+        auto hybrid_reg = [&](const std::string& inst, int64_t rank) {
+            auto reg = Registration(inst, rank);
+            reg.layout = layout;
+            return reg;
+        };
+        for (int inst = 0; inst < 150; ++inst) {
+            RegisterOrFail(table, hybrid_reg("hyb-" + std::to_string(inst), 0));
+        }
+        ASSERT_EQ(table.Unregister(context, "hyb-0", 0), "");
+        for (int inst = 2; inst < 150; ++inst) {
+            ASSERT_EQ(
+                table.Unregister(context, "hyb-" + std::to_string(inst), 0),
+                "");
+        }
+        auto slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_EQ(slots->free_engine_slots, (std::set<uint32_t>{0u}));
+
+        RegisterOrFail(table, hybrid_reg("hyb-reborn", 0));
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->instance_rank_slots.at("hyb-reborn").at(0), 0u);
+        EXPECT_EQ(slots->next_engine_slot, 2u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+
+        ASSERT_EQ(table.Unregister(context, "hyb-1", 0), "");
+        ASSERT_EQ(table.Unregister(context, "hyb-reborn", 0), "");
+        slots = PrefixCacheTableTestPeer::Slots(table, context);
+        ASSERT_TRUE(slots.has_value());
+        EXPECT_EQ(slots->next_engine_slot, 0u);
+        EXPECT_TRUE(slots->free_engine_slots.empty());
+    }
 }
 
 }  // namespace
