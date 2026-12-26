@@ -152,6 +152,16 @@ While the master still advertises an unreachable memory replica, each later
 read may repeat that timeout before falling back to SSD. Batch reads refresh
 failed keys together, querying each distinct key once.
 
+`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload read RPC
+worker pool size (default `clamp(hardware_concurrency, 8, 32)`, valid range
+1–128), initialized lazily on first offload read RPC
+(`batch_get_offload_object`, `batch_get_offload_object_ranges`). Replica
+existence/eviction checks (`verify_disk_replica`) run on a separate lazy
+2-thread pool so slow Master RPCs cannot starve SSD data reads. Both pools
+replace the detached, process-wide `coro_io` global block pool with
+per-client `asio::io_context` worker pools whose queued work is drained and
+joined before `FileStorage::Shutdown()`.
+
 ### Failed-Disk Tier Fencing
 
 When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_DISK` tier so the master stops routing reads or offload work to the dead disk. Currently, only `BucketStorageBackend` wires disk I/O errors into `NotifyDiskError`.
