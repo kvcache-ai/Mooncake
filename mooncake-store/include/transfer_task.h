@@ -721,6 +721,10 @@ class TransferSubmitter {
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
+    [[nodiscard]] uint64_t batchGetInflightBytes() const {
+        return batch_get_inflight_bytes_;
+    }
+
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are
      * non-empty and identical. Exposed for unit testing of the locality
@@ -746,6 +750,7 @@ class TransferSubmitter {
     std::unique_ptr<NofWorkerPool> nof_pool_;
     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
     bool memcpy_enabled_;
+    uint64_t batch_get_inflight_bytes_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
 

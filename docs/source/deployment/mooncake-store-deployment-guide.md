@@ -1631,8 +1631,13 @@ Do not run binaries from before and after checksum support was introduced in the
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MC_STORE_MEMCPY` | auto | Prefer local memcpy when source/destination are on the same client. When unset, auto-detected by transport: **enabled** in a TCP-only environment, **disabled** when an RDMA/other transport is available. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` to override |
+| `MC_STORE_BATCH_GET_INFLIGHT_BYTES` | `2147483648` (2 GiB) | Maximum outstanding memory-read bytes per transfer endpoint within one `BatchGet`, including `batch_get_into`. Set before creating the client. Accepts unsigned 64-bit byte counts. `0` disables the limit. Invalid values warn and use the default. |
 | `MC_STORE_CLIENT_SETUP_RETRIES` | `20` | Number of times to retry client registration on failure |
 | `MC_CXL_DEV_SIZE` | unset | CXL device size in raw bytes for client-side allocation. **Required when `protocol="cxl"`** — the client aborts at startup if it is missing |
+
+Large reads to one endpoint can congest a link. The 2 GiB default uses the low end of the 2–3 GiB range that saturated the [reported 100 GbE link](https://github.com/kvcache-ai/Mooncake/issues/6906). Tune it for your link and reader concurrency. Each call has its own budget. Different endpoints can transfer concurrently. A single object larger than the limit runs alone on its endpoint.
+
+Both per-key and grouped reads wait for the current window before submitting the next one to that endpoint. A rejected submission affects only its keys. If waiting for a transfer fails, including on timeout, the client finishes waiting for other submitted reads and fails any unsent reads on that endpoint. Other endpoints continue. Expired leases are checked again before delayed reads.
 
 #### MMap Buffer & HugePages
 

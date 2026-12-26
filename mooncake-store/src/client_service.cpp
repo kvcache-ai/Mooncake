@@ -2039,11 +2039,21 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         return results;
     }
 
-    // Collect all transfer operations for parallel execution
-    // Tuple: (index, key, future, replica, cache_used)
-    std::vector<std::tuple<size_t, std::string, TransferFuture,
-                           Replica::Descriptor, bool>>
-        pending_transfers;
+    using PendingTransfers = std::vector<
+        std::tuple<size_t, TransferFuture, Replica::Descriptor, bool>>;
+    PendingTransfers pending_transfers;
+    struct MemoryRead {
+        size_t index;
+        Replica::Descriptor replica;
+        std::vector<Slice>& slices;
+        bool cache_used;
+    };
+    struct TargetReads {
+        std::vector<MemoryRead> reads;
+        size_t next = 0;
+        PendingTransfers pending;
+    };
+    const uint64_t limit = transfer_submitter_->batchGetInflightBytes();
     struct TargetReadGroup {
         std::vector<size_t> indexes;
         std::vector<Replica::Descriptor> replicas;
@@ -2064,7 +2074,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             cache_used.push_back(src.cache_used[idx]);
         }
     };
-    std::unordered_map<std::string, TargetReadGroup> target_groups;
+    std::unordered_map<std::string, TargetReads> targets;
     std::vector<DfsReadRequest> dfs_read_requests;
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
@@ -2077,15 +2087,35 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     // Collect cache hit statistics for the entire batch
     size_t total_cache_hits = 0;
 
+    auto fail_read = [&](size_t index, bool cache_used, ErrorCode error) {
+        if (cache_used) hot_cache_->ReleaseHotKey(object_keys[index]);
+        LOG_EVERY_N(ERROR, 100)
+            << "BatchGet failed for key: " << object_keys[index]
+            << " with error: " << error;
+        results[index] = tl::unexpected(error);
+    };
+    auto submit_one = [&](PendingTransfers& pending, size_t index,
+                          Replica::Descriptor& replica, std::vector<Slice>& dst,
+                          bool cache_used) {
+        auto future =
+            transfer_submitter_->submit(replica, dst, TransferRequest::READ,
+                                        TransferIntent::kForegroundGet);
+        if (!future) {
+            fail_read(index, cache_used, ErrorCode::TRANSFER_FAIL);
+            return;
+        }
+        pending.emplace_back(index, std::move(*future), std::move(replica),
+                             cache_used);
+    };
+
     auto select_replica = MakeReadReplicaSelector();
-    // Submit all transfers in parallel
     for (size_t i = 0; i < object_keys.size(); ++i) {
         const auto& key = object_keys[i];
         const auto& query_result = query_results[i];
 
         auto slices_it = slices.find(key);
         if (slices_it == slices.end()) {
-            LOG(ERROR) << "Slices not found for key: " << key;
+            LOG_EVERY_N(ERROR, 100) << "Slices not found for key: " << key;
             results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
@@ -2095,7 +2125,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             select_replica(query_result.replicas, slices_it->second, replica);
         if (err != ErrorCode::OK) {
             if (err == ErrorCode::INVALID_REPLICA) {
-                LOG(ERROR) << "no_complete_replicas_found key=" << key;
+                LOG_EVERY_N(ERROR, 100)
+                    << "no_complete_replicas_found key=" << key;
             }
             results[i] = tl::unexpected(err);
             continue;
@@ -2107,7 +2138,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         if (replica.is_memory_replica() &&
             CalculateSliceSize(slices_it->second) !=
                 replica.get_memory_descriptor().buffer_descriptor.size_) {
-            LOG(ERROR) << "Transfer length mismatch for key: " << key;
+            LOG_EVERY_N(ERROR, 100)
+                << "Transfer length mismatch for key: " << key;
             results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
             continue;
         }
@@ -2124,8 +2156,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             }
         }
 
-        // Submit transfer operation asynchronously
-        std::optional<TransferFuture> future;
         if (replica.is_dfs_replica()) {
             if (!dfs_storage_backend_) {
                 LOG(ERROR) << "DFS backend is not initialized";
@@ -2150,43 +2180,50 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 {key, replica.get_shared_kv_descriptor(), &slices_it->second});
             shared_read_indices.push_back(i);
             continue;
-        } else if (replica.is_nof_replica()) {
-            future = transfer_submitter_->submit(
-                replica, slices_it->second, TransferRequest::READ,
-                TransferIntent::kForegroundGet);
-        } else if (group_by_target && replica.is_memory_replica()) {
-            auto& group =
-                target_groups[replica.get_memory_descriptor()
-                                  .buffer_descriptor.transport_endpoint_];
-            group.indexes.push_back(i);
-            group.replicas.push_back(replica);
-            group.slices.push_back(slices_it->second);
-            group.cache_used.push_back(cache_used);
-            continue;
+        } else if (replica.is_memory_replica() && (group_by_target || limit)) {
+            const auto& endpoint = replica.get_memory_descriptor()
+                                       .buffer_descriptor.transport_endpoint_;
+            targets[endpoint].reads.push_back(
+                {i, std::move(replica), slices_it->second, cache_used});
         } else {
-            future = transfer_submitter_->submit(
-                replica, slices_it->second, TransferRequest::READ,
-                TransferIntent::kForegroundGet);
+            submit_one(pending_transfers, i, replica, slices_it->second,
+                       cache_used);
         }
-        if (!future) {
-            // Release cache block if submit failed
-            if (hot_cache_ && cache_used) {
-                hot_cache_->ReleaseHotKey(key);
-            }
-            LOG(ERROR) << "Failed to submit transfer operation for key: "
-                       << key;
-            results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-            continue;
-        }
-
-        VLOG(1) << "Submitted transfer for key " << key
-                << " using strategy: " << static_cast<int>(future->strategy());
-
-        pending_transfers.emplace_back(i, key, std::move(*future), replica,
-                                       cache_used);
     }
 
-    for (auto& [endpoint, group] : target_groups) {
+    // Charge whole objects before partitioning by registered buffer, so
+    // subgroups on the same endpoint share a single budget. An object larger
+    // than the limit must still make progress in a window of its own.
+    auto submit_window = [&](const std::string& endpoint, TargetReads& target) {
+        TargetReadGroup group;
+        uint64_t bytes = 0;
+        while (target.next < target.reads.size()) {
+            auto& read = target.reads[target.next];
+            const auto size =
+                read.replica.get_memory_descriptor().buffer_descriptor.size_;
+            if (limit && bytes && (bytes >= limit || size > limit - bytes)) {
+                break;
+            }
+            ++target.next;
+            // Queued replicas may have been reclaimed while a previous
+            // window was in flight. Never issue a read on an expired lease.
+            if (query_results[read.index].IsLeaseExpired()) {
+                fail_read(read.index, read.cache_used,
+                          ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            bytes += size;
+            if (!group_by_target) {
+                submit_one(target.pending, read.index, read.replica,
+                           read.slices, read.cache_used);
+                continue;
+            }
+            group.indexes.push_back(read.index);
+            group.replicas.push_back(std::move(read.replica));
+            group.slices.push_back(read.slices);
+            group.cache_used.push_back(read.cache_used);
+        }
+        if (group.indexes.empty()) return;
         ForEachRemoteBufferSubGroup(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
             endpoint, group, [&](TargetReadGroup& sub_group) {
@@ -2195,25 +2232,20 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     TransferIntent::kForegroundGet);
                 for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
                     const size_t index = sub_group.indexes[j];
-                    const auto& key = object_keys[index];
                     if (!future) {
-                        if (hot_cache_ && sub_group.cache_used[j]) {
-                            hot_cache_->ReleaseHotKey(key);
-                        }
-                        LOG(ERROR) << "Failed to submit batch transfer to "
-                                   << endpoint << " for key: " << key;
-                        results[index] =
-                            tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                        fail_read(index, sub_group.cache_used[j],
+                                  ErrorCode::TRANSFER_FAIL);
                         continue;
                     }
-                    pending_transfers.emplace_back(index, key, future->share(),
-                                                   sub_group.replicas[j],
-                                                   sub_group.cache_used[j]);
+                    target.pending.emplace_back(
+                        index, future->share(),
+                        std::move(sub_group.replicas[j]),
+                        sub_group.cache_used[j]);
                 }
-                VLOG(1) << "Submitted batch read of "
-                        << sub_group.indexes.size() << " keys from "
-                        << endpoint;
             });
+    };
+    for (auto& [endpoint, target] : targets) {
+        submit_window(endpoint, target);
     }
 
     if (!dfs_read_requests.empty()) {
@@ -2304,41 +2336,58 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
     }
 
-    // Wait for all transfers to complete
-    for (auto& [index, key, future, stored_replica, cache_used] :
-         pending_transfers) {
-        ErrorCode result = future.get();
-
-        // Release the cache block after transfer completes (memcpy is done)
-        if (hot_cache_ && cache_used) {
-            hot_cache_->ReleaseHotKey(key);
-        }
-        if (result != ErrorCode::OK) {
-            LOG(ERROR) << "Transfer failed for key: " << key
-                       << " with error: " << static_cast<int>(result);
-            results[index] = tl::unexpected(result);
-        } else {
-            VLOG(1) << "Transfer completed successfully for key: " << key;
-
+    auto drain = [&](PendingTransfers& pending) {
+        bool failed = false;
+        for (auto& [index, future, stored_replica, cache_used] : pending) {
+            const auto& key = object_keys[index];
+            const auto result = future.get();
+            if (result != ErrorCode::OK) {
+                failed = true;
+                fail_read(index, cache_used, result);
+                continue;
+            }
+            if (cache_used) hot_cache_->ReleaseHotKey(key);
             auto slices_it = slices.find(key);
             if (slices_it == slices.end()) {
                 results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
-            auto checksum_result = VerifyObjectChecksum(
-                key, slices_it->second, calculate_total_size(stored_replica),
+            auto& dst = slices_it->second;
+            results[index] = VerifyObjectChecksum(
+                key, dst, calculate_total_size(stored_replica),
                 query_results[index].object_checksum);
-            if (!checksum_result) {
-                results[index] = tl::unexpected(checksum_result.error());
-                continue;
-            }
-            results[index] = {};
+            if (!results[index]) continue;
 
             // Frequency admission: only promote frequently accessed keys.
             // Skip when cache was used (data served from local cache).
             if (ShouldAdmitToHotCache(key, cache_used)) {
-                ProcessSlicesAsync(key, slices_it->second, stored_replica,
+                ProcessSlicesAsync(key, dst, stored_replica,
                                    query_results[index].hot_cache_token);
+            }
+        }
+        pending.clear();
+        return failed;
+    };
+    drain(pending_transfers);
+
+    // Start every endpoint before waiting, then refill each independently.
+    // A failed wait can mean a timeout with DMA still outstanding. Drain its
+    // siblings, but do not spend that endpoint's budget a second time.
+    while (!targets.empty()) {
+        for (auto it = targets.begin(); it != targets.end();) {
+            auto& [endpoint, target] = *it;
+            if (drain(target.pending)) {
+                while (target.next < target.reads.size()) {
+                    const auto& read = target.reads[target.next++];
+                    fail_read(read.index, read.cache_used,
+                              ErrorCode::TRANSFER_FAIL);
+                }
+            }
+            if (target.next == target.reads.size()) {
+                it = targets.erase(it);
+            } else {
+                submit_window(endpoint, target);
+                ++it;
             }
         }
     }
@@ -2349,8 +2398,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         std::chrono::steady_clock::now();
     for (size_t i = 0; i < object_keys.size(); ++i) {
         if (results[i].has_value() && query_results[i].IsLeaseExpired(now)) {
-            LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                         << object_keys[i];
+            LOG_EVERY_N(WARNING, 100)
+                << "lease_expired_before_data_transfer_completed key="
+                << object_keys[i];
             results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
         }
     }

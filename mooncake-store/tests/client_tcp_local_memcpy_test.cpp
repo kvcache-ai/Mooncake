@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "allocator.h"
@@ -294,6 +295,172 @@ class TcpLocalMemcpyAutoEnableTest : public ::testing::Test {
     std::unique_ptr<EnvGuard> memcpy_guard_;
     std::unique_ptr<VLogGuard> vlog_guard_;
 };
+
+#ifdef MOONCAKE_TEST_TRACK_BATCH_GET
+// Observe real TCP submissions and their lifetime without relying on timing
+// or on the loopback link being slow enough to congest.
+struct BatchGetTrace {
+    std::unordered_map<BatchID, std::pair<SegmentID, size_t>> live;
+    std::unordered_map<SegmentID, size_t> peak;
+    size_t total_peak = 0;
+    size_t submissions = 0;
+};
+thread_local BatchGetTrace* trace = nullptr;
+
+extern "C" Status
+__real__ZN8mooncake14TransferEngine14submitTransferEmRKSt6vectorINS_9Transport15TransferRequestESaIS3_EE(
+    TransferEngine*, BatchID, const std::vector<TransferRequest>&);
+extern "C" Status
+__wrap__ZN8mooncake14TransferEngine14submitTransferEmRKSt6vectorINS_9Transport15TransferRequestESaIS3_EE(
+    TransferEngine* engine, BatchID id,
+    const std::vector<TransferRequest>& requests) {
+    auto status =
+        __real__ZN8mooncake14TransferEngine14submitTransferEmRKSt6vectorINS_9Transport15TransferRequestESaIS3_EE(
+            engine, id, requests);
+    if (trace && status.ok() && !requests.empty()) {
+        const auto target = requests.front().target_id;
+        auto& batch = trace->live[id];
+        batch.first = target;
+        for (const auto& request : requests) {
+            EXPECT_EQ(request.target_id, target);
+            batch.second += request.length;
+        }
+        size_t bytes = 0, total = 0;
+        for (const auto& [_, entry] : trace->live) {
+            if (entry.first == target) bytes += entry.second;
+            total += entry.second;
+        }
+        auto& peak = trace->peak[target];
+        peak = std::max(peak, bytes);
+        trace->total_peak = std::max(trace->total_peak, total);
+        ++trace->submissions;
+    }
+    return status;
+}
+
+extern "C" Status __real__ZN8mooncake14TransferEngine11freeBatchIDEm(
+    TransferEngine*, BatchID);
+extern "C" Status __wrap__ZN8mooncake14TransferEngine11freeBatchIDEm(
+    TransferEngine* engine, BatchID id) {
+    if (trace) trace->live.erase(id);
+    return __real__ZN8mooncake14TransferEngine11freeBatchIDEm(engine, id);
+}
+
+class BatchGetWindowTest : public TcpLocalMemcpyAutoEnableTest {
+   protected:
+    void StartClients(const char* limit) {
+        const char* variable = "MC_STORE_BATCH_GET_INFLIGHT_BYTES";
+        EnvGuard guard(variable);
+        setenv(variable, limit, 1);
+        setenv("MC_STORE_MEMCPY", "0", 1);
+        for (auto* runtime : {&runtime_, &remote_runtime_}) {
+            *runtime =
+                CreateRuntime("127.0.0.1:" + std::to_string(getFreeTcpPort()),
+                              "P2PHANDSHAKE");
+            ASSERT_TRUE(runtime->client);
+        }
+    }
+
+    void CheckReads(const char* limit, const std::vector<size_t>& sizes,
+                    size_t targets, size_t peak, size_t batches) {
+        ASSERT_NO_FATAL_FAILURE(StartClients(limit));
+        std::vector<std::string> keys;
+        std::vector<QueryResult> queries;
+        std::vector<std::string> buffers(sizes.size());
+        std::unordered_map<std::string, std::vector<Slice>> slices;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            keys.push_back("window-" + std::to_string(i));
+            auto& owner = i % targets == 0 ? remote_runtime_ : runtime_;
+            auto object = PrepareObjectOnRuntime(
+                owner, keys.back(), std::string(sizes[i], 'A' + i % 26));
+            queries.push_back(std::move(object.query_result));
+            auto& dst = buffers[i];
+            dst.resize(sizes[i]);
+            slices[keys.back()] = {{dst.data(), 1},
+                                   {dst.data() + 1, dst.size() - 1}};
+        }
+        for (bool grouped : {false, true}) {
+            SCOPED_TRACE(grouped);
+            for (auto& dst : buffers) std::fill(dst.begin(), dst.end(), 0);
+            BatchGetTrace reads;
+            trace = &reads;
+            auto results =
+                runtime_.client->BatchGet(keys, queries, slices, grouped);
+            trace = nullptr;
+            ASSERT_EQ(results.size(), keys.size());
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                EXPECT_TRUE(results[i]);
+                EXPECT_EQ(buffers[i], std::string(sizes[i], 'A' + i % 26));
+            }
+            EXPECT_TRUE(reads.live.empty());
+            EXPECT_EQ(reads.peak.size(), targets);
+            for (const auto& [_, bytes] : reads.peak) EXPECT_EQ(bytes, peak);
+            EXPECT_EQ(reads.total_peak, peak * targets);
+            EXPECT_EQ(reads.submissions, grouped ? batches : sizes.size());
+        }
+    }
+};
+
+TEST_F(BatchGetWindowTest, SingleTargetExactBoundary) {
+    CheckReads("1024", std::vector<size_t>(32, 256), 1, 1024, 8);
+}
+
+TEST_F(BatchGetWindowTest, IndependentTargetsOverlap) {
+    CheckReads("16", {8, 8, 8, 8, 8, 8}, 2, 16, 4);
+}
+
+TEST_F(BatchGetWindowTest, OversizedKeyRunsAlone) {
+    CheckReads("16", {10, 7, 20, 9}, 1, 20, 4);
+}
+
+TEST_F(BatchGetWindowTest, ZeroDisablesLimit) {
+    CheckReads("0", {10, 7, 20, 9}, 1, 46, 1);
+}
+
+TEST_F(BatchGetWindowTest, FailedWaitStopsOnlyThatEndpoint) {
+    ASSERT_NO_FATAL_FAILURE(StartClients("8"));
+    auto remote = PrepareObjectOnRuntime(remote_runtime_, "remote", "abcdefgh");
+    auto local = PrepareLocalObject("local", "ijklmnop");
+    auto stale = remote.replica;
+    // Real TCP rejects an address outside the peer's registered memory.
+    char unregistered[8] = {};
+    stale.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+        reinterpret_cast<uintptr_t>(unregistered);
+    const std::vector<std::string> keys{"first",  "missing", "stale",
+                                        "queued", "other",   "later"};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    std::vector<QueryResult> queries;
+    for (const auto& replica : {remote.replica, remote.replica, stale,
+                                remote.replica, local.replica, local.replica}) {
+        queries.emplace_back(std::vector{replica}, deadline);
+    }
+    for (bool grouped : {false, true}) {
+        SCOPED_TRACE(grouped);
+        std::vector<std::string> outputs(keys.size(), std::string(8, 0));
+        std::unordered_map<std::string, std::vector<Slice>> slices;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i != 1) slices[keys[i]] = {{outputs[i].data(), 8}};
+        }
+        auto results =
+            runtime_.client->BatchGet(keys, queries, slices, grouped);
+        ASSERT_EQ(results.size(), keys.size());
+        EXPECT_TRUE(results[0]);
+        EXPECT_EQ(outputs[0], remote.payload);
+        ASSERT_FALSE(results[1]);
+        EXPECT_EQ(results[1].error(), ErrorCode::INVALID_PARAMS);
+        for (size_t i : {2, 3}) {
+            ASSERT_FALSE(results[i]);
+            EXPECT_EQ(results[i].error(), ErrorCode::TRANSFER_FAIL);
+            EXPECT_EQ(outputs[i], std::string(8, 0));
+        }
+        for (size_t i : {4, 5}) {
+            EXPECT_TRUE(results[i]);
+            EXPECT_EQ(outputs[i], local.payload);
+        }
+    }
+}
+#endif
 
 TEST_F(TcpLocalMemcpyAutoEnableTest, P2PLocalReplicaUsesLocalMemcpy) {
     runtime_ = CreateRuntime("localhost", "P2PHANDSHAKE");
