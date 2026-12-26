@@ -308,6 +308,52 @@ TEST_F(LocalSyncTest, RetirementKeepsOnlyInFlightRoutesAlive) {
     sender.publishFlag(kReceiver, 1, 0, SyncFlag{{11, 17}});
     EXPECT_EQ(receiver.loadFlagWord(1, 0, kSender, 1), 17);
 }
+
+TEST_F(LocalSyncTest, ClaimedRunPreservesInboxAcrossConcurrentRetirement) {
+    std::atomic<uint64_t> half_runs[2]{0, 0};
+
+    // Founding bootstrap resets counts without retiring local sync.
+    EXPECT_EQ(resetBufferHalfRun(half_runs[0], false), 0u);
+    EXPECT_EQ(resetBufferHalfRun(half_runs[1], false), 0u);
+
+    const auto pre_half0 = claimBufferHalfRun(half_runs[0]);
+    EXPECT_EQ(pre_half0.run, 0u);
+    EXPECT_FALSE(pre_half0.local_sync_retired);
+
+    // Concurrent admission calls retireAll() before resetting each half.
+    // The already-claimed pre-reset run keeps inbox access; half 1 claimed
+    // before its own reset also keeps inbox access.
+    receiver.retireAll();
+    EXPECT_TRUE(receiver.isRetired());
+    EXPECT_EQ(resetBufferHalfRun(half_runs[0], true), 1u);
+
+    const auto pre_half1 = claimBufferHalfRun(half_runs[1]);
+    EXPECT_EQ(pre_half1.run, 0u);
+    EXPECT_FALSE(pre_half1.local_sync_retired);
+    EXPECT_EQ(resetBufferHalfRun(half_runs[1], true), 1u);
+
+    // Every post-reset run restarts at 0 with the retirement bit set.
+    const auto post_half0 = claimBufferHalfRun(half_runs[0]);
+    EXPECT_EQ(post_half0.run, 0u);
+    EXPECT_TRUE(post_half0.local_sync_retired);
+    const auto post_half0_next = claimBufferHalfRun(half_runs[0]);
+    EXPECT_EQ(post_half0_next.run, 1u);
+    EXPECT_TRUE(post_half0_next.local_sync_retired);
+
+    // Subsequent admissions strip the high bit and keep retirement sticky.
+    EXPECT_EQ(resetBufferHalfRun(half_runs[0], true), 2u);
+    const auto after_second = claimBufferHalfRun(half_runs[0]);
+    EXPECT_EQ(after_second.run, 0u);
+    EXPECT_TRUE(after_second.local_sync_retired);
+
+    // A founding peer still on the old view can still deliver its flag for
+    // the pre-reset run into the receiver's inbox.
+    ASSERT_TRUE(sender.bindPeer(kReceiver, 2, 3, endpoint));
+    const auto tag = syncFlagTag(5, pre_half0.run);
+    const auto word = syncFlagWord(tag, 9);
+    sender.publishFlag(kReceiver, 0, pre_half0.run % 2, SyncFlag{{word, word}});
+    EXPECT_EQ(receiver.loadRunFlag(0, pre_half0.run % 2, kSender, tag), word);
+}
 #else
 TEST(PgLocalSyncTest, UnsupportedHostDoesNotExport) {
     CollectiveLocalSync sync;

@@ -196,7 +196,9 @@ struct TransferGroupMeta {
     // set whatever run a word is of; a flag that a rank admitted at a later
     // view posts before this rank has finished its earlier runs is lost, which
     // the quiescence required at an admission rules out.
-    std::atomic<uint32_t> bufferHalfRuns[2]{};
+    // High bit records post-bootstrap local-sync retirement so a run claimed
+    // before reset keeps its receive inbox while every post-reset run uses TE.
+    std::atomic<uint64_t> bufferHalfRuns[2]{};
     // Reads of each buffer half so far. A run is read when its copy-out is
     // done, and whoever issues the copy-out counts it right behind it: a kernel
     // on the same stream for a GPU collective, the host worker for a CPU one.

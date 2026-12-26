@@ -64,6 +64,31 @@ inline uint32_t syncFlagWordCount(uint64_t word) {
     return static_cast<uint32_t>(word);
 }
 
+// Packs a buffer half's 32-bit run counter with a high-bit retirement flag so
+// claiming a run and observing local-sync retirement linearize on one atomic.
+struct ClaimedHalfRun {
+    uint32_t run = 0;
+    bool local_sync_retired = false;
+};
+
+inline constexpr uint64_t kHalfRunLocalSyncRetiredBit = uint64_t{1} << 63;
+
+inline ClaimedHalfRun claimBufferHalfRun(std::atomic<uint64_t>& half_runs) {
+    const uint64_t raw = half_runs.fetch_add(1, std::memory_order_acquire);
+    return ClaimedHalfRun{
+        .run = static_cast<uint32_t>(raw),
+        .local_sync_retired = (raw & kHalfRunLocalSyncRetiredBit) != 0,
+    };
+}
+
+inline uint32_t resetBufferHalfRun(std::atomic<uint64_t>& half_runs,
+                                   bool retire_local_sync) {
+    const uint64_t next =
+        retire_local_sync ? kHalfRunLocalSyncRetiredBit : uint64_t{0};
+    return static_cast<uint32_t>(
+        half_runs.exchange(next, std::memory_order_release));
+}
+
 // A missing reciprocal flag can signal failure even when neither write used
 // Transfer Engine. A local store alone cannot establish link recovery.
 inline LinkEvent::EventType reportLink(bool failed, bool used_te) {
