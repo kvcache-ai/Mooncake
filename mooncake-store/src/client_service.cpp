@@ -4204,6 +4204,17 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    return BatchPutWithReplicas(keys, batched_slices, config, stager,
+                                group_by_target, nullptr);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithReplicas(
+    const std::vector<ObjectKey>& keys,
+    std::vector<std::vector<Slice>>& batched_slices,
+    const ReplicateConfig& config, const WriteBufferStager& stager,
+    bool group_by_target,
+    std::vector<std::vector<Replica::Descriptor>>* out_replicas,
+    std::vector<std::optional<uint64_t>>* out_checksums) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4291,7 +4302,33 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    auto results = CollectResults(ops);
+    if (out_replicas != nullptr) {
+        out_replicas->assign(ops.size(), {});
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (!results[i]) continue;
+            // In FLEXIBLE_DUAL_REPLICA, FinalizeBatchPut revokes memory
+            // replicas when successful_memory_transfers == 0.
+            if (ops[i].transfer_summary.successful_memory_transfers > 0) {
+                (*out_replicas)[i] = ops[i].replicas;
+            } else {
+                for (const auto& rep : ops[i].replicas) {
+                    if (!rep.is_memory_replica()) {
+                        (*out_replicas)[i].push_back(rep);
+                    }
+                }
+            }
+        }
+    }
+    if (out_checksums != nullptr) {
+        out_checksums->assign(ops.size(), std::nullopt);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (results[i]) {
+                (*out_checksums)[i] = ops[i].object_checksum;
+            }
+        }
+    }
+    return results;
 }
 
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated

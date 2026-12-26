@@ -155,6 +155,7 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    bool is_object_checksum_enabled() const { return object_checksum_enabled_; }
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -409,6 +410,14 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithReplicas(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target,
+        std::vector<std::vector<Replica::Descriptor>>* out_replicas,
+        std::vector<std::optional<uint64_t>>* out_checksums = nullptr);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.

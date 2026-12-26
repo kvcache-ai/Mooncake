@@ -4469,6 +4469,76 @@ NB_MODULE(_store, m) {
             "multiple "
             "keys")
         .def(
+            "batch_put_from_with_handles",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<uintptr_t> &buffer_ptrs,
+               const std::vector<size_t> &sizes,
+               const ReplicateConfig &config = ReplicateConfig{},
+               int64_t lease_ttl_ms = 300000) {
+                if (!self.is_client_initialized()) {
+                    std::vector<int> errs(keys.size(),
+                                          toInt(ErrorCode::INVALID_PARAMS));
+                    py::list empty_handles;
+                    for (size_t i = 0; i < keys.size(); ++i) {
+                        empty_handles.append(py::bytes("", 0));
+                    }
+                    return py::make_tuple(std::move(errs),
+                                          std::move(empty_handles));
+                }
+                std::vector<void *> buffers;
+                buffers.reserve(buffer_ptrs.size());
+                for (uintptr_t ptr : buffer_ptrs) {
+                    buffers.push_back(reinterpret_cast<void *>(ptr));
+                }
+                std::pair<std::vector<int>, std::vector<std::string>> res;
+                {
+                    py::gil_scoped_release release;
+                    res = self.store_->batch_put_from_with_handles(
+                        keys, buffers, sizes, config, lease_ttl_ms);
+                }
+                py::list py_handles;
+                for (const auto &h : res.second) {
+                    py_handles.append(py::bytes(h.data(), h.size()));
+                }
+                return py::make_tuple(std::move(res.first),
+                                      std::move(py_handles));
+            },
+            py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
+            py::arg("config") = ReplicateConfig{},
+            py::arg("lease_ttl_ms") = 300000,
+            "Put buffers and return (status_codes, 48B+ binary ReplicaHandles) "
+            "for zero-Master-RPC reads")
+        .def(
+            "batch_get_into_by_handles",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<py::bytes> &py_handles,
+               const std::vector<uintptr_t> &buffer_ptrs,
+               const std::vector<size_t> &sizes) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<int64_t>(
+                        keys.size(), toInt(ErrorCode::INVALID_PARAMS));
+                }
+                std::vector<std::string> handles;
+                handles.reserve(py_handles.size());
+                for (const auto &b : py_handles) {
+                    handles.emplace_back(b.c_str(), b.size());
+                }
+                std::vector<void *> buffers;
+                buffers.reserve(buffer_ptrs.size());
+                for (uintptr_t ptr : buffer_ptrs) {
+                    buffers.push_back(reinterpret_cast<void *>(ptr));
+                }
+                py::gil_scoped_release release;
+                return self.store_->batch_get_into_by_handles(keys, handles,
+                                                              buffers, sizes);
+            },
+            py::arg("keys"), py::arg("handles"), py::arg("buffer_ptrs"),
+            py::arg("sizes"),
+            "Get objects into buffers using serialized ReplicaHandles without "
+            "Master Query RPC (auto-fallback to Master on expiry/error)")
+        .def(
             "put",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle buf,
