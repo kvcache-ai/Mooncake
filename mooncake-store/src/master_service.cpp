@@ -795,6 +795,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
           .multi_tenant = config.enable_multi_tenants,
           .cluster_id = config.cluster_id,
           .max_entries_per_batch = config.oplog_batch_max_entries,
+          .batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec,
           .view_version = config.view_version,
           .ha_backend_type = config.ha_backend_type,
           .ha_backend_connstring = config.ha_backend_connstring,

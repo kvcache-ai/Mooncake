@@ -169,6 +169,8 @@ ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = config_.max_entries_per_batch;
     writer_config.initial_durable_prefix = durable_prefix;
+    writer_config.retry_timeout =
+        std::chrono::seconds(config_.batch_oplog_retry_timeout_sec);
     OpLogBatchStorage* storage_ptr = storage.get();
     const ViewVersionId producer_view_version = config_.view_version;
     OrderedOpLogWriter::WriteBatchFn write_batch =
