@@ -11,6 +11,7 @@
 #include <mooncake_worker.cuh>
 #include <mooncake_worker_kernels.cuh>
 
+#include "collective_chunk_pipeline.h"
 #include "collective_peer_mappings.h"
 #include "error_types.h"
 
@@ -326,7 +327,8 @@ void MooncakeWorker::putTaskCuda(
     const std::function<void(void* dst, size_t pos, size_t realSize,
                              cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
-                             cudaStream_t)>& copyFromRecvBuffer) {
+                             cudaStream_t)>& copyFromRecvBuffer,
+    bool pipeline) {
     size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
 
     auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
@@ -351,6 +353,12 @@ void MooncakeWorker::putTaskCuda(
     const bool is_capturing =
         issue_capture.value() != cudaStreamCaptureStatusNone ||
         enq_capture.value() != cudaStreamCaptureStatusNone;
+    auto& state = meta->pipeline;
+    if (is_capturing || (state.caller && *state.caller != issueStream)) {
+        state.disabled = true;
+    }
+    state.caller = issueStream;
+    const bool overlap = pipeline && !state.disabled && tensorSize > chunkSize;
 
     // Resolve the peer copies once so that every chunk of this collective
     // uses the same mappings.
@@ -368,19 +376,11 @@ void MooncakeWorker::putTaskCuda(
     std::vector<CudaTaskSubmissionToken> submitted_tasks;
     submitted_tasks.reserve((tensorSize + chunkSize - 1) / chunkSize);
 
-    // Keep every chunk of one collective on the same task slot and enqueue
-    // stream. The next collective rotates to the other CUDA task slot.
-    for (size_t pos = 0; pos < tensorSize; pos += chunkSize) {
-        size_t realSize = std::min(tensorSize, pos + chunkSize) - pos;
-        int bufferOffset = meta->taskCount % 2;
-
+    const auto submit = [&](const CollectiveChunk& chunk) {
         const uint64_t taskSequence =
             next_cuda_task_sequence_.fetch_add(1, std::memory_order_relaxed);
         submitted_tasks.push_back(
             {.task_id = taskId, .sequence = taskSequence});
-        copyToSendBuffer(
-            (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
 
         // The host worker signals the ranks that peer copies store into without
         // moving their data. A peer may still be reading the half's last run,
@@ -394,7 +394,7 @@ void MooncakeWorker::putTaskCuda(
         if (peers.replacedAt) {
             peer_copy_mask =
                 preparePeerCopies(opType, broadcastRoot, *meta, peers,
-                                  bufferOffset, realSize, copies);
+                                  chunk.half, chunk.size, copies);
             holds_peer_copies = copies.remoteTargets != 0;
             if (peer_copy_mask != 0 && !holds_peer_copies &&
                 !launchPeerCopies(copies, enq_stream.get())) {
@@ -406,8 +406,8 @@ void MooncakeWorker::putTaskCuda(
         hasCallback_[taskId] = false;
 
         launchEnqueueTaskKernel(
-            (int)opType, realSize, broadcastRoot, bufferOffset, taskSequence,
-            failed_ranks_hint, pos == 0, peer_copy_mask, peers.version,
+            (int)opType, chunk.size, broadcastRoot, chunk.half, taskSequence,
+            failed_ranks_hint, chunk.offset == 0, peer_copy_mask, peers.version,
             holds_peer_copies, meta.get(), meta->activeRanksDevice,
             meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
             taskId, enq_stream.get());
@@ -421,13 +421,60 @@ void MooncakeWorker::putTaskCuda(
                                        taskId, enq_stream.get());
         }
 #endif
-        copyFromRecvBuffer(
-            (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
-        launchReadDoneKernel(meta->halfReadsDevice + bufferOffset,
-                             enq_stream.get());
-
-        ++meta->taskCount;
+    };
+    // In eager mode the caller stream orders consecutive calls until a
+    // switch. After a switch keep chaining the communicator's completion,
+    // including serial fallbacks on either worker slot. Captured work must
+    // be ordered by the graph launcher and cannot publish an eager event.
+    if (!is_capturing && state.disabled && state.released) {
+        PG_ASSERT_OK(enq_stream.waitEvent(*state.released));
+    }
+    auto& copy_slot = copy_streams_[cudaTaskSlot];
+    if (overlap && !copy_slot) {
+        auto result = GpuStream::createNonBlocking(cuda_device_index_);
+        PG_ASSERT(result.has_value(), "create all-gather copy stream failed: ",
+                  result.error().message);
+        copy_slot.emplace(std::move(result).value());
+    }
+    const auto& copy_stream = overlap ? *copy_slot : enq_stream;
+    const auto create_event = [&] {
+        auto result = GpuEvent::create(cuda_device_index_);
+        PG_ASSERT(result.has_value(), "create all-gather stage event failed: ",
+                  result.error().message);
+        return std::move(result).value();
+    };
+    // Waits capture the current recording before either event is re-recorded.
+    std::optional<GpuEvent> packed, received;
+    if (overlap) {
+        packed.emplace(create_event());
+        received.emplace(create_event());
+        PG_ASSERT_OK(copy_stream.waitEvent(event_start));
+    }
+    enqueueCollectiveChunks(
+        tensorSize, chunkSize, meta->taskCount, overlap,
+        [&](const CollectiveChunk& chunk) {
+            copyToSendBuffer(
+                (void*)meta->segmentInfos[meta->rank].send_buffer[chunk.half],
+                chunk.offset, chunk.size, copy_stream.get());
+            if (overlap) PG_ASSERT_OK(packed->record(copy_stream));
+        },
+        [&](const CollectiveChunk& chunk) {
+            if (overlap) PG_ASSERT_OK(enq_stream.waitEvent(*packed));
+            submit(chunk);
+            // Includes the stored marker for remote peer copies.
+            if (overlap) PG_ASSERT_OK(received->record(enq_stream));
+        },
+        [&](const CollectiveChunk& chunk) {
+            if (overlap) PG_ASSERT_OK(copy_stream.waitEvent(*received));
+            copyFromRecvBuffer(
+                (void*)meta->segmentInfos[meta->rank].recv_buffer[chunk.half],
+                chunk.offset, chunk.size, copy_stream.get());
+            launchReadDoneKernel(meta->halfReadsDevice + chunk.half,
+                                 copy_stream.get());
+        });
+    if (overlap) {
+        PG_ASSERT_OK(received->record(copy_stream));
+        PG_ASSERT_OK(enq_stream.waitEvent(*received));
     }
 
     // Each CUDA task slot is paired with a dedicated enqueue stream. All chunks
@@ -449,6 +496,10 @@ void MooncakeWorker::putTaskCuda(
     auto event_end = std::move(event_end_result).value();
     PG_ASSERT_OK(event_end.record(enq_stream));
     PG_ASSERT_OK(issue_stream.waitEvent(event_end));
+    if (!is_capturing && (overlap || state.released)) {
+        // Both halves have retired at this point in the GPU timeline.
+        state.released.emplace(std::move(event_end));
+    }
 }
 
 }  // namespace mooncake
