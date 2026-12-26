@@ -67,6 +67,9 @@ struct ContextState {
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
+    // Tokens after each block that an instance's block hashes also cover,
+    // learned from its events. Zero until an instance's first event.
+    std::map<std::string, size_t> instance_lookahead;
     std::unordered_map<ProjectedPrefix, BlockPresence> blocks;
 
     // Store order: newest prefix at the front, oldest at the back. Query does
@@ -170,6 +173,13 @@ class PrefixCacheTable {
 
     std::shared_ptr<ContextState> LoadContextState(
         const ContextKey& context) const;
+    // Query for instances with the same hash lookahead, which share one chain.
+    static std::map<std::string, CacheHitResult> QueryInstances(
+        const std::shared_ptr<ContextState>& state, const ContextKey& context,
+        std::span<const int32_t> token_ids,
+        std::optional<std::string> cache_salt,
+        VllmExtraKeyFormat extra_key_format, size_t hash_lookahead_tokens,
+        const std::map<std::string, std::set<int64_t>>& selected_instances);
 
     mutable std::shared_mutex context_map_mutex_;
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;

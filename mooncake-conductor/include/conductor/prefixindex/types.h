@@ -1,6 +1,7 @@
 #pragma once
 
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -82,6 +83,8 @@ struct EngineMutation {
     int64_t effective_block_size = 0;
     std::optional<int64_t> cache_group;
     StorageTier tier = StorageTier::kDevice;
+    // vLLM only: tokens after each block that its hash also covers.
+    size_t hash_lookahead_tokens = 0;
 };
 
 struct SharedMutation {

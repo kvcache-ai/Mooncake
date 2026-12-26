@@ -671,6 +671,30 @@ TEST(SpecialKVEvents, PlaceholderAndUnknownGroupCannotContributeHits) {
               0u);
 }
 
+TEST(SpecialKVEvents, VllmLookaheadHashesAreIgnored) {
+    const auto service = Service();
+    const auto binding = Binding();
+    EventManager manager({}, 0);
+    ASSERT_TRUE(manager.GetIndexer()
+                    ->Register(Registration(binding.layout))
+                    .error.empty());
+    KVEventHandler handler(&manager, service, binding);
+    zmq::VllmStoredEvent event;
+    event.block_size = 16;
+    event.medium = "gpu";
+    event.group_idx = 0;
+    event.kv_cache_spec_kind = "full_attention";
+    event.block_hashes = {Hashes().front().projected.value};
+    event.hash_lookahead_tokens = 1;
+    ASSERT_EQ(handler.HandleBatch(Batch(event), Metadata(service)), "");
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().contexts.at(0).prefix_count,
+              0u);
+    event.hash_lookahead_tokens = 0;
+    ASSERT_EQ(handler.HandleBatch(Batch(event), Metadata(service)), "");
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().contexts.at(0).prefix_count,
+              1u);
+}
+
 TEST(SpecialKVEvents, NativeDenseAliasesRetainPhysicalRecoveryBoundary) {
     const auto service = Service();
     auto binding = Binding();

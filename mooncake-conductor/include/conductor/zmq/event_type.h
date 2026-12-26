@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -27,6 +28,9 @@ struct VllmStoredEvent {
     // Optional complete deployment declaration from AscendStoreConnector.
     // Extension field: all upstream fields and the event tag remain unchanged.
     std::optional<std::string> kv_cache_layout;
+    // Tokens after each block that its hash also covers (vLLM >= v0.33 with an
+    // EAGLE or MTP drafter), from lookahead_token_ids. Zero without the field.
+    size_t hash_lookahead_tokens = 0;
 };
 
 struct VllmRemovedEvent {

@@ -116,6 +116,7 @@ const std::set<std::string_view> kVllmFields = {
     "kv_cache_spec_kind",
     "kv_cache_spec_sliding_window",
     "kv_cache_layout",
+    "lookahead_token_ids",
 };
 
 const std::set<std::string_view> kVllmRemovedFields = {"type", "block_hashes",
@@ -143,6 +144,30 @@ std::string ValidateVllmExtraKeys(const object& value, size_t block_count,
         }
     }
     *present = true;
+    return "";
+}
+
+// Only the number of lookahead tokens per block matters, and it is the same for
+// all blocks. vLLM's offloading connector can send more entries than block
+// hashes, so their count is not checked.
+std::string ParseVllmLookaheadLength(const object& value, size_t* length) {
+    if (value.type == object_type::NIL) {
+        return "";
+    }
+    if (value.type != object_type::ARRAY) {
+        return "expected array or nil, got " + TypeName(value);
+    }
+    for (uint32_t index = 0; index < value.via.array.size; ++index) {
+        const object& item = value.via.array.ptr[index];
+        if (item.type != object_type::ARRAY) {
+            return "element " + std::to_string(index) +
+                   ": expected array, got " + TypeName(item);
+        }
+        if (index > 0 && item.via.array.size != *length) {
+            return "entries differ in length";
+        }
+        *length = item.via.array.size;
+    }
     return "";
 }
 
@@ -194,6 +219,15 @@ ValueResult<VllmEvent> ParseVllmEvent(const object& raw) {
                 !extra_keys_error.empty()) {
                 return ValueResult<VllmEvent>::Err("invalid extra_keys: " +
                                                    extra_keys_error);
+            }
+        }
+        if (const object* lookahead = reader.Get("lookahead_token_ids");
+            lookahead != nullptr) {
+            if (std::string lookahead_error = ParseVllmLookaheadLength(
+                    *lookahead, &event.hash_lookahead_tokens);
+                !lookahead_error.empty()) {
+                return ValueResult<VllmEvent>::Err(
+                    "invalid lookahead_token_ids: " + lookahead_error);
             }
         }
         return ValueResult<VllmEvent>::Ok(std::move(event));

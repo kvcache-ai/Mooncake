@@ -2229,6 +2229,27 @@ TEST(KVEventHandlerTest, VllmBinaryHashUsesFinalEightBytesWithoutRehashing) {
               4);
 }
 
+TEST(KVEventHandlerTest, VllmLookaheadHashesMatchQueries) {
+    EventManager manager({}, 0);
+    const auto service = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(service)).error.empty());
+    KVEventHandler handler(&manager, service);
+    const Json::Value fixture =
+        mooncake::conductor::test::LoadJsonFixture("hash_golden_vectors.json");
+    const Json::Value& golden = fixture["lookahead_cases"][0];
+    auto stored = VllmStored(mooncake::conductor::test::ParseU64(
+                                 golden["expected"][0]["projected_decimal"]),
+                             4);
+    stored.hash_lookahead_tokens = golden["lookahead_tokens"].asUInt64();
+    ASSERT_EQ(DispatchVllm(handler, service, {std::move(stored)}, 0), "");
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(service), Sequence(1, 5))
+                  .at("engine")
+                  .device,
+              4);
+}
+
 TEST(KVEventHandlerTest, VllmCpuAndGpuAreIndexedWhileDiskIsIgnored) {
     EventManager manager({}, 0);
     const auto service = VllmService("engine", "default", 0, 4);

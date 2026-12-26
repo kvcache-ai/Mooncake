@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -818,11 +819,12 @@ TEST(DecodeVllmEventBatch,
 
 TEST(DecodeVllmEventBatch,
      RejectsStoreOnlyRecognizedFieldsOnRemovedAndAllowsUnknownKeys) {
-    constexpr std::array<std::string_view, 8> kStoreOnlyFields = {
-        "parent_block_hash",  "token_ids",
-        "block_size",         "lora_id",
-        "lora_name",          "extra_keys",
-        "kv_cache_spec_kind", "kv_cache_spec_sliding_window",
+    constexpr std::array<std::string_view, 9> kStoreOnlyFields = {
+        "parent_block_hash",   "token_ids",
+        "block_size",          "lora_id",
+        "lora_name",           "extra_keys",
+        "kv_cache_spec_kind",  "kv_cache_spec_sliding_window",
+        "lookahead_token_ids",
     };
     const std::string payload =
         PackVllmBatch(kStoreOnlyFields.size() + 1, [&](Packer& packer) {
@@ -869,6 +871,88 @@ TEST(DecodeVllmEventBatch,
     }
     EXPECT_NE(GetEvent<VllmRemovedEvent>(result.batch.events.back()), nullptr)
         << result.batch.events.back().error;
+}
+
+// Packs a two-block BlockStored event; pack_lookahead appends the
+// lookahead_token_ids value, or nothing when it is null.
+void PackVllmLookaheadStored(
+    Packer& packer, const std::vector<int32_t>& token_ids,
+    const std::function<void(Packer&)>& pack_lookahead) {
+    packer.pack_map(pack_lookahead ? 9 : 8);
+    packer.pack("type");
+    packer.pack("BlockStored");
+    packer.pack("block_hashes");
+    packer.pack(std::vector<uint64_t>{42, 43});
+    packer.pack("parent_block_hash");
+    packer.pack_nil();
+    packer.pack("token_ids");
+    packer.pack(token_ids);
+    packer.pack("block_size");
+    packer.pack_int64(2);
+    packer.pack("lora_id");
+    packer.pack_nil();
+    packer.pack("medium");
+    packer.pack("GPU");
+    packer.pack("lora_name");
+    packer.pack_nil();
+    if (pack_lookahead) {
+        packer.pack("lookahead_token_ids");
+        pack_lookahead(packer);
+    }
+}
+
+TEST(DecodeVllmEventBatch, ReportsHashLookaheadLength) {
+    using Lookahead = std::vector<std::vector<int32_t>>;
+    const std::vector<int32_t> tokens = {1, 2, 3, 4};
+    const auto nil = [](Packer& packer) { packer.pack_nil(); };
+    const std::string payload = PackVllmBatch(4, [&](Packer& packer) {
+        PackVllmLookaheadStored(packer, tokens,
+                                [](Packer& p) { p.pack(Lookahead{{3}, {5}}); });
+        PackVllmLookaheadStored(packer, tokens, [](Packer& p) {
+            p.pack(Lookahead{{3, 4, 5}, {5, 6, 7}});
+        });
+        PackVllmLookaheadStored(packer, tokens, nil);
+        PackVllmLookaheadStored(packer, tokens, nullptr);
+    });
+
+    const auto result = DecodeVllmEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(result.ok) << result.error;
+    const std::vector<size_t> expected = {1, 3, 0, 0};
+    ASSERT_EQ(result.batch.events.size(), expected.size());
+    for (size_t index = 0; index < expected.size(); ++index) {
+        SCOPED_TRACE(index);
+        const auto* stored =
+            GetEvent<VllmStoredEvent>(result.batch.events[index]);
+        ASSERT_NE(stored, nullptr) << result.batch.events[index].error;
+        EXPECT_EQ(stored->hash_lookahead_tokens, expected[index]);
+    }
+}
+
+TEST(DecodeVllmEventBatch, RejectsInvalidLookaheadTokensLocally) {
+    using Lookahead = std::vector<std::vector<int32_t>>;
+    const std::vector<int32_t> tokens = {1, 2, 3, 4};
+    const std::string payload = PackVllmBatch(3, [&](Packer& packer) {
+        PackVllmLookaheadStored(packer, tokens,
+                                [](Packer& p) { p.pack_int64(1); });
+        PackVllmLookaheadStored(packer, tokens, [](Packer& p) {
+            p.pack(std::vector<int32_t>{3, 5});
+        });
+        PackVllmLookaheadStored(
+            packer, tokens, [](Packer& p) { p.pack(Lookahead{{3}, {5, 6}}); });
+    });
+
+    const auto result = DecodeVllmEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(result.ok) << result.error;
+    const std::array<std::string_view, 3> errors = {
+        "invalid lookahead_token_ids: expected array or nil",
+        "invalid lookahead_token_ids: element 0: expected array",
+        "invalid lookahead_token_ids: entries differ in length"};
+    ASSERT_EQ(result.batch.events.size(), errors.size());
+    for (size_t index = 0; index < errors.size(); ++index) {
+        SCOPED_TRACE(index);
+        EXPECT_FALSE(result.batch.events[index].ok());
+        ExpectErrorContains(result.batch.events[index].error, errors[index]);
+    }
 }
 
 TEST(DecodeVllmEventBatch,

@@ -55,6 +55,10 @@ constexpr std::string_view kInvalidSeedMessage =
 // path, which Conductor does not know, so LoRA contexts keep the untagged
 // shape and tagged values never carry a LoRA name.
 //
+// With an EAGLE or MTP drafter, vLLM >= v0.33 also hashes the tokens that
+// follow the block: the extras slot becomes (extra keys, token, ...), and a
+// block whose lookahead tokens are not all there has no hash.
+//
 // Multimodal and prompt-embedding vLLM extra keys are deliberately NOT
 // representable here: the Conductor query API cannot express them, so the
 // codecs reject that shape by construction instead of approximating it.
@@ -66,6 +70,7 @@ struct VllmBlockValues {
     const std::string* lora_name;            // nullptr when no LoRA extra key
     const std::string* cache_salt;           // nullptr when no salt extra key
     bool tagged_extra_keys = false;          // vLLM >= v0.31 tagged-tuple shape
+    std::span<const int32_t> lookahead_token_ids;  // tokens after the block
 };
 
 constexpr std::string_view kCacheSaltTag = "cache_salt";
@@ -165,7 +170,9 @@ class CborVllmCodec final : public VllmValueCodec {
         }
         // Every signed int32 encodes in at most 5 CBOR bytes.
         const size_t max_bytes = 1 + (9 + values.parent_digest.size()) +
-                                 (9 + values.token_ids.size() * 5) + extras_max;
+                                 (9 + values.token_ids.size() * 5) +
+                                 extras_max +
+                                 (9 + values.lookahead_token_ids.size() * 5);
         out->resize(max_bytes);
         uint8_t* p = out->data();
         *p++ = static_cast<uint8_t>((4U << 5) | 3U);
@@ -201,6 +208,10 @@ class CborVllmCodec final : public VllmValueCodec {
             }
         }
 
+        const auto lookahead = values.lookahead_token_ids;
+        if (!lookahead.empty()) {
+            p = WriteCborTypeAndLength(p, 4, 1 + lookahead.size());
+        }
         if (!has_lora && !has_salt) {
             *p++ = 0xf6U;
         } else if (values.tagged_extra_keys) {
@@ -219,6 +230,10 @@ class CborVllmCodec final : public VllmValueCodec {
             if (has_salt) {
                 p = WriteCborText(p, *values.cache_salt);
             }
+        }
+        for (const int64_t token : lookahead) {
+            p = token >= 0 ? WriteCborTypeAndLength(p, 0, token)
+                           : WriteCborTypeAndLength(p, 1, -1 - token);
         }
         out->resize(static_cast<size_t>(p - out->data()));
     }
@@ -450,11 +465,12 @@ void PickleEncodeTokenTuple(std::span<const int32_t> tokens,
     stream->Write(kPickleMemoize);
 }
 
-// Encodes the extras slot: Python None when there are no extra keys,
-// otherwise the (LoRA, salt) string tuple in vLLM's ordering, or for tagged
-// values the ((tag, salt),) tuple of tuples.  The caller must have executed
-// the save-entry checkpoint for this value already.
-void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
+// Encodes the extra keys: Python None when there are none, otherwise the
+// (LoRA, salt) string tuple in vLLM's ordering, or for tagged values the
+// ((tag, salt),) tuple of tuples.  The caller must have executed the
+// save-entry checkpoint for this value already.
+void PickleEncodeExtraKeys(const VllmBlockValues& values,
+                           PickleStream* stream) {
     const bool has_lora = values.lora_name != nullptr;
     const bool has_salt = values.cache_salt != nullptr;
     if (!has_lora && !has_salt) {
@@ -484,6 +500,27 @@ void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
         PickleEncodeString(*values.cache_salt, stream);
     }
     stream->Write(has_lora && has_salt ? kPickleTuple2 : kPickleTuple1);
+    stream->Write(kPickleMemoize);
+}
+
+// Encodes the extras slot: the extra keys, or the (extra keys, token, ...)
+// tuple with lookahead tokens.  Same checkpoint contract as above.
+void PickleEncodeExtras(const VllmBlockValues& values, PickleStream* stream) {
+    const auto lookahead = values.lookahead_token_ids;
+    if (lookahead.empty()) {
+        PickleEncodeExtraKeys(values, stream);
+        return;
+    }
+    if (1 + lookahead.size() > 3) {
+        stream->Write(kPickleMark);
+    }
+    stream->Checkpoint();
+    PickleEncodeExtraKeys(values, stream);
+    for (const int32_t token : lookahead) {
+        stream->Checkpoint();
+        PickleEncodeInt(token, stream);
+    }
+    stream->Write(PickleTupleOpcode(1 + lookahead.size()));
     stream->Write(kPickleMemoize);
 }
 
@@ -528,6 +565,7 @@ class PickleVllmCodec final : public VllmValueCodec {
         const bool has_salt = values.cache_salt != nullptr;
         const size_t lora_len = has_lora ? values.lora_name->size() : 0;
         const size_t salt_len = has_salt ? values.cache_salt->size() : 0;
+        const auto lookahead = values.lookahead_token_ids;
 
         // Fast single-frame path: when the worst-case frame body stays strictly
         // below CPython's 64 KiB frame target and no string triggers
@@ -551,7 +589,8 @@ class PickleVllmCodec final : public VllmValueCodec {
             }
             const size_t max_frame = (3 + values.parent_digest.size()) +
                                      (3 + values.token_ids.size() * 5) +
-                                     extras_max + 3;
+                                     extras_max + (3 + lookahead.size() * 5) +
+                                     3;
             if (max_frame < kPickleFrameTarget) {
                 out->resize(11 + max_frame);
                 uint8_t* const base = out->data();
@@ -586,6 +625,9 @@ class PickleVllmCodec final : public VllmValueCodec {
                 }
 
                 // Extras slot.
+                if (1 + lookahead.size() > 3) {
+                    *p++ = kPickleMark;
+                }
                 if (!has_lora && !has_salt) {
                     *p++ = kPickleNone;
                 } else if (values.tagged_extra_keys) {
@@ -603,6 +645,13 @@ class PickleVllmCodec final : public VllmValueCodec {
                         p = WritePickleShortOrMidString(p, *values.cache_salt);
                     }
                     *p++ = has_lora && has_salt ? kPickleTuple2 : kPickleTuple1;
+                    *p++ = kPickleMemoize;
+                }
+                if (!lookahead.empty()) {
+                    for (const int32_t token : lookahead) {
+                        p = WritePickleInt(p, token);
+                    }
+                    *p++ = PickleTupleOpcode(1 + lookahead.size());
                     *p++ = kPickleMemoize;
                 }
 
@@ -928,6 +977,7 @@ ProjectedPrefix ProjectDigest(
 class VllmV1HashChain final : public HashChain {
    public:
     VllmV1HashChain(const VllmValueCodec* codec, bool tagged_extra_keys,
+                    size_t lookahead_tokens,
                     std::array<uint8_t, kSha256DigestSize> root_digest,
                     const ContextKey& context,
                     std::span<const int32_t> token_ids,
@@ -935,12 +985,15 @@ class VllmV1HashChain final : public HashChain {
         : codec_(codec),
           // LoRA contexts keep the untagged shape (see VllmBlockValues).
           tagged_extra_keys_(tagged_extra_keys && context.lora_name.empty()),
+          lookahead_tokens_(lookahead_tokens),
           parent_(std::move(root_digest)),
           lora_name_(context.lora_name),
           cache_salt_(std::move(cache_salt)),
           token_ids_(token_ids),
           block_size_(static_cast<size_t>(context.block_size)),
-          block_count_(token_ids.size() / block_size_) {
+          block_count_((token_ids.size() -
+                        std::min(token_ids.size(), lookahead_tokens)) /
+                       block_size_) {
         // Reused across blocks: every codec overwrites the buffer at the start
         // of EncodeBlock, so reserving once keeps the chain on a single buffer.
         encoded_.reserve(64 + block_size_ * 6);
@@ -1039,6 +1092,8 @@ class VllmV1HashChain final : public HashChain {
             .lora_name = has_lora ? &lora_name_ : nullptr,
             .cache_salt = has_salt ? &*cache_salt_ : nullptr,
             .tagged_extra_keys = tagged_extra_keys_,
+            .lookahead_token_ids = token_ids_.subspan(
+                (block_index + 1) * block_size_, lookahead_tokens_),
         };
 
         codec_->EncodeBlock(values, &encoded_);
@@ -1079,6 +1134,7 @@ class VllmV1HashChain final : public HashChain {
 
     const VllmValueCodec* codec_;
     bool tagged_extra_keys_;
+    size_t lookahead_tokens_;
     std::array<uint8_t, kSha256DigestSize> parent_;
     std::string lora_name_;
     std::optional<std::string> cache_salt_;
@@ -1098,9 +1154,11 @@ class VllmV1HashChain final : public HashChain {
 class VllmV1HashStrategy final : public HashStrategy {
    public:
     VllmV1HashStrategy(const VllmValueCodec* codec, bool tagged_extra_keys,
+                       size_t lookahead_tokens,
                        std::array<uint8_t, kSha256DigestSize> root_digest)
         : codec_(codec),
           tagged_extra_keys_(tagged_extra_keys),
+          lookahead_tokens_(lookahead_tokens),
           root_digest_(std::move(root_digest)) {}
 
     std::string Compute(const ContextKey& context,
@@ -1117,8 +1175,9 @@ class VllmV1HashStrategy final : public HashStrategy {
             !validation_error.empty()) {
             return validation_error;
         }
-        VllmV1HashChain chain(codec_, tagged_extra_keys_, root_digest_, context,
-                              token_ids, std::move(cache_salt));
+        VllmV1HashChain chain(codec_, tagged_extra_keys_, lookahead_tokens_,
+                              root_digest_, context, token_ids,
+                              std::move(cache_salt));
         return chain.ComputeAll(out);
     }
 
@@ -1135,13 +1194,14 @@ class VllmV1HashStrategy final : public HashStrategy {
             return nullptr;
         }
         return std::make_unique<VllmV1HashChain>(
-            codec_, tagged_extra_keys_, root_digest_, context, token_ids,
-            std::move(cache_salt));
+            codec_, tagged_extra_keys_, lookahead_tokens_, root_digest_,
+            context, token_ids, std::move(cache_salt));
     }
 
    private:
     const VllmValueCodec* codec_;
     bool tagged_extra_keys_;
+    size_t lookahead_tokens_;
     std::array<uint8_t, kSha256DigestSize> root_digest_;
 };
 
@@ -1573,7 +1633,8 @@ std::string ValidateHashProfile(const HashProfile& profile) {
 
 std::unique_ptr<HashStrategy> CreateHashStrategy(
     const HashProfile& profile, std::string* error, HashDomain domain,
-    std::optional<std::string> extra_key, VllmExtraKeyFormat extra_key_format) {
+    std::optional<std::string> extra_key, VllmExtraKeyFormat extra_key_format,
+    size_t hash_lookahead_tokens) {
     const std::string validation_error =
         ValidateResolvedHashProfileShape(profile);
     if (error != nullptr) {
@@ -1611,8 +1672,11 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(
         }
         return nullptr;
     }
+    // Every vLLM version with lookahead hashes tags the extra keys.
+    const bool tagged = extra_key_format == VllmExtraKeyFormat::kTagged ||
+                        hash_lookahead_tokens > 0;
     return std::make_unique<VllmV1HashStrategy>(
-        codec, extra_key_format == VllmExtraKeyFormat::kTagged,
+        codec, tagged, hash_lookahead_tokens,
         DecodeRootDigest(profile.root_digest));
 }
 

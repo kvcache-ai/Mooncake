@@ -658,6 +658,7 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
         instance->second.erase(dp_rank);
         if (instance->second.empty()) {
             state->instance_ranks.erase(instance);
+            state->instance_lookahead.erase(instance_id);
         }
     }
     auto publisher = state->instance_publishers.find(instance_id);
@@ -728,6 +729,20 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
     if (instance == state->instance_ranks.end() ||
         !instance->second.contains(mutation.owner.dp_rank)) {
         return "engine owner instance/rank is not registered";
+    }
+    // KV connectors may announce blocks without their lookahead tokens. Only
+    // device blocks prove that the engine hashes without lookahead.
+    if (mutation.hash_lookahead_tokens > 0 ||
+        (mutation.tier == StorageTier::kDevice && !mutation.prefixes.empty())) {
+        size_t& known = state->instance_lookahead[mutation.owner.instance_id];
+        if (known != mutation.hash_lookahead_tokens) {
+            LOG(INFO) << "vLLM hash lookahead changed model="
+                      << mutation.context.model_name
+                      << " instance=" << mutation.owner.instance_id
+                      << " previous=" << known
+                      << " current=" << mutation.hash_lookahead_tokens;
+            known = mutation.hash_lookahead_tokens;
+        }
     }
     const bool vllm_local =
         mutation.tier == StorageTier::kCpuLocal &&
@@ -978,36 +993,47 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
 
     // Resolve the optional filter and copy rank sets before probing. The copies
     // remain valid while the probe releases and reacquires state.mutex.
-    std::map<std::string, std::set<int64_t>> selected_instances;
+    // Instances are grouped by hash lookahead; each group needs its own chain.
+    std::map<size_t, std::map<std::string, std::set<int64_t>>>
+        selected_instances;
     auto extra_key_format = VllmExtraKeyFormat::kUntagged;
     const bool needs_extra_key_format =
         DependsOnExtraKeyFormat(state->profile, context, cache_salt);
     {
         std::shared_lock select_lock(state->mutex);
-        if (instance_filter.has_value()) {
-            auto instance = state->instance_ranks.find(*instance_filter);
-            if (instance == state->instance_ranks.end()) {
-                return results;
-            }
-            selected_instances.emplace(instance->first, instance->second);
-        } else {
-            selected_instances = state->instance_ranks;
+        for (const auto& [instance_id, ranks] : state->instance_ranks) {
+            if (instance_filter.has_value() && instance_id != *instance_filter)
+                continue;
+            auto lookahead = state->instance_lookahead.find(instance_id);
+            selected_instances[lookahead == state->instance_lookahead.end()
+                                   ? 0
+                                   : lookahead->second]
+                .emplace(instance_id, ranks);
         }
         if (needs_extra_key_format) {
             extra_key_format =
                 state->extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
         }
     }
-    if (selected_instances.empty()) {
-        return results;
+    for (const auto& [lookahead, instances] : selected_instances) {
+        results.merge(QueryInstances(state, context, token_ids, cache_salt,
+                                     extra_key_format, lookahead, instances));
     }
+    return results;
+}
 
+std::map<std::string, CacheHitResult> PrefixCacheTable::QueryInstances(
+    const std::shared_ptr<ContextState>& state, const ContextKey& context,
+    std::span<const int32_t> token_ids, std::optional<std::string> cache_salt,
+    VllmExtraKeyFormat extra_key_format, size_t hash_lookahead_tokens,
+    const std::map<std::string, std::set<int64_t>>& selected_instances) {
+    std::map<std::string, CacheHitResult> results;
     // The profile is immutable, and the shared_ptr keeps state alive while the
     // hash strategy and chain are built without holding state.mutex.
     std::string strategy_error;
-    auto strategy =
-        CreateHashStrategy(state->profile, &strategy_error, HashDomain::kRaw,
-                           std::nullopt, extra_key_format);
+    auto strategy = CreateHashStrategy(state->profile, &strategy_error,
+                                       HashDomain::kRaw, std::nullopt,
+                                       extra_key_format, hash_lookahead_tokens);
     if (!strategy) {
         LOG(ERROR) << "Registered hash profile became invalid: "
                    << strategy_error;
