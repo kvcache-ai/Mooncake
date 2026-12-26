@@ -735,6 +735,17 @@ if(USE_UB)
     target_include_directories(ub_device_identity_test
                                PRIVATE ${urma_INCLUDE_DIR})
     add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+
+    add_executable(ub_context_cleanup_test
+                   ${WORKSPACE}/ub_context_cleanup_test.cpp)
+    target_link_libraries(
+      ub_context_cleanup_test PRIVATE transfer_engine gtest gtest_main
+                                      glog::glog pthread)
+    target_include_directories(
+      ub_context_cleanup_test
+      PRIVATE ${urma_INCLUDE_DIR}
+              ${WORKSPACE}/../src/transport/kunpeng_transport/urma)
+    add_test(NAME ub_context_cleanup_test COMMAND ub_context_cleanup_test)
   endif()
 endif()
 
