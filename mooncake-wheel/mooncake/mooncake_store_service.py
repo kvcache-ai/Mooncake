@@ -7,10 +7,22 @@ import json
 import logging
 import signal
 import time
+from enum import IntEnum
 
 from aiohttp import web
 from mooncake.store import MooncakeDistributedStore
 from mooncake.mooncake_config import MooncakeConfig
+
+
+class StoreErrorCode(IntEnum):
+    """Object error codes mirrored from ``ErrorCode`` in ``mooncake-store/include/types.h``.
+
+    The Python binding returns these store errors as plain integers.
+    """
+
+    OBJECT_NOT_FOUND = -704
+    OBJECT_HAS_LEASE = -706
+
 
 # Caps a caller's /api/unmount_local_disk grace period so a malformed value
 # (e.g. milliseconds passed where seconds are expected) blocks a preStop hook
@@ -41,9 +53,7 @@ def _shm_name_to_path(name):
 
 def _unblock_shutdown_signals():
     try:
-        signal.pthread_sigmask(
-            signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM}
-        )
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
     except AttributeError:
         pass
 
@@ -126,9 +136,7 @@ class MooncakeStoreService:
             format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
         )
 
-    async def start_store_service(
-        self, max_wait_time: float = 60, shutdown_event=None
-    ):
+    async def start_store_service(self, max_wait_time: float = 60, shutdown_event=None):
         """
         Start the store service with retry mechanism.
 
@@ -191,9 +199,7 @@ class MooncakeStoreService:
                     # chance to publish a shutdown requested while it ran.
                     await asyncio.sleep(0)
                     if shutdown_event.is_set():
-                        logging.info(
-                            "Store startup cancelled by shutdown request"
-                        )
+                        logging.info("Store startup cancelled by shutdown request")
                         await self.stop()
                         return False
 
@@ -228,9 +234,7 @@ class MooncakeStoreService:
                                 shutdown_event.wait(),
                                 timeout=actual_sleep_time,
                             )
-                            logging.info(
-                                "Store startup cancelled by shutdown request"
-                            )
+                            logging.info("Store startup cancelled by shutdown request")
                             return False
                         except asyncio.TimeoutError:
                             pass
@@ -809,6 +813,18 @@ class MooncakeStoreService:
             key = request.match_info["key"]
             ret = self.store.remove(key)
 
+            if ret == StoreErrorCode.OBJECT_NOT_FOUND:
+                return web.Response(
+                    status=404,
+                    text=json.dumps({"error": "Key not found"}),
+                    content_type="application/json",
+                )
+            if ret == StoreErrorCode.OBJECT_HAS_LEASE:
+                return web.Response(
+                    status=409,
+                    text=json.dumps({"error": "Object has active lease"}),
+                    content_type="application/json",
+                )
             if ret != 0:
                 return web.Response(
                     status=500,
