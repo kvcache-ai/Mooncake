@@ -922,7 +922,7 @@ class MooncakeDistributedStore:
             return self._registered_buffers[int(buffer_ptr)]
 
     def _setup_from_config_dict(self, config: Mapping[str, object]):
-        config = _apply_setup_env_defaults(dict(config))
+        config = _apply_setup_env_defaults(_apply_tenant_id_alias(dict(config)))
         _warn_setup_policy_fallback(
             config, source="MooncakeDistributedStore.setup config"
         )
@@ -1339,6 +1339,27 @@ def _apply_dummy_setup_env_defaults(config: Mapping[str, object]) -> dict:
 
 def _has_value(value) -> bool:
     return value not in (None, "")
+
+
+def _apply_tenant_id_alias(config: dict) -> dict:
+    # The C++ Store setup config and MooncakeConfig name the tenant
+    # `tenant_id`. Accept it like the other upstream aliases so an
+    # existing config keeps its tenant instead of silently using the default.
+    tenant_id = config.get("tenant_id")
+    if not _has_value(tenant_id):
+        return config
+    tenant = config.get("tenant")
+    if not _has_value(tenant) and str(tenant_id) == "default":
+        # MooncakeConfig fills in "default" when no tenant is configured, so
+        # leave `tenant` unset and let MC_STORE_RS_TENANT apply.
+        return config
+    if _has_value(tenant) and str(tenant) != str(tenant_id):
+        raise ValueError(
+            f"setup config `tenant` ({tenant!r}) conflicts with "
+            f"`tenant_id` ({tenant_id!r})"
+        )
+    config["tenant"] = str(tenant_id)
+    return config
 
 
 def _labels_from_env() -> dict[str, str] | None:
