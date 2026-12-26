@@ -38,6 +38,7 @@ jobs:
       src: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.src }}
       tent: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.tent }}
       store_rs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.store_rs }}
+      kvcs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.kvcs }}
       docs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.docs }}
     steps:
     - uses: actions/checkout@v4
@@ -287,10 +288,12 @@ jobs:
       needs.fast-checks.result == 'success' &&
       (needs.fast-checks.outputs.src == 'true' ||
        needs.fast-checks.outputs.tent == 'true' ||
-       needs.fast-checks.outputs.store_rs == 'true')
+       needs.fast-checks.outputs.store_rs == 'true' ||
+       needs.fast-checks.outputs.kvcs == 'true')
     uses: ./.github/workflows/_ci-heavy.yml
     with:
       checkout_ref: ${{ github.sha }}
       src: ${{ needs.fast-checks.outputs.src == 'true' }}
       tent: ${{ needs.fast-checks.outputs.tent == 'true' }}
       store_rs: ${{ needs.fast-checks.outputs.store_rs == 'true' }}
+      kvcs: ${{ needs.fast-checks.outputs.kvcs == 'true' }}
