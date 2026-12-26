@@ -213,6 +213,10 @@ struct RdmaSlice {
     // selectFallbackDevice; the next fallback resumes just past it so retries
     // rotate through all combinations with wraparound instead of hammering one.
     int last_fallback_idx = -1;
+    // The pair selection gave this slice, set when it is sent to another one
+    // because its own had just failed to connect: see returnToOwnPair().
+    int own_source_dev_id = -1;
+    int own_target_dev_id = -1;
     bool failed = false;
     // Device DeviceSelector accounts this slice against, -1 while none.
     // Same discipline as counted_lane: whoever releases the charge --
@@ -239,6 +243,17 @@ struct RdmaSlice {
     std::atomic<uint64_t> rail_probe_token{0};
     int priority = PRIO_HIGH;
 };
+
+// Puts a slice back on its own pair if it is on its first attempt on the pair
+// it was sent to instead, and says whether it did. own_source_dev_id stays
+// set, so a slice is sent to another pair only once.
+static inline bool returnToOwnPair(RdmaSlice* slice) {
+    if (slice->retry_count != 0 || slice->own_target_dev_id < 0) return false;
+    slice->source_dev_id = slice->own_source_dev_id;
+    slice->target_dev_id = slice->own_target_dev_id;
+    slice->own_target_dev_id = -1;
+    return true;
+}
 
 static inline bool updateSliceStatus(RdmaSlice* slice,
                                      TransferStatusEnum status) {

@@ -282,8 +282,19 @@ class Workers {
     uint64_t allocationDeviceMask(const RouteHint& source,
                                   const RouteHint& target);
 
+    // Peer NIC the rail mapping gives `source_dev_id`, -1 if it is not in a
+    // rank of the target buffer that may be used.
+    int mappedRemoteDevice(const RouteHint& target, RailMonitor& rail,
+                           int source_dev_id);
+
     Status selectOptimalDevice(RouteHint& source, RouteHint& target,
                                RdmaSlice* slice);
+
+    // Another pair for a new slice whose own pair just failed to connect.
+    // Fails if no other pair can be used.
+    Status selectAnotherPair(RouteHint& source, RouteHint& target,
+                             std::shared_ptr<RailMonitor> rail,
+                             RdmaSlice* slice);
 
     Status selectFallbackDevice(RouteHint& source, RouteHint& target,
                                 RdmaSlice* slice);
