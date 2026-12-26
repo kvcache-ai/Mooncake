@@ -9,6 +9,7 @@
 #include <future>
 #include <utility>
 
+#include "collective_local_sync.h"
 #include "common_types.h"
 #include "control_plane/control_types.h"
 #include "gpu_runtime.h"
@@ -31,59 +32,9 @@ static constexpr size_t kBufferSize = 1u << 24;
 // Sync regions of a buffer half. Peers address them by offset, so their layout
 // is part of what ranks agree on.
 //
-// A run flag. It carries the sender's read counts (see
-// TransferGroupMeta::halfReads) as they were when the flag was posted, one word
-// per half. A word holds the count in its low 32 bits and the sender's tag (see
-// syncFlagTag) in its high 32 bits. The flag word is the word of the flag's own
-// half, and a tag there with the number of the reader's run marks the flag of
-// that run as set.
-//
-// A reader reads each word with one aligned 8-byte load and trusts a count
-// only next to the tag it expects: its run's number and the process now in the
-// peer's slot. The words of one flag may land in either order, but each word
-// must land whole, as an aligned 8-byte store does on the transports in use. A
-// count that a reader sees late is lower, which only costs a READ. Between
-// admissions a word left by an earlier run has another number, so a flag that
-// lands after its reader has given up on it neither ends nor feeds a later run
-// (see TransferGroupMeta::bufferHalfRuns for what is left).
-struct alignas(16) SyncFlag {
-    uint64_t words[2];
-};
-static_assert(sizeof(SyncFlag) == 16, "a flag is two 8-byte words");
 // The bytes of a flag that are sent. tests/transfer_fault_preload.cpp
 // recognizes flag writes by this length.
 static constexpr size_t kSyncFlagBytes = sizeof(SyncFlag);
-
-// The bits of a run's number on its half that a tag holds.
-static constexpr uint32_t kSyncFlagRunMask = (1u << 23) - 1;
-
-// The tag a rank puts into the flag words of a run. Bit 0 is always set, so a
-// tag is never zero. Bits 1-23 hold the run's number on its half (see
-// TransferGroupMeta::bufferHalfRuns), which every rank counts alike. Bits 24-31
-// hold the low 8 bits of the sender's rank epoch, which differ between
-// successive processes of a slot and repeat only after 256 of them.
-inline uint32_t syncFlagTag(uint64_t rank_epoch, uint32_t run) {
-    return static_cast<uint32_t>(rank_epoch) << 24 |
-           (run & kSyncFlagRunMask) << 1 | 1u;
-}
-
-// True when a tag was put there for the given run, by any process.
-inline bool syncFlagTagIsRun(uint32_t tag, uint32_t run) {
-    return (tag & 1u) != 0 &&
-           ((tag >> 1) & kSyncFlagRunMask) == (run & kSyncFlagRunMask);
-}
-
-inline uint64_t syncFlagWord(uint32_t tag, uint32_t count) {
-    return static_cast<uint64_t>(tag) << 32 | count;
-}
-
-inline uint32_t syncFlagWordTag(uint64_t word) {
-    return static_cast<uint32_t>(word >> 32);
-}
-
-inline uint32_t syncFlagWordCount(uint64_t word) {
-    return static_cast<uint32_t>(word);
-}
 
 // A rank's read counts, which peers read from its send_sync[0].
 struct ReadCounts {
@@ -311,6 +262,10 @@ struct TransferGroupMeta {
     // after a task's copies were resolved.
     CollectivePeerMappings* peerMappings = nullptr;
     uint64_t* peerReplacedAt = nullptr;
+
+    // Borrowed from the communicator until its collective tasks drain.
+    CollectiveLocalSync* localSync = nullptr;
+    bool localSyncAllowsTeData = false;
 };
 
 void launchReduceKernel(void* dst, DataType datatype, size_t pos,
