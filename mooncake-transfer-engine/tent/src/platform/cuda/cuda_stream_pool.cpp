@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/platform/cuda.h"
+#include "cuda_driver.h"
 
 namespace mooncake {
 namespace tent {
@@ -209,7 +210,8 @@ Status validateCudaStreamContext(cudaStream_t stream, CUcontext* out_ctx) {
     }
 
     CUcontext stream_ctx = nullptr;
-    const CUresult ctx_err = cuStreamGetCtx(stream, &stream_ctx);
+    const CUresult ctx_err =
+        MOONCAKE_CUDA_SYMBOL(cuStreamGetCtx)(stream, &stream_ctx);
     if (ctx_err != CUDA_SUCCESS || !stream_ctx) {
         return Status::InvalidArgument(
             "Invalid CUDA stream for waitBatchOnStream" LOC_MARK);
@@ -243,7 +245,8 @@ Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
     }
 
     CUcontext saved_ctx = nullptr;
-    const CUresult saved_err = cuCtxGetCurrent(&saved_ctx);
+    const CUresult saved_err =
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_ctx);
     if (saved_err != CUDA_SUCCESS) {
         return Status::InternalError(
             "Failed to query caller CUDA context" LOC_MARK);
@@ -254,7 +257,8 @@ Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
         bool switched{false};
         ~ScopedCudaContext() {
             if (switched) {
-                const CUresult restore = cuCtxSetCurrent(saved);
+                const CUresult restore =
+                    MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved);
                 if (restore != CUDA_SUCCESS) {
                     LOG(WARNING) << "Failed to restore caller CUDA context: "
                                  << static_cast<int>(restore);
@@ -264,7 +268,8 @@ Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
     } ctx_guard{saved_ctx, false};
 
     if (saved_ctx != stream_ctx) {
-        const CUresult set_err = cuCtxSetCurrent(stream_ctx);
+        const CUresult set_err =
+            MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(stream_ctx);
         if (set_err != CUDA_SUCCESS) {
             return Status::InvalidArgument(
                 "Failed to activate CUDA stream context" LOC_MARK);

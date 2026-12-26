@@ -42,6 +42,13 @@ TentMetrics& TentMetrics::instance() {
 
 TentMetrics::~TentMetrics() { shutdown(); }
 
+TentMetrics::Snapshot TentMetrics::snapshot() {
+    if (!isCompiledIn()) return {};
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return {isInitialized(), isEnabled(), http_start_failed_, httpPort(),
+            config_};
+}
+
 #if TENT_METRICS_ENABLED
 
 namespace {
@@ -157,11 +164,11 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
     // metrics rather than falsely reporting a listening endpoint.
     Status http_status = initHttpServer();
     const bool http_ok = http_status.ok();
+    http_start_failed_ = !http_ok;
     if (!http_ok) {
         http_start_failures_.fetch_add(1, std::memory_order_relaxed);
-        LOG(WARNING) << "TENT metrics HTTP endpoint unavailable on "
-                     << config_.http_host << ":" << config_.http_port << " ("
-                     << http_status.ToString()
+        LOG(WARNING) << "TENT metrics HTTP endpoint unavailable on port "
+                     << config_.http_port << " (" << http_status.ToString()
                      << "); continuing with log-only metrics";
     }
 
@@ -190,8 +197,7 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
 
     if (http_ok) {
         LOG(INFO) << "TENT metrics initialized successfully, HTTP server "
-                     "listening on "
-                  << config_.http_host << ":"
+                     "listening on port "
                   << bound_http_port_.load(std::memory_order_relaxed)
                   << ", runtime_enabled="
                   << (runtime_enabled_.load() ? "true" : "false");
@@ -314,6 +320,7 @@ void TentMetrics::shutdown() {
     // Reset bound port so httpPort() returns 0 after shutdown, not a stale
     // port from a previous initialization. Without this, a re-initialize
     // that fails to bind would cause httpPort() to report the old port.
+    http_start_failed_ = false;
     bound_http_port_.store(0, std::memory_order_relaxed);
 
     initialized_ = false;
