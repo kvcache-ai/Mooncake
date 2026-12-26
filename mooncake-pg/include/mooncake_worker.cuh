@@ -342,7 +342,8 @@ class MooncakeWorker {
         const std::function<void(void* dst, size_t pos, size_t realSize,
                                  cudaStream_t)>& copyToSendBuffer,
         const std::function<void(void* src, size_t pos, size_t realSize,
-                                 cudaStream_t)>& copyFromRecvBuffer);
+                                 cudaStream_t)>& copyFromRecvBuffer,
+        char* allGatherOutput = nullptr);
 
     void Start();
 

@@ -326,7 +326,8 @@ void MooncakeWorker::putTaskCuda(
     const std::function<void(void* dst, size_t pos, size_t realSize,
                              cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
-                             cudaStream_t)>& copyFromRecvBuffer) {
+                             cudaStream_t)>& copyFromRecvBuffer,
+    char* allGatherOutput) {
     size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
 
     auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
@@ -411,19 +412,45 @@ void MooncakeWorker::putTaskCuda(
             holds_peer_copies, meta.get(), meta->activeRanksDevice,
             meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
             taskId, enq_stream.get());
+        bool local_enqueued = false;
 #if defined(USE_CUDA)
         if (holds_peer_copies) {
             copies.allowed = &tasks_device_[taskId].peerCopyAllowed;
+            // preparePeerCopies visits active slots in rank order. With both
+            // targets present, the local target is unconditional. Only the
+            // remote target needs the worker's permission and version check.
+            const bool direct =
+                allGatherOutput && !is_capturing && tensorSize > chunkSize &&
+                opType == OpType::AllGather && meta->maxGroupSize == 2 &&
+                copies.numTargets == 2;
+            if (direct) {
+                copies.dst[meta->rank] =
+                    allGatherOutput + meta->rank * tensorSize + pos;
+            }
             const bool launched = launchPeerCopies(copies, enq_stream.get());
+            local_enqueued = direct && launched;
             launchPeerCopyStoredKernel(launched, meta->activeRanksDevice,
                                        meta->activeRanksMirrorDevice,
                                        meta->maxGroupSize, tasks_device_,
                                        taskId, enq_stream.get());
         }
 #endif
-        copyFromRecvBuffer(
-            (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
+        auto* recv = reinterpret_cast<char*>(
+            meta->segmentInfos[meta->rank].recv_buffer[bufferOffset]);
+        if (local_enqueued) {
+            // The staged tail uses the chunk size as its pitch, whereas the
+            // final output always uses the full per-rank size.
+            const int other = 1 - meta->rank;
+            if (meta->activeRanks[other]) {
+                PG_ASSERT_CUDA(cudaMemcpyAsync(
+                    allGatherOutput + other * tensorSize + pos,
+                    recv + other * realSize, realSize, cudaMemcpyDeviceToDevice,
+                    enq_stream.get()));
+            }
+        } else {
+            // A failed launch sends both pieces through Transfer Engine.
+            copyFromRecvBuffer(recv, pos, realSize, enq_stream.get());
+        }
         launchReadDoneKernel(meta->halfReadsDevice + bufferOffset,
                              enq_stream.get());
 
