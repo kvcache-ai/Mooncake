@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -278,7 +279,30 @@ bool validateDeadlineAndIntent(const BenchConfig& config, std::string* error) {
 }
 
 bool validateColdPath(const BenchConfig& config, std::string* error) {
-    if (!XferBenchConfig::cold_path) return true;
+    const int connected = XferBenchConfig::cold_connected_targets;
+    if (!XferBenchConfig::cold_path) {
+        if (connected != 0 || XferBenchConfig::cold_start_at_ms != 0) {
+            return fail(error,
+                        "--cold_connected_targets and --cold_start_at_ms "
+                        "require --cold_path");
+        }
+        return true;
+    }
+    const int targets = static_cast<int>(
+        splitCommaSeparated(XferBenchConfig::target_seg_name).size());
+    if (connected < 0 || (connected > 0 && connected >= targets)) {
+        return fail(error,
+                    "--cold_connected_targets must be non-negative and less "
+                    "than the number of targets");
+    }
+    constexpr uint64_t kMaxStartMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::duration::max())
+            .count();
+    if (XferBenchConfig::cold_start_at_ms > kMaxStartMs) {
+        return fail(error,
+                    "--cold_start_at_ms must be a Unix time in milliseconds");
+    }
     const std::string& op_type = XferBenchConfig::op_type;
     if ((op_type != "read" && op_type != "write") ||
         XferBenchConfig::check_consistency ||

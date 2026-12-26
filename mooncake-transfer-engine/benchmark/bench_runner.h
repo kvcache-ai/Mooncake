@@ -97,6 +97,10 @@ class BenchRunner {
         uint64_t deadline_ns, IntentType intent_type,
         const uint64_t* block_offsets = nullptr) = 0;
 
+    // By default one failed transfer ends the run for every worker. Pass false
+    // to let the other workers go on, for runs that count failures.
+    void setStopOnFailure(bool stop) noexcept { stop_on_failure_ = stop; }
+
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;
 
@@ -108,9 +112,11 @@ class BenchRunner {
         return !aborted_.load(std::memory_order_relaxed) && !stopRequested();
     }
 
-    // Ends the run from a worker thread. The remaining workers see
-    // running() == false and return; runInitiatorTasks() then fails.
+    // Ends the run from a worker thread, unless setStopOnFailure(false) was
+    // called. The remaining workers see running() == false and return;
+    // runInitiatorTasks() then fails.
     void noteTransferFailed() noexcept {
+        if (!stop_on_failure_) return;
         aborted_.store(true, std::memory_order_relaxed);
     }
 
@@ -147,6 +153,7 @@ class BenchRunner {
     bool shutdown_ = false;
     bool task_failed_ = false;
     std::atomic<bool> aborted_{false};
+    std::atomic<bool> stop_on_failure_{true};
 };
 
 }  // namespace tent

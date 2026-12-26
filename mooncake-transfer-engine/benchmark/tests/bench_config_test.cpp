@@ -151,6 +151,12 @@ TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
         {[] { XferBenchConfig::qos_output_jsonl = "qos.jsonl"; },
          "--cold_path"},
         {[] { XferBenchConfig::duration = 0; }, "--duration"},
+        {[] { XferBenchConfig::cold_connected_targets = -1; },
+         "--cold_connected_targets"},
+        {[] { XferBenchConfig::cold_connected_targets = 1; },
+         "--cold_connected_targets"},
+        {[] { XferBenchConfig::cold_start_at_ms = 1766620800000000000; },
+         "--cold_start_at_ms"},
     };
     for (const auto& [apply, expected] : cases) {
         XferBenchConfig::loadFromFlags();
@@ -162,6 +168,41 @@ TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
         apply();
         EXPECT_FALSE(validateConfig(&config, &error)) << expected;
         EXPECT_NE(error.find(expected), std::string::npos) << error;
+    }
+    XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, ColdConnectedTargetsLeavesATargetToConnect) {
+    XferBenchConfig::loadFromFlags();
+    XferBenchConfig::cold_path = true;
+    XferBenchConfig::target_seg_name = "a,b,c";
+    BenchConfig config;
+    std::string error;
+    XferBenchConfig::cold_connected_targets = 2;
+    EXPECT_TRUE(validateConfig(&config, &error)) << error;
+    XferBenchConfig::cold_connected_targets = 3;
+    EXPECT_FALSE(validateConfig(&config, &error));
+    EXPECT_NE(error.find("--cold_connected_targets"), std::string::npos)
+        << error;
+    XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, ColdConnectFlagsRequireColdPath) {
+    const std::vector<std::function<void()>> cases = {
+        [] { XferBenchConfig::cold_connected_targets = 1; },
+        [] { XferBenchConfig::cold_start_at_ms = 1; },
+    };
+    for (const auto& apply : cases) {
+        XferBenchConfig::loadFromFlags();
+        XferBenchConfig::target_seg_name = "a,b";
+        apply();
+        BenchConfig config;
+        std::string error;
+        EXPECT_FALSE(validateConfig(&config, &error));
+        EXPECT_NE(error.find("require --cold_path"), std::string::npos)
+            << error;
+        XferBenchConfig::cold_path = true;
+        EXPECT_TRUE(validateConfig(&config, &error)) << error;
     }
     XferBenchConfig::loadFromFlags();
 }

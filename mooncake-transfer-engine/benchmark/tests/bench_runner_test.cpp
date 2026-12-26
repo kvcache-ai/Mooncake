@@ -161,6 +161,20 @@ TEST(BenchRunnerTest, TransfersStopAfterAFailure) {
     runner.stopInitiator();
 }
 
+TEST(BenchRunnerTest, OtherTransfersContinueWhenFailuresAreCounted) {
+    FakeRunner runner;
+    runner.setStopOnFailure(false);
+    ASSERT_EQ(runner.startInitiator(2), 0);
+    runner.failTransfer();
+    EXPECT_TRUE(runner.isRunning());
+    EXPECT_EQ(runner.runInitiatorTasks([&](int) {
+        return runner.runSingleTransfer(0, 0, 0, 0, 0, READ, 0, {}) < 0 ? -1
+                                                                        : 0;
+    }),
+              0);
+    runner.stopInitiator();
+}
+
 TEST(BenchRunnerTest, RestartsWithADifferentThreadCount) {
     FakeRunner runner;
     std::atomic<int> calls{0};
