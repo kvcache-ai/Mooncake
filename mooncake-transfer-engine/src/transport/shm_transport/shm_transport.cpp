@@ -504,29 +504,43 @@ bool ShmTransport::getShmName(void* addr, std::string* name) const {
     return true;
 }
 
-int ShmTransport::lockAndValidateRegistrationRanges(
-    const std::vector<Transport::BufferEntry>& buffer_list,
-    std::unique_lock<std::mutex>* lock) {
-    if (!lock) return ERR_INVALID_ARGUMENT;
-    *lock = std::unique_lock<std::mutex>(shm_path_mutex_);
-    for (const auto& buffer : buffer_list) {
-        auto exact = shm_path_map_.find(buffer.addr);
-        if (exact != shm_path_map_.end()) {
-            if (buffer.length > exact->second.length)
-                return ERR_INVALID_ARGUMENT;
-            continue;
+int ShmTransport::validateRegistrationEntryLocked(void* addr, size_t length,
+                                                  std::string* shm_name,
+                                                  bool* exact_base) {
+    auto it = shm_path_map_.find(addr);
+    if (it != shm_path_map_.end()) {
+        if (length > it->second.length) {
+            LOG(ERROR) << "registerLocalMemory length " << length
+                       << " exceeds shm allocation " << it->second.length
+                       << " at " << addr;
+            return ERR_INVALID_ARGUMENT;
         }
+        if (shm_name) *shm_name = it->second.name;
+        if (exact_base) *exact_base = true;
+        return 0;
+    }
 
-        const uint64_t range_addr = reinterpret_cast<uint64_t>(buffer.addr);
-        for (const auto& entry : shm_path_map_) {
-            const uint64_t base = reinterpret_cast<uint64_t>(entry.first);
-            if (rangeContains(base, entry.second.length, range_addr,
-                              buffer.length) ||
-                rangesOverlap(range_addr, buffer.length, base,
-                              entry.second.length)) {
-                return ERR_INVALID_ARGUMENT;
-            }
+    const uint64_t range_addr = reinterpret_cast<uint64_t>(addr);
+    for (const auto& entry : shm_path_map_) {
+        const uint64_t base = reinterpret_cast<uint64_t>(entry.first);
+        if (rangeContains(base, entry.second.length, range_addr, length) ||
+            rangesOverlap(range_addr, length, base, entry.second.length)) {
+            LOG(ERROR) << "registerLocalMemory must use the pointer returned "
+                          "by allocateSharedMemory, not a sub-range inside "
+                          "it: addr="
+                       << addr << " length=" << length;
+            return ERR_INVALID_ARGUMENT;
         }
+    }
+    return 0;
+}
+
+int ShmTransport::validateRegistrationRanges(
+    const std::vector<Transport::BufferEntry>& buffer_list) {
+    std::lock_guard<std::mutex> lock(shm_path_mutex_);
+    for (const auto& buffer : buffer_list) {
+        int ret = validateRegistrationEntryLocked(buffer.addr, buffer.length);
+        if (ret) return ret;
     }
     return 0;
 }
@@ -537,43 +551,14 @@ int ShmTransport::registerLocalMemory(void* addr, size_t length,
                                       bool update_metadata) {
     (void)remote_accessible;
     std::string shm_name;
-    size_t alloc_length = 0;
     bool exact_base = false;
-    bool inside_or_overlapping = false;
     {
         std::lock_guard<std::mutex> lock(shm_path_mutex_);
-        auto it = shm_path_map_.find(addr);
-        if (it != shm_path_map_.end()) {
-            exact_base = true;
-            shm_name = it->second.name;
-            alloc_length = it->second.length;
-        } else {
-            const uint64_t range_addr = reinterpret_cast<uint64_t>(addr);
-            for (const auto& entry : shm_path_map_) {
-                const uint64_t base = reinterpret_cast<uint64_t>(entry.first);
-                if (rangeContains(base, entry.second.length, range_addr,
-                                  length) ||
-                    rangesOverlap(range_addr, length, base,
-                                  entry.second.length)) {
-                    inside_or_overlapping = true;
-                    break;
-                }
-            }
-        }
-    }
-    if (inside_or_overlapping) {
-        LOG(ERROR) << "registerLocalMemory must use the pointer returned by "
-                      "allocateSharedMemory, not a sub-range inside it: addr="
-                   << addr << " length=" << length;
-        return ERR_INVALID_ARGUMENT;
+        int ret = validateRegistrationEntryLocked(addr, length, &shm_name,
+                                                  &exact_base);
+        if (ret) return ret;
     }
     if (!exact_base) return 0;
-    if (length > alloc_length) {
-        LOG(ERROR) << "registerLocalMemory length " << length
-                   << " exceeds shm allocation " << alloc_length << " at "
-                   << addr;
-        return ERR_INVALID_ARGUMENT;
-    }
 
     TransferMetadata::BufferDesc desc;
     desc.addr = reinterpret_cast<uint64_t>(addr);
@@ -595,11 +580,8 @@ int ShmTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
 int ShmTransport::registerLocalMemoryBatch(
     const std::vector<Transport::BufferEntry>& buffer_list,
     const std::string& location) {
-    std::unique_lock<std::mutex> validation_lock;
-    int validation_ret =
-        lockAndValidateRegistrationRanges(buffer_list, &validation_lock);
+    int validation_ret = validateRegistrationRanges(buffer_list);
     if (validation_ret) return validation_ret;
-    validation_lock.unlock();
 
     bool exported = false;
     for (const auto& buffer : buffer_list) {
