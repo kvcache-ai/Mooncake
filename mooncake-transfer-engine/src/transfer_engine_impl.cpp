@@ -298,6 +298,9 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
               << "";
 
+    if (multi_transports_ || metadata_) {
+        freeEngine();
+    }
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     // init() has many failure exits, and barex may never start at all, so
     // release the reserved port on every path out of here. When barex does
@@ -659,6 +662,7 @@ int TransferEngineImpl::freeEngine() {
         } else {
             metadata_->removeRpcMetaEntry(local_server_name_);
         }
+        metadata_->stopHandshakeDaemon();
     }
     rpc_meta_entry_conflict_ = false;
     multi_transports_.reset();

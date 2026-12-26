@@ -2913,6 +2913,217 @@ TEST(TransferEngineTentCompatibilityTest,
 }
 #endif
 
+namespace {
+
+struct HandshakeTeardownProbe {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool callback_entered = false;
+    bool callback_in_flight = false;
+    bool callback_finished = false;
+    bool transport_destructor_entered = false;
+    bool transport_destroyed_during_callback = false;
+    std::atomic<int> callbacks_during_or_after_destruction{0};
+};
+
+class HandshakeTeardownProbeTransport : public Transport {
+   public:
+    explicit HandshakeTeardownProbeTransport(
+        std::shared_ptr<HandshakeTeardownProbe> probe,
+        std::function<void()> on_destroy = {})
+        : probe_(std::move(probe)), on_destroy_(std::move(on_destroy)) {}
+
+    ~HandshakeTeardownProbeTransport() override {
+        {
+            std::lock_guard<std::mutex> lock(probe_->mu);
+            probe_->transport_destructor_entered = true;
+            if (probe_->callback_in_flight) {
+                probe_->transport_destroyed_during_callback = true;
+            }
+        }
+        probe_->cv.notify_all();
+        if (on_destroy_) {
+            on_destroy_();
+        }
+    }
+
+    Status submitTransfer(BatchID,
+                          const std::vector<TransferRequest>&) override {
+        return Status::OK();
+    }
+
+    Status submitTransferTask(const std::vector<TransferTask*>&) override {
+        return Status::OK();
+    }
+
+    Status getTransferStatus(BatchID, size_t, TransferStatus&) override {
+        return Status::OK();
+    }
+
+   private:
+    int registerLocalMemory(void*, size_t, const std::string&, bool,
+                            bool) override {
+        return 0;
+    }
+
+    int unregisterLocalMemory(void*, bool) override { return 0; }
+
+    int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
+                                 const std::string&) override {
+        return 0;
+    }
+
+    int unregisterLocalMemoryBatch(const std::vector<void*>&) override {
+        return 0;
+    }
+
+    const char* getName() const override { return "handshake-teardown-probe"; }
+
+    std::shared_ptr<HandshakeTeardownProbe> probe_;
+    std::function<void()> on_destroy_;
+};
+
+}  // namespace
+
+TEST(TransferEngineHandshakeTeardownTest,
+     FreeEngineWaitsForInFlightHandshakeBeforeDestroyingTransport) {
+    ScopedEnvVar unset_tent("MC_USE_TENT", nullptr);
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1"), 0);
+    const std::string server_name = engine.getLocalIpAndPort();
+
+    auto probe = std::make_shared<HandshakeTeardownProbe>();
+    {
+        auto transport =
+            std::make_shared<HandshakeTeardownProbeTransport>(probe);
+        TransferEngineImplTestPeer::replaceTransports(
+            TransferEngineImplTestPeer::implementation(engine),
+            {{"rdma", std::move(transport)}});
+
+        auto metadata = engine.getMetadata();
+        ASSERT_NE(metadata, nullptr);
+        ASSERT_EQ(
+            metadata->startHandshakeDaemon(
+                [probe](const TransferMetadata::HandShakeDesc& peer_desc,
+                        TransferMetadata::HandShakeDesc& local_desc) -> int {
+                    std::unique_lock<std::mutex> lock(probe->mu);
+                    if (probe->transport_destructor_entered) {
+                        probe->callbacks_during_or_after_destruction.fetch_add(
+                            1);
+                    }
+                    probe->callback_entered = true;
+                    probe->callback_in_flight = true;
+                    probe->cv.notify_all();
+                    probe->cv.wait_for(
+                        lock, std::chrono::milliseconds(80),
+                        [&] { return probe->transport_destructor_entered; });
+                    if (probe->transport_destructor_entered) {
+                        probe->callbacks_during_or_after_destruction.fetch_add(
+                            1);
+                    }
+                    probe->callback_in_flight = false;
+                    probe->callback_finished = true;
+                    probe->cv.notify_all();
+                    local_desc.payload = "ack:" + peer_desc.payload;
+                    return 0;
+                },
+                metadata->localRpcMeta().rpc_port, -1),
+            0);
+    }
+
+    int peer_rc = -1;
+    TransferMetadata::HandShakeDesc response;
+    std::thread peer_thread([&] {
+        TransferMetadata peer(P2PHANDSHAKE);
+        TransferMetadata::HandShakeDesc request;
+        request.payload = "in-flight";
+        peer_rc = peer.sendHandshake(server_name, request, response);
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(probe->mu);
+        ASSERT_TRUE(probe->cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return probe->callback_entered;
+        }));
+    }
+
+    EXPECT_EQ(engine.freeEngine(), 0);
+    peer_thread.join();
+
+    EXPECT_TRUE(probe->transport_destructor_entered);
+    EXPECT_TRUE(probe->callback_finished);
+    EXPECT_FALSE(probe->transport_destroyed_during_callback);
+    EXPECT_EQ(probe->callbacks_during_or_after_destruction.load(), 0);
+    EXPECT_EQ(peer_rc, 0);
+    EXPECT_EQ(response.payload, "ack:in-flight");
+}
+
+TEST(TransferEngineHandshakeTeardownTest,
+     IncomingHandshakesBlockedDuringAndAfterTransportDestruction) {
+    ScopedEnvVar unset_tent("MC_USE_TENT", nullptr);
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1"), 0);
+    const std::string server_name = engine.getLocalIpAndPort();
+
+    auto probe = std::make_shared<HandshakeTeardownProbe>();
+    int during_dtor_rc = 0;
+    auto transport =
+        std::make_shared<HandshakeTeardownProbeTransport>(probe, [&] {
+            TransferMetadata peer(P2PHANDSHAKE);
+            TransferMetadata::HandShakeDesc request;
+            request.payload = "during-dtor";
+            TransferMetadata::HandShakeDesc response;
+            during_dtor_rc = peer.sendHandshake(server_name, request, response);
+        });
+    TransferEngineImplTestPeer::replaceTransports(
+        TransferEngineImplTestPeer::implementation(engine),
+        {{"rdma", std::move(transport)}});
+
+    auto retained_metadata = engine.getMetadata();
+    ASSERT_NE(retained_metadata, nullptr);
+    ASSERT_EQ(
+        retained_metadata->startHandshakeDaemon(
+            [probe](const TransferMetadata::HandShakeDesc& peer_desc,
+                    TransferMetadata::HandShakeDesc& local_desc) -> int {
+                std::lock_guard<std::mutex> lock(probe->mu);
+                if (probe->transport_destructor_entered) {
+                    probe->callbacks_during_or_after_destruction.fetch_add(1);
+                }
+                local_desc.payload = "ack:" + peer_desc.payload;
+                return 0;
+            },
+            retained_metadata->localRpcMeta().rpc_port, -1),
+        0);
+
+    {
+        TransferMetadata peer(P2PHANDSHAKE);
+        TransferMetadata::HandShakeDesc request;
+        request.payload = "before-teardown";
+        TransferMetadata::HandShakeDesc response;
+        ASSERT_EQ(peer.sendHandshake(server_name, request, response), 0);
+        EXPECT_EQ(response.payload, "ack:before-teardown");
+    }
+
+    EXPECT_EQ(engine.freeEngine(), 0);
+    EXPECT_EQ(engine.freeEngine(), 0);
+
+    TransferMetadata peer_after(P2PHANDSHAKE);
+    TransferMetadata::HandShakeDesc after_request;
+    after_request.payload = "after-free";
+    TransferMetadata::HandShakeDesc after_response;
+    const int after_free_rc =
+        peer_after.sendHandshake(server_name, after_request, after_response);
+
+    EXPECT_TRUE(probe->transport_destructor_entered);
+    EXPECT_NE(during_dtor_rc, 0);
+    EXPECT_NE(after_free_rc, 0);
+    EXPECT_EQ(probe->callbacks_during_or_after_destruction.load(), 0);
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

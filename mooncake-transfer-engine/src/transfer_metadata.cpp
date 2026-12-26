@@ -374,6 +374,7 @@ TransferMetadata::TransferMetadata(
 TransferMetadata::~TransferMetadata() {
     stopMetadataRefreshPollingThread();
     closeTmpFd();
+    stopHandshakeDaemon();
     handshake_plugin_.reset();
     if (local_rpc_meta_.sockfd >= 0) close(local_rpc_meta_.sockfd);
     storage_plugin_.reset();
@@ -2189,6 +2190,12 @@ int TransferMetadata::startHandshakeDaemon(
         return rc;
     }
     return 0;
+}
+
+void TransferMetadata::stopHandshakeDaemon() {
+    if (handshake_plugin_) {
+        handshake_plugin_->stopDaemon();
+    }
 }
 
 int TransferMetadata::sendHandshake(const std::string &peer_server_name,

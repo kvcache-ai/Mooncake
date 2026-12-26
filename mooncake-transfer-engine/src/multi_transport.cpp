@@ -141,6 +141,9 @@ MultiTransport::~MultiTransport() {
     if (deferred_cleanup_thread_.joinable()) {
         deferred_cleanup_thread_.join();
     }
+    if (installed_transport_ && metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
     // Joining transports first stops CQ threads before the completion queue
     // is destroyed, so a last callback cannot push onto a freed list.
     transport_map_.clear();
@@ -1458,10 +1461,14 @@ Transport* MultiTransport::installTransport(const std::string& proto,
     }
 #endif
     if (transport->install(local_server_name_, metadata_, topo)) {
+        if (metadata_ && transport_map_.empty()) {
+            metadata_->stopHandshakeDaemon();
+        }
         delete transport;
         return nullptr;
     }
 
+    installed_transport_ = true;
     transport_map_[proto] = std::shared_ptr<Transport>(transport);
     return transport;
 }
