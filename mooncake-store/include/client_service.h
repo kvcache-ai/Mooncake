@@ -978,6 +978,9 @@ class Client {
                                                       : local_hostname_;
     }
 
+    // Name used by Store placement and remounts for this client instance.
+    [[nodiscard]] std::string GetSegmentName() const;
+
     // Return sorted NUMA node IDs that have at least one RDMA NIC.
     [[nodiscard]] std::vector<int> GetNicNumaNodes() const;
 

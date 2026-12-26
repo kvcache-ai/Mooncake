@@ -392,7 +392,7 @@ TEST_F(RealClientTest, LocalDiskBufferReadsRejectExpiredMasterLeaseAfterIo) {
         disk_only =
             replicas.size() == 1 && replicas.front().is_local_disk_replica();
         if (!disk_only) {
-            py_client_->batch_replica_clear({key}, owner);
+            py_client_->batch_replica_clear({key}, py_client_->get_hostname());
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
@@ -469,12 +469,11 @@ void FillWithKeyTag(RealClient::LocalDiskOffloadObjects& objects) {
 // read of it goes to the owner's SSD. lease_ms is the master's KV lease:
 // clearing a memory replica waits for the lease that querying it granted.
 ::testing::AssertionResult PutDiskOnly(RealClient& owner,
-                                       const std::string& owner_addr,
                                        const std::vector<std::string>& keys,
                                        const std::vector<std::string>& values,
                                        int lease_ms) {
     ReplicateConfig config;
-    config.preferred_segment = owner_addr;
+    config.preferred_segment = owner.get_hostname();
     for (size_t i = 0; i < keys.size(); ++i) {
         if (owner.put(keys[i], std::span<const char>(values[i]), config) != 0) {
             return ::testing::AssertionFailure() << "put failed: " << keys[i];
@@ -502,7 +501,7 @@ void FillWithKeyTag(RealClient::LocalDiskOffloadObjects& objects) {
         std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(lease_ms + 50));
-        owner.batch_replica_clear(keys, owner_addr);
+        owner.batch_replica_clear(keys, config.preferred_segment);
         bool disk_only = true;
         for (const auto& key : keys) {
             const auto replicas = owner.get_replica_desc(key);
@@ -833,7 +832,7 @@ TEST_F(RealClientTest, LocalDiskBatchLargerThanOwnerStagingIsReadInChunks) {
         keys.push_back("chunked_ssd_" + std::to_string(i));
         values.push_back(MakeValue(i, kObjectSize));
     }
-    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, kLeaseMs));
+    ASSERT_TRUE(PutDiskOnly(*py_client_, keys, values, kLeaseMs));
 
     BatchDestinations dst(values);
     ASSERT_EQ(reader->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
@@ -935,7 +934,7 @@ TEST_F(RealClientTest, LocalDiskChunkFailureThroughEveryBatchPath) {
                        std::to_string(i));
         values.push_back(MakeValue(i, sizes[i]));
     }
-    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, kLeaseMs));
+    ASSERT_TRUE(PutDiskOnly(*py_client_, keys, values, kLeaseMs));
 
     BatchDestinations dst(values);
     ASSERT_EQ(reader->register_buffer(dst.bytes.data(), dst.bytes.size()), 0);
@@ -1066,9 +1065,8 @@ TEST_F(RealClientTest, LocalDiskBatchAcrossTwoOwnersIsChunkedPerOwner) {
         keys_b.push_back("owner_b_" + std::to_string(i));
         values_b.push_back(MakeValue(100 + i, kObjectSize));
     }
-    ASSERT_TRUE(PutDiskOnly(*py_client_, owner_a, keys_a, values_a, kLeaseMs));
-    ASSERT_TRUE(
-        PutDiskOnly(*second_owner, owner_b, keys_b, values_b, kLeaseMs));
+    ASSERT_TRUE(PutDiskOnly(*py_client_, keys_a, values_a, kLeaseMs));
+    ASSERT_TRUE(PutDiskOnly(*second_owner, keys_b, values_b, kLeaseMs));
     auto disk_endpoint = [&](const std::string& key) {
         for (const auto& replica : reader->get_replica_desc(key)) {
             if (replica.is_local_disk_replica()) {
@@ -1190,7 +1188,7 @@ TEST_F(RealClientTest, ChunkedLocalDiskReadStopsAtAnExpiredMasterLease) {
         keys.push_back("chunk_lease_" + std::to_string(i));
         values.push_back(MakeValue(i, kObjectSize));
     }
-    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, 0));
+    ASSERT_TRUE(PutDiskOnly(*py_client_, keys, values, 0));
     BatchDestinations dst(values);
     ASSERT_EQ(py_client_->register_buffer(dst.bytes.data(), dst.bytes.size()),
               0);
@@ -1279,7 +1277,9 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     config.replica_num = 1;
     config.dfs_replica_num = 1;
     ASSERT_EQ(py_client_->put(key, source, config), 0);
-    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                  .size(),
+              1);
 
     const auto replicas = py_client_->get_replica_desc(key);
     ASSERT_EQ(replicas.size(), 1);
@@ -1360,7 +1360,9 @@ TEST_F(RealClientTest, PosixDfsHostReadsSkipStagingBuffer) {
     config.replica_num = 1;
     config.dfs_replica_num = 1;
     ASSERT_EQ(py_client_->put(key, source, config), 0);
-    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                  .size(),
+              1);
     const auto replicas = py_client_->get_replica_desc(key);
     ASSERT_EQ(replicas.size(), 1);
     ASSERT_TRUE(replicas.front().is_dfs_replica());
@@ -1564,7 +1566,9 @@ TEST_F(RealClientTest, SessionRangesReadDfsIntoGpuUsesPinnedArena) {
     config.replica_num = 1;
     config.dfs_replica_num = 1;
     ASSERT_EQ(py_client_->put(key, source, config), 0);
-    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                  .size(),
+              1);
     const auto replicas = py_client_->get_replica_desc(key);
     ASSERT_EQ(replicas.size(), 1);
     ASSERT_TRUE(replicas.front().is_dfs_replica());
@@ -1723,8 +1727,8 @@ TEST_F(RealClientTest, PinnedSsdRestoreReadsNonTailRangeIntoGpu) {
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -3020,8 +3024,10 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
     }
     // Querying above granted a lease; wait for it before clearing MEMORY.
     std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseMs + 50));
-    ASSERT_EQ(py_client_->batch_replica_clear(ssd_keys, owner).size(),
-              ssd_keys.size());
+    ASSERT_EQ(
+        py_client_->batch_replica_clear(ssd_keys, py_client_->get_hostname())
+            .size(),
+        ssd_keys.size());
     for (const auto& key : ssd_keys) {
         const auto replicas = py_client_->get_replica_desc(key);
         ASSERT_EQ(replicas.size(), 1u);
@@ -3906,7 +3912,7 @@ TEST_F(RealClientTest, TestCopyMoveQueryTask) {
     std::span<const char> data_span(test_data.data(), test_data.size());
     ReplicateConfig config;
     config.replica_num = 1;
-    config.preferred_segment = client1_addr;
+    config.preferred_segment = py_client_->get_hostname();
     ASSERT_EQ(py_client_->put(key, data_span, config), 0);
 
     auto wait_for_task = [this](const UUID& task_id) {
@@ -3924,7 +3930,8 @@ TEST_F(RealClientTest, TestCopyMoveQueryTask) {
     };
 
     // Test create copy task from client 1 to client 2
-    auto copy_res = py_client_->create_copy_task(key, {client2_addr});
+    auto copy_res =
+        py_client_->create_copy_task(key, {py_client2->get_hostname()});
     ASSERT_TRUE(copy_res.has_value()) << "Copy should return a task ID";
     UUID copy_task_id = copy_res.value();
 
@@ -3936,8 +3943,8 @@ TEST_F(RealClientTest, TestCopyMoveQueryTask) {
         << query_copy_res->message;
 
     // Test create move task from client 1 to client 2
-    auto move_res =
-        py_client_->create_move_task(key, client1_addr, client2_addr);
+    auto move_res = py_client_->create_move_task(
+        key, py_client_->get_hostname(), py_client2->get_hostname());
     ASSERT_TRUE(move_res.has_value()) << "Move should return a task ID";
     UUID move_task_id = move_res.value();
 
@@ -4934,10 +4941,80 @@ TEST_F(RealClientTest, HealthCheckBeforeSetup) {
 
 TEST_F(RealClientTest, GetHostnameAfterSetup) {
     StartMasterAndSetupClient();
-    std::string hostname = py_client_->get_hostname();
-    EXPECT_FALSE(hostname.empty()) << "get_hostname should return non-empty";
-    EXPECT_EQ(hostname, "localhost:17813")
-        << "get_hostname should match the configured hostname";
+    std::vector<std::string> extra_region_ids;
+    ASSERT_EQ(py_client_->allocateAndMountSegment(1, FLAGS_protocol, "",
+                                                  extra_region_ids),
+              0);
+    const auto details = master_.service()->GetSegmentsDetailForAdmin();
+    ASSERT_TRUE(details.has_value());
+    ASSERT_GE(details->size(), 2u);
+    const auto& first = details->front();
+    const auto name = py_client_->get_hostname();
+    if (FLAGS_protocol == "tcp" || FLAGS_protocol == "rdma") {
+        const std::string prefix = "localhost@";
+        ASSERT_EQ(name.size(), prefix.size() + 32);
+        EXPECT_TRUE(name.starts_with(prefix));
+        const auto suffix = name.substr(prefix.size());
+        ASSERT_EQ(suffix.find_first_not_of("0123456789abcdef"),
+                  std::string::npos);
+        EXPECT_EQ(std::stoull(suffix.substr(0, 16), nullptr, 16),
+                  first.client_id.first);
+        EXPECT_EQ(std::stoull(suffix.substr(16), nullptr, 16),
+                  first.client_id.second);
+        EXPECT_NE(name, first.te_endpoint);
+    } else {
+        EXPECT_EQ(name, "localhost:17813");
+    }
+    for (const auto& segment : *details) {
+        EXPECT_EQ(segment.segment_name, name);
+    }
+}
+
+TEST_F(RealClientTest, P2pRestartRestoresBothSegmentNames) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    const auto address = master_.master_address();
+    // Keep the old endpoint allocated until the replacement has a different
+    // listener, as in a standby snapshot spanning two client generations.
+    auto old_engine = std::make_shared<TransferEngine>(false);
+    ASSERT_EQ(old_engine->init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(old_engine->installTransport("tcp", nullptr), nullptr);
+    const std::string hostname = "127.0.0.1:17813";
+    constexpr size_t bytes = 16 * 1024 * 1024;
+    ASSERT_EQ(py_client_->setup_real(hostname, "", bytes, bytes, "tcp", "",
+                                     address, old_engine),
+              0);
+    const auto old = master_.service()->GetSegmentsDetailForAdmin();
+    ASSERT_TRUE(old.has_value());
+    ASSERT_EQ(old->size(), 1u);
+    const auto old_name = py_client_->get_hostname();
+    EXPECT_EQ(old->front().segment_name, old_name);
+    ASSERT_EQ(py_client_->tearDownAll(), 0);
+    EXPECT_TRUE(py_client_->get_hostname().empty());
+
+    auto replacement = RealClient::create();
+    ASSERT_EQ(replacement->setup_real(hostname, P2PHANDSHAKE, bytes, bytes,
+                                      "tcp", "", address),
+              0);
+    const auto current = master_.service()->GetSegmentsDetailForAdmin();
+    ASSERT_TRUE(current.has_value());
+    ASSERT_EQ(current->size(), 1u);
+    EXPECT_EQ(current->front().segment_name, replacement->get_hostname());
+    EXPECT_NE(old->front().te_endpoint, current->front().te_endpoint);
+    old_engine.reset();
+
+    std::vector<StandbySegmentInfo> snapshot;
+    for (const auto& segment : {old->front(), current->front()}) {
+        snapshot.push_back({segment.segment_name,
+                            segment.te_endpoint,
+                            segment.size_bytes,
+                            true,
+                            {}});
+    }
+    MasterService promoted(MasterServiceConfig::builder().build());
+    auto restored = promoted.RestoreFromStandbySnapshot({}, 0, snapshot);
+    ASSERT_TRUE(restored.has_value()) << toString(restored.error());
+    EXPECT_NE(old_name, replacement->get_hostname());
+    EXPECT_EQ(replacement->tearDownAll(), 0);
 }
 
 // ===================== Double TearDown Tests =====================
@@ -5585,8 +5662,8 @@ TEST_F(RealClientTest, BatchGetBufferHealsDanglingLocalDiskReplica) {
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -5806,7 +5883,7 @@ TEST_F(RealClientTest, BatchGetBufferWipedSiblingPreservesHealthyReplica) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (py_client_->batch_replica_clear({k}, "localhost:17813")
+            if (py_client_->batch_replica_clear({k}, py_client_->get_hostname())
                     .size() == 1) {
                 return true;
             }
@@ -5908,7 +5985,7 @@ TEST_F(RealClientTest, BatchGetBufferHealedKeyFeedsDuplicateFanOut) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (py_client_->batch_replica_clear({k}, "localhost:17813")
+            if (py_client_->batch_replica_clear({k}, py_client_->get_hostname())
                     .size() == 1) {
                 return true;
             }
@@ -6003,8 +6080,8 @@ TEST_F(RealClientTest, BatchGetBufferTruncatedBucketFileSurfacesMiss) {
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -6092,8 +6169,8 @@ TEST_F(RealClientTest,
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -6175,8 +6252,8 @@ TEST_F(RealClientTest,
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -6296,7 +6373,8 @@ TEST_F(RealClientTest, GetBufferHealUsesReaderTenantForCrossTenantReplica) {
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (caller->batch_replica_clear({key}, "localhost:17813").size() == 1) {
+        if (caller->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -6380,8 +6458,8 @@ TEST_F(RealClientTest,
         std::chrono::steady_clock::now() + std::chrono::seconds(2);
     bool memory_cleared = false;
     while (std::chrono::steady_clock::now() < clear_deadline) {
-        if (py_client_->batch_replica_clear({key}, "localhost:17813").size() ==
-            1) {
+        if (py_client_->batch_replica_clear({key}, py_client_->get_hostname())
+                .size() == 1) {
             memory_cleared = true;
             break;
         }
@@ -6495,7 +6573,8 @@ TEST_F(RealClientTest,
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline) {
-            if (c->batch_replica_clear({key}, "localhost:17813").size() == 1) {
+            if (c->batch_replica_clear({key}, py_client_->get_hostname())
+                    .size() == 1) {
                 return true;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));

@@ -1570,7 +1570,7 @@ class RealClient : public PyClient {
 
     // Register and unregister share this lock while using the backends.
     // Teardown takes it exclusively before destroying the client.
-    std::shared_mutex teardown_mutex_;
+    mutable std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     friend class RealClientShutdownTestPeer;

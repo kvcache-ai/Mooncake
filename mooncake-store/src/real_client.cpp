@@ -1205,6 +1205,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                        << toString(failure.code);
             return tl::unexpected(failure.code);
         }
+        std::unique_lock lifetime_lock(teardown_mutex_);
         client_ = std::move(client_result.value());
     } else {
         // Retry when no local port can be reserved or the metadata service
@@ -1236,7 +1237,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 device_name, resolved_master_server_addr, transfer_engine,
                 {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
             if (client_result) {
-                client_ = std::move(client_result.value());
+                {
+                    std::unique_lock lifetime_lock(teardown_mutex_);
+                    client_ = std::move(client_result.value());
+                }
                 success = true;
                 LOG(INFO) << "Successfully created client on port " << port
                           << " after " << (retry + 1) << " attempt(s)";
@@ -6223,7 +6227,10 @@ RealClient::build_ranged_read_metadata_from_query_result(
                               .total_size = calculate_total_size(replica)};
 }
 
-std::string RealClient::get_hostname() const { return local_hostname; }
+std::string RealClient::get_hostname() const {
+    std::shared_lock lifetime_lock(teardown_mutex_);
+    return client_ ? client_->GetSegmentName() : std::string{};
+}
 
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,

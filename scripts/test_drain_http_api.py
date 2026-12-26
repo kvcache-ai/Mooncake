@@ -126,7 +126,7 @@ def endpoint_list(
 ) -> list[str]:
     endpoints = []
     for replica_desc in store_client.get_replica_desc(key):
-        if replica_desc.is_memory_replica:
+        if replica_desc.is_memory_replica():
             mem_desc = replica_desc.get_memory_descriptor()
             endpoints.append(mem_desc.buffer_descriptor.transport_endpoint)
     return endpoints
@@ -308,11 +308,21 @@ def main() -> int:
         if metadata_health_url:
             wait_http_ok(metadata_health_url, timeout_sec=10.0)
 
-        source_segment = "127.0.0.1:19001"
-        target_segment = "127.0.0.1:19002"
-        source_store = create_store(source_segment, metadata_url, master_addr, protocol)
-        target_store = create_store(target_segment, metadata_url, master_addr, protocol)
+        source_store = create_store(
+            "127.0.0.1:19001", metadata_url, master_addr, protocol
+        )
+        target_store = create_store(
+            "127.0.0.1:19002", metadata_url, master_addr, protocol
+        )
         stores.extend([source_store, target_store])
+        source_segment = source_store.get_hostname()
+        target_segment = target_store.get_hostname()
+        endpoints = {
+            row["segment_name"]: row["te_endpoint"]
+            for row in http_get_json(f"{control_base}/get_segments_detail")["segments"]
+        }
+        source_endpoint = endpoints[source_segment]
+        target_endpoint = endpoints[target_segment]
 
         time.sleep(1.0)
 
@@ -338,7 +348,7 @@ def main() -> int:
                 target_store,
                 key,
                 timeout_sec=5.0,
-                must_include={source_segment},
+                must_include={source_endpoint},
             )
 
         drain_resp = http_post_json(
@@ -362,8 +372,8 @@ def main() -> int:
                 target_store,
                 key,
                 timeout_sec=5.0,
-                must_include={target_segment},
-                must_exclude={source_segment},
+                must_include={target_endpoint},
+                must_exclude={source_endpoint},
             )
 
         final_job = wait_job_succeeded(control_base, job_id, args.timeout_sec)
@@ -381,8 +391,8 @@ def main() -> int:
                 target_store,
                 key,
                 timeout_sec=5.0,
-                must_include={target_segment},
-                must_exclude={source_segment},
+                must_include={target_endpoint},
+                must_exclude={source_endpoint},
             )
 
         source_store.close()
@@ -396,8 +406,8 @@ def main() -> int:
                 target_store,
                 key,
                 timeout_sec=5.0,
-                must_include={target_segment},
-                must_exclude={source_segment},
+                must_include={target_endpoint},
+                must_exclude={source_endpoint},
             )
 
         print(
