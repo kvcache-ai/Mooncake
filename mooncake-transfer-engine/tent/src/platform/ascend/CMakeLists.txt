@@ -1,9 +1,13 @@
 if(USE_ASCEND
    OR USE_ASCEND_DIRECT
    OR USE_MEMFABRIC)
-  file(GLOB TENT_PLATFORM_ASCEND_SOURCES "*.cpp")
-  add_library(platform_ascend STATIC ${TENT_PLATFORM_ASCEND_SOURCES})
-  if(BUILD_UNIT_TESTS AND USE_MEMFABRIC)
+  add_library(platform_ascend STATIC ascend_allocator.cpp ascend_probe.cpp)
+  if(USE_ASCEND OR USE_ASCEND_DIRECT)
+    target_sources(platform_ascend PRIVATE ascend_stream_pool.cpp)
+    # Standalone TENT needs this for the public declarations and runtime.
+    target_compile_definitions(platform_ascend PUBLIC USE_ASCEND_DIRECT)
+  endif()
+  if(BUILD_UNIT_TESTS AND NOT (USE_ASCEND OR USE_ASCEND_DIRECT))
     target_include_directories(
       platform_ascend
       PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/mock_acl)

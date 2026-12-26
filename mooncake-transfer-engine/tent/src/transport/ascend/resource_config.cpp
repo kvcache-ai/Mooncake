@@ -268,6 +268,8 @@ std::string InjectNicTopoPathFromCustomTopoTent(
 AscendDirectOptions LoadAscendDirectOptions(
     const std::shared_ptr<Config>& conf) {
     AscendDirectOptions options;
+    options.native_stream_wait =
+        conf && conf->get("transports/ascend_direct/native_stream_wait", false);
     options.store_te_init =
         conf && conf->get("transports/ascend_direct/store_te_init", false);
     options.agent_mode =

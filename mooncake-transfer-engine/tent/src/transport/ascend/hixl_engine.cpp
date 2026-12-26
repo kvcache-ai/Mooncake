@@ -41,6 +41,10 @@ class RealHixlVendor final : public HixlEngine::Vendor {
 
     void Finalize() override { hixl_.Finalize(); }
 
+    bool SupportsCompletionEvent() const override {
+        return hixl::IsHixlFeatureSupported(hixl::TRANSFER_COMPLETION_EVENT);
+    }
+
     uint32_t RegisterMem(uint64_t addr, size_t len, bool host, bool local_only,
                          void*& handle) override {
         hixl::MemDesc mem_desc{};
@@ -59,8 +63,8 @@ class RealHixlVendor final : public HixlEngine::Vendor {
     }
 
     uint32_t TransferAsync(const std::string& remote, bool write,
-                           const std::vector<HixlOpDesc>& descs,
-                           void*& req) override {
+                           const std::vector<HixlOpDesc>& descs, void*& req,
+                           aclrtEvent* event) override {
         std::vector<hixl::TransferOpDesc> op_descs;
         op_descs.reserve(descs.size());
         for (const auto& desc : descs) {
@@ -71,10 +75,11 @@ class RealHixlVendor final : public HixlEngine::Vendor {
             op_descs.push_back(op);
         }
         hixl::TransferReq handle = nullptr;
-        auto status =
-            hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
-                                write ? hixl::WRITE : hixl::READ, op_descs,
-                                hixl::TransferArgs(), handle);
+        hixl::TransferArgs args{};
+        args.completion_event = event;
+        auto status = hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
+                                          write ? hixl::WRITE : hixl::READ,
+                                          op_descs, args, handle);
         req = handle;
         return status;
     }
@@ -192,6 +197,7 @@ Status HixlEngine::initialize(
         vendor_.reset();
         return Status::InternalError("Initialize hixl failed" LOC_MARK);
     }
+    supports_completion_event_ = vendor_->SupportsCompletionEvent();
     initialized_ = true;
     LOG(INFO) << "Initialized HIXL engine " << name_
               << " device_id=" << device_id_;
@@ -200,6 +206,7 @@ Status HixlEngine::initialize(
 
 void HixlEngine::finalize() {
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    supports_completion_event_ = false;
     if (!vendor_) {
         addr_to_handle_.clear();
         initialized_ = false;
@@ -283,9 +290,10 @@ Status HixlEngine::deregisterMem(void* addr) {
 
 Status HixlEngine::transferAsync(const std::string& remote, bool write,
                                  const std::vector<HixlOpDesc>& descs,
-                                 void*& req) {
+                                 void*& req, aclrtEvent* event) {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     req = nullptr;
+    if (event) *event = nullptr;
     if (!vendor_) {
         return Status::InternalError("HIXL engine is not initialized" LOC_MARK);
     }
@@ -296,7 +304,9 @@ Status HixlEngine::transferAsync(const std::string& remote, bool write,
     // AutoConnect builds the session inside HIXL on first use. A failure is
     // reported to the caller and the next submission tries again; HIXL handles
     // its own reconnect/session state, so nothing is cached or forgotten here.
-    auto status = vendor_->TransferAsync(remote, write, descs, req);
+    auto status =
+        vendor_->TransferAsync(remote, write, descs, req,
+                               supports_completion_event_ ? event : nullptr);
     if (status != kHixlOk) {
         LOG(ERROR) << "TransferAsync failed to " << remote
                    << ", status: " << status

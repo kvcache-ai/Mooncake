@@ -40,6 +40,7 @@
 
 #include "tent/common/status.h"
 #include "tent/common/utils/os.h"
+#include "tent/platform/ascend.h"
 #include "tent/runtime/slab.h"
 #include "tent/thirdparty/nlohmann/json.h"
 #include "ascend_affinity.h"
@@ -163,7 +164,7 @@ thread_local ThreadPollCache t_poll_cache;
 // through these helpers. Never mix them with plain reads or writes. The status
 // is an enum, which the _n forms of the builtins do not accept, so it uses the
 // generic (type-agnostic) form of the same primitives.
-TransferStatusEnum LoadTaskStatus(HixlTask& task) {
+TransferStatusEnum LoadTaskStatus(const HixlTask& task) {
     TransferStatusEnum status;
     __atomic_load(&task.status_word, &status, __ATOMIC_ACQUIRE);
     return status;
@@ -797,6 +798,13 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
             }
         }
     }
+    // Sub-batches are pooled, so their destructor need not run on free.
+    for (const auto& events : hixl_batch->completion_groups) {
+        for (auto event : events) {
+            if (event) (void)aclrtDestroyEvent(event);
+        }
+    }
+    hixl_batch->completion_groups.clear();
     hixl_batch->task_list.clear();
     hixl_batch->remote_names.clear();
     hixl_batch->notify_progress = nullptr;
@@ -1191,6 +1199,73 @@ Status AscendDirectTransport::submitTransferTasks(
     return Status::OK();
 }
 
+namespace {
+
+Status collectAscendWaitEvents(
+    Transport::SubBatchRef batch,
+    const std::vector<std::unique_ptr<HixlEngine>>& engines,
+    std::vector<aclrtEvent>* out_events) {
+    const auto* sub = dynamic_cast<const HixlSubBatch*>(batch);
+    if (!sub || sub->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Invalid or empty Ascend sub-batch" LOC_MARK);
+    }
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != ACL_ERROR_NONE) {
+        return Status::InvalidArgument(
+            "Cannot query current Ascend device" LOC_MARK);
+    }
+    for (const auto& task : sub->task_list) {
+        const auto status = LoadTaskStatus(task);
+        if (status != TransferStatusEnum::PENDING &&
+            status != TransferStatusEnum::COMPLETED) {
+            return Status::InternalError(
+                "Ascend task is not waitable" LOC_MARK);
+        }
+        if (task.completion_group == HixlTask::kNoCompletionGroup) {
+            if (status == TransferStatusEnum::COMPLETED) continue;
+            return Status::NotImplemented(
+                "Pending transfer has no native ACL completion event" LOC_MARK);
+        }
+        if (task.completion_group >= sub->completion_groups.size() ||
+            sub->completion_groups[task.completion_group].empty()) {
+            return Status::InternalError(
+                "Missing ACL completion group" LOC_MARK);
+        }
+        if (engines[task.local_engine_idx]->deviceId() != device) {
+            return Status::InvalidArgument("Different Ascend device" LOC_MARK);
+        }
+    }
+    for (const auto& events : sub->completion_groups) {
+        for (auto event : events) {
+            if (!event) {
+                return Status::InternalError(
+                    "Null ACL completion event" LOC_MARK);
+            }
+        }
+        if (out_events) {
+            out_events->insert(out_events->end(), events.begin(), events.end());
+        }
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                         void* stream) const {
+    CHECK_STATUS(collectAscendWaitEvents(batch, engines_, nullptr));
+    return validateAclStreamForWait(static_cast<aclrtStream>(stream));
+}
+
+Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
+                                                   void* stream) {
+    std::vector<aclrtEvent> events;
+    CHECK_STATUS(collectAscendWaitEvents(batch, engines_, &events));
+    return enqueueStreamWaitOnEvents(static_cast<aclrtStream>(stream),
+                                     events.data(), events.size());
+}
+
 bool AscendDirectTransport::isLocalRoute(size_t engine_idx,
                                          const std::string& remote_hixl) const {
     if (options_.use_fabric_mem) {
@@ -1227,14 +1302,20 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     }
 
     batch->pending_submits.fetch_add(1, std::memory_order_relaxed);
+    // Only an event-capable vendor must publish the record before return.
+    const bool request_event =
+        options_.native_stream_wait &&
+        engines_[local_engine_idx]->supportsCompletionEvent();
     std::function<void()> issue = [this, batch, remote_hixl, local_engine_idx,
-                                   write, tasks = std::move(tasks)]() {
+                                   write, request_event,
+                                   tasks = std::move(tasks)]() {
         // A worker task must never let an exception escape (std::terminate),
         // and a failed submission must still mark the tasks and return the
         // group reservation exactly once.
         bool submitted = false;
         try {
-            issueGroup(batch, remote_hixl, local_engine_idx, write, tasks);
+            issueGroup(batch, remote_hixl, local_engine_idx, write,
+                       request_event, tasks);
             submitted = true;
         } catch (const std::exception& e) {
             LOG(ERROR) << "AscendDirectTransport: submitting a group threw: "
@@ -1253,7 +1334,7 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
     AscendThreadPool* pool = local_engine_idx < transfer_pools_.size()
                                  ? transfer_pools_[local_engine_idx].get()
                                  : nullptr;
-    if (pool == nullptr || !pool->tryEnqueue(issue)) {
+    if (request_event || pool == nullptr || !pool->tryEnqueue(issue)) {
         issue();
     }
 }
@@ -1261,6 +1342,7 @@ void AscendDirectTransport::startGroup(HixlSubBatch* batch,
 void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                                        const std::string& remote_hixl,
                                        size_t local_engine_idx, bool write,
+                                       bool request_event,
                                        const std::vector<HixlTask*>& tasks) {
     // Only tasks that are still queued are handed to HIXL. The poller cancels a
     // queued task under req_mutex_, and this claim runs under the same mutex,
@@ -1370,8 +1452,20 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
         prev_remote_buf_end = task->remote_buf_end;
     }
     void* req = nullptr;
-    auto status = engines_[local_engine_idx]->transferAsync(remote_hixl, write,
-                                                            op_descs, req);
+    // Only inline submitters modify completion_groups. Allocate before HIXL
+    // accepts the request so that no allocation separates submit and tracking.
+    size_t remote_group = HixlTask::kNoCompletionGroup;
+    aclrtEvent* event = nullptr;
+    if (request_event) {
+        remote_group = batch->completion_groups.size();
+        event = batch->completion_groups.emplace_back(1, nullptr).data();
+    }
+    auto status = engines_[local_engine_idx]->transferAsync(
+        remote_hixl, write, op_descs, req, event);
+    if (event && !*event) {
+        batch->completion_groups.pop_back();
+        remote_group = HixlTask::kNoCompletionGroup;
+    }
     if (!status.ok() || req == nullptr) {
         releaseInflight();
         // AutoConnect already tore down the failed route inside HIXL.
@@ -1413,6 +1507,9 @@ void AscendDirectTransport::issueGroup(HixlSubBatch* batch,
                     task->start_time_ns = task->accepted_time_ns > 0
                                               ? task->accepted_time_ns
                                               : now;
+                    if (remote_group != HixlTask::kNoCompletionGroup) {
+                        task->completion_group = remote_group;
+                    }
                     task->local_copy = false;
                     task->local_engine_idx = local_engine_idx;
                 }
@@ -1520,12 +1617,12 @@ void AscendDirectTransport::markGroupHandles(size_t engine_idx,
     releaseInflight(inflight_dec);
 }
 
-void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
+void AscendDirectTransport::failLocalCopyStream(size_t engine_idx, void* handle,
                                                 TransferStatusEnum status) {
     if (engine_idx >= local_copies_.size() || !local_copies_[engine_idx]) {
         return;
     }
-    auto handles = local_copies_[engine_idx]->failAndRecreate();
+    auto handles = local_copies_[engine_idx]->failAndRecreate(handle);
     markGroupHandles(engine_idx, handles, status);
 }
 
@@ -1606,8 +1703,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     }
     // Coalesce contiguous adjacent (remote_addr, local_addr) copies to match
     // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
-    // Sorting by remote_addr first also keeps SHMEM host VAs pre-sorted for A5
-    // UBDMA.
+    // Sorting by remote_addr also orders SHMEM host virtual addresses for
+    // A5 UBDMA.
     if (op_descs.size() > 1) {
         if (!already_sorted) {
             std::sort(op_descs.begin(), op_descs.end(),
@@ -1708,8 +1805,16 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
 
     void* req = nullptr;
     std::vector<void*> failed_handles;
+    size_t completion_group = batch->completion_groups.size();
+    auto& events = batch->completion_groups.emplace_back();
     auto status = local_copies_[local_engine_idx]->submit(
-        write, op_descs, req, failed_handles, uniform_kind);
+        write, op_descs, req, failed_handles, events, uniform_kind,
+        options_.native_stream_wait);
+    // Raw HAL UBDMA submissions do not record ACL events.
+    if (events.empty()) {
+        batch->completion_groups.pop_back();
+        completion_group = HixlTask::kNoCompletionGroup;
+    }
     if (!failed_handles.empty()) {
         markGroupHandles(local_engine_idx, failed_handles,
                          TransferStatusEnum::FAILED);
@@ -1767,6 +1872,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
                 task->start_time_ns =
                     task->accepted_time_ns > 0 ? task->accepted_time_ns : now;
                 task->local_copy = true;
+                task->completion_group = completion_group;
                 task->local_engine_idx = local_engine_idx;
             }
             std::atomic_thread_fence(std::memory_order_release);
@@ -1777,18 +1883,14 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
         }
     }
     if (publish_failed || !tracked) {
-        // The group is not tracked, so nothing else will release the copy
-        // request or its host flags. Abort the copy streams before releasing
-        // the flags: a memcpy can still be queued that writes this request's
-        // D2H flag, and aclrtFreeHost() does not wait for it. failAndRecreate()
-        // also fails the sibling groups on those streams, so their handles go
-        // through markGroupHandles() exactly like failLocalCopyStream() instead
-        // of being silently lost.
+        // Drain or abort before releasing this untracked request.
+        // aclrtFreeHost() does not wait for queued D2H flag writes.
+        // Propagate failures only for siblings that could not be drained.
         //
         // No req_mutex_ is held here: the timeout path takes the
         // LocalCopyEngine mutex before req_mutex_, so the opposite order could
         // deadlock.
-        auto handles = local_copies_[local_engine_idx]->failAndRecreate();
+        auto handles = local_copies_[local_engine_idx]->failAndRecreate(req);
         markGroupHandles(local_engine_idx, handles, TransferStatusEnum::FAILED);
         local_copies_[local_engine_idx]->release(req);
         // On the normal failure path no GroupState holds this submission's
@@ -2021,7 +2123,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);
         if (task.local_copy) {
-            failLocalCopyStream(task.local_engine_idx,
+            failLocalCopyStream(task.local_engine_idx, handle,
                                 TransferStatusEnum::TIMEOUT);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 StoreTaskStatus(task, TransferStatusEnum::TIMEOUT);
@@ -2067,7 +2169,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             !local_copies_[task.local_engine_idx]) {
             t_poll_cache.invalidate(transport_id_, task.local_engine_idx,
                                     handle, /*local_copy=*/true);
-            failLocalCopyStream(task.local_engine_idx,
+            failLocalCopyStream(task.local_engine_idx, handle,
                                 TransferStatusEnum::FAILED);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 StoreTaskStatus(task, TransferStatusEnum::FAILED);

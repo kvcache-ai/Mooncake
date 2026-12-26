@@ -34,9 +34,8 @@ namespace tent {
 
 // Same-engine copies: one aclrtMemcpyAsync per slice spread over several
 // streams, each closed by a D2H of a host completion flag. A group is done
-// when every stream it used has set its flag, so nothing here waits on a
-// stream. Any submit/timeout failure destroys the streams, recreates them,
-// and fails every in-flight group on them.
+// when every stream it used has set its flag. Recovery reuses drained streams
+// and protects consumer waits before discarding streams that failed to drain.
 class LocalCopyEngine {
    public:
     // Runs one stream's issue work. The transport supplies a pool so a group
@@ -60,15 +59,20 @@ class LocalCopyEngine {
     void finalize();
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
+    // Pass an empty vector. ACL copies record one event per participating
+    // stream. The caller owns all non-null events, even on submit failure.
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
                   std::vector<void*>& failed_handles,
-                  bool uniform_kind = false);
+                  std::vector<aclrtEvent>& completion_events,
+                  bool uniform_kind = false, bool native_stream_wait = false);
 
     TransferStatusEnum poll(void* req);
     void release(void* req);
-    std::vector<void*> failAndRecreate();
+    std::vector<void*> failAndRecreate(void* failed_req);
 
    private:
+    friend class LocalCopyEngineTestPeer;
+
     struct Group {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
@@ -97,10 +101,14 @@ class LocalCopyEngine {
     void destroyStreamsLocked();
     bool issueGroupLocked(size_t stream_count,
                           const std::function<bool(size_t)>& issue_stream);
+    static bool flagsReady(const Group& group);
     Status allocHostFlags(Group& group);
     void freeHostFlags(Group& group);
     static volatile uint32_t* flagAt(const Group& group, size_t index);
-    std::vector<void*> failAndRecreateLocked();
+    // True only when the streams are safe to reuse. A timeout with
+    // outstanding records disables further submissions.
+    bool drainStreamsLocked();
+    std::vector<void*> failAndRecreateLocked(void* failed_req, bool use_ubdma);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;
