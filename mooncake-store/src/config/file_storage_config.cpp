@@ -127,6 +127,9 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.scanmeta_iterator_keys_limit = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT,
         legacy_scanmeta_iterator_keys_limit);
+    config.metadata_recovery_retry_max_ms = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_METADATA_RECOVERY_RETRY_MAX_MS,
+        config.metadata_recovery_retry_max_ms);
 
     config.total_keys_limit = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT, config.total_keys_limit);
@@ -273,6 +276,12 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 }
 
 bool FileStorageConfig::Validate() const {
+    if (metadata_recovery_retry_initial_ms == 0 ||
+        metadata_recovery_retry_max_ms < metadata_recovery_retry_initial_ms) {
+        LOG(ERROR) << "Metadata recovery retry delays must satisfy "
+                      "0 < initial_ms <= max_ms";
+        return false;
+    }
     if (offload_write_workers < 1 || offload_write_workers > 16) {
         LOG(ERROR) << "MOONCAKE_OFFLOAD_WRITE_WORKERS must be in [1,16]";
         return false;
