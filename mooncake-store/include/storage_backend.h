@@ -1232,7 +1232,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> DeleteBucket(int64_t bucket_id);
 
     // Buckets after after_bucket_id (wrapping, at most one lap) with their
-    // mapped keys, up to max_keys keys.
+    // mapped keys. Stop before exceeding max_keys listed keys or buckets.
+    // Always take the first whole bucket when the limit is nonzero.
     std::vector<std::pair<int64_t, std::vector<std::string>>>
     GetReclaimCandidates(int64_t after_bucket_id, size_t max_keys) const;
 

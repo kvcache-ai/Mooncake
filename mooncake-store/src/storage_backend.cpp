@@ -5118,12 +5118,17 @@ BucketStorageBackend::GetReclaimCandidates(int64_t after_bucket_id,
     std::vector<std::pair<int64_t, std::vector<std::string>>> candidates;
     SharedMutexLocker lock(&mutex_, shared_lock);
     auto it = buckets_.upper_bound(after_bucket_id);
-    size_t num_keys = 0;
-    for (size_t n = 0; n < buckets_.size() && num_keys < max_keys; ++n, ++it) {
+    size_t listed_keys = 0;
+    const auto max_buckets = std::min(buckets_.size(), max_keys);
+    for (size_t n = 0; n < max_buckets && listed_keys < max_keys; ++n, ++it) {
         if (it == buckets_.end()) {
             it = buckets_.begin();
         }
         const auto& [bucket_id, bucket] = *it;
+        if (n > 0 && bucket->keys.size() > max_keys - listed_keys) {
+            break;
+        }
+        listed_keys += bucket->keys.size();
         std::vector<std::string> mapped_keys;
         for (const auto& key : bucket->keys) {
             const auto* mapped = object_bucket_map_.find(key);
@@ -5131,7 +5136,6 @@ BucketStorageBackend::GetReclaimCandidates(int64_t after_bucket_id,
                 mapped_keys.push_back(key);
             }
         }
-        num_keys += mapped_keys.size();
         candidates.emplace_back(bucket_id, std::move(mapped_keys));
     }
     return candidates;
