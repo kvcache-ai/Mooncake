@@ -1693,6 +1693,39 @@ TEST_F(HighAvailabilityTest, OplogLeaderCommitsQueuedRecordsBeforeExit) {
         << successor_text;
 }
 
+TEST_F(HighAvailabilityTest, ServiceConstructionFailureReturnsToStandby) {
+    if (auto skip_reason = GetEtcdSkipReason(); skip_reason.has_value()) {
+        GTEST_SKIP() << *skip_reason;
+    }
+
+    const auto ports = FreePortPairs(1);
+    ASSERT_EQ(ports.size(), 1u);
+    const std::string cluster_id = ClusterIdFor("construction-failure");
+    const std::string log_path = TempPath("construction-failure", ".log");
+    SupervisorChildProcess child(ports[0].rpc, ports[0].admin, cluster_id,
+                                 /*enable_oplog=*/true, log_path);
+    child.SetLeaderLeaseTtlSec(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC);
+    ASSERT_TRUE(child.Start());
+    // The initial warmup lasts the lease TTL, so the claim lands inside it.
+    ASSERT_TRUE(WaitForLogLine(log_path, "Entering warmup phase...", 20s));
+
+    // A newer producer view fences the claim in the MasterService constructor.
+    // The next term gets a higher view from etcd, so the child can recover.
+    auto backend =
+        CreateHaKvBackend(ha::HABackendSpec{.type = ha::HABackendType::ETCD,
+                                            .connstring = FLAGS_etcd_endpoints,
+                                            .cluster_namespace = cluster_id});
+    ASSERT_TRUE(backend.has_value()) << toString(backend.error());
+    OpLogBatchStorage storage(cluster_id, *backend.value());
+    ViewVersionId view = 0;
+    ASSERT_EQ(storage.ReadProducerView(view), ErrorCode::OK);
+    ASSERT_EQ(storage.ClaimProducerView(view + 1), ErrorCode::OK);
+
+    EXPECT_TRUE(WaitForServing(child, ports[0].admin, 30s));
+    const std::string log = ReadTextFile(log_path);
+    EXPECT_TRUE(LogContains(log, "Failed to construct master service")) << log;
+}
+
 // Revokes the leader's lease and signals it back to back, in either order.
 void RunSigtermRacingLeaseLoss(bool revoke_first) {
     const auto ports = FreePortPairs(1);

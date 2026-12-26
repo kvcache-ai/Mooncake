@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,21 @@ struct HaJournalConfig {
     std::string ha_backend_type;
     std::string ha_backend_connstring;
     uint32_t ha_redis_expected_replicas_per_shard{0};
+};
+
+// Thrown by the MasterService constructor when HaJournal::Initialize() fails.
+// The HA supervisor catches it to end the term and retry.
+class HaJournalInitError : public std::runtime_error {
+   public:
+    explicit HaJournalInitError(ErrorCode code)
+        : std::runtime_error("failed to create HA batch-record OpLog writer: " +
+                             toString(code)),
+          code_(code) {}
+
+    ErrorCode code() const { return code_; }
+
+   private:
+    ErrorCode code_;
 };
 
 // Pure HA OpLog persistence substrate (Layer 0).
