@@ -137,8 +137,8 @@ class TransferEngineImplTestPeer {
 
     static Status freeBatchWithCallback(
         MultiTransport& transport, BatchID batch_id,
-        const std::function<void()>& before_delete) {
-        return transport.freeBatchID(batch_id, before_delete);
+        const std::function<void()>& before_delete, bool defer_if_busy = true) {
+        return transport.freeBatchID(batch_id, before_delete, defer_if_busy);
     }
 
 #ifdef USE_TENT
@@ -1156,6 +1156,58 @@ class TransportTest : public ::testing::Test {
     void TearDown() override { google::ShutdownGoogleLogging(); }
 };
 
+TEST_F(TransportTest, PreparedBatchRejectsHeterogeneousRdmaBeforePosting) {
+    class AscendRoute : public BatchResultTransport {
+       public:
+        Status submitTransferTask(const std::vector<TransferTask*>&) override {
+            ++submissions;
+            return Status::OK();
+        }
+
+        int submissions = 0;
+    };
+
+    TransferEngineImpl engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    auto transport = std::make_shared<AscendRoute>();
+    TransferEngineImplTestPeer::replaceTransports(engine,
+                                                  {{"ascend", transport}});
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+    desc->name = "ascend";
+    desc->protocol = "ascend";
+    ASSERT_EQ(engine.getMetadata()->addLocalSegment(LOCAL_SEGMENT_ID, "ascend",
+                                                    std::move(desc)),
+              0);
+
+    std::array<char, 16> buffer{};
+    TransferRequest request{};
+    request.opcode = TransferRequest::WRITE;
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uintptr_t>(buffer.data());
+    request.length = buffer.size();
+
+    const std::vector<TransferRequest> ordinary_requests{request};
+    const auto ordinary_id = engine.allocateBatchID(1);
+    ASSERT_TRUE(Transport::isValidBatchID(ordinary_id));
+    EXPECT_TRUE(engine.submitTransfer(ordinary_id, ordinary_requests).ok());
+    EXPECT_EQ(transport->submissions, 1);
+    EXPECT_TRUE(engine.freeBatchID(ordinary_id).ok());
+
+    const auto prepared_id = engine.allocateBatchID(1);
+    ASSERT_TRUE(Transport::isValidBatchID(prepared_id));
+    auto& batch = Transport::toBatchDesc(prepared_id);
+    batch.prepared_submission =
+        std::make_unique<Transport::PreparedSubmission>();
+    batch.prepared_submission->requests.push_back(request);
+    const auto status =
+        engine.submitTransfer(prepared_id, batch.prepared_submission->requests);
+    EXPECT_TRUE(status.IsNotSupportedTransport()) << status.ToString();
+    EXPECT_TRUE(batch.task_list.empty());
+    EXPECT_EQ(transport->submissions, 1);
+    EXPECT_TRUE(engine.freeBatchID(prepared_id, /*defer_if_busy=*/false).ok());
+}
+
 TEST_F(TransportTest, SegmentBuffersClassicSnapshotAndErrors) {
 #ifdef USE_TENT
     ScopedUnsetEnvVar use_tent("MC_USE_TENT");
@@ -1346,6 +1398,24 @@ TEST_F(TransportTest, TimedOutBatchIsReclaimedAfterCallbacksFinish) {
     EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
                                                                batch_id));
     EXPECT_TRUE(callback_called.load(std::memory_order_acquire));
+}
+
+TEST_F(TransportTest, PreparedPollRetainsBatchUntilCallbackQuiescence) {
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport transport(nullptr, server_name);
+    auto id = transport.allocateBatchID(1);
+    TransferEngineImplTestPeer::prepareFinishedBatchWithActiveCallback(
+        transport, id);
+
+    auto poll = [&] {
+        return TransferEngineImplTestPeer::freeBatchWithCallback(
+            transport, id, {}, /*defer_if_busy=*/false);
+    };
+    auto status = poll();
+    EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(transport, id));
+    TransferEngineImplTestPeer::finishActiveCompletionCallback(transport, id);
+    ASSERT_TRUE(status.IsBatchBusy()) << status.ToString();
+    EXPECT_TRUE(poll().ok());
 }
 
 TEST_F(TransportTest, FinishedBatchWaitsForCompletionCallbackQuiescence) {
