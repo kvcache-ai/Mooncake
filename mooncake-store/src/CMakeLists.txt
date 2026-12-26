@@ -113,6 +113,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
 set(MOONCAKE_STORE_MASTER_HEAVY_SOURCES master_service.cpp rpc_service.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
+    storage/external/external_store_backend.cpp
+    storage/external/external_store_task.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
@@ -121,6 +123,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_master_address.cpp
     gather_read.cpp
     shared_nvme_kv_backend.cpp
+    client_external_store.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp
@@ -833,6 +836,7 @@ add_library(
 target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store
+  PRIVATE ${CMAKE_DL_LIBS}
   PUBLIC Mooncake::boost
          mooncake_local_ssd
          cachelib_memory_allocator
@@ -1033,4 +1037,13 @@ if(WITH_STORE_C_SHARED)
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/store_c.map"
     "$<$<CONFIG:Release>:-Wl,-s>")
   install(TARGETS mooncake_store_c DESTINATION lib)
+endif()
+
+install(FILES ../include/storage/external/external_store_plugin.h
+        DESTINATION include/mooncake_store)
+if(SKBUILD)
+  install(
+    FILES ../include/storage/external/external_store_plugin.h
+    DESTINATION mooncake/include
+    COMPONENT python)
 endif()

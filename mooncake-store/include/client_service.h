@@ -22,6 +22,7 @@
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
+#include "storage/external/external_store_backend.h"
 #include "thread_pool.h"
 #include "transfer_engine.h"
 #include "transfer_task.h"
@@ -369,6 +370,95 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         std::span<const PutItem> items, const ReplicateConfig& config = {});
 
+    /** @brief Returns whether this client has an external store backend. */
+    bool HasExternalStoreBackend() const {
+        return external_store_backend_ != nullptr;
+    }
+
+    /**
+     * @brief Checks whether a failed Master query can use external storage.
+     * @param query_error Error returned by the Master query.
+     * @return True when a backend is configured and the object is missing or
+     * its replicas are not ready.
+     */
+    bool ShouldGetFromExternalStore(ErrorCode query_error) const;
+
+    struct ExternalObjectInfo {
+        bool exists{false};
+        std::optional<size_t> size;
+    };
+
+    /**
+     * @brief Queries the external store synchronously. No Master RPC.
+     * @param keys Object keys to query.
+     * @return Existence and optional logical byte size, or an ErrorCode,
+     * for each key in input order.
+     */
+    std::vector<tl::expected<ExternalObjectInfo, ErrorCode>> BatchQueryExternal(
+        const std::vector<ObjectKey>& keys);
+
+    /**
+     * @brief Submits complete-object reads to the external backend. No Master
+     * RPC. The guard keeps the backend alive. Keep target memory and its
+     * registration valid until Wait returns. Wait reports bytes read for
+     * successful keys in actual_sizes.
+     * @param keys Object keys to read.
+     * @param targets Destination slices per key; sizes are writable capacities.
+     * @return Task guard on acceptance, or ErrorCode if submission fails.
+     */
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchGetExternalAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& targets);
+
+    /**
+     * @brief Submits exact byte-range reads to the external backend. No Master
+     * RPC. Target lifetimes follow BatchGetExternalAsync.
+     * @param keys Object keys to read.
+     * @param targets Destination slices per key; sizes are exact read lengths.
+     * @param source_offsets Object-byte offsets matching each target slice.
+     * @return Task guard on acceptance, or ErrorCode if submission fails.
+     */
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchGetExternalRangesAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& targets,
+        const std::vector<std::vector<size_t>>& source_offsets);
+
+    /**
+     * @brief Submits batch writes to external storage
+     * @param keys Object keys
+     * @param sources Data slices indexed to match keys, in object byte order.
+     * Source buffers must remain valid and unchanged until the task completes.
+     * @return Task guard on submission success, or ErrorCode on failure.
+     * Returns an empty guard if keys is empty or no backend is configured.
+     */
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchPutExternalAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& sources);
+
+    /**
+     * @brief Submits batch range writes to external storage
+     * @param keys Object keys
+     * @param sources Data slices indexed to match keys. Source buffers must
+     * remain valid and unchanged until the task completes.
+     * @param target_offsets Byte offsets relative to each logical key,
+     * indexed to match sources
+     * @return Task guard on submission success, or ErrorCode on failure.
+     * Returns an empty guard if keys is empty or no backend is configured.
+     */
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchPutExternalRangesAsync(
+        const std::vector<ObjectKey>& keys,
+        const std::vector<std::vector<Slice>>& sources,
+        const std::vector<std::vector<size_t>>& target_offsets);
+
+    /**
+     * @brief Submits external deletes independently of native replica leases
+     * @param keys Object keys to remove
+     * @return Task guard on submission success, or ErrorCode on failure.
+     * Returns an empty guard if keys is empty or no backend is configured.
+     */
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchRemoveExternalAsync(
+        const std::vector<ObjectKey>& keys);
+
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -621,10 +711,12 @@ class Client {
     /**
      * @brief Checks if an object exists
      * @param key Key to check
-     * @return ErrorCode::OK if exists, ErrorCode::OBJECT_NOT_FOUND if not
-     * exists, other ErrorCode for errors
+     * @param[out] external_only_hit Optional flag set when only the external
+     * store confirmed a hit.
+     * @return Whether the object exists, or an error if the query failed.
      */
-    tl::expected<bool, ErrorCode> IsExist(const std::string& key);
+    tl::expected<bool, ErrorCode> IsExist(const std::string& key,
+                                          bool* external_only_hit = nullptr);
 
     /**
      * @brief Point-in-time existence check that grants no read lease.
@@ -638,10 +730,13 @@ class Client {
     /**
      * @brief Checks if multiple objects exist
      * @param keys Vector of keys to check
+     * @param[out] external_only_indices Optional output listing the indices
+     * of hits confirmed only by the external store, in input order.
      * @return Vector of existence results for each key
      */
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
-        const std::vector<std::string>& keys);
+        const std::vector<std::string>& keys,
+        std::vector<size_t>* external_only_indices = nullptr);
 
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
@@ -1150,6 +1245,10 @@ class Client {
 
     bool CanTransferDirectMemory(const Replica::Descriptor& replica,
                                  bool registered, bool allow_nvlink) const;
+
+    tl::expected<void, ErrorCode> InitExternalStoreBackendFromEnvironment();
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> BatchExistsExternalAsync(
+        const std::vector<ObjectKey>& keys);
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1394,6 +1493,7 @@ class Client {
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
+    std::shared_ptr<ExternalStoreBackend> external_store_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of

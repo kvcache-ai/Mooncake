@@ -542,6 +542,19 @@ Do not set `--root_fs_dir` with `--enable_offload=true`. `--root_fs_dir` is a le
 
 ---
 
+### External store plugin
+
+Set `MC_EXTERNAL_STORE_PLUGIN` in each process that creates a direct Store client. For IPC deployments, set it on the Store client daemon. A KVClient deployment can use the following settings.
+
+```bash
+export MC_EXTERNAL_STORE_PLUGIN=/opt/kvclient/lib/libkvclient_mooncake_plugin.so
+export MC_EXTERNAL_STORE_OPTIONS='{"config_path":"/etc/kvclient/client.conf"}'
+```
+
+Use an absolute plugin path or a relative path containing `/`. Leave `MC_EXTERNAL_STORE_PLUGIN` unset to use only the native store.
+
+---
+
 ### CXL-Aware Allocation — Memory Tiering
 
 When the host has CXL-attached memory, the master can preferentially allocate new objects on the CXL tier, reserving local DRAM for latency-sensitive operations.
