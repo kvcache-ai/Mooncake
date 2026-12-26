@@ -180,6 +180,50 @@ bool validateHugepage(std::string* error) {
     return true;
 }
 
+bool validateBackend(std::string* error) {
+    const std::string& backend = XferBenchConfig::backend;
+    if (backend != "classic" && backend != "tent" && backend != "nixl") {
+        return fail(error, "--backend must be classic, tent, or nixl, got '" +
+                               backend + "'");
+    }
+    if (XferBenchConfig::nixl_reuse_xfer && backend != "nixl") {
+        return fail(error, "--nixl_reuse_xfer requires --backend=nixl");
+    }
+    if (backend != "nixl") return true;
+    if (XferBenchConfig::seg_type != "DRAM" ||
+        !XferBenchConfig::seg_type_mix.empty()) {
+        return fail(error, "--backend=nixl supports only --seg_type=DRAM");
+    }
+    if (XferBenchConfig::notifi) {
+        return fail(error, "--backend=nixl does not support --notifi");
+    }
+    if (!XferBenchConfig::xport_type.empty()) {
+        return fail(error,
+                    "--backend=nixl ignores --xport_type; select UCX "
+                    "transports with UCX_TLS instead");
+    }
+    if (XferBenchConfig::metadata_type != "p2p") {
+        return fail(error,
+                    "--backend=nixl exchanges metadata over TCP and "
+                    "requires --metadata_type=p2p");
+    }
+    if (XferBenchConfig::rpc_server_port < 0 ||
+        XferBenchConfig::rpc_server_port > 65535) {
+        return fail(error, "--rpc_server_port must be in [0, 65535]");
+    }
+    if (XferBenchConfig::total_buffer_size == 0) {
+        return fail(error, "--total_buffer_size must be positive");
+    }
+    if (XferBenchConfig::target_seg_name.find(',') != std::string::npos) {
+        return fail(error, "--backend=nixl supports a single target");
+    }
+    if (XferBenchConfig::nixl_reuse_xfer &&
+        XferBenchConfig::target_access != "fixed") {
+        return fail(error, "--nixl_reuse_xfer requires --target_access=fixed");
+    }
+    return true;
+}
+
 bool parseClasses(BenchConfig* config, std::string* error) {
     auto& workload_classes = config->workload_classes;
     auto& qos_classes = config->qos_classes;
@@ -462,6 +506,7 @@ bool validateConfig(BenchConfig* config, std::string* error) {
         return fail(error, "--seg_type must be DRAM or VRAM, got '" +
                                XferBenchConfig::seg_type + "'");
     }
+    if (!validateBackend(error)) return false;
     if (XferBenchConfig::use_hugepage && !validateHugepage(error)) return false;
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;

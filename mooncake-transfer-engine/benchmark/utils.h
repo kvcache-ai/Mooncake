@@ -124,6 +124,7 @@ struct XferBenchConfig {
     static size_t hugepage_size;
     static std::string hugetlbfs_path;
     static bool notifi;
+    static bool nixl_reuse_xfer;
     static std::string tent_transport_hint;
     static std::string tent_intent_type;
 

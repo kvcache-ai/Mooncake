@@ -152,7 +152,9 @@ DEFINE_string(xport_type, "",
               "Transport type: "
               "rdma|tcp|hp_tcp|shm|mnnvl|nvlink|gds|iouring|ub|sunrise_link|"
               "mpcomm|flagcx|efa|fabric");
-DEFINE_string(backend, "tent", "Transport backend: classic|tent");
+DEFINE_string(backend, "tent",
+              "Transport backend: classic|tent|nixl (nixl needs "
+              "-DENABLE_NIXL_BENCH=ON)");
 DEFINE_bool(use_hugepage, false,
             "classic DRAM: SHM allocates on hugetlbfs; RDMA allocates with "
             "MAP_HUGETLB so ibv_reg_mr does not explode NIC PTEs on 4K pages. "
@@ -172,6 +174,9 @@ DEFINE_string(tent_transport_hint, "unspec",
               "tent only: per-request transport_hint. "
               "unspec|rdma|tcp|hp_tcp|shm|nvlink|gds|io_uring|mnnvl|ascend|"
               "ub|sunrise_link|mpcomm|fabric");
+DEFINE_bool(nixl_reuse_xfer, false,
+            "nixl only: create each thread's request once and repost it, "
+            "timing only post and completion");
 DEFINE_string(tent_intent_type, "unspec",
               "tent only: intent_type attached to every benchmark request. "
               "unspec|foreground_get|background_prefetch|migration|checkpoint|"
@@ -222,6 +227,7 @@ bool XferBenchConfig::use_hugepage = false;
 size_t XferBenchConfig::hugepage_size = 0;
 std::string XferBenchConfig::hugetlbfs_path;
 bool XferBenchConfig::notifi = false;
+bool XferBenchConfig::nixl_reuse_xfer = false;
 std::string XferBenchConfig::tent_transport_hint;
 std::string XferBenchConfig::tent_intent_type;
 
@@ -324,6 +330,7 @@ void XferBenchConfig::loadFromFlags() {
     hugepage_size = parsed_hp.value_or(static_cast<size_t>(-1));
     hugetlbfs_path = FLAGS_hugetlbfs_path;
     notifi = FLAGS_notifi;
+    nixl_reuse_xfer = FLAGS_nixl_reuse_xfer;
     tent_transport_hint = FLAGS_tent_transport_hint;
     tent_intent_type = FLAGS_tent_intent_type;
 

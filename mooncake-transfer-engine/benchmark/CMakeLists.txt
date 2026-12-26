@@ -25,7 +25,16 @@ else()
   message(STATUS "Sunrise/Tang: Disabled")
 endif()
 
+option(ENABLE_NIXL_BENCH "Build the optional NIXL backend into tebench" OFF)
+set(NIXL_INSTALL_DIR
+    ""
+    CACHE PATH "NIXL installation prefix used when ENABLE_NIXL_BENCH=ON")
+
 file(GLOB TEBENCH_SOURCES CONFIGURE_DEPENDS "*.cpp")
+if(NOT ENABLE_NIXL_BENCH)
+  list(REMOVE_ITEM TEBENCH_SOURCES
+       "${CMAKE_CURRENT_SOURCE_DIR}/nixl_backend.cpp")
+endif()
 # The TENT backend is only available when USE_TENT is enabled; drop its
 # translation unit (which pulls in tent/ headers) from non-TENT builds.
 if(NOT USE_TENT)
@@ -36,6 +45,18 @@ if(NOT USE_TENT)
 endif()
 add_executable(tebench ${TEBENCH_SOURCES})
 target_link_libraries(tebench PUBLIC transfer_engine)
+if(ENABLE_NIXL_BENCH)
+  find_path(NIXL_INCLUDE_DIR nixl.h HINTS "${NIXL_INSTALL_DIR}/include"
+                                          REQUIRED)
+  find_library(NIXL_LIBRARY nixl HINTS "${NIXL_INSTALL_DIR}/lib" REQUIRED)
+  find_library(NIXL_BUILD_LIBRARY nixl_build HINTS "${NIXL_INSTALL_DIR}/lib"
+                                                   REQUIRED)
+  target_compile_definitions(tebench PRIVATE ENABLE_NIXL_BENCH)
+  target_include_directories(tebench SYSTEM PRIVATE "${NIXL_INCLUDE_DIR}")
+  target_link_libraries(tebench PRIVATE "${NIXL_LIBRARY}"
+                                        "${NIXL_BUILD_LIBRARY}")
+  message(STATUS "tebench NIXL backend: Enabled (${NIXL_LIBRARY})")
+endif()
 if(USE_TENT)
   target_compile_definitions(tebench PRIVATE USE_TENT)
   # tent_link_group's interface brings in the tent/ header search path.
@@ -68,8 +89,23 @@ set_target_properties(
   tebench
   PROPERTIES INSTALL_RPATH
              "$ORIGIN/../lib:$ORIGIN/../../mooncake-common${TANGRT_RPATH}")
+if(ENABLE_NIXL_BENCH)
+  get_filename_component(NIXL_LIBRARY_DIR "${NIXL_LIBRARY}" DIRECTORY)
+  set_property(
+    TARGET tebench
+    APPEND
+    PROPERTY INSTALL_RPATH "${NIXL_LIBRARY_DIR}")
+endif()
 
 if(BUILD_UNIT_TESTS)
+  if(NOT ENABLE_NIXL_BENCH)
+    add_test(NAME tebench_nixl_disabled COMMAND tebench --backend=nixl
+                                                --target_seg_name=127.0.0.1:1)
+    set_tests_properties(
+      tebench_nixl_disabled
+      PROPERTIES PASS_REGULAR_EXPRESSION "requires -DENABLE_NIXL_BENCH=ON"
+                 TIMEOUT 10)
+  endif()
   if(USE_TENT)
     add_executable(
       tebench_tent_config_test
