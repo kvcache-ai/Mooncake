@@ -142,6 +142,17 @@ class FileStorage {
         const std::vector<int64_t>& lengths,
         const std::vector<int64_t>& object_sizes);
 
+    [[nodiscard]] bool SupportsDirectLoad() const {
+        return storage_backend_ && storage_backend_->SupportsDirectLoad();
+    }
+
+    // Attempts a direct zero-copy read into caller-supplied host buffers,
+    // bypassing the staging arena and subsequent memcpy. Returns std::nullopt
+    // when the backend or on-disk layout cannot safely read directly into the
+    // supplied buffers (callers should fall back to BatchGetLocal).
+    std::optional<tl::expected<void, ErrorCode>> TryBatchLoadDirect(
+        std::unordered_map<std::string, Slice>& batch_object);
+
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocal(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned = true);

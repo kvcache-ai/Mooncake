@@ -2535,6 +2535,41 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
     return result;
 }
 
+std::optional<tl::expected<void, ErrorCode>> FileStorage::TryBatchLoadDirect(
+    std::unordered_map<std::string, Slice>& batch_object) {
+    if (disk_fenced_) {
+        return tl::expected<void, ErrorCode>(
+            tl::make_unexpected(ErrorCode::FILE_READ_FAIL));
+    }
+    auto start_time = std::chrono::steady_clock::now();
+    auto result = storage_backend_->TryBatchLoadDirect(batch_object);
+    if (!result.has_value()) {
+        return std::nullopt;
+    }
+    auto end_time = std::chrono::steady_clock::now();
+    auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
+                            end_time - start_time)
+                            .count();
+    if (!*result) {
+        LOG(ERROR) << "Direct batch load object failed, err_code = "
+                   << result->error();
+    } else if (ssd_metric_) {
+        int64_t total_bytes = 0;
+        for (const auto& [key, slice] : batch_object) {
+            total_bytes += static_cast<int64_t>(slice.size);
+        }
+        ssd_metric_->ssd_read_ops.inc(batch_object.size());
+        ssd_metric_->ssd_read_bytes.inc(total_bytes);
+        ssd_metric_->ssd_read_latency_us.observe(elapsed_time);
+        ssd_metric_->ssd_read_latency_summary.observe(elapsed_time);
+        ssd_metric_->ssd_total_ops.inc(batch_object.size());
+        ssd_metric_->ssd_total_bytes.inc(total_bytes);
+        ssd_metric_->ssd_total_latency_us.observe(elapsed_time);
+        ssd_metric_->ssd_total_latency_summary.observe(elapsed_time);
+    }
+    return result;
+}
+
 tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
     std::unordered_map<std::string, StorageValueSpan>& spans) {
     if (disk_fenced_) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);

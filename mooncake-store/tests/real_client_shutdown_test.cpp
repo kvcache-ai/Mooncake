@@ -382,5 +382,124 @@ TEST(RealClientLocalFastpathTest,
     master.Stop();
     std::filesystem::remove_all(dir);
 }
+
+TEST(RealClientLocalFastpathTest,
+     SameProcessDirectReadWithAlignedUringAndFallback) {
+    struct ScopedEnv {
+        std::string key;
+        std::optional<std::string> prev;
+        ScopedEnv(std::string k, const char* val) : key(std::move(k)) {
+            if (const char* cur = std::getenv(key.c_str())) prev = cur;
+            setenv(key.c_str(), val, 1);
+        }
+        ~ScopedEnv() {
+            if (prev) {
+                setenv(key.c_str(), prev->c_str(), 1);
+            } else {
+                unsetenv(key.c_str());
+            }
+        }
+    };
+    ScopedEnv bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "2");
+    ScopedEnv local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "8388608");
+    ScopedEnv use_uring("MOONCAKE_USE_URING", "true");
+    ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "aligned");
+
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_offload_on_evict(false)
+                                 .build()));
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_local_direct_" + std::to_string(getFreeTcpPort()));
+    struct Cleanup {
+        testing::InProcMaster& master;
+        std::filesystem::path dir;
+        ~Cleanup() {
+            master.Stop();
+            std::filesystem::remove_all(dir);
+        }
+    } cleanup{master, dir};
+    std::filesystem::create_directories(dir);
+
+    auto local_client = std::make_unique<RealClient>();
+    const auto addr = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(local_client->setup_real(addr, "P2PHANDSHAKE", 0, 8 * 1024 * 1024,
+                                       "tcp", "", master.master_address(),
+                                       nullptr, "", true, dir.string()),
+              0);
+    RealClientShutdownTestPeer::StopBackgroundScheduler(*local_client);
+
+    constexpr size_t kSegBytes = 16 * 1024 * 1024;
+    void* seg_raw = nullptr;
+    ASSERT_EQ(posix_memalign(&seg_raw, 4096, kSegBytes), 0);
+    std::unique_ptr<void, decltype(&std::free)> seg_buf(seg_raw, &std::free);
+    std::vector<std::string> seg_ids;
+    ASSERT_EQ(local_client->mountSegment(seg_buf.get(), kSegBytes, "tcp",
+                                         "cpu:0", seg_ids),
+              0);
+
+    constexpr size_t kValSize = 16384;
+    std::string payload_a(kValSize, 'D');
+    std::string payload_b(kValSize, 'Z');
+    ReplicateConfig cfg;
+    cfg.replica_num = 1;
+    auto put_rc = local_client->batch_put_from_multi_buffers(
+        {"local_dir_a", "local_dir_b"},
+        {{payload_a.data()}, {payload_b.data()}}, {{kValSize}, {kValSize}},
+        cfg);
+    ASSERT_EQ(put_rc.size(), 2u);
+    ASSERT_EQ(put_rc[0], 0);
+    ASSERT_EQ(put_rc[1], 0);
+
+    auto flushed =
+        RealClientShutdownTestPeer::FlushPendingOffload(*local_client);
+    ASSERT_TRUE(flushed.has_value());
+    ASSERT_EQ(*flushed, 2u);
+    ASSERT_EQ(local_client->unmountSegment(seg_ids, 0), 0);
+    RealClientShutdownTestPeer::StopOffloadRpcServer(*local_client);
+
+    // 1. 4 KiB-aligned host buffers -> direct zero-copy read fast-path.
+    void* raw_a = nullptr;
+    void* raw_b = nullptr;
+    ASSERT_EQ(posix_memalign(&raw_a, 4096, kValSize + 64), 0);
+    ASSERT_EQ(posix_memalign(&raw_b, 4096, kValSize + 64), 0);
+    std::unique_ptr<char, decltype(&std::free)> buf_a(static_cast<char*>(raw_a),
+                                                      &std::free);
+    std::unique_ptr<char, decltype(&std::free)> buf_b(static_cast<char*>(raw_b),
+                                                      &std::free);
+
+    const auto before_reads = local_client->get_offload_rpc_read_count();
+    const auto before_direct = local_client->get_local_direct_read_count();
+    auto direct_rc = local_client->batch_get_into_multi_buffers(
+        {"local_dir_a", "local_dir_b"}, {{buf_a.get()}, {buf_b.get()}},
+        {{kValSize}, {kValSize}}, true);
+    ASSERT_EQ(direct_rc.size(), 2u);
+    EXPECT_EQ(direct_rc[0], static_cast<int>(kValSize));
+    EXPECT_EQ(direct_rc[1], static_cast<int>(kValSize));
+    EXPECT_EQ(std::string_view(buf_a.get(), kValSize), payload_a);
+    EXPECT_EQ(std::string_view(buf_b.get(), kValSize), payload_b);
+    EXPECT_EQ(local_client->get_offload_rpc_read_count(), before_reads + 1);
+#ifdef USE_URING
+    EXPECT_EQ(local_client->get_local_direct_read_count(), before_direct + 1);
+#else
+    EXPECT_EQ(local_client->get_local_direct_read_count(), before_direct);
+#endif
+
+    // 2. Unaligned host buffer -> transparently falls back to staging path.
+    std::memset(buf_a.get(), 0, kValSize + 64);
+    auto fallback_rc = local_client->batch_get_into_multi_buffers(
+        {"local_dir_a"}, {{buf_a.get() + 17}}, {{kValSize}}, true);
+    ASSERT_EQ(fallback_rc.size(), 1u);
+    EXPECT_EQ(fallback_rc[0], static_cast<int>(kValSize));
+    EXPECT_EQ(std::string_view(buf_a.get() + 17, kValSize), payload_a);
+#ifdef USE_URING
+    EXPECT_EQ(local_client->get_local_direct_read_count(), before_direct + 1);
+#endif
+
+    EXPECT_EQ(local_client->tearDownAll(), 0);
+    local_client.reset();
+}
 }  // namespace
 }  // namespace mooncake
