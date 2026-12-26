@@ -5252,6 +5252,17 @@ bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
     return region.has_value() && size <= region->size - region->offset;
 }
 
+bool RealClient::can_use_direct_disk_read(const Replica::Descriptor &replica,
+                                          void *buffer) const {
+    if (!client_ || !buffer ||
+        !client_->CanReadDiskReplicaIntoHostMemory(replica)) {
+        return false;
+    }
+    auto runtime_accelerator =
+        device::GetAcceleratorRegistry().RuntimeAccelerators();
+    return !runtime_accelerator.FindDeviceForPointer(buffer);
+}
+
 bool RealClient::can_use_direct_dfs_read(
     const Replica::Descriptor &replica,
     const std::vector<void *> &buffers) const {
@@ -5345,10 +5356,13 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             return static_cast<int64_t>(total_size);
         }
 
-        if (replica.is_dfs_replica() &&
-            can_use_direct_dfs_read(
-                replica, {static_cast<char *>(buffer) + dst_offset})) {
-            // DFS into host memory: the adapter reads into the destination.
+        void *direct_dst = static_cast<char *>(buffer) + dst_offset;
+        if ((replica.is_disk_replica() &&
+             can_use_direct_disk_read(replica, direct_dst)) ||
+            (replica.is_dfs_replica() &&
+             can_use_direct_dfs_read(replica, {direct_dst}))) {
+            // Buffered DISK and supported DFS reads fill the host
+            // destination directly, without a temporary copy.
             std::vector<mooncake::Slice> slices;
             allocateSlices(slices, replica,
                            static_cast<char *>(buffer) + dst_offset);
@@ -5356,7 +5370,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                 FilterQueryResult(query_result, replica, verify_checksum);
             auto get_result = client_->Get(key, filtered_qr, slices);
             if (!get_result) {
-                LOG(ERROR) << "DFS Get failed for key: " << key
+                LOG(ERROR) << (replica.is_disk_replica() ? "DISK" : "DFS")
+                           << " Get failed for key: " << key
                            << " with error: " << toString(get_result.error());
                 return tl::unexpected(get_result.error());
             }
@@ -7433,11 +7448,12 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        if (replica.is_disk_replica() ||
+        if ((replica.is_disk_replica() &&
+             !can_use_direct_disk_read(replica, buffers[i])) ||
             (replica.is_dfs_replica() &&
              !can_use_direct_dfs_read(replica, {buffers[i]}))) {
-            // DISK replicas, and DFS replicas that cannot be read directly
-            // into the destination, use a contiguous temp buffer, then scatter.
+            // Device and O_DIRECT DISK reads, and DFS adapters that cannot
+            // read directly, use a contiguous temp buffer then scatter.
             disk_operations.emplace_back(
                 DiskKeyInfo{.key = key,
                             .original_index = i,
@@ -7448,8 +7464,8 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        // MEMORY / NOF: RDMA directly to user buffer. DFS into host memory:
-        // the fs adapter reads directly to user buffer.
+        // MEMORY/NOF transfer into the user buffer. Buffered DISK and
+        // supported DFS reads also fill host destinations directly.
         std::vector<Slice> key_slices;
         allocateSlices(key_slices, replica, buffers[i]);
         valid_operations.push_back(

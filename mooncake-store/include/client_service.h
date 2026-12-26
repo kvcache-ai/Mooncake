@@ -1007,6 +1007,11 @@ class Client {
     bool CanReadDfsReplicaIntoHostMemory(
         const Replica::Descriptor& replica) const;
 
+    // DISK files can read into a caller's host buffer when the local
+    // storage backend uses buffered POSIX I/O rather than O_DIRECT.
+    bool CanReadDiskReplicaIntoHostMemory(
+        const Replica::Descriptor& replica) const;
+
     /**
      * @brief Check if local hot cache is enabled
      * @return true if hot cache is enabled, false otherwise
