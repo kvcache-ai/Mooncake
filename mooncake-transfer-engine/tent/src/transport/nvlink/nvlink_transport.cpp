@@ -267,35 +267,108 @@ Status restoreCudaDeviceForLocation(const LocationParser& location,
     return Status::OK();
 }
 
-/// Thread-local cache of one caller-sync event per device. Events are
-/// created lazily and released at thread exit; the destructor restores the
-/// device around each destroy because event teardown must run on the
-/// event's device on some CUDA-compatible runtimes.
+struct CallerSyncEventEntry {
+    cudaEvent_t event = nullptr;
+    CUcontext context = nullptr;
+    unsigned long long context_id = 0;
+};
+
+void readCurrentCudaContext(CUcontext& ctx, unsigned long long& ctx_id) {
+    ctx = nullptr;
+    ctx_id = 0;
+#if CUDA_VERSION >= 12000
+    if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&ctx) != CUDA_SUCCESS) {
+        ctx = nullptr;
+        return;
+    }
+    if (ctx && MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(ctx, &ctx_id) != CUDA_SUCCESS) {
+        ctx = nullptr;
+        ctx_id = 0;
+    }
+#endif
+}
+
+bool isCudaContextAlive(CUcontext ctx, unsigned long long ctx_id) {
+    if (!ctx) return false;
+#if CUDA_VERSION >= 12000
+    unsigned long long current_id = 0;
+    return MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(ctx, &current_id) == CUDA_SUCCESS &&
+           current_id == ctx_id;
+#else
+    (void)ctx_id;
+    return false;
+#endif
+}
+
+/// Thread-local cache of one caller-sync event per device, validated against
+/// the active CUDA context so custom contexts never reuse an event owned by a
+/// different or destroyed context.
 class CallerSyncEventPool {
    public:
-    cudaEvent_t getOrCreate(int device_id) {
+    cudaEvent_t acquire(int device_id, CUcontext ctx, unsigned long long ctx_id,
+                        bool& transient) {
+        transient = false;
         auto it = events_.find(device_id);
-        if (it != events_.end()) return it->second;
+        if (it != events_.end()) {
+            if (ctx && it->second.context == ctx &&
+                it->second.context_id == ctx_id) {
+                return it->second.event;
+            }
+            if (isCudaContextAlive(it->second.context, it->second.context_id)) {
+                cudaEvent_t event = nullptr;
+                if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) !=
+                    cudaSuccess) {
+                    return nullptr;
+                }
+                transient = true;
+                return event;
+            }
+            events_.erase(it);
+        }
         cudaEvent_t event = nullptr;
         if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) !=
             cudaSuccess) {
             return nullptr;
         }
-        events_[device_id] = event;
+        if (!ctx) readCurrentCudaContext(ctx, ctx_id);
+        if (!ctx) {
+            transient = true;
+            return event;
+        }
+        events_[device_id] = CallerSyncEventEntry{event, ctx, ctx_id};
         return event;
     }
     ~CallerSyncEventPool() {
-        int saved_device = 0;
-        cudaGetDevice(&saved_device);
-        for (auto& entry : events_) {
-            cudaSetDevice(entry.first);
-            if (entry.second) cudaEventDestroy(entry.second);
+        if (events_.empty()) return;
+        int saved_device = -1;
+        const bool have_device = cudaGetDevice(&saved_device) == cudaSuccess;
+        CUcontext saved_ctx = nullptr;
+        if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_ctx) != CUDA_SUCCESS) {
+            saved_ctx = nullptr;
         }
-        cudaSetDevice(saved_device);
+        for (auto& [device_id, entry] : events_) {
+            if (!entry.event) continue;
+            if (entry.context) {
+                if (!isCudaContextAlive(entry.context, entry.context_id)) {
+                    continue;
+                }
+                if (MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(entry.context) ==
+                    CUDA_SUCCESS) {
+                    (void)cudaEventDestroy(entry.event);
+                }
+            } else if (cudaSetDevice(device_id) == cudaSuccess) {
+                (void)cudaEventDestroy(entry.event);
+            }
+        }
+        if (saved_ctx) {
+            (void)MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_ctx);
+        } else if (have_device) {
+            (void)cudaSetDevice(saved_device);
+        }
     }
 
    private:
-    std::unordered_map<int, cudaEvent_t> events_;
+    std::unordered_map<int, CallerSyncEventEntry> events_;
 };
 
 thread_local CallerSyncEventPool tl_caller_sync_events;
@@ -310,17 +383,69 @@ thread_local CallerSyncEventPool tl_caller_sync_events;
 Status syncWithCallerStream() {
     int device_id = 0;
     CHECK_CUDA(cudaGetDevice(&device_id));
-    cudaEvent_t event = tl_caller_sync_events.getOrCreate(device_id);
+    CUcontext ctx = nullptr;
+    unsigned long long ctx_id = 0;
+    readCurrentCudaContext(ctx, ctx_id);
+    bool transient = false;
+    cudaEvent_t event =
+        tl_caller_sync_events.acquire(device_id, ctx, ctx_id, transient);
     if (!event) {
         return Status::InternalError(
             "unable to create caller-sync event" LOC_MARK);
     }
-    CHECK_CUDA(cudaEventRecord(event, cudaStreamPerThread));
-    CHECK_CUDA(cudaEventSynchronize(event));
+    auto sync_err = cudaEventRecord(event, cudaStreamPerThread);
+    if (sync_err == cudaSuccess) {
+        sync_err = cudaEventSynchronize(event);
+    }
+    if (transient) (void)cudaEventDestroy(event);
+    CHECK_CUDA(sync_err);
     return Status::OK();
 }
 
+// Save and restore the caller's exact CUDA context when switching devices:
+// cudaSetDevice() alone would replace an application-created context with the
+// primary context.
+class NvlinkDeviceGuard {
+   public:
+    explicit NvlinkDeviceGuard(int device) {
+        error_ = cudaGetDevice(&saved_);
+        if (error_ != cudaSuccess || device < 0 || saved_ == device) return;
+        if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_context_) !=
+            CUDA_SUCCESS)
+            saved_context_ = nullptr;
+        error_ = cudaSetDevice(device);
+        restore_ = error_ == cudaSuccess;
+    }
+    ~NvlinkDeviceGuard() {
+        if (!restore_) return;
+        if (saved_context_) {
+            auto result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_context_);
+            if (result == CUDA_SUCCESS) return;
+            LOG(WARNING) << "NVLinkTransport: unable to restore caller CUDA "
+                            "context, cuResult "
+                         << result;
+        }
+        (void)cudaSetDevice(saved_);
+    }
+    cudaError_t error() const { return error_; }
+
+   private:
+    int saved_{-1};
+    CUcontext saved_context_{nullptr};
+    bool restore_{false};
+    cudaError_t error_{cudaSuccess};
+};
+
 }  // namespace
+
+NVLinkSubBatch::~NVLinkSubBatch() {
+    if (completions.empty()) return;
+    NvlinkDeviceGuard guard(stream_device_id);
+    if (guard.error() != cudaSuccess) return;
+    for (const auto& completion : completions) {
+        if (completion.event) (void)cudaEventDestroy(completion.event);
+    }
+}
 
 NVLinkTransport::NVLinkTransport() : installed_(false) {}
 
@@ -420,33 +545,13 @@ Status NVLinkTransport::freeSubBatch(SubBatchRef& batch) {
     // stream is known to be drained; otherwise callers may reuse its buffers
     // while the GPU is still accessing them.
     if (shm_batch->async_stream.get() != nullptr) {
-        int saved_device = -1;
-        auto select_err = cudaGetDevice(&saved_device);
-        if (select_err != cudaSuccess) {
+        NvlinkDeviceGuard guard(shm_batch->stream_device_id);
+        if (guard.error() != cudaSuccess) {
             return Status::InternalError(
-                "unable to read CUDA device before NVLink cleanup" LOC_MARK);
+                "unable to select NVLink stream device for cleanup" LOC_MARK);
         }
-        if (shm_batch->stream_device_id >= 0 &&
-            saved_device != shm_batch->stream_device_id) {
-            select_err = cudaSetDevice(shm_batch->stream_device_id);
-            if (select_err != cudaSuccess) {
-                return Status::InternalError(
-                    "unable to select NVLink stream device for "
-                    "cleanup" LOC_MARK);
-            }
-        }
-        const auto sync_err =
-            cudaStreamSynchronize(shm_batch->async_stream.get());
-        if (saved_device != shm_batch->stream_device_id &&
-            shm_batch->stream_device_id >= 0) {
-            const auto restore_err = cudaSetDevice(saved_device);
-            if (restore_err != cudaSuccess) {
-                return Status::InternalError(
-                    "unable to restore CUDA device after NVLink "
-                    "cleanup" LOC_MARK);
-            }
-        }
-        if (sync_err != cudaSuccess) {
+        if (cudaStreamSynchronize(shm_batch->async_stream.get()) !=
+            cudaSuccess) {
             return Status::InternalError(
                 "NVLink stream drain failed; retaining sub-batch" LOC_MARK);
         }
@@ -465,6 +570,8 @@ Status NVLinkTransport::submitTransferTasks(
     if (!shm_batch)
         return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
 
+    if (request_list.empty()) return Status::OK();
+
     if (request_list.size() + shm_batch->task_list.size() > shm_batch->max_size)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
 
@@ -482,6 +589,9 @@ Status NVLinkTransport::submitTransferTasks(
         return Status::InternalError("Local segment not found" LOC_MARK);
 
     // Determine device for this batch and validate all requests
+    if (shm_batch->task_list.capacity() < shm_batch->max_size) {
+        shm_batch->task_list.reserve(shm_batch->max_size);
+    }
     int batch_device_id = -1;
     std::vector<NVLinkTask*> new_tasks;
     // No I/O is started until startTransfer() below, so a synchronous
@@ -504,9 +614,19 @@ Status NVLinkTransport::submitTransferTasks(
                 "buffer" LOC_MARK);
         }
 
-        // Parse device ID from buffer location (e.g., "cuda:0" -> 0, "cpu" ->
-        // -1)
-        int device_id = LocationParser(buf->location).index();
+        // Only CUDA locations carry a GPU ordinal; CPU locations such as
+        // "cpu:1" carry a NUMA node index, not a CUDA device ID.
+        LocationParser location(buf->location);
+        int device_id = location.type() == "cuda" ? location.index() : -1;
+        if (device_id < 0 && request.target_id == LOCAL_SEGMENT_ID) {
+            if (BufferDesc* target_buf = local_segment->findBuffer(
+                    request.target_offset, request.length)) {
+                LocationParser target_loc(target_buf->location);
+                if (target_loc.type() == "cuda") {
+                    device_id = target_loc.index();
+                }
+            }
+        }
 
         // Capture the first GPU device encountered for stream creation.
         // Mixed-GPU batches use the first GPU's stream and rely on CUDA P2P
@@ -546,18 +666,33 @@ Status NVLinkTransport::submitTransferTasks(
         int stream_device = batch_device_id;
         if (stream_device < 0) {
             // CPU-only batch: use current CUDA device
-            cudaGetDevice(&stream_device);
+            auto dev_err = cudaGetDevice(&stream_device);
+            if (dev_err != cudaSuccess) {
+                rollback_tasks();
+                return Status::InternalError(
+                    std::string("cudaGetDevice failed: ") +
+                    cudaGetErrorString(dev_err) + LOC_MARK);
+            }
         }
-        auto status =
-            platform_->getStreamFromPool(shm_batch->sync_stream, stream_device);
+        NvlinkDeviceGuard guard(stream_device);
+        if (guard.error() != cudaSuccess) {
+            rollback_tasks();
+            return Status::InternalError(std::string("cudaSetDevice failed: ") +
+                                         cudaGetErrorString(guard.error()) +
+                                         LOC_MARK);
+        }
+        CUDAStreamHandle sync_stream;
+        CUDAStreamHandle async_stream;
+        auto status = platform_->getStreamFromPool(sync_stream, stream_device);
         if (status.ok()) {
-            status = platform_->getStreamFromPool(shm_batch->async_stream,
-                                                  stream_device);
+            status = platform_->getStreamFromPool(async_stream, stream_device);
         }
         if (!status.ok()) {
             rollback_tasks();
             return status;
         }
+        shm_batch->sync_stream = std::move(sync_stream);
+        shm_batch->async_stream = std::move(async_stream);
         shm_batch->stream_device_id = stream_device;
     }
 
@@ -568,6 +703,16 @@ Status NVLinkTransport::submitTransferTasks(
 void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                                     NVLinkSubBatch* batch) {
     if (tasks.empty()) return;
+
+    NvlinkDeviceGuard guard(batch->stream_device_id);
+    if (guard.error() != cudaSuccess) {
+        (void)cudaGetLastError();
+        LOG(ERROR) << "NVLinkTransport: failed to select CUDA device "
+                   << batch->stream_device_id << ": "
+                   << cudaGetErrorString(guard.error());
+        for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
+        return;
+    }
 
     // Use the batch's nonblocking stream for a single small copy. The legacy
     // default stream would also wait for unrelated work on blocking streams.
@@ -583,36 +728,17 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
             src = task->request.source;
             dst = (void*)task->target_addr;
         }
-        // Match the async path's device discipline (fix for #2722): run the
-        // copy on the stream's device, then restore the caller's device.
-        int saved_device = -1;
-        if (batch->stream_device_id >= 0) {
-            auto dev_err = cudaGetDevice(&saved_device);
-            if (dev_err == cudaSuccess &&
-                saved_device != batch->stream_device_id) {
-                dev_err = cudaSetDevice(batch->stream_device_id);
-            }
-            if (dev_err != cudaSuccess) {
-                LOG(ERROR) << "NVLinkTransport: cudaGetDevice/cudaSetDevice "
-                              "failed for sync copy: "
-                           << cudaGetErrorString(dev_err);
-                task->status_word = TransferStatusEnum::FAILED;
-                return;
-            }
-        }
         const auto stream = batch->sync_stream.get();
         auto err = cudaMemcpyAsync(dst, src, task->request.length,
                                    cudaMemcpyDefault, stream);
         if (err == cudaSuccess) {
             err = cudaStreamSynchronize(stream);
         }
-        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
-            cudaSetDevice(saved_device);
-        }
         if (err == cudaSuccess) {
             task->transferred_bytes = task->request.length;
             task->status_word = TransferStatusEnum::COMPLETED;
         } else {
+            (void)cudaGetLastError();
             LOG(ERROR) << "NVLinkTransport: small copy or stream wait failed: "
                        << cudaGetErrorString(err);
             task->status_word = TransferStatusEnum::FAILED;
@@ -620,9 +746,24 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
         return;
     }
 
+    batch->completions.reserve(batch->completions.size() + 1);
+    cudaEvent_t event = nullptr;
+    auto err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        LOG(ERROR) << "NVLinkTransport: cudaEventCreateWithFlags failed: "
+                   << cudaGetErrorString(err);
+        for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
+        return;
+    }
+
+    cudaStream_t stream = batch->async_stream.get();
     std::vector<void*> srcs;
     std::vector<void*> dsts;
     std::vector<size_t> sizes;
+    srcs.reserve(tasks.size());
+    dsts.reserve(tasks.size());
+    sizes.reserve(tasks.size());
     for (auto* task : tasks) {
         void *src = nullptr, *dst = nullptr;
         if (task->request.opcode == Request::READ) {
@@ -637,8 +778,6 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
         sizes.push_back(task->request.length);
     }
 
-    cudaError_t err;
-
 #if CUDART_VERSION >= 13000
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
@@ -646,7 +785,7 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
     err = cudaMemcpyBatchAsync(const_cast<const void**>(dsts.data()),
                                const_cast<const void**>(srcs.data()),
                                sizes.data(), srcs.size(), &attr, &attrs_idx, 1,
-                               batch->async_stream.get());
+                               stream);
 #elif CUDART_VERSION >= 12080
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
@@ -654,7 +793,7 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
     size_t fail_idx = tasks.size();
     err = cudaMemcpyBatchAsyncCompat(dsts.data(), srcs.data(), sizes.data(),
                                      srcs.size(), &attr, &attrs_idx, 1,
-                                     &fail_idx, batch->async_stream.get());
+                                     &fail_idx, stream);
     if (err != cudaSuccess && err != cudaErrorCallRequiresNewerDriver &&
         fail_idx < tasks.size()) {
         LOG(ERROR) << "NVLinkTransport::startTransfer internal error: "
@@ -662,104 +801,82 @@ void NVLinkTransport::startTransfer(std::vector<NVLinkTask*>& tasks,
                    << " (src=" << srcs[fail_idx] << ", dst=" << dsts[fail_idx]
                    << ", size=" << sizes[fail_idx]
                    << "): " << cudaGetErrorString(err);
-        tasks[fail_idx]->status_word = TransferStatusEnum::FAILED;
     }
 #else
     err = cudaErrorCallRequiresNewerDriver;
 #endif
 
     if (err == cudaErrorCallRequiresNewerDriver) {
-        cudaGetLastError();
+        (void)cudaGetLastError();
         err = cudaSuccess;
         for (size_t i = 0; i < tasks.size(); ++i) {
-            auto single_err =
-                cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault,
-                                batch->async_stream.get());
-            if (single_err != cudaSuccess) {
-                tasks[i]->status_word = TransferStatusEnum::FAILED;
-                err = single_err;
-            }
+            err = cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault,
+                                  stream);
+            if (err != cudaSuccess) break;
         }
     }
 
+    if (err == cudaSuccess) {
+        err = cudaEventRecord(event, stream);
+    }
     if (err != cudaSuccess) {
-        for (auto* task : tasks) {
-            if (task->status_word == TransferStatusEnum::PENDING)
-                task->status_word = TransferStatusEnum::FAILED;
-        }
-    }
-
-    // Save and set device to match the stream's device to ensure event
-    // creation and recording happen on the correct device (fix for #2722).
-    int saved_device = -1;
-    if (batch->stream_device_id >= 0) {
-        auto err = cudaGetDevice(&saved_device);
-        if (err != cudaSuccess) {
-            LOG(ERROR) << "NVLinkTransport: cudaGetDevice failed: "
-                       << cudaGetErrorString(err);
-            for (auto* task : tasks)
-                task->status_word = TransferStatusEnum::FAILED;
-            return;
-        }
-        if (saved_device != batch->stream_device_id) {
-            err = cudaSetDevice(batch->stream_device_id);
-            if (err != cudaSuccess) {
-                LOG(ERROR) << "NVLinkTransport: cudaSetDevice failed: "
-                           << cudaGetErrorString(err);
-                for (auto* task : tasks)
-                    task->status_word = TransferStatusEnum::FAILED;
-                return;
-            }
-        }
-    }
-
-    cudaEvent_t event;
-    auto event_err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
-    if (event_err != cudaSuccess) {
-        LOG(ERROR) << "NVLinkTransport: cudaEventCreateWithFlags failed: "
-                   << cudaGetErrorString(event_err);
-        // Restore device before returning
-        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
-            cudaSetDevice(saved_device);
-        }
-        for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
-        return;
-    }
-    auto record_err = cudaEventRecord(event, batch->async_stream.get());
-    if (record_err != cudaSuccess) {
-        LOG(ERROR) << "NVLinkTransport: cudaEventRecord failed: "
-                   << cudaGetErrorString(record_err);
-        cudaEventDestroy(event);
-        // Restore device before returning
-        if (saved_device >= 0 && saved_device != batch->stream_device_id) {
-            cudaSetDevice(saved_device);
-        }
+        // Batch memcpy or fallback may have accepted earlier copies. Drain the
+        // stream before publishing FAILED so callers/failover cannot reuse the
+        // transfer buffers while CUDA is still accessing them (issue #5324).
+        const auto drain = cudaStreamSynchronize(stream);
+        (void)cudaGetLastError();
+        LOG(ERROR) << "NVLinkTransport: copy/completion failed: "
+                   << cudaGetErrorString(err)
+                   << "; drain: " << cudaGetErrorString(drain)
+                   << " (tasks=" << tasks.size()
+                   << ", device=" << batch->stream_device_id << ")";
+        (void)cudaEventDestroy(event);
         for (auto* task : tasks) task->status_word = TransferStatusEnum::FAILED;
         return;
     }
 
-    // Restore original device
-    if (saved_device >= 0 && saved_device != batch->stream_device_id) {
-        cudaSetDevice(saved_device);
-    }
-
-    batch->completion_events.push_back(event);
-    for (auto* task : tasks) task->completion_event = event;
+    const size_t completion_idx = batch->completions.size();
+    batch->completions.push_back(NVLinkCompletion{event, cudaErrorNotReady});
+    for (auto* task : tasks) task->completion_index = completion_idx;
 }
 
 Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
                                           TransferStatus& status) {
     auto shm_batch = dynamic_cast<NVLinkSubBatch*>(batch);
+    if (!shm_batch)
+        return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
     if (task_id < 0 || task_id >= (int)shm_batch->task_list.size()) {
         return Status::InvalidArgument("Invalid task id" LOC_MARK);
     }
     auto& task = shm_batch->task_list[task_id];
     if (task.status_word == TransferStatusEnum::PENDING) {
-        auto err = cudaEventQuery(task.completion_event);
-        if (err == cudaSuccess) {
+        auto& completion = shm_batch->completions[task.completion_index];
+        if (completion.result == cudaErrorNotReady) {
+            NvlinkDeviceGuard guard(shm_batch->stream_device_id);
+            if (guard.error() != cudaSuccess) {
+                return Status::InternalError(
+                    std::string(
+                        "NVLinkTransport: failed to select CUDA device: ") +
+                    cudaGetErrorString(guard.error()) + LOC_MARK);
+            }
+            const auto query_err = cudaEventQuery(completion.event);
+            if (query_err != cudaSuccess && query_err != cudaErrorNotReady) {
+                const auto drain =
+                    shm_batch->async_stream.get() != nullptr
+                        ? cudaStreamSynchronize(shm_batch->async_stream.get())
+                        : cudaSuccess;
+                (void)cudaGetLastError();
+                LOG(ERROR) << "NVLinkTransport: completion query failed: "
+                           << cudaGetErrorString(query_err)
+                           << "; drain: " << cudaGetErrorString(drain)
+                           << " (device=" << shm_batch->stream_device_id << ")";
+            }
+            completion.result = query_err;
+        }
+        if (completion.result == cudaSuccess) {
             task.transferred_bytes = task.request.length;
             task.status_word = TransferStatusEnum::COMPLETED;
-        } else if (err != cudaErrorNotReady) {
+        } else if (completion.result != cudaErrorNotReady) {
             task.status_word = TransferStatusEnum::FAILED;
         }
     }
@@ -1140,15 +1257,11 @@ Status NVLinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                     entry.cuda_id = src_device;
                     entry.length = ipc.alloc_size;
                     entry.handle = ipc.handle;
-                    int saved = -1;
-                    CHECK_CUDA(cudaGetDevice(&saved));
-                    if (saved != src_device)
-                        CHECK_CUDA(cudaSetDevice(src_device));
-                    auto result =
+                    NvlinkDeviceGuard guard(src_device);
+                    CHECK_CUDA(guard.error());
+                    CHECK_CUDA(
                         cudaIpcOpenMemHandle(&entry.shm_addr, ipc.handle,
-                                             cudaIpcMemLazyEnablePeerAccess);
-                    if (saved != src_device) cudaSetDevice(saved);
-                    CHECK_CUDA(result);
+                                             cudaIpcMemLazyEnablePeerAccess));
                 }
                 bases[ipc.base_ptr][src_device] = entry;
             }

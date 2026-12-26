@@ -233,6 +233,20 @@ CUresult CUDAAPI __wrap_cuMemGetAddressRange_v2(CUdeviceptr* pbase,
     return CUDA_ERROR_INVALID_VALUE;
 }
 
+CUresult CUDAAPI __wrap_cuCtxGetCurrent(CUcontext* ctx) {
+    if (ctx) *ctx = nullptr;
+    return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI __wrap_cuCtxSetCurrent(CUcontext) { return CUDA_SUCCESS; }
+
+#if CUDA_VERSION >= 12000
+CUresult CUDAAPI __wrap_cuCtxGetId(CUcontext, unsigned long long* id) {
+    if (id) *id = 0;
+    return CUDA_SUCCESS;
+}
+#endif
+
 void* __real_dlopen(const char* filename, int flags);
 void* __real_dlsym(void* handle, const char* name);
 
@@ -244,6 +258,14 @@ void* __wrap_dlopen(const char* filename, int flags) {
 
 void* __wrap_dlsym(void* handle, const char* name) {
     if (handle != &cuda_driver_handle) return __real_dlsym(handle, name);
+    if (std::strcmp(name, "cuCtxGetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxGetCurrent);
+    if (std::strcmp(name, "cuCtxSetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxSetCurrent);
+#if CUDA_VERSION >= 12000
+    if (std::strcmp(name, "cuCtxGetId") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxGetId);
+#endif
     if (std::strcmp(name, "cuMemRetainAllocationHandle") == 0)
         return reinterpret_cast<void*>(&__wrap_cuMemRetainAllocationHandle);
     if (std::strcmp(name, "cuMemRelease") == 0)
