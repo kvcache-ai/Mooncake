@@ -521,19 +521,6 @@ void printDeadlineGroupStats(const char* group, size_t block_size,
               << throughput_gbs << " GB/s" << std::endl;
 }
 
-std::vector<std::string> splitCommaSeparated(const std::string& value) {
-    std::vector<std::string> result;
-    std::stringstream ss(value);
-    std::string token;
-    while (std::getline(ss, token, ',')) {
-        const size_t begin = token.find_first_not_of(" \t\r\n");
-        if (begin == std::string::npos) continue;
-        const size_t end = token.find_last_not_of(" \t\r\n");
-        result.push_back(token.substr(begin, end - begin + 1));
-    }
-    return result;
-}
-
 uint8_t stableDataSeed(uint64_t target_addr) {
     uint64_t value = target_addr;
     value ^= value >> 33;

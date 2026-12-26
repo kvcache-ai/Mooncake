@@ -276,6 +276,12 @@ if(BUILD_UNIT_TESTS)
                              PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME tebench_split_output_test COMMAND tebench_split_output_test)
 
+  add_executable(tebench_comma_list_test tests/comma_list_test.cpp)
+  target_link_libraries(tebench_comma_list_test PRIVATE gtest_main)
+  target_include_directories(tebench_comma_list_test
+                             PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME tebench_comma_list_test COMMAND tebench_comma_list_test)
+
   add_executable(
     tebench_bench_config_test tests/bench_config_test.cpp bench_config.cpp
                               workload_config.cpp utils.cpp)
