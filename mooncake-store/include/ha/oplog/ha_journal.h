@@ -31,6 +31,7 @@ struct HaJournalConfig {
     bool multi_tenant{false};
     std::string cluster_id;
     uint32_t max_entries_per_batch{1024};
+    uint32_t max_batch_record_bytes{1024 * 1024};
     ViewVersionId view_version{0};
     std::string ha_backend_type;
     std::string ha_backend_connstring;
@@ -112,7 +113,8 @@ class HaJournal {
     // waiters and draining in-flight durable callbacks.
     void Stop();
 
-    tl::expected<Reservation, ErrorCode> Reserve(size_t count = 1);
+    tl::expected<Reservation, ErrorCode> Reserve(size_t count = 1,
+                                                 bool allow_oversize = false);
     tl::expected<uint64_t, ErrorCode> Append(
         OpLogEntry entry, DurableCallback on_durable = nullptr);
 

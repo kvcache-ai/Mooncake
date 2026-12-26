@@ -482,6 +482,12 @@ DEFINE_int32(oplog_poll_interval_ms, 1000,
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
+DEFINE_uint32(oplog_repair_max_batch_record_bytes,
+              mooncake::DEFAULT_OPLOG_REPAIR_MAX_BATCH_RECORD_BYTES,
+              "Maximum encoded bytes in a standby restore repair OpLog "
+              "record (must be positive). When raising it, check "
+              "--etcd_max_send_message_bytes and the etcd server's "
+              "--max-request-bytes, or Redis's request limits.");
 DEFINE_uint32(oplog_standby_max_batches_per_poll,
               mooncake::kDefaultOpLogStandbyMaxBatchesPerPoll,
               "Maximum number of durable batch records fetched per standby "
@@ -834,6 +840,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_repair_max_batch_record_bytes",
+                             &master_config.oplog_repair_max_batch_record_bytes,
+                             FLAGS_oplog_repair_max_batch_record_bytes);
     default_config.GetUInt32("oplog_standby_max_batches_per_poll",
                              &master_config.oplog_standby_max_batches_per_poll,
                              FLAGS_oplog_standby_max_batches_per_poll);
@@ -1416,6 +1425,16 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
     }
+    if ((google::GetCommandLineFlagInfo("oplog_repair_max_batch_record_bytes",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_repair_max_batch_record_bytes =
+            FLAGS_oplog_repair_max_batch_record_bytes;
+    }
+    if (master_config.oplog_repair_max_batch_record_bytes == 0) {
+        LOG(FATAL) << "oplog_repair_max_batch_record_bytes must be positive";
+    }
     if ((google::GetCommandLineFlagInfo("oplog_standby_max_batches_per_poll",
                                         &info) &&
          !info.is_default) ||
@@ -1880,6 +1899,8 @@ int main(int argc, char* argv[]) {
         << ", etcd_endpoints=" << master_config.etcd_endpoints
         << ", etcd_max_send_message_bytes="
         << master_config.etcd_max_send_message_bytes
+        << ", oplog_repair_max_batch_record_bytes="
+        << master_config.oplog_repair_max_batch_record_bytes
         << ", client_active_ttl_sec=" << master_config.client_active_ttl_sec
         << ", client_suspicion_ttl_sec="
         << master_config.client_suspicion_ttl_sec

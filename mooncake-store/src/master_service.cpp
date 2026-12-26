@@ -795,6 +795,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
           .multi_tenant = config.enable_multi_tenants,
           .cluster_id = config.cluster_id,
           .max_entries_per_batch = config.oplog_batch_max_entries,
+          .max_batch_record_bytes = config.oplog_repair_max_batch_record_bytes,
           .view_version = config.view_version,
           .ha_backend_type = config.ha_backend_type,
           .ha_backend_connstring = config.ha_backend_connstring,
@@ -4624,30 +4625,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
 
         const size_t total = repair_entries.size();
-        struct RepairWaitState {
-            std::mutex mutex;
-            std::condition_variable cv;
-            size_t remaining{0};
-            bool failed{false};
-            ErrorCode error{ErrorCode::OK};
-        };
-        auto wait_state = std::make_shared<RepairWaitState>();
-        wait_state->remaining = total;
-        auto on_durable = [wait_state](const OpLogEntry&) {
-            std::lock_guard lock(wait_state->mutex);
-            if (wait_state->remaining > 0 && --wait_state->remaining == 0) {
-                wait_state->cv.notify_all();
-            }
-        };
-
         ErrorCode repair_err = ErrorCode::OK;
         uint64_t last_seq = 0;
-        auto reservation = ha_journal_.Reserve(total);
+        // The repair set is one indivisible group and may exceed the writer's
+        // admission target. CommitBatch rejects an over-limit record before it
+        // is queued; AwaitDurable reports a terminal writer instead of waiting
+        // for callbacks that never run.
+        auto reservation = ha_journal_.Reserve(total, /*allow_oversize=*/true);
         if (!reservation) {
             repair_err = reservation.error();
         } else {
-            auto committed = reservation->Commit(std::move(repair_entries),
-                                                 std::move(on_durable));
+            auto committed =
+                reservation->Commit(std::move(repair_entries), nullptr);
             if (!committed) {
                 repair_err = committed.error();
             } else {
@@ -4655,37 +4644,35 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             }
         }
         if (repair_err == ErrorCode::OK) {
-            // Unblock immediately if Stop() or a terminal writer error prevents
-            // durability from ever completing.
-            [[maybe_unused]] auto failure_watch =
+            auto durable_done = std::make_shared<std::promise<ErrorCode>>();
+            std::future<ErrorCode> durable_future = durable_done->get_future();
+            [[maybe_unused]] auto durable_notification =
                 ha_journal_.AwaitDurable(last_seq).thenValue(
-                    [wait_state](ErrorCode err) {
-                        if (err != ErrorCode::OK) {
-                            std::lock_guard lock(wait_state->mutex);
-                            wait_state->failed = true;
-                            wait_state->error = err;
-                            wait_state->cv.notify_all();
-                        }
+                    [durable_done](ErrorCode error) {
+                        durable_done->set_value(error);
                     });
-            std::unique_lock lock(wait_state->mutex);
-            const auto done = [&wait_state] {
-                return wait_state->remaining == 0 || wait_state->failed;
-            };
+            // 0 means no cap: a slow backend should not turn a recoverable
+            // delay into a promotion failure. A positive timeout still
+            // fail-closes, and a later durable completion is left in the
+            // log for the retry to observe rather than rolling it back
+            // locally.
+            std::future_status durable_status = std::future_status::ready;
             if (restore_repair_durable_timeout_ms_ == 0) {
-                wait_state->cv.wait(lock, done);
-            } else if (!wait_state->cv.wait_for(
-                           lock,
-                           std::chrono::milliseconds(
-                               restore_repair_durable_timeout_ms_),
-                           done)) {
+                durable_future.wait();
+            } else {
+                durable_status =
+                    durable_future.wait_for(std::chrono::milliseconds(
+                        restore_repair_durable_timeout_ms_));
+            }
+            if (durable_status != std::future_status::ready) {
                 LOG(ERROR) << "RestoreFromStandbySnapshot: repair batch not "
                               "durable within "
                            << restore_repair_durable_timeout_ms_
                            << "ms, failing the restore";
                 repair_err = ErrorCode::INTERNAL_ERROR;
-            }
-            if (repair_err == ErrorCode::OK && wait_state->failed) {
-                repair_err = wait_state->error;
+            } else if (ErrorCode durable_error = durable_future.get();
+                       durable_error != ErrorCode::OK) {
+                repair_err = durable_error;
             }
         }
         if (repair_err != ErrorCode::OK) {
