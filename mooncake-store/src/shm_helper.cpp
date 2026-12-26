@@ -124,19 +124,12 @@ bool ShmHelper::cleanup() {
         if (shm->base_addr) {
 #ifdef USE_NOF
             if (shm->spdk_registered) {
-                if (!nof_initiator_ || nof_initiator_->UnregisterMemory(
-                                           shm->base_addr) != ErrorCode::OK) {
-                    // The NoF translation table still holds this range: do NOT
-                    // munmap or clear spdk_registered, or a later mmap could
-                    // reuse the VA and NoF would silently DMA to the wrong
-                    // memory. Retain the mapping (released by the OS at process
-                    // exit; cleanup() only runs from explicit callers).
-                    LOG(ERROR) << "Failed to unregister shared memory from the "
-                                  "NoF initiator during cleanup; retaining "
-                                  "mapping (never munmap): "
-                               << shm->base_addr;
-                    ret = false;
-                    continue;
+                if (nof_initiator_ &&
+                    nof_initiator_->UnregisterMemory(shm->base_addr) !=
+                        ErrorCode::OK) {
+                    LOG(WARNING) << "Failed to unregister shared memory from "
+                                    "the NoF initiator during cleanup: "
+                                 << shm->base_addr;
                 }
                 shm->spdk_registered = false;
             }
@@ -257,40 +250,19 @@ void* ShmHelper::allocate(size_t size) {
     // transfers can DMA to/from this buffer directly (RDMA translation table).
     // Registration failure is non-fatal: the buffer stays usable for all
     // non-NoF paths. Enabled only with MC_STORE_REGISTER_SPDK=1 (read once at
-    // construction).
+    // construction). The initiator now does a single spdk_mem_register() for
+    // the whole range (matching the baseline SpdkWrapper), so the caller must
+    // pass a 2MB-aligned addr and size — guaranteed by the hugepage forcing
+    // in the constructor.
     if (register_spdk_ && nof_initiator_) {
-        if (!NofRangeIsRegistrable(base_addr, size)) {
-            // The hugepage forcing in the constructor makes this unreachable
-            // today (hugetlb mmap returns a hugepage-aligned base and size is
-            // aligned to the hugepage size). A range rejected here is never
-            // touched by RegisterMemory, so the munmap in free()/cleanup()
-            // stays safe without a pairing unregister.
-            LOG(WARNING) << "Shared memory is not 2MB-aligned; not registering "
-                            "for NoF zero-copy transfers: addr="
-                         << base_addr << ", size=" << size;
+        if (nof_initiator_->RegisterMemory(base_addr, size) == ErrorCode::OK) {
+            shm->spdk_registered = true;
         } else {
-            // Only NOF_REGISTRATION_STUCK (cleanup unconfirmed) must be
-            // treated as registered; a plain failure owns no registration.
-            const ErrorCode register_rc =
-                nof_initiator_->RegisterMemory(base_addr, size);
-            if (register_rc == ErrorCode::OK) {
-                shm->spdk_registered = true;
-            } else if (register_rc == ErrorCode::NOF_REGISTRATION_STUCK) {
-                // Treat as registered so free()/cleanup() retry the
-                // unregister and retain the mapping instead of munmapping.
-                LOG(ERROR) << "NoF registration of shared memory left "
-                              "unconfirmed translation state: addr="
-                           << base_addr << ", size=" << size
-                           << "; treating as registered so teardown retries "
-                              "the unregister";
-                shm->spdk_registered = true;
-            } else {
-                LOG(WARNING) << "Failed to register shared memory with the NoF "
-                                "initiator: addr="
-                             << base_addr << ", size=" << size
-                             << "; NoF zero-copy transfers to this buffer will "
-                                "be unavailable";
-            }
+            LOG(WARNING) << "Failed to register shared memory with the NoF "
+                            "initiator: addr="
+                         << base_addr << ", size=" << size
+                         << "; NoF zero-copy transfers to this buffer will "
+                            "be unavailable";
         }
     }
 #endif
@@ -310,19 +282,13 @@ int ShmHelper::free(void* addr) {
             if ((*it)->base_addr) {
 #ifdef USE_NOF
                 if ((*it)->spdk_registered) {
-                    if (!nof_initiator_ ||
+                    if (nof_initiator_ &&
                         nof_initiator_->UnregisterMemory((*it)->base_addr) !=
                             ErrorCode::OK) {
-                        // The NoF translation table still holds this range: do
-                        // NOT munmap, clear spdk_registered, or erase the
-                        // segment. Retain the mapping so the VA cannot be
-                        // reused while the translation is live (a later free()
-                        // retries).
-                        LOG(ERROR) << "Failed to unregister shared memory from "
-                                      "the NoF initiator during free; "
-                                      "retaining mapping (never munmap): "
-                                   << (*it)->base_addr;
-                        return -1;
+                        LOG(WARNING)
+                            << "Failed to unregister shared memory from "
+                               "the NoF initiator during free: "
+                            << (*it)->base_addr;
                     }
                     (*it)->spdk_registered = false;
                 }
