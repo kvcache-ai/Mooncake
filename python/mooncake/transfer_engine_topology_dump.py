@@ -48,8 +48,8 @@ def parse_args():
         type=str,
         default=None,
         help=(
-            "Path to custom topology JSON; sets MC_CUSTOM_TOPO_JSON "
-            "(also honored by TENT as topology/custom_json_path)"
+            "Path to custom topology JSON. Overrides any inline TENT "
+            "priority matrix for this dump."
         ),
     )
     return parser.parse_args()
@@ -83,10 +83,10 @@ def _load_tent_conf_object(conf: str):
         return None, False
 
 
-def sanitize_tent_conf_for_discover():
+def _clear_tent_topology_overrides() -> str | None:
     """
     Remove topology/priority_matrix and topology/custom_json_path from
-    MC_TENT_CONF so discover mode is not overridden by an existing conf.
+    MC_TENT_CONF for auto-discovery or an explicitly requested topology file.
     Returns a temp file path that the caller should delete, or None.
     """
     conf = os.environ.get("MC_TENT_CONF", "")
@@ -147,6 +147,7 @@ def main():
     apply_backend(backend)
 
     temp_conf = None
+    original_conf = os.environ.get("MC_TENT_CONF", "")
     if args.custom_topo_json is not None:
         os.environ["MC_CUSTOM_TOPO_JSON"] = args.custom_topo_json
         mode = f"custom ({args.custom_topo_json})"
@@ -176,12 +177,13 @@ def main():
         # Force discover path. Empty string still makes getenv non-null in C++,
         # which falls back to auto-detect when the path cannot be loaded.
         os.environ["MC_CUSTOM_TOPO_JSON"] = ""
-        if backend == "tent":
-            temp_conf = sanitize_tent_conf_for_discover()
         mode = "discover"
 
     try:
         if backend == "tent":
+            # TENT checks the inline priority matrix before MC_CUSTOM_TOPO_JSON.
+            if args.custom_topo_json is not None or not args.use_custom_topo:
+                temp_conf = _clear_tent_topology_overrides()
             topo = dump_tent_topology(args.device_name)
         else:
             topo = dump_te_topology(args.device_name)
@@ -192,7 +194,8 @@ def main():
         print(f"error: failed to dump topology: {exc}", file=sys.stderr)
         return 1
     finally:
-        if temp_conf and os.path.exists(temp_conf):
+        if temp_conf:
+            os.environ["MC_TENT_CONF"] = original_conf
             try:
                 os.unlink(temp_conf)
             except OSError:

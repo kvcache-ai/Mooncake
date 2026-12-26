@@ -768,6 +768,13 @@ The Transfer Engine respects the following environment variables:
 
 ## Usage Examples
 
+### Inspect a TENT topology file
+
+Run `transfer_engine_topology_dump --backend tent --custom-topo-json topology.json`
+to use the selected file even when `MC_TENT_CONF` contains an inline priority
+matrix. Use `--use-custom-topo` instead to inspect the configured topology with
+TENT's usual precedence.
+
 ### Basic Setup and Data Transfer
 
 ```python
