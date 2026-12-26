@@ -1527,18 +1527,19 @@ class Buffer:
             max_num_tokens = max(num_tokens_per_rank)
 
             # Pad inputs to max_num_tokens for all_gather (all ranks must have same shape)
-            if num_tokens < max_num_tokens:
-                pad_size = max_num_tokens - num_tokens
+            local_num_tokens = num_tokens_per_rank[self.rank]
+            if local_num_tokens < max_num_tokens:
+                pad_size = max_num_tokens - local_num_tokens
                 x_padded = torch.cat(
                     [
-                        x,
+                        x[:local_num_tokens],
                         torch.zeros((pad_size, hidden), dtype=x.dtype, device=x.device),
                     ],
                     dim=0,
                 )
                 topk_padded = torch.cat(
                     [
-                        topk_idx,
+                        topk_idx[:local_num_tokens],
                         torch.full(
                             (pad_size, k), -1, dtype=topk_idx.dtype, device=x.device
                         ),
@@ -1546,8 +1547,8 @@ class Buffer:
                     dim=0,
                 )
             else:
-                x_padded = x
-                topk_padded = topk_idx
+                x_padded = x[:max_num_tokens]
+                topk_padded = topk_idx[:max_num_tokens]
 
             num_max_dispatch_tokens = num_ranks * num_max_dispatch_tokens_per_rank
 
@@ -1752,12 +1753,13 @@ class Buffer:
 
             # Gather routing info across ranks to fetch per-token weights
             k = topk_idx.size(1)
+            local_num_tokens = num_tokens_per_rank[self.rank]
             # Pad to max_num_tokens for all_gather
-            if num_tokens < max_num_tokens:
-                pad_size = max_num_tokens - num_tokens
+            if local_num_tokens < max_num_tokens:
+                pad_size = max_num_tokens - local_num_tokens
                 topk_padded = torch.cat(
                     [
-                        topk_idx,
+                        topk_idx[:local_num_tokens],
                         torch.full(
                             (pad_size, k),
                             -1,
@@ -1769,7 +1771,7 @@ class Buffer:
                 )
                 topk_w_padded = torch.cat(
                     [
-                        topk_weights,
+                        topk_weights[:local_num_tokens],
                         torch.zeros(
                             (pad_size, k),
                             dtype=topk_weights.dtype,
@@ -1779,8 +1781,8 @@ class Buffer:
                     dim=0,
                 )
             else:
-                topk_padded = topk_idx
-                topk_w_padded = topk_weights
+                topk_padded = topk_idx[:max_num_tokens]
+                topk_w_padded = topk_weights[:max_num_tokens]
 
             all_topk_idx = torch.empty(
                 (num_ranks, max_num_tokens, k),
@@ -1822,7 +1824,7 @@ class Buffer:
 
                     # Get source rank's actual token count and validate tokens
                     src_num_tokens = num_tokens_per_rank[src_rank]
-                    valid_mask = tokens < src_num_tokens
+                    valid_mask = (tokens >= 0) & (tokens < src_num_tokens)
 
                     if valid_mask.any():
                         tokens_valid = tokens[valid_mask]
@@ -1839,7 +1841,16 @@ class Buffer:
 
             # All-reduce then take local slice (only valid tokens)
             dist.all_reduce(send_buf, group=self.group)
-            combined_x = send_buf[self.rank, :num_tokens]
+            if max_num_tokens < num_tokens:
+                combined_x = torch.zeros(
+                    (num_tokens, hidden),
+                    dtype=send_buf.dtype,
+                    device=send_buf.device,
+                )
+                if max_num_tokens > 0:
+                    combined_x[:max_num_tokens].copy_(send_buf[self.rank])
+            else:
+                combined_x = send_buf[self.rank, :num_tokens]
 
             # Write to out if provided
             if out is not None:
