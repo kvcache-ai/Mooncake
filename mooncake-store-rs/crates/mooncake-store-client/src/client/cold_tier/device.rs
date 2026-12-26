@@ -411,6 +411,56 @@ impl StorageOwnerState {
         self.cold_tier_devices.upsert(device);
         Ok(())
     }
+
+    pub(in super::super) fn record_cold_tier_usage_delta(
+        &self,
+        device_id: &str,
+        used_bytes: i64,
+        reserved_bytes: i64,
+    ) -> Result<()> {
+        let delta = ColdTierUsageDelta {
+            used_bytes,
+            reserved_bytes,
+        };
+        match self
+            .cold_tier_devices
+            .apply_local_usage_delta(device_id, delta.clone())
+        {
+            Ok(()) => Ok(()),
+            Err(StoreError::NotFound(_)) => {
+                refresh_cold_tier_device_cache(
+                    self.route_ops.metadata(),
+                    &self.cold_tier_devices.devices,
+                    "cold_tier_usage_cache_miss",
+                )?;
+                self.cold_tier_devices
+                    .apply_local_usage_delta(device_id, delta)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn flush_pending_cold_tier_usage(&self) {
+        super::super::flush_pending_cold_tier_usage(
+            self.route_ops.metadata(),
+            &self.cold_tier_devices.devices,
+        );
+    }
+
+    pub(in super::super) fn cached_cold_tier_device(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<ColdTierDeviceRecord>> {
+        if let Some(device) = self.cold_tier_devices.cached_device(device_id) {
+            return Ok(Some(device));
+        }
+        refresh_cold_tier_device_cache(
+            self.route_ops.metadata(),
+            &self.cold_tier_devices.devices,
+            "cold_tier_device_cache_miss",
+        )?;
+        Ok(self.cold_tier_devices.cached_device(device_id))
+    }
 }
 
 impl ColdTierAdmissionBucket {
@@ -790,16 +840,25 @@ impl ColdTierDeviceManager {
 
     /// Returns the cached device state for the given cold_tier_id, if known.
     /// Checks both `device_id` and `cold_tier_id` fields in cached records.
+    pub(in super::super) fn cached_device(&self, device_id: &str) -> Option<ColdTierDeviceRecord> {
+        self.devices.lock().device(device_id)
+    }
+
+    pub(in super::super) fn apply_local_usage_delta(
+        &self,
+        device_id: &str,
+        delta: ColdTierUsageDelta,
+    ) -> Result<()> {
+        self.devices
+            .lock()
+            .apply_local_usage_delta(device_id, delta)
+    }
+
     pub(in super::super) fn device_state(
         &self,
         cold_tier_id: &str,
     ) -> Option<mooncake_store_core::ColdTierDeviceState> {
-        self.devices
-            .lock()
-            .devices
-            .iter()
-            .find(|d| d.device_id == cold_tier_id || d.cold_tier_id == cold_tier_id)
-            .map(|d| d.state)
+        self.cached_device(cold_tier_id).map(|device| device.state)
     }
 
     fn select_for_offload(
@@ -815,17 +874,10 @@ impl ColdTierDeviceManager {
                 "cold_tier_device_snapshot_admission",
             )?,
         };
-        match self.select_from(snapshot, length) {
-            Some(device) => Ok(Some(device)),
-            None => {
-                let refreshed = refresh_cold_tier_device_cache(
-                    metadata,
-                    &self.devices,
-                    "cold_tier_device_snapshot_admission_retry",
-                )?;
-                Ok(self.select_from(refreshed, length))
-            }
-        }
+        // A warm cache is authoritative for this admission. Refreshing after an
+        // empty selection lists every device whenever the disks are full.
+        // Membership refresh is what publishes a newly registered device.
+        Ok(self.select_from(snapshot, length))
     }
 
     fn select_n_for_offload(
@@ -842,16 +894,7 @@ impl ColdTierDeviceManager {
                 "cold_tier_device_snapshot_admission_n",
             )?,
         };
-        let selected = self.select_n_from(snapshot, length, n);
-        if !selected.is_empty() {
-            return Ok(selected);
-        }
-        let refreshed = refresh_cold_tier_device_cache(
-            metadata,
-            &self.devices,
-            "cold_tier_device_snapshot_admission_n_retry",
-        )?;
-        Ok(self.select_n_from(refreshed, length, n))
+        Ok(self.select_n_from(snapshot, length, n))
     }
 
     pub(in super::super) fn has_usable_device(

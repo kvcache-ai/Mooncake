@@ -753,6 +753,39 @@ pub(crate) fn refresh_due_tenant_quota_policy_cache(
     Ok(())
 }
 
+pub(crate) fn flush_pending_cold_tier_usage(
+    metadata: &dyn MetadataBackend,
+    cold_tier_device_cache: &SharedColdTierDeviceCache,
+) {
+    let pending = cold_tier_device_cache.lock().take_pending_usage();
+    if pending.is_empty() {
+        return;
+    }
+    let updated_at_ms = current_time_ms();
+    for (device_id, delta) in pending {
+        match metadata.apply_cold_tier_usage_delta(&device_id, delta.clone(), updated_at_ms) {
+            Ok(device) => cold_tier_device_cache.lock().note_usage_flushed(&device),
+            Err(error @ StoreError::NotFound(_)) => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    error = %error,
+                    "dropping cold tier usage delta for a missing device"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    device_id = %device_id,
+                    error = %error,
+                    "cold tier usage flush failed"
+                );
+                cold_tier_device_cache
+                    .lock()
+                    .restore_pending_usage(device_id, delta);
+            }
+        }
+    }
+}
+
 pub(crate) fn refresh_cold_tier_device_cache(
     metadata: &dyn MetadataBackend,
     cold_tier_device_cache: &SharedColdTierDeviceCache,
@@ -762,6 +795,7 @@ pub(crate) fn refresh_cold_tier_device_cache(
         cold_tier_device_cache.lock().store(Vec::new());
         return Ok(Vec::new());
     }
+    flush_pending_cold_tier_usage(metadata, cold_tier_device_cache);
     let tracker = OperationTracker::new(operation);
     let result =
         metadata.list_cold_tier_devices(&mooncake_store_core::ColdTierDeviceFilter::default());
