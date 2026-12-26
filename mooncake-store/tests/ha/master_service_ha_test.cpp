@@ -7964,6 +7964,130 @@ TEST_F(MasterServiceHATest, RemovedReplicaDoesNotVetoBucketBeforeCleanup) {
     EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
 }
 
+TEST_F(MasterServiceHATest, LegacyBucketRequiresOneCompleteJournalGroup) {
+    // Model the same legacy keys under zero, single-slot, and raised caps.
+    for (uint32_t cap : {0u, 1u, 2u}) {
+        SCOPED_TRACE(cap);
+        const std::string cluster = "legacy_bucket_" + std::to_string(cap);
+        auto config = MasterServiceConfig::builder()
+                          .set_enable_ha(true)
+                          .set_enable_oplog(true)
+                          .set_enable_offload(true)
+                          .set_oplog_batch_max_entries(cap)
+                          .set_cluster_id(cluster)
+                          .build();
+        MasterService service(config);
+        auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+        auto* writer = InstallGatedWriter(service, backend);
+        const std::string segment = "legacy_segment";
+        const auto owner = PrepareSimpleSegment(service, segment).client_id;
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, false));
+        StorageObjectMetadata metadata;
+        metadata.data_size = 128;
+        metadata.transport_endpoint = segment;
+        uint64_t seq = 1;
+        ASSERT_TRUE(writer->RunCallbacksThrough(seq));
+        for (const auto* key : {"a", "b", "x", "y"}) {
+            OffloadTaskItem task{.tenant_id = kDefaultTenant.value(),
+                                 .key = key,
+                                 .size = 128,
+                                 .token = {}};
+            ASSERT_TRUE(
+                service.NotifyOffloadSuccess(owner, {task}, {metadata}));
+            ASSERT_TRUE(writer->RunCallbacksThrough(++seq));
+        }
+
+        // Only two distinct keys still match the physical bucket.
+        auto evict = [&] {
+            return service.BatchEvictLocalDiskBuckets(
+                owner, {"a", "b", "a", "stale"}, {4});
+        };
+        auto expect_rejected = [&](ErrorCode error) {
+            auto rejected = evict();
+            ASSERT_EQ(rejected.size(), 1u);
+            ASSERT_FALSE(rejected.front());
+            EXPECT_EQ(rejected.front().error(), error);
+            for (const auto* key : {"a", "b"}) {
+                EXPECT_TRUE(
+                    HasReadableReplicaForTesting(service, kDefaultTenant, key));
+            }
+        };
+        if (cap <= 1) {
+            expect_rejected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
+            EXPECT_EQ(512, GetLocalDiskUsedBytesForTesting(service, segment));
+
+            // OrderedOpLogWriter treats cap == 0 as one slot, so a
+            // backpressured 1-key eviction must still be transiently
+            // throttled instead of reported as oversized.
+            backend->BlockTxn();
+            struct ReleaseOnExit {
+                BlockingBatchHaKvBackend& backend;
+                ~ReleaseOnExit() { backend.AllowTxn(); }
+            } release{*backend};
+            auto first = service.BatchEvictLocalDiskBuckets(owner, {"x"}, {1});
+            ASSERT_EQ(first.size(), 1u);
+            ASSERT_TRUE(first.front());
+            ASSERT_TRUE(backend->WaitForBlockedTxn());
+            auto second = service.BatchEvictLocalDiskBuckets(owner, {"y"}, {1});
+            ASSERT_EQ(second.size(), 1u);
+            ASSERT_TRUE(second.front());
+
+            auto throttled =
+                service.BatchEvictLocalDiskBuckets(owner, {"a"}, {1});
+            ASSERT_EQ(throttled.size(), 1u);
+            ASSERT_FALSE(throttled.front());
+            EXPECT_EQ(throttled.front().error(),
+                      ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            EXPECT_TRUE(
+                HasReadableReplicaForTesting(service, kDefaultTenant, "a"));
+
+            backend->AllowTxn();
+            ASSERT_TRUE(writer->RunCallbacksThrough(seq + 2));
+            EXPECT_EQ(256, GetLocalDiskUsedBytesForTesting(service, segment));
+            continue;
+        }
+
+        // One transaction in flight and one waiting slot leave no room for
+        // the pair, even though either key would fit on its own.
+        backend->BlockTxn();
+        struct ReleaseOnExit {
+            BlockingBatchHaKvBackend& backend;
+            ~ReleaseOnExit() { backend.AllowTxn(); }
+        } release{*backend};
+        auto other =
+            service.BatchEvictLocalDiskBuckets(owner, {"x", "y"}, {1, 2});
+        ASSERT_EQ(other.size(), 2u);
+        ASSERT_TRUE(other[0]);
+        ASSERT_TRUE(other[1]);
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        expect_rejected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+
+        backend->AllowTxn();
+        ASSERT_TRUE(writer->RunCallbacksThrough(seq + 2));
+        EXPECT_EQ(256, GetLocalDiskUsedBytesForTesting(service, segment));
+
+        // A failed commit must also leave both replicas available for retry.
+        writer->RejectNextCommit();
+        expect_rejected(ErrorCode::PERSISTENT_FAIL);
+        auto retry = evict();
+        ASSERT_EQ(retry.size(), 1u);
+        ASSERT_TRUE(retry.front());
+        ASSERT_TRUE(writer->RunCallbacksThrough(seq + 4));
+        OpLogBatchStorage storage(cluster, *backend);
+        OpLogBatchRecord batch;
+        ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(seq + 3, batch));
+        ASSERT_EQ(2u, batch.entries.size());
+        EXPECT_EQ("a", batch.entries[0].object_key);
+        EXPECT_EQ("b", batch.entries[1].object_key);
+        for (const auto& entry : batch.entries) {
+            EXPECT_EQ(OpType::REMOVE, entry.op_type);
+            EXPECT_EQ(0u, ReplicaCountForTesting(service, kDefaultTenant,
+                                                 entry.object_key));
+        }
+        EXPECT_EQ(0, GetLocalDiskUsedBytesForTesting(service, segment));
+    }
+}
+
 TEST_F(MasterServiceHATest, BucketEvictionFinalizesEachReplicaInJournalOrder) {
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)

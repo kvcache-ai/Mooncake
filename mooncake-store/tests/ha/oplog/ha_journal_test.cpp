@@ -487,5 +487,23 @@ TEST(HaJournalTest, PruningWorkerMonotonicStopLatch) {
     }
 }
 
+TEST(HaJournalTest, ExceedsBatchLimitTreatsZeroCapAsOneSlot) {
+    HaJournalConfig zero_cfg;
+    zero_cfg.enabled = true;
+    zero_cfg.cluster_id = "test_cluster";
+    zero_cfg.max_entries_per_batch = 0;
+    HaJournal zero_journal(zero_cfg);
+    EXPECT_FALSE(zero_journal.ExceedsBatchLimit(0));
+    EXPECT_FALSE(zero_journal.ExceedsBatchLimit(1));
+    EXPECT_TRUE(zero_journal.ExceedsBatchLimit(2));
+
+    HaJournalConfig two_cfg = zero_cfg;
+    two_cfg.max_entries_per_batch = 2;
+    HaJournal two_journal(two_cfg);
+    EXPECT_FALSE(two_journal.ExceedsBatchLimit(1));
+    EXPECT_FALSE(two_journal.ExceedsBatchLimit(2));
+    EXPECT_TRUE(two_journal.ExceedsBatchLimit(3));
+}
+
 }  // namespace
 }  // namespace mooncake::test

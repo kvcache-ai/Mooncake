@@ -264,11 +264,17 @@ Eviction is split into two phases so the master is notified before files are del
 
 The backend restores deferred buckets, rotates protected or busy buckets (`OBJECT_HAS_LEASE` or `UNAVAILABLE_IN_CURRENT_STATUS`) to the tail of `lru_index` and `fifo_index`, and skips them when selecting replacements in the same pass. It releases the write reservation before retrying and never resubmits approved buckets. A write can try another disk. Watermark eviction stays on the disk that triggered it.
 
-With HA operation logging enabled, the master reserves one journal entry per distinct matching key and commits each bucket as a single group. Keep `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` (default 500) at or below `--oplog_batch_max_entries` (default 1024). Lowering the bucket limit only affects new files. An existing bucket with more matching keys than the journal limit cannot be evicted until the group fits.
+With HA operation logging enabled, the master reserves one journal entry per distinct matching key and commits each bucket as a single group. Keep `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` (default 500) at or below `--oplog_batch_max_entries` (default 1024). Lowering the bucket limit only affects new files. If a legacy bucket exceeds the journal limit, the master leaves all its replicas intact. Writes and watermark eviction skip that bucket without changing its LRU timestamp or FIFO sequence number and keep looking for a smaller bucket, up to 64 selection rounds per pass.
 
-Journal backpressure leaves LRU timestamps and FIFO sequence numbers unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
+To reclaim a legacy bucket, check the journal warning for the matching key count. Verify that the HA backend can store the entire encoded batch in one transaction, then raise `--oplog_batch_max_entries` to at least that count on all eligible masters and restart them using the normal HA rollout procedure. Retry eviction and confirm the bucket was reclaimed before restoring the previous limit. If the matching key count drops enough on its own, a later pass can reclaim the bucket under the original limit. Never delete the files by hand or evict a subset of the keys to work around the limit.
 
-Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
+Journal backpressure also leaves LRU timestamps and FIFO sequence numbers unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass.
+
+A round counts toward the two-round backpressure limit if at least one bucket is throttled and every other bucket is throttled or oversized. A round of only oversized buckets leaves the count unchanged. Any other outcome resets it. At the limit, the backend stops retrying. Watermark eviction continues on the next disk.
+
+If the cluster already uses `BatchEvictLocalDiskBuckets`, **upgrade all stores before the master**. The upgraded master returns `KEYS_EXCEED_BUCKET_LIMIT` for oversized buckets. Older stores treat this as a fatal error and abort the offload cycle or stop watermark eviction before checking the remaining disks.
+
+**Upgrade the master first only when upgrading from a release without `BatchEvictLocalDiskBuckets`**. An older master cannot approve the new RPC, so upgraded stores restore pending buckets and can run out of write space. Older stores continue to use the per-key RPC without lease protection.
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 

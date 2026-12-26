@@ -4668,14 +4668,20 @@ BucketStorageBackend::ReserveAndEvict(
         PendingEviction approved, retained;
         approved.disk_index = retained.disk_index = pending.disk_index;
         size_t throttled = 0;
+        size_t oversized = 0;
         size_t next = 0;
         for (size_t i = 0; i < decisions.size(); ++i) {
             auto& dst = decisions[i] ? approved : retained;
             if (!decisions[i]) {
                 const auto error = decisions[i].error();
-                if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
+                if (error == ErrorCode::KEYS_EXCEED_BUCKET_LIMIT) {
+                    // Draining the journal cannot make this group fit. Skip
+                    // it for this pass without changing LRU or FIFO order.
+                    excluded.insert(pending.buckets[i].first);
+                    ++oversized;
+                } else if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
                     // Earlier buckets may have consumed the journal slots.
-                    // Retry that suffix without changing its LRU timestamps.
+                    // Retry that suffix without changing LRU or FIFO order.
                     if (approved.keys.empty()) {
                         excluded.insert(pending.buckets[i].first);
                     }
@@ -4709,10 +4715,13 @@ BucketStorageBackend::ReserveAndEvict(
         if (!approved.buckets.empty()) commit(approved);
         if (failure != ErrorCode::OK) return tl::make_unexpected(failure);
 
-        // Try another candidate once when the entire round was throttled.
-        // If the journal stays full, yield to the next write or heartbeat.
-        throttled_passes =
-            throttled == decisions.size() ? throttled_passes + 1 : 0;
+        // Count a round toward backpressure when every non-oversized bucket
+        // was throttled. All-oversized rounds neither advance nor reset it.
+        if (throttled > 0 && throttled + oversized == decisions.size()) {
+            ++throttled_passes;
+        } else if (oversized < decisions.size()) {
+            throttled_passes = 0;
+        }
         if (throttled_passes >= kMaxThrottledPasses) break;
     }
     // Watermark eviction is best-effort. A write cannot proceed without an

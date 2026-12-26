@@ -7828,7 +7828,15 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
     std::vector<std::vector<ReplicaID>> removed_ids) {
     // Admit the whole bucket to the journal before changing any replica.
     auto reservation = ha_journal_.Reserve(victims.size());
-    if (!reservation) return tl::make_unexpected(reservation.error());
+    if (!reservation) {
+        // Draining the journal cannot make an oversized group fit. Each
+        // victim represents one distinct matching key.
+        if (reservation.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+            ha_journal_.ExceedsBatchLimit(victims.size())) {
+            return tl::make_unexpected(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT);
+        }
+        return tl::make_unexpected(reservation.error());
+    }
     std::vector<OpLogEntry> entries;
     entries.reserve(victims.size());
     for (auto& victim : victims) {
