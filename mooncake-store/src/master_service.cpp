@@ -1118,6 +1118,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
         if (!AdmitsBusinessWorkers()) {
             return;
         }
+        // [inv:object-metadata] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         TrySubmitDynamicReplicaProposal(ObjectIdentity{tenant_id, key});
     });
@@ -1186,6 +1187,7 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
         .admits_workers = [this] { return AdmitsBusinessWorkers(); },
         .with_state_read_lock =
             [this](const std::function<void()>& fn) {
+                // [inv:eviction] [needs:lifecycle-order]
                 std::shared_lock<std::shared_mutex> shared_lock(
                     master_state_mutex_);
                 if (!AdmitsBusinessWorkers()) {
@@ -1330,6 +1332,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         // Keep master_state_mutex_ ordered before segment_mutex_ and hold it
         // across the snapshot so a concurrent restore cannot swap the standby
         // accounting between the mount snapshot and the merge below.
+        // [inv:segment-registry] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
         snapshot.memory = segment_pool_.GetMemoryUsageSnapshot();
         // Standby-restored memory is not mounted yet, so it has no allocator
@@ -1373,6 +1376,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         {
+            // [inv:segment-registry] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
             auto segment_access = segment_pool_.AcquireWriteAccess();
@@ -1466,6 +1470,7 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
                                    const UUID& client_id,
                                    ClientSessionRegistry::Registration& remount,
                                    std::vector<RemountSegmentPlan>& plans) {
+    // [inv:segment-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
         orphan_groups;
@@ -1596,6 +1601,7 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     const std::vector<Segment>& segments,
     ClientSessionRegistry::Registration& remount,
     std::vector<RemountSegmentPlan>& plans) {
+    // [inv:segment-registry] [needs:lifecycle-order]
     std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     // BeginRemount holds a shared lifecycle lock (excluding Restore/Reset) and
     // an exclusive client operation lock, so orphans can only be removed via
@@ -1887,6 +1893,7 @@ MasterService::UpdateWeightPolicy(const UpdateWeightPolicyRequest& request) {
 }
 std::vector<std::string> MasterService::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
     if (ns == nullptr) {
@@ -1898,6 +1905,7 @@ std::vector<std::string> MasterService::GetGroupMemberKeys(
 bool MasterService::QueueManagedWeightMemberOffload(
     const WeightRevisionMetadata& revision, const std::string& member_key) {
     const TenantId tenant_id(revision.identity.tenant_id);
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentity(member_key, tenant_id));
@@ -1988,6 +1996,7 @@ void MasterService::EvictManagedWeightMembersToCold(
                                                            member_keys.end());
     // Not const: ObjectMetadata::IsLeaseExpired takes it by reference.
     auto now = std::chrono::system_clock::now();
+    // [inv:eviction] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
     if (ns == nullptr) {
@@ -2143,6 +2152,7 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
         return;
     }
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const TenantId tenant_id(durable_entry.tenant_id);
     // Replica ids are never reused, so the replicas name the publication they
@@ -2181,6 +2191,7 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
 
 void MasterService::FinalizeMetadataEraseAfterDurable(
     route::ObjectRef object, const TenantId& tenant_id) {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Act on the pinned publication only: a same-key recreate that landed
     // while the erase was in flight must not be erased, and an object already
@@ -2196,6 +2207,7 @@ void MasterService::FinalizeMetadataEraseAfterDurable(
 void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
     route::ObjectRef object, const OpLogEntry& durable_entry,
     const std::chrono::system_clock::time_point& ttl) {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const TenantId tenant_id(durable_entry.tenant_id);
     // Identity gate: the durable cleanup was requested for the publication
@@ -2228,6 +2240,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
     const UUID& dynamic_replication_lease_id,
     uint64_t dynamic_replication_version_epoch,
     const std::chrono::system_clock::time_point& ttl) {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const TenantId tenant_id(durable_entry.tenant_id);
     MetadataAccessorRW accessor(this, MakeObjectIdentityForRequest(
@@ -2629,6 +2642,7 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     const TenantId normalized_tenant = ResolveRequestTenantId(tenant_id);
     std::vector<tl::expected<void, ErrorCode>> results;
@@ -2740,6 +2754,7 @@ void MasterService::ScheduleReplicaCleanup() {
 }
 
 void MasterService::ClearInvalidHandles() {
+    // [inv:client-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
 }
@@ -2754,6 +2769,7 @@ void MasterService::ClearInvalidHandlesLocked() {
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     (void)ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
@@ -2912,6 +2928,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     }
     bool quota_recompute_needed = false;
     {
+        // [inv:client-registry] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
         {
@@ -3072,6 +3089,7 @@ void MasterService::RunTaskCleanupTick() {
         return;
     }
 
+    // [inv:task-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     {
         auto write_access = task_manager_.get_write_access();
@@ -3124,6 +3142,7 @@ auto MasterService::UnmountSegmentImpl(
         reservation.emplace(std::move(reserved.value()));
     }
     std::optional<RegionUnmountTxn> unmount_txn;
+    // [inv:segment-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // 1. Prepare to unmount the segment by invalidating its lifetime
     {
@@ -3207,6 +3226,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
     {
+        // [inv:segment-registry] [needs:lifecycle-order]
         std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
         auto segment_access = segment_pool_.AcquireWriteAccess();
 
@@ -3248,6 +3268,7 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
+    // [inv:segment-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::optional<RegionUnmountTxn> unmount_txn;
 
@@ -3296,6 +3317,7 @@ auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
 auto MasterService::ExistKeyImpl(const std::string& key,
                                  const TenantId& tenant_id, bool grant_lease)
     -> tl::expected<bool, ErrorCode> {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRO accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -3398,6 +3420,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
         return results;
     }
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns = namespaces_.Lookup(normalized_tenant);
     if (ns == nullptr) {
@@ -3416,6 +3439,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
 auto MasterService::GetAllKeys(const TenantId& tenant_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
     std::vector<std::string> all_keys;
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
@@ -4181,6 +4205,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // Exclude registration/removal before taking the snapshot lock. Restore
     // holds the lifecycle barrier, not the registry lock, so Ping can continue.
     auto restore = client_sessions_.BeginRestore();
+    // [inv:restore-window] [needs:lifecycle-order]
     std::unique_lock snapshot_lock(master_state_mutex_);
     // The ordered writer initializes its sequence from durable_prefix.
     const auto& resolve_standby_object = ResolveStandbyObject;
@@ -4789,6 +4814,7 @@ auto MasterService::BatchReplicaClear(
     const std::vector<std::string>& object_keys, const UUID& client_id,
     const std::string& segment_name, const std::string& tenant_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::vector<std::string> cleared_keys;
     cleared_keys.reserve(object_keys.size());
@@ -5043,6 +5069,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
@@ -5074,6 +5101,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
@@ -5181,6 +5209,7 @@ auto MasterService::GetReplicaListForAdmin(const std::string& key,
     assert(tenant_id.IsValid());
     const auto object_id = MakeObjectIdentity(key, tenant_id);
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRO accessor(this, object_id);
 
@@ -5223,6 +5252,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
 
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     ReadFollowUps follow_ups;
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
         MasterMetricManager::instance().inc_total_get_nums();
@@ -5251,6 +5281,7 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
         return results;
     }
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
         MetadataAccessorRO accessor(this, tenant_id, keys[i]);
@@ -5942,6 +5973,7 @@ auto MasterService::StartPiecePut(const UUID& client_id,
         .soft_pin = plan->soft_pin_request,
     };
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Defer invalid-replica cleanup so an active PiecePut with a lost target
     // replica is handled explicitly via AreTargetsValid (returning
@@ -6065,6 +6097,7 @@ auto MasterService::FinishPiecePut(const UUID& client_id,
     }
 
     const auto object_id = MakeObjectIdentityForRequest(token.key, tenant_id);
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Use AsIs so an active PiecePut with a lost target replica is handled
     // deterministically via AreTargetsValid (returning INVALID_VERSION) rather
@@ -6251,6 +6284,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     auto admit = [&]()
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError> {
         auto now = std::chrono::system_clock::now();
+        // [inv:object-metadata] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         std::vector<LocalSsdMountLock::SharedGuard> cold_mount_locks;
         if (*member_tier == WeightResidencyState::COLD) {
@@ -6347,6 +6381,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 
 tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
     const ColdWriteRequest& request) {
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock lock(master_state_mutex_);
     if (!HasMountedLocalDiskSegment(request.owner))
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
@@ -6413,6 +6448,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     const TenantId tenant(identity.tenant_id);
     {
+        // [inv:local-ssd] [needs:lifecycle-order]
         std::shared_lock lock(master_state_mutex_);
         // An unmounted disk has already relinquished its routes. Otherwise
         // recovery must wait for the old incarnation's terminal fence.
@@ -6446,6 +6482,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
     auto rebound = weight_manager_.ReattachColdReplica(
         identity, token.reservation, token.current_owner, owner);
     if (!rebound) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock lock(master_state_mutex_);
     auto mount_lock = local_ssd_mount_lock_.LockShared(owner);
     const auto write_endpoint = local_ssd_manager_.GetWriteEndpoint(owner);
@@ -6515,6 +6552,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            std::optional<ReplicaID> cold_reservation)
     -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -6745,6 +6783,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         }
         admission = std::move(admitted.value());
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Same admission rule as NotifyOffloadSuccess's existing-object path:
     // hold the per-client mount lock shared across both the
@@ -6853,6 +6892,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               ReplicaType replica_type,
                               uint64_t expected_shared_allocation_id)
     -> tl::expected<void, ErrorCode> {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -7068,6 +7108,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
         auto now = std::chrono::system_clock::now();
         {
             // --- Lock acquisition ---
+            // [inv:object-metadata] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             // The whole read-modify-write runs under the key's lock, held
@@ -7769,6 +7810,7 @@ MasterService::BatchEvictLocalDiskBuckets(
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
 
+        // [inv:local-ssd] [needs:lifecycle-order]
         std::shared_lock state_lock(master_state_mutex_);
         std::deque<MetadataAccessorRW> victims;
         for (const auto& [tenant, key] : keys) {
@@ -7887,6 +7929,7 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (!dynamic_copy) {
         auto segment_access = segment_pool_.AcquireReadAccess();
@@ -8065,6 +8108,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -8222,6 +8266,7 @@ tl::expected<void, ErrorCode> MasterService::CopyRevoke(
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -8289,6 +8334,7 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (src_segment == tgt_segment) {
         LOG(ERROR) << "key=" << key << ", move_tgt=" << tgt_segment
@@ -8417,6 +8463,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -8588,6 +8635,7 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
@@ -8655,6 +8703,7 @@ auto MasterService::RemoveObject(const std::string& key,
                                  const TenantId& tenant_id, bool force,
                                  bool allow_managed_weight)
     -> tl::expected<void, ErrorCode> {
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -8809,6 +8858,7 @@ auto MasterService::RemoveByPrefixes(const std::vector<std::string>& prefixes,
     if (prefixes.empty()) return 0L;
     const auto matcher = PrefixMatcher::Create(prefixes);
     if (!matcher) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto result = RemoveTenantObjects(
         ResolveRequestTenantId(tenant_id), force,
@@ -8836,6 +8886,7 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const RemoveResult result = RemoveTenantObjects(
         ResolveRequestTenantId(tenant_id), force,
@@ -8853,6 +8904,7 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 long MasterService::RemoveAll(bool force) {
     long removed_count = 0;
     int64_t total_freed_size = 0;
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
     // Tracking which tenants ended up empty costs a hash insert per visited
@@ -8911,6 +8963,7 @@ long MasterService::RemoveAll(bool force) {
 }
 
 long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
+    // [inv:object-metadata] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
@@ -8946,6 +8999,7 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
     std::vector<tl::expected<void, ErrorCode>> results(keys.size());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
 
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
     const auto now = std::chrono::system_clock::now();
@@ -9142,6 +9196,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     {
+        // [inv:local-ssd] [needs:lifecycle-order]
         std::shared_lock shared_lock(master_state_mutex_);
         RegisterLocalSsdClient(client_id, enable_offloading, write_endpoint);
     }
@@ -9174,6 +9229,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // entirely after (the check refuses it).
     std::optional<LocalSsdUnregisterResult> unregistered;
     {
+        // [inv:local-ssd] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         unregistered = UnregisterLocalSsdClient(client_id);
     }
@@ -9187,6 +9243,7 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
             unregistered->reported_capacity);
     }
     if (offload_async_ && !unregistered->ended_offloads.empty()) {
+        // [inv:local-ssd] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         EndOffloads(unregistered->ended_offloads);
     }
@@ -9212,6 +9269,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto pending = local_ssd_task_dispatcher_.SetOffloadingAndTakePending(
         client_id, enable_offloading);
@@ -9254,6 +9312,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
 
 auto MasterService::PollRemoveAll(const UUID& client_id)
     -> tl::expected<bool, ErrorCode> {
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     return local_ssd_task_dispatcher_.ConsumeRemoveAll(client_id);
 }
@@ -9269,6 +9328,7 @@ auto MasterService::ReportSsdCapacity(const UUID& client_id,
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:local-ssd] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto capacity =
         local_ssd_manager_.ReportCapacity(client_id, ssd_total_capacity_bytes);
@@ -9347,6 +9407,7 @@ auto MasterService::NotifyOffloadSuccess(
         // the key is held: until the task below goes, no round queues the
         // key again.
         if (offload_async_) {
+            // [inv:local-ssd] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             tracked_ended |= local_ssd_task_dispatcher_.CompleteOffload(
@@ -9357,6 +9418,7 @@ auto MasterService::NotifyOffloadSuccess(
         // offloading_task (auto-unpinning source via ReplicaPin) and skip
         // AddReplica.
         if (metadata.data_size < 0) {
+            // [inv:local-ssd] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
@@ -9390,6 +9452,7 @@ auto MasterService::NotifyOffloadSuccess(
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
         {
+            // [inv:local-ssd] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             // Async: the memory a landed offload freed, let go after the key
@@ -9755,6 +9818,7 @@ size_t MasterService::RunPromotionCandidateRetry() {
     // only the due ones, the longest overdue first, and the batch size bounds
     // how much one round touches.
     {
+        // [inv:promotion-state] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> snap_lock(master_state_mutex_);
         for (auto& [tenant_id, key] :
              promotion_candidates_.Due(now, kPromotionRetryBatchSize)) {
@@ -9791,6 +9855,7 @@ size_t MasterService::RunPromotionCandidateRetry() {
 
     size_t queued = 0;
     {
+        // [inv:promotion-state] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> snap_lock(master_state_mutex_);
         for (const auto& object_id : due_candidates) {
             const auto result =
@@ -10160,6 +10225,7 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:promotion-state] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -10247,6 +10313,7 @@ auto MasterService::PromotionObjectHeartbeat(const UUID& client_id)
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:promotion-state] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Return at most promotion_max_per_heartbeat_ tasks. Each task does
     // a synchronous SSD read + RDMA write on the client side; allowing
@@ -10268,6 +10335,7 @@ auto MasterService::PromotionAllocStart(
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:promotion-state] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -10402,6 +10470,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -10512,6 +10581,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:promotion-state] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -10998,6 +11068,7 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
         goal.target_bytes = target_bytes - in_flight;
         goal.count_queued = true;
     }
+    // [inv:eviction] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const eviction::Report report =
         memory_eviction_->evictor.Run(tenant_id, goal);
@@ -11053,6 +11124,7 @@ MasterService::AsyncEvictionTick MasterService::RunAsyncEvictionTick(
         // A store whose heartbeat reply was lost never reports the copies
         // it took: they hold its room, and once it stalls it gets none, so
         // every tick finds no room and runs no round to sweep them.
+        // [inv:eviction] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         EndExpiredOffloads(now);
         swept.offloads = now;
@@ -11061,6 +11133,7 @@ MasterService::AsyncEvictionTick MasterService::RunAsyncEvictionTick(
 }
 
 void MasterService::DiscardExpired(std::chrono::system_clock::time_point now) {
+    // [inv:eviction] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     VisitNamespaces(
         [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
@@ -11170,6 +11243,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
     const bool allocation_pressure =
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
 
+    // [inv:eviction] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
     // was deferred, go first, so the round judges what is left.
@@ -11242,6 +11316,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     long evicted_count = 0;
     long object_count = 0;
     uint64_t total_freed_size = 0;
+    // [inv:object-metadata] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
 
     auto is_evictable_nof_replica = [](const Replica& replica) {
@@ -11427,6 +11502,7 @@ bool MasterService::ProbeNoFSegment(const std::string& te_endpoint,
 bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     const MountedNoFSegmentSnapshot& snapshot,
     const std::string& error_reason) {
+    // [inv:segment-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     std::optional<RegionUnmountTxn> unmount_txn;
     {
@@ -11677,6 +11753,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
     std::vector<std::tuple<std::string, UUID, ClientSessionSharedPtr>>
         serving_sources;
     {
+        // [inv:task-registry] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
         MetadataAccessorRO accessor(this, object_id);
         if (!accessor.Exists()) {
@@ -11737,6 +11814,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
 
     // Completion paths acquire the Client guard before the object's key.
     // Reacquire and validate in that same order after discovery.
+    // [inv:task-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     MetadataAccessorRO submission_metadata(this, object_id);
     if (!submission_metadata.Exists()) {
@@ -11803,6 +11881,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     UUID select_client;
     ClientSessionSharedPtr source_session;
     {
+        // [inv:task-registry] [needs:lifecycle-order]
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
         MetadataAccessorRO accessor(this, object_id);
         if (!accessor.Exists()) {
@@ -11880,6 +11959,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
 
     // Do not hold a key while acquiring the Client guard: MoveEnd
     // takes those locks in the opposite order.
+    // [inv:task-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     MetadataAccessorRO submission_metadata(this, object_id);
     if (!submission_metadata.Exists()) {
@@ -11951,6 +12031,7 @@ tl::expected<ListTasksResponse, ErrorCode> MasterService::ListTasks(
 
 tl::expected<void, ErrorCode> MasterService::CancelTask(
     const UUID& task_id, const TenantId& tenant_id) {
+    // [inv:task-registry] [needs:none]
     std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
     auto result =
         task_manager_.get_write_access().cancel_task(task_id, tenant_id);
@@ -11972,6 +12053,7 @@ tl::expected<std::vector<TaskAssignment>, ErrorCode> MasterService::FetchTasks(
     if (!serving_guard) {
         return std::vector<TaskAssignment>{};
     }
+    // [inv:task-registry] [needs:none]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto& tasks =
         task_manager_.get_write_access().pop_tasks(client_id, batch_size);
@@ -11989,6 +12071,7 @@ tl::expected<void, ErrorCode> MasterService::MarkTaskToComplete(
     if (!retaining_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    // [inv:task-registry] [needs:none]
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto write_access = task_manager_.get_write_access();
     ErrorCode err = write_access.complete_task(
@@ -12402,6 +12485,7 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             // A failed revoke can leave an allocation and a replication task
             // behind. The worker has stopped, but wait for its cleanup before
             // retrying the unit or restoring the source segment.
+            // [inv:task-registry] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
             MetadataAccessorRO accessor(this, candidate.tenant_id,
                                         candidate.object.key);
@@ -12474,6 +12558,7 @@ void MasterService::DelayDrainCandidate(DrainPlan& plan,
 tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
     DrainCandidate& candidate, const CreateDrainJobRequest& request) {
     const auto& source = request.segments[candidate.source_index];
+    // [inv:task-registry] [needs:lifecycle-order]
     std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
     MetadataAccessorRO accessor(this, candidate.tenant_id,
                                 candidate.object.key);
@@ -12603,6 +12688,7 @@ std::vector<bool> MasterService::ScanDrainSources(
     }
     std::vector<bool> has_exhausted(plan.sources.size(), false);
 
+    // [inv:segment-registry] [needs:cross-shard-view]
     std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
     // Include first writes whose namespace has no published objects yet.
     namespaces_.Visit([&](const TenantId& tenant_id, metadata::Namespace& ns) {
@@ -12762,6 +12848,7 @@ void MasterService::ProcessDrainJobs() {
             continue;
         }
         if (!swept_discarded_replicas) {
+            // [inv:eviction] [needs:lifecycle-order]
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
             ReleaseExpiredDiscardedReplicas(std::chrono::system_clock::now());
