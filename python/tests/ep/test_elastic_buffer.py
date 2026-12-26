@@ -90,10 +90,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--route",
-        choices=("alltoall", "local", "cross", "empty"),
+        choices=("alltoall", "local", "cross", "empty", "zero-send"),
         default="alltoall",
         help="Expert routing pattern to generate; 'empty' leaves rank 0 with "
-        "no received tokens.",
+        "no received tokens, 'zero-send' leaves rank 0 with no sent tokens.",
     )
     parser.add_argument(
         "--allow-hybrid-mode",
@@ -175,6 +175,22 @@ def make_route_plan(
         return RoutePlan(
             choices.view(1, num_topk).repeat(num_tokens, 1).contiguous(),
             expected_recv_tokens,
+            1,
+        )
+
+    if route == "zero-send":
+        # Rank 0 sends nothing; every other rank routes to rank 0.
+        if world_size < 2:
+            raise ValueError("route 'zero-send' needs at least 2 ranks")
+        if rank == 0:
+            return RoutePlan(
+                torch.empty((0, num_topk), device=DEVICE, dtype=torch.long),
+                (world_size - 1) * num_tokens,
+                1,
+            )
+        return RoutePlan(
+            expert_offsets.view(1, num_topk).repeat(num_tokens, 1).contiguous(),
+            0,
             1,
         )
 
@@ -336,12 +352,18 @@ def run_fp8_checks(
         num_experts=num_experts,
         route=args.route,
     )
+    local_num_tokens = int(route_plan.topk_idx.shape[0])
     weights = torch.ones(
-        (args.num_tokens, args.num_topk), device=DEVICE, dtype=torch.float32
+        (local_num_tokens, args.num_topk), device=DEVICE, dtype=torch.float32
     )
     # Every rank's routing, to know which tokens this rank must receive.
-    gathered = [torch.empty_like(route_plan.topk_idx) for _ in range(world_size)]
-    dist.all_gather(gathered, route_plan.topk_idx)
+    padded_topk = torch.full(
+        (args.num_tokens, args.num_topk), -1, device=DEVICE, dtype=torch.long
+    )
+    if local_num_tokens > 0:
+        padded_topk[:local_num_tokens] = route_plan.topk_idx
+    gathered = [torch.empty_like(padded_topk) for _ in range(world_size)]
+    dist.all_gather(gathered, padded_topk)
     all_topk = torch.stack(gathered)
     num_local = num_experts // world_size
     first_local = rank * num_local
@@ -369,7 +391,7 @@ def run_fp8_checks(
     # Compact, CPU sync, column-major scales (sf_hidden_stride != 1).
     x = make_fp8_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         addend=0,
         column_major_sf=True,
@@ -391,7 +413,7 @@ def run_fp8_checks(
     # Cached handle, row-major scales.
     x = make_fp8_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         addend=5,
         column_major_sf=False,
@@ -411,7 +433,7 @@ def run_fp8_checks(
     # boundary, holds exactly the tokens that picked that expert.
     x = make_fp8_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         addend=9,
         column_major_sf=True,
@@ -492,14 +514,15 @@ def main() -> None:
         num_experts=num_experts,
         route=args.route,
     )
+    local_num_tokens = int(route_plan.topk_idx.shape[0])
     weights = torch.ones(
-        (args.num_tokens, args.num_topk), device=DEVICE, dtype=torch.float32
+        (local_num_tokens, args.num_topk), device=DEVICE, dtype=torch.float32
     )
 
     # CPU-sync dispatch: exact output extent and CPU-side expert counts.
     x0 = make_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         multiplier=1_000_000,
     )
@@ -544,7 +567,7 @@ def main() -> None:
     # Cached-handle dispatch: DeepEP-style path without top-k / weight inputs.
     x1 = make_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         multiplier=2_000_000,
         addend=17,
@@ -585,7 +608,7 @@ def main() -> None:
     # Async no-CPU-sync dispatch: output keeps capacity, metadata provides exact count.
     x2 = make_input(
         rank=rank,
-        num_tokens=args.num_tokens,
+        num_tokens=local_num_tokens,
         hidden=args.hidden,
         multiplier=3_000_000,
         addend=31,
@@ -701,7 +724,7 @@ def main() -> None:
 
         x3 = make_input(
             rank=rank,
-            num_tokens=args.num_tokens,
+            num_tokens=local_num_tokens,
             hidden=args.hidden,
             multiplier=4_000_000,
             addend=47,
