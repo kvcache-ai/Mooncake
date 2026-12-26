@@ -1218,7 +1218,8 @@ int RdmaTransport::processNotifyCompletions() {
             std::shared_ptr<RdmaEndPoint> endpoint;
             {
                 RWSpinlock::ReadGuard guard(notify_endpoint_map_lock_);
-                auto it = notify_qp_to_endpoint_.find(wc[i].qp_num);
+                auto it = notify_qp_to_endpoint_.find(
+                    NotifyQpKey{context.get(), wc[i].qp_num});
                 if (it != notify_qp_to_endpoint_.end()) {
                     endpoint = it->second.lock();
                 }
@@ -1287,14 +1288,19 @@ int RdmaTransport::processNotifyCompletions() {
 }
 
 void RdmaTransport::registerNotifyQp(
-    uint32_t qp_num, const std::shared_ptr<RdmaEndPoint>& endpoint) {
+    RdmaContext* context, uint32_t qp_num,
+    const std::shared_ptr<RdmaEndPoint>& endpoint) {
     RWSpinlock::WriteGuard guard(notify_endpoint_map_lock_);
-    notify_qp_to_endpoint_[qp_num] = endpoint;
+    notify_qp_to_endpoint_[NotifyQpKey{context, qp_num}] = endpoint;
 }
 
-void RdmaTransport::unregisterNotifyQp(uint32_t qp_num) {
+void RdmaTransport::unregisterNotifyQp(RdmaContext* context, uint32_t qp_num,
+                                       const RdmaEndPoint* endpoint) {
     RWSpinlock::WriteGuard guard(notify_endpoint_map_lock_);
-    notify_qp_to_endpoint_.erase(qp_num);
+    auto it = notify_qp_to_endpoint_.find(NotifyQpKey{context, qp_num});
+    if (it == notify_qp_to_endpoint_.end()) return;
+    auto current = it->second.lock();
+    if (!current || current.get() == endpoint) notify_qp_to_endpoint_.erase(it);
 }
 
 void RdmaTransport::notifyWorkerThread() {

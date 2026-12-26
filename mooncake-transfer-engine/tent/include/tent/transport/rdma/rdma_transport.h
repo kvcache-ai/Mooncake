@@ -192,9 +192,29 @@ class RdmaTransport : public Transport {
     uint32_t orphan_warn_after_passes_{60};  // ~60 s at the 1 Hz tick
     size_t orphan_warnings_{0};              // reaper-owned; test-visible
 
-    // Map QP number to Endpoint for notification processing
+    // Map (context, QP number) to Endpoint for notification processing.
+    // A QP number is only unique within one channel adapter, so two RNICs
+    // can hand out the same number; keying by the bare number would let
+    // the second registration replace the first and route its completions
+    // to the wrong endpoint.
+    struct NotifyQpKey {
+        RdmaContext* context;
+        uint32_t qp_num;
+        bool operator==(const NotifyQpKey& other) const {
+            return context == other.context && qp_num == other.qp_num;
+        }
+    };
+    struct NotifyQpKeyHash {
+        size_t operator()(const NotifyQpKey& key) const noexcept {
+            size_t h = std::hash<RdmaContext*>{}(key.context);
+            h ^= std::hash<uint32_t>{}(key.qp_num) + 0x9e3779b9u + (h << 6) +
+                 (h >> 2);
+            return h;
+        }
+    };
     RWSpinlock notify_endpoint_map_lock_;
-    std::unordered_map<uint32_t, std::weak_ptr<RdmaEndPoint>>
+    std::unordered_map<NotifyQpKey, std::weak_ptr<RdmaEndPoint>,
+                       NotifyQpKeyHash>
         notify_qp_to_endpoint_;
 
     enum class NotifyCompletionAction {
@@ -213,9 +233,12 @@ class RdmaTransport : public Transport {
                                                            bool endpoint_ready);
 
     // Register/unregister notification QP (called by Endpoint)
-    void registerNotifyQp(uint32_t qp_num,
+    void registerNotifyQp(RdmaContext* context, uint32_t qp_num,
                           const std::shared_ptr<RdmaEndPoint>& endpoint);
-    void unregisterNotifyQp(uint32_t qp_num);
+    // Erases only the entry still owned by `endpoint`, so retiring one
+    // endpoint cannot drop another live endpoint's route.
+    void unregisterNotifyQp(RdmaContext* context, uint32_t qp_num,
+                            const RdmaEndPoint* endpoint);
     // Returns nullptr when no ready endpoint to the peer's device could be
     // handed out; `failure`, when given, receives why (the segment lookup or
     // connect() status as is, DeviceNotFound for no enabled context,

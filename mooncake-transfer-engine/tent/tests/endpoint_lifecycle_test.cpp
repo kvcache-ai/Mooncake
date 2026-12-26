@@ -21,7 +21,9 @@
 #include <vector>
 
 #include "tent/common/utils/string_builder.h"
+#include "tent/transport/rdma/context.h"
 #include "tent/transport/rdma/endpoint.h"
+#include "tent/transport/rdma/rdma_transport.h"
 #include "tent/transport/rdma/endpoint_store.h"
 #include "tent/transport/rdma/slice.h"
 
@@ -116,6 +118,29 @@ class EndpointStoreTestAccess {
                        std::shared_ptr<RdmaEndPoint> endpoint) {
         endpoint->beginDestroy();
         store.waiting_list_.insert(std::move(endpoint));
+    }
+};
+
+// Drives the notification routing table without an RDMA device.
+class RdmaTransportTestPeer {
+   public:
+    static void publish(RdmaTransport& transport, RdmaContext* context,
+                        uint32_t qp_num,
+                        const std::shared_ptr<RdmaEndPoint>& endpoint) {
+        transport.registerNotifyQp(context, qp_num, endpoint);
+    }
+    static void unpublish(RdmaTransport& transport, RdmaContext* context,
+                          uint32_t qp_num, const RdmaEndPoint* endpoint) {
+        transport.unregisterNotifyQp(context, qp_num, endpoint);
+    }
+    static RdmaEndPoint* target(RdmaTransport& transport, RdmaContext* context,
+                                uint32_t qp_num) {
+        RWSpinlock::ReadGuard guard(transport.notify_endpoint_map_lock_);
+        auto it = transport.notify_qp_to_endpoint_.find(
+            RdmaTransport::NotifyQpKey{context, qp_num});
+        if (it == transport.notify_qp_to_endpoint_.end()) return nullptr;
+        auto endpoint = it->second.lock();
+        return endpoint.get();
     }
 };
 
@@ -584,6 +609,37 @@ TEST_F(RdmaTeardownTest, ContextDestructorStopsOnFailedEndpointTeardown) {
             context_.reset();
         },
         "Cannot destroy RDMA context with live endpoint resources");
+}
+
+// A QP number is only unique within one channel adapter: two contexts can
+// hold notify QPs with the same number, and each must keep its own route.
+TEST(NotifyQpRoutingTest, SameQpnOnTwoContextsKeepsBothRoutes) {
+    RdmaTransport transport;
+    RdmaContext context1(transport);
+    RdmaContext context2(transport);
+    auto endpoint1 = std::make_shared<RdmaEndPoint>();
+    auto endpoint2 = std::make_shared<RdmaEndPoint>();
+    constexpr uint32_t kQpn = 77;
+
+    RdmaTransportTestPeer::publish(transport, &context1, kQpn, endpoint1);
+    RdmaTransportTestPeer::publish(transport, &context2, kQpn, endpoint2);
+    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context1, kQpn),
+              endpoint1.get());
+    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
+              endpoint2.get());
+
+    // Unregistering one context's endpoint leaves the other route live,
+    // and a stale unregister naming the wrong endpoint erases nothing.
+    RdmaTransportTestPeer::unpublish(transport, &context2, kQpn,
+                                     endpoint1.get());
+    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
+              endpoint2.get());
+    RdmaTransportTestPeer::unpublish(transport, &context1, kQpn,
+                                     endpoint1.get());
+    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context1, kQpn),
+              nullptr);
+    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
+              endpoint2.get());
 }
 
 }  // namespace
