@@ -1153,9 +1153,10 @@ Generation ObjectRoute::PublishLocked(const Stripe& stripe, KeySlot& slot,
                      std::forward<Args>(metadata_args)...)
             .metadata;
     slot.state_.fetch_or(KeySlot::kOccupied, std::memory_order_relaxed);
-    if (!metadata.group_id.empty()) {
+    if (metadata.IsGrouped()) {
         // AddMember returns null only for an empty group_id.
-        auto lease = groups_.AddMember(metadata.group_id, slot.key());
+        auto lease =
+            groups_.AddMember(std::string(metadata.group_id()), slot.key());
         assert(lease != nullptr);
         metadata.SetGroupLease(std::move(lease));
     }
@@ -1164,9 +1165,9 @@ Generation ObjectRoute::PublishLocked(const Stripe& stripe, KeySlot& slot,
 }
 
 inline void ObjectRoute::TearDownLocked(const Stripe& stripe, KeySlot& slot) {
-    const std::string& group_id = slot.record_->metadata.group_id;
-    if (!group_id.empty()) {
-        (void)groups_.RemoveMember(group_id, slot.key());
+    if (slot.record_->metadata.IsGrouped()) {
+        (void)groups_.RemoveMember(
+            std::string(slot.record_->metadata.group_id()), slot.key());
     }
     slot.record_.reset();
     slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
@@ -1191,8 +1192,8 @@ inline void ObjectRoute::RebuildGroupState() {
             continue;
         }
         const auto deadline = metadata.EvictionDeadline();
-        auto [it, inserted] =
-            max_deadline_by_group.try_emplace(metadata.group_id, deadline);
+        auto [it, inserted] = max_deadline_by_group.try_emplace(
+            std::string(metadata.group_id()), deadline);
         if (!inserted) {
             it->second = std::max(it->second, deadline);
         }
@@ -1200,13 +1201,14 @@ inline void ObjectRoute::RebuildGroupState() {
     // The group index is a leaf under a slot lock, so the loop body registers
     // membership itself.
     for (auto object : WriteCursor()) {
-        const std::string& group_id = object.metadata().group_id;
+        const std::string_view group_id = object.metadata().group_id();
         if (group_id.empty()) {
             continue;
         }
-        auto lease = groups_.AddMember(group_id, object.key());
+        const std::string group_id_str(group_id);
+        auto lease = groups_.AddMember(group_id_str, object.key());
         assert(lease != nullptr);
-        const auto it = max_deadline_by_group.find(group_id);
+        const auto it = max_deadline_by_group.find(group_id_str);
         if (it != max_deadline_by_group.end()) {
             lease->ExtendTo(it->second);
         }
