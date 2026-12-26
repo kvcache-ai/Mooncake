@@ -79,6 +79,9 @@ struct ContextState {
     int64_t evicted_by_capacity = 0;
     // Allocated only for contexts requiring grouped KV matching.
     std::shared_ptr<HybridIndex> hybrid;
+    // Set before erasing an empty context from the map. Writers holding an old
+    // shared_ptr must treat it as unregistered instead of mutating it.
+    bool retired = false;
 };
 
 struct RankCacheHitResult {
@@ -170,6 +173,8 @@ class PrefixCacheTable {
 
     std::shared_ptr<ContextState> LoadContextState(
         const ContextKey& context) const;
+    std::string StoreSharedWithState(const std::shared_ptr<ContextState>& state,
+                                     const SharedMutation& mutation);
 
     mutable std::shared_mutex context_map_mutex_;
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;

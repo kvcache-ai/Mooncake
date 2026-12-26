@@ -47,6 +47,17 @@ class PrefixCacheTableTestPeer {
         return table.LoadContextState(context) != nullptr;
     }
 
+    static std::shared_ptr<ContextState> LoadContextState(
+        const PrefixCacheTable& table, const ContextKey& context) {
+        return table.LoadContextState(context);
+    }
+
+    static std::string StoreSharedWithState(
+        PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
+        const SharedMutation& mutation) {
+        return table.StoreSharedWithState(state, mutation);
+    }
+
     static std::unique_lock<std::shared_mutex> LockContextState(
         const PrefixCacheTable& table, const ContextKey& context) {
         auto state = table.LoadContextState(context);
