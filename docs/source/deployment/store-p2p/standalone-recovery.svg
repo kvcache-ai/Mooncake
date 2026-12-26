@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="708" viewBox="0 0 1160 708" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Rebuilding routes after a standalone Master restart</title>
+  <desc id="desc">Both Real Clients retain their local caches during the outage. When the Master restarts at the same address, the clients register again and report replica locations. Once the Master restores the route for demo, B requests the object from A over peer RPC. A transfers it through TE.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #102f4c; font-size: 22px; }
+      .head { font-size: 26px; font-weight: 650; }
+      .name { font-size: 24px; font-weight: 650; }
+      .note { font-size: 19px; fill: #405b73; }
+      .mono { font-family: "SFMono-Regular",Menlo,Consolas,monospace; font-size: 20px; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .white { fill: #fff; }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .process { fill: #fff; stroke: #93b2ce; stroke-width: 1.7; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .rpc { fill: none; stroke: #225fb5; stroke-width: 3; stroke-linejoin: round; marker-end: url(#ctrl); }
+      .data { fill: none; stroke: #007a70; stroke-width: 4; marker-end: url(#payload); }
+
+      .axis { stroke: #aec4d5; stroke-width: 2; stroke-dasharray: 6 7; }
+      .accent { font-size: 22px; font-weight: 600; }
+      .muted { fill: #47627b; font-size: 21px; }
+      .sub { fill: #e3efff; font-size: 20px; }
+      .msg { fill: #1d57a7; font-size: 21px; paint-order: stroke; stroke: white; stroke-width: 8; }
+      .danger { fill: #92420c; }
+      .reply { fill: none; stroke: #225fb5; stroke-width: 2.7; stroke-dasharray: 9 5; marker-end: url(#ctrl); }
+      .end { font-size: 22px; font-weight: 600; fill: #006f64; paint-order: stroke; stroke: white; stroke-width: 9; }
+    </style>
+    <marker id="ctrl" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="payload" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#007a70"/>
+    </marker>
+  </defs>
+  <rect width="1160" height="708" fill="#fff"/>
+  <g text-anchor="middle">
+    <path class="axis" d="M180 92V688"/>
+    <path class="axis" d="M580 92V688"/>
+    <path class="axis" d="M980 92V688"/>
+    <rect x="17.5" y="10" width="325" height="82" rx="10" fill="#153d5e" stroke="none" stroke-width="1.5"/>
+    <text x="180" y="46" class="name white">Real Client A</text>
+    <text x="180" y="75" class="sub">Holds the only copy of demo</text>
+    <rect x="402" y="10" width="356" height="82" rx="10" fill="#1e5499" stroke="none" stroke-width="1.5"/>
+    <text x="580" y="46" class="name white">Master</text>
+    <text x="580" y="75" class="sub">192.0.2.10:50051</text>
+    <rect x="817.5" y="10" width="325" height="82" rx="10" fill="#153d5e" stroke="none" stroke-width="1.5"/>
+    <text x="980" y="46" class="name white">Real Client B</text>
+    <text x="980" y="75" class="sub">Requests demo</text>
+    <rect x="33" y="123" width="294" height="50" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="180" y="156" class="accent green">Local reads and writes</text>
+    <rect x="436" y="123" width="288" height="50" rx="10" fill="#fff3e3" stroke="#e5ba8a" stroke-width="1.5"/>
+    <text x="580" y="156" class="accent danger">Master exits</text>
+    <rect x="833" y="123" width="294" height="50" rx="10" fill="#fff3e3" stroke="#e5ba8a" stroke-width="1.5"/>
+    <text x="980" y="156" class="accent danger">Lookups unavailable</text>
+    <rect x="389" y="204" width="382" height="50" rx="10" fill="#eaf2ff" stroke="#a0bfe6" stroke-width="1.5"/>
+    <text x="580" y="237" class="accent blue">Restart with an empty route table</text>
+    <path class="rpc" d="M182 318H578"/>
+    <text x="380" y="305" class="msg">Re-register A and its segments</text>
+    <path class="rpc" d="M978 318H582"/>
+    <text x="780" y="305" class="msg">Re-register B and its segments</text>
+    <path class="rpc" d="M182 389H578"/>
+    <text x="380" y="376" class="msg">Scan index and report demo’s location</text>
+    <path class="rpc" d="M978 389H582"/>
+    <text x="780" y="376" class="msg">Scan index and report local replicas</text>
+    <rect x="405" y="416" width="350" height="50" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="580" y="449" class="accent green">Route restored (demo → A)</text>
+    <path class="rpc" d="M978 505H582"/>
+    <text x="780" y="492" class="msg">Look up demo</text>
+    <path class="reply" d="M582 562H978"/>
+    <text x="780" y="549" class="msg">Return A’s peer RPC address</text>
+    <path class="rpc" d="M978 622H182"/>
+    <text x="580" y="609" class="msg">Request demo over peer RPC</text>
+    <path class="data" d="M182 683H978"/>
+    <text x="580" y="670" class="end">TE transfers demo from A to B</text>
+  </g>
+</svg>

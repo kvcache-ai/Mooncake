@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="914" viewBox="0 0 1080 914" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">How storage events drive tiering</title>
+  <desc id="desc">After S1 commits J, EventCenter delivers the commit event to the offload policy, which can select a cold key K from the tier. A later access to K in S2 triggers a promotion check. Policies submit background tasks to MigrationEngine when their conditions are met.</desc>
+  <defs>
+    <style>text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; }</style>
+    <marker id="c" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#225fb5"/></marker>
+    <marker id="e" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#be570e"/></marker>
+    <marker id="d" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#008076"/></marker>
+    <marker id="r" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#8155af"/></marker>
+  </defs>
+  <rect width="1080" height="914" fill="#fff"/>
+  <text x="25" y="53" font-size="31" font-weight="700" fill="#102f4c" text-anchor="start">How storage events drive tiering</text>
+  <path d="M622 42h43" fill="none" stroke="#be570e" stroke-width="3.4" stroke-linejoin="round" stroke-dasharray="2 7" stroke-linecap="round" marker-end="url(#e)"/>
+  <text x="675" y="49" font-size="19" font-weight="700" fill="#9d460c" text-anchor="start">Events</text>
+  <path d="M766 42h43" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="819" y="49" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="start">Tasks</text>
+  <path d="M910 42h43" fill="none" stroke="#008076" stroke-width="4.8" stroke-linejoin="round" marker-end="url(#d)"/>
+  <text x="963" y="49" font-size="19" font-weight="700" fill="#006f64" text-anchor="start">Data</text>
+  <path d="M24 75H1056" fill="none" stroke="#c3d5e3" stroke-width="1.5" stroke-linejoin="round" />
+  <rect x="24" y="96" width="495" height="87" rx="10" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <rect x="561" y="96" width="495" height="87" rx="10" fill="#fff4e7" stroke="#e3ba8d" stroke-width="1.6"/>
+  <text x="271" y="130" font-size="23" font-weight="700" fill="#006f64" text-anchor="middle">S1 · DRAM tier</text>
+  <text x="271" y="162" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Write and commit a new key J</text>
+  <text x="808" y="130" font-size="23" font-weight="700" fill="#9d460c" text-anchor="middle">S2 · SSD tier</text>
+  <text x="808" y="162" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Later, read K after offload</text>
+  <path d="M190 183V249" fill="none" stroke="#be570e" stroke-width="3.4" stroke-linejoin="round" stroke-dasharray="2 7" stroke-linecap="round" marker-end="url(#e)"/>
+  <text x="208" y="223" font-size="20" font-weight="700" fill="#9d460c" text-anchor="start">COMMIT · J</text>
+  <path d="M731 183V249" fill="none" stroke="#be570e" stroke-width="3.4" stroke-linejoin="round" stroke-dasharray="2 7" stroke-linecap="round" marker-end="url(#e)"/>
+  <text x="749" y="223" font-size="20" font-weight="700" fill="#9d460c" text-anchor="start">ACCESS · K</text>
+  <rect x="24" y="250" width="1032" height="72" rx="10" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="540" y="295" font-size="24" font-weight="700" fill="#fff" text-anchor="middle">EventCenter · Dispatch events to subscribers by type</text>
+  <path d="M272 323V382" fill="none" stroke="#be570e" stroke-width="3.4" stroke-linejoin="round" stroke-dasharray="2 7" stroke-linecap="round" marker-end="url(#e)"/>
+  <text x="292" y="360" font-size="19" font-weight="400" fill="#9d460c" text-anchor="start">Commit event</text>
+  <path d="M808 323V382" fill="none" stroke="#be570e" stroke-width="3.4" stroke-linejoin="round" stroke-dasharray="2 7" stroke-linecap="round" marker-end="url(#e)"/>
+  <text x="828" y="360" font-size="19" font-weight="400" fill="#9d460c" text-anchor="start">Access event</text>
+  <rect x="24" y="383" width="495" height="136" rx="10" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <rect x="561" y="383" width="495" height="136" rx="10" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="271" y="418" font-size="23" font-weight="700" fill="#1d57a7" text-anchor="middle">Offload policy</text>
+  <text x="271" y="458" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Has S1 reached its high watermark?</text>
+  <text x="271" y="493" font-size="20" font-weight="400" fill="#415d75" text-anchor="middle">Select a cold block in S1 (K in this case)</text>
+  <text x="808" y="418" font-size="23" font-weight="700" fill="#1d57a7" text-anchor="middle">Promotion policy (Onboard)</text>
+  <text x="808" y="458" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Has K reached the read heat threshold?</text>
+  <text x="808" y="493" font-size="20" font-weight="400" fill="#415d75" text-anchor="middle">Evaluate only the accessed key (K)</text>
+  <path d="M272 520V594" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <path d="M808 520V594" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="540" y="552" font-size="19.5" font-weight="400" fill="#415d75" text-anchor="middle">Check the target tier, replicas, and in-flight work</text>
+  <text x="540" y="580" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">Submit a task only if the checks pass</text>
+  <rect x="24" y="595" width="1032" height="293" rx="12" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="540" y="635" font-size="24" font-weight="700" fill="#102f4c" text-anchor="middle">MigrationEngine · Background execution</text>
+  <path d="M49 656H1031" fill="none" stroke="#c3d5e3" stroke-width="1.5" stroke-linejoin="round" />
+  <rect x="51" y="708" width="194" height="126" rx="10" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <rect x="835" y="708" width="194" height="126" rx="10" fill="#fff4e7" stroke="#e3ba8d" stroke-width="1.6"/>
+  <text x="148" y="762" font-size="25" font-weight="700" fill="#006f64" text-anchor="middle">S1</text>
+  <text x="148" y="798" font-size="21" font-weight="700" fill="#006f64" text-anchor="middle">DRAM</text>
+  <text x="932" y="762" font-size="25" font-weight="700" fill="#9d460c" text-anchor="middle">S2</text>
+  <text x="932" y="798" font-size="21" font-weight="700" fill="#9d460c" text-anchor="middle">SSD</text>
+  <text x="540" y="690" font-size="22" font-weight="700" fill="#102f4c" text-anchor="middle">Offload K</text>
+  <text x="540" y="719" font-size="19" font-weight="400" fill="#415d75" text-anchor="middle">Make K readable in S2, then remove it from S1</text>
+  <path d="M246 739H834" fill="none" stroke="#008076" stroke-width="4.8" stroke-linejoin="round" marker-end="url(#d)"/>
+  <path d="M834 795H246" fill="none" stroke="#008076" stroke-width="4.8" stroke-linejoin="round" marker-end="url(#d)"/>
+  <text x="540" y="827" font-size="22" font-weight="700" fill="#102f4c" text-anchor="middle">Promote K</text>
+  <text x="540" y="857" font-size="19" font-weight="400" fill="#415d75" text-anchor="middle">Add K to S1 and keep the replica in S2</text>
+</svg>

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="774" viewBox="0 0 1160 774" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Redis failover and route recovery</title>
+  <desc id="desc">Master A records location changes in the Redis OpLog. Standby Master B replays them. After A exits, B wins the election, catches up on the log, and restores the metadata. The Real Clients discover B through Redis and reconnect. Real Client A still holds demo.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #102f4c; font-size: 22px; }
+      .head { font-size: 26px; font-weight: 650; }
+      .name { font-size: 24px; font-weight: 650; }
+      .note { font-size: 19px; fill: #405b73; }
+      .mono { font-family: "SFMono-Regular",Menlo,Consolas,monospace; font-size: 20px; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .white { fill: #fff; }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .process { fill: #fff; stroke: #93b2ce; stroke-width: 1.7; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .rpc { fill: none; stroke: #225fb5; stroke-width: 3; stroke-linejoin: round; marker-end: url(#ctrl); }
+      .data { fill: none; stroke: #007a70; stroke-width: 4; marker-end: url(#payload); }
+
+      .axis { stroke: #aec4d5; stroke-width: 2; stroke-dasharray: 6 7; }
+      .accent { font-size: 22px; font-weight: 600; }
+      .muted { fill: #47627b; font-size: 21px; }
+      .sub { fill: #e3efff; font-size: 20px; }
+      .msg { fill: #1d57a7; font-size: 21px; paint-order: stroke; stroke: white; stroke-width: 8; }
+      .danger { fill: #92420c; }
+      .reply { fill: none; stroke: #225fb5; stroke-width: 2.7; stroke-dasharray: 9 5; marker-end: url(#ctrl); }
+      .end { font-size: 22px; font-weight: 600; fill: #006f64; paint-order: stroke; stroke: white; stroke-width: 9; }
+    </style>
+    <marker id="ctrl" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="payload" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#007a70"/>
+    </marker>
+  </defs>
+  <rect width="1160" height="774" fill="#fff"/>
+  <g text-anchor="middle">
+    <path class="axis" d="M146 92V220"/>
+    <path class="axis" d="M435 92V617"/>
+    <path class="axis" d="M725 92V674"/>
+    <path class="axis" d="M1014 92V674"/>
+    <rect x="12" y="10" width="268" height="82" rx="10" fill="#153d5e" stroke="none" stroke-width="1.5"/>
+    <text x="146" y="46" class="name white">Master A</text>
+    <text x="146" y="75" class="sub">Initial primary</text>
+    <rect x="301" y="10" width="268" height="82" rx="10" fill="#1e5499" stroke="none" stroke-width="1.5"/>
+    <text x="435" y="46" class="name white">Redis</text>
+    <text x="435" y="75" class="sub">Primary lease and OpLog</text>
+    <rect x="591" y="10" width="268" height="82" rx="10" fill="#153d5e" stroke="none" stroke-width="1.5"/>
+    <text x="725" y="46" class="name white">Master B</text>
+    <text x="725" y="75" class="sub">Initial standby</text>
+    <rect x="880" y="10" width="268" height="82" rx="10" fill="#153d5e" stroke="none" stroke-width="1.5"/>
+    <text x="1014" y="46" class="name white">Real Clients A and B</text>
+    <text x="1014" y="75" class="sub">Find the primary via Redis</text>
+    <path class="rpc" d="M148 160H433"/>
+    <text x="290.5" y="147" class="msg">Renew lease, log routes</text>
+    <path class="reply" d="M437 160H723"/>
+    <text x="580" y="147" class="msg">B replays the OpLog</text>
+    <rect x="21" y="194" width="250" height="50" rx="10" fill="#fff3e3" stroke="#e5ba8a" stroke-width="1.5"/>
+    <text x="146" y="227" class="accent danger">Master A exits</text>
+    <rect x="313" y="194" width="244" height="50" rx="10" fill="#fff3e3" stroke="#e5ba8a" stroke-width="1.5"/>
+    <text x="435" y="227" class="accent danger">Lease expires</text>
+    <rect x="604" y="194" width="242" height="50" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="725" y="227" class="accent green">B has caught up</text>
+    <rect x="888" y="194" width="252" height="50" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="1014" y="227" class="accent green">Local I/O continues</text>
+    <path class="rpc" d="M723 294H437"/>
+    <text x="580" y="281" class="msg">Enter election</text>
+    <path class="reply" d="M437 353H723"/>
+    <text x="580" y="340" class="msg">B acquires the lease</text>
+    <rect x="524" y="385" width="402" height="50" rx="10" fill="#eaf2ff" stroke="#a0bfe6" stroke-width="1.5"/>
+    <text x="725" y="418" class="accent blue">Catch up and restore metadata</text>
+    <rect x="524" y="460" width="402" height="50" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="725" y="493" class="accent green">Master B starts serving routes</text>
+    <path class="rpc" d="M1012 551H437"/>
+    <text x="724.5" y="538" class="msg">Look up the current primary’s RPC address</text>
+    <path class="reply" d="M437 610H1012"/>
+    <text x="724.5" y="597" class="msg">Return B’s address, 192.0.2.20:50051</text>
+    <path class="rpc" d="M1012 674H727"/>
+    <text x="869.5" y="638" class="msg">Reconnect to B and</text>
+    <text x="869.5" y="662" class="msg">re-register as needed</text>
+    <rect x="13" y="706" width="1134" height="56" rx="10" fill="#e3f6f1" stroke="#84cbbb" stroke-width="1.5"/>
+    <text x="580" y="742" class="accent green">Master B serves routes. Real Client A still holds demo.</text>
+  </g>
+</svg>

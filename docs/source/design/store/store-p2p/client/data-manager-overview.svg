@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="843" viewBox="0 0 1080 843" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">DataManager components</title>
+  <desc id="desc">Local and peer requests use A's DataManager. Each tier has its own index and pool. The tiers share key registration, I/O protection, copy and transfer services, and tiering policies.</desc>
+  <defs>
+    <style>text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; }</style>
+    <marker id="c" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#225fb5"/></marker>
+    <marker id="e" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#be570e"/></marker>
+    <marker id="d" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#008076"/></marker>
+    <marker id="r" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#8155af"/></marker>
+  </defs>
+  <rect width="1080" height="843" fill="#fff"/>
+  <text x="25" y="53" font-size="31" font-weight="700" fill="#102f4c" text-anchor="start">DataManager components</text>
+  <path d="M766 42h43" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="819" y="49" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="start">I/O</text>
+  <path d="M910 42h43" fill="none" stroke="#8155af" stroke-width="3" stroke-linejoin="round" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#r)"/>
+  <text x="963" y="49" font-size="19" font-weight="700" fill="#7043a3" text-anchor="start">Updates</text>
+  <path d="M24 75H1056" fill="none" stroke="#c3d5e3" stroke-width="1.5" stroke-linejoin="round" />
+  <rect x="24" y="96" width="1032" height="723" rx="14" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="48" y="135" font-size="25" font-weight="700" fill="#102f4c" text-anchor="start">A · Real Client</text>
+  <text x="1032" y="135" font-size="22" font-weight="700" fill="#102f4c" text-anchor="end">P2PClientService</text>
+  <rect x="48" y="157" width="300" height="85" rx="10" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="198" y="191" font-size="22" font-weight="700" fill="#1d57a7" text-anchor="middle">Local requests</text>
+  <text x="198" y="223" font-size="18" font-weight="400" fill="#102f4c" text-anchor="middle">Direct or via a Dummy Client</text>
+  <rect x="367" y="157" width="345" height="85" rx="10" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="539.5" y="191" font-size="22" font-weight="700" fill="#1d57a7" text-anchor="middle">Peer requests</text>
+  <text x="539.5" y="223" font-size="17" font-weight="400" fill="#102f4c" text-anchor="middle">ClientRpcService handles peer RPCs</text>
+  <rect x="731" y="157" width="301" height="85" rx="10" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="881.5" y="191" font-size="22" font-weight="700" fill="#7043a3" text-anchor="middle">Location updates</text>
+  <text x="881.5" y="223" font-size="19" font-weight="400" fill="#102f4c" text-anchor="middle">Report to the Master</text>
+  <path d="M116 243V301" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="133" y="279" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="start">Local I/O</text>
+  <path d="M453 243V301" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="470" y="279" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="start">Peer I/O</text>
+  <path d="M768 301V243" fill="none" stroke="#8155af" stroke-width="3" stroke-linejoin="round" stroke-dasharray="8 6" stroke-linecap="round" marker-end="url(#r)"/>
+  <text x="786" y="279" font-size="18" font-weight="700" fill="#7043a3" text-anchor="start">Replica added or removed</text>
+  <rect x="47" y="302" width="986" height="494" rx="14" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="70" y="341" font-size="26" font-weight="700" fill="#102f4c" text-anchor="start">DataManager</text>
+  <text x="1009" y="339" font-size="21" font-weight="400" fill="#415d75" text-anchor="end">Manages A's local cache</text>
+  <path d="M68 358H1012" fill="none" stroke="#c3d5e3" stroke-width="1.5" stroke-linejoin="round" />
+  <text x="71" y="391" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="start">Shared across tiers</text>
+  <rect x="70" y="406" width="277" height="83" rx="10" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="208.5" y="439" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Keys and I/O protection</text>
+  <text x="208.5" y="471" font-size="17" font-weight="400" fill="#415d75" text-anchor="middle">Track keys and protect blocks</text>
+  <rect x="362" y="406" width="325" height="83" rx="10" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="524.5" y="439" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Copies and transfers</text>
+  <text x="524.5" y="471" font-size="18" font-weight="400" fill="#415d75" text-anchor="middle">Local copies and TE operations</text>
+  <rect x="702" y="406" width="309" height="83" rx="10" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="856.5" y="439" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">Tiering and reclamation</text>
+  <text x="856.5" y="471" font-size="18" font-weight="400" fill="#415d75" text-anchor="middle">Events, migration, and eviction</text>
+  <text x="71" y="528" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="start">Per tier</text>
+  <rect x="70" y="544" width="459" height="229" rx="12" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="89" y="579" font-size="23" font-weight="700" fill="#006f64" text-anchor="start">S1 · DRAM</text>
+  <text x="511" y="579" font-size="20" font-weight="700" fill="#006f64" text-anchor="end">TilerManager</text>
+  <rect x="88" y="597" width="423" height="59" rx="10" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="104" y="633" font-size="20" font-weight="700" fill="#102f4c" text-anchor="start">BlockIndex</text>
+  <text x="494" y="633" font-size="20" font-weight="700" fill="#006f64" text-anchor="end">Key → memory block</text>
+  <path d="M301 656V695" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="315" y="682" font-size="18" font-weight="400" fill="#1d57a7" text-anchor="start">Block handle</text>
+  <rect x="88" y="695" width="423" height="59" rx="10" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="104" y="731" font-size="20" font-weight="700" fill="#102f4c" text-anchor="start">BlockPool</text>
+  <text x="494" y="731" font-size="19" font-weight="400" fill="#102f4c" text-anchor="end">Arenas 0 and 1</text>
+  <rect x="552" y="544" width="459" height="229" rx="12" fill="#fff4e7" stroke="#e3ba8d" stroke-width="1.6"/>
+  <text x="571" y="579" font-size="23" font-weight="700" fill="#9d460c" text-anchor="start">S2 · SSD</text>
+  <text x="993" y="579" font-size="20" font-weight="700" fill="#9d460c" text-anchor="end">TilerManager</text>
+  <rect x="570" y="597" width="423" height="59" rx="10" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="586" y="633" font-size="20" font-weight="700" fill="#102f4c" text-anchor="start">BlockIndex</text>
+  <text x="976" y="633" font-size="20" font-weight="700" fill="#9d460c" text-anchor="end">Key → file extent</text>
+  <path d="M783 656V695" fill="none" stroke="#225fb5" stroke-width="3" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="797" y="682" font-size="18" font-weight="400" fill="#1d57a7" text-anchor="start">Block handle</text>
+  <rect x="570" y="695" width="423" height="59" rx="10" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="586" y="731" font-size="20" font-weight="700" fill="#102f4c" text-anchor="start">BlockPool</text>
+  <text x="976" y="731" font-size="19" font-weight="400" fill="#102f4c" text-anchor="end">Files 0 and 1</text>
+</svg>
