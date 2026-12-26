@@ -3,16 +3,31 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "transfer_engine.h"
+#include "transfer_task.h"
 #include "types.h"
 
 namespace mooncake::store {
 struct GatherReadRange {
     uint64_t offset;  // Absolute address in a mounted CPU Store segment.
     uint64_t length;
+};
+
+// One contiguous destination run inside the reader's mounted segment.
+// A batch request may contain multiple targets; the owner writes each target
+// independently and returns a result per target.
+struct GatherReadTarget {
+    uint64_t destination = 0;
+    uint64_t capacity = 0;
+    std::vector<GatherReadRange> ranges;
+    // 0 = pack small fragments through staging, 1 = write directly from the
+    // owner's registered source memory.
+    uint8_t strategy = 0;
 };
 
 // One owner and one contiguous destination run, possibly spanning keys.
@@ -26,6 +41,36 @@ struct GatherReadPlan {
 std::vector<GatherReadPlan> PlanGatherReads(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     const std::vector<std::string>& endpoints);
+
+// Experimental GET-via-WRITE switch. When MC_STORE_READ_VIA_WRITE is enabled,
+// plain Store reads are submitted as owner-initiated WRITEs through the gather
+// service instead of reader-initiated READs.
+bool ForceReadViaWrite();
+
+// The transport protocol used by owner-push. Defaults to "rdma"; deployments
+// whose self-developed NIC uses a different transport name can override it
+// with MC_STORE_OWNER_PUSH_PROTOCOL without changing the Store protocol.
+std::string OwnerPushProtocol();
+bool IsOwnerPushProtocol(const std::string& protocol);
+
+// When enabled, owner-push requests never fall back to a reader-initiated
+// READ. Transient capacity pressure is handled by the client/session pool and
+// the owner worker queue. Only meaningful with MC_STORE_READ_VIA_WRITE=1.
+bool ForceReadViaWriteStrict();
+inline bool ForceReadViaWriteNoFallback() {
+    return ForceReadViaWrite() && ForceReadViaWriteStrict();
+}
+
+// Upper bound on one owner-push execution wait (queueing + DMA). On expiry the
+// request fails with Unknown instead of blocking the caller indefinitely and
+// instead of falling back to a reader-issued READ while owner writes may still
+// land. Override with MC_STORE_OWNER_PUSH_EXEC_MS.
+std::chrono::milliseconds OwnerPushExecTimeout();
+
+// Clears the process-wide cached gather-read environment. Production resolves
+// the configuration once; tests that intentionally mutate the process
+// environment use this hook between cases.
+void ResetGatherReadConfigForTest();
 
 enum class GatherReadCompletion : uint8_t {
     Completed,
@@ -69,12 +114,42 @@ struct GatherReadResult {
     }
 };
 
+// Aggregated result for a multi-target owner-push request. Target results use
+// the same wire shape as a single request, so success paths stay compact and
+// failures retain exact completed spans per target.
+struct GatherReadBatchResult {
+    GatherReadCompletion completion = GatherReadCompletion::Rejected;
+    std::string error;
+    uint64_t bytes = 0;
+    std::vector<GatherReadResult> targets;  // Same order as the request.
+    bool ok() const { return completion == GatherReadCompletion::Completed; }
+    bool rejected() const {
+        return completion == GatherReadCompletion::Rejected ||
+               completion == GatherReadCompletion::SessionExpired;
+    }
+    bool drained() const {
+        return ok() || rejected() ||
+               completion == GatherReadCompletion::FailedDrained;
+    }
+};
+
 struct GatherReadOptions {
     size_t workers = 8;
+    // Control-plane RPC threads. Data handlers suspend on the worker pool, so
+    // these only serve open/fence/close; but a fence blocks while its read
+    // still holds the session, so one thread per worker keeps the worst case
+    // covered. Zero selects max(workers, 8).
+    size_t rpc_threads = 0;
     size_t chunk_bytes = 512 * 1024;
     size_t pipeline_depth = 2;
     size_t max_ranges = 131072;
-    size_t max_bytes = 512 * 1024 * 1024;
+    size_t max_bytes = 8ULL * 1024 * 1024 * 1024;
+    // Unset uses MC_STORE_OWNER_PUSH_QUEUE_MS (default 3000 ms).
+    std::optional<std::chrono::milliseconds> queue_timeout;
+    // Upper bound on targets accepted in one batch RPC and on the aggregate
+    // range count / byte budget across all targets. Prevents a single client
+    // from turning one owner queue slot into an unbounded request.
+    size_t max_batch_targets = 16384;
 };
 
 // Store-owned service for mounted CPU segments. removeSource waits for active
@@ -116,6 +191,18 @@ class GatherReadOperation {
     friend class GatherReadClient;
 };
 
+class GatherReadBatchOperation {
+   public:
+    GatherReadBatchResult wait() const;
+    GatherReadBatchResult waitFor(std::chrono::milliseconds timeout) const;
+
+   private:
+    struct State;
+    explicit GatherReadBatchOperation(std::shared_ptr<State> state);
+    std::shared_ptr<State> state_;
+    friend class GatherReadClient;
+};
+
 // One persistent RPC connection and at most one in-flight operation per client.
 // Independent clients may run concurrently, sharing the same TransferEngine.
 // No automatic retry or fallback after submission. Unknown means the control
@@ -130,6 +217,9 @@ class GatherReadClient {
         const std::string& service_endpoint,
         std::chrono::milliseconds rpc_timeout = std::chrono::seconds(60),
         const std::string& expected_owner = "");
+    // Destroying the handle does not cancel an operation that was already
+    // submitted: the operation keeps the session, connection and destination
+    // registration alive until it drains or the fence budget quarantines it.
     ~GatherReadClient();
     bool available() const;
     bool retired() const;
@@ -140,13 +230,57 @@ class GatherReadClient {
     // GPU consumers must establish GPUDirect RDMA visibility before use.
     GatherReadOperation submitGatherRead(
         const std::vector<GatherReadRange>& ranges, void* destination,
-        size_t destination_capacity,
+        size_t destination_capacity, std::shared_ptr<void> destination_lifetime,
+        bool direct = false);
+
+    // Submit several independent destination runs through one RPC and one
+    // session sequence. The returned operation owns destination_lifetime until
+    // every target has drained.
+    GatherReadBatchOperation submitGatherReadBatch(
+        const std::vector<GatherReadTarget>& targets,
         std::shared_ptr<void> destination_lifetime);
+
+    // Reserve the single in-flight slot up front so callers can pick a client
+    // under their own lock and start the RPC without holding it. Every
+    // submitReserved* fallible path releases the slot.
+    bool tryReserve();
+    GatherReadOperation submitReservedGatherRead(
+        const std::vector<GatherReadRange>& ranges, void* destination,
+        size_t destination_capacity, std::shared_ptr<void> destination_lifetime,
+        bool direct = false);
+    GatherReadBatchOperation submitReservedGatherReadBatch(
+        const std::vector<GatherReadTarget>& targets,
+        std::shared_ptr<void> destination_lifetime);
+    void release();
+
+    // Called after an in-flight operation releases the connection (success,
+    // drained failure, or quarantine). Used by the client pool to wake waiters
+    // without polling.
+    void setOnRelease(std::function<void()> on_release);
 
    private:
     class Impl;
     std::shared_ptr<Impl> impl_;
 };
+
+// Wrap an accepted gather operation in a TransferFuture. When a fallback is
+// supplied, a rejected request wrote no bytes and may use it; a request that
+// started writing is never replayed. Strict/no-fallback callers pass an empty
+// fallback.
+std::optional<mooncake::TransferFuture> MakeWriteReadFuture(
+    std::optional<GatherReadOperation> operation,
+    std::function<std::optional<mooncake::TransferFuture>()> fallback);
+
+// Batch counterpart of MakeWriteReadFuture. A rejected batch wrote no bytes and
+// may use fallback; a batch that started writing is never replayed.
+std::optional<mooncake::TransferFuture> MakeWriteReadBatchFuture(
+    std::optional<GatherReadBatchOperation> operation,
+    std::function<std::optional<mooncake::TransferFuture>()> fallback);
+
+// A completed TransferFuture carrying an error. Used by strict read-via-write
+// mode when no owner-push operation can be submitted.
+std::optional<mooncake::TransferFuture> MakeFailedReadFuture(
+    mooncake::ErrorCode code);
 
 // Runs on the service RPC thread at the start of session open, before the
 // session lock. Production leaves this empty.

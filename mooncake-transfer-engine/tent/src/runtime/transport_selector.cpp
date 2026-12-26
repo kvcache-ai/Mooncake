@@ -121,6 +121,7 @@ std::vector<SelectionPolicy> TransportSelector::getDefaultPolicies() {
 
 void TransportSelector::loadPolicies() {
     policies_.clear();
+    has_size_constraint_ = false;
 
     // Try to load from configuration - read from "policy" subtree
     auto policies_array = config_->getArray<json>("policy");
@@ -296,14 +297,26 @@ void TransportSelector::loadPolicies() {
         LOG(INFO) << "Loaded transport policy: " << policy.name
                   << " (segment_type=" << segment_type_str
                   << ", transports_count=" << policy.transports.size() << ")";
+        if (policy.min_size.has_value() || policy.max_size.has_value()) {
+            has_size_constraint_ = true;
+        }
         policies_.push_back(std::move(policy));
     }
 }
 
 TransportSelector::TransportSelector(std::shared_ptr<Config> config)
     : config_(config),
-      force_tcp_(config_->get("transports/force_tcp", false)),
-      force_fabric_(config_->get("transports/force_fabric", false)) {
+      force_tcp_(config_->get(TentConfigKeys::all().force_tcp.path, false)),
+      force_fabric_(
+          config_->get(TentConfigKeys::all().force_fabric.path, false)) {
+    loadPolicies();
+}
+
+TransportSelector::TransportSelector(std::shared_ptr<Config> config,
+                                     TransportConfig::ForceMode mode)
+    : config_(std::move(config)),
+      force_tcp_(mode == TransportConfig::ForceMode::Tcp),
+      force_fabric_(mode == TransportConfig::ForceMode::Fabric) {
     loadPolicies();
 }
 
@@ -491,6 +504,11 @@ bool TransportSelector::isTransportAvailable(
         return false;
     }
 
+    if (type == NVLINK && context.segment_type == SegmentType::Memory &&
+        !context.local_segment && !context.nvlink_peer_ready) {
+        return false;
+    }
+
     // Device IPC makes a same-host peer's buffer locally addressable.
     const bool mlu_ipc =
         type == MLU && !context.local_segment && context.mlu_ipc;
@@ -518,6 +536,12 @@ bool TransportSelector::isTransportAvailable(
     // The IPC route copies the original buffers; only the network leg of a
     // staged request runs on host stage buffers.
     if (context.host_staging && !xpu_ipc && !mlu_ipc) {
+        if (context.buffer_transports &&
+            std::find(context.buffer_transports->begin(),
+                      context.buffer_transports->end(),
+                      type) == context.buffer_transports->end()) {
+            return false;
+        }
         return (type == RDMA || type == FABRIC || type == TCP ||
                 type == HP_TCP) &&
                caps.dram_to_dram;
@@ -612,13 +636,41 @@ SelectionResult TransportSelector::select(
     static const std::vector<TransportType> kEmpty;
     static const std::vector<TransportType> kTcpOnly{TCP};
     static const std::vector<TransportType> kFabricOnly{FABRIC};
-    const auto& raw =
+    const TransportType local_device_transport =
+        !context.local_segment ? UNSPEC
+        : (context.local_memory_type == MTYPE_TPU ||
+           context.remote_memory_type == MTYPE_TPU)
+            ? TPU
+        : (context.local_memory_type == MTYPE_XPU ||
+           context.remote_memory_type == MTYPE_XPU)
+            ? XPU
+            : UNSPEC;
+    const auto& base_raw =
         force_tcp_ && context.segment_type == SegmentType::Memory ? kTcpOnly
         : force_fabric_ && context.segment_type == SegmentType::Memory
             ? kFabricOnly
         : !matching_policy->transports.empty() ? matching_policy->transports
         : context.buffer_transports            ? *context.buffer_transports
                                                : kEmpty;
+    // A local device<->host or intra-process device copy is not a network hop.
+    // When force_tcp, force_fabric, or a matching policy lists only network
+    // transports, keep the local device transport (TPU or XPU) first so local
+    // staging and device copies stay off TCP's RPC fallback and do not fail
+    // when the policy names only RDMA/HP TCP/Fabric.
+    std::vector<TransportType> local_device_raw;
+    const auto* raw_ptr = &base_raw;
+    if (local_device_transport != UNSPEC &&
+        context.segment_type == SegmentType::Memory &&
+        std::find(base_raw.begin(), base_raw.end(), local_device_transport) ==
+            base_raw.end() &&
+        (force_tcp_ || force_fabric_ || !matching_policy->transports.empty())) {
+        local_device_raw.reserve(base_raw.size() + 1);
+        local_device_raw.push_back(local_device_transport);
+        local_device_raw.insert(local_device_raw.end(), base_raw.begin(),
+                                base_raw.end());
+        raw_ptr = &local_device_raw;
+    }
+    const auto& raw = *raw_ptr;
 
     if (transport_index < 0) return result;
     const int original_index = transport_index;

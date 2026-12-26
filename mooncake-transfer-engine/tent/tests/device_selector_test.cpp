@@ -998,6 +998,202 @@ TEST(DeviceSelectorTransmitTest, PostedBytesTrackTheHardwareBacklog) {
     EXPECT_EQ(sel->getPostedBytes(7), 0u);  // unknown device
 }
 
+// ---------------------------------------------------------------------------
+// A posting round: single-slice choices made against the load read when the
+// round started, with the shared counters charged ahead of the placements.
+// ---------------------------------------------------------------------------
+
+const Topology::MemEntry* cpu0(const DeviceSelector& sel) {
+    return sel.getTopology()->getMemEntry("cpu:0");
+}
+
+TEST(DeviceSelectorRoundTest, SpreadsSlicesOverEqualDevices) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    ASSERT_TRUE(round.active());
+    const uint64_t kSlice = 4096;
+    int hits[2] = {0, 0};
+    for (int i = 0; i < 64; ++i) {
+        int dev = -1;
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), kSlice, PRIO_HIGH,
+                                         ~0ULL, dev));
+        ASSERT_TRUE(dev == kDev0 || dev == kDev1);
+        ++hits[dev];
+    }
+    // Equal links and no other load: each new slice goes to the device with
+    // less placed so far, as allocate() would with its own charges.
+    EXPECT_EQ(hits[0], 32);
+    EXPECT_EQ(hits[1], 32);
+    sel->endRound(round);
+    EXPECT_FALSE(round.active());
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 32 * kSlice);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), 32 * kSlice);
+}
+
+TEST(DeviceSelectorRoundTest, SharedCountersNeverHoldLessThanPlaced) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    uint64_t placed[2] = {0, 0};
+    const uint64_t kSlice = 64 * 1024;
+    for (int i = 0; i < 40; ++i) {
+        int dev = -1;
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), kSlice, PRIO_HIGH,
+                                         ~0ULL, dev));
+        placed[dev] += kSlice;
+        // A release racing the round (a slice failed before posting) takes
+        // its bytes out of a counter that already holds them.
+        EXPECT_GE(sel->getInflightBytes(kDev0), placed[0]);
+        EXPECT_GE(sel->getInflightBytes(kDev1), placed[1]);
+    }
+    // One placed slice fails before the round ends.
+    ASSERT_TRUE(sel->release(kDev0, kSlice, 0.0).ok());
+    sel->endRound(round);
+    EXPECT_EQ(sel->getInflightBytes(kDev0), placed[0] - kSlice);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), placed[1]);
+    // The rest complete.
+    ASSERT_TRUE(sel->releaseBatch(kDev0, placed[0] - kSlice, 0, 0.0).ok());
+    ASSERT_TRUE(sel->releaseBatch(kDev1, placed[1], 0, 0.0).ok());
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 0u);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), 0u);
+}
+
+TEST(DeviceSelectorRoundTest, LoadAtTheStartOfTheRoundSteersIt) {
+    auto sel = makeTwoNicSelector();
+    // Another worker has 1 MiB on device 0.
+    ASSERT_TRUE(sel->chargeDevice(kDev0, kMiB).ok());
+    int dev = -1;
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    // 1 MiB of 4 KiB slices goes to device 1 before device 0 takes one.
+    for (int i = 0; i < 256; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         ~0ULL, dev));
+        ASSERT_EQ(dev, kDev1) << "slice " << i;
+    }
+    sel->endRound(round);
+}
+
+TEST(DeviceSelectorRoundTest, UnavailableDeviceGetsNothingMore) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    int dev = -1;
+    ASSERT_TRUE(
+        sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, ~0ULL, dev));
+    ASSERT_TRUE(sel->setDeviceAvailable(kDev1, false).ok());
+    for (int i = 0; i < 16; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         ~0ULL, dev));
+        EXPECT_EQ(dev, kDev0);
+    }
+    sel->endRound(round);
+}
+
+TEST(DeviceSelectorRoundTest, LeavesWhatItDoesNotServeToAllocate) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    int dev = -1;
+    // No round begun.
+    EXPECT_FALSE(
+        sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, ~0ULL, dev));
+    sel->beginRound(round);
+    // No eligible device: allocate() reports the error.
+    EXPECT_FALSE(
+        sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, 0, dev));
+    EXPECT_FALSE(
+        sel->allocateInRound(round, nullptr, 4096, PRIO_HIGH, ~0ULL, dev));
+    sel->endRound(round);
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 0u);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), 0u);
+    // Baseline mode keeps no inflight count, so there is nothing to batch.
+    sel->setSmartSelection(false);
+    sel->beginRound(round);
+    EXPECT_FALSE(round.active());
+    EXPECT_FALSE(
+        sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH, ~0ULL, dev));
+}
+
+TEST(DeviceSelectorRoundTest, OverlappingMasksCountOnlyPlacedBytes) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    int dev = -1;
+    ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                     1ULL << kDev0, dev));
+    ASSERT_EQ(dev, kDev0);
+    // With both NICs eligible, only the first 4 KiB is actual load.
+    for (int i = 0; i < 15; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         ~0ULL, dev));
+    }
+    sel->endRound(round);
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 8 * 4096u);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), 8 * 4096u);
+}
+
+TEST(DeviceSelectorRoundTest, AddressReuseDoesNotReuseAnotherLocation) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    int dev = -1;
+    // Reuse the same storage for a memory entry from a new route snapshot.
+    auto entry = *cpu0(*sel);
+    ASSERT_TRUE(
+        sel->allocateInRound(round, &entry, 4096, PRIO_HIGH, ~0ULL, dev));
+    entry.name = "cpu:99";
+    ASSERT_EQ(sel->getTopology()->getMemEntry(entry.name), nullptr);
+    EXPECT_FALSE(
+        sel->allocateInRound(round, &entry, 4096, PRIO_HIGH, ~0ULL, dev));
+    sel->endRound(round);
+    EXPECT_EQ(sel->getInflightBytes(kDev0) + sel->getInflightBytes(kDev1),
+              4096u);
+}
+
+TEST(DeviceSelectorRoundTest, MaskLimitsTheRound) {
+    auto sel = makeTwoNicSelector();
+    DeviceSelector::SliceRound round;
+    sel->beginRound(round);
+    int dev = -1;
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         1ULL << kDev1, dev));
+        EXPECT_EQ(dev, kDev1);
+    }
+    // Another mask in the same round has a set of its own.
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_TRUE(sel->allocateInRound(round, cpu0(*sel), 4096, PRIO_HIGH,
+                                         1ULL << kDev0, dev));
+        EXPECT_EQ(dev, kDev0);
+    }
+    sel->endRound(round);
+    EXPECT_EQ(sel->getInflightBytes(kDev0), 8 * 4096u);
+    EXPECT_EQ(sel->getInflightBytes(kDev1), 8 * 4096u);
+}
+
+// releaseBatch() is n releases: the same inflight bytes returned, and the
+// same EWMA when the n samples agree.
+TEST(DeviceSelectorRoundTest, ReleaseBatchMatchesReleases) {
+    DeviceSelector::SchedulingParams params;
+    params.bandwidth_learning_rate = 0.5;
+    auto one_by_one = makeSelector(params);
+    auto batched = makeSelector(params);
+    for (auto* sel : {one_by_one.get(), batched.get()}) {
+        ASSERT_TRUE(sel->setDeviceBandwidth(kDev, 100.0).ok());
+        ASSERT_TRUE(sel->chargeDevice(kDev, 3 * kMiB).ok());
+    }
+    const double latency = kMiB / 8e9;  // 8 GB/s
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(one_by_one->release(kDev, kMiB, latency).ok());
+    ASSERT_TRUE(batched->releaseBatch(kDev, 3 * kMiB, 3, 3 * 8e9).ok());
+    EXPECT_EQ(batched->getInflightBytes(kDev), 0u);
+    EXPECT_EQ(one_by_one->getInflightBytes(kDev), 0u);
+    EXPECT_NEAR(batched->getAggregateEwmaBandwidth(),
+                one_by_one->getAggregateEwmaBandwidth(), 1.0);
+    EXPECT_FALSE(batched->releaseBatch(7, kMiB, 0, 0.0).ok());
+}
+
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake

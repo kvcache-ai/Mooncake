@@ -80,15 +80,23 @@ def _runs(
             axes.append(j)
     if prod(shape[j] for j in axes) > limit:
         raise ValueError("byte range expansion limit exceeded")
-    axes.reverse()
-    # Avoid product's dimension-sized tuple allocations for the very common
-    # contiguous case and bound enumeration before materializing any ranges.
-    for indices in product(*(range(shape[j]) for j in axes)):
-        yield (
-            src + sum(v * ss[j] for v, j in zip(indices, axes, strict=True)),
-            dst + sum(v * ds[j] for v, j in zip(indices, axes, strict=True)),
-            width,
-        )
+    if not axes:
+        yield src, dst, width
+        return
+
+    # Keep the original enumeration order. Only the innermost index
+    # changes between successive runs in the same outer row.
+    inner = axes[0]
+    outer = axes[:0:-1]
+    for indices in product(*(range(shape[j]) for j in outer)):
+        source, target = src, dst
+        for index, axis in zip(indices, outer, strict=True):
+            source += index * ss[axis]
+            target += index * ds[axis]
+        for _ in range(shape[inner]):
+            yield source, target, width
+            source += ss[inner]
+            target += ds[inner]
 
 
 def disjoint(spans: list[tuple[int, int]]) -> None:

@@ -124,6 +124,11 @@ class MnnvlTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void *stream) const override;
+
+    Status waitSubBatchOnStream(SubBatchRef batch, void *stream) override;
+
     virtual Status addMemoryBuffer(BufferDesc &desc,
                                    const MemoryOptions &options);
 

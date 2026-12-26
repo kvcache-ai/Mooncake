@@ -183,7 +183,24 @@ __device__ __forceinline__ void copyStrided(char* dst, const char* src,
     auto* out = reinterpret_cast<T*>(dst);
     const auto* in = reinterpret_cast<const T*>(src);
     const uint64_t count = bytes / sizeof(T);
-    for (uint64_t i = first; i < count; i += stride) {
+    uint64_t i = first;
+    // Keep independent vector loads in flight without adding blocks.
+    // Narrow copies and the final incomplete group use the original loop below.
+    if constexpr (sizeof(T) == 16) {
+        constexpr unsigned depth = 4;
+        for (; i + (depth - 1) * stride < count; i += depth * stride) {
+            T pending[depth];
+#pragma unroll
+            for (unsigned j = 0; j < depth; ++j) {
+                pending[j] = in[i + j * stride];
+            }
+#pragma unroll
+            for (unsigned j = 0; j < depth; ++j) {
+                out[i + j * stride] = pending[j];
+            }
+        }
+    }
+    for (; i < count; i += stride) {
         out[i] = in[i];
     }
 }

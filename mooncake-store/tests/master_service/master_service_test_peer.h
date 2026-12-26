@@ -28,6 +28,10 @@ class MasterServiceTestPeer {
                                                                          limit);
     }
 
+    void ScheduleTaskCleanupTickForTesting(std::chrono::milliseconds delay) {
+        service_.task_cleanup_timer_->Enable(delay);
+    }
+
     bool DropWeightGroupMemberForTesting(const WeightRevisionIdentity& identity,
                                          const std::string& key) {
         return service_
@@ -140,6 +144,10 @@ class MasterServiceTestPeer {
     bool IsEvictionWaitingForNextCycleForTesting() const {
         return service_.memory_coordinator().waiting_.load(
             std::memory_order_acquire);
+    }
+    void SetMemoryEvictionIdleSleepForTesting(
+        std::chrono::milliseconds idle_sleep) {
+        service_.memory_coordinator().SetIdleSleepForTesting(idle_sleep);
     }
     // Waits out the coordinator's backoff as the eviction thread does (or
     // until a copy ends), for a test that stopped the thread. False if it
@@ -627,6 +635,7 @@ class MasterServiceTestPeer {
         service_.ClearLocalDiskHandlesOwnedBy(owner);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(

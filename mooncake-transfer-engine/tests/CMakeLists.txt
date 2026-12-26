@@ -20,7 +20,7 @@ add_test(NAME barex_planning_test COMMAND barex_planning_test)
 # real Slice / TransferTask / BatchDesc state machine from transfer_engine.
 add_executable(barex_completion_test ${WORKSPACE}/barex_completion_test.cpp)
 target_link_libraries(barex_completion_test PRIVATE transfer_engine gtest
-                                                gtest_main pthread)
+                                                    gtest_main pthread)
 add_test(NAME barex_completion_test COMMAND barex_completion_test)
 
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
@@ -189,6 +189,13 @@ target_link_libraries(rdma_posted_fifo_test PUBLIC transfer_engine gtest
                                                    gtest_main)
 add_test(NAME rdma_posted_fifo_test COMMAND rdma_posted_fifo_test)
 
+add_executable(rdma_dc_test ${WORKSPACE}/rdma_dc_test.cpp)
+target_link_libraries(rdma_dc_test PUBLIC transfer_engine gtest gtest_main)
+if(USE_MLX5DV)
+  target_compile_definitions(rdma_dc_test PRIVATE USE_MLX5DV)
+endif()
+add_test(NAME rdma_dc_test COMMAND rdma_dc_test)
+
 # Hardware-free regression tests for peer-rail pausing and the local-WC context
 # breaker. Both are plain per-worker-pool state, so this runs on every CI runner
 # without an RDMA device.
@@ -211,6 +218,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "-Wl,--wrap=_ZNK8mooncake11RdmaContext14queryPortStateEP14ibv_port_state")
 endif()
 add_test(NAME worker_pool_rail_state_test COMMAND worker_pool_rail_state_test)
+
+add_executable(batch_cancel_test ${WORKSPACE}/batch_cancel_test.cpp)
+target_link_libraries(batch_cancel_test PUBLIC transfer_engine gtest gtest_main)
+add_test(NAME batch_cancel_test COMMAND batch_cancel_test)
 
 # Integration test for the monitorWorker reclaim tick (issue #1845). Self-skips
 # when no RDMA device is present, so safe to register with ctest.
@@ -445,14 +456,30 @@ endif()
 if(USE_CUDA
    AND USE_INTRA_NVLINK
    AND NOT USE_HIP)
+  add_library(intranode_nvlink_fake_cuda SHARED
+              ${WORKSPACE}/intranode_nvlink_fake_cuda.cpp)
+  target_include_directories(intranode_nvlink_fake_cuda
+                             PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  set_target_properties(
+    intranode_nvlink_fake_cuda
+    PROPERTIES OUTPUT_NAME cuda
+               SOVERSION 1
+               LIBRARY_OUTPUT_DIRECTORY
+               "${CMAKE_CURRENT_BINARY_DIR}/intranode_nvlink_fake_cuda")
   add_executable(intranode_nvlink_local_registration_test
                  ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
   target_compile_options(intranode_nvlink_local_registration_test
                          PRIVATE -UNDEBUG)
-  target_link_libraries(intranode_nvlink_local_registration_test
-                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
-  add_test(NAME intranode_nvlink_local_registration_test
-           COMMAND intranode_nvlink_local_registration_test)
+  target_link_libraries(
+    intranode_nvlink_local_registration_test
+    PRIVATE transfer_engine intranode_nvlink_fake_cuda CUDA::cudart)
+  add_test(
+    NAME intranode_nvlink_local_registration_test
+    COMMAND
+      bash -c
+      "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
+      -- $<TARGET_FILE_DIR:intranode_nvlink_fake_cuda>
+      $<TARGET_FILE:intranode_nvlink_local_registration_test>)
 endif()
 
 if(USE_MNNVL)
@@ -817,6 +844,12 @@ add_executable(rdma_unregister_retry_test
 target_link_libraries(rdma_unregister_retry_test PUBLIC transfer_engine gtest
                                                         gtest_main)
 add_test(NAME rdma_unregister_retry_test COMMAND rdma_unregister_retry_test)
+
+add_executable(rdma_registration_lease_test
+               ${WORKSPACE}/rdma_registration_lease_test.cpp)
+target_link_libraries(rdma_registration_lease_test PUBLIC transfer_engine gtest
+                                                          gtest_main)
+add_test(NAME rdma_registration_lease_test COMMAND rdma_registration_lease_test)
 
 # Pending-cleanup state machine after a failed unregister (pending_dereg_ vs
 # pending_republish_). Interposes libibverbs, so no RDMA device or metadata

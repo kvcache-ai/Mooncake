@@ -32,21 +32,7 @@ impl Drop for StaleCandidateReconcileGuard<'_> {
     }
 }
 
-impl RouteWriteGate {
-    fn lock(&self) -> RouteWritePermit<'_> {
-        RouteWritePermit {
-            guard: Some(self.state.lock()),
-        }
-    }
-}
 
-impl Drop for RouteWritePermit<'_> {
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            parking_lot::MutexGuard::unlock_fair(guard);
-        }
-    }
-}
 
 impl StoreState {
     fn memory_ref(&self) -> Result<&LocalMemoryState> {
@@ -915,39 +901,33 @@ mod state_store_tests {
 
     #[test]
     fn clock_scan_allows_updates_but_excludes_other_pickers() {
-        use std::sync::mpsc::sync_channel;
-
         let tracker = HotReplicaTracker::default();
         let runtime = test_runtime();
         let route = test_route("hot", &runtime);
         tracker.track_route(&route, &runtime);
         tracker.mark_hot_keys(std::slice::from_ref(&route.key));
-        tracker
-            .clock
-            .lock()
-            .entries
-            .resize_with(16 * HotReplicaTracker::CLOCK_SCAN_CHUNK, || None);
-        let (tx, rx) = sync_channel(0);
-        let mut start = Some(tx);
+
+        let handoff = Arc::new(parking_lot::Condvar::new());
+        let notify = handoff.clone();
         *tracker.before_handoff.lock() = Some(Box::new(move |_| {
-            if let Some(tx) = start.take() {
-                tx.send(()).unwrap();
-            }
-            std::thread::yield_now();
+            notify.notify_one();
         }));
 
         std::thread::scope(|scope| {
-            let tracker_ref = &tracker;
-            let update = scope.spawn(move || {
-                rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                let mut clock = tracker_ref.clock.lock();
-                assert!(tracker_ref.selection.try_lock().is_none());
-                clock.mark_hot_keys(&[route.key]);
-            });
-            assert!(tracker
-                .pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0)
-                .is_some());
-            update.join().unwrap();
+            // Hold clock until wait_for queues us. Notifying while the picker
+            // holds clock requeues us on that mutex before its first bump.
+            let mut clock = tracker.clock.lock();
+            clock
+                .entries
+                .resize_with(HotReplicaTracker::CLOCK_SCAN_CHUNK + 1, || None);
+            let picker =
+                scope.spawn(|| tracker.pick_victim(None, ColdTierEvictionPriorityPolicy::Clock, 0));
+            let wait = handoff.wait_for(&mut clock, std::time::Duration::from_secs(5));
+            assert!(!wait.timed_out(), "picker did not reach the clock handoff");
+            assert!(tracker.selection.try_lock().is_none());
+            clock.mark_hot_keys(&[route.key]);
+            drop(clock);
+            assert!(picker.join().unwrap().is_some());
         });
     }
 
@@ -2352,30 +2332,34 @@ impl StorageOwnerState {
     }
 
     fn evict_one_for_reservation(
-        self: &Arc<Self>,
+        &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &[ObjectKey],
     ) -> Result<bool> {
-        let preferred_segment = preferred_segment.cloned();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let storage_owner = Arc::clone(self);
-            let thread = std::thread::Builder::new()
+        // Build the lookup only on a reserve miss. The scoped worker joins
+        // before the caller can release the batch's keys.
+        let protected = protected_keys.iter().collect::<BTreeSet<_>>();
+        let evict = || self.evict_one_for_reservation_blocking(preferred_segment, &protected);
+        if tokio::runtime::Handle::try_current().is_err() {
+            return evict();
+        }
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
                 .name(format!(
                     "mooncake-storage-owner-reserve-evict-{}",
                     self.runtime.stable_id.0
                 ))
-                .spawn(move || {
-                    storage_owner.evict_one_for_reservation_blocking(preferred_segment.as_ref())
-                })
+                .spawn_scoped(scope, evict)
                 .map_err(|error| {
                     StoreError::Transport(format!(
                         "failed to spawn storage-owner eviction worker: {error}"
                     ))
-                })?;
-            return thread.join().map_err(|_| {
-                StoreError::Transport("storage-owner eviction worker panicked".to_string())
-            })?;
-        }
-        self.evict_one_for_reservation_blocking(preferred_segment.as_ref())
+                })?
+                .join()
+                .map_err(|_| {
+                    StoreError::Transport("storage-owner eviction worker panicked".to_string())
+                })?
+        })
     }
 
     pub(super) fn evict_one_clean_and_reserve_bounded(
@@ -2459,6 +2443,7 @@ impl StorageOwnerState {
     fn evict_one_for_reservation_blocking(
         &self,
         preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Result<bool> {
         if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
@@ -2469,14 +2454,21 @@ impl StorageOwnerState {
         if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
             return Ok(true);
         }
-        if preferred_segment.is_none()
+        // The background batch selector has no per-request exclusions.
+        // Protected reservations use the filtered single-victim path below.
+        if protected_keys.is_empty()
+            && preferred_segment.is_none()
             && self.has_usable_cold_tier_device()?
             && self.evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)? > 0
         {
             return Ok(true);
         }
         if self
-            .evict_one_for(preferred_segment, ReadCreditPolicy::AllowOneOverride)?
+            .evict_one_for(
+                preferred_segment,
+                ReadCreditPolicy::AllowOneOverride,
+                protected_keys,
+            )?
             .made_progress
         {
             return Ok(true);
@@ -2700,13 +2692,18 @@ impl StorageOwnerState {
         &self,
         preferred_segment: Option<&SegmentName>,
     ) -> Result<EvictionAttempt> {
-        self.evict_one_for(preferred_segment, ReadCreditPolicy::Respect)
+        self.evict_one_for(
+            preferred_segment,
+            ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
+        )
     }
 
     fn evict_one_for(
         &self,
         preferred_segment: Option<&SegmentName>,
         read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Result<EvictionAttempt> {
         let tracker = OperationTracker::new("storage_owner_evict_one");
         let result = (|| {
@@ -2724,11 +2721,12 @@ impl StorageOwnerState {
             }
             let budget = self.hot_replicas.candidate_budget();
             for _ in 0..budget.max(1) {
-                let choice = self.hot_replicas.select_victim(
+                let choice = self.hot_replicas.select_victim_with_protected_keys(
                     preferred_segment,
                     self.offload_priority.eviction_policy,
                     self.offload_priority.eviction_scan_limit,
                     read_credits,
+                    protected_keys,
                 );
                 let Some(victim) = choice else {
                     break;
@@ -4074,33 +4072,75 @@ impl StorageClockState {
         RouteTrafficReport::new(keys.len(), bytes)
     }
 
+    #[cfg(test)]
     fn pick_victim(
         &mut self,
         preferred_segment: Option<&SegmentName>,
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
+        self.pick_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn pick_victim_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
         match policy {
-            ColdTierEvictionPriorityPolicy::Clock => self.pick_victim_clock(preferred_segment),
-            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => {
-                self.pick_victim_coldest_largest_first(preferred_segment, scan_limit)
+            ColdTierEvictionPriorityPolicy::Clock => {
+                self.pick_victim_clock_with_protected_keys(preferred_segment, protected_keys)
             }
+            ColdTierEvictionPriorityPolicy::ColdestLargestFirst => self
+                .pick_victim_coldest_largest_first(preferred_segment, scan_limit, protected_keys),
         }
     }
 
+    #[cfg(test)]
     fn pick_victim_clock(
         &mut self,
         preferred_segment: Option<&SegmentName>,
     ) -> Option<ClockEntryId> {
-        let mut scan = ClockScan::new(self.entries.len());
-        self.scan_clock(preferred_segment, self.base_scan_steps(), &mut scan)
+        self.pick_victim_clock_with_protected_keys(preferred_segment, &BTreeSet::new())
     }
 
+    fn pick_victim_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockEntryId> {
+        let mut scan = ClockScan::new(self.entries.len());
+        self.scan_clock_with_protected_keys(
+            preferred_segment,
+            self.base_scan_steps(),
+            &mut scan,
+            protected_keys,
+        )
+    }
+
+    #[cfg(test)]
     fn scan_clock(
         &mut self,
         preferred_segment: Option<&SegmentName>,
         limit: usize,
         scan: &mut ClockScan,
+    ) -> Option<ClockEntryId> {
+        self.scan_clock_with_protected_keys(preferred_segment, limit, scan, &BTreeSet::new())
+    }
+
+    fn scan_clock_with_protected_keys(
+        &mut self,
+        preferred_segment: Option<&SegmentName>,
+        limit: usize,
+        scan: &mut ClockScan,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Option<ClockEntryId> {
         if scan.ring_len == 0 {
             return None;
@@ -4120,6 +4160,9 @@ impl StorageClockState {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                continue;
+            }
+            if protected_keys.contains(&entry.id.route_key) {
                 continue;
             }
             if entry.hot_credit > 0 {
@@ -4263,6 +4306,7 @@ impl StorageClockState {
         &mut self,
         preferred_segment: Option<&SegmentName>,
         scan_limit: usize,
+        protected_keys: &BTreeSet<&ObjectKey>,
     ) -> Option<ClockEntryId> {
         if self.entries.is_empty() {
             return None;
@@ -4276,6 +4320,9 @@ impl StorageClockState {
                 continue;
             };
             if preferred_segment.is_some_and(|segment| entry.id.segment_name != *segment) {
+                continue;
+            }
+            if protected_keys.contains(&entry.id.route_key) {
                 continue;
             }
             if entry.hot {
@@ -4351,17 +4398,19 @@ impl HotReplicaTracker {
         policy: ColdTierEvictionPriorityPolicy,
         scan_limit: usize,
     ) -> Option<ClockEntryId> {
-        match self.select_victim(
+        match self.select_victim_with_protected_keys(
             preferred_segment,
             policy,
             scan_limit,
             ReadCreditPolicy::Respect,
+            &BTreeSet::new(),
         ) {
             Some(ClockChoice::Cold(id)) => Some(id),
             _ => None,
         }
     }
 
+    #[cfg(test)]
     fn select_victim(
         &self,
         preferred_segment: Option<&SegmentName>,
@@ -4369,13 +4418,35 @@ impl HotReplicaTracker {
         scan_limit: usize,
         read_credits: ReadCreditPolicy,
     ) -> Option<ClockChoice> {
+        self.select_victim_with_protected_keys(
+            preferred_segment,
+            policy,
+            scan_limit,
+            read_credits,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn select_victim_with_protected_keys(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        policy: ColdTierEvictionPriorityPolicy,
+        scan_limit: usize,
+        read_credits: ReadCreditPolicy,
+        protected_keys: &BTreeSet<&ObjectKey>,
+    ) -> Option<ClockChoice> {
         let _selection = self.selection.lock();
         let mut clock = self.clock.lock();
         if policy != ColdTierEvictionPriorityPolicy::Clock
             || clock.base_scan_steps() <= Self::CLOCK_SCAN_CHUNK
         {
             return clock
-                .pick_victim(preferred_segment, policy, scan_limit)
+                .pick_victim_with_protected_keys(
+                    preferred_segment,
+                    policy,
+                    scan_limit,
+                    protected_keys,
+                )
                 .map(ClockChoice::Cold);
         }
 
@@ -4405,7 +4476,12 @@ impl HotReplicaTracker {
                     }
                 }
                 let steps = remaining.min(Self::CLOCK_SCAN_CHUNK);
-                if let Some(victim) = clock.scan_clock(preferred_segment, steps, &mut scan) {
+                if let Some(victim) = clock.scan_clock_with_protected_keys(
+                    preferred_segment,
+                    steps,
+                    &mut scan,
+                    protected_keys,
+                ) {
                     return Some(ClockChoice::Cold(victim));
                 }
                 remaining -= steps;

@@ -50,17 +50,16 @@ std::vector<std::string> splitConfigString(const std::string& value,
 }
 
 bool parseBoolConfigEnv(const char* value, const char* env_name, bool& output) {
-    if (strcmp(value, "1") == 0 || strcasecmp(value, "true") == 0) {
-        output = true;
-        return true;
+    const auto parsed =
+        TryParseBool(value, {.token_set = BoolTokenSet::kTrueFalse,
+                             .trim_ascii_whitespace = false});
+    if (!parsed.has_value()) {
+        LOG(WARNING) << "Ignore value from environment variable " << env_name
+                     << ", it should be 0|1|true|false";
+        return false;
     }
-    if (strcmp(value, "0") == 0 || strcasecmp(value, "false") == 0) {
-        output = false;
-        return true;
-    }
-    LOG(WARNING) << "Ignore value from environment variable " << env_name
-                 << ", it should be 0|1|true|false";
-    return false;
+    output = *parsed;
+    return true;
 }
 
 // Parses an all|local NIC selection variable; an unset or invalid value
@@ -117,6 +116,141 @@ void parseNicPeerAffinity(
 
         affinity[local_hca] = std::move(peer_hcas);
     }
+}
+
+// Returns true only when the option is set to a valid true value. Unset,
+// false and invalid values all count as not requested; invalid values are
+// reported by parseBoolConfigEnv.
+bool readBoolConfigEnv(const char* env_name) {
+    const char* raw = std::getenv(env_name);
+    if (!raw) return false;
+    bool parsed = false;
+    return parseBoolConfigEnv(raw, env_name, parsed) && parsed;
+}
+
+// Resolves the three RDMA affinity options once with a single priority order:
+// HCA peer affinity > write-prefer-destination-NIC > destination-device
+// affinity > default. HCA peer affinity only counts when
+// MC_NIC_PEER_AFFINITY yielded at least one valid mapping. Every requested
+// option that does not take effect is logged with the reason, followed by a
+// one-line summary of the final state.
+void resolveRdmaAffinityOptions(GlobalConfig& config, bool requested_dest,
+                                bool requested_hca, bool requested_write,
+                                bool nic_peer_affinity_specified) {
+    const bool hca_usable = requested_hca && !config.nic_peer_affinity.empty();
+
+    enum class AffinityMode {
+        kDefault,
+        kDestDeviceAffinity,
+        kWritePreferDestNic,
+        kHcaPeerAffinity,
+    };
+    AffinityMode mode = AffinityMode::kDefault;
+    if (hca_usable) {
+        mode = AffinityMode::kHcaPeerAffinity;
+    } else if (requested_write) {
+        mode = AffinityMode::kWritePreferDestNic;
+    } else if (requested_dest) {
+        mode = AffinityMode::kDestDeviceAffinity;
+    }
+
+    config.enable_hca_peer_affinity = mode == AffinityMode::kHcaPeerAffinity;
+    config.rdma_write_prefer_dest_nic =
+        mode == AffinityMode::kWritePreferDestNic;
+    config.enable_dest_device_affinity =
+        mode == AffinityMode::kDestDeviceAffinity ||
+        mode == AffinityMode::kWritePreferDestNic;
+
+    const char* effective_name = "default";
+    const char* mode_name = "default";
+    switch (mode) {
+        case AffinityMode::kHcaPeerAffinity:
+            effective_name = "MC_ENABLE_HCA_PEER_AFFINITY";
+            mode_name = "hca_peer_affinity";
+            break;
+        case AffinityMode::kWritePreferDestNic:
+            effective_name = "MC_RDMA_WRITE_PREFER_DEST_NIC";
+            mode_name = "write_prefer_dest_nic";
+            break;
+        case AffinityMode::kDestDeviceAffinity:
+            effective_name = "MC_ENABLE_DEST_DEVICE_AFFINITY";
+            mode_name = "dest_device_affinity";
+            break;
+        case AffinityMode::kDefault:
+            break;
+    }
+
+    if (requested_dest && !config.enable_dest_device_affinity) {
+        LOG(WARNING) << "MC_ENABLE_DEST_DEVICE_AFFINITY is ignored: "
+                        "MC_ENABLE_HCA_PEER_AFFINITY has higher priority; "
+                        "effective: "
+                     << effective_name;
+    }
+    if (requested_write && !config.rdma_write_prefer_dest_nic) {
+        LOG(WARNING) << "MC_RDMA_WRITE_PREFER_DEST_NIC is ignored: "
+                        "MC_ENABLE_HCA_PEER_AFFINITY has higher priority; "
+                        "effective: "
+                     << effective_name;
+    }
+    if (requested_hca && !hca_usable) {
+        LOG(WARNING) << "MC_ENABLE_HCA_PEER_AFFINITY is ignored: "
+                        "MC_NIC_PEER_AFFINITY has no valid mapping; "
+                        "effective: "
+                     << effective_name;
+    }
+    if (nic_peer_affinity_specified && !requested_hca) {
+        LOG(WARNING) << "MC_NIC_PEER_AFFINITY is ignored: "
+                        "MC_ENABLE_HCA_PEER_AFFINITY is not enabled; "
+                        "effective: "
+                     << effective_name;
+    }
+
+    std::vector<std::string> requested;
+    if (requested_dest) requested.push_back("MC_ENABLE_DEST_DEVICE_AFFINITY");
+    if (requested_hca) requested.push_back("MC_ENABLE_HCA_PEER_AFFINITY");
+    if (requested_write) requested.push_back("MC_RDMA_WRITE_PREFER_DEST_NIC");
+
+    std::vector<std::string> enabled;
+    std::vector<std::string> disabled;
+    switch (mode) {
+        case AffinityMode::kHcaPeerAffinity:
+            enabled = {"MC_ENABLE_HCA_PEER_AFFINITY", "MC_NIC_PEER_AFFINITY"};
+            break;
+        case AffinityMode::kWritePreferDestNic:
+            enabled.push_back("MC_RDMA_WRITE_PREFER_DEST_NIC");
+            enabled.push_back(requested_dest
+                                  ? "MC_ENABLE_DEST_DEVICE_AFFINITY"
+                                  : "MC_ENABLE_DEST_DEVICE_AFFINITY(implied)");
+            break;
+        case AffinityMode::kDestDeviceAffinity:
+            enabled = {"MC_ENABLE_DEST_DEVICE_AFFINITY"};
+            break;
+        case AffinityMode::kDefault:
+            break;
+    }
+    if (requested_dest && !config.enable_dest_device_affinity) {
+        disabled.push_back("MC_ENABLE_DEST_DEVICE_AFFINITY(conflict)");
+    }
+    if (requested_hca && !hca_usable) {
+        disabled.push_back(
+            "MC_ENABLE_HCA_PEER_AFFINITY(no valid MC_NIC_PEER_AFFINITY)");
+    }
+    if (requested_write && !config.rdma_write_prefer_dest_nic) {
+        disabled.push_back("MC_RDMA_WRITE_PREFER_DEST_NIC(conflict)");
+    }
+
+    auto format_list = [](const std::vector<std::string>& items) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) oss << ", ";
+            oss << items[i];
+        }
+        return oss.str();
+    };
+    LOG(INFO) << "rdma_affinity: requested={" << format_list(requested)
+              << "} effective_mode=" << mode_name << " enabled=["
+              << format_list(enabled) << "] disabled=[" << format_list(disabled)
+              << "]";
 }
 
 }  // namespace
@@ -470,6 +604,22 @@ void loadGlobalConfig(GlobalConfig& config) {
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
     }
 
+    const char* handshake_recv_timeout =
+        std::getenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    if (handshake_recv_timeout) {
+        uint16_t seconds = 0;
+        const char* end =
+            handshake_recv_timeout + strlen(handshake_recv_timeout);
+        auto [ptr, ec] = std::from_chars(handshake_recv_timeout, end, seconds);
+        if (ec == std::errc() && ptr == end && seconds > 0 && seconds < 3600) {
+            config.handshake_recv_timeout = seconds;
+        } else {
+            LOG(WARNING) << "Ignoring MC_HANDSHAKE_RECV_TIMEOUT="
+                         << handshake_recv_timeout
+                         << ". Expected an integer from 1 to 3599 seconds";
+        }
+    }
+
     const char* rdma_rail_pause_seconds =
         std::getenv("MC_RDMA_RAIL_PAUSE_SECONDS");
     if (rdma_rail_pause_seconds) {
@@ -635,52 +785,18 @@ void loadGlobalConfig(GlobalConfig& config) {
         }
     }
 
-    if (std::getenv("MC_ENABLE_DEST_DEVICE_AFFINITY")) {
-        config.enable_dest_device_affinity = true;
-    }
-
-    const char* enable_hca_peer_affinity_env =
-        std::getenv("MC_ENABLE_HCA_PEER_AFFINITY");
-    if (enable_hca_peer_affinity_env) {
-        parseBoolConfigEnv(enable_hca_peer_affinity_env,
-                           "MC_ENABLE_HCA_PEER_AFFINITY",
-                           config.enable_hca_peer_affinity);
-    }
-
-    parseNicPeerAffinity(std::getenv("MC_NIC_PEER_AFFINITY"),
-                         config.nic_peer_affinity);
-
-    // Resolved before the clash below, so that next to
-    // MC_ENABLE_HCA_PEER_AFFINITY the option is ignored whatever
-    // MC_ENABLE_DEST_DEVICE_AFFINITY says, and that clash then applies as is.
-    if (const char* value = std::getenv("MC_RDMA_WRITE_PREFER_DEST_NIC")) {
-        parseBoolConfigEnv(value, "MC_RDMA_WRITE_PREFER_DEST_NIC",
-                           config.rdma_write_prefer_dest_nic);
-    }
-    if (config.rdma_write_prefer_dest_nic) {
-        if (config.enable_hca_peer_affinity) {
-            LOG(ERROR) << "MC_RDMA_WRITE_PREFER_DEST_NIC and "
-                          "MC_ENABLE_HCA_PEER_AFFINITY cannot be enabled at "
-                          "the same time; ignoring "
-                          "MC_RDMA_WRITE_PREFER_DEST_NIC.";
-            config.rdma_write_prefer_dest_nic = false;
-        } else {
-            // The sender's NIC then follows the destination, and the peer
-            // must answer on the NIC of the same name. A worker reuses its
-            // last peer pick across slices, so the pairing covers every
-            // operation rather than WRITEs alone.
-            config.enable_dest_device_affinity = true;
-        }
-    }
-
-    if (config.enable_hca_peer_affinity && config.enable_dest_device_affinity) {
-        LOG(ERROR) << "MC_ENABLE_HCA_PEER_AFFINITY and "
-                      "MC_ENABLE_DEST_DEVICE_AFFINITY cannot be enabled at "
-                      "the same time; falling back to default peer device "
-                      "selection.";
-        config.enable_hca_peer_affinity = false;
-        config.enable_dest_device_affinity = false;
-    }
+    const bool requested_dest_affinity =
+        readBoolConfigEnv("MC_ENABLE_DEST_DEVICE_AFFINITY");
+    const bool requested_hca_peer_affinity =
+        readBoolConfigEnv("MC_ENABLE_HCA_PEER_AFFINITY");
+    const char* nic_peer_affinity_env = std::getenv("MC_NIC_PEER_AFFINITY");
+    parseNicPeerAffinity(nic_peer_affinity_env, config.nic_peer_affinity);
+    const bool requested_write_prefer_dest_nic =
+        readBoolConfigEnv("MC_RDMA_WRITE_PREFER_DEST_NIC");
+    resolveRdmaAffinityOptions(
+        config, requested_dest_affinity, requested_hca_peer_affinity,
+        requested_write_prefer_dest_nic,
+        nic_peer_affinity_env && nic_peer_affinity_env[0] != '\0');
 
     const char* log_rdma_slice_affinity_env =
         std::getenv("MC_LOG_RDMA_SLICE_AFFINITY");
@@ -986,6 +1102,82 @@ void loadGlobalConfig(GlobalConfig& config) {
                              << val;
         }
     }
+    auto trim_dc_token = [](const char* raw) -> std::string {
+        if (!raw) return "";
+        std::string s(raw);
+        size_t first = 0;
+        while (first < s.size() &&
+               (s[first] == ' ' || s[first] == '\t' || s[first] == '\n' ||
+                s[first] == '\r' || s[first] == '\v' || s[first] == '\f')) {
+            ++first;
+        }
+        size_t last = s.size();
+        while (last > first && (s[last - 1] == ' ' || s[last - 1] == '\t' ||
+                                s[last - 1] == '\n' || s[last - 1] == '\r' ||
+                                s[last - 1] == '\v' || s[last - 1] == '\f')) {
+            --last;
+        }
+        return s.substr(first, last - first);
+    };
+    auto to_lower_ascii = [](std::string s) -> std::string {
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        return s;
+    };
+    if (const char* val = std::getenv("MC_USE_RDMA_DC")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "1" || lower == "true" || lower == "yes" ||
+            lower == "on") {
+            config.use_rdma_dc = true;
+        } else if (lower == "0" || lower == "false" || lower == "no" ||
+                   lower == "off") {
+            config.use_rdma_dc = false;
+        } else {
+            LOG(WARNING) << "Ignore MC_USE_RDMA_DC: expected 0/1/true/false, "
+                            "got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_NUM_DCI")) {
+        std::string token = trim_dc_token(val);
+        bool valid = !token.empty() && token[0] != '-';
+        size_t idx = (valid && token[0] == '+') ? 1 : 0;
+        if (idx >= token.size()) valid = false;
+        uint64_t parsed = 0;
+        for (; valid && idx < token.size(); ++idx) {
+            if (token[idx] < '0' || token[idx] > '9') {
+                valid = false;
+                break;
+            }
+            parsed = parsed * 10 + static_cast<uint64_t>(token[idx] - '0');
+            if (parsed > 64) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && parsed >= 1 && parsed <= 64) {
+            config.rdma_dc_num_dci = static_cast<size_t>(parsed);
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_NUM_DCI: expected integer in "
+                            "[1, 64], got: "
+                         << val;
+        }
+    }
+    if (const char* val = std::getenv("MC_RDMA_DC_DCI_SELECTION")) {
+        std::string lower = to_lower_ascii(trim_dc_token(val));
+        if (lower == "peer_hash") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+        } else if (lower == "round_robin") {
+            config.rdma_dc_dci_selection = RdmaDcDciSelection::ROUND_ROBIN;
+        } else {
+            LOG(WARNING) << "Ignore MC_RDMA_DC_DCI_SELECTION: expected "
+                            "peer_hash or round_robin, got: "
+                         << val;
+        }
+    }
 }
 
 std::string mtuLengthToString(ibv_mtu mtu) {
@@ -1096,6 +1288,13 @@ void dumpGlobalConfig() {
               << config.rdma_notify_max_pending_sends;
     LOG(INFO) << "rdma_notify_oob_fallback = "
               << (config.rdma_notify_oob_fallback ? "true" : "false");
+    LOG(INFO) << "use_rdma_dc = " << (config.use_rdma_dc ? "true" : "false");
+    LOG(INFO) << "rdma_dc_num_dci = " << config.rdma_dc_num_dci;
+    LOG(INFO) << "rdma_dc_dci_selection = "
+              << (config.rdma_dc_dci_selection ==
+                          RdmaDcDciSelection::ROUND_ROBIN
+                      ? "round_robin"
+                      : "peer_hash");
 }
 
 GlobalConfig& globalConfig() {

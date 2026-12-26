@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::ptr;
 use std::slice;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Condvar as StdCondvar, Mutex as StdMutex, OnceLock,
 };
 use std::thread::sleep;
@@ -23,6 +23,11 @@ use mooncake_store_core::{
     SegmentName, SegmentTargetChunk, StoreError, TenantObjectAccountingState,
     TenantPlacementPolicy, TenantPolicyScope, TenantPolicySpec, TenantQuotaFinalizeRequest,
     TenantQuotaPolicy, TenantQuotaReservationRequest,
+};
+pub(crate) use mooncake_store_lifecycle::SharedSuspectRuntimeCache;
+use mooncake_store_lifecycle::{
+    filter_live_client_leases, shared_suspect_runtime_cache, LiveMembership, MembershipSyncHandle,
+    NodeLifecycle, RouteWriteGate, RouteWritePermit,
 };
 use mooncake_store_route::{RouteHitReporter, RouteOperations};
 use mooncake_store_rs_transport::{
@@ -92,12 +97,7 @@ const TRANSFER_STALL_TIMEOUT_ENV: &str = "MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS"
 const LEGACY_TRANSFER_TIMEOUT_ENV: &str = "MC_STORE_RS_TRANSFER_TIMEOUT_MS";
 const REQUEST_TIMEOUT_ENV: &str = "MC_STORE_RS_REQUEST_TIMEOUT_MS";
 
-type SharedLifecycleState = Arc<AtomicU8>;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BatchPutRouteConflictPolicy {
-    Strict,
-    AcceptExistingActiveRoute,
-}
+type SharedLifecycleState = Arc<NodeLifecycle>;
 
 #[derive(Clone, Debug)]
 struct TenantQuotaPolicyCacheEntry {
@@ -171,8 +171,8 @@ pub struct StoreClient {
     request_timeout_override: Option<Duration>,
     lifecycle_state: SharedLifecycleState,
     route_write_gate: SharedRouteWriteGate,
-    startup_activation_pending: AtomicBool,
-    heartbeat_repair_pending: AtomicUsize,
+    startup_activation: mooncake_store_lifecycle::StartupActivation,
+    heartbeat_recovery: mooncake_store_lifecycle::DirectHeartbeatRecovery,
     tenant_quota_reservation_counter: Arc<AtomicU64>,
     namespace_quota: Option<NamespaceQuota>,
     execution_fairness: Option<ExecutionFairness>,
@@ -198,45 +198,9 @@ pub struct StoreClient {
     deferred_cold_tier_reconciles: Mutex<Vec<DeferredColdTierReconcile>>,
 }
 
-enum HealthUpdateKind {
-    Heartbeat,
-    StateTransition { operation: &'static str },
-}
-
-pub struct HealthChannel {
-    metadata: Arc<dyn MetadataBackend>,
-    lease: Mutex<ClientLease>,
-    lease_ttl_ms: u64,
-}
-
-pub struct HealthUpdate {
-    metadata: Arc<dyn MetadataBackend>,
-    lease: ClientLease,
-    kind: HealthUpdateKind,
-}
-
-pub type HeartbeatLease = HealthUpdate;
-
-fn encode_lifecycle_state(state: ClientLifecycleState) -> u8 {
-    match state {
-        ClientLifecycleState::Standby => 0,
-        ClientLifecycleState::Active => 1,
-        ClientLifecycleState::Draining => 2,
-        ClientLifecycleState::Sealed => 3,
-        ClientLifecycleState::Offline => 4,
-    }
-}
-
-fn decode_lifecycle_state(encoded: u8) -> ClientLifecycleState {
-    match encoded {
-        0 => ClientLifecycleState::Standby,
-        1 => ClientLifecycleState::Active,
-        2 => ClientLifecycleState::Draining,
-        3 => ClientLifecycleState::Sealed,
-        4 => ClientLifecycleState::Offline,
-        _ => ClientLifecycleState::Offline,
-    }
-}
+mod health;
+use health::ClientLeasePublisher;
+pub use health::{HealthChannel, HealthUpdate, HeartbeatLease};
 
 #[derive(Copy, Clone, Debug)]
 struct RequestDeadline {
@@ -327,112 +291,60 @@ fn pending_publish_deadline_ms(
     now_ms().saturating_add(grace_ms)
 }
 
+impl StoreState {
+    fn needs_first_transfer<'a>(
+        &self,
+        mut peers: impl Iterator<Item = &'a ClientRuntimeId>,
+    ) -> bool {
+        peers.any(|peer| self.confirmed_transfers.get(&peer.stable_id) != Some(&peer.epoch))
+    }
+
+    fn confirm_transfers<'a>(&mut self, peers: impl Iterator<Item = &'a ClientRuntimeId>) {
+        for peer in peers {
+            self.confirmed_transfers
+                .entry(peer.stable_id.clone())
+                .and_modify(|epoch| *epoch = (*epoch).max(peer.epoch))
+                .or_insert(peer.epoch);
+        }
+    }
+}
+
 impl StoreClient {
+    fn peer_stall_timeout<'a>(
+        &self,
+        transport: &dyn StoreTransport,
+        peers: impl Iterator<Item = &'a ClientRuntimeId>,
+    ) -> Duration {
+        if self.transfer_stall_timeout == DEFAULT_TRANSFER_STALL_TIMEOUT
+            && transport.uses_auto_gid()
+            && self.state.lock().needs_first_transfer(peers)
+        {
+            Duration::from_secs(30)
+        } else {
+            self.transfer_stall_timeout
+        }
+    }
+
+    fn wait_for_peer_batch<'a>(
+        &self,
+        transport: &dyn StoreTransport,
+        batch_id: u64,
+        peers: impl Iterator<Item = &'a ClientRuntimeId> + Clone,
+        deadline: RequestDeadline,
+    ) -> std::result::Result<(), crate::transport::BatchWaitError> {
+        let stall = self.peer_stall_timeout(transport, peers.clone());
+        wait_for_batch_completion_detailed(transport, batch_id, stall, deadline.instant())?;
+        if stall != self.transfer_stall_timeout {
+            self.state.lock().confirm_transfers(peers);
+        }
+        Ok(())
+    }
+
     fn request_deadline_for_transfer(&self, bytes: u64, attempts: usize) -> RequestDeadline {
         let timeout = self.request_timeout_override.unwrap_or_else(|| {
             estimate_request_timeout(bytes, attempts, self.transfer_stall_timeout)
         });
         RequestDeadline::after(timeout)
-    }
-}
-
-impl HealthChannel {
-    pub fn new(metadata: Arc<dyn MetadataBackend>, lease: ClientLease, lease_ttl_ms: u64) -> Self {
-        Self {
-            metadata,
-            lease: Mutex::new(lease),
-            lease_ttl_ms: lease_ttl_ms.max(1),
-        }
-    }
-
-    pub fn prepare_heartbeat(&self, expires_at_ms: u64) -> HeartbeatLease {
-        let mut lease = self.lease.lock();
-        lease.expires_at_ms = expires_at_ms;
-        HealthUpdate::heartbeat(self.metadata.clone(), lease.clone())
-    }
-
-    pub fn prepare_state_update(
-        &self,
-        next_state: ClientLifecycleState,
-        operation: &'static str,
-    ) -> HealthUpdate {
-        let mut lease = self.lease.lock();
-        lease.state = next_state;
-        lease.expires_at_ms = lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(self.lease_ttl_ms));
-        HealthUpdate::state_transition(self.metadata.clone(), lease.clone(), operation)
-    }
-
-    pub fn snapshot_lease(&self) -> ClientLease {
-        self.lease.lock().clone()
-    }
-
-    pub fn sync_state(&self, next_state: ClientLifecycleState) {
-        self.lease.lock().state = next_state;
-    }
-}
-
-impl HealthUpdate {
-    fn heartbeat(metadata: Arc<dyn MetadataBackend>, lease: ClientLease) -> Self {
-        Self {
-            metadata,
-            lease,
-            kind: HealthUpdateKind::Heartbeat,
-        }
-    }
-
-    fn state_transition(
-        metadata: Arc<dyn MetadataBackend>,
-        lease: ClientLease,
-        operation: &'static str,
-    ) -> Self {
-        Self {
-            metadata,
-            lease,
-            kind: HealthUpdateKind::StateTransition { operation },
-        }
-    }
-
-    pub fn publish(self) -> Result<()> {
-        let Self {
-            metadata,
-            mut lease,
-            kind,
-        } = self;
-        match kind {
-            HealthUpdateKind::Heartbeat => {
-                let _span = info_span!(
-                    "store.heartbeat",
-                    runtime = %lease.runtime,
-                    expires_at_ms = lease.expires_at_ms
-                )
-                .entered();
-                let tracker = OperationTracker::new("heartbeat");
-                let result = cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-                    metadata.as_ref(),
-                    &mut lease,
-                );
-                tracker.finish(&result, 0);
-                result
-            }
-            HealthUpdateKind::StateTransition { operation } => {
-                let _span = info_span!(
-                    "store.health_state_update",
-                    runtime = %lease.runtime,
-                    operation,
-                    state = ?lease.state
-                )
-                .entered();
-                let tracker = OperationTracker::new(operation);
-                let result = cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-                    metadata.as_ref(),
-                    &mut lease,
-                );
-                tracker.finish(&result, 0);
-                result
-            }
-        }
     }
 }
 
@@ -442,27 +354,7 @@ include!("runtime_io.rs");
 include!("runtime_write.rs");
 include!("facade.rs");
 
-pub fn stable_phase_spread_ms(identity: &str, interval_ms: u64, salt: &str) -> u64 {
-    if interval_ms == 0 {
-        return 0;
-    }
-    stable_phase_hash64(identity, salt) % interval_ms + 1
-}
-
-fn stable_phase_hash64(identity: &str, salt: &str) -> u64 {
-    let mut hash = STABLE_PHASE_HASH_OFFSET;
-    for byte in salt.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(STABLE_PHASE_HASH_PRIME);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(STABLE_PHASE_HASH_PRIME);
-    for byte in identity.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(STABLE_PHASE_HASH_PRIME);
-    }
-    hash
-}
+pub use mooncake_store_lifecycle::stable_phase_spread_ms;
 
 fn stable_debug_log_sample(parts: &[&str]) -> bool {
     is_debug_sample(stable_joined_hash64(parts), DEBUG_PER_KEY_SAMPLE_MODULUS)

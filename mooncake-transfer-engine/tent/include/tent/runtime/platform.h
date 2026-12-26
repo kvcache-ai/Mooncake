@@ -15,6 +15,9 @@
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
+#include <memory>
+#include <utility>
+
 #include "tent/runtime/topology.h"
 
 namespace mooncake {
@@ -66,12 +69,22 @@ class Platform {
    public:
     static Platform &getLoader(std::shared_ptr<Config> conf = nullptr);
 
-    Platform() {}
+    explicit Platform(std::shared_ptr<Config> config = nullptr)
+        : conf_(std::move(config)) {}
 
     virtual ~Platform() {}
 
     virtual Status probe(std::vector<Topology::NicEntry> &nic_list,
                          std::vector<Topology::MemEntry> &mem_list) = 0;
+
+    struct RdmaFilters {
+        std::vector<std::string> whitelist;
+        std::vector<std::string> blacklist;
+    };
+
+    // Read the loader's shared config at discovery time, even when the
+    // current engine supplied a different config to getLoader().
+    RdmaFilters rdmaFilters() const;
 
     virtual Status allocate(void **pptr, size_t size,
                             MemoryOptions &options) = 0;
@@ -111,6 +124,11 @@ class Platform {
     virtual Status freePinnedHost(void *ptr, size_t size);
 
    protected:
+    std::shared_ptr<Config> conf_;
+
+    void filterInfiniBandDevices(
+        std::vector<Topology::NicEntry> &devices) const;
+
     static std::vector<int> topologyDeviceIndices(const Topology *topology,
                                                   Topology::MemType mem_type);
 };

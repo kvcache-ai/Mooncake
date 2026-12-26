@@ -221,39 +221,60 @@ class BatchSubmitExecutor {
     };
 
     struct Config {
+        static constexpr size_t kMaxThreads = 32;
         size_t threads = 0;
         size_t min_descriptors = 4096;
         size_t max_parents = 16;
 
         static Config fromEnvironment() {
-            return {read("MC_BATCH_SUBMIT_THREADS", 0, 0, 32),
-                    read("MC_BATCH_SUBMIT_MIN_SIZE", 4096, 1, SIZE_MAX), 16};
+            Config config;
+            config.applyEnvironmentOverrides();
+            return config;
+        }
+
+        // Missing variables leave the engine's settings intact. Invalid
+        // variables retain the original fallback to the built-in defaults.
+        void applyEnvironmentOverrides() {
+            applyOverrides(std::getenv("MC_BATCH_SUBMIT_THREADS"),
+                           std::getenv("MC_BATCH_SUBMIT_MIN_SIZE"));
+        }
+
+        // TENT supplies its captured inputs and records which ones were valid.
+        std::pair<bool, bool> applyOverrides(const char* workers,
+                                             const char* minimum) {
+            const Config defaults;
+            return {read("MC_BATCH_SUBMIT_THREADS", workers, threads,
+                         defaults.threads, 0, kMaxThreads),
+                    read("MC_BATCH_SUBMIT_MIN_SIZE", minimum, min_descriptors,
+                         defaults.min_descriptors, 1, SIZE_MAX)};
         }
 
        private:
-        static size_t read(const char* name, size_t fallback, size_t low,
-                           size_t high) {
-            const char* value = std::getenv(name);
-            if (!value) return fallback;
+        static bool read(const char* name, const char* value, size_t& out,
+                         size_t fallback, size_t low, size_t high) {
+            if (!value) return false;
             const std::string text(value);
             size_t parsed = 0;
             auto [end, ec] =
                 std::from_chars(text.data(), text.data() + text.size(), parsed);
             if (ec != std::errc{} || end != text.data() + text.size() ||
                 parsed < low || parsed > high) {
-                LOG(WARNING) << "Invalid " << name << " environment value: '"
-                             << value << "', using default " << fallback;
-                return fallback;
+                LOG(WARNING)
+                    << "Invalid " << name
+                    << " environment value, using default " << fallback;
+                out = fallback;
+                return false;
             }
-            return parsed;
+            out = parsed;
+            return true;
         }
     };
 
     BatchSubmitExecutor() : BatchSubmitExecutor(Config::fromEnvironment()) {}
 
     explicit BatchSubmitExecutor(Config config) : config_(config) {
-        if (config.threads > 32 || config.min_descriptors == 0 ||
-            config.max_parents == 0)
+        if (config.threads > Config::kMaxThreads ||
+            config.min_descriptors == 0 || config.max_parents == 0)
             throw std::invalid_argument("Invalid batch submit config");
         try {
             for (size_t i = 0; i < config_.threads; ++i)
