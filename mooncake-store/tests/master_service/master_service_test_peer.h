@@ -54,6 +54,13 @@ class MasterServiceTestPeer {
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
 
+    auto CompleteGracefulUnmountForTesting(const UUID& segment_id,
+                                           const UUID& client_id,
+                                           uint64_t generation) {
+        return service_.CompleteGracefulUnmount(
+            {segment_id, client_id, generation});
+    }
+
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 
@@ -528,6 +535,20 @@ class MasterServiceTestPeer {
     static void RescheduleDrainJobDeadlineForTesting(
         MasterService& service, const UUID& job_id,
         std::chrono::steady_clock::time_point deadline);
+
+    static tl::expected<UUID, ErrorCode> SubmitDrainMoveForTesting(
+        MasterService& service, const UUID& job_id, const std::string& key,
+        const std::string& target) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard lock(service.job_mutex_);
+            job = service.drain_jobs_.at(job_id);
+        }
+        std::lock_guard lock(job->mutex);
+        return service.CreateMoveTaskInternal(key, TenantId::Default(),
+                                              job->request.segments.front(),
+                                              target, job.get());
+    }
 
     static std::unique_lock<std::mutex> LockDrainJobForTesting(
         MasterService& service, const UUID& job_id) {
