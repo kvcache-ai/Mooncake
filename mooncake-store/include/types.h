@@ -218,6 +218,16 @@ class Replica;
 
 // Type aliases for improved readability and type safety
 using ObjectKey = std::string;
+
+/**
+ * @brief Token captured before querying replicas for a cacheable read.
+ * Invalidated when RemoveHotKey, BumpKeyGeneration, or Clear bumps
+ * generation/epoch.
+ */
+struct HotCachePutToken {
+    uint64_t cache_epoch = 0;
+    uint64_t key_generation = 0;
+};
 using Version = uint64_t;
 using SegmentId = int64_t;
 using TaskID = int64_t;

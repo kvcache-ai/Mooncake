@@ -15,13 +15,27 @@
 #include <unordered_map>
 #include <vector>
 
-#include "client_service.h"
 #include "client_buffer.h"
 #include "mutex.h"
 #include "common/result.h"
-#include "file_storage.h"
+#include "query_result.h"
+#include "rpc_drain_guard.h"
+#include "rpc_types.h"
+
+namespace coro_io {
+class io_context_pool;
+template <typename client_t, typename io_context_pool_t>
+class client_pools;
+}  // namespace coro_io
+namespace coro_rpc {
+class coro_rpc_client;
+}  // namespace coro_rpc
 
 namespace mooncake {
+
+class Client;
+class FileStorage;
+class TransferEngine;
 
 #define MOONCAKE_SHM_NAME "mooncake_shm"
 
@@ -251,7 +265,8 @@ class ClientRequester {
     };
 
     mutable std::shared_mutex client_pool_mutex_;
-    std::shared_ptr<coro_io::client_pools<coro_rpc::coro_rpc_client>>
+    std::shared_ptr<coro_io::client_pools<coro_rpc::coro_rpc_client,
+                                          coro_io::io_context_pool>>
         client_pools_;
     RpcDrainGuard rpc_drain_;
 
@@ -465,7 +480,7 @@ class PyClient {
 
     // PiecePut entry point (zero-copy registered buffers).
     virtual std::vector<int> batch_put(
-        std::span<const Client::PutItem> items,
+        std::span<const PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient

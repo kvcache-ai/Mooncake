@@ -24,7 +24,6 @@
 #include "common/client_buffer_allocation.h"
 #include "timer_scheduler.h"
 #include "client_buffer.h"
-#include "client_service.h"
 #include "config/offload_read_chunk_config.h"
 #include "device/cuda_ipc_buffer_handle.h"
 #include "mutex.h"
@@ -36,13 +35,21 @@
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
 #endif
-#include <ylt/coro_http/coro_http_server.hpp>
-#include <ylt/coro_rpc/coro_rpc_server.hpp>
-#include <ylt/coro_io/coro_io.hpp>
 #include <async_simple/coro/Lazy.h>
+
+namespace coro_rpc {
+struct config_t;
+template <typename server_config>
+class coro_rpc_server_base;
+using coro_rpc_server = coro_rpc_server_base<config_t>;
+}  // namespace coro_rpc
+namespace cinatra {
+class coro_http_server;
+}  // namespace cinatra
 
 namespace mooncake {
 
+class Client;
 class RealClient;
 
 namespace test {
@@ -306,7 +313,7 @@ class RealClient : public PyClient {
      *      for buffer lifetime, error-isolation, and mode-support contracts.
      */
     std::vector<int> batch_put(
-        std::span<const Client::PutItem> items,
+        std::span<const PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) override;
 
     std::vector<int> batch_get_session_start(
@@ -1553,7 +1560,7 @@ class RealClient : public PyClient {
     int start_ipc_server();
     int stop_ipc_server();
     // Embedded HTTP server for health-check / metrics
-    std::unique_ptr<coro_http::coro_http_server> http_server_;
+    std::unique_ptr<cinatra::coro_http_server> http_server_;
     int start_http_server(int port);
     void stop_http_server();
 

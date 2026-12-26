@@ -18,7 +18,6 @@
 #include <ylt/coro_io/ibverbs/ib_socket.hpp>
 #endif
 
-#include "client_metric.h"
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
 #include "replica.h"
@@ -32,6 +31,8 @@
 #include "task_manager.h"
 
 namespace mooncake {
+
+struct MasterClientMetric;
 
 static const std::string kDefaultMasterAddress = "localhost:50051";
 
