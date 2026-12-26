@@ -86,7 +86,8 @@ class TransferEnginePy {
                                    uintptr_t buffer,
                                    uintptr_t peer_buffer_address, size_t length,
                                    const std::string &transport_hint = "",
-                                   const std::string &nic_hint = "");
+                                   const std::string &nic_hint = "",
+                                   uintptr_t producer_event_ptr = 0);
 
     int transferCheckStatus(batch_id_t batch_id);
 
@@ -137,14 +138,14 @@ class TransferEnginePy {
         const std::vector<uintptr_t> &peer_buffer_addresses,
         const std::vector<size_t> &lengths,
         const std::string &transport_hint = "",
-        const std::string &nic_hint = "");
+        const std::string &nic_hint = "", uintptr_t producer_event_ptr = 0);
 
     batch_id_t batchTransferAsyncRead(
         const char *target_hostname, const std::vector<uintptr_t> &buffers,
         const std::vector<uintptr_t> &peer_buffer_addresses,
         const std::vector<size_t> &lengths,
         const std::string &transport_hint = "",
-        const std::string &nic_hint = "");
+        const std::string &nic_hint = "", uintptr_t producer_event_ptr = 0);
 
     // Buffer-protocol variants of the batch APIs. Each argument is a
     // contiguous 1-D array of 8-byte integers (a NumPy uint64/int64 array,
@@ -168,13 +169,13 @@ class TransferEnginePy {
         const char *target_hostname, py::handle buffers,
         py::handle peer_buffer_addresses, py::handle lengths,
         const std::string &transport_hint = "",
-        const std::string &nic_hint = "");
+        const std::string &nic_hint = "", uintptr_t producer_event_ptr = 0);
 
     batch_id_t batchTransferAsyncReadArrays(
         const char *target_hostname, py::handle buffers,
         py::handle peer_buffer_addresses, py::handle lengths,
         const std::string &transport_hint = "",
-        const std::string &nic_hint = "");
+        const std::string &nic_hint = "", uintptr_t producer_event_ptr = 0);
 
     // Page-gathered batch transfer: `fields` is a C-contiguous [F, 5] array
     // of 8-byte integers, one row (src_base, src_stride, dst_base,
@@ -227,7 +228,10 @@ class TransferEnginePy {
         const std::vector<size_t> &lengths, TransferOpcode opcode,
         const std::string &transport_hint = "",
         const std::string &nic_hint = "",
-        bool enable_completion_notification = false);
+        bool enable_completion_notification = false,
+        uintptr_t producer_event_ptr = 0);
+
+    int waitBatchOnStream(batch_id_t batch_id, uintptr_t stream_ptr);
 
     int getBatchTransferStatus(const std::vector<batch_id_t> &batch_ids);
 

@@ -741,20 +741,20 @@ batch_id_t TransferEnginePy::batchTransferAsyncWrite(
     const char* target_hostname, const std::vector<uintptr_t>& buffers,
     const std::vector<uintptr_t>& peer_buffer_addresses,
     const std::vector<size_t>& lengths, const std::string& transport_hint,
-    const std::string& nic_hint) {
+    const std::string& nic_hint, uintptr_t producer_event_ptr) {
     return batchTransferAsync(target_hostname, buffers, peer_buffer_addresses,
                               lengths, TransferOpcode::WRITE, transport_hint,
-                              nic_hint);
+                              nic_hint, false, producer_event_ptr);
 }
 
 batch_id_t TransferEnginePy::batchTransferAsyncRead(
     const char* target_hostname, const std::vector<uintptr_t>& buffers,
     const std::vector<uintptr_t>& peer_buffer_addresses,
     const std::vector<size_t>& lengths, const std::string& transport_hint,
-    const std::string& nic_hint) {
+    const std::string& nic_hint, uintptr_t producer_event_ptr) {
     return batchTransferAsync(target_hostname, buffers, peer_buffer_addresses,
                               lengths, TransferOpcode::READ, transport_hint,
-                              nic_hint);
+                              nic_hint, false, producer_event_ptr);
 }
 
 namespace {
@@ -968,23 +968,27 @@ int TransferEnginePy::batchTransferSyncReadArrays(
 batch_id_t TransferEnginePy::batchTransferAsyncWriteArrays(
     const char* target_hostname, py::handle buffers,
     py::handle peer_buffer_addresses, py::handle lengths,
-    const std::string& transport_hint, const std::string& nic_hint) {
+    const std::string& transport_hint, const std::string& nic_hint,
+    uintptr_t producer_event_ptr) {
     BatchArrays arrays =
         batchArraysFromBuffers(buffers, peer_buffer_addresses, lengths);
     return batchTransferAsync(target_hostname, arrays.buffers,
                               arrays.peer_buffer_addresses, arrays.lengths,
-                              TransferOpcode::WRITE, transport_hint, nic_hint);
+                              TransferOpcode::WRITE, transport_hint, nic_hint,
+                              false, producer_event_ptr);
 }
 
 batch_id_t TransferEnginePy::batchTransferAsyncReadArrays(
     const char* target_hostname, py::handle buffers,
     py::handle peer_buffer_addresses, py::handle lengths,
-    const std::string& transport_hint, const std::string& nic_hint) {
+    const std::string& transport_hint, const std::string& nic_hint,
+    uintptr_t producer_event_ptr) {
     BatchArrays arrays =
         batchArraysFromBuffers(buffers, peer_buffer_addresses, lengths);
     return batchTransferAsync(target_hostname, arrays.buffers,
                               arrays.peer_buffer_addresses, arrays.lengths,
-                              TransferOpcode::READ, transport_hint, nic_hint);
+                              TransferOpcode::READ, transport_hint, nic_hint,
+                              false, producer_event_ptr);
 }
 
 void TransferEnginePy::evictStaleSegment(
@@ -1277,8 +1281,21 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     const std::vector<uintptr_t>& peer_buffer_addresses,
     const std::vector<size_t>& lengths, TransferOpcode opcode,
     const std::string& transport_hint, const std::string& nic_hint,
-    bool enable_completion_notification) {
+    bool enable_completion_notification, uintptr_t producer_event_ptr) {
     py::gil_scoped_release release;
+    if (!engine_) return 0;
+    if (buffers.size() != peer_buffer_addresses.size() ||
+        buffers.size() != lengths.size()) {
+        LOG(ERROR)
+            << "buffers, peer_buffer_addresses and lengths have different size";
+        return 0;
+    }
+    if (producer_event_ptr != 0 &&
+        (!engine_->isUsingTent() || buffers.empty())) {
+        LOG(ERROR) << "producer_event_ptr requires TENT and a non-empty batch";
+        return 0;
+    }
+
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1295,17 +1312,11 @@ batch_id_t TransferEnginePy::batchTransferAsync(
         }
     }
 
-    if (buffers.size() != peer_buffer_addresses.size() ||
-        buffers.size() != lengths.size()) {
-        LOG(ERROR)
-            << "buffers, peer_buffer_addresses and lengths have different size";
-        return 0;
-    }
-
     const int max_retry = engine_->numContexts() + 1;
     auto batch_size = buffers.size();
     const int nic_hint_id = resolveNicHint(nic_hint);
     std::vector<TransferRequest> entries;
+    entries.reserve(batch_size);
     batch_id_t batch_id = 0;
     for (size_t i = 0; i < batch_size; ++i) {
         TransferRequest entry;
@@ -1320,6 +1331,7 @@ batch_id_t TransferEnginePy::batchTransferAsync(
         entry.target_offset = peer_buffer_addresses[i];
         entry.advise_retry_cnt = 0;
         entry.transport_hint = parseTransportHint(transport_hint);
+        entry.producer_event = reinterpret_cast<void*>(producer_event_ptr);
         entry.nic_hint = nic_hint_id;
         entries.push_back(entry);
     }
@@ -1364,6 +1376,28 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     }
 
     return batch_id;
+}
+
+int TransferEnginePy::waitBatchOnStream(batch_id_t batch_id,
+                                        uintptr_t stream_ptr) {
+    py::gil_scoped_release release;
+    if (!engine_) return ERR_INVALID_ARGUMENT;
+    Status s = engine_->waitBatchOnStream(batch_id,
+                                          reinterpret_cast<void*>(stream_ptr));
+    if (s.ok()) return 0;
+    if (s.IsInvalidArgument()) {
+        VLOG(1) << "waitBatchOnStream rejected batch " << batch_id << ": "
+                << s.ToString();
+        return ERR_INVALID_ARGUMENT;
+    }
+    if (s.IsNotImplemented()) {
+        VLOG(1) << "waitBatchOnStream unsupported for batch " << batch_id
+                << ": " << s.ToString();
+        return ERR_NOT_IMPLEMENTED;
+    }
+    LOG(WARNING) << "waitBatchOnStream failed for batch " << batch_id << ": "
+                 << s.ToString();
+    return ERR_CONTEXT;
 }
 
 int TransferEnginePy::getBatchTransferStatus(
@@ -1449,46 +1483,11 @@ int TransferEnginePy::getBatchTransferStatus(
 batch_id_t TransferEnginePy::transferSubmitWrite(
     const char* target_hostname, uintptr_t buffer,
     uintptr_t peer_buffer_address, size_t length,
-    const std::string& transport_hint, const std::string& nic_hint) {
-    py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            // batch_id_t is unsigned; 0 is the documented failure sentinel
-            // (-1 would surface as 2^64 - 1 in Python).
-            if (handle == (Transport::SegmentHandle)-1) return 0;
-            handle_map_[target_hostname] = handle;
-        }
-    }
-
-    auto batch_id = engine_->allocateBatchID(1);
-    if (!Transport::isValidBatchID(batch_id)) {
-        return 0;
-    }
-    if (!engine_->isUsingTent()) {
-        reinterpret_cast<BatchDesc*>(batch_id)->start_timestamp =
-            getCurrentTimeInNano();
-    }
-    TransferRequest entry;
-    entry.opcode = TransferRequest::WRITE;
-    entry.length = length;
-    entry.source = (void*)buffer;
-    entry.target_id = handle;
-    entry.target_offset = peer_buffer_address;
-    entry.transport_hint = parseTransportHint(transport_hint);
-    entry.nic_hint = resolveNicHint(nic_hint);
-
-    Status s = engine_->submitTransfer(batch_id, {entry});
-    if (!s.ok()) {
-        engine_->freeBatchID(batch_id);
-        return 0;
-    }
-
-    return batch_id;
+    const std::string& transport_hint, const std::string& nic_hint,
+    uintptr_t producer_event_ptr) {
+    return batchTransferAsync(target_hostname, {buffer}, {peer_buffer_address},
+                              {length}, TransferOpcode::WRITE, transport_hint,
+                              nic_hint, false, producer_event_ptr);
 }
 
 int TransferEnginePy::checkSingleBatchStatus(batch_id_t batch_id) {
@@ -2153,12 +2152,14 @@ NB_MODULE(engine, m) {
                  &TransferEnginePy::batchTransferAsyncWrite,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("producer_event_ptr") = 0)
             .def("batch_transfer_async_read",
                  &TransferEnginePy::batchTransferAsyncRead,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("producer_event_ptr") = 0)
             .def("batch_transfer_sync_write_arrays",
                  &TransferEnginePy::batchTransferSyncWriteArrays,
                  py::arg("target_hostname"), py::arg("buffers"),
@@ -2173,12 +2174,14 @@ NB_MODULE(engine, m) {
                  &TransferEnginePy::batchTransferAsyncWriteArrays,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("producer_event_ptr") = 0)
             .def("batch_transfer_async_read_arrays",
                  &TransferEnginePy::batchTransferAsyncReadArrays,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("producer_event_ptr") = 0)
             .def("batch_transfer_sync_write_pages",
                  &TransferEnginePy::batchTransferSyncWritePages,
                  py::arg("target_hostname"), py::arg("src_pages"),
@@ -2207,10 +2210,18 @@ NB_MODULE(engine, m) {
                  py::arg("opcode"), py::arg("transport_hint") = "",
                  py::arg("nic_hint") = "",
                  py::arg("enable_completion_notification") = false,
+                 py::arg("producer_event_ptr") = 0,
                  "With enable_completion_notification, a path that cannot "
                  "complete without polling raises "
                  "CompletionNotificationFallback so the caller can poll. "
                  "Every other failure still returns 0.")
+            .def("wait_batch_on_stream", &TransferEnginePy::waitBatchOnStream,
+                 py::arg("batch_id"), py::arg("stream_ptr"),
+                 "Seal batch_id and enqueue a GPU stream wait on stream_ptr "
+                 "until all submitted tasks complete (TENT only). Ordering "
+                 "does not reclaim the batch handle; poll or free it "
+                 "separately. Returns 0 on success or a negative error code "
+                 "on failure.")
 #ifdef USE_CUDA
             .def("transfer_write_on_cuda",
                  &TransferEnginePy::transferWriteOnCuda,
@@ -2242,7 +2253,8 @@ NB_MODULE(engine, m) {
                  &TransferEnginePy::transferSubmitWrite,
                  py::arg("target_hostname"), py::arg("buffer"),
                  py::arg("peer_buffer_address"), py::arg("length"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("producer_event_ptr") = 0)
             .def("transfer_check_status",
                  &TransferEnginePy::transferCheckStatus)
             .def("batch_transfer_check_status",

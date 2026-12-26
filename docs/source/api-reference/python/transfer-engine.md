@@ -249,7 +249,7 @@ Performs a synchronous transfer operation with specified opcode and optional not
 #### transfer_submit_write()
 
 ```python
-transfer_submit_write(target_hostname, buffer, peer_buffer_address, length, transport_hint="", nic_hint="")
+transfer_submit_write(target_hostname, buffer, peer_buffer_address, length, transport_hint="", nic_hint="", producer_event_ptr=0)
 ```
 
 Submits an asynchronous write operation and returns immediately.
@@ -260,6 +260,8 @@ Submits an asynchronous write operation and returns immediately.
 - `peer_buffer_address` (int): The remote buffer address
 - `length` (int): The number of bytes to transfer
 - `transport_hint` (str, optional): TENT-only per-request transport pin. See the note above. Default `""` (policy-driven).
+- `nic_hint` (str, optional): Advisory local RNIC name for classic RDMA/barex. Default `""`.
+- `producer_event_ptr` (int, optional): TENT-only `cudaEvent_t` handle (e.g., `event.cuda_event` after `event.record(stream)`) that the transfer must wait on before reading the source. Must stay valid and not be re-recorded until the batch reaches a terminal state. Returns `0` when unsupported by the active runtime or transport. Default `0`.
 
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
@@ -448,7 +450,7 @@ Performs a batch synchronous transfer operation with specified opcode and option
 #### batch_transfer_async_write()
 
 ```python
-batch_transfer_async_write(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="")
+batch_transfer_async_write(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="", producer_event_ptr=0)
 ```
 
 Submits a batch asynchronous write operation and returns immediately.
@@ -459,6 +461,8 @@ Submits a batch asynchronous write operation and returns immediately.
 - `peer_buffer_addresses` (List[int]): List of remote buffer addresses
 - `lengths` (List[int]): List of byte lengths for each transfer
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `nic_hint` (str, optional): Advisory local RNIC name for classic RDMA/barex. Default `""`.
+- `producer_event_ptr` (int, optional): TENT-only `cudaEvent_t` handle (e.g., `event.cuda_event` after `event.record(stream)`) that the transfer must wait on before reading the source. Must stay valid and not be re-recorded until the batch reaches a terminal state. Returns `0` when unsupported by the active runtime or transport. Default `0`.
 
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
@@ -466,7 +470,7 @@ Submits a batch asynchronous write operation and returns immediately.
 #### batch_transfer_async_read()
 
 ```python
-batch_transfer_async_read(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="")
+batch_transfer_async_read(target_hostname, buffers, peer_buffer_addresses, lengths, transport_hint="", nic_hint="", producer_event_ptr=0)
 ```
 
 Submits a batch asynchronous read operation and returns immediately.
@@ -477,6 +481,8 @@ Submits a batch asynchronous read operation and returns immediately.
 - `peer_buffer_addresses` (List[int]): List of remote buffer addresses
 - `lengths` (List[int]): List of byte lengths for each transfer
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `nic_hint` (str, optional): Advisory local RNIC name for classic RDMA/barex. Default `""`.
+- `producer_event_ptr` (int, optional): TENT-only `cudaEvent_t` handle that the transfer must wait on before accessing the buffer. Must stay valid and not be re-recorded until the batch reaches a terminal state. Returns `0` when unsupported. Default `0`.
 
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
@@ -484,7 +490,7 @@ Submits a batch asynchronous read operation and returns immediately.
 #### batch_transfer_async()
 
 ```python
-batch_transfer_async(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="")
+batch_transfer_async(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="", enable_completion_notification=False, producer_event_ptr=0)
 ```
 
 Submits a batch asynchronous transfer operation with specified opcode and returns immediately.
@@ -496,9 +502,29 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 - `lengths` (List[int]): List of byte lengths for each transfer
 - `opcode` (TransferOpcode): The transfer operation type (READ or WRITE)
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `nic_hint` (str, optional): Advisory local RNIC name for classic RDMA/barex. Default `""`.
+- `enable_completion_notification` (bool, optional): Opt into `completion_fd()` wakeups on supported classic RDMA paths. Default `False`.
+- `producer_event_ptr` (int, optional): TENT-only `cudaEvent_t` handle that the transfer must wait on before accessing the buffer. Must stay valid and not be re-recorded until the batch reaches a terminal state. Returns `0` when unsupported. Default `0`.
 
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
+
+#### wait_batch_on_stream()
+
+```python
+wait_batch_on_stream(batch_id, stream_ptr)
+```
+
+Seals `batch_id` and enqueues GPU-side completion waits on the non-default CUDA stream `stream_ptr` so subsequent GPU work on that stream executes after all submitted tasks in the batch finish (TENT only, supported on MNNVL and NVLink transports).
+
+Ordering does not reclaim the batch handle: callers must still poll (`transfer_check_status` / `get_batch_transfer_status`) or release (`free_batch_id`) the batch separately.
+
+**Parameters:**
+- `batch_id` (int): Batch ID returned from an async submission method
+- `stream_ptr` (int): Non-zero, non-default CUDA stream pointer (`cudaStream_t`, e.g., `stream.cuda_stream`)
+
+**Returns:**
+- `int`: `0` on success, or a negative error code on failure (`-1` invalid argument / default stream / already sealed, `-303` unsupported runtime, transport, or capturing stream, `-202` transport/runtime error)
 
 #### get_batch_transfer_status()
 
