@@ -73,6 +73,22 @@ class MasterServiceTestPeer {
     void RunBatchEvictForTesting(double evict_ratio_target,
                                  double evict_ratio_lowerbound);
 
+    // Drive one client death-probe round synchronously, without the timer.
+    void RunClientDeathProbeRoundForTesting() {
+        service_.ClientDeathProbeTick();
+    }
+
+    // Classify a list of "host:port" endpoints without a suspected session.
+    MasterService::ClientDeathProbeOutcome ProbeClientEndpointsForTesting(
+        const std::vector<std::string>& endpoints) {
+        return service_.ProbeClientEndpoints(endpoints);
+    }
+
+    // Probe bookkeeping is only populated by timed-out rounds.
+    bool ClientDeathProbeTrackedForTesting(const UUID& client_id) {
+        return service_.client_death_probe_failures_.count(client_id) != 0;
+    }
+
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
 

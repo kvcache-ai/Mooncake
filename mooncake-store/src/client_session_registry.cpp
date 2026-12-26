@@ -587,4 +587,65 @@ void ClientSessionRegistry::ExpireSessions(Clock::time_point now) {
     }
 }
 
+std::vector<std::pair<UUID, ClientSessionSharedPtr>>
+ClientSessionRegistry::SnapshotSuspected() const {
+    std::vector<std::pair<UUID, ClientSessionSharedPtr>> suspected;
+    for (const auto& [client_id, slot] : SnapshotSlots()) {
+        if (slot->liveness->state() == ClientLivenessState::SUSPECTED) {
+            suspected.emplace_back(client_id, slot->liveness);
+        }
+    }
+    return suspected;
+}
+
+bool ClientSessionRegistry::ForceRetireSuspected(const UUID& client_id) {
+    // The probe is driven by the same admission predicate as expiry.
+    if (admits_expiry_ && !admits_expiry_()) {
+        return false;
+    }
+    // Restore/reset freeze retirement, exactly like the expiry pass.
+    std::shared_lock lifecycle_lock(lifecycle_mutex_, std::try_to_lock);
+    if (!lifecycle_lock.owns_lock()) {
+        return false;
+    }
+    const auto slot = FindSlot(client_id);
+    if (!slot || slot->liveness->state() != ClientLivenessState::SUSPECTED) {
+        return false;
+    }
+    // Exclude registration/removal while forcing the transition; a busy slot
+    // is retried on the next probe tick rather than waited on.
+    auto operation = slot->AcquireExclusiveForExpiry(/*drain_if_busy=*/false);
+    if (!operation) {
+        return false;
+    }
+    // A zero suspicion TTL turns the normal SUSPECTED -> OFFLINE transition
+    // into a forced one. ACTIVE cannot reach OFFLINE with these arguments, so
+    // only a still-SUSPECTED incarnation is retired.
+    if (slot->liveness->Evaluate(Clock::now(), active_ttl_,
+                                 Clock::duration::zero()) !=
+        ClientLivenessTransition::BECAME_OFFLINE) {
+        return false;
+    }
+    // Drop this registry's own state for the terminal incarnation before any
+    // resource owner hears of it, then publish the retirement exactly like the
+    // TTL-driven BECAME_OFFLINE branch of ExpireSessions.
+    {
+        std::unique_lock lock(mutex_);
+        ClearSlotStateLocked(slot);
+    }
+    MasterMetricManager::instance().client_liveness_became_offline();
+    try {
+        std::lock_guard lock(retirement_mutex_);
+        slot->retired_it = retired_.insert(retired_.end(), slot);
+        slot->retirement_published_at = Clock::now();
+    } catch (const std::bad_alloc&) {
+        LOG(FATAL) << "Out of memory queuing retirement for client_id="
+                   << client_id;
+    }
+    retirement_cv_.notify_one();
+    LogSessionTransition(client_id, ClientLivenessState::SUSPECTED,
+                         ClientLivenessState::OFFLINE);
+    return true;
+}
+
 }  // namespace mooncake

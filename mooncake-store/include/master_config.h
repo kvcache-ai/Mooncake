@@ -1425,6 +1425,13 @@ class MasterServiceConfig {
     ViewVersionId view_version = 0;
     int64_t client_active_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC;
     int64_t client_suspicion_ttl_sec = DEFAULT_CLIENT_SUSPICION_TTL_SEC;
+    // While a client is SUSPECTED, probe the transfer-engine endpoints of its
+    // memory segments and retire the session as soon as the owner process is
+    // confirmed gone, instead of waiting for the full suspicion TTL.
+    bool client_death_probe_enable = true;
+    int64_t client_death_probe_interval_ms = 1000;
+    uint32_t client_death_probe_timeout_ms = 500;
+    uint32_t client_death_probe_failures_threshold = 2;
     int64_t nof_heartbeat_interval_sec = DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
     uint32_t nof_heartbeat_probe_timeout_ms =
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;

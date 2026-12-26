@@ -128,6 +128,15 @@ class MasterService {
     using DurableFinalizeCallback = HaJournal::DurableCallback;
     using BatchOpLogWriterFactory = HaJournal::WriterFactory;
 
+    // kRefused proves the owner is gone; kTimeout retires past the threshold;
+    // kReachable keeps the session; kInconclusive defers to the suspicion TTL.
+    enum class ClientDeathProbeOutcome {
+        kReachable,
+        kRefused,
+        kTimeout,
+        kInconclusive,
+    };
+
     MasterService();
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
@@ -1287,6 +1296,12 @@ class MasterService {
     void RunTaskCleanupTick();
     void RunWeightReconciliationTick();
     void RunJobDispatchTick();
+    // While a client is SUSPECTED, probe its memory-segment endpoints and
+    // force its session OFFLINE once the owner process is confirmed dead.
+    void ClientDeathProbeTick();
+    ClientDeathProbeOutcome ProbeClientEndpoints(
+        const std::vector<std::string>& endpoints);
+    std::vector<std::string> GetClientSegmentEndpoints(const UUID& client_id);
 
     // Internal data structures
     struct ObjectIdentity {
@@ -2177,6 +2192,19 @@ class MasterService {
     ViewVersionId view_version_;
 
     ClientSessionRegistry client_sessions_;
+
+    // Client death probing. The timer callback is the only writer of the
+    // failure counters, so they need no lock; the scheduler is stopped (and
+    // joined) before the session plane stops publishing transitions.
+    const bool client_death_probe_enable_;
+    const std::chrono::milliseconds client_death_probe_interval_ms_;
+    const std::chrono::milliseconds client_death_probe_timeout_ms_;
+    const uint32_t client_death_probe_failures_threshold_;
+    TimerScheduler client_death_probe_scheduler_{1};
+    TimerScheduler::TimerPtr client_death_probe_timer_;
+    std::unordered_map<UUID, uint32_t, boost::hash<UUID>>
+        client_death_probe_failures_;
+
     const std::chrono::seconds nof_heartbeat_interval_sec_;
     const std::chrono::milliseconds nof_heartbeat_probe_timeout_ms_;
     const uint32_t nof_heartbeat_failures_threshold_;

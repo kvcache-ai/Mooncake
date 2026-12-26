@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -26,6 +27,9 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <ylt/util/tl/expected.hpp>
 #include <ylt/standalone/cinatra/url_encode_decode.hpp>
 #include <boost/algorithm/string.hpp>
@@ -752,6 +756,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
+      client_death_probe_enable_(config.client_death_probe_enable),
+      client_death_probe_interval_ms_(std::chrono::milliseconds(
+          std::max<int64_t>(1, config.client_death_probe_interval_ms))),
+      client_death_probe_timeout_ms_(std::chrono::milliseconds(
+          std::max<uint32_t>(1, config.client_death_probe_timeout_ms))),
+      client_death_probe_failures_threshold_(
+          std::max<uint32_t>(1, config.client_death_probe_failures_threshold)),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -1061,6 +1072,19 @@ MasterService::MasterService(const MasterServiceConfig& config)
     client_offboarding_worker_.Start();
     client_sessions_.Start();
     VLOG(1) << "action=start_client_session_plane";
+
+    // Start the probe after the session plane so OFFLINE has a consumer.
+    if (client_death_probe_enable_) {
+        client_death_probe_timer_ = client_death_probe_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
+                ClientDeathProbeTick();
+                self.Enable(client_death_probe_interval_ms_);
+            });
+        client_death_probe_timer_->Enable(client_death_probe_interval_ms_);
+        client_death_probe_scheduler_.Start();
+        VLOG(1) << "action=start_client_death_probe";
+    }
+
     kvcs_manager_.Start();
     dfs_manager_.Start();
 
@@ -1261,6 +1285,9 @@ MasterService::~MasterService() {
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
+    // Join the probe before publication stops, or a forced OFFLINE is dropped.
+    client_death_probe_scheduler_.Stop();
+    client_death_probe_timer_.reset();
     // Close publication after the final expiry pass. Offboarding can
     // continue processing retirements while journal waiters are released.
     client_sessions_.Stop();
@@ -3094,6 +3121,159 @@ void MasterService::RunWeightReconciliationTick() {
     // of the per-revision member/byte caps. Explicit reconciliation rounds
     // use the configured per-revision caps without this background bound.
     weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
+}
+
+namespace {
+
+using DeathProbeOutcome = MasterService::ClientDeathProbeOutcome;
+
+// Probes one endpoint with a non-blocking TCP connect.
+DeathProbeOutcome ProbeSingleEndpoint(const std::string& endpoint,
+                                      std::chrono::milliseconds timeout) {
+    const auto colon = endpoint.rfind(':');
+    if (colon == std::string::npos || colon == 0) {
+        return DeathProbeOutcome::kInconclusive;
+    }
+    std::string host = endpoint.substr(0, colon);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    const std::string port = endpoint.substr(colon + 1);
+    char* port_end = nullptr;
+    const long port_number = std::strtol(port.c_str(), &port_end, 10);
+    if (host.empty() || port_end == port.c_str() || *port_end != '\0' ||
+        port_number <= 0 || port_number > 65535) {
+        return DeathProbeOutcome::kInconclusive;
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* resolved = nullptr;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &resolved) != 0) {
+        // A resolution/argument failure does not prove the process is gone.
+        return DeathProbeOutcome::kInconclusive;
+    }
+    bool any_timeout = false;
+    bool any_refused = false;
+    for (addrinfo* ai = resolved; ai != nullptr; ai = ai->ai_next) {
+        const int fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC,
+                              ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(fd);
+            continue;
+        }
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            // One answering address proves the owner is alive.
+            freeaddrinfo(resolved);
+            return DeathProbeOutcome::kReachable;
+        }
+        if (errno != EINPROGRESS) {
+            any_refused |= errno == ECONNREFUSED;
+            close(fd);
+            continue;
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        const int poll_rc = poll(&pfd, 1, static_cast<int>(timeout.count()));
+        if (poll_rc > 0) {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
+                err == 0) {
+                freeaddrinfo(resolved);
+                return DeathProbeOutcome::kReachable;
+            }
+            any_refused |= err == ECONNREFUSED;
+        } else if (poll_rc == 0) {
+            any_timeout = true;
+        }
+        close(fd);
+    }
+    freeaddrinfo(resolved);
+    // Refusal on every address proves death; timeouts need the threshold.
+    return any_refused ? DeathProbeOutcome::kRefused
+                       : (any_timeout ? DeathProbeOutcome::kTimeout
+                                      : DeathProbeOutcome::kInconclusive);
+}
+
+}  // namespace
+
+auto MasterService::ProbeClientEndpoints(
+    const std::vector<std::string>& endpoints) -> ClientDeathProbeOutcome {
+    bool saw_timeout = false;
+    for (const auto& endpoint : endpoints) {
+        switch (ProbeSingleEndpoint(endpoint, client_death_probe_timeout_ms_)) {
+            case ClientDeathProbeOutcome::kReachable:
+                // A live listener proves the client process still exists.
+                return ClientDeathProbeOutcome::kReachable;
+            case ClientDeathProbeOutcome::kRefused:
+                return ClientDeathProbeOutcome::kRefused;
+            case ClientDeathProbeOutcome::kTimeout:
+                saw_timeout = true;
+                break;
+            case ClientDeathProbeOutcome::kInconclusive:
+                break;
+        }
+    }
+    return saw_timeout ? ClientDeathProbeOutcome::kTimeout
+                       : ClientDeathProbeOutcome::kInconclusive;
+}
+
+auto MasterService::GetClientSegmentEndpoints(const UUID& client_id)
+    -> std::vector<std::string> {
+    std::vector<std::string> endpoints;
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    for (const auto& mounted :
+         segment_access.Catalog().ClientRegions(client_id)) {
+        if (IsMemoryRegionKind(mounted.kind) &&
+            !mounted.segment.te_endpoint.empty()) {
+            endpoints.push_back(mounted.segment.te_endpoint);
+        }
+    }
+    return endpoints;
+}
+
+void MasterService::ClientDeathProbeTick() {
+    if (!AdmitsBusinessWorkers()) {
+        return;
+    }
+    // Rebuild from this round alone so recovered/removed sessions are dropped.
+    std::unordered_map<UUID, uint32_t, boost::hash<UUID>> retained;
+    for (const auto& entry : client_sessions_.SnapshotSuspected()) {
+        const UUID& client_id = entry.first;
+        const auto outcome =
+            ProbeClientEndpoints(GetClientSegmentEndpoints(client_id));
+        if (outcome == ClientDeathProbeOutcome::kReachable ||
+            outcome == ClientDeathProbeOutcome::kInconclusive) {
+            // Alive, or nothing probeable: leave retirement to the TTL.
+            continue;
+        }
+        uint32_t failures = 0;
+        const auto known = client_death_probe_failures_.find(client_id);
+        if (known != client_death_probe_failures_.end()) {
+            failures = known->second;
+        }
+        if (outcome == ClientDeathProbeOutcome::kTimeout) {
+            ++failures;
+            VLOG(2) << "client death probe timed out, client_id=" << client_id
+                    << " failures=" << failures;
+        }
+        const bool retire = outcome == ClientDeathProbeOutcome::kRefused ||
+                            failures >= client_death_probe_failures_threshold_;
+        if (!retire) {
+            retained.emplace(client_id, failures);
+        } else if (client_sessions_.ForceRetireSuspected(client_id)) {
+            LOG(INFO) << "action=client_death_probe_retired client_id="
+                      << client_id;
+        }
+    }
+    client_death_probe_failures_.swap(retained);
 }
 
 auto MasterService::UnmountSegment(const UUID& segment_id,
