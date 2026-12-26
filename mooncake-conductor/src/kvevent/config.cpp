@@ -265,6 +265,20 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
         *rpc_server_port = cfg["rpc_server_port"].asInt();
     }
 
+    // Both servers cast the port to unsigned short when binding, so an
+    // out-of-range value would silently bind a different port.
+    constexpr int kMaxPort = 65535;
+    if (*http_server_port < 0 || *http_server_port > kMaxPort) {
+        LOG(ERROR) << "Invalid http_server_port; expected 0.." << kMaxPort
+                   << ", got " << *http_server_port;
+        std::exit(1);
+    }
+    if (*rpc_server_port < 0 || *rpc_server_port > kMaxPort) {
+        LOG(ERROR) << "Invalid rpc_server_port; expected 0.." << kMaxPort
+                   << ", got " << *rpc_server_port;
+        std::exit(1);
+    }
+
     // An absent max_blocks_per_context field keeps the caller's incoming
     // value, so the compiled-in default stays in effect; 0 disables capacity
     // eviction. Anything else is a misconfiguration worth stopping on, since

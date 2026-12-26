@@ -24,10 +24,12 @@ struct StaticServiceConfig {
 //  - config parse failure: log error and exit(1);
 //  - unknown service type: log error, skip the entry;
 //  - *http_server_port is set from the file's http_server_port field;
-//    an absent field leaves the port as 0.
+//    an absent field leaves the port as 0. A value outside 0..65535 logs an
+//    error and exits(1).
 //  - *rpc_server_port is set from the file's rpc_server_port field;
 //    an absent field keeps the caller's incoming value (an explicit 0
-//    disables the RPC channel).
+//    disables the RPC channel). A value outside 0..65535 logs an error and
+//    exits(1).
 //  - *max_blocks_per_context (when non-null) is set from the file's
 //    max_blocks_per_context field; an absent field keeps the caller's
 //    incoming value, 0 disables capacity eviction, and a negative or
