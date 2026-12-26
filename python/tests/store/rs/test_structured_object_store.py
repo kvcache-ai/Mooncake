@@ -315,3 +315,94 @@ def test_rs_group_rejection_also_applies_to_append_and_raw_bundle(rs_store) -> N
         assert np.array_equal(transfer.get(ref, type="dict")["x"], np.arange(4))
     finally:
         transfer.cleanup_dataproto(ref)
+
+
+def test_tensor_from_read_result_keeps_owner_alive_without_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import sys
+    import types
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    try:
+        from mooncake.store.rs.store import _tensor_from_read_result
+    except ImportError:
+        import mooncake
+
+        monkeypatch.setenv("MOONCAKE_STORE_BACKEND", "rs")
+        for name in ("mooncake.store", "mooncake.store.rs", "mooncake.store.rs.store"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.delattr(mooncake, "store", raising=False)
+        native = types.ModuleType("mooncake._store_rs")
+        native.BufferPool = type("NativeBufferPool", (), {})
+        monkeypatch.setitem(sys.modules, "mooncake._store_rs", native)
+        _tensor_from_read_result = importlib.import_module(
+            "mooncake.store.rs.store"
+        )._tensor_from_read_result
+
+    source = torch.arange(64, dtype=torch.uint8).reshape(8, 8)
+    backing = source.clone()
+    owner = weakref.ref(backing)
+    read_result = types.SimpleNamespace(
+        dtype=3, shape=(8, 8), data_ptr=backing.data_ptr(), data_bytes=backing.nbytes
+    )
+
+    result = _tensor_from_read_result(read_result, owner=backing)
+    assert result.data_ptr() == backing.data_ptr()
+    assert torch.equal(result, source)
+
+    del backing
+    gc.collect()
+    assert owner() is not None
+    assert torch.equal(result, source)
+
+    view = result[1:]
+    del result
+    gc.collect()
+    assert owner() is not None
+    assert torch.equal(view, source[1:])
+
+    del view
+    gc.collect()
+    assert owner() is None
+
+
+def test_get_tensor_keeps_destination_alive_for_derived_views(rs_store) -> None:
+    import gc
+    import weakref
+
+    from mooncake.store.rs.store import TENSOR_METADATA_WIRE_SIZE
+
+    torch = pytest.importorskip("torch")
+    source = torch.arange(64, dtype=torch.uint8).reshape(8, 8)
+    key = "tensor-owner"
+    assert rs_store.put_tensor(key, source) == 0
+
+    backing = torch.empty(TENSOR_METADATA_WIRE_SIZE + source.nbytes, dtype=torch.uint8)
+    owner = weakref.ref(backing)
+    dst = backing[TENSOR_METADATA_WIRE_SIZE:]
+    ptr = backing.data_ptr()
+    assert rs_store.register_buffer(ptr, backing.nbytes) == 0
+    try:
+        result = rs_store.get_tensor(key, tensor=dst)
+        assert result.data_ptr() == dst.data_ptr()
+        assert torch.equal(result, source)
+    finally:
+        assert rs_store.unregister_buffer(ptr) == 0
+
+    del dst, backing
+    gc.collect()
+    assert owner() is not None
+    assert torch.equal(result, source)
+
+    view = result[1:]
+    del result
+    gc.collect()
+    assert owner() is not None
+    assert torch.equal(view, source[1:])
+
+    del view
+    gc.collect()
+    assert owner() is None

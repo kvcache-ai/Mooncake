@@ -64,6 +64,26 @@ std::string compressed_storage_key(const std::string &key) {
     return "__mc_codec__/deflate-raw-v1/" + key;
 }
 
+bool valid_host_destination(const device::RuntimeAccelerator &devices,
+                            uintptr_t ptr, size_t capacity) {
+    if (!ptr) return capacity == 0;
+    return !devices.FindDeviceForPointer(reinterpret_cast<void *>(ptr));
+}
+
+int64_t decode_compressed_into(const std::shared_ptr<BufferHandle> &handle,
+                               const device::RuntimeAccelerator &devices,
+                               compression::Backend backend, uintptr_t ptr,
+                               size_t capacity) {
+    if (!handle) return toInt(ErrorCode::OBJECT_NOT_FOUND);
+    if (devices.FindDeviceForPointer(handle->ptr()))
+        return toInt(ErrorCode::INVALID_PARAMS);
+    auto result = compression::DecodeInto(
+        {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
+        reinterpret_cast<void *>(ptr), capacity);
+    if (!result) return toInt(result.error());
+    return static_cast<int64_t>(*result);
+}
+
 std::string compression_result(compression::Result result,
                                std::optional<size_t> index = std::nullopt) {
     if (result) return std::move(*result);
@@ -365,6 +385,32 @@ py::tuple serialize_tensor_metadata(py::object tensor) {
 }
 
 size_t tensor_metadata_size() { return sizeof(TensorMetadata); }
+
+py::dict tensor_metadata_spec(py::bytes prefix, size_t object_size) {
+    const std::string bytes(prefix.c_str(), prefix.size());
+    if (bytes.size() < sizeof(TensorMetadata)) {
+        throw py::value_error("tensor metadata prefix is too short");
+    }
+    auto parsed = ParseTensorMetadata(bytes.data(), object_size);
+    if (!parsed) {
+        throw py::value_error("invalid tensor metadata");
+    }
+    const auto &metadata = parsed->metadata;
+    auto dtype = tensor_dtype_to_torch_dtype(
+        static_cast<TensorDtype>(metadata.header.dtype));
+    auto element_size = TensorDtypeElementSize(metadata.header.dtype);
+    if (dtype.is_none() || !element_size) {
+        throw py::value_error("unsupported tensor metadata dtype");
+    }
+    py::dict spec;
+    spec["encoding"] = "torch_tensor";
+    spec["dtype"] = py::str(dtype);
+    spec["shape"] =
+        TensorShapeToVector(metadata.layout.local_shape, metadata.header.ndim);
+    spec["element_size"] = *element_size;
+    spec["metadata_bytes"] = parsed->data_offset;
+    return spec;
+}
 
 bool tensor_destination_matches_metadata(const PyTensorInfo &target,
                                          const ParsedTensorMetadata &stored,
@@ -2992,6 +3038,8 @@ NB_MODULE(_store, m) {
           "size, and owner.");
     m.def("_tensor_metadata_size", &tensor_metadata_size,
           "Return the serialized Mooncake tensor metadata size.");
+    m.def("_tensor_metadata_spec", &tensor_metadata_spec,
+          "Validate a tensor metadata prefix without reading its payload.");
     m.def("_deserialize_tensor", &deserialize_tensor_from_bytes,
           "Deserialize Mooncake tensor metadata plus payload bytes.");
 
@@ -3633,6 +3681,72 @@ NB_MODULE(_store, m) {
             },
             py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
         .def(
+            "get_compressed_into",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               uintptr_t buffer_ptr, size_t capacity,
+               const std::string &backend) -> int64_t {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto engine = compression_backend(backend);
+                auto physical = compressed_storage_key(key);
+                py::gil_scoped_release release;
+                auto devices =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                if (!valid_host_destination(devices, buffer_ptr, capacity))
+                    return toInt(ErrorCode::INVALID_PARAMS);
+                return decode_compressed_into(op.client->get_buffer(physical),
+                                              devices, engine, buffer_ptr,
+                                              capacity);
+            },
+            py::arg("key"), py::arg("buffer_ptr"), py::arg("capacity"),
+            py::arg("backend") = "cpu")
+        .def(
+            "batch_get_compressed_into",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<uintptr_t> &buffer_ptrs,
+               const std::vector<size_t> &capacities,
+               const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                if (keys.size() != buffer_ptrs.size() ||
+                    keys.size() != capacities.size())
+                    throw std::invalid_argument("KV batch length mismatch");
+                auto engine = compression_backend(backend);
+                py::gil_scoped_release release;
+                std::vector<int64_t> results(keys.size(),
+                                             toInt(ErrorCode::INVALID_PARAMS));
+                auto devices =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                std::vector<std::string> physical;
+                std::vector<size_t> indices;
+                physical.reserve(keys.size());
+                indices.reserve(keys.size());
+                for (size_t index = 0; index < keys.size(); ++index) {
+                    auto key = compressed_storage_key(keys[index]);
+                    if (!valid_host_destination(devices, buffer_ptrs[index],
+                                                capacities[index]))
+                        continue;
+                    indices.push_back(index);
+                    physical.push_back(std::move(key));
+                }
+                if (physical.empty()) return results;
+                auto handles = op.client->batch_get_buffer(physical);
+                if (handles.size() != indices.size()) {
+                    for (auto index : indices)
+                        results[index] = toInt(ErrorCode::INTERNAL_ERROR);
+                    return results;
+                }
+                for (size_t item = 0; item < handles.size(); ++item) {
+                    const auto index = indices[item];
+                    results[index] = decode_compressed_into(
+                        handles[item], devices, engine, buffer_ptrs[index],
+                        capacities[index]);
+                    handles[item].reset();
+                }
+                return results;
+            },
+            py::arg("keys"), py::arg("buffer_ptrs"), py::arg("capacities"),
+            py::arg("backend") = "cpu")
+        .def(
             "put_compressed_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                const std::vector<py::object> &values,
@@ -4184,11 +4298,23 @@ NB_MODULE(_store, m) {
                    &all_dst_offsets,
                const std::vector<std::vector<std::vector<size_t>>>
                    &all_src_offsets,
-               const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
+               const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
+               bool require_direct) {
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
                     buffers.push_back(reinterpret_cast<void *>(ptr));
+                }
+                if (require_direct) {
+                    if (!self.real_client_ || self.use_dummy_client_) {
+                        throw std::runtime_error(
+                            "direct ranged reads require an in-process "
+                            "RealClient");
+                    }
+                    py::gil_scoped_release release;
+                    return self.real_client_->get_into_ranges_direct(
+                        buffers, all_keys, all_dst_offsets, all_src_offsets,
+                        all_sizes);
                 }
                 py::gil_scoped_release release;
                 return self.store_->get_into_ranges(buffers, all_keys,
@@ -4197,7 +4323,7 @@ NB_MODULE(_store, m) {
             },
             py::arg("buffer_ptrs"), py::arg("all_keys"),
             py::arg("all_dst_offsets"), py::arg("all_src_offsets"),
-            py::arg("all_sizes"),
+            py::arg("all_sizes"), py::arg("require_direct") = false,
             "Get multiple byte ranges from multiple objects into multiple "
             "pre-allocated buffers")
         .def(
@@ -4275,19 +4401,30 @@ NB_MODULE(_store, m) {
         .def(
             "put_from",
             [](MooncakeStorePyWrapper &self, const std::string &key,
-               uintptr_t buffer_ptr, size_t size,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               uintptr_t buffer_ptr, size_t size, const ReplicateConfig &config,
+               bool require_direct) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                if (require_direct) {
+                    if (!self.real_client_ || self.use_dummy_client_) {
+                        throw std::runtime_error(
+                            "direct writes require an in-process RealClient");
+                    }
+                    py::gil_scoped_release release;
+                    return self.real_client_->put_from_direct(key, buffer, size,
+                                                              config);
+                }
                 py::gil_scoped_release release;
                 return self.store_->put_from(key, buffer, size, config);
             },
             py::arg("key"), py::arg("buffer_ptr"), py::arg("size"),
             py::arg("config") = ReplicateConfig{},
-            "Put object data directly from a pre-allocated buffer")
+            py::arg("require_direct") = false,
+            "Put data from a buffer; require_direct enforces registered-source "
+            "classic RDMA with physical completion and no staging")
         .def(
             "put_from_with_metadata",
             [](MooncakeStorePyWrapper &self, const std::string &key,

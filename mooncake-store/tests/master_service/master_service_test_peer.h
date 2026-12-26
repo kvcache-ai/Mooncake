@@ -28,6 +28,10 @@ class MasterServiceTestPeer {
                                                                          limit);
     }
 
+    void ScheduleTaskCleanupTickForTesting(std::chrono::milliseconds delay) {
+        service_.task_cleanup_timer_->Enable(delay);
+    }
+
     bool DropWeightGroupMemberForTesting(const WeightRevisionIdentity& identity,
                                          const std::string& key) {
         return service_
@@ -631,6 +635,7 @@ class MasterServiceTestPeer {
         service_.ClearLocalDiskHandlesOwnedBy(owner);
     }
 
+    void NotifyPolicyRestored() { service_.NotifyPolicyRestored(); }
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
     void DiscardExpiredProcessingReplicas(

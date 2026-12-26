@@ -40,6 +40,9 @@
 #include <vector>
 
 #include "tent/common/config.h"
+#ifdef USE_RDMA
+#include "tent/transport/rdma/rdma_transport.h"
+#endif
 
 #ifndef MOCK_TPU_PJRT_LIB
 #error "MOCK_TPU_PJRT_LIB must be defined by the build (path to mock adapter)"
@@ -47,6 +50,31 @@
 
 namespace mooncake {
 namespace tent {
+#ifdef USE_RDMA
+class RdmaContextTestPeer {
+   public:
+    static void enable(RdmaContext &ctx) {
+        ctx.status_ = RdmaContext::DEVICE_ENABLED;
+        ctx.verbs_.ibv_reg_dmabuf_mr = nullptr;
+        ctx.verbs_.ibv_reg_mr_default = [](ibv_pd *, void *, size_t,
+                                           int) -> ibv_mr * {
+            ADD_FAILURE() << "TPU token reached ibv_reg_mr";
+            return nullptr;
+        };
+    }
+};
+
+class RdmaTransportTestPeer {
+   public:
+    static RdmaContext &addContext(RdmaTransport &rdma) {
+        auto ctx = std::make_shared<RdmaContext>(rdma);
+        RdmaContextTestPeer::enable(*ctx);
+        rdma.context_set_.push_back(ctx);
+        return *ctx;
+    }
+};
+#endif
+
 namespace {
 
 using RegisterFn = void *(*)(size_t, int);
@@ -133,6 +161,18 @@ class TpuTransportTest : public ::testing::Test {
     ResetFn reset_ = nullptr;
     TpuTransport transport_;
 };
+
+#ifdef USE_RDMA
+TEST_F(TpuTransportTest, RdmaSkipsTpuRegistrationAndWarmup) {
+    auto *token = register_(4096, /*index=*/0);
+    ASSERT_NE(token, nullptr);
+    RdmaTransport rdma;
+    auto &ctx = RdmaTransportTestPeer::addContext(rdma);
+    EXPECT_EQ(ctx.registerMemReg(token, 4096, IBV_ACCESS_LOCAL_WRITE), nullptr);
+    // Only the length gate needs the full warm-up size. No verb should run.
+    EXPECT_FALSE(rdma.warmupMemory(token, kMrWarmupMinBytes));
+}
+#endif
 
 // The local WRITE stage of chunk #1: source is an interior device address.
 // Before interior pointers were part of the adapter contract this silently

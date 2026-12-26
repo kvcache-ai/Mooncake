@@ -214,8 +214,9 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
 
     MasterServiceConfig master_config;
     master_config.root_fs_dir = "/mnt/ssd";
-    master_config.put_start_discard_timeout_sec = 3;
-    master_config.put_start_release_timeout_sec = 5;
+    master_config.put_start_discard_timeout_sec = 1;
+    master_config.put_start_release_timeout_sec = 2;
+    master_config.default_kv_lease_ttl = 500;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
 
     constexpr size_t kReplicaCnt = 2;  // 1 memory replica + 1 disk replica
@@ -239,6 +240,30 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
     uint64_t slice_length = value_length;
     ReplicateConfig config;
 
+    const auto wait_until_after = [&](std::chrono::milliseconds duration,
+                                      bool protect_key) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < deadline) {
+            // Keep mounted segments alive.
+            auto result = service_->Ping(client_id);
+            EXPECT_TRUE(result.has_value());
+            if (protect_key) {
+                // Protect the key from eviction.
+                auto get_result =
+                    service_->GetReplicaList(key, TenantId::Default());
+                EXPECT_TRUE(get_result.has_value());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        auto result = service_->Ping(client_id);
+        EXPECT_TRUE(result.has_value());
+        if (protect_key) {
+            auto get_result =
+                service_->GetReplicaList(key, TenantId::Default());
+            EXPECT_TRUE(get_result.has_value());
+        }
+    };
+
     auto test_discard_replica = [&](ReplicaType discard_type) {
         const auto reserve_type = discard_type == ReplicaType::MEMORY
                                       ? ReplicaType::DISK
@@ -259,18 +284,12 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
             service_->PutEnd(client_id, key, TenantId::Default(), reserve_type);
         EXPECT_TRUE(put_end_result.has_value());
 
-        // Wait for a while until the put-start expired.
-        for (size_t i = 0; i <= master_config.put_start_discard_timeout_sec;
-             i++) {
-            // Keep mounted segments alive.
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            // Protect the key from eviction.
-            auto get_result =
-                service_->GetReplicaList(key, TenantId::Default());
-            EXPECT_TRUE(get_result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait until the put-start expired, with margin for the cleanup
+        // check to observe the timeout.
+        wait_until_after(
+            std::chrono::seconds(master_config.put_start_discard_timeout_sec) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/true);
 
         // Put key again, should fail because the object has had an completed
         // replica.
@@ -279,18 +298,11 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
         EXPECT_FALSE(put_start_result.has_value());
         EXPECT_EQ(put_start_result.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
 
-        // Wait for a while until the discarded replicas are released.
-        for (size_t i = 0; i <= master_config.put_start_release_timeout_sec;
-             i++) {
-            // Keep mounted segments alive.
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            // Protect the key from eviction.
-            auto get_result =
-                service_->GetReplicaList(key, TenantId::Default());
-            EXPECT_TRUE(get_result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait until the discarded replicas are released.
+        wait_until_after(
+            std::chrono::seconds(master_config.put_start_release_timeout_sec) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/true);
 
         // PutEnd must reject a replica discarded after the write expired.
         put_end_result =
@@ -308,12 +320,11 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
             EXPECT_TRUE(get_result.value().replicas[0].is_disk_replica());
         }
 
-        // Wait for the key to expire.
-        for (size_t i = 0; i <= DEFAULT_DEFAULT_KV_LEASE_TTL / 1000; i++) {
-            auto result = service_->Ping(client_id);
-            EXPECT_TRUE(result.has_value());
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-        }
+        // Wait for the key's lease to expire.
+        wait_until_after(
+            std::chrono::milliseconds(master_config.default_kv_lease_ttl) +
+                std::chrono::milliseconds(200),
+            /*protect_key=*/false);
         service_->RemoveAll();
     };
 
