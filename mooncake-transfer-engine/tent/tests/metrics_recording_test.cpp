@@ -1656,6 +1656,46 @@ TEST_F(MetricsRecordingTest, PollFailureRecordsTaskFailureWithPollReason) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kLen).ok());
 }
 
+TEST_F(MetricsRecordingTest,
+       DisabledRequestDoesNotRecordWhenEnabledBeforeTerminalPoll) {
+    auto cfg = makeMetricsTestConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake = std::make_shared<FakeTransport>(RDMA, /*force_fail=*/true);
+    installFakeRdma(engine, fake);
+
+    constexpr size_t kLen = 4096;
+    std::vector<uint8_t> buf(kLen, 0xAC);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kLen).ok());
+
+    BatchID batch = engine.allocateBatch(4);
+    ASSERT_NE(batch, (BatchID)0);
+
+    TentMetrics::setEnabled(false);
+    const auto before = MetricsSnapshot(TentMetrics::instance());
+    ASSERT_TRUE(
+        engine.submitTransfer(batch, {makeLocalWrite(buf.data(), kLen)}).ok());
+    // The request was submitted while metrics were disabled. Re-enabling
+    // before the first terminal poll must not invent a metrics lifecycle.
+    TentMetrics::setEnabled(true);
+    ASSERT_EQ(pollUntilTerminal(engine, batch, 0), TransferStatusEnum::FAILED);
+    const auto after = MetricsSnapshot(TentMetrics::instance());
+
+    EXPECT_EQ(
+        after.series(
+            "tent_task_failures_total{transport=\"rdma\",reason=\"poll\"}") -
+            before.series(
+                "tent_task_failures_total{transport=\"rdma\",reason=\"poll\"}"),
+        0);
+    EXPECT_EQ(after.counter("tent_transport_attempts_total") -
+                  before.counter("tent_transport_attempts_total"),
+              0);
+
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kLen).ok());
+}
+
 // Gauges must stay symmetric across setEnabled() transitions: the runtime
 // switch governs statistical sampling, not state tracking. Skipping one half
 // of a paired add/sub would permanently corrupt the gauge (review feedback).
@@ -2039,6 +2079,100 @@ TEST_F(MetricsHttpTest, HealthEndpointOk) {
     auto resp = retryGet("/health");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "OK");
+}
+
+class ScopedUnsetEnv {
+   public:
+    explicit ScopedUnsetEnv(const char* name) : name_(name) {
+        if (const char* old = std::getenv(name)) {
+            old_value_ = old;
+            had_value_ = true;
+        }
+        unsetenv(name);
+    }
+
+    ~ScopedUnsetEnv() {
+        if (had_value_) {
+            setenv(name_.c_str(), old_value_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+   private:
+    std::string name_;
+    std::string old_value_;
+    bool had_value_ = false;
+};
+
+class MetricsOptInTest : public ::testing::Test {
+   protected:
+    void SetUp() override { TentMetrics::instance().shutdown(); }
+    void TearDown() override { TentMetrics::instance().shutdown(); }
+};
+
+TEST_F(MetricsOptInTest, ShutdownClearsRuntimeFlagWhenUninitialized) {
+    TentMetrics::setEnabled(true);
+    ASSERT_TRUE(TentMetrics::isEnabled());
+
+    TentMetrics::instance().shutdown();
+    EXPECT_FALSE(TentMetrics::isEnabled());
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+}
+
+TEST_F(MetricsOptInTest, TransferEngineLeavesMetricsDormantByDefault) {
+    ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
+    ASSERT_FALSE(TentMetrics::instance().isInitialized());
+    ASSERT_FALSE(TentMetrics::isEnabled());
+
+    auto cfg = makeMetricsTestConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
+    EXPECT_EQ(TentMetrics::instance().httpPort(), 0);
+
+    // Exercise the transfer hot path while metrics are dormant.
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+
+    constexpr size_t kLen = 4096;
+    std::vector<uint8_t> buf(kLen, 0xAB);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kLen).ok());
+    BatchID batch = engine.allocateBatch(4);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(
+        engine.submitTransfer(batch, {makeLocalWrite(buf.data(), kLen)}).ok());
+    EXPECT_EQ(pollUntilTerminal(engine, batch), TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kLen).ok());
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
+}
+
+TEST_F(MetricsOptInTest, TransferEngineInitializesMetricsWhenOptedIn) {
+    ScopedUnsetEnv unset_enabled(config_keys::ENV_METRICS_ENABLED);
+    ASSERT_FALSE(TentMetrics::instance().isInitialized());
+    ASSERT_FALSE(TentMetrics::isEnabled());
+
+    const uint16_t port = getFreeTcpPort();
+    auto cfg = makeMetricsTestConfig();
+    cfg->set(config_keys::METRICS_ENABLED, true);
+    cfg->set(config_keys::METRICS_HTTP_HOST, "127.0.0.1");
+    cfg->set(config_keys::METRICS_HTTP_PORT, static_cast<int>(port));
+    cfg->set(config_keys::METRICS_REPORT_INTERVAL, 0);
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    EXPECT_TRUE(TentMetrics::instance().isInitialized());
+    EXPECT_TRUE(TentMetrics::isEnabled());
+    EXPECT_EQ(TentMetrics::instance().httpPort(), port);
+
+    TentMetrics::instance().shutdown();
+    EXPECT_FALSE(TentMetrics::instance().isInitialized());
+    EXPECT_FALSE(TentMetrics::isEnabled());
 }
 
 #else  // !TENT_METRICS_ENABLED

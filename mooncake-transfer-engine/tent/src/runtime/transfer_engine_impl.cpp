@@ -70,6 +70,15 @@ constexpr uint8_t kRedisDefaultDbIndex = 0;
 // the counter), so only a permanently failing poll or queue retire gets here.
 constexpr size_t kMaxReclaimAttempts = 4096;
 constexpr int kMaxHpTcpMetadataRefreshRetries = 1;
+
+std::chrono::steady_clock::time_point metricsNow() noexcept {
+#if TENT_METRICS_ENABLED
+    if (TentMetrics::isEnabled()) {
+        return std::chrono::steady_clock::now();
+    }
+#endif
+    return {};
+}
 }  // namespace
 
 struct Batch {
@@ -3197,7 +3206,7 @@ void TransferEngineImpl::startPreparedSubmit(
         prepared.runtime_policy.max_failover_attempts = 0;
         prepared.runtime_policy.enable_auto_failover_on_poll = false;
     }
-    prepared.submit_time = std::chrono::steady_clock::now();
+    prepared.submit_time = metricsNow();
 }
 
 // Keep the boundary keys and their cache together for the whole submit.
@@ -3594,7 +3603,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 task.staging = false;
                 task.type = UNSPEC;
             } else {
-                task.post_time = std::chrono::steady_clock::now();
+                task.post_time = metricsNow();
             }
             continue;
         }
@@ -3710,7 +3719,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 submit_requests = &requests;
             }
 
-            auto attempt_start = std::chrono::steady_clock::now();
+            auto attempt_start = metricsNow();
             for (const auto task_id : group) {
                 startTransportAttempt(batch->task_list[task_id],
                                       static_cast<TransportType>(type),
@@ -3719,7 +3728,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
             auto status =
                 transport->submitTransferTasks(sub_batch, *submit_requests);
             if (!status.ok()) {
-                auto attempt_end = std::chrono::steady_clock::now();
+                auto attempt_end = metricsNow();
                 // failure_stage must be marked in this first segment, before
                 // any recovery/failover attempt on the failure: a task that
                 // recovers and later fails at poll must still attribute its
@@ -4236,7 +4245,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     const auto queued = queued_it->second;
     auto* batch = queued.batch;
     auto& task = batch->task_list[queued.owner_task_id];
-    task.dispatch_time = std::chrono::steady_clock::now();
+    task.dispatch_time = metricsNow();
     if (queued.unreachable) return finishQueuedOwner(owner_id, FAILED);
     auto route = resolveRoute(task.request, task.staged_route.get(), 0);
     task.type = route.transport;
@@ -4263,7 +4272,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
                 staging_proxy_->submit(&task, (BatchID)batch, staging_params,
                                        hopRoute(route, task.request));
             if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
-            task.post_time = std::chrono::steady_clock::now();
+            task.post_time = metricsNow();
             return markQueuedOwnerSubmitted(owner_id);
         }
     }
@@ -4287,11 +4296,11 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
         if (task.type == RDMA) sub_batch->qp_pool = task.qp_pool;
     }
     task.sub_task_id = sub_batch->size();
-    startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, task.type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         // Submit-stage failover: walk the remaining candidate transports
         // before giving up (the queued path dispatches one owner task at a
         // time, so there are no derived aliases to mirror here).
@@ -4798,11 +4807,11 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     }
     task.sub_task_id = sub_batch->size();
     task.type = type;
-    startTransportAttempt(task, type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
     }
     return status;
 }
@@ -4873,7 +4882,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     if (task.type == TCP && task_status.s == FAILED &&
         result.IsRpcServiceError()) {
         // Standard TCP reports an uncertain WRITE through this error result.
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
         return Status::OK();
     }
@@ -4882,7 +4891,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     }
 
     if (result.IsNeedsRefreshCache()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         if (task.metadata_refresh_retry_count >=
             kMaxHpTcpMetadataRefreshRetries) {
             task.suppress_failover.store(true, std::memory_order_release);
@@ -4898,13 +4907,12 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
             return Status::OK();
         }
 
-        const auto retry_start = std::chrono::steady_clock::now();
+        const auto retry_start = metricsNow();
         startTransportAttempt(task, HP_TCP, retry_start);
         Status retried = transport->retryTransferTask(
             sub_batch, task.sub_task_id, task.request);
         if (!retried.ok()) {
-            finishTransportAttempt(task, FAILED,
-                                   std::chrono::steady_clock::now());
+            finishTransportAttempt(task, FAILED, metricsNow());
             task.suppress_failover.store(true, std::memory_order_release);
             LOG(WARNING) << "HP TCP metadata refresh retry failed: "
                          << retried.ToString();
@@ -4921,7 +4929,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     // this logical request. ShuttingDown maps to TooManyRequests and remains
     // transient, so the existing failover policy may act on it.
     if (!result.IsTooManyRequests()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
     }
     return Status::OK();
@@ -4948,7 +4956,7 @@ void TransferEngineImpl::updateTaskStatusAfterPoll(Batch* batch, size_t task_id,
     // The current physical transport attempt has failed even if the logical
     // request will recover through failover. Close it before task.type is
     // overwritten by resubmitTransferTask().
-    finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+    finishTransportAttempt(task, FAILED, metricsNow());
     // A synchronous rejection dispatches no work, so keep trying candidates
     // within the original budget. An accepted attempt is polled on the next
     // progress step, rather than spinning here until it completes.
@@ -5601,14 +5609,17 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
     TransferStatusEnum new_status) {
 #if TENT_METRICS_ENABLED
     if (prev_status == PENDING && new_status != PENDING && !task.derived) {
+        if (task.start_time.time_since_epoch().count() == 0 &&
+            !task.logical_observability_active &&
+            !task.attempt_observability_active) {
+            task.attempt_active = false;
+            task.start_time = std::chrono::steady_clock::time_point{};
+            return;
+        }
         // Queue settlement can observe a task that a submit-stage exhaustion
         // path already recorded. The first terminal observation consumes the
         // pairing tokens and clears start_time; treat that existing lifecycle
         // state as the idempotency guard for all metric families.
-        if (task.start_time.time_since_epoch().count() == 0 &&
-            !task.logical_observability_active && !task.attempt_active) {
-            return;
-        }
         auto end_time = std::chrono::steady_clock::now();
         // Close the physical attempt only after the task has transitioned to
         // its terminal state. Consume each pairing token before observing so
@@ -5736,7 +5747,10 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
 
 void TransferEngineImpl::startLogicalRequestObservability(TaskInfo& task) {
 #if TENT_METRICS_ENABLED
-    if (task.derived || task.logical_observability_active) return;
+    if (task.derived || task.logical_observability_active ||
+        !TentMetrics::isEnabled()) {
+        return;
+    }
     task.logical_observability_active =
         TentMetrics::instance().recordLogicalRequestStarted(
             task.request.opcode);
@@ -5758,9 +5772,13 @@ void TransferEngineImpl::startTransportAttempt(
     task.attempt_type = type;
     task.attempt_active = true;
 #if TENT_METRICS_ENABLED
-    task.attempt_observability_active =
-        TentMetrics::instance().recordTransportAttemptStarted(
-            type, task.request.opcode);
+    if (TentMetrics::isEnabled()) {
+        task.attempt_observability_active =
+            TentMetrics::instance().recordTransportAttemptStarted(
+                type, task.request.opcode);
+    } else {
+        task.attempt_observability_active = false;
+    }
 #else
     (void)type;
 #endif
@@ -5777,6 +5795,9 @@ void TransferEngineImpl::finishTransportAttempt(
     auto post_time = task.attempt_post_time;
     double latency_us = -1.0;
     if (post_time.time_since_epoch().count() > 0) {
+        if (end_time.time_since_epoch().count() == 0) {
+            end_time = std::chrono::steady_clock::now();
+        }
         latency_us =
             std::chrono::duration<double, std::micro>(end_time - post_time)
                 .count();

@@ -13,7 +13,7 @@
     "enable_auto_failover_on_poll": true,
     "enable_progress_worker": false,
     "metrics": {
-        "enabled": true,
+        "enabled": false,
         "http_port": 9100,
         "http_host": "0.0.0.0",
         "http_server_threads": 2,
