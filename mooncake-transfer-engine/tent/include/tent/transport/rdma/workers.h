@@ -177,6 +177,14 @@ class Workers {
     // it like a sweep would (retireSweptSlice), so the caller can simply
     // skip it.
     bool dropUnpostableSlice(WorkerContext& worker, RdmaSlice* slice);
+    void pruneUnpostableSlices(WorkerContext& worker,
+                               std::vector<RdmaSlice*>& slices);
+    uint64_t unpostableEpoch() const {
+        return unpostable_epoch_.load(std::memory_order_acquire);
+    }
+    void noteUnpostableEvent() {
+        unpostable_epoch_.fetch_add(1, std::memory_order_release);
+    }
 
     // Hand back everything the selector accounts for this slice: its
     // allocation charge and, if it reached the hardware, its share of the
@@ -542,6 +550,12 @@ class Workers {
 
         // Next time to check for priority promotions (nanoseconds)
         uint64_t next_promotion_check_ns = 0;
+        // Last unpostable_epoch_ observed clean for worker.requests.
+        uint64_t clean_unpostable_epoch = 0;
+        // True while worker.requests may hold a retried slice (retry_count > 0)
+        // that another lane's timeout sweep could resolve without waiting for
+        // unpostable_epoch_ to advance.
+        bool has_retried_requests = false;
 
         // Tick-internal re-enqueues that found their target queue full
         // (target priority, entry). Parked items stay counted in
@@ -641,6 +655,10 @@ class Workers {
     // Opt-in deadline-aware bandwidth arbitration within a priority tier
     // (RFC #2792). Default false = original FIFO order (equal bandwidth split).
     bool deadline_bw_arbitration_ = false;
+    // Monotonic epoch incremented whenever a task is cancelled or a timeout
+    // sweep resolves a slice, so workers prune queued requests at most once
+    // per invalidation event instead of scanning every posting tick.
+    std::atomic<uint64_t> unpostable_epoch_{0};
 };
 }  // namespace tent
 }  // namespace mooncake
