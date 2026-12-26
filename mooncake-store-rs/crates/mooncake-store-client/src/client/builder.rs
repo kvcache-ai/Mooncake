@@ -134,6 +134,8 @@ pub struct StoreClientBuilder {
     bandwidth_shaping: Option<BandwidthShaping>,
     allocation_lifecycle: AllocationLifecycleConfig,
     cold_tier_targets: Vec<ColdTierTargetConfig>,
+    #[cfg(feature = "hf3fs-kvcache")]
+    hf3fs_backends: Vec<cold_tier::dfs::hf3fs_kvcache::Hf3fsKvCacheConfig>,
     nof_targets: Vec<cold_tier::nof::NofTargetConfig>,
     nof_replica_count: usize,
     cold_tier_watermarks: ColdTierWatermarkConfig,
@@ -171,6 +173,8 @@ impl StoreClientBuilder {
             bandwidth_shaping: None,
             allocation_lifecycle: AllocationLifecycleConfig::default(),
             cold_tier_targets: Vec::new(),
+            #[cfg(feature = "hf3fs-kvcache")]
+            hf3fs_backends: Vec::new(),
             nof_targets: Vec::new(),
             nof_replica_count: 1,
             cold_tier_watermarks: ColdTierWatermarkConfig::default(),
@@ -333,6 +337,16 @@ impl StoreClientBuilder {
         self
     }
 
+    /// Configures 3FS vnext KVCache tables. An empty list reads the process environment.
+    #[cfg(feature = "hf3fs-kvcache")]
+    pub fn hf3fs_kvcache_backends<I>(mut self, backends: I) -> Self
+    where
+        I: IntoIterator<Item = cold_tier::dfs::hf3fs_kvcache::Hf3fsKvCacheConfig>,
+    {
+        self.hf3fs_backends = backends.into_iter().collect();
+        self
+    }
+
     /// Configures a single remote NoF target (replaces any previously configured NoF targets).
     pub fn nof_target(mut self, target: cold_tier::nof::NofTargetConfig) -> Self {
         self.nof_targets = vec![target];
@@ -397,7 +411,8 @@ impl StoreClientBuilder {
         self
     }
 
-    pub fn build(self, expires_at_ms: u64) -> Result<StoreClient> {
+    #[cfg_attr(not(feature = "hf3fs-kvcache"), allow(unused_mut))]
+    pub fn build(mut self, expires_at_ms: u64) -> Result<StoreClient> {
         crate::observability::install_peer_rpc_metrics();
         if self.default_tenant.is_empty() {
             return Err(StoreError::InvalidState(
@@ -408,6 +423,16 @@ impl StoreClientBuilder {
             return Err(StoreError::InvalidState(
                 "route_topk must be greater than or equal to 2".to_string(),
             ));
+        }
+        #[cfg(feature = "hf3fs-kvcache")]
+        if cold_tier::cold_tier_enabled() {
+            let configurations = if self.hf3fs_backends.is_empty() {
+                cold_tier::dfs::hf3fs_kvcache::configurations_from_env()?
+            } else {
+                self.hf3fs_backends.clone()
+            };
+            self.nof_targets
+                .extend(cold_tier::dfs::hf3fs_kvcache::build_targets(&configurations)?);
         }
         registry::set_process_tenant(&self.default_tenant);
         let lease_ttl_ms = expires_at_ms.saturating_sub(now_ms()).max(1);

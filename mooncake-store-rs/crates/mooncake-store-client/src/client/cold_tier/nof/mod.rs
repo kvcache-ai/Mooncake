@@ -56,6 +56,8 @@ pub use kvcs::{
     KvcsLowLevelClient, KvcsMode,
 };
 
+pub(crate) use object::repeated_error;
+
 pub(crate) fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
     if expected == actual {
         Ok(())

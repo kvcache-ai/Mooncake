@@ -3109,6 +3109,8 @@ fn wait_for_route_replica_on_owner(
 
 include!("cold_tier_restore_flow_tests.rs");
 include!("nof_runtime_tests.rs");
+#[cfg(feature = "hf3fs-kvcache")]
+include!("hf3fs_live_tests.rs");
 
 fn test_storage_owner_state(
     runtime: &ClientRuntimeId,
