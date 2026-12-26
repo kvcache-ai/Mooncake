@@ -54,9 +54,9 @@ enum mooncake_conductor_publisher_kind {
  *   on failure the struct is left zeroed, so calling *_free is optional
  *   and harmless.
  *
- * Calls on one handle are serialized by an internal mutex, so a handle may
- * be shared across threads; mooncake_conductor_destroy must not race with
- * any other call on the same handle.
+ * A handle is safe to share across threads (backed by a bounded internal
+ * connection pool); mooncake_conductor_destroy must not race with any other
+ * call on the same handle.
  */
 
 // ---------------------------------------------------------------------------

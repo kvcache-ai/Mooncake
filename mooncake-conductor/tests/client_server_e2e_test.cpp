@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <json/json.h>
 #include <msgpack.hpp>
+#include <poll.h>
 #include <ylt/coro_http/coro_http_client.hpp>
 
 #include <atomic>
@@ -95,12 +96,12 @@ std::vector<ProjectedPrefix> ProjectedFor(const ContextKey& context,
 // register one engine whose first two blocks land on device, with all three
 // blocks also on cpu_share and disk via the shared pool.
 void SeedEngine(EventManager& manager, const ContextKey& context,
-                const HashProfile& profile,
-                const std::vector<int32_t>& tokens) {
+                const HashProfile& profile, const std::vector<int32_t>& tokens,
+                const std::string& instance_id = "e2e-engine") {
     ASSERT_TRUE(manager.GetIndexer()
                     ->Register({.context = context,
                                 .profile = profile,
-                                .instance_id = "e2e-engine",
+                                .instance_id = instance_id,
                                 .dp_rank = 0,
                                 .effective_block_size = context.block_size})
                     .error.empty());
@@ -110,7 +111,7 @@ void SeedEngine(EventManager& manager, const ContextKey& context,
                     ->StoreEngine({.context = context,
                                    .prefixes = {prefixes[0], prefixes[1]},
                                    .owner = {.source_stream = "e2e-stream",
-                                             .instance_id = "e2e-engine",
+                                             .instance_id = instance_id,
                                              .dp_rank = 0},
                                    .effective_block_size = context.block_size})
                     .empty());
@@ -627,8 +628,8 @@ TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
         SeedEngine(manager, request.context, E2EProfile(), request.token_ids));
     const std::string http_body = QueryMsgpackBody(request);
 
-    // ConductorClient serializes calls on an internal mutex, so sharing it
-    // across threads is the intended usage.
+    // ConductorClient is thread-safe via its internal connection pool, so
+    // sharing it across threads is the intended usage.
     ConductorClient client;
     ASSERT_NO_FATAL_FAILURE(
         SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
@@ -683,6 +684,428 @@ TEST(ClientServerE2ETest, ConcurrentQueriesAcrossProtocols) {
 
     client.Close();
     manager.Stop();
+}
+
+TEST(ClientServerE2ETest, PooledClientConcurrencyLifecycleAndReconnect) {
+    const int port1 = test::PickFreeTcpPort();
+    ASSERT_GT(port1, 0);
+
+    QueryRequest request;
+    request.context = E2EContext();
+    request.token_ids = Sequence(1, 48);
+
+    auto start_mgr = [&](std::unique_ptr<EventManager>& out, int port,
+                         const std::string& engine_id) {
+        auto mgr = std::make_unique<EventManager>(
+            std::vector<common::ServiceConfig>{}, /*http_server_port=*/0, port);
+        ASSERT_TRUE(mgr->StartRPCServer());
+        mgr->Start();
+        out = std::move(mgr);
+        ASSERT_NO_FATAL_FAILURE(SeedEngine(*out, request.context, E2EProfile(),
+                                           request.token_ids, engine_id));
+    };
+
+    std::unique_ptr<EventManager> mgr1;
+    std::unique_ptr<EventManager> mgr2;
+    struct StopGuard {
+        std::unique_ptr<EventManager>& m1;
+        std::unique_ptr<EventManager>& m2;
+        ~StopGuard() {
+            if (m1) m1->Stop();
+            if (m2) m2->Stop();
+        }
+    } stop_guard{mgr1, mgr2};
+
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr1, port1, "e2e-engine"));
+    int port2 = 0;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const int cand = test::PickFreeTcpPort();
+        if (cand > 0 && cand != port1) {
+            port2 = cand;
+            break;
+        }
+    }
+    ASSERT_GT(port2, 0);
+    ASSERT_NE(port2, port1);
+
+    const std::string addr1 = "127.0.0.1:" + std::to_string(port1);
+    const std::string addr2 = "127.0.0.1:" + std::to_string(port2);
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(SetupWithRetry(client, addr1));
+
+    // Burst >32 concurrent callers (exceeds kMaxIdleClients=32).
+    constexpr int kOverCapThreads = 40;
+    std::atomic<int> ready{0}, ok{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kOverCapThreads);
+    for (int i = 0; i < kOverCapThreads; ++i) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int q = 0; q < 2; ++q) {
+                auto r = client.Query(request);
+                if (r && r->instances.count("e2e-engine") == 1u) {
+                    ok.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kOverCapThreads) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : workers) t.join();
+    workers.clear();
+    EXPECT_EQ(ok.load(), kOverCapThreads * 2);
+
+    // Repeated Close/Setup transitions under concurrent queries.
+    std::atomic<bool> stop{false};
+    std::atomic<int> ok_lifecycle{0}, bad_payload{0}, bad_err{0};
+    struct JoinGuard {
+        std::atomic<bool>& flag;
+        std::vector<std::thread>& ws;
+        ~JoinGuard() {
+            flag.store(true, std::memory_order_relaxed);
+            for (auto& t : ws) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } join_guard{stop, workers};
+    for (int t = 0; t < kConcurrencyThreadsPerChannel; ++t) {
+        workers.emplace_back([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto r = client.Query(request);
+                if (r) {
+                    auto it = r->instances.find("e2e-engine");
+                    if (it != r->instances.end() &&
+                        it->second.longest_match_tokens == 48) {
+                        ok_lifecycle.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        bad_payload.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else if (r.error() != ErrorCode::CONDUCTOR_UNAVAILABLE &&
+                           r.error() != ErrorCode::RPC_FAIL &&
+                           r.error() != ErrorCode::RPC_TIMEOUT) {
+                    bad_err.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        client.Close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_TRUE(client.Setup({addr1, 1000, 3000}).has_value());
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : workers) t.join();
+    EXPECT_GT(ok_lifecycle.load(), 0);
+    EXPECT_EQ(bad_payload.load(), 0);
+    EXPECT_EQ(bad_err.load(), 0);
+
+    // Refill idle pool with concurrent queries, then restart on the same port
+    // without calling Setup(): stale idle sockets are invalidated in one shot
+    // and idempotent Query recovers on the very first call.
+    {
+        std::atomic<int> warm_ok{0};
+        std::vector<std::thread> warmup;
+        warmup.reserve(kOverCapThreads);
+        for (int i = 0; i < kOverCapThreads; ++i) {
+            warmup.emplace_back([&] {
+                if (client.Query(request).has_value()) {
+                    warm_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : warmup) t.join();
+        EXPECT_EQ(warm_ok.load(), kOverCapThreads);
+    }
+    mgr1->Stop();
+    mgr1.reset();
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr1, port1, "e2e-engine-same"));
+    auto reconnected = client.Query(request);
+    ASSERT_TRUE(reconnected.has_value());
+    ASSERT_EQ(reconnected->instances.count("e2e-engine-same"), 1u);
+    // Non-idempotent calls (no retry) must not hit leftover stale idle sockets.
+    std::atomic<int> non_idempotent_rpc_fail{0};
+    {
+        std::vector<std::thread> post_restart;
+        post_restart.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            post_restart.emplace_back([&] {
+                auto ur = client.Unregister("no-such-instance", "default", 0);
+                if (ur.has_value() ||
+                    ur.error() != ErrorCode::SERVICE_NOT_FOUND) {
+                    non_idempotent_rpc_fail.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : post_restart) t.join();
+    }
+    EXPECT_EQ(non_idempotent_rpc_fail.load(), 0);
+
+    // Switch to server 2 via Setup().
+    ASSERT_NO_FATAL_FAILURE(start_mgr(mgr2, port2, "e2e-engine-2"));
+    ASSERT_TRUE(client.Setup({addr2, 1000, 3000}).has_value());
+    auto switched = client.Query(request);
+    ASSERT_TRUE(switched.has_value());
+    EXPECT_EQ(switched->instances.count("e2e-engine-same"), 0u);
+    ASSERT_EQ(switched->instances.count("e2e-engine-2"), 1u);
+    client.Close();
+}
+
+TEST(ClientServerE2ETest, PooledClientNegativeTimeoutCloseAndActiveCap) {
+    // Silent TCP peer: accepts connections and holds them open without
+    // replying.
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listen_fd, 0);
+    int reuse = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(
+        ::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(
+        ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    const int port = ntohs(addr.sin_port);
+    ASSERT_EQ(::listen(listen_fd, 128), 0);
+
+    std::atomic<bool> stop_peer{false}, saw_request_bytes{false};
+    std::atomic<int> accepted_count{0};
+    std::mutex peer_mu;
+    std::vector<int> peer_fds;
+    std::thread acceptor([&] {
+        while (!stop_peer.load(std::memory_order_acquire)) {
+            pollfd pfd{listen_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN)) {
+                int cfd = ::accept(listen_fd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    std::lock_guard lock(peer_mu);
+                    peer_fds.push_back(cfd);
+                    accepted_count.fetch_add(1, std::memory_order_release);
+                }
+            }
+            if (!saw_request_bytes.load(std::memory_order_acquire)) {
+                int first_fd = -1;
+                {
+                    std::lock_guard lock(peer_mu);
+                    if (!peer_fds.empty()) first_fd = peer_fds.front();
+                }
+                if (first_fd >= 0) {
+                    pollfd rpfd{first_fd, POLLIN, 0};
+                    if (::poll(&rpfd, 1, 5) > 0 && (rpfd.revents & POLLIN)) {
+                        char buf[64];
+                        if (::recv(first_fd, buf, sizeof(buf), MSG_PEEK) > 0) {
+                            saw_request_bytes.store(true,
+                                                    std::memory_order_release);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    std::atomic<bool> stop_wd{false}, watchdog_fired{false};
+    std::thread watchdog([&] {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!stop_wd.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                watchdog_fired.store(true, std::memory_order_release);
+                std::lock_guard lock(peer_mu);
+                for (int fd : peer_fds) ::shutdown(fd, SHUT_RDWR);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+    struct PeerGuard {
+        int lfd;
+        std::atomic<bool>& stop_w;
+        std::thread& wd;
+        std::atomic<bool>& stop;
+        std::thread& th;
+        std::mutex& mu;
+        std::vector<int>& fds;
+        ~PeerGuard() {
+            stop_w.store(true, std::memory_order_release);
+            if (wd.joinable()) wd.join();
+            stop.store(true, std::memory_order_release);
+            if (th.joinable()) th.join();
+            std::lock_guard lock(mu);
+            for (int fd : fds) ::close(fd);
+            ::close(lfd);
+        }
+    } peer_guard{listen_fd, stop_wd, watchdog, stop_peer,
+                 acceptor,  peer_mu, peer_fds};
+
+    const std::string peer_addr = "127.0.0.1:" + std::to_string(port);
+    QueryRequest request;
+    request.context = E2EContext();
+    request.token_ids = Sequence(1, 16);
+
+    ConductorClient client;
+    struct ThreadListGuard {
+        ConductorClient& c;
+        std::vector<std::thread>& ts;
+        ~ThreadListGuard() {
+            c.Close();
+            for (auto& t : ts) {
+                if (t.joinable()) t.join();
+            }
+        }
+    };
+    auto wait_accepted = [&](int target) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (accepted_count.load(std::memory_order_acquire) < target &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    // 1. Close() cancels an in-flight RPC stalled under -1 (disabled) timeout.
+    ASSERT_TRUE(client.Setup({peer_addr, -1, -1}).has_value());
+    {
+        tl::expected<QueryResult, ErrorCode> stalled_res;
+        std::vector<std::thread> ts;
+        ThreadListGuard tg{client, ts};
+        ts.emplace_back([&] { stalled_res = client.Query(request); });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!saw_request_bytes.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(saw_request_bytes.load(std::memory_order_acquire));
+        const auto t0 = std::chrono::steady_clock::now();
+        client.Close();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        ts[0].join();
+        EXPECT_LT(ms, 2000);
+        EXPECT_FALSE(stalled_res.has_value());
+    }
+
+    // 2. Active cap (64) + 6 queued callers under connect_timeout_ms = 80,
+    // request_timeout_ms = -1: queued callers stay waiting past
+    // connect_timeout_ms and wake on Close() with CONDUCTOR_UNAVAILABLE.
+    constexpr int kExpectedActiveCap = 64;
+    constexpr int kBurstThreads = 70;
+    {
+        const int base = accepted_count.load(std::memory_order_acquire);
+        ASSERT_TRUE(client.Setup({peer_addr, 80, -1}).has_value());
+        std::atomic<int> started{0}, early{0}, failed{0}, unavailable{0};
+        std::atomic<bool> closing{false};
+        std::vector<std::thread> burst;
+        burst.reserve(kBurstThreads);
+        ThreadListGuard tg{client, burst};
+        for (int i = 0; i < kBurstThreads; ++i) {
+            burst.emplace_back([&] {
+                started.fetch_add(1, std::memory_order_acq_rel);
+                auto r = client.Query(request);
+                if (!closing.load(std::memory_order_acquire)) {
+                    early.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!r.has_value()) {
+                    failed.fetch_add(1, std::memory_order_relaxed);
+                    if (r.error() == ErrorCode::CONDUCTOR_UNAVAILABLE) {
+                        unavailable.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        wait_accepted(base + kExpectedActiveCap);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        EXPECT_EQ(accepted_count.load(std::memory_order_acquire),
+                  base + kExpectedActiveCap);
+        EXPECT_EQ(early.load(std::memory_order_acquire), 0);
+
+        closing.store(true, std::memory_order_release);
+        const auto t0 = std::chrono::steady_clock::now();
+        client.Close();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        for (auto& t : burst) t.join();
+        EXPECT_LT(ms, 2000);
+        EXPECT_EQ(failed.load(), kBurstThreads);
+        EXPECT_GE(unavailable.load(), kBurstThreads - kExpectedActiveCap);
+    }
+
+    // 3. Finite request_timeout_ms bounds sockets at 64 during the burst and
+    // fails all 70 callers with RPC_TIMEOUT.
+    {
+        const int base = accepted_count.load(std::memory_order_acquire);
+        ASSERT_TRUE(client.Setup({peer_addr, 1000, 150}).has_value());
+        std::atomic<int> timed_out{0};
+        std::vector<std::thread> burst;
+        burst.reserve(kBurstThreads);
+        ThreadListGuard tg{client, burst};
+        for (int i = 0; i < kBurstThreads; ++i) {
+            burst.emplace_back([&] {
+                auto r = client.Query(request);
+                if (!r.has_value() && r.error() == ErrorCode::RPC_TIMEOUT) {
+                    timed_out.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        const auto burst_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (accepted_count.load(std::memory_order_acquire) <
+                   base + kExpectedActiveCap &&
+               std::chrono::steady_clock::now() < burst_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_LE(accepted_count.load(std::memory_order_acquire) - base,
+                  kExpectedActiveCap);
+        for (auto& t : burst) t.join();
+        EXPECT_EQ(timed_out.load(), kBurstThreads);
+        client.Close();
+    }
+
+    // 4. Max allowed request_timeout_ms (INT64_MAX / 1000000) queues cleanly
+    // without signed steady_clock deadline overflow.
+    {
+        const int base = accepted_count.load(std::memory_order_acquire);
+        const int64_t kMaxTimeoutMs =
+            std::numeric_limits<int64_t>::max() / 1000000;
+        ASSERT_TRUE(client.Setup({peer_addr, 1000, kMaxTimeoutMs}).has_value());
+        constexpr int kOverflowThreads = kExpectedActiveCap + 2;
+        std::atomic<int> early{0}, unavailable{0};
+        std::atomic<bool> closing{false};
+        std::vector<std::thread> burst;
+        burst.reserve(kOverflowThreads);
+        ThreadListGuard tg{client, burst};
+        for (int i = 0; i < kOverflowThreads; ++i) {
+            burst.emplace_back([&] {
+                auto r = client.Query(request);
+                if (!closing.load(std::memory_order_acquire)) {
+                    early.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!r.has_value() &&
+                    r.error() == ErrorCode::CONDUCTOR_UNAVAILABLE) {
+                    unavailable.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        wait_accepted(base + kExpectedActiveCap);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_EQ(early.load(std::memory_order_acquire), 0);
+        closing.store(true, std::memory_order_release);
+        client.Close();
+        for (auto& t : burst) t.join();
+        EXPECT_GE(unavailable.load(), kOverflowThreads - kExpectedActiveCap);
+    }
+
+    EXPECT_FALSE(watchdog_fired.load(std::memory_order_acquire));
 }
 
 TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {

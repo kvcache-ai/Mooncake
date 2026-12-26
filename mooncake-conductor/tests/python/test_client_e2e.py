@@ -13,11 +13,15 @@ The client always uses the installed public API, including its native extension.
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import socket
 import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -272,6 +276,45 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
                 http_result = msgpack.unpackb(response.read(), raw=False)
             # Both channels expose the same tier names, rank keys and token counts.
             assert result["hits"] == http_result["instances"]
+            if rank == 0:
+
+                class SubArray(array.array):
+                    def __iter__(self):
+                        return iter(tokens)
+
+                    def __getitem__(self, idx):
+                        return tokens[idx]
+
+                unaligned_i64 = memoryview(
+                    bytearray(b"\xff" + array.array("q", tokens).tobytes())
+                )[1:].cast("q")
+                containers = [
+                    tuple(tokens),
+                    array.array("i", tokens),
+                    array.array("q", tokens),
+                    unaligned_i64,
+                    SubArray("i", [0] * len(tokens)),
+                ]
+                try:
+                    import numpy as np
+
+                    containers.extend(
+                        [
+                            np.array(tokens, dtype=np.int32),
+                            np.array(tokens, dtype=np.int64),
+                            np.ma.masked_array(tokens, mask=False, dtype=np.int32),
+                        ]
+                    )
+                except ImportError:
+                    pass
+                for payload in containers:
+                    res = client.query(
+                        model_name="rank-model",
+                        block_size=case["block_size"],
+                        token_ids=payload,
+                    )
+                    assert res["ret"] == 0
+                    assert res["hits"]["rank-test"]["longest_matched"] == expected
             services = client.list_services()
             assert services["ret"] == 0
             assert services["count"] == 1
@@ -287,3 +330,163 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
             assert client.unregister("rank-test", dp_rank=rank) == -2001
         finally:
             client.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux listen(0) backlog semantics")
+@pytest.mark.parametrize("timeouts", [(-1, -1), (100, 300)])
+@pytest.mark.parametrize("replace", [False, True])
+def test_cancel_connecting_pool_clients(timeouts, replace):
+    # The seed fills the accept queue. New connections cannot complete until
+    # we release the listener, including any started after cancellation.
+    with ThreadPoolExecutor(max_workers=17) as workers, socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(0)
+        client = ConductorClient()
+        assert client.setup(f"127.0.0.1:{listener.getsockname()[1]}", *timeouts) == 0
+        start = threading.Barrier(17, timeout=5)
+
+        def query():
+            start.wait()
+            return client.query("m", block_size=16, token_ids=[1])["ret"]
+
+        calls = [workers.submit(query) for _ in range(16)]
+        start.wait()
+        stop = (
+            workers.submit(client.setup, "bad", -1, -1)
+            if replace
+            else workers.submit(client.close)
+        )
+        assert stop.result(timeout=2) == (-600 if replace else 0)
+        assert all(call.result(timeout=2) < 0 for call in calls)
+
+
+def test_lifecycle_and_health_check_release_gil(conductor_server):
+    # 1. health_check() releases the GIL while waiting on a stalled peer, and
+    # close() cancels an in-flight -1 timeout RPC without blocking indefinitely.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        port = listener.getsockname()[1]
+        accepted = []
+        stop_accept = threading.Event()
+
+        def accept_loop():
+            listener.settimeout(0.05)
+            while not stop_accept.is_set():
+                try:
+                    conn, _ = listener.accept()
+                    accepted.append(conn)
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+
+        t_acc = threading.Thread(target=accept_loop, daemon=True)
+        t_acc.start()
+        try:
+            client = ConductorClient()
+            assert client.setup(f"127.0.0.1:{port}", 1000, 200) == 0
+
+            stop_spin = threading.Event()
+            spin_started = threading.Event()
+            ticks = [0]
+
+            def spinner():
+                spin_started.set()
+                while not stop_spin.is_set():
+                    ticks[0] += 1
+                    time.sleep(0.002)
+
+            t_spin = threading.Thread(target=spinner)
+            t_spin.start()
+            assert spin_started.wait(timeout=1.0)
+            try:
+                ticks_before = ticks[0]
+                assert client.health_check() == 2
+                ticks_after = ticks[0]
+            finally:
+                stop_spin.set()
+                t_spin.join(timeout=2.0)
+            assert ticks_after - ticks_before >= 10
+
+            assert client.setup(f"127.0.0.1:{port}", -1, -1) == 0
+            q_res = {}
+
+            def run_query():
+                q_res["v"] = client.query(
+                    model_name="m", block_size=16, token_ids=[1, 2, 3]
+                )
+
+            t_q = threading.Thread(target=run_query, daemon=True)
+            t_q.start()
+            saw_request_bytes = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if len(accepted) >= 2:
+                    accepted[-1].settimeout(0.05)
+                    try:
+                        if accepted[-1].recv(16, socket.MSG_PEEK):
+                            saw_request_bytes = True
+                            break
+                    except (socket.timeout, OSError):
+                        pass
+                time.sleep(0.01)
+            assert saw_request_bytes, "timed out waiting for in-flight RPC bytes"
+            close_res = {}
+
+            def run_close():
+                close_res["v"] = client.close()
+
+            t0 = time.monotonic()
+            t_close = threading.Thread(target=run_close, daemon=True)
+            t_close.start()
+            t_close.join(timeout=2.0)
+            assert not t_close.is_alive(), "client.close() hung on stalled RPC"
+            assert close_res.get("v") == 0
+            assert time.monotonic() - t0 < 2.0
+            t_q.join(timeout=2.0)
+            assert not t_q.is_alive()
+            assert q_res["v"]["ret"] != 0
+            assert client.health_check() == 1
+        finally:
+            stop_accept.set()
+            for conn in accepted:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                conn.close()
+            t_acc.join(timeout=2.0)
+
+    # 2. Concurrent setup/close/health_check/query against a live server.
+    addr = f"127.0.0.1:{conductor_server}"
+    client = ConductorClient()
+    assert client.setup(addr) == 0
+    stop = threading.Event()
+    errors = []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                hc = client.health_check()
+                assert hc in (0, 1, 2)
+                res = client.query(model_name="m", block_size=16, token_ids=[1, 2])
+                assert res["ret"] in (0, -2000, -900, -901)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    try:
+        for _ in range(6):
+            time.sleep(0.005)
+            assert client.close() == 0
+            assert client.setup(addr) == 0
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=2.0)
+        client.close()
+    assert all(not t.is_alive() for t in threads)
+    assert not errors
