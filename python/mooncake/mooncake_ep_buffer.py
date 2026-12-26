@@ -904,9 +904,8 @@ class Buffer:
                 except Exception:
                     backend = "unknown"
                 warnings.warn(
-                    "Mooncake EP active_ranks is only available with the "
-                    f"mooncake process group; got backend={backend}. "
-                    "Treating all ranks as active.",
+                    f"Mooncake PG membership is unavailable with backend={backend}. "
+                    "Treating all process group members as active.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1116,15 +1115,10 @@ class Buffer:
                 num_experts,
                 use_fp8,
                 return_recv_hook,
+                active_ranks=active_ranks,
             )
-            backend_active_ranks = self._active_ranks_tensor(
-                device=active_ranks.device, dtype=active_ranks.dtype
-            )
-            if (
-                caller_active_ranks is not None
-                and active_ranks.numel() == backend_active_ranks.numel()
-            ):
-                active_ranks.copy_(backend_active_ranks)
+            if caller_active_ranks is not None:
+                self._update_fallback_active_ranks(active_ranks)
         else:
             packed_recv_x = torch.empty(
                 (
@@ -1389,15 +1383,10 @@ class Buffer:
                 zero_copy,
                 return_recv_hook,
                 out,
+                active_ranks=active_ranks,
             )
-            backend_active_ranks = self._active_ranks_tensor(
-                device=active_ranks.device, dtype=active_ranks.dtype
-            )
-            if (
-                caller_active_ranks is not None
-                and active_ranks.numel() == backend_active_ranks.numel()
-            ):
-                active_ranks.copy_(backend_active_ranks)
+            if caller_active_ranks is not None:
+                self._update_fallback_active_ranks(active_ranks)
         else:
             assert x.size(0) == num_local_experts
             assert x.size(1) == rank_bound * num_max_dispatch_tokens_per_rank
@@ -1495,6 +1484,40 @@ class Buffer:
         x_scales = (x_amax * (1.0 / 448.0)).view(m, -1)
         return x_fp8, x_scales
 
+    def _update_fallback_active_ranks(self, active_ranks: torch.Tensor) -> None:
+        # A collective can report new failures, but cannot clear an EP failure.
+        backend = self._active_ranks_tensor(
+            device=active_ranks.device, dtype=active_ranks.dtype
+        )
+        active_ranks.masked_fill_(backend[: self.group_size] == 0, 0)
+
+    def _fallback_routes(
+        self,
+        topk_idx: torch.Tensor,
+        num_local_experts: int,
+        active_ranks: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, List[int], int]:
+        device = topk_idx.device
+        size = torch.tensor([topk_idx.size(0)], dtype=torch.int64, device=device)
+        sizes = [torch.empty_like(size) for _ in range(self.group_size)]
+        dist.all_gather(sizes, size, group=self.group)
+        backend = self._active_ranks_list(device)
+        counts = [s.item() if backend[r] else 0 for r, s in enumerate(sizes)]
+
+        # Only PG membership determines the collective shape. EP masks can
+        # differ between peers and must be applied after choosing this bound.
+        max_num_tokens = max(counts)
+        ep = active_ranks.tolist() if active_ranks is not None else backend
+        enabled = [bool(backend[r] and ep[r]) for r in range(self.group_size)]
+        if not all(enabled):
+            # The token owner masks destinations before gathering top-k IDs.
+            # The expert owner independently ignores masked token sources.
+            keep = torch.tensor(enabled, dtype=torch.bool, device=device)
+            owners = topk_idx.clamp_min(0) // num_local_experts
+            topk_idx = topk_idx.masked_fill(~keep[owners], -1)
+            counts = [n if ok else 0 for n, ok in zip(counts, enabled)]
+        return topk_idx, counts, max_num_tokens
+
     def _fallback_dispatch(
         self,
         x: torch.Tensor,
@@ -1503,6 +1526,7 @@ class Buffer:
         num_experts: int,
         use_fp8: bool,
         return_recv_hook: bool,
+        active_ranks: Optional[torch.Tensor] = None,
     ):
         with torch.profiler.record_function("dispatch"):
             num_tokens, hidden = x.shape
@@ -1510,21 +1534,9 @@ class Buffer:
             num_ranks = self.group_size
             num_local_experts = num_experts // num_ranks
 
-            # Gather sizes first to handle variable num_tokens per rank
-            num_tokens_tensor = torch.tensor(
-                [num_tokens], dtype=torch.int64, device=x.device
+            topk_idx, num_tokens_per_rank, max_num_tokens = self._fallback_routes(
+                topk_idx, num_local_experts, active_ranks
             )
-            num_tokens_list = [
-                torch.empty(1, dtype=torch.int64, device=x.device)
-                for _ in range(num_ranks)
-            ]
-            dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
-            num_tokens_per_rank = [t.item() for t in num_tokens_list]
-            backend_active_ranks = self._active_ranks_list(x.device)
-            for i in range(num_ranks):
-                if backend_active_ranks[i] == 0:
-                    num_tokens_per_rank[i] = 0
-            max_num_tokens = max(num_tokens_per_rank)
 
             # Pad inputs to max_num_tokens for all_gather (all ranks must have same shape)
             if num_tokens < max_num_tokens:
@@ -1725,6 +1737,7 @@ class Buffer:
         zero_copy: bool,
         return_recv_hook: bool,
         out: Optional[torch.Tensor],
+        active_ranks: Optional[torch.Tensor] = None,
     ):
         with torch.profiler.record_function("combine"):
             num_tokens = topk_idx.size(0)
@@ -1734,21 +1747,9 @@ class Buffer:
             num_ranks = self.group_size
             num_local_experts = num_experts // num_ranks
 
-            # Gather sizes first to handle variable num_tokens per rank
-            num_tokens_tensor = torch.tensor(
-                [num_tokens], dtype=torch.int64, device=topk_idx.device
+            topk_idx, num_tokens_per_rank, max_num_tokens = self._fallback_routes(
+                topk_idx, num_local_experts, active_ranks
             )
-            num_tokens_list = [
-                torch.empty(1, dtype=torch.int64, device=topk_idx.device)
-                for _ in range(num_ranks)
-            ]
-            dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
-            num_tokens_per_rank = [t.item() for t in num_tokens_list]
-            backend_active_ranks = self._active_ranks_list(topk_idx.device)
-            for i in range(num_ranks):
-                if backend_active_ranks[i] == 0:
-                    num_tokens_per_rank[i] = 0
-            max_num_tokens = max(num_tokens_per_rank)
 
             # Gather routing info across ranks to fetch per-token weights
             k = topk_idx.size(1)
@@ -1812,6 +1813,8 @@ class Buffer:
                 expert_id = self.rank * num_local_experts + le
                 # layout_range[le, j]: upper 32 begin, lower 32 count
                 for src_rank in range(num_ranks):
+                    if num_tokens_per_rank[src_rank] == 0:
+                        continue
                     entry = layout_range[le, src_rank]
                     begin = (entry >> 32).item() & 0xFFFFFFFF
                     count = (entry & ((1 << 32) - 1)).item()
@@ -1834,8 +1837,14 @@ class Buffer:
                         ]  # [count_valid, k]
                         w_rows = all_topk_w[src_rank, tokens_valid]  # [count_valid, k]
                         mask = idx_rows == expert_id
-                        weights = (w_rows * mask).sum(dim=1).view(-1, 1)
-                        send_buf[src_rank, tokens_valid] += contrib_valid * weights
+                        weights = w_rows.masked_fill(~mask, 0.0).sum(
+                            dim=1, keepdim=True
+                        )
+                        # A route dropped after dispatch must not contribute,
+                        # even if its expert produced a non-finite value.
+                        send_buf[src_rank, tokens_valid] += torch.where(
+                            mask.any(dim=1, keepdim=True), contrib_valid * weights, 0.0
+                        )
 
             # All-reduce then take local slice (only valid tokens)
             dist.all_reduce(send_buf, group=self.group)
