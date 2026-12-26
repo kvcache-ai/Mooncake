@@ -12,6 +12,7 @@ namespace jit {
 
 // args points to the elastic::DispatchKernelArgs<Ops> of the given backend.
 void launch_elastic_dispatch_jit(ElasticTransportBackend backend,
+                                 bool is_scaleup_nvlink,
                                  bool reuse_slot_indices, int num_notify_warps,
                                  int num_dispatch_warps, int num_sms,
                                  int num_scaleup_ranks, int num_hidden_bytes,
