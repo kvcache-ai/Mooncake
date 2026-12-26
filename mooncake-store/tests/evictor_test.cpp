@@ -777,10 +777,13 @@ TEST_F(OffloadingReclaimerTest, PinsOneReplicaAndReleasesTheRest) {
 
 TEST_F(OffloadingReclaimerTest, AnObjectOnLocalDiskIsDemotedWithoutOffload) {
     Publish("a", "k", seconds(10));
+    auto session = std::make_shared<ClientLivenessRecord>(
+        UUID{3, 4}, ClientLivenessRecord::Clock::now());
     {
         auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
         std::vector<Replica> disk;
-        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE);
+        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE,
+                          session);
         hold->metadata().AddReplicas(std::move(disk));
     }
 
@@ -803,6 +806,27 @@ TEST_F(OffloadingReclaimerTest,
         disk.back().mark_removed();
         hold->metadata().AddReplicas(std::move(disk));
     }
+
+    auto effect = Apply("k", {});
+
+    ASSERT_TRUE(effect.has_value());
+    EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
+    EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
+}
+
+TEST_F(OffloadingReclaimerTest, AnUnmountedLocalDiskReplicaStillNeedsOffload) {
+    Publish("a", "k", seconds(10));
+    auto session = std::make_shared<ClientLivenessRecord>(
+        UUID{3, 4}, ClientLivenessRecord::Clock::now());
+    auto mount = std::make_shared<LocalDiskMountState>(session);
+    {
+        auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write("k");
+        std::vector<Replica> disk;
+        disk.emplace_back(UUID{3, 4}, 128, "endpoint", ReplicaStatus::COMPLETE,
+                          mount);
+        hold->metadata().AddReplicas(std::move(disk));
+    }
+    mount->valid.store(false, std::memory_order_release);
 
     auto effect = Apply("k", {});
 

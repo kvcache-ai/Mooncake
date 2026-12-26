@@ -9245,6 +9245,306 @@ TEST_F(MasterServiceHATest,
     }
 }
 
+namespace {
+
+MasterServiceConfig MakeHaOffloadConfig(const std::string& cluster_id,
+                                        size_t batch_max_entries,
+                                        bool confirm_weight_oplog = false) {
+    auto builder = MasterServiceConfig::builder()
+                       .set_enable_ha(true)
+                       .set_enable_oplog(true)
+                       .set_enable_offload(true)
+                       .set_cluster_id(cluster_id)
+                       .set_oplog_batch_max_entries(batch_max_entries);
+    if (confirm_weight_oplog) {
+        builder.set_weight_management_oplog_capability_confirmed(true);
+    }
+    return builder.build();
+}
+
+tl::expected<void, ErrorCode> NotifyHaLocalDiskOffload(
+    MasterService& service, const UUID& owner, const std::string& key,
+    int64_t size, const std::string& endpoint) {
+    StorageObjectMetadata metadata{};
+    metadata.data_size = size;
+    metadata.transport_endpoint = endpoint;
+    OffloadTaskItem item{};
+    item.tenant_id = TenantId::Default().value();
+    item.key = key;
+    item.size = size;
+    return service.NotifyOffloadSuccess(owner, {item}, {metadata});
+}
+
+struct GatedOpLogGuard {
+    BlockingBatchHaKvBackend* backend{nullptr};
+    GatedOrderedOpLogWriter* writer{nullptr};
+    ~GatedOpLogGuard() {
+        if (backend != nullptr) {
+            backend->AllowTxn();
+        }
+        if (writer != nullptr) {
+            writer->ResumeCallbacks();
+        }
+    }
+};
+
+}  // namespace
+
+TEST_F(MasterServiceHATest,
+       UnmountProcessingLocalDiskSkipsOpLogAndPreservesStatusOnFail) {
+    MasterService service(MakeHaOffloadConfig("proc_unmount_oplog", 16,
+                                              /*confirm_weight_oplog=*/true));
+    auto* writer = InstallRejectingWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+
+    const std::vector<WeightAffinityMappingEntry> layout{{"cold_k", 400, "a"}};
+    auto weight_import = service.BeginWeightImport({
+        .identity = {"default", "t", "m", "r", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 400,
+        .policy = WeightStoragePolicy{WeightResidencyState::COLD},
+        .affinity_summary = {1, ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(weight_import);
+    ReplicateConfig weight_cfg;
+    weight_cfg.data_type = ObjectDataType::WEIGHT;
+    weight_cfg.group_ids =
+        std::vector<std::string>{weight_import->manifest.payload_group_id};
+    weight_cfg.residency_affinity_ids = std::vector<std::string>{"a"};
+    ASSERT_TRUE(
+        service.PutStart(owner, "cold_k", kDefaultTenant, 400, weight_cfg));
+
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    EXPECT_EQ(writer->rejected_commits(), 0u);
+    EXPECT_FALSE(service.ExistKey("cold_k", kDefaultTenant).value_or(true));
+
+    writer->RejectCommitsWith(ErrorCode::OK);
+    auto source_segment = PrepareSimpleSegment(service, "mix_mem_src");
+    PutObjectOnSegment(service, source_segment.client_id, "mix_k",
+                       "mix_mem_src");
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-ep:9001"));
+    auto mount_state =
+        MasterServiceTestPeer::LocalSsdManager(service).GetMountState(owner);
+    ASSERT_TRUE(mount_state);
+    if (auto write_guard = MasterServiceTestPeer::WriteObject(
+            service, {kDefaultTenant, "mix_k"})) {
+        std::vector<Replica> extra;
+        extra.emplace_back(owner, 1024, "cold-ep:9001",
+                           ReplicaStatus::PROCESSING, mount_state);
+        write_guard->metadata().AddReplicas(std::move(extra));
+    }
+
+    writer->RejectCommitsWith(ErrorCode::PERSISTENT_FAIL);
+    EXPECT_TRUE(service.EvictDiskReplica(owner, "mix_k", kDefaultTenant,
+                                         ReplicaType::LOCAL_DISK));
+    EXPECT_EQ(writer->rejected_commits(), 0u);
+
+    PrepareUnmountSegmentForTesting(service, source_segment.segment_id);
+    MasterServiceTestPeer(service).UnregisterLocalSsdClient(owner);
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+    EXPECT_GE(writer->rejected_commits(), 1u);
+
+    auto object_guard =
+        MasterServiceTestPeer::ReadObject(service, {kDefaultTenant, "mix_k"});
+    ASSERT_TRUE(object_guard);
+    bool saw_local_disk = false;
+    bool saw_memory = false;
+    for (const auto& replica : object_guard->metadata().GetAllReplicas()) {
+        if (replica.is_local_disk_replica()) {
+            saw_local_disk = true;
+            EXPECT_EQ(replica.status(), ReplicaStatus::PROCESSING);
+        } else if (replica.is_memory_replica()) {
+            saw_memory = true;
+            EXPECT_EQ(replica.status(), ReplicaStatus::COMPLETE);
+        }
+    }
+    EXPECT_TRUE(saw_local_disk && saw_memory);
+}
+
+TEST_F(MasterServiceHATest,
+       InFlightRemovedUnmountedLocalDiskSurvivesResweepUntilDurable) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService service(MakeHaOffloadConfig("removed_local_disk_guard", 1));
+    auto* writer = InstallGatedWriter(service, backend);
+    GatedOpLogGuard guard{backend.get(), writer};
+
+    auto source_segment = PrepareSimpleSegment(service, "ha_mem_src");
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-ssd-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_removed_key", 1024,
+                                         "ha-ssd-ep:9000"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+    writer->ResumeCallbacks();
+
+    backend->BlockTxn();
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+    MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(owner);
+    auto blocked_put =
+        service.PutStart(source_segment.client_id, "ha_removed_key",
+                         kDefaultTenant, 1024, ReplicateConfig{});
+    ASSERT_FALSE(blocked_put);
+    EXPECT_EQ(blocked_put.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+
+    auto object_guard = MasterServiceTestPeer::ReadObject(
+        service, {kDefaultTenant, "ha_removed_key"});
+    ASSERT_TRUE(object_guard);
+    ASSERT_EQ(object_guard->metadata().CountReplicas(), 1u);
+    EXPECT_EQ(object_guard->metadata().GetAllReplicas()[0].status(),
+              ReplicaStatus::REMOVED);
+    object_guard.reset();
+
+    backend->AllowTxn();
+    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
+    writer->ResumeCallbacks();
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(
+                     service, {kDefaultTenant, "ha_removed_key"})
+                     .has_value());
+}
+
+TEST_F(MasterServiceHATest,
+       RemovedLocalDiskWithStalePeerInvalidatesWithRemoveOpLog) {
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    const std::string cluster_id = "ha_removed_peer_invalidate";
+    MasterService service(MakeHaOffloadConfig(cluster_id, 1));
+    auto* writer = InstallGatedWriter(service, backend);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    GatedOpLogGuard guard{backend.get(), writer};
+
+    auto source_segment = PrepareSimpleSegment(service, "ha_two_rep_src");
+    PutObjectOnSegment(service, source_segment.client_id, "ha_two_rep_key",
+                       "ha_two_rep_src");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+    writer->ResumeCallbacks();
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-peer-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 4096));
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_two_rep_key", 1024,
+                                         "ha-peer-ep:9000"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
+    writer->ResumeCallbacks();
+
+    backend->BlockTxn();
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(owner));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+
+    PrepareUnmountSegmentForTesting(service, source_segment.segment_id);
+    MasterServiceTestPeer(service).ClearInvalidHandles();
+
+    backend->AllowTxn();
+    OpLogBatchRecord batch4;
+    OpLogBatchRecord batch5;
+    ReadBatchEventually(storage, 4, batch4);
+    ReadBatchEventually(storage, 5, batch5);
+    ASSERT_EQ(batch4.entries.size(), 1u);
+    EXPECT_EQ(batch4.entries[0].object_key, "ha_two_rep_key");
+    EXPECT_EQ(batch4.entries[0].op_type, OpType::PUT_END);
+    ASSERT_EQ(batch5.entries.size(), 1u);
+    EXPECT_EQ(batch5.entries[0].object_key, "ha_two_rep_key");
+    EXPECT_EQ(batch5.entries[0].op_type, OpType::REMOVE);
+
+    ASSERT_TRUE(writer->PauseCallbacksAfter(5));
+    writer->ResumeCallbacks();
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(
+                     service, {kDefaultTenant, "ha_two_rep_key"})
+                     .has_value());
+}
+
+TEST_F(MasterServiceHATest,
+       FastRemountChangedSizeWritesConsistentOpLogAndRejectsLiveMismatch) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    const std::string cluster_id = "ha_fast_remount_size_guard";
+    MasterService service(MakeHaOffloadConfig(cluster_id, 1));
+    auto* writer = InstallGatedWriter(service, backend);
+    OpLogBatchStorage storage(cluster_id, *backend);
+    GatedOpLogGuard guard{nullptr, writer};
+
+    const UUID owner = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-sz-ep:9000"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 64 * 1024));
+
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_grow", 4096,
+                                         "ha-sz-ep:9000"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
+    writer->ResumeCallbacks();
+
+    MasterServiceTestPeer(service).UnregisterLocalSsdClient(owner);
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-sz-ep:9001"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 64 * 1024));
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_grow", 8192,
+                                         "ha-sz-ep:9001"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+    writer->ResumeCallbacks();
+
+    OpLogBatchRecord batch2;
+    ReadBatchEventually(storage, 2, batch2);
+    ASSERT_EQ(batch2.entries.size(), 1u);
+    EXPECT_EQ(batch2.entries[0].object_key, "ha_grow");
+    EXPECT_EQ(batch2.entries[0].op_type, OpType::PUT_END);
+    auto decoded =
+        struct_pack::deserialize<MetadataPayload>(batch2.entries[0].payload);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->size, 8192u);
+    ASSERT_EQ(decoded->replicas.size(), 1u);
+    EXPECT_EQ(decoded->replicas[0].get_local_disk_descriptor().object_size,
+              8192u);
+
+    MasterService standby(MasterServiceConfig::builder()
+                              .set_enable_ha(false)
+                              .set_enable_offload(true)
+                              .build());
+    StandbyObjectMetadata restored_meta;
+    restored_meta.client_id = decoded->client_id;
+    restored_meta.size = decoded->size;
+    restored_meta.replicas = decoded->replicas;
+    ASSERT_TRUE(standby
+                    .RestoreFromStandbySnapshot(
+                        {StandbyObjectEntry{kDefaultTenant.value(), "ha_grow",
+                                            std::move(restored_meta)}},
+                        2, {})
+                    .has_value());
+    auto restored_object =
+        MasterServiceTestPeer::ReadObject(standby, {kDefaultTenant, "ha_grow"});
+    ASSERT_TRUE(restored_object);
+    EXPECT_EQ(restored_object->metadata().TotalLength(), 8192u);
+
+    auto source_segment = PrepareSimpleSegment(service, "ha_live_sz_src");
+    PutObjectOnSegment(service, source_segment.client_id, "ha_live_sz",
+                       "ha_live_sz_src");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(4));
+    writer->ResumeCallbacks();
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_live_sz", 1024,
+                                         "ha-sz-ep:9001"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(5));
+    writer->ResumeCallbacks();
+
+    MasterServiceTestPeer(service).UnregisterLocalSsdClient(owner);
+    ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "ha-sz-ep:9002"));
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 64 * 1024));
+    auto mismatched = NotifyHaLocalDiskOffload(service, owner, "ha_live_sz",
+                                               2048, "ha-sz-ep:9002");
+    ASSERT_FALSE(mismatched.has_value());
+    EXPECT_EQ(mismatched.error(), ErrorCode::INVALID_PARAMS);
+
+    ASSERT_TRUE(NotifyHaLocalDiskOffload(service, owner, "ha_after_bad", 512,
+                                         "ha-sz-ep:9002"));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(6));
+    writer->ResumeCallbacks();
+    OpLogBatchRecord batch6;
+    ReadBatchEventually(storage, 6, batch6);
+    ASSERT_EQ(batch6.entries.size(), 1u);
+    EXPECT_EQ(batch6.entries[0].object_key, "ha_after_bad");
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

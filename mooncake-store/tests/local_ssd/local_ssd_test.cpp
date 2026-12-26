@@ -395,20 +395,22 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     LocalSsdManager manager;
     UUID client{1, 2};
     UUID no_endpoint_client{3, 4};
-    EXPECT_TRUE(manager.RegisterClient(client) == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(client).has_value());
     EXPECT_TRUE(manager.HasClient(client));
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
-    EXPECT_TRUE(manager.RegisterClient(client, "ep-1:9000") ==
-                ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_FALSE(manager.RegisterClient(client, "ep-1:9000").has_value());
     EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
-    EXPECT_TRUE(manager.RegisterClient(client) ==
-                ErrorCode::SEGMENT_ALREADY_EXISTS);
+    EXPECT_FALSE(manager.RegisterClient(client).has_value());
     EXPECT_EQ(manager.GetWriteEndpoint(client), "ep-1:9000");
-    EXPECT_TRUE(manager.RegisterClient(no_endpoint_client) == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(no_endpoint_client).has_value());
 
+    constexpr auto kStrict = LocalDiskCapacityPolicy::kStrictFree;
+    constexpr auto kEvict = LocalDiskCapacityPolicy::kAllowEviction;
+    constexpr auto kWriter = LocalDiskOwnerScope::kWriterOnly;
     EXPECT_EQ(manager.GetWriteEndpointClients(), std::vector<UUID>{client});
     ASSERT_TRUE(manager.ReportCapacity(no_endpoint_client, 1024));
-    EXPECT_FALSE(manager.TryReserveColdWrite(no_endpoint_client, 1));
+    EXPECT_FALSE(manager.Reserve(no_endpoint_client, 1, kStrict, kWriter));
+    EXPECT_FALSE(manager.Reserve(client, 1, kEvict, kWriter));
     const auto unchanged = manager.GetUsage(no_endpoint_client);
     ASSERT_TRUE(unchanged.has_value());
     EXPECT_EQ(unchanged->used_bytes, 0);
@@ -417,8 +419,12 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     ASSERT_TRUE(change.has_value());
     EXPECT_EQ(change->previous_bytes, 0);
     EXPECT_EQ(change->current_bytes, 1024);
-    EXPECT_EQ(manager.TryReserveColdWrite(client, 600), "ep-1:9000");
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 500));
+    auto res = manager.Reserve(client, 600, kStrict, kWriter);
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->write_endpoint, "ep-1:9000");
+    auto held_mount = res->mount;
+    res->Disarm();
+    EXPECT_FALSE(manager.Reserve(client, 500, kStrict, kWriter));
     EXPECT_TRUE(manager.AdjustUsedBytes(client, -300));
     auto usage = manager.GetUsage(client);
     ASSERT_TRUE(usage.has_value());
@@ -428,18 +434,83 @@ TEST(LocalSsdManagerTest, ManagesRegistrationCapacityUsageAndWriteEndpoints) {
     auto reported_capacity = manager.UnregisterClient(client);
     ASSERT_TRUE(reported_capacity.has_value());
     EXPECT_EQ(*reported_capacity, 1024);
+    EXPECT_FALSE(held_mount->valid.load(std::memory_order_acquire));
     EXPECT_FALSE(manager.HasClient(client));
     EXPECT_FALSE(manager.GetUsage(client).has_value());
     EXPECT_FALSE(manager.GetWriteEndpoint(client).has_value());
     EXPECT_FALSE(manager.AdjustUsedBytes(client, 1));
-    EXPECT_FALSE(manager.TryReserveColdWrite(client, 1));
+    EXPECT_FALSE(manager.Reserve(client, 1, kStrict, kWriter));
     EXPECT_TRUE(manager.GetWriteEndpointClients().empty());
+}
+
+TEST(LocalSsdManagerTest, ReservePoliciesLivenessAndMountIsolation) {
+    constexpr auto kStrict = LocalDiskCapacityPolicy::kStrictFree;
+    constexpr auto kEvict = LocalDiskCapacityPolicy::kAllowEviction;
+    constexpr auto kWriterOnly = LocalDiskOwnerScope::kWriterOnly;
+    constexpr auto kAnyEligible = LocalDiskOwnerScope::kAnyEligible;
+    LocalSsdManager manager;
+    UUID writer{10, 1};
+    UUID peer{10, 2};
+    const auto now = ClientLivenessRecord::Clock::now();
+    auto writer_session = std::make_shared<ClientLivenessRecord>(writer, now);
+    auto peer_session = std::make_shared<ClientLivenessRecord>(peer, now);
+    EXPECT_FALSE(manager.RegisterClient(writer, "ep-w:9000", writer_session)
+                     .has_value());
+    EXPECT_FALSE(
+        manager.RegisterClient(peer, "ep-p:9000", peer_session).has_value());
+    ASSERT_TRUE(manager.ReportCapacity(writer, 1024));
+    ASSERT_TRUE(manager.ReportCapacity(peer, 4096));
+
+    {
+        auto transient = manager.Reserve(writer, 800, kStrict, kWriterOnly);
+        ASSERT_TRUE(transient);
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 800);
+    }
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+
+    {
+        auto writer_hold = manager.Reserve(writer, 800, kStrict, kWriterOnly);
+        ASSERT_TRUE(writer_hold);
+        EXPECT_FALSE(manager.Reserve(writer, 500, kStrict, kWriterOnly));
+        auto peer_fallback =
+            manager.Reserve(writer, 500, kStrict, kAnyEligible);
+        ASSERT_TRUE(peer_fallback && peer_fallback->owner == peer);
+        auto overcommit = manager.Reserve(writer, 600, kEvict, kWriterOnly);
+        ASSERT_TRUE(overcommit && overcommit->owner == writer);
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 1400);
+        EXPECT_FALSE(manager.Reserve(writer, 1025, kEvict, kWriterOnly));
+
+        ASSERT_EQ(writer_session->Evaluate(now + std::chrono::seconds(10),
+                                           std::chrono::seconds(1),
+                                           std::chrono::hours(1)),
+                  ClientLivenessTransition::BECAME_SUSPECTED);
+        EXPECT_TRUE(writer_session->ShouldRetainResources());
+        EXPECT_FALSE(manager.GetMountState(writer)->IsServing());
+        EXPECT_FALSE(manager.Reserve(writer, 64, kEvict, kWriterOnly));
+        auto skip_suspected =
+            manager.Reserve(writer, 64, kStrict, kAnyEligible);
+        ASSERT_TRUE(skip_suspected && skip_suspected->owner == peer);
+
+        auto replacement_session =
+            std::make_shared<ClientLivenessRecord>(writer, now);
+        EXPECT_EQ(manager.RegisterClient(writer, "", replacement_session),
+                  1024);
+        EXPECT_FALSE(manager.GetWriteEndpoint(writer).has_value());
+        EXPECT_FALSE(
+            manager.RegisterClient(writer, "ep-w:9001", replacement_session)
+                .has_value());
+        EXPECT_EQ(manager.GetWriteEndpoint(writer), "ep-w:9001");
+        EXPECT_EQ(manager.GetUsage(writer)->total_capacity_bytes, 0);
+        ASSERT_TRUE(manager.ReportCapacity(writer, 1024));
+        EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
+    }
+    EXPECT_EQ(manager.GetUsage(writer)->used_bytes, 0);
 }
 
 TEST(LocalSsdManagerTest, UnregisterSerializesWithConcurrentOperations) {
     LocalSsdManager manager;
     UUID client{3, 4};
-    ASSERT_TRUE(manager.RegisterClient(client, "ep-2:9000") == ErrorCode::OK);
+    EXPECT_FALSE(manager.RegisterClient(client, "ep-2:9000").has_value());
     std::atomic<bool> stop{false};
     std::thread worker([&] {
         while (!stop.load(std::memory_order_relaxed)) {
