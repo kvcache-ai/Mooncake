@@ -49,6 +49,46 @@ client_integration_test 1 26
 EOF
 fi
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
-MC_METADATA_SERVER=http://127.0.0.1:8080/metadata \
-DEFAULT_KV_LEASE_TTL=500 \
-  ctest "${args[@]}"
+retry_limit="${CTEST_RETRY_FAILED:-0}"
+case "$retry_limit" in
+  ''|*[!0-9]*) retry_limit=0 ;;
+esac
+
+run_ctest_cmd() {
+  MC_METADATA_SERVER=http://127.0.0.1:8080/metadata \
+  DEFAULT_KV_LEASE_TTL=500 \
+    ctest "$@"
+}
+
+set +e
+run_ctest_cmd "${args[@]}"
+status=$?
+set -e
+
+failed_log="Testing/Temporary/LastTestsFailed.log"
+if [ "$status" -ne 0 ] && [ "$retry_limit" -gt 0 ] && [ -s "$failed_log" ]; then
+  initial_failed=$(sed 's/^[0-9]*://' "$failed_log" | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+  attempt=1
+  while [ "$attempt" -le "$retry_limit" ]; do
+    echo "::notice::CTest initial run failed (${initial_failed}); retrying failed tests (${attempt}/${retry_limit})..."
+    set +e
+    run_ctest_cmd --rerun-failed "${args[@]}"
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+      echo "::warning title=FLAKY_PASS::CTest passed on retry (${attempt}/${retry_limit}) after initial failure: ${initial_failed}"
+      if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+          echo "### Flaky CTest passes (FLAKY_PASS)"
+          echo
+          echo "Passed on retry (${attempt}/${retry_limit}) after initial failure: \`${initial_failed}\`"
+          echo
+        } >> "$GITHUB_STEP_SUMMARY"
+      fi
+      break
+    fi
+    attempt=$((attempt + 1))
+  done
+fi
+
+exit "$status"

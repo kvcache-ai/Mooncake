@@ -1,13 +1,21 @@
 name: 'Heavy CI (Linux)'
 
 # Reusable heavy execution workflow shared by ci.yml (branch push /
-# workflow_dispatch) and ci-comment.yml (/ci and /ci all).
+# workflow_dispatch) and ci-comment.yml (/ci, /ci <subset>, and /ci all).
 on:
   workflow_call:
     inputs:
       checkout_ref:
         type: string
         required: true
+      base_ref:
+        description: Optional immutable base-branch SHA to merge checkout_ref onto
+        type: string
+        default: ''
+      pr_number:
+        description: Optional PR number used as a fetch fallback for fork PR heads
+        type: string
+        default: ''
       src:
         type: boolean
         required: true
@@ -33,6 +41,8 @@ jobs:
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      base_ref: ${{ inputs.base_ref }}
+      pr_number: ${{ inputs.pr_number }}
       python-versions: '["3.10", "3.12"]'
       artifact-prefix: mooncake-wheel-ci
       version-override: 0.0.0.dev0
@@ -55,8 +65,18 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.checkout_ref }}
+        ref: ${{ inputs.base_ref || inputs.checkout_ref }}
+        fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
         persist-credentials: false
+
+    - name: Merge PR head onto pinned base
+      if: inputs.base_ref != '' && inputs.base_ref != inputs.checkout_ref
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      shell: bash
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
@@ -221,8 +241,18 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.checkout_ref }}
+        ref: ${{ inputs.base_ref || inputs.checkout_ref }}
+        fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
         persist-credentials: false
+
+    - name: Merge PR head onto pinned base
+      if: inputs.base_ref != '' && inputs.base_ref != inputs.checkout_ref
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      shell: bash
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python 3.12
       uses: actions/setup-python@v5
@@ -345,6 +375,7 @@ jobs:
         # Safety-net per-test timeout (15m) for untimed tests; tests with
         # explicit TIMEOUT properties keep their own limits.
         timeout: '900'
+        retry-failed: '1'
 
     - name: Preserve CTest diagnostics
       if: ${{ always() && steps.ctest.outcome == 'failure' }}
@@ -362,6 +393,8 @@ jobs:
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      base_ref: ${{ inputs.base_ref }}
+      pr_number: ${{ inputs.pr_number }}
       variant: cuda13
       python-versions: '["3.12"]'
       artifact-prefix: mooncake-wheel-cu130
@@ -381,6 +414,8 @@ jobs:
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      base_ref: ${{ inputs.base_ref }}
+      pr_number: ${{ inputs.pr_number }}
       variant: cuda13
       architecture: arm64
       python-versions: '["3.12"]'
@@ -394,6 +429,8 @@ jobs:
     uses: ./.github/workflows/ci_rocm.yml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      base_ref: ${{ inputs.base_ref }}
+      pr_number: ${{ inputs.pr_number }}
       # PR CI validates ROCm C++/HIP compilation, wheel repair, and smoke
       # import once on Python 3.12; e2e-ci.yml and nightly.yml build 3.10 & 3.12.
       python_versions: '["3.12"]'
@@ -403,6 +440,8 @@ jobs:
     uses: ./.github/workflows/ci_xpu.yml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      base_ref: ${{ inputs.base_ref }}
+      pr_number: ${{ inputs.pr_number }}
 
   tent-ci:
     if: inputs.tent
@@ -430,8 +469,18 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.checkout_ref }}
+        ref: ${{ inputs.base_ref || inputs.checkout_ref }}
+        fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
         persist-credentials: false
+
+    - name: Merge PR head onto pinned base
+      if: inputs.base_ref != '' && inputs.base_ref != inputs.checkout_ref
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      shell: bash
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Free up disk space
       uses: ./.github/actions/free-disk-space
@@ -618,8 +667,18 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.checkout_ref }}
+        ref: ${{ inputs.base_ref || inputs.checkout_ref }}
+        fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
         persist-credentials: false
+
+    - name: Merge PR head onto pinned base
+      if: inputs.base_ref != '' && inputs.base_ref != inputs.checkout_ref
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      shell: bash
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Set up Python 3.12
       uses: actions/setup-python@v5

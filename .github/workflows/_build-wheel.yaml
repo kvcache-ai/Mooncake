@@ -11,6 +11,14 @@ on:
         description: Immutable source revision selected by the caller
         type: string
         default: ''
+      base_ref:
+        description: Optional immutable base-branch SHA to merge checkout_ref onto
+        type: string
+        default: ''
+      pr_number:
+        description: Optional PR number used as a fetch fallback for fork PR heads
+        type: string
+        default: ''
       variant:
         # cuda | cuda13 | non-cuda
         type: string
@@ -74,11 +82,21 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_ref || github.sha }}
+          ref: ${{ inputs.base_ref || inputs.checkout_ref || github.sha }}
+          fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory '*'
+
+      - name: Merge PR head onto pinned base
+        if: inputs.base_ref != '' && inputs.checkout_ref != '' && inputs.base_ref != inputs.checkout_ref
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          CHECKOUT_REF: ${{ inputs.checkout_ref }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        shell: bash
+        run: bash scripts/ci/merge_pr_head.sh
 
       - name: Configure build profile
         shell: bash
