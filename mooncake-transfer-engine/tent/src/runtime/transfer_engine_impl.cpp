@@ -588,8 +588,9 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
          ++transport_index) {
         auto& transport = transport_list_[transport_index];
         if (transport) {
-            auto status = transport->install(local_segment_name_, metadata_,
-                                             topology_, conf_);
+            auto status = transport->installWithConfig(local_segment_name_,
+                                                       metadata_, topology_,
+                                                       conf_, bundle, resolver);
             if (!status.ok()) {
                 const bool required =
                     (mnnvl_config_.require_fabric &&
@@ -631,10 +632,7 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
 
     for (int i = 1; i < kSupportedTransportTypes; ++i) {
         const auto type = static_cast<TransportType>(i);
-        const auto& key = keys.transportEnable(type);
-        const bool installed = transport_list_[i] != nullptr;
-        if (installed || resolver.configured(key))
-            resolver.record(key, installed, "transport_not_installed");
+        resolver.record(type, transport_list_[i] != nullptr);
     }
     resolver.record(keys.force_tcp, transport_selector_->isForceTcp());
     resolver.record(keys.force_fabric, transport_selector_->isForceFabric());

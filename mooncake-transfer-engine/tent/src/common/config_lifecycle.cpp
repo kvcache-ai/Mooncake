@@ -33,7 +33,7 @@ std::span<const ConfigFieldSpec> configFieldInventory() {
 
         // RDMA policy and health knobs do not allocate devices, CQs, or QPs and
         // are candidates for a later staged apply handler.
-        {"transports/rdma/enable_smart_scheduling", ConfigFieldMatch::kExact},
+        {keys.rdma_smart_scheduling.path, ConfigFieldMatch::kExact},
         {"transports/rdma/numa_penalties", ConfigFieldMatch::kExact},
         {"transports/rdma/strict_local_numa", ConfigFieldMatch::kExact},
         {"transports/rdma/closest_tier_only", ConfigFieldMatch::kExact},
