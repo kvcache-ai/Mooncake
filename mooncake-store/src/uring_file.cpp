@@ -291,61 +291,135 @@ class SharedUringRing {
     // Descriptor for one independently-addressed read in a batch.
     using ReadDesc = UringFile::ReadDesc;
 
-    /// Submit up to QUEUE_DEPTH reads at once (each at its own offset), then
-    /// collect completions. Repeat until all @p cnt descs are done.
-    /// This gives the NVMe device queue depth > 1 within a single thread.
-    tl::expected<void, ErrorCode> batch_read(int fd, ReadDesc* descs, int cnt) {
+    /// Sliding-window batch read. @p items may target different fds. Fill the
+    /// ring with up to QUEUE_DEPTH reads, then submit one more read each time
+    /// one completes, until all @p cnt items are done. Unlike submitting fixed
+    /// groups of QUEUE_DEPTH, the queue does not drain while the slowest read
+    /// of a group finishes. Each desc records its own result; any failed read
+    /// makes the call return FILE_READ_FAIL, and nothing is submitted after
+    /// the first failure. A ring-level error (submit / wait failure) returns
+    /// INTERNAL_ERROR and resets the ring.
+    tl::expected<void, ErrorCode> batch_read_multi(
+        const UringFile::BatchReadItem* items, const int* fds, int cnt) {
         cqe_errno_ = 0;
         if (!initialized_)
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         ensure_buf_registered();
         for (int i = 0; i < cnt; ++i) {
-            descs[i].bytes_read = 0;
-            descs[i].error = ErrorCode::OK;
-            descs[i].completed = false;
+            items[i].desc->bytes_read = 0;
+            items[i].desc->error = ErrorCode::OK;
+            items[i].desc->completed = false;
         }
-        int remaining = cnt;
-        int idx = 0;
-
-        while (remaining > 0) {
-            int batch = std::min(remaining, static_cast<int>(QUEUE_DEPTH));
-            if (io_uring_sq_space_left(&ring_) < static_cast<unsigned>(batch)) {
-                LOG(ERROR) << "[SharedUringRing] insufficient SQ space for "
-                           << batch << " batch reads";
-                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        if (cnt > static_cast<int>(BATCH_INDEX_MASK)) {
+            // More items than user_data can index: run in slices.
+            const int slice = static_cast<int>(BATCH_INDEX_MASK);
+            for (int off = 0; off < cnt; off += slice) {
+                auto res = batch_read_multi(items + off, fds + off,
+                                            std::min(slice, cnt - off));
+                if (!res) return res;
             }
-            uint64_t op = next_operation_tag();
+            return {};
+        }
 
-            for (int i = 0; i < batch; ++i) {
+        const uint64_t op = next_operation_tag();
+        int next = 0;            // next item to queue
+        unsigned in_kernel = 0;  // submitted but not yet completed
+        bool has_error = false;
+
+        while (true) {
+            // Refill the window. Once a read has failed only the reads already
+            // in flight are drained: the caller discards the whole batch, so
+            // submitting the rest would be wasted device work.
+            unsigned queued = 0;
+            while (!has_error && in_kernel + queued < QUEUE_DEPTH &&
+                   next < cnt) {
                 struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
-                if (!sqe) {
-                    LOG(ERROR) << "[SharedUringRing] SQ full (batch_read)";
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                }
-                auto& d = descs[idx + i];
+                if (!sqe) break;
+                auto& d = *items[next].desc;
                 int buf_index = fixed_buf_index(d.buf, d.len);
                 if (buf_index >= 0)
-                    io_uring_prep_read_fixed(sqe, fd, d.buf, d.len, d.off,
-                                             buf_index);
+                    io_uring_prep_read_fixed(sqe, fds[next], d.buf, d.len,
+                                             d.off, buf_index);
                 else
-                    io_uring_prep_read(sqe, fd, d.buf, d.len, d.off);
-                sqe->user_data = op | static_cast<uint64_t>(i + 1);
+                    io_uring_prep_read(sqe, fds[next], d.buf, d.len, d.off);
+                sqe->user_data = op | static_cast<uint64_t>(next + 1);
+                ++next;
+                ++queued;
+            }
+            if (queued > 0) {
+                auto submit = detail::submit_all_pending(
+                    [this] { return io_uring_sq_ready(&ring_); },
+                    [this](unsigned) { return io_uring_submit(&ring_); },
+                    [] { std::this_thread::yield(); });
+                in_kernel += submit.submitted;
+                if (submit.error != 0 || submit.pending != 0) {
+                    LOG(ERROR)
+                        << "[SharedUringRing] batch_read_multi submit "
+                           "failed: submitted="
+                        << submit.submitted << " pending=" << submit.pending
+                        << " error=" << submit.error;
+                    drain_submitted(in_kernel, op);
+                    reset_ring();
+                    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                }
+            }
+            if (in_kernel == 0) {
+                if (has_error || next >= cnt) break;
+                // Items remain but nothing is in flight: no SQE was available.
+                LOG(ERROR) << "[SharedUringRing] SQ full (batch_read_multi)";
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
             }
 
-            auto res = collect_batch(batch, op, descs + idx);
-            if (!res) return res;
-            for (int i = 0; i < batch; ++i) {
-                auto& d = descs[idx + i];
-                auto done = finish_short(/*write=*/false, fd, d,
-                                         in_registered_buf(d.buf, d.len));
-                if (!done) {
-                    d.error = ErrorCode::FILE_READ_FAIL;
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                }
-                d.bytes_read = done.value();
+            // Wait for at least one completion, then reap every ready CQE.
+            struct io_uring_cqe* cqe;
+            if (!wait_cqe(&cqe)) {
+                reset_ring();
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
-            idx += batch;
-            remaining -= batch;
+            do {
+                const uint64_t cqe_op = cqe->user_data & ~BATCH_INDEX_MASK;
+                if (cqe_op == op) {
+                    const uint64_t index = cqe->user_data & BATCH_INDEX_MASK;
+                    --in_kernel;
+                    if (index == 0 || index > static_cast<uint64_t>(next)) {
+                        LOG(ERROR)
+                            << "[SharedUringRing] invalid batch CQE index: "
+                            << index;
+                        has_error = true;
+                    } else {
+                        auto& desc = *items[index - 1].desc;
+                        desc.completed = true;
+                        if (cqe->res < 0) {
+                            LOG(ERROR) << "[SharedUringRing] batch CQE error: "
+                                       << strerror(-cqe->res);
+                            record_cqe_errno(cqe->res);
+                            desc.error = ErrorCode::FILE_READ_FAIL;
+                            has_error = true;
+                        } else {
+                            desc.bytes_read = static_cast<size_t>(cqe->res);
+                        }
+                    }
+                }
+                // CQEs of other ops are leftovers of an earlier failed
+                // operation; drop them.
+                io_uring_cq_advance(&ring_, 1);
+            } while (in_kernel > 0 && io_uring_peek_cqe(&ring_, &cqe) == 0);
+        }
+
+        if (has_error) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+
+        // A short completion is not an error: read the rest of each desc.
+        // This waits on the ring, so it runs only after the window has
+        // drained; earlier it would consume completions of reads in flight.
+        for (int i = 0; i < cnt; ++i) {
+            auto& d = *items[i].desc;
+            auto done = finish_short(/*is_write=*/false, fds[i], d,
+                                     in_registered_buf(d.buf, d.len));
+            if (!done) {
+                d.error = ErrorCode::FILE_READ_FAIL;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            d.bytes_read = done.value();
         }
         return {};
     }
@@ -561,7 +635,10 @@ class SharedUringRing {
         return value;
     }
 
-    static constexpr unsigned BATCH_INDEX_BITS = 8;
+    // The low bits of user_data carry the 1-based item index of a batch read.
+    // One sliding-window batch can span thousands of items, so reserve 20
+    // bits; the remaining 44 bits are plenty for the operation counter.
+    static constexpr unsigned BATCH_INDEX_BITS = 20;
     static constexpr uint64_t BATCH_INDEX_MASK =
         (uint64_t{1} << BATCH_INDEX_BITS) - 1;
     static_assert(QUEUE_DEPTH <= BATCH_INDEX_MASK,
@@ -1151,22 +1228,50 @@ tl::expected<size_t, ErrorCode> UringFile::read_aligned(void* buffer,
 // ---------------------------------------------------------------------------
 
 tl::expected<void, ErrorCode> UringFile::batch_read(ReadDesc* descs, int cnt) {
-    if (fd_ < 0) return make_error<void>(ErrorCode::FILE_NOT_FOUND);
     if (!descs || cnt <= 0)
         return make_error<void>(ErrorCode::FILE_INVALID_BUFFER);
-
+    std::vector<BatchReadItem> items(static_cast<size_t>(cnt));
     for (int i = 0; i < cnt; ++i) {
-        if (!descs[i].buf || descs[i].len == 0)
-            return make_error<void>(ErrorCode::FILE_INVALID_BUFFER);
-        if (use_direct_io_ &&
-            (reinterpret_cast<uintptr_t>(descs[i].buf) % ALIGNMENT_ ||
-             descs[i].len % ALIGNMENT_ || descs[i].off % ALIGNMENT_)) {
-            return make_error<void>(ErrorCode::FILE_INVALID_BUFFER);
+        items[i] = BatchReadItem{this, &descs[i]};
+    }
+    return batch_read_multi(items.data(), cnt);
+}
+
+tl::expected<void, ErrorCode> UringFile::batch_read_multi(BatchReadItem* items,
+                                                          int cnt) {
+    if (!items || cnt <= 0)
+        return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
+
+    std::vector<int> fds(static_cast<size_t>(cnt));
+    for (int i = 0; i < cnt; ++i) {
+        const UringFile* file = items[i].file;
+        const ReadDesc* d = items[i].desc;
+        if (!file || file->fd_ < 0)
+            return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+        if (!d || !d->buf || d->len == 0)
+            return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
+        if (file->use_direct_io_ &&
+            (reinterpret_cast<uintptr_t>(d->buf) % ALIGNMENT_ ||
+             d->len % ALIGNMENT_ || d->off % ALIGNMENT_)) {
+            return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
         }
+        fds[i] = file->fd_;
     }
 
-    auto res = SharedUringRing::instance().batch_read(fd_, descs, cnt);
-    if (!res) record_ring_errno();
+    auto res =
+        SharedUringRing::instance().batch_read_multi(items, fds.data(), cnt);
+    if (!res) {
+        // The file of a failed read keeps the errno of the first failed CQE.
+        // A ring-level failure has no failed desc and is reported on the
+        // batch's first file.
+        bool recorded = false;
+        for (int i = 0; i < cnt; ++i) {
+            if (items[i].desc->error == ErrorCode::OK) continue;
+            items[i].file->record_ring_errno();
+            recorded = true;
+        }
+        if (!recorded) items[0].file->record_ring_errno();
+    }
     return res;
 }
 

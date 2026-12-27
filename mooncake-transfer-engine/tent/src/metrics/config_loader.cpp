@@ -18,14 +18,13 @@
 
 #include <cstdlib>
 #include <limits>
+#include <type_traits>
 
 namespace mooncake {
 namespace tent {
 namespace {
 
-uint16_t loadHttpSetting(const Config& config, const char* key,
-                         uint16_t default_value) {
-    const auto value = config.get<json>(key, default_value);
+uint16_t loadHttpSetting(const json& value, const std::string& key) {
     if (value.is_number_integer() &&
         (value.is_number_unsigned() || value.get<int64_t>() > 0)) {
         const auto number = value.get<uint64_t>();
@@ -39,54 +38,69 @@ uint16_t loadHttpSetting(const Config& config, const char* key,
     return 0;
 }
 
-}  // namespace
-
-void MetricsConfigLoader::applyEnvironmentOverrides(MetricsConfig& config) {
-    if (const char* env_val = std::getenv(config_keys::ENV_METRICS_ENABLED)) {
-        config.enabled = ConfigHelper::parseBool(env_val, config.enabled);
-    }
-
-    if (const char* env_val = std::getenv(config_keys::ENV_METRICS_HTTP_PORT)) {
-        config.http_port = ConfigHelper::parsePort(env_val, config.http_port);
-    }
-
-    if (const char* env_val = std::getenv(config_keys::ENV_METRICS_HTTP_HOST)) {
-        config.http_host = env_val;
-    }
-
-    if (const char* env_val =
-            std::getenv(config_keys::ENV_METRICS_REPORT_INTERVAL)) {
-        config.report_interval_seconds =
-            ConfigHelper::parseInt(env_val, config.report_interval_seconds);
-    }
-
-    if (const char* env_val =
-            std::getenv(config_keys::ENV_METRICS_HTTP_SERVER_THREADS)) {
-        int threads =
-            ConfigHelper::parseInt(env_val, config.http_server_threads);
-        if (threads > 0 && threads <= 65535) {
-            config.http_server_threads = static_cast<uint16_t>(threads);
+// A config-only load omits the environment. All entry points use the same
+// JSON types and HTTP validation.
+MetricsConfig loadSettings(const Config& config, ConfigResolver* resolver) {
+    using namespace config_keys;
+    const auto& keys = TentConfigKeys::all();
+    MetricsConfig result;
+    auto read = [&]<typename T>(const TentConfigKeys::ReportedKey<T>& key,
+                                const char* name, T fallback, auto parse) {
+        // HTTP settings must be validated before narrowing to uint16_t.
+        std::optional<T> value;
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            const auto raw = resolver ? resolver->raw(config, key)
+                                      : config.get<json>(key.path, nullptr);
+            if (!raw.is_null()) value = loadHttpSetting(raw, key.path);
+        } else {
+            value = resolver ? resolver->tryGet(config, key)
+                             : config.tryGet<T>(key.path);
         }
-    }
+        if (!resolver) return value.value_or(fallback);
+
+        // JSON wins. Preserve the environment text even when it is shadowed
+        // or the parser falls back to the module default.
+        if (const char* raw = resolver->env.get(name)) {
+            resolver->observe(key, name, raw);
+            const std::optional<T> parsed = parse(raw);
+            if (!parsed) {
+                LOG(WARNING) << "Ignoring invalid value for " << name;
+            } else if (!value) {
+                value = parsed;
+                resolver->select(key, name);
+            }
+        }
+        T resolved = value.value_or(fallback);
+        resolver->resolve(key, resolved, fallback);
+        return resolved;
+    };
+
+    result.enabled = read(keys.metrics_enabled, ENV_METRICS_ENABLED,
+                          result.enabled, ConfigHelper::tryParseBool);
+    result.http_host =
+        read(keys.metrics_http_host, ENV_METRICS_HTTP_HOST, result.http_host,
+             [](const char* raw) { return raw; });
+    result.report_interval_seconds =
+        read(keys.metrics_report_interval, ENV_METRICS_REPORT_INTERVAL,
+             result.report_interval_seconds, ConfigHelper::tryParseInt);
+    result.http_port = read(keys.metrics_http_port, ENV_METRICS_HTTP_PORT,
+                            result.http_port, ConfigHelper::tryParsePort);
+    result.http_server_threads =
+        read(keys.metrics_http_server_threads, ENV_METRICS_HTTP_SERVER_THREADS,
+             result.http_server_threads,
+             [](const char* raw) -> std::optional<uint16_t> {
+                 auto n = ConfigHelper::tryParseInt(raw);
+                 if (!n || *n <= 0 || *n > std::numeric_limits<uint16_t>::max())
+                     return std::nullopt;
+                 return static_cast<uint16_t>(*n);
+             });
+    return result;
 }
 
+}  // namespace
+
 MetricsConfig MetricsConfigLoader::loadFromConfig(const Config& config) {
-    MetricsConfig metrics_config = getDefaultConfig();
-
-    // Load basic settings from Config object
-    metrics_config.enabled =
-        config.get(config_keys::METRICS_ENABLED, metrics_config.enabled);
-    metrics_config.http_port = loadHttpSetting(
-        config, config_keys::METRICS_HTTP_PORT, metrics_config.http_port);
-    metrics_config.http_host =
-        config.get(config_keys::METRICS_HTTP_HOST, metrics_config.http_host);
-    metrics_config.http_server_threads =
-        loadHttpSetting(config, config_keys::METRICS_HTTP_SERVER_THREADS,
-                        metrics_config.http_server_threads);
-    metrics_config.report_interval_seconds =
-        config.get(config_keys::METRICS_REPORT_INTERVAL,
-                   metrics_config.report_interval_seconds);
-
+    auto metrics_config = loadSettings(config, nullptr);
     LOG(INFO) << "Loaded metrics config from Config object: enabled="
               << metrics_config.enabled
               << ", port=" << metrics_config.http_port;
@@ -95,9 +109,7 @@ MetricsConfig MetricsConfigLoader::loadFromConfig(const Config& config) {
 }
 
 MetricsConfig MetricsConfigLoader::loadFromEnvironment() {
-    MetricsConfig metrics_config = getDefaultConfig();
-    applyEnvironmentOverrides(metrics_config);
-
+    auto metrics_config = loadWithDefaults();
     LOG(INFO) << "Loaded metrics config from environment: enabled="
               << metrics_config.enabled
               << ", port=" << metrics_config.http_port;
@@ -106,31 +118,14 @@ MetricsConfig MetricsConfigLoader::loadFromEnvironment() {
 }
 
 MetricsConfig MetricsConfigLoader::loadWithDefaults(const Config* config) {
-    // Priority: Config file > Environment variables > Defaults
+    ConfigResolver resolver;
+    return loadWithDefaults(config, resolver);
+}
 
-    // 1. Start with defaults
-    MetricsConfig metrics_config = getDefaultConfig();
-
-    // 2. Override with environment variables
-    applyEnvironmentOverrides(metrics_config);
-
-    // 3. Override with file config (highest priority)
-    if (config) {
-        metrics_config.enabled =
-            config->get(config_keys::METRICS_ENABLED, metrics_config.enabled);
-        metrics_config.http_port = loadHttpSetting(
-            *config, config_keys::METRICS_HTTP_PORT, metrics_config.http_port);
-        metrics_config.http_host = config->get(config_keys::METRICS_HTTP_HOST,
-                                               metrics_config.http_host);
-        metrics_config.http_server_threads =
-            loadHttpSetting(*config, config_keys::METRICS_HTTP_SERVER_THREADS,
-                            metrics_config.http_server_threads);
-        metrics_config.report_interval_seconds =
-            config->get(config_keys::METRICS_REPORT_INTERVAL,
-                        metrics_config.report_interval_seconds);
-    }
-
-    return metrics_config;
+MetricsConfig MetricsConfigLoader::loadWithDefaults(const Config* config,
+                                                    ConfigResolver& resolver) {
+    if (config) return loadSettings(*config, &resolver);
+    return loadSettings(Config{}, &resolver);
 }
 
 bool MetricsConfigLoader::validateConfig(const MetricsConfig& config,

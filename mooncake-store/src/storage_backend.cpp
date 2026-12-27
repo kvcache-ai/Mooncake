@@ -2432,6 +2432,127 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                              int disk_index,
                              const std::vector<DiskBucketEntry>& disk_buckets)
         -> tl::expected<void, ErrorCode> {
+#ifdef USE_URING
+        // The reads of several buckets of this disk are issued together, so
+        // that they are in flight at once. At most kMaxOpenBucketFiles files
+        // are open at a time: the ring's window holds 32 reads, so more open
+        // files cannot add reads in flight, and a batch of many buckets would
+        // otherwise hold one descriptor per bucket.
+        constexpr size_t kMaxOpenBucketFiles = 32;
+        struct UringBucketReads {
+            UringFile* file;
+            const std::vector<ReadPlan>* plans;
+        };
+        std::vector<std::unique_ptr<StorageFile>> uring_files;
+        std::vector<UringBucketReads> uring_buckets;
+
+        // Reads every value of the group's buckets with one sliding-window
+        // io_uring batch.
+        const auto read_uring_group = [&]() -> tl::expected<void, ErrorCode> {
+            if (uring_buckets.empty()) return {};
+            // Per-read bookkeeping, parallel to descs.
+            struct UringReadPlan {
+                const ReadPlan* plan;
+                size_t offset_in_buffer;
+                size_t min_required;
+            };
+            size_t total = 0;
+            for (const auto& bucket : uring_buckets)
+                total += bucket.plans->size();
+            std::vector<UringFile::ReadDesc> descs;
+            std::vector<UringReadPlan> read_plans;
+            std::vector<UringFile::BatchReadItem> items;
+            descs.reserve(total);
+            read_plans.reserve(total);
+            items.reserve(total);
+
+            for (const auto& bucket : uring_buckets) {
+                for (const auto& plan : *bucket.plans) {
+                    int64_t actual_offset =
+                        plan.offset + plan.key_size + plan.value_offset;
+                    int64_t aligned_offset =
+                        align_down(actual_offset, kDirectIOAlignment);
+                    int64_t data_end =
+                        actual_offset +
+                        static_cast<int64_t>(plan.dest_slice.size);
+                    int64_t aligned_end = static_cast<int64_t>(align_up(
+                        static_cast<size_t>(data_end), kDirectIOAlignment));
+                    size_t aligned_size =
+                        static_cast<size_t>(aligned_end - aligned_offset);
+                    size_t offset_in_buffer =
+                        static_cast<size_t>(actual_offset - aligned_offset);
+
+                    descs.push_back(UringFile::ReadDesc{
+                        plan.dest_slice.ptr, aligned_size, aligned_offset});
+                    read_plans.push_back(
+                        UringReadPlan{&plan, offset_in_buffer,
+                                      offset_in_buffer + plan.dest_slice.size});
+                    // descs was reserved above, so this pointer stays valid.
+                    items.push_back(
+                        UringFile::BatchReadItem{bucket.file, &descs.back()});
+                }
+            }
+
+            auto batch_read_result = UringFile::batch_read_multi(
+                items.data(), static_cast<int>(items.size()));
+            if (!batch_read_result) {
+                // The disk-error observer is told once per batch. A ring-level
+                // failure (submit or wait) leaves every desc without an
+                // error; the errno is kept on the batch's first file then.
+                bool desc_failed = false;
+                int read_errno = 0;
+                for (size_t i = 0; i < descs.size(); ++i) {
+                    if (descs[i].error == ErrorCode::OK) continue;
+                    const int desc_errno = items[i].file->sys_errno();
+                    LOG(ERROR)
+                        << "batch_read_multi failed for key: "
+                        << read_plans[i].plan->key
+                        << ", bucket_id=" << read_plans[i].plan->bucket_id
+                        << ", error=" << descs[i].error
+                        << ErrnoSuffix(desc_errno);
+                    if (!desc_failed) read_errno = desc_errno;
+                    desc_failed = true;
+                }
+                if (!desc_failed) {
+                    read_errno = items[0].file->sys_errno();
+                    LOG(ERROR) << "batch_read_multi failed for the batch of "
+                               << descs.size()
+                               << " reads: " << batch_read_result.error()
+                               << ErrnoSuffix(read_errno);
+                }
+                NotifyDiskError(read_errno, "read");
+                return tl::make_unexpected(batch_read_result.error());
+            }
+
+            for (size_t i = 0; i < descs.size(); ++i) {
+                const auto& desc = descs[i];
+                const auto& read_plan = read_plans[i];
+                const auto& plan = *read_plan.plan;
+                if (!desc.completed) {
+                    LOG(ERROR) << "batch_read_multi did not complete for key: "
+                               << plan.key << ", bucket_id=" << plan.bucket_id;
+                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                }
+                if (desc.bytes_read < read_plan.min_required) {
+                    LOG(ERROR)
+                        << "batch_read_multi short read for key: " << plan.key
+                        << ", bucket_id=" << plan.bucket_id
+                        << ", expected at least: " << read_plan.min_required
+                        << " (aligned_size=" << desc.len
+                        << ", data_size=" << plan.dest_slice.size
+                        << "), got: " << desc.bytes_read;
+                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                }
+                plan.span_ptr->slice.ptr =
+                    static_cast<char*>(plan.dest_slice.ptr) +
+                    read_plan.offset_in_buffer;
+            }
+            uring_buckets.clear();
+            uring_files.clear();  // closes the group's files
+            return {};
+        };
+#endif
+
         for (const auto& [bucket_id, read_plans_ptr] : disk_buckets) {
             const auto& read_plans = *read_plans_ptr;
             auto filepath_res = GetBucketDataPath(bucket_id, disk_index);
@@ -2536,81 +2657,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             }
 
 #ifdef USE_URING
-            UringFile* uring_file = dynamic_cast<UringFile*>(file.get());
-            if (uring_file != nullptr) {
-                struct BatchReadPlan {
-                    const ReadPlan* plan;
-                    size_t offset_in_buffer;
-                    size_t min_required;
-                };
-
-                std::vector<UringFile::ReadDesc> read_descs;
-                std::vector<BatchReadPlan> batch_read_plans;
-                read_descs.reserve(read_plans.size());
-                batch_read_plans.reserve(read_plans.size());
-
-                for (const auto& plan : read_plans) {
-                    int64_t actual_offset =
-                        plan.offset + plan.key_size + plan.value_offset;
-                    int64_t aligned_offset =
-                        align_down(actual_offset, kDirectIOAlignment);
-                    int64_t data_end =
-                        actual_offset +
-                        static_cast<int64_t>(plan.dest_slice.size);
-                    int64_t aligned_end = static_cast<int64_t>(align_up(
-                        static_cast<size_t>(data_end), kDirectIOAlignment));
-                    size_t aligned_size =
-                        static_cast<size_t>(aligned_end - aligned_offset);
-                    size_t offset_in_buffer =
-                        static_cast<size_t>(actual_offset - aligned_offset);
-
-                    read_descs.push_back(UringFile::ReadDesc{
-                        plan.dest_slice.ptr, aligned_size, aligned_offset});
-                    batch_read_plans.push_back(
-                        BatchReadPlan{&plan, offset_in_buffer,
-                                      offset_in_buffer + plan.dest_slice.size});
-                }
-
-                auto batch_read_result = uring_file->batch_read(
-                    read_descs.data(), static_cast<int>(read_descs.size()));
-                if (!batch_read_result) {
-                    NotifyDiskError(uring_file->sys_errno(), "read");
-                    for (size_t i = 0; i < read_descs.size(); ++i) {
-                        if (read_descs[i].error == ErrorCode::OK) continue;
-                        LOG(ERROR)
-                            << "batch_read failed for key: "
-                            << batch_read_plans[i].plan->key << ", bucket_id="
-                            << batch_read_plans[i].plan->bucket_id
-                            << ", error=" << read_descs[i].error
-                            << ErrnoSuffix(uring_file->sys_errno());
-                    }
-                    return tl::make_unexpected(batch_read_result.error());
-                }
-
-                for (size_t i = 0; i < read_descs.size(); ++i) {
-                    const auto& desc = read_descs[i];
-                    const auto& batch_plan = batch_read_plans[i];
-                    const auto& plan = *batch_plan.plan;
-                    if (!desc.completed) {
-                        LOG(ERROR)
-                            << "batch_read did not complete for key: "
-                            << plan.key << ", bucket_id=" << plan.bucket_id;
-                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                    }
-                    if (desc.bytes_read < batch_plan.min_required) {
-                        LOG(ERROR)
-                            << "batch_read short read for key: " << plan.key
-                            << ", bucket_id=" << plan.bucket_id
-                            << ", expected at least: "
-                            << batch_plan.min_required
-                            << " (aligned_size=" << desc.len
-                            << ", data_size=" << plan.dest_slice.size
-                            << "), got: " << desc.bytes_read;
-                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-                    }
-                    plan.span_ptr->slice.ptr =
-                        static_cast<char*>(plan.dest_slice.ptr) +
-                        batch_plan.offset_in_buffer;
+            if (auto* uring_file = dynamic_cast<UringFile*>(file.get())) {
+                uring_buckets.push_back(
+                    UringBucketReads{uring_file, &read_plans});
+                uring_files.push_back(std::move(file));
+                if (uring_files.size() >= kMaxOpenBucketFiles) {
+                    auto group_result = read_uring_group();
+                    if (!group_result) return group_result;
                 }
                 continue;
             }
@@ -2637,6 +2690,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 }
             }
         }
+#ifdef USE_URING
+        auto group_result = read_uring_group();
+        if (!group_result) return group_result;
+#endif
         return {};
     };
 
