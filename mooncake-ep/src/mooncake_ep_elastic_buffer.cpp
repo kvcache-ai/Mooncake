@@ -1198,8 +1198,7 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
                    (topk_idx_ptr != 0 && combined_x_ptr != 0));
     EP_HOST_ASSERT(do_expand
                        ? topk_weights_ptr == 0
-                       : (num_input_tokens == 0 || num_combined_tokens == 0 ||
-                          topk_weights_ptr != 0));
+                       : (num_input_tokens == 0 || topk_weights_ptr != 0));
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank_ptr != 0);
     EP_HOST_ASSERT(num_input_tokens == 0 || recv_src_metadata_ptr != 0);
     EP_HOST_ASSERT(active_ranks_ptr != 0);
@@ -1246,7 +1245,7 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
         config_.allow_multiple_reduction, launch_ctx, launch_stream);
 
     launch_mooncake_elastic_combine_reduce_epilogue(
-        combined_x, topk_weights, topk_idx, num_combined_tokens,
+        combined_x, nullptr, topk_idx, num_combined_tokens,
         num_max_tokens_per_rank, hidden, num_experts, num_topk, reduce_buffer,
         nullptr, nullptr, num_sms, physical_num_sms_, num_smem_bytes, do_expand,
         config_.allow_multiple_reduction, launch_ctx, launch_stream);
