@@ -70,7 +70,7 @@ MetricsConfig loadSettings(const Config& config, ConfigResolver* resolver) {
                 resolver->select(key, name);
             }
         }
-        if (!value) resolver->select(key, "native_default");
+        if (!value) resolver->selectDefault(key);
         T resolved = value.value_or(fallback);
         resolver->resolve(key, resolved, fallback);
         return resolved;

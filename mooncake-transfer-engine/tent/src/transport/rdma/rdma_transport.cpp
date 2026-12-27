@@ -193,7 +193,9 @@ Status RdmaTransport::configureLaneCount(const BootstrapConfig& config,
     }
 
     // Commit the four inputs only once the whole group is valid.
-    if (num_lanes == kUnset)
+    if (!lanes && !has_legacy)
+        resolver.selectDefault(keys.rdma_num_lanes);
+    else if (num_lanes == kUnset)
         resolver.select(keys.rdma_num_lanes,
                         has_legacy ? "derived" : "native_default");
     resolver.resolve(keys.rdma_num_lanes, lane_count, params_->num_lanes);
@@ -276,14 +278,14 @@ Status RdmaTransport::convertConfToRdmaParams(const TentConfigBundle& bundle,
     }
 
     const int default_interval = endpoint.signal_interval;
-    if (!interval) resolver.select(keys.rdma_signal_interval, "native_default");
+    if (!interval) resolver.selectDefault(keys.rdma_signal_interval);
     endpoint.signal_interval = interval.value_or(default_interval);
     resolver.resolve(keys.rdma_signal_interval, endpoint.signal_interval,
                      default_interval);
 
     const auto default_mtu = mtuBytes(endpoint.path_mtu).value();
     const auto mtu = resolver.tryGet(bootstrap, keys.rdma_path_mtu);
-    if (!mtu) resolver.select(keys.rdma_path_mtu, "native_default");
+    if (!mtu) resolver.selectDefault(keys.rdma_path_mtu);
     const size_t mtu_val = mtu.value_or(default_mtu);
     if (mtu_val == 4096)
         endpoint.path_mtu = IBV_MTU_4096;
@@ -340,7 +342,7 @@ Status RdmaTransport::convertConfToRdmaParams(const TentConfigBundle& bundle,
 
     const int default_block = workers.block_size;
     const auto block = resolver.tryGet(bootstrap, keys.rdma_block_size);
-    if (!block) resolver.select(keys.rdma_block_size, "native_default");
+    if (!block) resolver.selectDefault(keys.rdma_block_size);
     workers.block_size = block.value_or(default_block);
     // planRdmaSlices treats a zero base block as one byte.
     resolver.resolve(keys.rdma_block_size,

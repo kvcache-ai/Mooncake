@@ -15,6 +15,7 @@
 #ifndef TENT_CONFIG_H
 #define TENT_CONFIG_H
 
+#include <glog/logging.h>
 #include <tent/thirdparty/nlohmann/json.h>
 #include <tent/common/status.h>
 #include <tent/common/types.h>
@@ -352,7 +353,7 @@ class ConfigResolver {
     T get(const View& config, const TentConfigKeys::Key<T, Report>& key,
           const T& fallback) {
         auto candidate = tryGet(config, key);
-        if (!candidate) select(key, "native_default");
+        if (!candidate) selectDefault(key);
         auto value = candidate.value_or(fallback);
         if constexpr (Report) resolve(key, value, fallback);
         return value;
@@ -376,6 +377,19 @@ class ConfigResolver {
     void select(const TentConfigKeys::Key<T, Report>& key,
                 const std::string& source) {
         if constexpr (Report) traces_[key.path].source = source;
+    }
+
+    // Call only when a failed typed read actually falls back. Missing and
+    // null inputs already have native_default as their source.
+    template <typename T, bool Report>
+    void selectDefault(const TentConfigKeys::Key<T, Report>& key) {
+        if constexpr (Report) {
+            auto& source = traces_[key.path].source;
+            if (source == "native_default") return;
+            LOG(WARNING) << "Invalid type for TENT setting " << key.path
+                         << " from " << source << ", using native_default";
+            source = "native_default";
+        }
     }
 
     template <typename T>

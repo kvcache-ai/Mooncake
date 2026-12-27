@@ -301,7 +301,7 @@ TransportConfig TransportConfig::fromConfig(const Config& config, bool hp_tcp,
             result.enabled[i] = hp_tcp;
         else {
             result.enabled[i] = resolver.tryGet(config, key);
-            if (!result.enabled[i]) resolver.select(key, "native_default");
+            if (!result.enabled[i]) resolver.selectDefault(key);
         }
         resolver.resolve(key, result.isEnabled(type));
     }
@@ -406,7 +406,8 @@ void restoreCallerSettings(Config& config, const Config& caller,
         assert(key.fallback);
         auto value = resolver.tryGet(caller, key);
         config.set(key.path, value.value_or(*key.fallback));
-        resolver.select(key, value ? "caller_config" : "native_default");
+        resolver.select(key, "caller_config");
+        if (!value) resolver.selectDefault(key);
     };
     restoreKey(keys.metadata_type);
     restoreKey(keys.metadata_servers);
