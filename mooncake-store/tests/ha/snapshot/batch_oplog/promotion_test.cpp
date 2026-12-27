@@ -249,7 +249,7 @@ TEST(BatchOpLogPromotionTest,
     ASSERT_TRUE(accessor.IsPublished());
     const auto& restored = accessor.Get();
     EXPECT_EQ(object.client_id, restored.client_id);
-    EXPECT_EQ(object.group_id, restored.group_id);
+    EXPECT_EQ(object.group_id, restored.group_id());
     EXPECT_EQ(object.data_type, restored.data_type);
     EXPECT_TRUE(restored.IsHardPinned());
     EXPECT_EQ(TenantId("tenant"), accessor.GetTenantId());
