@@ -444,6 +444,70 @@ TEST_F(XpuPlatformTest, SeparateAllocationsExportDistinctDmabufs) {
     EXPECT_TRUE(platform_->free(b, kSize).ok());
 }
 
+// Small foreign allocations (e.g. PyTorch XPU tensors) are pooled by the
+// compute runtime, so their dma-buf is the whole pool. With
+// zeIntelMemGetHandleForAddressRange each one exports at its own offset in
+// that dma-buf with a descriptor the caller closes; without it they stage.
+TEST_F(XpuPlatformTest, PooledForeignAllocationsExportTheirOwnRange) {
+    sycl::device gpu;
+    bool found = false;
+    for (const auto &d : sycl::device::get_devices()) {
+        if (d.is_gpu() && d.has(sycl::aspect::usm_device_allocations)) {
+            gpu = d;
+            found = true;
+            break;
+        }
+    }
+    if (!found) GTEST_SKIP() << "no SYCL GPU device available";
+    sycl::context ctx = gpu.get_platform().ext_oneapi_get_default_context();
+    const size_t kSize = 256 << 10;
+    std::vector<char *> allocs;
+    for (int i = 0; i < 4; ++i)
+        allocs.push_back(
+            static_cast<char *>(sycl::malloc_device(kSize, gpu, ctx)));
+    for (auto *a : allocs) ASSERT_NE(a, nullptr);
+
+    const size_t kInterior = 4096;
+    DmabufExport ea, eb;
+    Status s =
+        platform_->exportDmabuf(allocs[1] + kInterior, kSize - kInterior, ea);
+    if (!s.ok()) {
+        // Staging fallback: an error that keeps no descriptor.
+        EXPECT_TRUE(s.IsInternalError()) << s;
+        EXPECT_EQ(ea.fd, -1);
+        for (auto *a : allocs) sycl::free(a, ctx);
+        SKIP_UNLESS_REQUIRED("no pooled range export: " << s);
+    }
+    ASSERT_TRUE(platform_->exportDmabuf(allocs[2], kSize, eb).ok());
+    EXPECT_GE(ea.fd, 0);
+    EXPECT_GE(eb.fd, 0);
+    const off_t backing = lseek(ea.fd, 0, SEEK_END);
+    if (ea.close_fd) {
+        // Pooled: both lie in one backing dma-buf at their own offsets.
+        EXPECT_TRUE(eb.close_fd);
+        EXPECT_GT(backing, static_cast<off_t>(kSize));
+        if (lseek(eb.fd, 0, SEEK_END) == backing &&
+            eb.offset + kSize <= static_cast<uint64_t>(backing) &&
+            ea.offset + kSize - kInterior <= static_cast<uint64_t>(backing)) {
+            EXPECT_EQ(static_cast<int64_t>(eb.offset) -
+                          static_cast<int64_t>(ea.offset),
+                      static_cast<int64_t>(allocs[2] - allocs[1] - kInterior));
+        }
+    }
+
+    // Past the allocation fails without keeping a descriptor.
+    DmabufExport overrun;
+    s = platform_->exportDmabuf(allocs[1] + kInterior, kSize - kInterior + 1,
+                                overrun);
+    EXPECT_TRUE(s.IsInternalError()) << s;
+    EXPECT_EQ(overrun.fd, -1);
+
+    ea.close();
+    eb.close();
+    EXPECT_EQ(ea.fd, -1);
+    for (auto *a : allocs) sycl::free(a, ctx);
+}
+
 // Device-to-device copy through copy(): seed device A from the host, copy
 // A -> B on the device side, read B back and compare. Both allocations are
 // interior-offset by a chunk so the copy exercises interior-pointer

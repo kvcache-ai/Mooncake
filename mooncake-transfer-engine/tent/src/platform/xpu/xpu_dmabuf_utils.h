@@ -40,6 +40,19 @@ inline bool hasDedicatedDmabuf(uint64_t allocation_size, uint64_t backing_size,
            (explicitly_exported || backing_size == allocation_size);
 }
 
+// A pooled allocation exported with zeIntelMemGetHandleForAddressRange: the
+// address sits at `handle_offset` in a dma-buf of `handle_size` bytes and
+// `alloc_offset` bytes into an allocation of `alloc_size` bytes. Returns where
+// that allocation ends in the dma-buf, or 0 when it does not fit inside it.
+inline uint64_t pooledAllocationEnd(uint64_t handle_offset,
+                                    uint64_t handle_size, uint64_t alloc_offset,
+                                    uint64_t alloc_size) {
+    if (alloc_offset >= alloc_size || handle_offset >= handle_size) return 0;
+    const uint64_t rest = alloc_size - alloc_offset;
+    if (rest > handle_size - handle_offset) return 0;
+    return handle_offset + rest;
+}
+
 }  // namespace mooncake::tent::xpu_detail
 
 #endif  // TENT_SRC_PLATFORM_XPU_DMABUF_UTILS_H_

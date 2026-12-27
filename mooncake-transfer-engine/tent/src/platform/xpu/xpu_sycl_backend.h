@@ -125,6 +125,23 @@ class ZeLoader {
         return get_range_(ctx, ptr, base, size);
     }
 
+    // zeIntelMemGetHandleForAddressRange, a compute-runtime experimental
+    // extension: the dma-buf behind any device address, including a pooled
+    // allocation, and the address's offset in it. Null if unsupported.
+    using GetRangeHandle = ze_result_t (*)(ze_context_handle_t, void *,
+                                           const void *, size_t, uint32_t,
+                                           void *);
+    GetRangeHandle rangeHandle(ze_driver_handle_t driver) {
+        std::call_once(range_once_, [&] {
+            if (!get_ext_fn_ ||
+                get_ext_fn_(driver, "zeIntelMemGetHandleForAddressRange",
+                            reinterpret_cast<void **>(&range_handle_)) !=
+                    ZE_RESULT_SUCCESS)
+                range_handle_ = nullptr;
+        });
+        return range_handle_;
+    }
+
    private:
     ZeLoader() {
         handle_ = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -142,6 +159,8 @@ class ZeLoader {
             reinterpret_cast<OpenIpc>(dlsym(handle_, "zeMemOpenIpcHandle"));
         close_ipc_ =
             reinterpret_cast<CloseIpc>(dlsym(handle_, "zeMemCloseIpcHandle"));
+        get_ext_fn_ = reinterpret_cast<GetExtFn>(
+            dlsym(handle_, "zeDriverGetExtensionFunctionAddress"));
     }
     ~ZeLoader() = default;  // Keep the loader mapped for the process lifetime.
 
@@ -161,6 +180,7 @@ class ZeLoader {
                                     ze_ipc_mem_handle_t, ze_ipc_memory_flags_t,
                                     void **);
     using CloseIpc = ze_result_t (*)(ze_context_handle_t, const void *);
+    using GetExtFn = ze_result_t (*)(ze_driver_handle_t, const char *, void **);
 
     void *handle_ = nullptr;
     GetAllocProperties get_alloc_properties_ = nullptr;
@@ -170,6 +190,21 @@ class ZeLoader {
     GetIpc get_ipc_ = nullptr;
     OpenIpc open_ipc_ = nullptr;
     CloseIpc close_ipc_ = nullptr;
+    GetExtFn get_ext_fn_ = nullptr;
+    std::once_flag range_once_;
+    GetRangeHandle range_handle_ = nullptr;
+};
+
+constexpr uint32_t kZeIntelStructureTypeMemRangeLocationExpProperties =
+    0x00030039;
+constexpr uint32_t kZeRangeHandleDmaBufFd = 0;
+
+struct ZeRangeLocation {
+    uint32_t stype = kZeIntelStructureTypeMemRangeLocationExpProperties;
+    void *pNext = nullptr;
+    uint64_t offset = 0;
+    void *base = nullptr;
+    size_t size = 0;
 };
 
 class XpuSyclBackendTestPeer;
@@ -817,14 +852,18 @@ class XpuSyclBackend {
     // NEOReadDebugKeys=1 EnableDeviceUsmAllocationPool=0 helps foreign memory,
     // but padded foreign allocations still conservatively use host staging.
     //
-    // Returns kExportOk and fills fd/offset (and the allocation's size, so
-    // the caller can check that its range stays inside) on success. The fd is
-    // owned by the Level Zero runtime, which caches it per allocation and
-    // returns the same descriptor on every export; callers must not close it.
+    // Returns kExportOk and fills fd/offset (and the allocation's end in the
+    // dma-buf, so the caller can check that its range stays inside) on
+    // success. The fd is normally owned by the Level Zero runtime, which
+    // caches it per allocation; callers must not close it. A pooled
+    // allocation exported through zeIntelMemGetHandleForAddressRange gets a
+    // new fd that the caller must close, flagged by *owns_fd.
     // Any other result means callers fall back to host staging.
     int exportDmabuf(const void *addr, int *fd, uint64_t *offset,
-                     uint64_t *alloc_size) {
-        if (!fd || !offset || !alloc_size) return kExportUnavailable;
+                     uint64_t *alloc_size, bool *owns_fd) {
+        if (!fd || !offset || !alloc_size || !owns_fd)
+            return kExportUnavailable;
+        *owns_fd = false;
         std::optional<sycl::context> ctx;
         bool explicitly_exported = false;
         {
@@ -878,11 +917,49 @@ class XpuSyclBackend {
         if (dmabuf_size < 0) return kExportUnavailable;
         if (!xpu_detail::hasDedicatedDmabuf(size, dmabuf_size,
                                             explicitly_exported))
-            return kExportPooled;
+            return exportPooledRange(*ctx, ze_ctx, addr, base, size, fd, offset,
+                                     alloc_size, owns_fd);
         *fd = export_fd.fd;
         *offset = reinterpret_cast<uintptr_t>(addr) -
                   reinterpret_cast<uintptr_t>(base);
         *alloc_size = size;
+        return kExportOk;
+    }
+
+    // The pool's dma-buf covers other allocations too, so register only this
+    // one: zeIntelMemGetHandleForAddressRange reports where `addr` sits in it.
+    int exportPooledRange(const sycl::context &ctx, ze_context_handle_t ze_ctx,
+                          const void *addr, void *base, size_t size, int *fd,
+                          uint64_t *offset, uint64_t *alloc_end,
+                          bool *owns_fd) {
+        ze_driver_handle_t driver = nullptr;
+        try {
+            driver = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
+                ctx.get_platform());
+        } catch (const sycl::exception &) {
+            return kExportPooled;
+        }
+        auto get_handle = ZeLoader::instance().rangeHandle(driver);
+        if (!get_handle) return kExportPooled;
+        const uint64_t alloc_offset = reinterpret_cast<uintptr_t>(addr) -
+                                      reinterpret_cast<uintptr_t>(base);
+        int range_fd = -1;
+        ZeRangeLocation loc;
+        if (get_handle(ze_ctx, &range_fd, addr, size - alloc_offset,
+                       kZeRangeHandleDmaBufFd, &loc) != ZE_RESULT_SUCCESS ||
+            range_fd < 0)
+            return kExportPooled;
+        const uint64_t end = xpu_detail::pooledAllocationEnd(
+            loc.offset, loc.size, alloc_offset, size);
+        if (end == 0 || reinterpret_cast<uintptr_t>(loc.base) + loc.offset !=
+                            reinterpret_cast<uintptr_t>(addr)) {
+            ::close(range_fd);
+            return kExportPooled;
+        }
+        *fd = range_fd;
+        *offset = loc.offset;
+        *alloc_end = end;
+        *owns_fd = true;
         return kExportOk;
     }
 

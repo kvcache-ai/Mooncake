@@ -444,6 +444,9 @@ Extra backing bytes cannot safely be distinguished from a shared pool, even
 when they match a rounded page size, so padded foreign allocations also stage.
 `NEOReadDebugKeys=1 EnableDeviceUsmAllocationPool=0` disables pooling, but does
 not bypass this conservative size check.
+Compute runtimes that offer `zeIntelMemGetHandleForAddressRange` report where
+a pooled allocation sits in the pool's dma-buf, and TENT then registers just
+that allocation for direct RDMA instead of staging it.
 
 On the same node, registered XPU memory is also shared between processes with
 Level Zero IPC handles, so VRAM-to-VRAM transfers between two local engines
