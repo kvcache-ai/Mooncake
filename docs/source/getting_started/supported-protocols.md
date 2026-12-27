@@ -831,7 +831,6 @@ If a protocol fails to initialize:
 
 AWS EFA <../design/transfer-engine/transport/efa_transport>
 Ascend Direct <../design/transfer-engine/transport/ascend_direct_transport>
-Ascend <../design/transfer-engine/transport/ascend_transport>
 Heterogeneous Ascend <../design/transfer-engine/transport/heterogeneous_ascend>
 Kunpeng UB <../design/transfer-engine/transport/kunpeng_ub_transport>
 Sunrise Link <../design/transfer-engine/transport/sunrise_link_transport>
