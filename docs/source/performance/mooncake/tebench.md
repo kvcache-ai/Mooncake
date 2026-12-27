@@ -573,6 +573,45 @@ while throughput and latency metrics count only payload bytes.
   --start_batch_size=64 --max_batch_size=64 --addr_layout=skewed:8
 ```
 
+#### Batches spread over several registered buffers
+
+A real KV cache is registered as many buffers, while `tebench` registers one
+buffer per NUMA node or GPU, so per-request costs that grow with the number of
+registered buffers stay hidden. `--addr_buffers=N` registers each DRAM buffer
+as `N` equal pieces of `total_buffer_size / N` bytes on both sides and moves
+part of every batch into the next piece:
+
+* `--addr_buffer_split=run` (default): each address run goes to the next piece
+* `--addr_buffer_split=request`: each request goes to the next piece, so
+  neighbouring requests never share a buffer
+
+Pass the same `--addr_buffers` and `--total_buffer_size` to the target and the
+initiator. `--addr_buffer_split` must be `run` or `request` for any `N`.
+`N > 1` requires `--seg_type=DRAM`, one initiator thread
+(`--max_num_threads=1`), and a `--total_buffer_size` divisible by `N`. Each
+piece must hold one operation span, and `--check_consistency` checks the gap
+blocks inside each piece.
+
+`--addr_buffers` greater than 1 cannot be used together with the options below,
+and `tebench` rejects these combinations at startup:
+
+* `--xport_type=shm`, or Classic TE with `MC_FORCE_SHM`. A shared-memory
+  buffer can only be registered once from its start, not as pieces.
+* `--seg_type_mix`
+* `--target_offset`, `--target_range_size` or `--target_window_size`
+
+For the same reason, do not use it with a TENT configuration that moves DRAM
+over SHM. `tebench` cannot detect that case.
+
+```bash
+# 64 pieces per buffer, every request of a 4 KiB x 64 batch in its own piece
+./tebench --backend=tent --total_buffer_size=268435456 --addr_buffers=64
+./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+  --total_buffer_size=268435456 --addr_buffers=64 --addr_buffer_split=request \
+  --start_block_size=4096 --max_block_size=4096 \
+  --start_batch_size=64 --max_batch_size=64 --addr_layout=uniform:64
+```
+
 #### Multi-node orchestration
 
 `benchmark/scripts/run_tebench_multinode.sh` launches targets and initiators

@@ -94,14 +94,14 @@ int processBatchSizes(
     std::vector<AddressLayout> layouts(1);
     if (workload_classes.empty()) {
         address_stride_bytes = sweepSpanBytes();
-        LOG_ASSERT(buildAddressLayout(XferBenchConfig::addr_layout, block_size,
-                                      batch_size, &layouts[0], nullptr));
+        LOG_ASSERT(buildAddressLayoutFromFlags(block_size, batch_size,
+                                               &layouts[0], nullptr));
     } else {
         layouts.resize(workload_classes.size());
         for (size_t i = 0; i < workload_classes.size(); ++i) {
-            LOG_ASSERT(buildAddressLayout(
-                XferBenchConfig::addr_layout, workload_classes[i].block_size,
-                workload_classes[i].batch_size, &layouts[i], nullptr));
+            LOG_ASSERT(buildAddressLayoutFromFlags(
+                workload_classes[i].block_size, workload_classes[i].batch_size,
+                &layouts[i], nullptr));
             address_stride_bytes =
                 std::max<size_t>(address_stride_bytes, layouts[i].span_bytes);
         }
@@ -370,9 +370,9 @@ int processBatchSizes(
 int runColdInitiator(BenchRunner& runner, const OpMode& op_mode) {
     AddressLayout layout;
     std::string error;
-    if (!buildAddressLayout(
-            XferBenchConfig::addr_layout, XferBenchConfig::start_block_size,
-            XferBenchConfig::start_batch_size, &layout, &error)) {
+    if (!buildAddressLayoutFromFlags(XferBenchConfig::start_block_size,
+                                     XferBenchConfig::start_batch_size, &layout,
+                                     &error)) {
         LOG(ERROR) << error;
         return -1;
     }

@@ -118,6 +118,124 @@ TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
     XferBenchConfig::check_consistency = saved_check;
 }
 
+constexpr uint64_t kPiece = uint64_t{1} << 20;
+
+AddressLayout spread(const std::string& spec, const std::string& split,
+                     uint64_t buffers = 2) {
+    AddressLayout layout = build(spec);
+    std::string error;
+    EXPECT_TRUE(
+        spreadOverBuffers(buffers, split, kPiece, kBlock, &layout, &error))
+        << spec << ": " << error;
+    return layout;
+}
+
+TEST(BenchConfigTest, RunsSpreadOverBuffers) {
+    const auto plain = build("uniform:4");
+    const auto layout = spread("uniform:4", "run");
+    for (uint64_t i = 0; i < 64; ++i) {
+        EXPECT_EQ(layout.offsets[i], plain.offsets[i] + (i / 16) % 2 * kPiece)
+            << i;
+    }
+    EXPECT_EQ(layout.run_lengths, plain.run_lengths);
+    EXPECT_EQ(layout.span_bytes, plain.span_bytes);
+    EXPECT_EQ(layout.piece_bytes, kPiece);
+}
+
+TEST(BenchConfigTest, RequestsSpreadOverBuffers) {
+    const auto layout = spread("", "request");
+    ASSERT_TRUE(layout.isDiscrete());
+    for (uint64_t i = 0; i < 64; ++i)
+        EXPECT_EQ(layout.offsets[i], i * kBlock + i % 2 * kPiece) << i;
+    EXPECT_EQ(layout.run_lengths, std::vector<uint64_t>(64, 1));
+    EXPECT_EQ(layout.span_bytes, 64 * kBlock);
+}
+
+TEST(BenchConfigTest, OneBufferKeepsTheLayout) {
+    const auto layout = spread("uniform:4", "request", 1);
+    const auto plain = build("uniform:4");
+    EXPECT_EQ(layout.offsets, plain.offsets);
+    EXPECT_EQ(layout.run_lengths, plain.run_lengths);
+    EXPECT_EQ(layout.piece_bytes, 0u);
+}
+
+TEST(BenchConfigTest, RejectsSpreadThatDoesNotFit) {
+    AddressLayout layout = build("uniform:4");
+    std::string error;
+    EXPECT_FALSE(spreadOverBuffers(2, "run", layout.span_bytes - 1, kBlock,
+                                   &layout, &error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(BenchConfigTest, GapsStayInsideEachPiece) {
+    const auto layout = spread("uniform:4", "run");
+    std::vector<uint8_t> buf(2 * kPiece, 0);
+    const auto base = reinterpret_cast<uint64_t>(buf.data());
+    fillOrVerifyLayoutGaps(base, kBlock, layout, 0x5A, false);
+    std::vector<uint8_t> expected(buf.size(), 0);
+    for (uint64_t piece = 0; piece < 2; ++piece) {
+        const uint64_t begin = piece * kPiece + (16 + 17 * piece) * kBlock;
+        std::fill(expected.begin() + begin,
+                  expected.begin() + begin + 18 * kBlock, 0x5A);
+    }
+    EXPECT_EQ(buf, expected);
+    fillOrVerifyLayoutGaps(base, kBlock, layout, 0x5A, true);
+}
+
+class AddrBuffersConfigTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        XferBenchConfig::loadFromFlags();
+        XferBenchConfig::max_block_size = kBlock;
+        XferBenchConfig::addr_buffers = 4;
+        XferBenchConfig::target_seg_name = "127.0.0.1:1";
+    }
+    void TearDown() override { XferBenchConfig::loadFromFlags(); }
+
+    static std::string rejection() {
+        BenchConfig config;
+        std::string error;
+        if (validateConfig(&config, &error)) return "";
+        return error.empty() ? "rejected without a message" : error;
+    }
+};
+
+TEST_F(AddrBuffersConfigTest, AcceptsPiecesOverRdma) {
+    EXPECT_EQ(rejection(), "");
+    XferBenchConfig::target_seg_name.clear();
+    EXPECT_EQ(rejection(), "");
+}
+
+TEST_F(AddrBuffersConfigTest, RejectsShmOnBothSides) {
+    XferBenchConfig::xport_type = "shm";
+    EXPECT_NE(rejection().find("--xport_type=shm"), std::string::npos);
+    XferBenchConfig::target_seg_name.clear();
+    EXPECT_NE(rejection().find("--xport_type=shm"), std::string::npos);
+    XferBenchConfig::addr_buffers = 1;
+    EXPECT_EQ(rejection(), "");
+}
+
+TEST_F(AddrBuffersConfigTest, RejectsTargetWindow) {
+    XferBenchConfig::target_access = "random";
+    XferBenchConfig::target_window_size = 1 << 20;
+    EXPECT_NE(rejection().find("--target_window_size"), std::string::npos);
+    XferBenchConfig::addr_buffers = 1;
+    EXPECT_EQ(rejection(), "");
+}
+
+TEST_F(AddrBuffersConfigTest, RejectsUnknownSplitForAnyBufferCount) {
+    XferBenchConfig::addr_buffer_split = "foo";
+    for (uint64_t buffers : {uint64_t{1}, uint64_t{4}}) {
+        XferBenchConfig::addr_buffers = buffers;
+        for (const char* target : {"127.0.0.1:1", ""}) {
+            XferBenchConfig::target_seg_name = target;
+            EXPECT_NE(rejection().find("--addr_buffer_split"),
+                      std::string::npos)
+                << "addr_buffers=" << buffers << " target='" << target << "'";
+        }
+    }
+}
+
 TEST(BenchConfigTest, ColdPathChecksOnlyInitiatorFlags) {
     XferBenchConfig::loadFromFlags();
     XferBenchConfig::cold_path = true;

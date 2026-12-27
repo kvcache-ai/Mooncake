@@ -78,6 +78,7 @@ struct XferBenchConfig {
     // --local_numa_id. Returns false and sets `error` when nothing qualifies.
     static bool resolveDramNumaNodes(std::vector<int>& nodes,
                                      std::string& error);
+    static uint64_t addrBufferBytes();
 
     static std::string seg_name;
     static std::string seg_type;
@@ -103,6 +104,8 @@ struct XferBenchConfig {
     static std::string target_access;
     static size_t target_window_size;
     static std::string addr_layout;
+    static uint64_t addr_buffers;
+    static std::string addr_buffer_split;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
