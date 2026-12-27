@@ -4141,6 +4141,17 @@ TEST_F(RdmaAddressRefreshEventTest, AddressEventForAnotherPortIsIgnored) {
     EXPECT_EQ(fake_port.query_gid_calls, 0);
 }
 
+TEST_F(RdmaAddressRefreshEventTest, CqErrDoesNotResumePausedContext) {
+    fire(IBV_EVENT_PORT_ERR);
+    ASSERT_EQ(context_->status(), RdmaContext::DEVICE_PAUSED);
+    ASSERT_FALSE(selector_->isDeviceAvailable(kDev));
+
+    fire(IBV_EVENT_CQ_ERR);
+
+    EXPECT_EQ(context_->status(), RdmaContext::DEVICE_PAUSED);
+    EXPECT_FALSE(selector_->isDeviceAvailable(kDev));
+}
+
 TEST_F(RdmaAddressRefreshEventTest,
        NonPausableContextSkipsAddressAndMetadataRefresh) {
     ibv_gid old_gid{};
