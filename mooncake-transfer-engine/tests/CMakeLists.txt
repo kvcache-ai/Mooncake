@@ -480,6 +480,15 @@ if(USE_CUDA
       "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
       -- $<TARGET_FILE_DIR:intranode_nvlink_fake_cuda>
       $<TARGET_FILE:intranode_nvlink_local_registration_test>)
+
+  add_executable(
+    nvlink_allocator_test ${WORKSPACE}/nvlink_allocator_test.cpp
+                          ${WORKSPACE}/../nvlink-allocator/nvlink_allocator.cpp)
+  target_compile_options(nvlink_allocator_test PRIVATE -UNDEBUG)
+  target_link_libraries(
+    nvlink_allocator_test PRIVATE intranode_nvlink_fake_cuda CUDA::cudart
+                                  ${CMAKE_DL_LIBS})
+  add_test(NAME nvlink_allocator_test COMMAND nvlink_allocator_test)
 endif()
 
 if(USE_MNNVL)
