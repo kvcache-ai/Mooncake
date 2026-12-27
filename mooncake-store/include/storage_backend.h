@@ -1572,7 +1572,16 @@ class BucketStorageBackend : public StorageBackendInterface {
         test_direct_write_efaults_.store(count, std::memory_order_relaxed);
     }
 
+    // Test-only hooks for read-aware write admission. Install before starting
+    // concurrent I/O and clear only after all outstanding operations complete.
+    void SetDiskIoHooksForTest(std::function<void(int)> on_read,
+                               std::function<void(int)> on_write);
+    uint32_t GetWaitingWritersForTest(int disk_index) const;
+
    private:
+    struct DiskIoControl;
+    DiskIoControl* GetDiskIoControl(int disk_index) const;
+
     void NotifyDiskError(int err, const char* op) const {
         if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
     }
@@ -1606,6 +1615,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     // BuildAlignedDirectBucket copies every value instead of writing from
     // the caller's buffers.
     std::atomic<bool> aligned_direct_copy_values_{false};
+    std::function<void(int)> test_disk_read_hook_;
+    std::function<void(int)> test_disk_write_hook_;
+    // Per-storage-root read/write admission state, populated only when
+    // max_concurrent_writes_per_disk_under_read > 0.
+    std::vector<std::unique_ptr<DiskIoControl>> disk_io_controls_;
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 

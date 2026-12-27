@@ -11246,4 +11246,419 @@ TEST_F(StorageBackendTest,
     }
 }
 
+namespace {
+
+struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool open = false;
+
+    void Open() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            open = true;
+        }
+        cv.notify_all();
+    }
+
+    bool Wait(std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_for(lk, timeout, [&] { return open; });
+    }
+
+    void WaitChecked(const char* label) {
+        EXPECT_TRUE(Wait(std::chrono::seconds(10))) << "Timed out: " << label;
+    }
+};
+
+struct ScopeExit {
+    std::function<void()> fn;
+    ~ScopeExit() {
+        if (fn) fn();
+    }
+};
+
+BucketStorageBackend MakeReadAwareBackend(const std::string& storage_path,
+                                          uint32_t max_writes_under_read) {
+    FileStorageConfig cfg;
+    cfg.storage_filepath = storage_path;
+    cfg.total_keys_limit = 10000;
+    cfg.total_size_limit = 64LL * 1024 * 1024;
+    cfg.use_uring = false;
+    BucketBackendConfig bcfg;
+    bcfg.bucket_size_limit = 64 * 1024;
+    bcfg.bucket_keys_limit = 1;
+    bcfg.max_total_size = 32LL * 1024 * 1024;
+    bcfg.max_concurrent_writes_per_disk_under_read = max_writes_under_read;
+    return BucketStorageBackend(cfg, bcfg);
+}
+
+auto AsyncOffload(BucketStorageBackend& backend, std::string key,
+                  char fill = 'a') {
+    return std::async(std::launch::async,
+                      [&backend, key = std::move(key), fill] {
+                          return OffloadOneKey(backend, key, 4096, fill);
+                      });
+}
+
+auto AsyncLoad(BucketStorageBackend& backend, std::string key) {
+    return std::async(std::launch::async, [&backend, key = std::move(key)] {
+        std::string buf(4096, '\0');
+        std::unordered_map<std::string, Slice> load{
+            {key, Slice{buf.data(), buf.size()}}};
+        return backend.BatchLoad(load);
+    });
+}
+
+bool WaitForWaitingWriters(
+    const BucketStorageBackend& backend, int disk_index, uint32_t expected,
+    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (backend.GetWaitingWritersForTest(disk_index) < expected) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+}  // namespace
+
+TEST_F(StorageBackendTest, ReadAwareWriteLimitsCapAndAllowsInflightDrain) {
+    auto run_case = [&](const char* subdir, uint32_t cap,
+                        bool start_read_first) {
+        SCOPED_TRACE(subdir);
+        const std::string dir = (fs::path(data_path) / subdir).string();
+        fs::create_directories(dir);
+        auto backend = MakeReadAwareBackend(dir, cap);
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(OffloadOneKey(backend, "seed", 4096, 's'));
+
+        ScopeExit cleanup{[&] {
+            backend.SetDiskIoHooksForTest(nullptr, nullptr);
+            backend.RemoveAll();
+        }};
+        Gate read_in, release_read, w1_in, w2_in, w3_in, rel_w1, rel_w2;
+        std::atomic<int> active{0}, max_active{0}, seq{0};
+        backend.SetDiskIoHooksForTest(
+            [&](int) {
+                read_in.Open();
+                release_read.WaitChecked("release_read");
+            },
+            [&](int) {
+                const int cur = ++active;
+                int prev = max_active.load();
+                while (cur > prev &&
+                       !max_active.compare_exchange_weak(prev, cur)) {
+                }
+                const int id = seq++;
+                if (id == 0) {
+                    w1_in.Open();
+                    rel_w1.WaitChecked("rel_w1");
+                } else if (id == 1) {
+                    w2_in.Open();
+                    rel_w2.WaitChecked("rel_w2");
+                } else {
+                    w3_in.Open();
+                }
+                --active;
+            });
+
+        std::future<tl::expected<void, ErrorCode>> reader;
+        std::future<tl::expected<int64_t, ErrorCode>> w1, w2, w3;
+        ScopeExit unblock{[&] {
+            rel_w1.Open();
+            rel_w2.Open();
+            release_read.Open();
+        }};
+
+        if (start_read_first) {
+            reader = AsyncLoad(backend, "seed");
+            ASSERT_TRUE(read_in.Wait());
+        }
+        w1 = AsyncOffload(backend, "k1", '1');
+        ASSERT_TRUE(w1_in.Wait());
+        w2 = AsyncOffload(backend, "k2", '2');
+        ASSERT_TRUE(w2_in.Wait());
+        EXPECT_EQ(max_active.load(), 2);
+        if (!start_read_first) {
+            reader = AsyncLoad(backend, "seed");
+            ASSERT_TRUE(read_in.Wait());
+        }
+
+        w3 = AsyncOffload(backend, "k3", '3');
+        ASSERT_TRUE(WaitForWaitingWriters(backend, 0, 1));
+        EXPECT_FALSE(w3_in.Wait(std::chrono::milliseconds(50)));
+
+        rel_w1.Open();
+        EXPECT_TRUE(w1.get().has_value());
+        if (cap == 2) {
+            // 2 -> 1 drops below cap=2, admitting w3 while w2 and read run.
+            ASSERT_TRUE(w3_in.Wait());
+            EXPECT_EQ(max_active.load(), 2);
+            rel_w2.Open();
+        } else {
+            // 2 -> 1 still meets cap=1; w3 waits until w2 also exits (1 -> 0).
+            EXPECT_FALSE(w3_in.Wait(std::chrono::milliseconds(50)));
+            EXPECT_EQ(backend.GetWaitingWritersForTest(0), 1u);
+            rel_w2.Open();
+            EXPECT_TRUE(w2.get().has_value());
+            ASSERT_TRUE(w3_in.Wait());
+        }
+        EXPECT_TRUE(w3.get().has_value());
+        if (w2.valid()) {
+            EXPECT_TRUE(w2.get().has_value());
+        }
+        release_read.Open();
+        EXPECT_TRUE(reader.get().has_value());
+    };
+
+    // cap=2 bounds writes during active read; cap=1 lets pre-existing writes
+    // finish while blocking new admission until writers < cap.
+    run_case("cap2", /*cap=*/2, /*start_read_first=*/true);
+    run_case("inflight_cap1", /*cap=*/1, /*start_read_first=*/false);
+}
+
+TEST_F(StorageBackendTest, ReadAwareWriteBypassesWhenNoReadOrDisabled) {
+    auto verify_overlap = [&](const char* subdir, uint32_t cap,
+                              bool hold_read) {
+        SCOPED_TRACE(subdir);
+        const std::string dir = (fs::path(data_path) / subdir).string();
+        fs::create_directories(dir);
+        auto backend = MakeReadAwareBackend(dir, cap);
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(OffloadOneKey(backend, "seed", 4096, 's'));
+
+        ScopeExit cleanup{[&] {
+            backend.SetDiskIoHooksForTest(nullptr, nullptr);
+            backend.RemoveAll();
+        }};
+        Gate read_in, release_read;
+        std::mutex mu;
+        std::condition_variable cv;
+        int arrived = 0;
+        std::atomic<int> saw_both{0};
+        backend.SetDiskIoHooksForTest(
+            [&](int) {
+                read_in.Open();
+                release_read.WaitChecked("release_read");
+            },
+            [&](int) {
+                std::unique_lock<std::mutex> lk(mu);
+                if (++arrived == 2) {
+                    cv.notify_all();
+                    ++saw_both;
+                } else if (cv.wait_for(lk, std::chrono::seconds(2),
+                                       [&] { return arrived == 2; })) {
+                    ++saw_both;
+                }
+            });
+
+        std::future<tl::expected<void, ErrorCode>> reader;
+        std::future<tl::expected<int64_t, ErrorCode>> w1, w2;
+        ScopeExit unblock{[&] { release_read.Open(); }};
+        if (hold_read) {
+            reader = AsyncLoad(backend, "seed");
+            ASSERT_TRUE(read_in.Wait());
+        }
+        w1 = AsyncOffload(backend, "k1", 'a');
+        w2 = AsyncOffload(backend, "k2", 'b');
+        EXPECT_TRUE(w1.get().has_value());
+        EXPECT_TRUE(w2.get().has_value());
+        EXPECT_EQ(saw_both.load(), 2);
+        if (hold_read) {
+            release_read.Open();
+            EXPECT_TRUE(reader.get().has_value());
+        }
+    };
+
+    verify_overlap("no_read", /*cap=*/1, /*hold_read=*/false);
+    verify_overlap("cap_zero", /*cap=*/0, /*hold_read=*/true);
+}
+
+TEST_F(StorageBackendTest, ReadAwareWriteReleasesWritersAfterLastReader) {
+    auto backend = MakeReadAwareBackend(data_path, /*max_writes_under_read=*/1);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "seed", 4096, 's'));
+
+    ScopeExit cleanup{[&] {
+        backend.SetDiskIoHooksForTest(nullptr, nullptr);
+        backend.RemoveAll();
+    }};
+    Gate r1_in, r2_in, rel_r1, rel_r2, w1_in, w2_in, w3_in, rel_w1, rel_w23;
+    std::atomic<int> read_seq{0}, write_seq{0};
+    backend.SetDiskIoHooksForTest(
+        [&](int) {
+            if (read_seq++ == 0) {
+                r1_in.Open();
+                rel_r1.WaitChecked("rel_r1");
+            } else {
+                r2_in.Open();
+                rel_r2.WaitChecked("rel_r2");
+            }
+        },
+        [&](int) {
+            const int id = write_seq++;
+            if (id == 0) {
+                w1_in.Open();
+                rel_w1.WaitChecked("rel_w1");
+            } else if (id == 1) {
+                w2_in.Open();
+                rel_w23.WaitChecked("rel_w23");
+            } else {
+                w3_in.Open();
+                rel_w23.WaitChecked("rel_w23");
+            }
+        });
+
+    auto r1 = AsyncLoad(backend, "seed");
+    std::future<tl::expected<void, ErrorCode>> r2;
+    std::future<tl::expected<int64_t, ErrorCode>> w1, w2, w3;
+    ScopeExit unblock{[&] {
+        rel_r1.Open();
+        rel_r2.Open();
+        rel_w1.Open();
+        rel_w23.Open();
+    }};
+
+    ASSERT_TRUE(r1_in.Wait());
+    r2 = AsyncLoad(backend, "seed");
+    ASSERT_TRUE(r2_in.Wait());
+    w1 = AsyncOffload(backend, "k1", '1');
+    ASSERT_TRUE(w1_in.Wait());
+    w2 = AsyncOffload(backend, "k2", '2');
+    w3 = AsyncOffload(backend, "k3", '3');
+    ASSERT_TRUE(WaitForWaitingWriters(backend, 0, 2));
+
+    rel_r1.Open();
+    EXPECT_TRUE(r1.get().has_value());
+    EXPECT_EQ(backend.GetWaitingWritersForTest(0), 2u);
+
+    // Only the last reader lifts the cap; notify_all() must wake both waiting
+    // writers even while w1 and the other woken writer are still in flight.
+    rel_r2.Open();
+    EXPECT_TRUE(r2.get().has_value());
+    ASSERT_TRUE(w2_in.Wait());
+    ASSERT_TRUE(w3_in.Wait());
+
+    rel_w1.Open();
+    rel_w23.Open();
+    EXPECT_TRUE(w1.get().has_value());
+    EXPECT_TRUE(w2.get().has_value());
+    EXPECT_TRUE(w3.get().has_value());
+}
+
+TEST_F(StorageBackendTest, ReadAwareWriteReleasesPermitOnWriteFailure) {
+    auto backend = MakeReadAwareBackend(data_path, /*max_writes_under_read=*/1);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "seed", 4096, 's'));
+
+    ScopeExit cleanup{[&] {
+        backend.SetDiskIoHooksForTest(nullptr, nullptr);
+        backend.SetDatasyncFailureForTest(false);
+        backend.RemoveAll();
+    }};
+    Gate read_in, release_read, w1_in, w2_in, rel_w1;
+    std::atomic<int> write_seq{0};
+    backend.SetDiskIoHooksForTest(
+        [&](int) {
+            read_in.Open();
+            release_read.WaitChecked("release_read");
+        },
+        [&](int) {
+            if (write_seq++ == 0) {
+                w1_in.Open();
+                rel_w1.WaitChecked("rel_w1");
+            } else {
+                backend.SetDatasyncFailureForTest(false);
+                w2_in.Open();
+            }
+        });
+
+    auto reader = AsyncLoad(backend, "seed");
+    std::future<tl::expected<int64_t, ErrorCode>> w1, w2;
+    ScopeExit unblock{[&] {
+        rel_w1.Open();
+        release_read.Open();
+    }};
+
+    ASSERT_TRUE(read_in.Wait());
+    backend.SetDatasyncFailureForTest(true);
+    w1 = AsyncOffload(backend, "fail", '1');
+    ASSERT_TRUE(w1_in.Wait());
+    w2 = AsyncOffload(backend, "ok", '2');
+    ASSERT_TRUE(WaitForWaitingWriters(backend, 0, 1));
+
+    rel_w1.Open();
+    auto r1 = w1.get();
+    ASSERT_FALSE(r1.has_value());
+    EXPECT_EQ(r1.error(), ErrorCode::FILE_WRITE_FAIL);
+
+    ASSERT_TRUE(w2_in.Wait());
+    EXPECT_TRUE(w2.get().has_value());
+    release_read.Open();
+    EXPECT_TRUE(reader.get().has_value());
+    EXPECT_TRUE(backend.IsExist("ok").value());
+}
+
+TEST_F(StorageBackendTest, ReadAwareWriteIsolatesDistinctStorageRoots) {
+    const std::string d0 = (fs::path(data_path) / "d0").string();
+    const std::string d1 = (fs::path(data_path) / "d1").string();
+    fs::create_directories(d0);
+    fs::create_directories(d1);
+
+    auto backend = MakeReadAwareBackend(d0 + "," + d1, 1);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "k0", 4096, 'a'));
+    ASSERT_TRUE(OffloadOneKey(backend, "k1", 4096, 'b'));
+    ASSERT_EQ(CountMetaFiles(d0), 1);
+    ASSERT_EQ(CountMetaFiles(d1), 1);
+
+    ScopeExit cleanup{[&] {
+        backend.SetDiskIoHooksForTest(nullptr, nullptr);
+        backend.RemoveAll();
+    }};
+    Gate read_in, release_read, d0_w1_in, rel_d0_w1;
+    std::atomic<int> d0_writes{0};
+    backend.SetDiskIoHooksForTest(
+        [&](int disk_index) {
+            if (disk_index == 0) {
+                read_in.Open();
+                release_read.WaitChecked("release_read");
+            }
+        },
+        [&](int disk_index) {
+            if (disk_index == 0 && d0_writes++ == 0) {
+                d0_w1_in.Open();
+                rel_d0_w1.WaitChecked("rel_d0_w1");
+            }
+        });
+
+    auto reader = AsyncLoad(backend, "k0");
+    std::future<tl::expected<int64_t, ErrorCode>> d0_w1, d0_w2;
+    ScopeExit unblock{[&] {
+        rel_d0_w1.Open();
+        release_read.Open();
+    }};
+
+    ASSERT_TRUE(read_in.Wait());
+    // Round-robin: k2 -> d0 (holds gate), k3 -> d1, k4 -> d0 (blocks),
+    // k5 -> d1 (completes while d0 still has an active read and waiting
+    // writer).
+    d0_w1 = AsyncOffload(backend, "k2", 'c');
+    ASSERT_TRUE(d0_w1_in.Wait());
+    ASSERT_TRUE(OffloadOneKey(backend, "k3", 4096, 'd'));
+    d0_w2 = AsyncOffload(backend, "k4", 'e');
+    ASSERT_TRUE(WaitForWaitingWriters(backend, 0, 1));
+    EXPECT_TRUE(OffloadOneKey(backend, "k5", 4096, 'f').has_value());
+    EXPECT_EQ(CountMetaFiles(d1), 3);
+    EXPECT_EQ(backend.GetWaitingWritersForTest(0), 1u);
+
+    rel_d0_w1.Open();
+    release_read.Open();
+    EXPECT_TRUE(d0_w1.get().has_value());
+    EXPECT_TRUE(d0_w2.get().has_value());
+    EXPECT_TRUE(reader.get().has_value());
+    EXPECT_EQ(CountMetaFiles(d0), 3);
+}
+
 }  // namespace mooncake::test

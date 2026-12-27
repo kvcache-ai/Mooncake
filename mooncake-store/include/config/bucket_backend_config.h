@@ -86,6 +86,13 @@ struct BucketBackendConfig {
     // Set by MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned.
     bool aligned_direct_write = false;
 
+    // Maximum new concurrent WriteBucket operations admitted per configured
+    // storage root while reads are active on that root. Writes already in
+    // flight finish normally; waiting writers resume once the last active read
+    // exits. 0 disables the limit (default); any positive uint32_t sets the
+    // cap. Set by MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ.
+    uint32_t max_concurrent_writes_per_disk_under_read = 0;
+
     bool Validate() const;
 
     /**

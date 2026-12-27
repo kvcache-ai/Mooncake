@@ -49,6 +49,8 @@ struct BucketBackendEnvironment {
         "MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES"};
     ScopedEnvVar disk_scan_cache_ms{
         "MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS"};
+    ScopedEnvVar max_writes_under_read{
+        "MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ"};
     ScopedEnvVar eviction_policy{"MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY"};
     ScopedEnvVar legacy_eviction_policy{"MOONCAKE_BUCKET_EVICTION_POLICY"};
     ScopedEnvVar flush_partial_buckets{
@@ -69,6 +71,7 @@ TEST_F(BucketBackendConfigTest, UsesExistingDefaultsWhenEnvironmentIsUnset) {
     EXPECT_EQ(config.max_total_size, 0);
     EXPECT_EQ(config.max_physical_bytes, 0);
     EXPECT_EQ(config.disk_scan_cache_ms, 500);
+    EXPECT_EQ(config.max_concurrent_writes_per_disk_under_read, 0u);
     EXPECT_EQ(config.eviction_policy, BucketEvictionPolicy::LRU);
     EXPECT_EQ(BucketBackendConfig{}.eviction_policy, config.eviction_policy);
     EXPECT_FALSE(config.flush_partial_buckets);
@@ -269,6 +272,29 @@ TEST_F(BucketBackendConfigTest, EachConstructionReadsCurrentEnvironment) {
     env.keys_limit.Unset();
     EXPECT_EQ(BucketBackendConfig::FromEnvironment().value().bucket_keys_limit,
               500);
+}
+
+TEST_F(BucketBackendConfigTest, ReadsMaxConcurrentWritesUnderRead) {
+    env.max_writes_under_read.Set("2");
+    EXPECT_EQ(BucketBackendConfig::FromEnvironment()
+                  .value()
+                  .max_concurrent_writes_per_disk_under_read,
+              2u);
+
+    env.max_writes_under_read.Set("0");
+    EXPECT_EQ(BucketBackendConfig::FromEnvironment()
+                  .value()
+                  .max_concurrent_writes_per_disk_under_read,
+              0u);
+
+    env.max_writes_under_read.Set("-1");
+    ::testing::internal::CaptureStderr();
+    const auto config = BucketBackendConfig::FromEnvironment().value();
+    const std::string logs = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(config.max_concurrent_writes_per_disk_under_read, 0u);
+    EXPECT_NE(
+        logs.find("MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ"),
+        std::string::npos);
 }
 
 }  // namespace

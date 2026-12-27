@@ -72,6 +72,10 @@ BucketBackendConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS,
                         config.disk_scan_cache_ms);
 
+    config.max_concurrent_writes_per_disk_under_read = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ,
+        config.max_concurrent_writes_per_disk_under_read);
+
     // Per-disk quota list, positionally aligned with the storage path comma
     // list. Skipping an empty or unparsable entry would shift every later disk
     // onto its neighbour's quota, and falling back to the scalar quota would

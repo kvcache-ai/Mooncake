@@ -297,6 +297,7 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | `lru` | Eviction policy: `lru` (default) / `fifo` / `none` |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES` | `0` (disabled) | Best-effort eviction threshold on **real on-disk** bytes (`du`-equivalent) under each configured offload root (`0` disables). Leave headroom below hard volume limits such as Kubernetes `emptyDir.sizeLimit` — see [Eviction](#eviction) below. |
 | `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` | `500` | How long the directory-scan result is cached before re-scanning, to bound the cost of the physical-usage check. `<= 0` scans on every check. |
+| `MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ` | `0` (disabled) | Limits new concurrent `WriteBucket` operations per configured storage root while reads are active on that root (`0` disables; any positive integer sets the cap). Writes already in flight finish normally. Lower values can improve read P99 at the cost of write latency and throughput. |
 | `MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS` | `10` | Interval between passes that reclaim buckets of objects the master removed; `0` disables reclaim. See {ref}`Reclaim of removed objects <ssd-offload-reclaim>` |
 | `MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS` | `120` | Target time for the passes to check every stored key against the master once. A lap takes longer when passes hit their time limit. |
 
