@@ -70,10 +70,25 @@ class TEBenchRunner : public BenchRunner {
                              uint64_t deadline_ns, IntentType intent_type,
                              const uint64_t* block_offsets = nullptr);
 
+    std::optional<PendingTransfer> startTransfer(
+        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+        uint64_t block_size, uint64_t batch_size, OpCode opcode,
+        uint64_t deadline_ns, IntentType intent_type,
+        const uint64_t* block_offsets = nullptr) override;
+
+    double finishTransfer(PendingTransfer& pending) override;
+
    private:
     int allocateBuffers();
 
     int freeBuffers();
+
+    std::vector<TransferRequest> buildRequests(
+        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+        uint64_t block_size, OpCode opcode, const uint64_t* block_offsets,
+        size_t begin, size_t end);
+
+    void releaseUnfinishedBatch(BatchID batch_id);
 
     // Polls batch_id until it is terminal. A stop does not end the wait
     // early: the transports may still be writing into the local buffers.

@@ -17,7 +17,10 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <map>
+#include <set>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -47,8 +50,18 @@ class FakeRunner : public BenchRunner {
         return running() ? 1.0 : -1.0;
     }
 
+    std::optional<PendingTransfer> startTransfer(uint64_t, uint64_t, uint64_t,
+                                                 uint64_t, uint64_t, OpCode,
+                                                 uint64_t, IntentType,
+                                                 const uint64_t*) override {
+        return std::nullopt;
+    }
+
+    double finishTransfer(PendingTransfer&) override { return -1.0; }
+
     void failTransfer() { noteTransferFailed(); }
     bool isRunning() const { return running(); }
+    bool drainExpired(uint64_t now_ns) { return stopDrainExpired(now_ns); }
 
     // The slot helpers are protected; expose them for the layout tests.
     static std::optional<uint64_t> slot(uint64_t base, uint64_t length,
@@ -222,6 +235,85 @@ TEST(BenchRunnerTest, SweepExitStatusNeedsOneSuccessfulPoint) {
     EXPECT_EQ(sweepExitStatus(false, false), EXIT_FAILURE);
     EXPECT_EQ(sweepExitStatus(true, true), EXIT_FAILURE);
     EXPECT_EQ(sweepExitStatus(true, false), EXIT_FAILURE);
+}
+
+PendingTransfer transferWithId(uint64_t batch_id) {
+    PendingTransfer transfer;
+    transfer.batch_id = batch_id;
+    return transfer;
+}
+
+TEST(BenchRunnerTest, EveryWaitAfterAStopSharesOneDrainDeadline) {
+    FakeRunner runner;
+    const uint64_t stopped_ns = 1000;
+    EXPECT_FALSE(runner.drainExpired(stopped_ns));
+    EXPECT_FALSE(runner.drainExpired(stopped_ns + kStopDrainTimeoutNs));
+    EXPECT_TRUE(runner.drainExpired(stopped_ns + kStopDrainTimeoutNs + 1));
+    EXPECT_TRUE(runner.drainExpired(stopped_ns + 2 * kStopDrainTimeoutNs));
+    EXPECT_FALSE(runner.drainExpired(stopped_ns - 1));
+}
+
+TEST(InflightWindowTest, FillsToDepthAndReleasesOldestFirst) {
+    InflightWindow window(3);
+    EXPECT_TRUE(window.empty());
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(window.full());
+        window.push(transferWithId(i));
+    }
+    EXPECT_TRUE(window.full());
+    auto oldest = window.pop();
+    EXPECT_EQ(oldest.transfer.batch_id, 0u);
+    EXPECT_EQ(oldest.slot, 0u);
+    EXPECT_FALSE(window.full());
+    window.push(transferWithId(3));
+    std::vector<uint64_t> batches;
+    std::vector<size_t> slots;
+    while (!window.empty()) {
+        auto entry = window.pop();
+        batches.push_back(entry.transfer.batch_id);
+        slots.push_back(entry.slot);
+    }
+    EXPECT_EQ(batches, (std::vector<uint64_t>{1, 2, 3}));
+    EXPECT_EQ(slots, (std::vector<size_t>{1, 2, 0}));
+}
+
+TEST(InflightWindowTest, DepthOneAlternatesWriteAndReadPhases) {
+    InflightWindow window(1);
+    std::vector<bool> phases;
+    for (int i = 0; i < 4; ++i) {
+        phases.push_back(window.nextInWritePhase());
+        window.push(transferWithId(i));
+        window.pop();
+    }
+    EXPECT_EQ(phases, (std::vector<bool>{true, false, true, false}));
+}
+
+TEST(InflightWindowTest, SlotIsFreeAndReadFollowsItsWrite) {
+    for (size_t depth : {1u, 2u, 4u, 7u, 32u}) {
+        InflightWindow window(depth);
+        std::map<size_t, bool> last_done_was_write;
+        std::set<size_t> in_flight;
+        for (uint64_t op = 0; op < 10 * depth + 3; ++op) {
+            if (window.full()) {
+                auto done = window.pop();
+                last_done_was_write[done.slot] = done.write_phase;
+                in_flight.erase(done.slot);
+            }
+            const size_t slot = window.nextSlot();
+            const bool write = window.nextInWritePhase();
+            EXPECT_EQ(in_flight.count(slot), 0u) << "depth " << depth;
+            auto last = last_done_was_write.find(slot);
+            if (write) {
+                EXPECT_TRUE(last == last_done_was_write.end() || !last->second)
+                    << "depth " << depth << " op " << op;
+            } else {
+                ASSERT_NE(last, last_done_was_write.end());
+                EXPECT_TRUE(last->second) << "depth " << depth << " op " << op;
+            }
+            window.push(transferWithId(op));
+            in_flight.insert(slot);
+        }
+    }
 }
 
 }  // namespace

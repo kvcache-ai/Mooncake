@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -38,6 +39,53 @@ enum class IntentType : int;
 inline int sweepExitStatus(bool interrupted, bool ran_any) {
     return interrupted || !ran_any ? EXIT_FAILURE : EXIT_SUCCESS;
 }
+
+struct PendingTransfer {
+    uint64_t batch_id = 0;
+    uint64_t block_size = 0;
+    uint64_t batch_size = 0;
+    XferBenchTimer timer;
+    uint64_t submit_ns = 0;
+};
+
+class InflightWindow {
+   public:
+    struct Entry {
+        size_t slot;
+        bool write_phase;
+        PendingTransfer transfer;
+    };
+
+    explicit InflightWindow(size_t depth) : depth_(depth) {
+        LOG_ASSERT(depth > 0);
+    }
+
+    bool full() const { return entries_.size() >= depth_; }
+    bool empty() const { return entries_.empty(); }
+    size_t nextSlot() const { return issued_ % depth_; }
+    bool nextInWritePhase() const { return (issued_ / depth_) % 2 == 0; }
+
+    void push(PendingTransfer transfer) {
+        entries_.push_back(
+            {nextSlot(), nextInWritePhase(), std::move(transfer)});
+        ++issued_;
+    }
+
+    Entry pop() {
+        Entry entry = std::move(entries_.front());
+        entries_.pop_front();
+        return entry;
+    }
+
+   private:
+    size_t depth_;
+    uint64_t issued_ = 0;
+    std::deque<Entry> entries_;
+};
+
+// How long a stopped run keeps waiting for batches already handed to the
+// transports before abandoning them. A second SIGINT still exits immediately.
+inline constexpr uint64_t kStopDrainTimeoutNs = 5ull * 1000 * 1000 * 1000;
 
 // Backend-independent parts of a benchmark runner: the initiator worker pool,
 // stop/abort state, and the thread-to-target layout. Backends open targets,
@@ -97,6 +145,13 @@ class BenchRunner {
         uint64_t deadline_ns, IntentType intent_type,
         const uint64_t* block_offsets = nullptr) = 0;
 
+    virtual std::optional<PendingTransfer> startTransfer(
+        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+        uint64_t block_size, uint64_t batch_size, OpCode opcode,
+        uint64_t deadline_ns, IntentType intent_type,
+        const uint64_t* block_offsets = nullptr) = 0;
+    virtual double finishTransfer(PendingTransfer& pending) = 0;
+
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;
 
@@ -112,6 +167,14 @@ class BenchRunner {
     // running() == false and return; runInitiatorTasks() then fails.
     void noteTransferFailed() noexcept {
         aborted_.store(true, std::memory_order_relaxed);
+    }
+
+    bool stopDrainExpired(uint64_t now_ns) noexcept {
+        uint64_t stopped_ns = 0;
+        if (stop_seen_ns_.compare_exchange_strong(stopped_ns, now_ns)) {
+            return false;
+        }
+        return now_ns > stopped_ns && now_ns - stopped_ns > kStopDrainTimeoutNs;
     }
 
     void startWorkers(int num_threads);
@@ -147,6 +210,7 @@ class BenchRunner {
     bool shutdown_ = false;
     bool task_failed_ = false;
     std::atomic<bool> aborted_{false};
+    std::atomic<uint64_t> stop_seen_ns_{0};
 };
 
 }  // namespace tent
