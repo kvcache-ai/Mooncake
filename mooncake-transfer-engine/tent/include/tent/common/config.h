@@ -20,11 +20,16 @@
 #include <tent/common/types.h>
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mooncake {
@@ -36,9 +41,9 @@ class Config {
 
    public:
     template <typename T>
-    T get(const std::string& key_path, const T& default_value) const {
+    std::optional<T> tryGet(const std::string& key_path) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (key_path.empty()) return default_value;
+        if (key_path.empty()) return std::nullopt;
         // Try nested path lookup by splitting on kDelimiter
         const json* node = &config_data_;
         std::string::size_type start = 0;
@@ -69,7 +74,12 @@ class Config {
             } catch (...) {
             }
         }
-        return default_value;
+        return std::nullopt;
+    }
+
+    template <typename T>
+    T get(const std::string& key_path, const T& default_value) const {
+        return tryGet<T>(key_path).value_or(default_value);
     }
 
     std::string get(const std::string& key, const char* def) const {
@@ -179,6 +189,7 @@ class Config {
     std::vector<std::string> paths() const;
 
    private:
+    friend class ConfigResolver;
     json config_data_;
     mutable std::mutex mutex_;
 };
@@ -194,13 +205,229 @@ struct MnnvlConfig {
 
 Status parseMnnvlConfig(const Config& config, MnnvlConfig& options);
 
+// A missing variable is cached too. Only used during construction.
+class ConfigEnvironment {
+   public:
+    const char* get(const char* name);
+
+   private:
+    std::map<std::string, std::optional<std::string>> values_;
+};
+
+// Immutable declarations shared by all engines. Constructing a key also
+// registers its path for document normalization and source tracking.
+class TentConfigKeys {
+   public:
+    struct Field {
+        std::string path;
+        bool reported;
+        std::string alias_path;
+    };
+
+   private:
+    std::vector<Field> fields_;
+    TentConfigKeys();
+    TentConfigKeys(const TentConfigKeys&) = delete;
+
+   public:
+    template <typename T, bool Report = false>
+    struct Key {
+        const std::string path;
+        // Module-owned and dynamic defaults are supplied at resolution.
+        const std::optional<T> fallback;
+
+        Key(TentConfigKeys& owner, std::string name,
+            std::optional<T> value = std::nullopt, std::string alias_path = {})
+            : path(std::move(name)), fallback(std::move(value)) {
+            owner.fields_.push_back({path, Report, std::move(alias_path)});
+        }
+    };
+    template <typename T>
+    using ReportedKey = Key<T, true>;
+
+    static const TentConfigKeys& all();
+    const auto& fields() const { return fields_; }
+    const ReportedKey<bool>& transportEnable(TransportType type) const {
+        assert(type > UNSPEC && type < kNumTransportTypes);
+        return transport_enables_[type - 1];
+    }
+
+    ReportedKey<std::string> metadata_type{*this, "metadata_type", "p2p"};
+    Key<std::string> metadata_servers{*this, "metadata_servers", ""};
+    ReportedKey<std::string> local_segment_name{*this, "local_segment_name",
+                                                ""};
+    ReportedKey<std::string> log_level{*this, "log_level", "info"};
+    ReportedKey<std::string> rpc_server_hostname{*this, "rpc_server_hostname",
+                                                 ""};
+    ReportedKey<uint16_t> rpc_server_port{*this, "rpc_server_port", 0};
+    ReportedKey<size_t> rpc_server_threads{*this, "rpc_server_threads"};
+
+    ReportedKey<bool> merge_requests{*this, "merge_requests", true};
+    ReportedKey<size_t> submit_segment_size{*this, "submit_segment_size", 1024};
+    ReportedKey<bool> enable_runtime_queue{*this, "enable_runtime_queue",
+                                           false};
+    ReportedKey<bool> enable_progress_worker{*this, "enable_progress_worker",
+                                             false};
+    ReportedKey<int> max_failover_attempts{*this, "max_failover_attempts"};
+    ReportedKey<bool> enable_auto_failover_on_poll{
+        *this, "enable_auto_failover_on_poll"};
+    ReportedKey<size_t> batch_submit_threads{*this, "batch_submit/threads"};
+    ReportedKey<size_t> batch_submit_min_descriptors{
+        *this, "batch_submit/min_descriptors"};
+
+    ReportedKey<std::vector<std::string>> rdma_whitelist{
+        *this, "topology/rdma_whitelist", std::vector<std::string>{}};
+    ReportedKey<std::vector<std::string>> rdma_blacklist{
+        *this, "topology/rdma_blacklist", std::vector<std::string>{}};
+    Key<bool> rdma_enable_notifications{
+        *this, "transports/rdma/endpoint/enable_notifications", true};
+    ReportedKey<bool> force_tcp{*this, "transports/force_tcp", false};
+    ReportedKey<bool> force_fabric{*this, "transports/force_fabric", false};
+
+    ReportedKey<bool> metrics_enabled{*this, "metrics/enabled"};
+    ReportedKey<std::string> metrics_http_host{*this, "metrics/http_host"};
+    ReportedKey<uint16_t> metrics_http_port{*this, "metrics/http_port"};
+    ReportedKey<uint16_t> metrics_http_server_threads{
+        *this, "metrics/http_server_threads"};
+    ReportedKey<uint32_t> metrics_report_interval{
+        *this, "metrics/report_interval_seconds"};
+
+   private:
+    std::vector<ReportedKey<bool>> transport_enables_;
+};
+
+// One resolver per engine construction. Only the frozen report survives it.
+class ConfigResolver {
+   public:
+    Status prepare(Config& config);
+    ConfigEnvironment env;
+
+    // Preserve presence for optional fields. The consumer calls resolve()
+    // after choosing its default or validating a raw JSON value.
+    template <typename View, typename T, bool Report>
+    std::optional<T> tryGet(const View& config,
+                            const TentConfigKeys::Key<T, Report>& key) {
+        auto value = config.template tryGet<T>(key.path);
+        if (!value) select(key, "native_default");
+        return value;
+    }
+
+    template <typename View, typename T, bool Report>
+    json raw(const View& config,
+             const TentConfigKeys::Key<T, Report>& key) const {
+        return config.template get<json>(key.path, nullptr);
+    }
+
+    template <typename View, typename T, bool Report>
+    T get(const View& config, const TentConfigKeys::Key<T, Report>& key,
+          const T& fallback) {
+        auto value = tryGet(config, key).value_or(fallback);
+        if constexpr (Report) resolve(key, value, fallback);
+        return value;
+    }
+
+    template <typename View, typename T, bool Report>
+    T get(const View& config, const TentConfigKeys::Key<T, Report>& key) {
+        assert(key.fallback);
+        return get(config, key, *key.fallback);
+    }
+
+    // Observe each external input once. Restores and derived writes only
+    // change the selection, never the list of inputs.
+    template <typename T>
+    void observe(const TentConfigKeys::ReportedKey<T>& key,
+                 const std::string& source, const json& value) {
+        traces_[key.path].observe(source, value);
+    }
+
+    template <typename T, bool Report>
+    void select(const TentConfigKeys::Key<T, Report>& key,
+                const std::string& source) {
+        if constexpr (Report) traces_[key.path].source = source;
+    }
+
+    template <typename T>
+    void resolve(const TentConfigKeys::ReportedKey<T>& key, const T& value,
+                 const T& fallback) {
+        auto& field = traces_[key.path];
+        field.fallback = fallback;
+        field.resolved = value;
+    }
+
+    template <typename T>
+    void resolve(const TentConfigKeys::ReportedKey<T>& key, const T& value) {
+        assert(key.fallback);
+        resolve(key, value, *key.fallback);
+    }
+
+    template <typename T>
+    bool configured(const TentConfigKeys::ReportedKey<T>& key) const {
+        return configuredPath(key.path);
+    }
+
+    // Only the component applying a setting can attest to its effective value.
+    template <typename T>
+    void record(const TentConfigKeys::ReportedKey<T>& key,
+                const json& effective, const char* reason = nullptr,
+                json devices = {}) {
+        recordResult(key.path, effective, reason, std::move(devices));
+    }
+    std::string freezeReport() const;
+
+   private:
+    struct Trace {
+        json inputs = json::array();
+        std::string source = "native_default";
+        json fallback;
+        json resolved;
+        void observe(const std::string& name, const json& value) {
+            inputs.push_back({{"source", name}, {"value", value}});
+        }
+    };
+    bool configuredPath(const std::string& path) const;
+    void recordResult(const std::string& path, const json& effective,
+                      const char* reason, json devices);
+    void add(const std::string& key, const std::string& source,
+             const json& resolved, const json& effective,
+             const char* reason = nullptr, json history = {},
+             json devices = {});
+
+    std::map<std::string, Trace> traces_;
+    json settings_ = json::object();
+};
+
+struct TransportConfig {
+    enum class ForceMode { None, Tcp, Fabric };
+    ForceMode force_mode = ForceMode::None;
+    std::array<std::optional<bool>, kSupportedTransportTypes> enabled{};
+    bool enable_mnnvl = false;
+
+    static void applyForce(Config& config, const Config& caller,
+                           ConfigResolver& resolver);
+    static TransportConfig fromConfig(const Config& config, bool hp_tcp,
+                                      bool enable_mnnvl,
+                                      ConfigResolver& resolver);
+    static bool defaultEnabled(TransportType type);
+    bool isEnabled(TransportType type) const {
+        return enabled[type].value_or(defaultEnabled(type));
+    }
+};
+
 struct ConfigHelper {
+    static Status loadDocument(Config& config, const char* setting);
+    static Status applyEnvironment(Config& config, ConfigResolver& resolver);
     Status loadFromEnv(Config& config);
 
     static void forceTcp(Config& config);
     static void forceFabric(Config& config, const std::string& provider);
 
-    // Common parsing utilities for environment variable values
+    // Use tryParse* when the caller needs to distinguish an explicit value
+    // from a fallback, even when they compare equal.
+    static std::optional<bool> tryParseBool(const std::string& str);
+    static std::optional<int> tryParseInt(const std::string& str);
+    static std::optional<uint16_t> tryParsePort(const std::string& str);
+
+    // These helpers log a warning and return the supplied default on failure.
     static bool parseBool(const std::string& str, bool default_value = false);
     static int parseInt(const std::string& str, int default_value = 0);
     static uint16_t parsePort(const std::string& str,

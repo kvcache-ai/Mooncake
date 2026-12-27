@@ -509,7 +509,7 @@ no arguments still renders help.
 | `--request-timeout-ms` | `MC_STORE_RS_REQUEST_TIMEOUT_MS` | `65000` | dispatcher and routed operation timeout |
 | `--startup-timeout-ms` | `MC_STORE_RS_STARTUP_TIMEOUT_MS` | adaptive | compatibility-managed registration timeout override |
 | `--heartbeat-timeout-ms` | `MC_STORE_RS_HEARTBEAT_TIMEOUT_MS` | `15000` | heartbeat publish timeout |
-| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | transfer no-progress timeout |
+| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | With classic RDMA auto GID, a value of `10000` allows `30000` ms without progress until the first successful remote read or write to each peer runtime. A mixed batch uses the longer window if any peer is new. Other values and the overall request deadline remain unchanged. |
 | `--metrics-addr` | `MC_STORE_RS_METRICS_ADDR` | disabled | in-process metrics bind address |
 | `--client-server-address` | `MC_STORE_RS_CLIENT_SERVER_ADDRESS` | disabled | dummy compatibility gRPC server address |
 | `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | use reserved HugeTLB pages for local memory. The standalone client accepts `0`, `false`, `no`, or `off` to disable HugeTLB |

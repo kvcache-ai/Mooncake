@@ -77,3 +77,14 @@ def test_bounds_work_before_expanding_irregular_cells():
         ObjectGeometry(
             (1_000_001,), 1, (2_000_002,), (ByteSlice((0,), (1_000_001,), 0, (2,)),)
         )
+
+
+def test_signed_inner_stride_restarts_at_each_outer_row():
+    shape = (2, 3, 2)
+    src = ObjectGeometry(shape, 1, (12,), (ByteSlice((0, 0, 0), shape, 4, (6, -2, 1)),))
+    dst = ObjectGeometry(shape, 1, (12,), (ByteSlice((0, 0, 0), shape, 6, (-6, 2, 1)),))
+    assert plan_byte_ranges(src, dst, max_ranges=6) == tuple(
+        (0, i, 0, 10 - i, 2) for i in range(0, 12, 2)
+    )
+    with pytest.raises(ValueError, match="expansion limit"):
+        plan_byte_ranges(src, dst, max_ranges=5)

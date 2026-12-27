@@ -375,7 +375,7 @@ impl StoreClient {
                         value.len() as u64,
                     )?,
                 };
-                remote_requests.push((handle, target_offset, info));
+                remote_requests.push((handle, target_offset, info, &target.storage_runtime));
                 absolute_offsets[index] = target_offset;
             }
 
@@ -400,7 +400,7 @@ impl StoreClient {
                     let prepared_source = self.prepare_put_source(value, registered_source)?;
                     let source = prepared_source.as_slice();
                     let mut requests = Vec::new();
-                    for (handle, target_offset, info) in &remote_requests {
+                    for (handle, target_offset, info, _) in &remote_requests {
                         requests.extend(Self::target_buffer_transfer_requests(
                             Opcode::Write,
                             *handle,
@@ -411,6 +411,8 @@ impl StoreClient {
                             transport.max_registration_bytes(),
                         )?);
                     }
+                    let peers = remote_requests.iter().map(|target| target.3);
+                    let stall = self.peer_stall_timeout(transport, peers.clone());
                     let chunk_size = self.remote_write_chunk_limit(value.len(), requests.len());
                     for chunk in requests.chunks(chunk_size) {
                         let batch_id = transport.allocate_batch(chunk.len())?;
@@ -440,7 +442,7 @@ impl StoreClient {
                         let wait_result = wait_for_batch_completion_detailed(
                             transport,
                             batch_id,
-                            self.transfer_stall_timeout,
+                            stall,
                             request_deadline.instant(),
                         );
                         let free_result = transport.free_batch(batch_id);
@@ -452,7 +454,7 @@ impl StoreClient {
                                 batch_id,
                                 chunk.len(),
                                 chunk.len() * value.len(),
-                                self.transfer_stall_timeout.as_millis(),
+                                stall.as_millis(),
                                 request_timeout_ms,
                                 error.marks_runtime_suspect(),
                                 Self::describe_write_targets(targets),
@@ -461,6 +463,10 @@ impl StoreClient {
                             return Err(store_error);
                         }
                         free_result?;
+                    }
+                    // Earlier chunks may not include every replica.
+                    if stall != self.transfer_stall_timeout {
+                        self.state.lock().confirm_transfers(peers);
                     }
                     Ok(())
                 })();
@@ -1552,11 +1558,13 @@ impl StoreClient {
                         .instant()
                         .saturating_duration_since(Instant::now())
                         .as_millis();
-                    let wait_result = wait_for_batch_completion_detailed(
+                    let wait_result = self.wait_for_peer_batch(
                         transport,
                         batch_id,
-                        self.transfer_stall_timeout,
-                        request_deadline.instant(),
+                        selected.iter().flat_map(|&i| {
+                            remote_writes[i].requests.iter().map(|target| &target.owner)
+                        }),
+                        request_deadline,
                     );
                     let free_result = transport.free_batch(batch_id);
                     if let Err(error) = wait_result {
