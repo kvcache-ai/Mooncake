@@ -4,15 +4,60 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
+#include <future>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/network.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
+#include "transfer_engine_impl.h"
 
 namespace mooncake {
+class TransferEngineImplTestPeer {
+   public:
+    static void AddTransport(TransferEngine& engine,
+                             std::shared_ptr<Transport> transport) {
+        engine.impl_->multi_transports_->transport_map_.emplace(
+            "blocking", std::move(transport));
+    }
+};
+
 namespace {
+using namespace std::chrono_literals;
+
+// A transport whose first memory registration waits until `release` is set.
+class BlockingTransport : public Transport {
+   public:
+    std::promise<void> entered, release;
+
+    Status submitTransfer(BatchID,
+                          const std::vector<TransferRequest>&) override {
+        return Status::OK();
+    }
+    Status getTransferStatus(BatchID, size_t, TransferStatus&) override {
+        return Status::OK();
+    }
+
+   private:
+    const char* getName() const override { return "blocking"; }
+    int registerLocalMemory(void*, size_t, const std::string&, bool,
+                            bool) override {
+        entered.set_value();
+        release.get_future().wait();
+        return 0;
+    }
+    int unregisterLocalMemory(void*, bool) override { return 0; }
+    int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
+                                 const std::string&) override {
+        return 0;
+    }
+    int unregisterLocalMemoryBatch(const std::vector<void*>&) override {
+        return 0;
+    }
+};
 
 class LocalShmConflictTest : public ::testing::Test {
    protected:
@@ -132,6 +177,32 @@ TEST_F(LocalShmConflictTest, AdditionalNonLocalBufferIsAllowed) {
     EXPECT_EQ(Buffers().size(), 2);
     EXPECT_TRUE(client_->unmap_shm_internal(id_));
     EXPECT_TRUE(Buffers().empty());
+}
+
+TEST_F(LocalShmConflictTest, RegistrationDoesNotBlockOtherClients) {
+    ASSERT_TRUE(
+        client_->map_shm_internal(NewFd(), kFirstAddress, kSize, true, id_));
+    auto transport = std::make_shared<BlockingTransport>();
+    TransferEngineImplTestPeer::AddTransport(*engine_, transport);
+
+    const UUID other{12345, 67891};
+    auto registration = std::async(std::launch::async, [&] {
+        return client_->map_shm_internal(NewFd(), kSecondAddress, kSize, false,
+                                         other);
+    });
+    EXPECT_EQ(transport->entered.get_future().wait_for(5s),
+              std::future_status::ready);
+    // Takes dummy_client_mutex_ shared, as the transfers of a client do.
+    auto first_client = std::async(std::launch::async, [&] {
+        return client_->is_shm_mapped_internal(kFirstAddress, id_);
+    });
+    EXPECT_EQ(first_client.wait_for(5s), std::future_status::ready);
+
+    transport->release.set_value();
+    EXPECT_TRUE(*first_client.get());
+    EXPECT_TRUE(registration.get());
+    EXPECT_TRUE(*client_->is_shm_mapped_internal(kSecondAddress, other));
+    EXPECT_TRUE(client_->unmap_shm_internal(other));
 }
 
 }  // namespace

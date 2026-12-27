@@ -1369,6 +1369,9 @@ class RealClient : public PyClient {
     };
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
+    // Serializes map_shm_internal_with_device(), which holds
+    // dummy_client_mutex_ shared while it maps and registers the memory.
+    std::mutex shm_registration_mutex_;
 
     mutable std::shared_mutex registered_buffer_mutex_;
     // Reserve each address while TE and NoF registration run without the lock.
