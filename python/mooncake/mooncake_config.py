@@ -280,6 +280,11 @@ class MooncakeConfig:
 
         for field_name in ("global_segment_size", "local_buffer_size"):
             value = getattr(self, field_name)
+            # bool subclasses int, so False would otherwise act as the zero-size sentinel.
+            if isinstance(value, bool):
+                raise ValueError(
+                    f"Invalid {field_name}: {value}. Expected a byte size."
+                )
             if value < 0:
                 raise ValueError(
                     f"Invalid {field_name}: {value}. Size must be non-negative."
