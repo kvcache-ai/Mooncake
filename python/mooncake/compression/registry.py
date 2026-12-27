@@ -147,7 +147,6 @@ def _load_deflate(**config: Any) -> Any:
     )
 
 
-
 def _load_kvserve(**config: Any) -> Any:
     from .providers.kvserve import create_kvserve_provider
 
