@@ -81,7 +81,8 @@ jobs:
       run: |
         python -m pip install --disable-pip-version-check \
           ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
-          clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
+          clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0 \
+          fastapi httpx
         python3.10 -m pip install --disable-pip-version-check \
           numpy pytest msgpack requests hypothesis==6.141.0
       shell: bash
@@ -136,6 +137,12 @@ jobs:
       id: release_gate_tests
       continue-on-error: true
       run: python -m pytest -q mooncake-wheel/tests/test_testpypi_wheel_gate.py
+      shell: bash
+
+    - name: Run vLLM v1 proxy server tests
+      id: proxy_server_tests
+      continue-on-error: true
+      run: python -m pytest -q mooncake-wheel/tests/test_vllm_v1_proxy_server.py
       shell: bash
 
     - name: Test CI service and smoke scripts
@@ -205,6 +212,7 @@ jobs:
         PYTHON_CHECKS_OUTCOME: ${{ steps.python_checks.outcome }}
         RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
         RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
+        PROXY_SERVER_TESTS_OUTCOME: ${{ steps.proxy_server_tests.outcome }}
         CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
         WORKFLOW_CONTROL_TESTS_OUTCOME: ${{ steps.workflow_control_tests.outcome }}
         SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
@@ -226,6 +234,7 @@ jobs:
         check_outcome "Check changed Python files" "${PYTHON_CHECKS_OUTCOME}"
         check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
         check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
+        check_outcome "Run vLLM v1 proxy server tests" "${PROXY_SERVER_TESTS_OUTCOME}"
         check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
         check_outcome "Test workflow control script" "${WORKFLOW_CONTROL_TESTS_OUTCOME}"
         check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
