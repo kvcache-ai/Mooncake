@@ -261,3 +261,137 @@ fn offload_waves_retry_all_claims_after_prepare_lookup_failure() {
         3
     );
 }
+
+struct LostColdCasReply {
+    inner: Arc<dyn RouteDirectory>,
+    batch_error: bool,
+}
+
+impl RouteDirectory for LostColdCasReply {
+    fn get_object_route(
+        &self,
+        observer: &ClientLease,
+        key: &ObjectKey,
+    ) -> mooncake_store_core::Result<Option<ObjectRoute>> {
+        self.inner.get_object_route(observer, key)
+    }
+
+    fn compare_and_swap_object_route(
+        &self,
+        observer: &ClientLease,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+        let cas = self
+            .inner
+            .compare_and_swap_object_route(observer, key, expected, next)?;
+        assert!(cas.applied);
+        Err(StoreError::Transport("lost cold CAS reply".into()).into_route_cas_unknown())
+    }
+
+    fn compare_and_swap_object_routes(
+        &self,
+        observer: &ClientLease,
+        requests: &[RouteCasRequest],
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
+    {
+        let results = requests
+            .iter()
+            .map(|r| {
+                self.compare_and_swap_object_route(observer, &r.key, r.expected, r.next.as_ref())
+            })
+            .collect::<Vec<_>>();
+        if self.batch_error {
+            Err(StoreError::Transport("lost cold batch reply".into()).into_route_cas_unknown())
+        } else {
+            Ok(results)
+        }
+    }
+
+    fn metadata(&self) -> &dyn MetadataBackend {
+        self.inner.metadata()
+    }
+}
+
+#[test]
+fn route_cas_unknown_retains_cold_payload_and_owner_restore_allocation() {
+    let _guard = enable_cold_tier_for_test();
+    for batch_error in [false, true] {
+        let name = format!("cold-unknown-{batch_error}");
+        let device = format!("{name}-0");
+        let client = wave_client(&name, 1, 1, false, false);
+        let route = wave_route(&client, "lost-reply", &device);
+        let backend = client
+            .storage_owner
+            .cold_tier_devices
+            .backend_for(route.cold_backing.as_ref().unwrap())
+            .unwrap();
+        let mut owner = test_storage_owner_state_with_route_directory(
+            &client,
+            Arc::new(LostColdCasReply {
+                inner: client.route_directory.clone(),
+                batch_error,
+            }),
+            ColdTierOffloadPriorityConfig::default(),
+        );
+        let devices = &mut Arc::get_mut(&mut owner).unwrap().cold_tier_devices;
+        devices.devices = client.storage_owner.cold_tier_devices.devices.clone();
+        *devices.resolver.lock() = ColdTierBackendResolver::from_handles(
+            device.clone(),
+            BTreeMap::from([(device.clone(), backend.clone())]),
+        );
+
+        let result = cold_tier::materialize_pending_offload_routes_bounded(&owner, &[route]);
+        assert!(
+            matches!(result, Err(StoreError::RouteCasUnknown(_))),
+            "{result:?}"
+        );
+        let mut cold = client.query_route("lost-reply").unwrap().unwrap();
+        let backing = cold.cold_backing.as_ref().unwrap();
+        assert_eq!(
+            backing.state,
+            mooncake_store_core::ColdBackingState::Materialized
+        );
+        assert_eq!(backend.get_object(backing).unwrap(), Some(vec![17; 32]));
+        let usage = client
+            .metadata
+            .get_cold_tier_device(&device)
+            .unwrap()
+            .unwrap();
+        assert_eq!((usage.used_bytes, usage.reserved_bytes), (0, 32));
+        assert!(owner.pending_offloads.is_empty());
+
+        let version = cold.version;
+        cold.version = version.next();
+        cold.replicas.clear();
+        assert!(
+            client
+                .route_ops()
+                .compare_and_swap_route(&cold.key, Some(version), Some(&cold))
+                .unwrap()
+                .applied
+        );
+        if batch_error {
+            let (_, ctx) =
+                cold_tier::execute_owner_cold_restore_ssd_phase_staging(&owner, &cold.key).unwrap();
+            cold_tier::execute_owner_cold_restore_promote_phase(&owner, &owner.allocator, ctx);
+        } else {
+            assert!(matches!(
+                cold_tier::promote_owned_materialized_route_by_key(&owner, &cold.key),
+                Err(StoreError::RouteCasUnknown(_))
+            ));
+        }
+        let restored = client.query_route("lost-reply").unwrap().unwrap();
+        let replica = &restored.replicas[0];
+        let span = AllocationSpan {
+            segment_name: replica.segment_name.clone(),
+            offset_bytes: replica.segment_offset,
+            length_bytes: replica.length,
+        };
+        assert_eq!(
+            owner.allocator.lock().allocation_id(&span),
+            replica.allocation_id
+        );
+    }
+}

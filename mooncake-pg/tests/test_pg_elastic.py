@@ -832,6 +832,139 @@ def _graph_failure_worker(
     ctx.record_result({"role": "survivor"})
 
 
+_ALLTOALL_GRAPH_WIDTHS = (1, 3, 17, 63, 257)
+
+
+def _alltoall_payload(rank: int, peer: int, width: int, device: str) -> torch.Tensor:
+    offsets = torch.arange(width, device=device)
+    return ((rank * 16 + peer + 1) + (offsets % 11)).to(torch.uint8)
+
+
+def _make_alltoall_buffers(device: str, world_size: int, rank: int):
+    inputs = [
+        torch.stack([_alltoall_payload(rank, p, w, device) for p in range(world_size)])
+        for w in _ALLTOALL_GRAPH_WIDTHS
+    ]
+    outputs = [
+        torch.full((world_size, w), 0x5A, dtype=torch.uint8, device=device)
+        for w in _ALLTOALL_GRAPH_WIDTHS
+    ]
+    return inputs, outputs
+
+
+def _capture_alltoall_graph(device: str, world_size: int, rank: int):
+    inputs, outputs = _make_alltoall_buffers(device, world_size, rank)
+    works = []
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for inp, out in zip(inputs, outputs):
+            work = dist.all_to_all(
+                list(out.unbind(0)), list(inp.unbind(0)), async_op=True
+            )
+            work.wait()
+            works.append(work)
+    return graph, inputs, outputs, works
+
+
+def _verify_alltoall_outputs(outputs, rank: int, active_peers, label: str) -> None:
+    for width, out in zip(_ALLTOALL_GRAPH_WIDTHS, outputs):
+        out_cpu = out.cpu()
+        for peer in active_peers:
+            expected = _alltoall_payload(peer, rank, width, "cpu")
+            assert torch.equal(out_cpu[peer], expected), f"{label} {width=} {peer=}"
+
+
+def _alltoall_graph_membership_worker(
+    ctx: MooncakePGWorkerContext,
+    all_ranks: mp.Barrier,
+) -> None:
+    """Verify AllToAll CUDA Graph replay across deactivation and recovery."""
+    device = ctx.init_group(
+        auto_deactivate_on_failure=False, auto_sync_on_failure=False
+    )
+    backend = ctx.get_backend()
+    ws = ctx.world_size
+
+    # Warm up an even number of chunks so taskCount parity matches post-view resets.
+    warm_in = torch.zeros((ws, 1), dtype=torch.uint8, device=device)
+    warm_out = torch.zeros((ws, 1), dtype=torch.uint8, device=device)
+    for _ in range(2):
+        dist.all_to_all(list(warm_out.unbind(0)), list(warm_in.unbind(0)))
+
+    # 1. Capture while all ranks are active; replay before and after deactivation.
+    g_active, in_active, out_active, works_active = _capture_alltoall_graph(
+        device, ws, ctx.rank
+    )
+    g_active.replay()
+    torch.cuda.synchronize(device)
+    _verify_alltoall_outputs(out_active, ctx.rank, range(ws), "all_active")
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank != BROKEN_RANK:
+        resp = pg.deactivate_ranks(backend, [BROKEN_RANK])
+        assert resp.status == pg.ProposalStatus.Applied, resp.reject_reason
+    deactivated_mask = [0 if r == BROKEN_RANK else 1 for r in range(ws)]
+    wait_until(
+        lambda: pg.get_active_ranks(backend).cpu().tolist() == deactivated_mask,
+        timeout_s=30.0,
+        description="waiting for deactivated view",
+    )
+
+    g_inactive, in_inactive, out_inactive, works_inactive = None, None, None, []
+    if ctx.rank != BROKEN_RANK:
+        for out in out_active:
+            out.fill_(0x5A)
+        g_active.replay()
+        torch.cuda.synchronize(device)
+        survivors = [r for r in range(ws) if r != BROKEN_RANK]
+        _verify_alltoall_outputs(out_active, ctx.rank, survivors, "deactivated")
+
+        # 2. Capture with BROKEN_RANK inactive (interior hole); replay after recovery.
+        g_inactive, in_inactive, out_inactive, works_inactive = _capture_alltoall_graph(
+            device, ws, ctx.rank
+        )
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank == BROKEN_RANK:
+        pg.join_group(backend)
+    else:
+        wait_until(
+            lambda: pg.get_peer_state(backend, [BROKEN_RANK])[0],
+            timeout_s=30.0,
+            description="waiting for rank rejoin readiness",
+        )
+        resp = pg.recover_ranks(backend, [BROKEN_RANK])
+        assert resp.status == pg.ProposalStatus.Applied, resp.reject_reason
+    wait_until(
+        lambda: pg.get_active_ranks(backend).cpu().tolist() == [1] * ws,
+        timeout_s=30.0,
+        description="waiting for recovered view",
+    )
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank != BROKEN_RANK:
+        for out in out_inactive:
+            out.fill_(0x5A)
+        g_inactive.replay()
+        torch.cuda.synchronize(device)
+        _verify_alltoall_outputs(out_inactive, ctx.rank, range(ws), "recovered")
+    else:
+        eager_in, eager_out = _make_alltoall_buffers(device, ws, ctx.rank)
+        for inp, out in zip(eager_in, eager_out):
+            dist.all_to_all(list(out.unbind(0)), list(inp.unbind(0)))
+        torch.cuda.synchronize(device)
+        _verify_alltoall_outputs(eager_out, ctx.rank, range(ws), "rejoined")
+
+    all_ranks.wait(timeout=30)
+    g_active.reset()
+    if g_inactive is not None:
+        g_inactive.reset()
+    del in_active, out_active, works_active, in_inactive, out_inactive, works_inactive
+    torch.cuda.synchronize(device)
+    ctx.record_result({"role": "rejoined" if ctx.rank == BROKEN_RANK else "survivor"})
+
+
 def _fault_detection_worker(
     ctx: MooncakePGWorkerContext,
     broken_exited: mp.Event,
@@ -1406,6 +1539,43 @@ def _manual_deactivate_recovery_worker(
             work
         ), f"rank {ctx.rank}: round 3 should succeed after manual deactivate"
 
+        # Verify run-coalesced slice copies with an inactive hole and odd width.
+        ws, w, sentinel = dist.get_world_size(), 17, 0x5A
+
+        def u8(val):
+            return torch.full((w,), val & 0xFF, dtype=torch.uint8, device=device)
+
+        ag_recv = torch.full((ws, w), sentinel, dtype=torch.uint8, device=device)
+        dist.all_gather_into_tensor(ag_recv.view(-1), u8((logical_rank + 1) * 11))
+        ag_cpu = ag_recv.cpu()
+        for p in range(ws):
+            exp = sentinel if p == BROKEN_RANK else (p + 1) * 11
+            assert bool(torch.all(ag_cpu[p] == exp)), f"all_gather slot {p}"
+
+        a2a_out = [u8(sentinel) for _ in range(ws)]
+        dist.all_to_all(a2a_out, [u8(logical_rank * 16 + p + 1) for p in range(ws)])
+        for p in range(ws):
+            if p != BROKEN_RANK:
+                expected = (p * 16 + logical_rank + 1) & 0xFF
+                assert bool(torch.all(a2a_out[p].cpu() == expected))
+
+        g_in = u8((logical_rank + 1) * 13)
+        if logical_rank == 0:
+            g_out = [u8(sentinel) for _ in range(ws)]
+            dist.gather(g_in, g_out, dst=0)
+            for p in range(ws):
+                if p != BROKEN_RANK:
+                    assert bool(torch.all(g_out[p].cpu() == (p + 1) * 13))
+        else:
+            dist.gather(g_in, dst=0)
+
+        s_out = u8(sentinel)
+        if logical_rank == 0:
+            dist.scatter(s_out, [u8((p + 1) * 17) for p in range(ws)], src=0)
+        else:
+            dist.scatter(s_out, src=0)
+        assert bool(torch.all(s_out.cpu() == (logical_rank + 1) * 17))
+
         if logical_rank == 0:
             start_recovery.set()
 
@@ -1853,6 +2023,20 @@ class TestMooncakePGElasticCUDA(_ElasticMixin, MooncakePGCUDABackendTestCase):
         self.assert_all_ok(rows)
         self.assertEqual(sum(row["role"] == "survivor" for row in rows), 2)
         self.assertEqual(sum(row["role"] == "broken" for row in rows), 1)
+
+    def test_alltoall_graph_replay_across_membership_changes(self) -> None:
+        if torch.cuda.device_count() < 3:
+            self.skipTest("AllToAll graph membership test requires three CUDA devices")
+        spawn = mp.get_context("spawn")
+        rows = self.spawn_backend_and_collect(
+            _alltoall_graph_membership_worker,
+            spawn.Barrier(3),
+            world_size=3,
+            timeout_s=120,
+        )
+        self.assert_all_ok(rows)
+        self.assertEqual(sum(row["role"] == "survivor" for row in rows), 2)
+        self.assertEqual(sum(row["role"] == "rejoined" for row in rows), 1)
 
     @classmethod
     def configure_for_cuda_device_count(cls, device_count: int) -> None:

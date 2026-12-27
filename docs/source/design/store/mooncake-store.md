@@ -891,14 +891,16 @@ complete. A nonempty name clears completed replicas on that segment.
 :caption: Related Design Docs
 :maxdepth: 1
 
+Store-RS <store-rs/index>
 metadata-management
-high-availability
-ssd-offload
+High Availability <high-availability>
+SSD Offload <ssd-offload>
 ssd-prefetch
-immutable-dfs-bucket-allocator
-ssd-free-ratio-first-allocation
-nvme-kv-backend
-oss-backend
+DFS Bucket Allocator <immutable-dfs-bucket-allocator>
+Free-Ratio-First Allocation <ssd-free-ratio-first-allocation>
+Local NVMe KV Backend <nvme-kv-backend>
+Shared NVMe KV Backend <shared-nvme-kv-backend>
+OSS Backend <oss-backend>
 engram
 
 :::

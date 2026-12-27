@@ -60,6 +60,7 @@ struct EndPointParams {
     // each post chain. One preserves the historical per-WR signaling.
     int signal_interval = 1;
     int max_inline_bytes = 64;
+    bool enable_notifications = true;
     ibv_mtu path_mtu = IBV_MTU_4096;
 
     // Named QP pools. Empty (default) = today's behavior: a single homogeneous
