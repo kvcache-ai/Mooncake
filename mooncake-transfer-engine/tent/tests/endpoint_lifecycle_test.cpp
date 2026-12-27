@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "tent/common/utils/string_builder.h"
-#include "tent/transport/rdma/context.h"
 #include "tent/transport/rdma/endpoint.h"
 #include "tent/transport/rdma/rdma_transport.h"
 #include "tent/transport/rdma/endpoint_store.h"
@@ -124,26 +123,22 @@ class EndpointStoreTestAccess {
 // Drives the notification routing table without an RDMA device.
 class RdmaTransportTestPeer {
    public:
-    static void publish(RdmaTransport& transport, RdmaContext* context,
-                        uint32_t qp_num,
-                        const std::shared_ptr<RdmaEndPoint>& endpoint) {
-        transport.registerNotifyQp(context, qp_num, endpoint);
+    static void publish(RdmaTransport& t, RdmaContext* c, uint32_t q,
+                        const std::shared_ptr<RdmaEndPoint>& e) {
+        t.registerNotifyQp(c, q, e);
     }
-    static void unpublish(RdmaTransport& transport, RdmaContext* context,
-                          uint32_t qp_num, const RdmaEndPoint* endpoint) {
-        transport.unregisterNotifyQp(context, qp_num, endpoint);
+    static void unpublish(RdmaTransport& t, RdmaContext* c, uint32_t q,
+                          const RdmaEndPoint* e) {
+        t.unregisterNotifyQp(c, q, e);
     }
-    static RdmaEndPoint* target(RdmaTransport& transport, RdmaContext* context,
-                                uint32_t qp_num) {
-        RWSpinlock::ReadGuard guard(transport.notify_endpoint_map_lock_);
-        auto it = transport.notify_qp_to_endpoint_.find(
-            RdmaTransport::NotifyQpKey{context, qp_num});
-        if (it == transport.notify_qp_to_endpoint_.end()) return nullptr;
-        auto endpoint = it->second.lock();
-        return endpoint.get();
+    static RdmaEndPoint* target(RdmaTransport& t, RdmaContext* c, uint32_t q) {
+        RWSpinlock::ReadGuard guard(t.notify_endpoint_map_lock_);
+        auto it =
+            t.notify_qp_to_endpoint_.find(RdmaTransport::NotifyQpKey{c, q});
+        if (it == t.notify_qp_to_endpoint_.end()) return nullptr;
+        return it->second.lock().get();
     }
 };
-
 namespace {
 
 TEST(EndpointLifecycleTest, DefaultConstructedEndpointOwnsNoResources) {
@@ -611,37 +606,29 @@ TEST_F(RdmaTeardownTest, ContextDestructorStopsOnFailedEndpointTeardown) {
         "Cannot destroy RDMA context with live endpoint resources");
 }
 
-// A QP number is only unique within one channel adapter: two contexts can
-// hold notify QPs with the same number, and each must keep its own route.
+// Two contexts can hold notify QPs with the same number; each keeps its route.
 TEST(NotifyQpRoutingTest, SameQpnOnTwoContextsKeepsBothRoutes) {
+    using Peer = RdmaTransportTestPeer;
     RdmaTransport transport;
-    RdmaContext context1(transport);
-    RdmaContext context2(transport);
+    RdmaContext context1(transport), context2(transport);
     auto endpoint1 = std::make_shared<RdmaEndPoint>();
     auto endpoint2 = std::make_shared<RdmaEndPoint>();
     constexpr uint32_t kQpn = 77;
-
-    RdmaTransportTestPeer::publish(transport, &context1, kQpn, endpoint1);
-    RdmaTransportTestPeer::publish(transport, &context2, kQpn, endpoint2);
-    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context1, kQpn),
-              endpoint1.get());
-    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
-              endpoint2.get());
-
-    // Unregistering one context's endpoint leaves the other route live,
-    // and a stale unregister naming the wrong endpoint erases nothing.
-    RdmaTransportTestPeer::unpublish(transport, &context2, kQpn,
-                                     endpoint1.get());
-    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
-              endpoint2.get());
-    RdmaTransportTestPeer::unpublish(transport, &context1, kQpn,
-                                     endpoint1.get());
-    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context1, kQpn),
-              nullptr);
-    EXPECT_EQ(RdmaTransportTestPeer::target(transport, &context2, kQpn),
-              endpoint2.get());
+    auto target = [&](RdmaContext& c) {
+        return Peer::target(transport, &c, kQpn);
+    };
+    Peer::publish(transport, &context1, kQpn, endpoint1);
+    Peer::publish(transport, &context2, kQpn, endpoint2);
+    EXPECT_EQ(target(context1), endpoint1.get());
+    EXPECT_EQ(target(context2), endpoint2.get());
+    // A stale unregister naming the wrong endpoint erases nothing, and
+    // unregistering one context's endpoint leaves the other route live.
+    Peer::unpublish(transport, &context2, kQpn, endpoint1.get());
+    EXPECT_EQ(target(context2), endpoint2.get());
+    Peer::unpublish(transport, &context1, kQpn, endpoint1.get());
+    EXPECT_EQ(target(context1), nullptr);
+    EXPECT_EQ(target(context2), endpoint2.get());
 }
-
 }  // namespace
 }  // namespace tent
 }  // namespace mooncake
