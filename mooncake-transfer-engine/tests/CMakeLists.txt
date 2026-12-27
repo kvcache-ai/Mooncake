@@ -503,6 +503,7 @@ if(USE_INTRA_NVLINK
     cudaGetDevice
     cudaSetDevice
     cudaGetDeviceProperties
+    cudaGetDeviceProperties_v2
     cudaPointerGetAttributes
     cudaStreamCreateWithFlags
     cudaStreamDestroy
@@ -510,7 +511,8 @@ if(USE_INTRA_NVLINK
     cudaEventRecord
     cudaEventSynchronize
     cudaEventDestroy
-    cudaIpcOpenMemHandle)
+    cudaIpcOpenMemHandle
+    cudaIpcCloseMemHandle)
     target_link_options(intranode_nvlink_submit_atomicity_test PRIVATE
                         "-Wl,--wrap=${cuda_symbol}")
   endforeach()
