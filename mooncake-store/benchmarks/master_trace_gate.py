@@ -18,6 +18,8 @@ PLAN_FIELDS = (
     "clone_spread_us",
     "segment_bytes",
     "allow_eviction",
+    "planned_ops",
+    "keys_planned",
 )
 
 OP_KINDS = ("put", "get", "exist")

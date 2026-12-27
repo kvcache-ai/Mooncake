@@ -409,6 +409,27 @@ class TestGate(unittest.TestCase):
         bad_attempted = sample_report(attempted_ops=19370)
         self.assertEqual(run_gate(base, bad_attempted).returncode, 2)
 
+    def test_rejects_different_plan_totals(self) -> None:
+        base = sample_report()
+        # One extra evicted read leaves the issued RPC counts unchanged.
+        extra_read = sample_report(read_evicted=1, read_evicted_keys=1)
+        for field in ("planned_ops", "attempted_ops", "read_attempts"):
+            extra_read[field] += 1
+        extra_read["read_evicted_ratio"] = 1 / extra_read["read_attempts"]
+
+        extra_key = sample_report()
+        for field in ("keys_planned", "keys_total", "put_keys"):
+            extra_key[field] += 1
+
+        for field, current in (
+            ("planned_ops", extra_read),
+            ("keys_planned", extra_key),
+        ):
+            with self.subTest(field=field):
+                proc = run_gate(base, current)
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn(field, proc.stderr)
+
     def test_eviction_mode_allows_evicted_reads_and_forbids_mixing(self):
         ev_base = evicted_report(80, read_evicted_keys=12)
         ev_cur = evicted_report(90, read_evicted_keys=18)
