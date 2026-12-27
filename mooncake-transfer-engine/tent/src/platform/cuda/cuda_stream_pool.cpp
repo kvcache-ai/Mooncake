@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/platform/cuda.h"
+#include "cuda_driver.h"
 
 namespace mooncake {
 namespace tent {
@@ -74,13 +75,41 @@ Status CUDAStreamPool::DevicePool::acquire(cudaStream_t& outStream) {
         CHECK_CUDA(cudaSetDevice(deviceId_));
     }
 
-    CHECK_CUDA(cudaStreamCreateWithFlags(&outStream, cudaStreamNonBlocking));
+    cudaStream_t stream = nullptr;
+    const auto createError =
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
 
-    // Restore previous device
+    cudaError_t restoreError = cudaSuccess;
     if (currentDevice != deviceId_) {
-        CHECK_CUDA(cudaSetDevice(currentDevice));
+        restoreError = cudaSetDevice(currentDevice);
     }
 
+    if (createError != cudaSuccess) {
+        if (restoreError != cudaSuccess) {
+            LOG(ERROR) << "CUDA error: cudaSetDevice(currentDevice): "
+                       << cudaGetErrorString(restoreError) << LOC_MARK;
+        }
+        auto message = std::string("cudaStreamCreateWithFlags: ") +
+                       cudaGetErrorString(createError) + LOC_MARK;
+        LOG(ERROR) << "CUDA error: " << message;
+        return Status::InternalError(std::move(message));
+    }
+
+    if (restoreError != cudaSuccess) {
+        if (stream != nullptr) {
+            const auto destroyError = cudaStreamDestroy(stream);
+            if (destroyError != cudaSuccess) {
+                LOG(ERROR) << "CUDA error: cudaStreamDestroy(stream): "
+                           << cudaGetErrorString(destroyError) << LOC_MARK;
+            }
+        }
+        auto message = std::string("cudaSetDevice(currentDevice): ") +
+                       cudaGetErrorString(restoreError) + LOC_MARK;
+        LOG(ERROR) << "CUDA error: " << message;
+        return Status::InternalError(std::move(message));
+    }
+
+    outStream = stream;
     return Status::OK();
 }
 
@@ -155,6 +184,108 @@ CUDAStreamPool::DevicePool* CUDAStreamPool::getDevicePool(int deviceId) {
 Status CudaPlatform::getStreamFromPool(CUDAStreamHandle& outHandle,
                                        int deviceId) {
     return stream_pool.acquire(outHandle, deviceId);
+}
+
+namespace {
+
+Status validateCudaStreamContext(cudaStream_t stream, CUcontext* out_ctx) {
+    if (!stream || stream == cudaStreamLegacy ||
+        stream == cudaStreamPerThread) {
+        return Status::InvalidArgument(
+            "waitBatchOnStream requires a non-default CUDA stream" LOC_MARK);
+    }
+    // Query capture state before cuStreamGetCtx: driver stream-attribute
+    // queries can fail and invalidate an active capture.
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &capture_status);
+    if (cap_err != cudaSuccess) {
+        return Status::InvalidArgument(
+            std::string("Invalid CUDA stream for waitBatchOnStream: ") +
+            cudaGetErrorString(cap_err) + LOC_MARK);
+    }
+    if (capture_status != cudaStreamCaptureStatusNone) {
+        return Status::NotImplemented(
+            "waitBatchOnStream is not supported during CUDA stream "
+            "capture" LOC_MARK);
+    }
+
+    CUcontext stream_ctx = nullptr;
+    const CUresult ctx_err =
+        MOONCAKE_CUDA_SYMBOL(cuStreamGetCtx)(stream, &stream_ctx);
+    if (ctx_err != CUDA_SUCCESS || !stream_ctx) {
+        return Status::InvalidArgument(
+            "Invalid CUDA stream for waitBatchOnStream" LOC_MARK);
+    }
+    if (out_ctx) *out_ctx = stream_ctx;
+    return Status::OK();
+}
+
+}  // namespace
+
+Status validateCudaStreamForWait(cudaStream_t stream) {
+    return validateCudaStreamContext(stream, nullptr);
+}
+
+Status enqueueStreamWaitOnEvents(cudaStream_t stream, const cudaEvent_t* events,
+                                 size_t count) {
+    if (count > 0 && !events) {
+        return Status::InvalidArgument("Null CUDA event array" LOC_MARK);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!events[i]) {
+            return Status::InternalError(
+                "Null CUDA completion event in sub-batch" LOC_MARK);
+        }
+    }
+
+    CUcontext stream_ctx = nullptr;
+    CHECK_STATUS(validateCudaStreamContext(stream, &stream_ctx));
+    if (count == 0) {
+        return Status::OK();
+    }
+
+    CUcontext saved_ctx = nullptr;
+    const CUresult saved_err =
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_ctx);
+    if (saved_err != CUDA_SUCCESS) {
+        return Status::InternalError(
+            "Failed to query caller CUDA context" LOC_MARK);
+    }
+
+    struct ScopedCudaContext {
+        CUcontext saved{nullptr};
+        bool switched{false};
+        ~ScopedCudaContext() {
+            if (switched) {
+                const CUresult restore =
+                    MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved);
+                if (restore != CUDA_SUCCESS) {
+                    LOG(WARNING) << "Failed to restore caller CUDA context: "
+                                 << static_cast<int>(restore);
+                }
+            }
+        }
+    } ctx_guard{saved_ctx, false};
+
+    if (saved_ctx != stream_ctx) {
+        const CUresult set_err =
+            MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(stream_ctx);
+        if (set_err != CUDA_SUCCESS) {
+            return Status::InvalidArgument(
+                "Failed to activate CUDA stream context" LOC_MARK);
+        }
+        ctx_guard.switched = true;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const cudaError_t err = cudaStreamWaitEvent(stream, events[i], 0);
+        if (err != cudaSuccess) {
+            return Status::InternalError(
+                std::string("cudaStreamWaitEvent failed: ") +
+                cudaGetErrorString(err) + LOC_MARK);
+        }
+    }
+    return Status::OK();
 }
 
 }  // namespace tent

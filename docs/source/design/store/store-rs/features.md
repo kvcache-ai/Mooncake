@@ -18,14 +18,12 @@ Successful route queries and reads count as hot-object access. The client report
 to the storage owners best-effort, so storage-owner CLOCK eviction sees prefix probes and completed
 reads before later pressure arrives. Existence checks stay boolean probes and do not report hits.
 
-With tenant quota policy configured, single-object `put` uses metadata-backed reserve/finalize/abort semantics and `remove` applies the matching refund when the delete becomes authoritative. This gives create, overwrite, and delete a tenant-root quota state that survives concurrent writers better than the older best-effort namespace scan.
+With tenant quota policy configured, single-object `put` uses metadata-backed reserve/finalize/abort semantics and `remove` applies the matching refund when the delete becomes authoritative. Ordinary puts are create-only, so an existing object fails with conflict before quota admission. A hard-pinned snapshot retry can reuse a readable, active route with the same storage policy and payload length. This leaves the original bytes and quota usage unchanged.
 
-When an operator shrinks a tenant's strict quota below its current usage, quota admission only
-rejects further positive growth on the constrained dimensions. Non-growing updates and same-tenant
-deletes stay admissible while the tenant is already over limit, so follow-up writes can still
-recover by deleting older objects within that same tenant and converge the namespace back under
-the new `max_bytes` / `max_objects` boundary instead of deadlocking on the already-over-limit
-state.
+When an operator shrinks a tenant's strict quota below its current usage, quota admission rejects
+new objects on the constrained dimensions. Same-tenant deletes stay admissible, so operators can
+remove older objects and converge the namespace back under the new `max_bytes` / `max_objects`
+boundary.
 
 `remove` and `batch_remove` also retry when route delete CAS observes a fresher still-active
 current route that metadata can prove is the same hot-upgrade or standby-promotion successor
@@ -63,16 +61,15 @@ Main capabilities:
 Remote read behavior:
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
-- unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
+- unregistered destinations use the full scratch window when uncontended. With other reservations or waiters, the planner targets half the remaining free bytes per chunk, rounding up to a whole object. If no object fits temporarily, reads wait for a release within the original request deadline. Objects too large for any single scratch region still use direct single-object reads
 - `put_from` and `batch_put_from` now preserve the same registered-buffer zero-copy contract for remote writes: the transport request sources point at the caller-registered buffer ranges instead of a scratch copy
 - non-host-readable registered sources such as CUDA buffers are never exposed as CPU slices; routed writes use the registered transfer source directly, reject local/staged fallback placement, and publish replicas without a CPU payload checksum
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
 - routed `batch_put_from` refreshes membership and re-ranks placement candidates on retry, so rollout-era write failures can fall forward onto newly visible live storage runtimes instead of reusing only the stale pre-retry ranking
 - routed `batch_put_from` applies the same retry envelope to reserve-stage placement gaps, so brief hot-upgrade windows with no active `storage=true` owner wait for successor promotion instead of failing the batch immediately
-- routed `batch_put_from` handles concurrent cache writers per key by treating route-CAS conflicts as successful cache insert races when an active route is already published; when the CAS response omits that active route, the client uses one exact bounded recheck for the conflicted key before surfacing a write failure
-- Python compatibility `batch_put_from` reports best-effort per-key statuses; route-CAS conflicts are success, while true per-key write failures stay isolated to the affected item
-- routed `batch_put_from` skips the pre-publish route preload on the accept-existing cache-write path when no tenant quota policy needs previous-route accounting; route CAS still resolves active conflicts and version-floor retries through the route authorities
-- Python compatibility `batch_put_from` reports best-effort per-key statuses produced by the Rust batch writer; route-CAS conflicts with an active published route are success, while true per-key write failures stay isolated to the affected item without replaying the batch serially in Python
+- routed `batch_put_from` checks existing routes before reservation when quota accounting requires them
+- concurrent ordinary writes use create-only route CAS. One writer publishes the object and each losing writer receives `StoreError::Conflict` after releasing its temporary reservation
+- Python compatibility `batch_put_from` reports best-effort per-key statuses produced by the Rust batch writer; existing-key and lost-race conflicts are negative statuses, while unrelated keys stay isolated and can succeed
 - Python compatibility registered-buffer batch restores also report best-effort per-key statuses; a route miss or dead storage owner for one entry does not poison other entries in the same restore batch
 - compatibility `get_into_ranges` accepts a request-scoped route-query cache from higher-level planners, so tensor reconstruction can reuse one batch route lookup across prefix reads and final range reads instead of resolving the same shard keys repeatedly
 - remote storage segment announcements publish explicit storage target chunks, and writers translate allocator segment offsets through those chunks instead of inferring storage from backend buffer ordering
@@ -140,6 +137,50 @@ What it provides:
 - replica removal through route-owner compare-and-swap
 - mirrored-authority publication plus ranked authority reads for repair and convergence
 - drain, migration, and shrink route updates through the object route CRUD/CAS facade once the affected key is known
+
+### Suspect routes after existence checks
+
+Existence checks use the cached readable membership snapshot. If no hot or
+materialized cold copy has a readable owner, the check returns false and marks
+the route suspect instead of immediately deleting it. A later check clears the
+mark when membership recovers. The route and its version remain available to
+the existing read and recovery paths.
+
+With the readable filter disabled, existence probes use a shared table guard
+unless one of the queried keys has a suspect mark to clear. That cleanup
+reacquires an exclusive guard and rechecks the current membership snapshot.
+
+Each authority keeps a FIFO with a 128 MiB estimated retained-route budget,
+using the existing route indexes and delete-marker mechanism. Repeated failures
+and identical mirrored updates do not renew an entry's position. When the
+budget is exceeded, the oldest entry is removed only if its version still
+matches and it remains unreadable in the current sampled membership. Readable
+cold copies, NoF backing and hard-pinned objects are protected from this
+eviction. A readable successor of a cold owner's stable identity can serve its
+persistent copy; hot replicas still require the exact owner epoch.
+
+This is bounded cache retention, not proof that an owner has permanently left.
+Capacity pressure can evict a still-recoverable route, and an oversized entry
+can be evicted immediately. Only routes observed by existence checks enter the
+FIFO; this budget does not bound the whole route table or provide a background
+scan or a retention timeout.
+
+### SSD fallback with retained hot replicas
+
+Reads prefer readable hot replicas. When hot replicas are unavailable, an
+owner-routed materialized SSD backing can serve single and batch reads while
+the route retains its hot replica records. If no hot replica is readable, the
+existing restore promotion path attempts to append a DRAM replica, subject to
+its queue and memory limits. Promotion preserves the old records and cold
+backing, rechecks hot availability using the reader's membership and suspect
+state, and publishes with a versioned CAS. For mixed routes, the reader queues
+promotion after receiving and validating the SSD payload; the SSD owner does
+not need to observe the hot owner's failure. A
+concurrent replica update prevents the stale promotion from replacing it.
+Reader pins and acknowledgements protect and release staging buffers. Reads
+prefer hot copies again after promotion or recovery of the original owner.
+Cold-only routes keep their existing restore promotion behavior; NoF reads do
+not trigger this promotion.
 
 ### Metadata-only routing
 
@@ -244,8 +285,8 @@ Local segment reservation and release are handled inside the client process.
 The current implementation supports:
 
 - transport-managed local memory
-- hugepage-backed native memory for Rust store segments
-- hugepage-backed shared memory for Python host buffers
+- HugeTLB or THP for Rust storage and scratch memory
+- HugeTLB or THP for shared Python host buffers
 - background async eviction on storage nodes
 
 Startup behavior for large local storage is explicit:
@@ -254,6 +295,11 @@ Startup behavior for large local storage is explicit:
 - startup registration of extra initial storage segments is transport-gated; non-RDMA and non-opted-in transports keep the historical single-segment startup layout
 - when a transport enables startup fanout, the runtime registers extra initial storage segments in parallel and publishes them only after the local registration phase completes
 - `classic_te` + RDMA pre-touches startup storage pages once total startup storage registration reaches `4 GiB`, reducing cold-page MR registration stalls on very large hosts
+
+Explicit HugeTLB allocations use the selected 2 MiB, 512 MiB, or 1 GiB pool.
+`MC_STORE_MADV_HUGEPAGE=1` requests THP when HugeTLB is disabled. This
+applies `MADV_HUGEPAGE` to ordinary anonymous or memfd-backed mappings.
+Linux decides whether to promote them.
 
 ### Remote allocation
 

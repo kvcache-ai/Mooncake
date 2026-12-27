@@ -29,7 +29,11 @@
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
+#include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #ifdef STORE_USE_ETCD
 #include "etcd_helper.h"
@@ -39,51 +43,6 @@
 namespace mooncake::test {
 
 namespace {
-
-class FakeCaptureHaKvBackend final : public HaKvBackend {
-   public:
-    ErrorCode DeleteRange(std::string_view, std::string_view) override {
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    ErrorCode Get(std::string_view key, std::string& value) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = values_.find(std::string(key));
-        if (it == values_.end()) {
-            return ErrorCode::ETCD_KEY_NOT_EXIST;
-        }
-        value = it->second;
-        return ErrorCode::OK;
-    }
-
-    ErrorCode Put(std::string_view key, std::string_view value) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        values_[std::string(key)] = std::string(value);
-        return ErrorCode::OK;
-    }
-
-    ErrorCode Range(std::string_view begin_key, std::string_view end_key,
-                    size_t limit, std::vector<KvPair>& kvs) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        kvs.clear();
-        for (const auto& [key, value] : values_) {
-            if (key >= begin_key && key < end_key) {
-                kvs.push_back({.key = key, .value = value});
-                if (limit != 0 && kvs.size() >= limit) {
-                    break;
-                }
-            }
-        }
-        return ErrorCode::OK;
-    }
-
-    bool SupportsTxn() const override { return true; }
-    ErrorCode Txn(const KvTxn&) override { return ErrorCode::OK; }
-
-   private:
-    std::mutex mutex_;
-    std::map<std::string, std::string> values_;
-};
 
 OpLogEntry MakeEntry(uint64_t seq, OpType type, const std::string& key,
                      const std::string& payload) {
@@ -119,8 +78,13 @@ class FakeHaKvBackend : public HaKvBackend {
         return ErrorCode::INVALID_PARAMS;
     }
 
+    int get_calls() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return get_calls_;
+    }
     ErrorCode Get(std::string_view key, std::string& value) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        ++get_calls_;
         if (next_get_error_ != ErrorCode::OK) {
             auto error = next_get_error_;
             next_get_error_ = ErrorCode::OK;
@@ -229,6 +193,7 @@ class FakeHaKvBackend : public HaKvBackend {
     ErrorCode next_get_error_{ErrorCode::OK};
     size_t stale_serializable_ranges_{0};
     int range_calls_{0};
+    int get_calls_{0};
     int serializable_range_calls_{0};
 };
 
@@ -451,7 +416,6 @@ TEST_P(BootstrapCancellationTest,
     EXPECT_EQ(StandbyState::STOPPED, service_->GetState());
     EXPECT_EQ(0u, service_->GetLatestAppliedSequenceId());
     EXPECT_EQ(0u, service_->GetMetadataCount());
-    EXPECT_FALSE(service_->GetLastAppliedBatchOpLogSnapshotPrefix());
 }
 
 INSTANTIATE_TEST_SUITE_P(OplogFollowing, BootstrapCancellationTest,
@@ -780,93 +744,270 @@ TEST_F(HotStandbyServiceTest, TestExportStandbySnapshot_OpLogOnly) {
     EXPECT_TRUE(snapshot.segments.empty());
 }
 
+namespace {
+
+class TestSnapshotObjectStore final : public SnapshotObjectStore {
+   public:
+    tl::expected<void, std::string> UploadBuffer(
+        const std::string& key, const std::vector<uint8_t>& buffer) override {
+        std::function<void(const std::string&)> hook;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hook = on_upload_buffer_;
+        }
+        if (hook) hook(key);
+        std::lock_guard<std::mutex> lock(mutex_);
+        objects_[key] = buffer;
+        return {};
+    }
+    tl::expected<void, std::string> DownloadBuffer(
+        const std::string& key, std::vector<uint8_t>& buffer) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = objects_.find(key);
+        if (it == objects_.end()) return tl::make_unexpected("not found");
+        buffer = it->second;
+        return {};
+    }
+    tl::expected<void, std::string> UploadString(
+        const std::string& key, const std::string& value) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        objects_[key] = std::vector<uint8_t>(value.begin(), value.end());
+        return {};
+    }
+    tl::expected<void, std::string> DownloadString(
+        const std::string& key, std::string& value) override {
+        std::vector<uint8_t> bytes;
+        auto res = DownloadBuffer(key, bytes);
+        if (!res) return res;
+        value.assign(bytes.begin(), bytes.end());
+        return {};
+    }
+    tl::expected<void, std::string> DeleteObjectsWithPrefix(
+        const std::string& prefix) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = objects_.begin(); it != objects_.end();) {
+            it = it->first.starts_with(prefix) ? objects_.erase(it)
+                                               : std::next(it);
+        }
+        return {};
+    }
+    tl::expected<void, std::string> ListObjectsWithPrefix(
+        const std::string& prefix, std::vector<std::string>& output) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        output.clear();
+        for (const auto& [k, _] : objects_) {
+            if (k.starts_with(prefix)) output.push_back(k);
+        }
+        return {};
+    }
+    tl::expected<SnapshotObjectInspection, std::string> InspectObject(
+        const std::string& key) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = objects_.find(key);
+        if (it == objects_.end()) return tl::make_unexpected("not found");
+        return SnapshotObjectInspection{.stored_size = it->second.size(),
+                                        .crc32c = std::nullopt};
+    }
+    std::string GetConnectionInfo() const override { return "test"; }
+    void SetOnUploadBuffer(std::function<void(const std::string&)> hook) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_upload_buffer_ = std::move(hook);
+    }
+
+   private:
+    mutable std::mutex mutex_;
+    std::map<std::string, std::vector<uint8_t>> objects_;
+    std::function<void(const std::string&)> on_upload_buffer_;
+};
+
+class SnapshotCapableKvBackend final : public FakeHaKvBackend {
+   public:
+    bool SupportsTxn() const override { return true; }
+    ErrorCode Txn(const KvTxn& txn) override {
+        for (const auto& put : txn.puts) {
+            Put(put.key, put.value);
+        }
+        return ErrorCode::OK;
+    }
+};
+
+}  // namespace
+
 TEST_F(HotStandbyServiceTest,
-       SnapshotCaptureLeaseTransfersAndReleasesOnDestruction) {
-    auto backend = std::make_shared<FakeCaptureHaKvBackend>();
-    SegmentMountOp mount;
-    mount.segment_name = "segment-1";
-    mount.transport_endpoint = "127.0.0.1:12345";
-    mount.capacity = 4096;
-    mount.is_memory_segment = true;
-    auto mount_payload = struct_pack::serialize(mount);
-    ASSERT_EQ(
-        ErrorCode::OK,
-        backend->Put(
-            BuildBatchRecordKey(cluster_id_, 1),
-            EncodeOpLogBatchRecord(MakeCaptureBatch(
-                1, 1, OpType::SEGMENT_MOUNT, mount.segment_name,
-                std::string(mount_payload.begin(), mount_payload.end())))));
+       BatchSnapshotCoordinatorInvokedAfterConsistentPoll) {
+    auto backend = std::make_shared<SnapshotCapableKvBackend>();
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildBatchRecordKey(cluster_id_, 1),
+                           EncodeOpLogBatchRecord(MakeCaptureBatch(1, 1))));
     ASSERT_EQ(
         ErrorCode::OK,
         backend->Put(BuildDurablePrefixKey(cluster_id_),
                      EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
     ASSERT_EQ(ErrorCode::OK,
               backend->Put(BuildProducerViewKey(cluster_id_), "7"));
-    config_.enable_oplog_following = true;
-    config_.oplog_poll_interval_ms = 1;
-    service_ = std::make_unique<HotStandbyService>(config_);
-    service_->SetCatchUpBatchKvBackendForTesting(backend);
-    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
-
-    auto capture = service_->BeginBatchOpLogSnapshotCapture();
-    ASSERT_TRUE(capture.has_value());
-    EXPECT_EQ(1u, capture->last_included_seq);
-    EXPECT_EQ(1u, capture->last_included_batch_id);
-    EXPECT_EQ(7, capture->producer_view_version);
-    ASSERT_EQ(1u, capture->segments.size());
-    EXPECT_EQ(mount.segment_name, capture->segments[0].segment_name);
-    EXPECT_EQ(mount.transport_endpoint,
-              capture->segments[0].transport_endpoint);
-
-    std::optional<BatchOpLogSnapshotCapture> capture_owner(std::move(*capture));
-    EXPECT_TRUE(capture->done());
-    std::vector<StandbyObjectEntry> moved_from_chunk;
-    EXPECT_FALSE(service_->CopyNextBatchOpLogSnapshotChunk(1, *capture,
-                                                           moved_from_chunk));
-    capture.reset();
-
-    std::vector<StandbyObjectEntry> chunk;
-    ASSERT_TRUE(
-        service_->CopyNextBatchOpLogSnapshotChunk(2, *capture_owner, chunk));
-    EXPECT_TRUE(chunk.empty());
-    EXPECT_TRUE(capture_owner->done());
-
-    ASSERT_EQ(ErrorCode::OK,
-              backend->Put(BuildBatchRecordKey(cluster_id_, 2),
-                           EncodeOpLogBatchRecord(MakeCaptureBatch(2, 2))));
     ASSERT_EQ(
         ErrorCode::OK,
-        backend->Put(BuildDurablePrefixKey(cluster_id_),
-                     EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
+        backend->Put(ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_),
+                     "101"));
 
-    capture_owner.reset();
-    for (int i = 0; i < 100 && service_->GetLatestAppliedSequenceId() != 2;
-         ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    TestSnapshotObjectStore object_store;
+    BatchOpLogSnapshotCoordinatorConfig coord_cfg;
+    coord_cfg.snapshot_root = "snapshots";
+    coord_cfg.snapshot_interval_seconds = 0;
+    BatchOpLogSnapshotCoordinator coordinator(
+        *backend, object_store, cluster_id_, coord_cfg, [&] {
+            return SnapshotMaintenanceLease::MakeForTesting(cluster_id_, "101",
+                                                            4);
+        });
+    coordinator.Start();
+
+    config_.enable_oplog_following = true;
+    config_.oplog_poll_interval_ms = 5;
+    // Declare service after coordinator so reverse destruction always stops
+    // ReplicationLoop before coordinator and object_store even on early ASSERT.
+    HotStandbyService service(config_);
+    service.SetBatchKvBackend(backend);
+    service.SetBatchOpLogSnapshotCoordinator(&coordinator);
+    ASSERT_EQ(ErrorCode::OK, service.Start("", "", cluster_id_));
+
+    const auto latest_key = ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+    std::string latest_value;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (backend->Get(latest_key, latest_value) != ErrorCode::OK &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    EXPECT_EQ(2u, service_->GetLatestAppliedSequenceId());
+    EXPECT_EQ(ErrorCode::OK, backend->Get(latest_key, latest_value));
+
+    service.Stop();
+    coordinator.Stop();
 }
 
-TEST_F(HotStandbyServiceTest, PromotionCancelsActiveSnapshotCapture) {
-    auto backend = std::make_shared<FakeCaptureHaKvBackend>();
+TEST_F(HotStandbyServiceTest, PromotionCancelsInFlightPhase2SnapshotStage) {
+    auto backend = std::make_shared<SnapshotCapableKvBackend>();
+    MetadataPayload payload;
+    payload.size = 64;
+    const std::string encoded_payload =
+        struct_pack::serialize<std::string>(payload);
+    OpLogBatchRecord batch;
+    batch.batch_id = 1;
+    batch.first_seq = 1;
+    batch.last_seq = 3;
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        OpLogEntry entry;
+        entry.sequence_id = seq;
+        entry.op_type = OpType::PUT_END;
+        entry.tenant_id = "tenant";
+        entry.object_key = "stage-obj-" + std::to_string(seq);
+        entry.payload = encoded_payload;
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        batch.entries.push_back(std::move(entry));
+    }
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildBatchRecordKey(cluster_id_, 1),
+                                          EncodeOpLogBatchRecord(batch)));
     ASSERT_EQ(
         ErrorCode::OK,
         backend->Put(BuildDurablePrefixKey(cluster_id_),
-                     EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
+                     EncodeDurablePrefix({.batch_id = 1, .last_seq = 3})));
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildProducerViewKey(cluster_id_), "7"));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_),
+                     "101"));
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool chunk_entered = false;
+    bool chunk_released = false;
+    std::atomic<size_t> chunk_uploads{0};
+    TestSnapshotObjectStore object_store;
+    object_store.SetOnUploadBuffer([&](const std::string& key) {
+        if (key.find("/objects/") == std::string::npos) return;
+        if (chunk_uploads.fetch_add(1) == 0) {
+            std::unique_lock<std::mutex> lock(gate_mu);
+            chunk_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&] { return chunk_released; });
+        }
+    });
+
+    BatchOpLogSnapshotCoordinatorConfig coord_cfg;
+    coord_cfg.snapshot_root = "snapshots";
+    coord_cfg.snapshot_interval_seconds = 0;
+    coord_cfg.chunk_object_count = 1;
+    BatchOpLogSnapshotCoordinator coordinator(
+        *backend, object_store, cluster_id_, coord_cfg, [&] {
+            return SnapshotMaintenanceLease::MakeForTesting(cluster_id_, "101",
+                                                            4);
+        });
+    coordinator.Start();
+
     config_.enable_oplog_following = true;
-    config_.oplog_poll_interval_ms = 1;
-    service_ = std::make_unique<HotStandbyService>(config_);
-    service_->SetCatchUpBatchKvBackendForTesting(backend);
-    ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
+    config_.oplog_poll_interval_ms = 5;
+    // Reverse destruction order guarantees release_gate unblocks the upload
+    // callback before promote_future, service, coordinator, and object_store
+    // tear down even if an ASSERT_* returns early.
+    HotStandbyService service(config_);
+    std::future<tl::expected<BatchOpLogPromotionHandoff, ErrorCode>>
+        promote_future;
+    struct GateReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& released;
+        ~GateReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                released = true;
+            }
+            cv.notify_all();
+        }
+    } release_gate{gate_mu, gate_cv, chunk_released};
 
-    auto capture = service_->BeginBatchOpLogSnapshotCapture();
-    ASSERT_TRUE(capture.has_value());
-    ASSERT_EQ(ErrorCode::OK, service_->Promote());
+    service.SetBatchKvBackend(backend);
+    service.SetBatchOpLogSnapshotProvider(
+        std::make_unique<BatchOpLogSnapshotProvider>(
+            cluster_id_, *backend, object_store, "snapshots"));
+    service.SetBatchOpLogSnapshotCoordinator(&coordinator);
+    ASSERT_EQ(ErrorCode::OK, service.Start("", "", cluster_id_));
 
-    std::vector<StandbyObjectEntry> chunk;
-    EXPECT_FALSE(service_->CopyNextBatchOpLogSnapshotChunk(1, *capture, chunk));
+    {
+        std::unique_lock<std::mutex> lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&] { return chunk_entered; }));
+    }
+
+    coordinator.NotifyPromotion();
+    promote_future = std::async(std::launch::async, [&] {
+        return service.PromoteAndDetachBatchOpLogStore();
+    });
+    const auto state_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (service.GetState() != StandbyState::PROMOTING &&
+           std::chrono::steady_clock::now() < state_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(StandbyState::PROMOTING, service.GetState());
+    {
+        std::lock_guard<std::mutex> lock(gate_mu);
+        chunk_released = true;
+    }
+    gate_cv.notify_all();
+
+    ASSERT_EQ(std::future_status::ready,
+              promote_future.wait_for(std::chrono::seconds(5)));
+    auto handoff = promote_future.get();
+    ASSERT_TRUE(handoff.has_value()) << toString(handoff.error());
+    EXPECT_EQ(3u, handoff->applied_cursor.last_seq);
+    service.Stop();
+    coordinator.Stop();
+
+    EXPECT_EQ(1u, chunk_uploads.load());
+    std::string latest_value;
+    EXPECT_NE(ErrorCode::OK,
+              backend->Get(ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
+                           latest_value));
 }
 
 // ========== 6.1.7 Replication loop tests ==========
@@ -877,25 +1018,13 @@ TEST_F(HotStandbyServiceTest, TestReplicationLoop_UpdatesMetrics) {
     config_.oplog_poll_interval_ms = 1;
     service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
 
-    // Shared so Stop()/TearDown callbacks cannot outlive a stack atomic.
-    auto observed_applied = std::make_shared<std::atomic<uint64_t>>(0);
-    service_->SetSyncStatusCallback(
-        [observed_applied](const StandbySyncStatus& status) {
-            observed_applied->store(status.applied_seq_id,
-                                    std::memory_order_relaxed);
-        });
-
     ASSERT_EQ(ErrorCode::OK,
               service_->Start("primary", oplog_endpoints_, cluster_id_));
     ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
     EXPECT_EQ(static_cast<int64_t>(StandbyState::WATCHING),
               HAMetricManager::instance().get_standby_state());
-    for (int i = 0; i < 100 && observed_applied->load() < 1; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_GE(observed_applied->load(), 1u);
+    EXPECT_GE(service_->GetSyncStatus().applied_seq_id, 1u);
     service_->Stop();
-    service_->SetSyncStatusCallback({});
     EXPECT_EQ(StandbyState::STOPPED, service_->GetState());
 }
 
@@ -1120,15 +1249,16 @@ TEST_F(HotStandbyServiceTest,
 
 TEST_F(HotStandbyServiceTest,
        PromotionRevalidatesSuffixLagDespiteContinuousBatchProgress) {
-    auto backend = std::make_shared<AdvancingSuffixLagBackend>(
-        cluster_id_, std::make_shared<FakeHaKvBackend>());
+    auto inner = std::make_shared<FakeHaKvBackend>();
+    auto backend =
+        std::make_shared<AdvancingSuffixLagBackend>(cluster_id_, inner);
     ASSERT_EQ(
         ErrorCode::OK,
         backend->Put(BuildDurablePrefixKey(cluster_id_),
                      EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
     config_.enable_snapshot_bootstrap = false;
     config_.enable_oplog_following = true;
-    config_.oplog_poll_interval_ms = 1;
+    config_.oplog_poll_interval_ms = 60000;
     config_.batch_oplog_retry_timeout_sec = 1;
     config_.oplog_standby_max_batches_per_poll = 2;
     service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
@@ -1137,8 +1267,13 @@ TEST_F(HotStandbyServiceTest,
         std::make_unique<BatchOpLogSnapshotProvider>(cluster_id_, *backend,
                                                      objects, "snapshots"));
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
-    auto capture = service_->BeginBatchOpLogSnapshotCapture();
-    ASSERT_TRUE(capture);
+    // Wait until the initial poll parks in the long poll interval.
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (inner->get_calls() < 2 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     backend->StartLagging(1, std::chrono::seconds(5), 3);
 
     auto handoff = service_->PromoteAndDetachBatchOpLogStore();
@@ -1329,13 +1464,19 @@ TEST_F(PromotionCatchUpTest, RevalidatesSuffixBeforeLegacyDeadlineAcrossPages) {
         backend->Put(BuildDurablePrefixKey(cluster_id_),
                      EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
     config_.oplog_standby_max_batches_per_poll = 1;
+    config_.oplog_poll_interval_ms = 60000;
     config_.batch_oplog_retry_timeout_sec = 180;
     service_ = std::make_unique<HotStandbyService>(config_);
     service_->SetCatchUpBatchKvBackendForTesting(backend);
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", cluster_id_));
-    // Pause background replication before publishing the promotion backlog.
-    auto capture = service_->BeginBatchOpLogSnapshotCapture();
-    ASSERT_TRUE(capture);
+    // Wait until the initial poll parks in the long poll interval so all 3
+    // batches remain for promotion catch-up.
+    const auto poll_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (backend->get_calls() < 2 &&
+           std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     for (uint64_t id = 1; id <= 3; ++id) {
         ASSERT_EQ(ErrorCode::OK,
                   backend->Put(BuildBatchRecordKey(cluster_id_, id),

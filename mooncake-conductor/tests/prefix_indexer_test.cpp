@@ -561,6 +561,25 @@ TEST(Registration, InvalidInputsDoNotCreateContextState) {
     EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table).contexts.empty());
 }
 
+// Registration rollback may discard only a context nothing else uses.
+TEST(Registration, DiscardUnusedContextKeepsContextWithRegisteredEngine) {
+    PrefixCacheTable table;
+    const auto created = table.Register(Registration("instance-a"));
+    ASSERT_TRUE(created.error.empty());
+    EXPECT_TRUE(created.created_context);
+    const auto joined = table.Register(Registration("instance-b"));
+    ASSERT_TRUE(joined.error.empty());
+    EXPECT_FALSE(joined.created_context);
+
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+    table.DiscardUnusedContext(TestContext());
+    EXPECT_EQ(table.GetGlobalView().context_count, 1);
+
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-b", 0), "");
+    table.DiscardUnusedContext(TestContext());
+    EXPECT_EQ(table.GetGlobalView().context_count, 0);
+}
+
 TEST(Registration, ForgedSeedRootPairIsRejectedWithoutMutation) {
     PrefixCacheTable table;
     auto forged = Registration();

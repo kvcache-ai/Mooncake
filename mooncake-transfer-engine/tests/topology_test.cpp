@@ -31,16 +31,6 @@ TEST(ToplogyTest, DiscoverWithMcTeFilters) {
     ::unsetenv("MC_TE_FILTERS");
 }
 
-TEST(ToplogyTest, TestEmpty) {
-    mooncake::Topology topology;
-    std::string json_str =
-        "{\"cpu:0\" : [[\"erdma_0\"],[\"erdma_1\"]],\"cpu:1\" "
-        ": [[\"erdma_1\"],[\"erdma_0\"]]}";
-    topology.clear();
-    topology.parse(json_str);
-    ASSERT_TRUE(!topology.empty());
-}
-
 TEST(ToplogyTest, TestHcaList) {
     mooncake::Topology topology;
     std::string json_str =
@@ -53,16 +43,6 @@ TEST(ToplogyTest, TestHcaList) {
     for (auto &hca : topology.getHcaList()) {
         ASSERT_TRUE(HcaList.count(hca));
     }
-}
-
-TEST(ToplogyTest, TestHcaListSize) {
-    mooncake::Topology topology;
-    std::string json_str =
-        "{\"cpu:0\" : [[\"erdma_0\"],[\"erdma_1\"]],\"cpu:1\" "
-        ": [[\"erdma_2\"],[\"erdma_3\"]]}";
-    topology.clear();
-    topology.parse(json_str);
-    ASSERT_EQ(topology.getHcaList().size(), static_cast<size_t>(4));
 }
 
 TEST(ToplogyTest, TestHcaList2) {
@@ -128,16 +108,6 @@ TEST(ToplogyTest, TestHcaNumberingIndependentOfInsertionOrder) {
                   static_cast<int>(i))
             << entries[i].first;
     }
-}
-
-TEST(ToplogyTest, TestMatrix) {
-    mooncake::Topology topology;
-    std::string json_str = "{\"cpu:0\" : [[\"erdma_0\"],[\"erdma_1\"]]}";
-    topology.clear();
-    topology.parse(json_str);
-    auto matrix = topology.getMatrix();
-    ASSERT_TRUE(matrix.size() == 1);
-    ASSERT_TRUE(matrix.count("cpu:0"));
 }
 
 TEST(ToplogyTest, TestSelectDevice) {

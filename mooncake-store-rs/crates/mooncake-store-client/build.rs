@@ -1,16 +1,7 @@
-const SUPPORTED_KVCS_SDK_VERSION: &str = "0.4.0";
+const SUPPORTED_KVCS_SDK_VERSIONS: &[&str] = &["0.6.0", "1.0.1-dev.g5ec3cda7"];
 const DEFAULT_KVCS_SDK_ROOT: &str = "/opt/kvcs-sdk/latest";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let protoc = protoc_bin_vendored::protoc_bin_path()?;
-    std::env::set_var("PROTOC", protoc);
-
-    tonic_build::configure()
-        .build_client(true)
-        .build_server(true)
-        .compile_protos(&["proto/control_plane.proto"], &["proto"])?;
-
-    println!("cargo:rerun-if-changed=proto/control_plane.proto");
     println!("cargo:rerun-if-env-changed=MOONCAKE_ROOT_DIR");
     println!("cargo:rerun-if-env-changed=MOONCAKE_BUILD_DIR");
 
@@ -37,20 +28,18 @@ fn configure_kvcs_capi() -> Result<(), Box<dyn std::error::Error>> {
     let target_os = cargo_target_value("CARGO_CFG_TARGET_OS")?;
     let target_env = cargo_target_value("CARGO_CFG_TARGET_ENV")?;
     if target_os != "linux" || target_env != "gnu" {
-        return Err(format!(
-            "KVCS SDK {SUPPORTED_KVCS_SDK_VERSION} requires a Linux GNU target; got {target_os}-{target_env}"
-        )
-        .into());
+        return Err(
+            format!("KVCS SDK requires a Linux GNU target; got {target_os}-{target_env}").into(),
+        );
     }
     let target_arch = cargo_target_value("CARGO_CFG_TARGET_ARCH")?;
     let expected_sdk_arch = match target_arch.as_str() {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         _ => {
-            return Err(format!(
-                "KVCS SDK {SUPPORTED_KVCS_SDK_VERSION} supports only x86_64 and aarch64; got {target_arch}"
+            return Err(
+                format!("KVCS SDK supports only x86_64 and aarch64; got {target_arch}").into(),
             )
-            .into())
         }
     };
 
@@ -70,9 +59,9 @@ fn configure_kvcs_capi() -> Result<(), Box<dyn std::error::Error>> {
             package_metadata.display()
         )
     })?;
-    if version != SUPPORTED_KVCS_SDK_VERSION {
+    if !SUPPORTED_KVCS_SDK_VERSIONS.contains(&version) {
         return Err(format!(
-            "unsupported KVCS SDK version {version}; this adapter requires {SUPPORTED_KVCS_SDK_VERSION}"
+            "unsupported KVCS SDK version {version}; this adapter requires {SUPPORTED_KVCS_SDK_VERSIONS:?}"
         )
         .into());
     }
@@ -164,7 +153,13 @@ fn configure_nof_spdk() -> Result<(), Box<dyn std::error::Error>> {
     let object = out_dir.join("nof_spdk_shim.o");
     let archive = out_dir.join("libmooncake_nof_spdk_shim.a");
     let cflags = pkg_config_words(&["--cflags", "spdk_nvme", "spdk_env_dpdk", "spdk_syslibs"])?;
-    let libs = pkg_config_words(&["--libs", "spdk_nvme", "spdk_env_dpdk", "spdk_syslibs"])?;
+    let libs = pkg_config_words(&[
+        "--libs",
+        "--static",
+        "spdk_nvme",
+        "spdk_env_dpdk",
+        "spdk_syslibs",
+    ])?;
 
     let mut cc = std::process::Command::new("cc");
     cc.arg("-std=c11")
@@ -185,11 +180,27 @@ fn configure_nof_spdk() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=mooncake_nof_spdk_shim");
+    if libs.iter().any(|flag| flag == "-lspdk_rdma") {
+        // SPDK 23.01's pkg-config files omit these private dependencies.
+        println!("cargo:rustc-link-lib=ibverbs");
+        println!("cargo:rustc-link-lib=rdmacm");
+    }
     for token in libs {
         if let Some(path) = token.strip_prefix("-L") {
             println!("cargo:rustc-link-search=native={path}");
         } else if let Some(lib) = token.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
+            if lib.starts_with("spdk_") || lib.starts_with("rte_") {
+                // SPDK/DPDK register transports and allocators in constructors.
+                // Bundle the archives into the rlib so downstream cdylibs retain
+                // those constructors and do not drop DPDK through --as-needed.
+                if matches!(lib, "spdk_nvme" | "spdk_sock_posix" | "rte_mempool_ring") {
+                    println!("cargo:rustc-link-lib=static:+whole-archive={lib}");
+                } else {
+                    println!("cargo:rustc-link-lib=static={lib}");
+                }
+            } else {
+                println!("cargo:rustc-link-lib={lib}");
+            }
         } else if token == "-pthread" {
             println!("cargo:rustc-link-arg=-pthread");
         } else if let Some(arg) = token.strip_prefix("-Wl,") {

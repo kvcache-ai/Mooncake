@@ -1637,6 +1637,77 @@ TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
             .empty());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+
+    const std::string key =
+        "model-a@dcp:2@head_or_tp_rank:3@pp_rank:0@group:0@"
+        "cache_role:kv@cache_family:default@" +
+        hash;
+    ASSERT_TRUE(ParseVllmObjectKey(key, &parsed).empty());
+    EXPECT_EQ(parsed.logical_key, key);
+    EXPECT_EQ(parsed.namespace_prefix, "model-a");
+    EXPECT_EQ(parsed.full_hash, hash);
+    EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+}
+
+TEST(VllmObjectKeyParser, PreservesAscendModelPrefixAcrossRankLayouts) {
+    const std::string hash = "0123456789abcdef000000000000002e";
+    for (const auto* ranks : {"pcp1@dcp2", "pcp:1@dcp:2", "dcp:2"}) {
+        SCOPED_TRACE(ranks);
+        const auto key = std::string("tenant@model@v2@") + ranks +
+                         "@head_or_tp_rank:3@pp_rank:0@group:0@"
+                         "cache_role:kv@cache_family:default@" +
+                         hash;
+        ParsedSglangObjectKey parsed;
+        const auto error = ParseVllmObjectKey(key, &parsed);
+        EXPECT_TRUE(error.empty()) << error;
+        EXPECT_EQ(parsed.namespace_prefix, "tenant@model@v2");
+        EXPECT_EQ(parsed.logical_key, key);
+        EXPECT_EQ(parsed.full_hash, hash);
+        EXPECT_EQ(parsed.prefix.value, 46u);
+    }
+}
+
+TEST(VllmObjectKeyParser, RejectsMalformedAscendRankPairs) {
+    const std::string suffix =
+        "@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@"
+        "cache_family:default@0123456789abcdef";
+    for (const auto* ranks :
+         {"pcp0@dcp:1", "pcp:0@dcp1", "pcp:x@dcp:1", "pcp:0@dcp:-1", "dcp1"}) {
+        SCOPED_TRACE(ranks);
+        ParsedSglangObjectKey parsed;
+        EXPECT_FALSE(
+            ParseVllmObjectKey(std::string("model@") + ranks + suffix, &parsed)
+                .empty());
+    }
+}
+
+TEST(VllmObjectKeyParser, AcceptsAscendMetadataAcrossRankLayouts) {
+    const std::string hash(64, 'a');
+    for (const auto* ranks : {"pcp0@dcp0", "pcp:0@dcp:0", "dcp:0"}) {
+        const auto prefix =
+            std::string("model-a@") + ranks + "@head_or_tp_rank:0@pp_rank:0@";
+        for (const auto& tail : {
+                 "group:1@cache_role:kv@cache_family:default@" + hash,
+                 "group:0@cache_role:mtp@cache_family:default@" + hash,
+                 "group:0@cache_role:kv@cache_family:c2@" + hash,
+                 "group:0@cache_role:kv@cache_family:default@layer_id:1@" +
+                     hash,
+                 "group:0@cache_role:kv@cache_family:default@" + hash + "@1",
+             }) {
+            SCOPED_TRACE(prefix + tail);
+            ParsedSglangObjectKey parsed;
+            ASSERT_TRUE(ParseVllmObjectKey(prefix + tail, &parsed).empty());
+            EXPECT_EQ(parsed.full_hash, hash);
+            EXPECT_EQ(parsed.logical_key, prefix + tail);
+        }
+        for (const auto* invalid :
+             {"group:x@", "cache_role:@", "cache_family:@", "layer_id:-1@"}) {
+            SCOPED_TRACE(prefix + invalid);
+            ParsedSglangObjectKey parsed;
+            EXPECT_FALSE(
+                ParseVllmObjectKey(prefix + invalid + hash, &parsed).empty());
+        }
+    }
 }
 
 TEST(VllmObjectKeyParser, AcceptsCompactAscendLayerwiseLayouts) {

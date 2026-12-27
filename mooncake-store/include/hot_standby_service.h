@@ -18,7 +18,6 @@
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
-#include "ha/snapshot/batch_oplog/capture.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "ha/standby_metadata_store.h"
 #include "standby_state_machine.h"
@@ -27,6 +26,7 @@
 namespace mooncake {
 
 // Forward declarations
+class BatchOpLogSnapshotCoordinator;
 class MasterService;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
@@ -88,8 +88,6 @@ struct StandbySyncStatus {
  */
 class HotStandbyService {
    public:
-    using SyncStatusCallback = std::function<void(const StandbySyncStatus&)>;
-
     explicit HotStandbyService(const HotStandbyConfig& config);
     ~HotStandbyService();
 
@@ -194,39 +192,24 @@ class HotStandbyService {
      */
     bool ExportStandbySnapshot(StandbySnapshot& out) const;
 
-    std::optional<BatchOpLogSnapshotCapture> BeginBatchOpLogSnapshotCapture();
-    bool CopyNextBatchOpLogSnapshotChunk(size_t count,
-                                         BatchOpLogSnapshotCapture& capture,
-                                         std::vector<StandbyObjectEntry>& out);
-    void EndBatchOpLogSnapshotCapture(BatchOpLogSnapshotCapture& capture);
-
-    // N06 coordinator seams. These stay inert unless a coordinator is
-    // explicitly constructed by the caller.
-    std::optional<DurablePrefix> GetLastAppliedBatchOpLogSnapshotPrefix() const;
-    void CancelBatchOpLogSnapshotCapture();
-    using SnapshotLifecycleCallback = std::function<void()>;
-    void SetBatchOpLogSnapshotCaptureReleasedCallback(
-        SnapshotLifecycleCallback callback);
-    void SetBatchOpLogSnapshotPromotionCallback(
-        SnapshotLifecycleCallback callback);
-    void SetBatchOpLogSnapshotStopCallback(SnapshotLifecycleCallback callback);
+    // Optional non-owning coordinator invoked downward from ReplicationLoop at
+    // consistent PollOnce() cuts. Caller must outlive Start()/Stop().
+    void SetBatchOpLogSnapshotCoordinator(
+        BatchOpLogSnapshotCoordinator* coordinator);
 
     // Inject the new batch-OpLog bootstrap path. It owns no running state;
     // Start() gives it temporary stores and installs them only on success.
     void SetBatchOpLogSnapshotProvider(
         std::unique_ptr<BatchOpLogSnapshotProvider> provider);
 
-    // Notify callers when standby sync status changes. The callback is invoked
-    // from existing standby worker threads; no extra monitor thread is created.
-    void SetSyncStatusCallback(SyncStatusCallback callback);
+    // Injects a HaKvBackend used for Start()/replication and promotion
+    // catch-up instead of opening one via CreateHaKvBackend().
+    void SetBatchKvBackend(std::shared_ptr<HaKvBackend> backend);
 
-    /**
-     * @brief Test seam: inject a HaKvBackend used for Start()/replication and
-     *        promotion catch-up. When set, Start() skips live etcd connection
-     *        (and works even when STORE_USE_ETCD is OFF).
-     */
     void SetCatchUpBatchKvBackendForTesting(
-        std::shared_ptr<HaKvBackend> backend);
+        std::shared_ptr<HaKvBackend> backend) {
+        SetBatchKvBackend(std::move(backend));
+    }
 
     // Selects the durable OpLog backend opened by Start(). Defaults to etcd so
     // existing callers keep the previous connection path.
@@ -265,17 +248,11 @@ class HotStandbyService {
     ErrorCode FinalCatchUpBatchRecordsLocked(HaKvBackend& backend,
                                              PromotionCatchUpPolicy policy);
     void StopReplicationLoop();
-    void HandleSnapshotCaptureRequest(
-        const OpLogBatchStandbyPollResult& result);
-    void CancelSnapshotCapture();
-    void NotifySnapshotPromotion();
-    void NotifySnapshotStop();
+    void MaybeTakeBatchOpLogSnapshot(const OpLogBatchStandbyPollResult& result);
 
     ErrorCode PreparePromotionLocked(uint64_t current_applied_seq_id,
                                      PromotionCatchUpPolicy policy);
     ErrorCode CompletePromotionLocked();
-
-    void NotifySyncStatus();
 
     /**
      * @brief Main replication loop (runs in background thread)
@@ -302,7 +279,7 @@ class HotStandbyService {
     std::vector<StandbySegmentInfo> preserved_segments_;
     bool preserve_promotion_baseline_{false};
 
-    std::shared_ptr<HaKvBackend> catch_up_batch_kv_backend_for_testing_;
+    std::shared_ptr<HaKvBackend> injected_batch_kv_backend_;
 
     // Configuration for OpLog sync
     std::string oplog_endpoints_;
@@ -328,13 +305,10 @@ class HotStandbyService {
     std::atomic<bool> replication_loop_running_{false};
     std::mutex replication_loop_mutex_;
     std::condition_variable replication_loop_cv_;
-    mutable std::mutex batch_snapshot_cursor_mutex_;
-    std::optional<DurablePrefix> last_applied_batch_snapshot_prefix_;
 
-    std::shared_ptr<BatchOpLogSnapshotCapture::LeaseState>
-        snapshot_capture_state_{
-            std::make_shared<BatchOpLogSnapshotCapture::LeaseState>()};
-    std::optional<BatchOpLogSnapshotCapture> ready_snapshot_capture_;
+    std::atomic<BatchOpLogSnapshotCoordinator*>
+        batch_oplog_snapshot_coordinator_{nullptr};
+    std::atomic<bool> snapshot_cancel_requested_{false};
 
     // Synchronization
     // Stop publishes cancellation without waiting for mutex_, which Start holds
@@ -344,12 +318,6 @@ class HotStandbyService {
     std::mutex restore_cancel_mutex_;
     std::condition_variable restore_cancel_cv_;
     mutable std::mutex mutex_;
-    mutable std::mutex sync_status_callback_mutex_;
-    mutable std::mutex snapshot_lifecycle_callback_mutex_;
-    SyncStatusCallback sync_status_callback_;
-    SnapshotLifecycleCallback snapshot_capture_released_callback_;
-    SnapshotLifecycleCallback snapshot_promotion_callback_;
-    SnapshotLifecycleCallback snapshot_stop_callback_;
 };
 
 }  // namespace mooncake

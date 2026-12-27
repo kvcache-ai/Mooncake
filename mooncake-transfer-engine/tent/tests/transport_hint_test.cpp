@@ -30,7 +30,7 @@
 #include <vector>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -45,11 +45,11 @@ namespace {
 thread_local CUdeviceptr watched_pointer = 0;
 thread_local int pointer_queries = 0;
 thread_local int queries_before_failure = 0;
+using PointerGetAttributesFn = decltype(&::cuPointerGetAttributes);
+std::atomic<PointerGetAttributesFn> real_pointer_get_attributes{nullptr};
 }  // namespace
 
-extern "C" CUresult __real_cuPointerGetAttributes(
-    unsigned int count, CUpointer_attribute* attributes, void** values,
-    CUdeviceptr ptr);
+extern "C" void* __real_dlsym(void* handle, const char* name);
 
 extern "C" CUresult __wrap_cuPointerGetAttributes(
     unsigned int count, CUpointer_attribute* attributes, void** values,
@@ -57,7 +57,19 @@ extern "C" CUresult __wrap_cuPointerGetAttributes(
     if (watched_pointer && ptr == watched_pointer &&
         ++pointer_queries > queries_before_failure)
         return CUDA_ERROR_INVALID_CONTEXT;
-    return __real_cuPointerGetAttributes(count, attributes, values, ptr);
+    const auto real = real_pointer_get_attributes.load();
+    return real ? real(count, attributes, values, ptr)
+                : CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND;
+}
+
+extern "C" void* __wrap_dlsym(void* handle, const char* name) {
+    void* symbol = __real_dlsym(handle, name);
+    if (symbol && std::strcmp(name, "cuPointerGetAttributes") == 0) {
+        real_pointer_get_attributes.store(
+            reinterpret_cast<PointerGetAttributesFn>(symbol));
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    }
+    return symbol;
 }
 #endif
 
@@ -120,6 +132,12 @@ class FakeTransport : public Transport {
         caps.dram_to_dram = true;
     }
 
+    void enableGpuCapsForTest() {
+        caps.gpu_to_gpu = true;
+        caps.gpu_to_dram = true;
+        caps.dram_to_gpu = true;
+    }
+
     std::atomic<int> submit_calls{0};
     int warmup_calls = 0;
     int registration_calls = 0;
@@ -127,6 +145,8 @@ class FakeTransport : public Transport {
     std::vector<std::string> submitted_qp_pools;
     std::vector<size_t> submitted_request_counts;
     std::string fail_qp_pool_once;
+    // Requests of this length report FAILED when polled. Zero disables it.
+    size_t fail_length = 0;
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -156,7 +176,11 @@ class FakeTransport : public Transport {
             return Status::InternalError("injected submit failure" LOC_MARK);
         }
         for (const auto& req : reqs) {
-            fb->statuses.push_back({TransferStatusEnum::COMPLETED, req.length});
+            if (fail_length && req.length == fail_length)
+                fb->statuses.push_back({TransferStatusEnum::FAILED, 0});
+            else
+                fb->statuses.push_back(
+                    {TransferStatusEnum::COMPLETED, req.length});
             fb->task_count++;
         }
         return Status::OK();
@@ -171,9 +195,13 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
+    std::string export_attr;
+
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
         ++registration_calls;
         desc.transports.push_back(self_type_);
+        if (!export_attr.empty())
+            desc.transport_attrs[self_type_] = export_attr;
         return Status::OK();
     }
     Status addMemoryBuffer(std::vector<BufferDesc>& list,
@@ -623,6 +651,85 @@ TEST(TransportPolicy, SplitsRdmaSubBatchesByResolvedPolicy) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
 }
 
+// The Ascend platform classifies the source as device memory even for
+// a host vector. Exercise the same policy and task mappings on both builds.
+class DirectSubmitFake : public FakeTransport {
+   public:
+    explicit DirectSubmitFake(TransportType type) : FakeTransport(type) {
+        caps.gpu_to_dram = true;
+        caps.gpu_to_gpu = true;
+    }
+};
+
+TEST(TransportPolicy, UnregisteredSourcesRespectSizeAndNamedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small = {{"name", "small"},
+                  {"segment_type", "memory"},
+                  {"max_size", 128},
+                  {"transports", {"ascend"}}};
+    json large = {
+        {"name", "large"}, {"segment_type", "memory"}, {"transports", {"tcp"}}};
+    cfg->set("policy", json::array({small, large}));
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto direct = std::make_shared<DirectSubmitFake>(AscendDirect);
+    auto tcp = std::make_shared<DirectSubmitFake>(TCP);
+    engine.swapTransportForTest(AscendDirect, direct);
+    engine.swapTransportForTest(TCP, tcp);
+
+    std::vector<uint8_t> target(2048), source(2048);
+    ASSERT_TRUE(engine.registerLocalMemory(target.data(), target.size()).ok());
+    auto make_request = [&](size_t offset, size_t length) {
+        auto req = makeLocalWriteRequest(target.data() + offset, length);
+        req.source = source.data() + offset;
+        return req;
+    };
+    auto named = make_request(1024, 64);
+    named.policy_name = "large";
+    const auto batch = engine.allocateBatch(4);
+    ASSERT_TRUE(
+        engine
+            .submitTransfer(batch, {make_request(0, 64), make_request(64, 256),
+                                    make_request(512, 64), named})
+            .ok());
+    EXPECT_EQ(direct->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_EQ(tcp->submitted_request_counts, std::vector<size_t>({2}));
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(target.data(), target.size()).ok());
+}
+
+TEST(TransportPolicy, AppendedMergedOwnersPreservePublicLengths) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<DirectSubmitFake>(RDMA);
+    engine.swapTransportForTest(RDMA, rdma);
+    std::vector<uint8_t> buf(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+    const auto batch = engine.allocateBatch(4);
+    auto write = [&](size_t offset, size_t length) {
+        return makeLocalWriteRequest(buf.data() + offset, length);
+    };
+    ASSERT_TRUE(engine.submitTransfer(batch, {write(0, 16)}).ok());
+    ASSERT_TRUE(engine
+                    .submitTransfer(
+                        batch, {write(128, 64), write(512, 32), write(32, 96)})
+                    .ok());
+    EXPECT_EQ(rdma->submitted_request_counts, std::vector<size_t>({1, 2}));
+    const size_t lengths[] = {16, 64, 32, 96};
+    for (size_t i = 0; i < 4; ++i) {
+        TransferStatus status;
+        ASSERT_TRUE(engine.getTransferStatus(batch, i, status).ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, lengths[i]);
+    }
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
 // A failed homogeneous group may return without appending any transport task.
 // The next group must derive its task ID from the SubBatch's actual size, not
 // from the number of requests the engine intended to submit.
@@ -677,6 +784,448 @@ TEST(TransportPolicy, SyncFailureDoesNotShiftLaterGroupTaskIds) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// Verify DirectRouteCache keeps routes separate by request length whenever
+// TransportSelector reports size-constrained selector policies.
+TEST(TransportPolicy, DirectRouteCacheRespectsSizeConstrainedPolicies) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    json small_tcp;
+    small_tcp["name"] = "small-tcp";
+    small_tcp["segment_type"] = "memory";
+    small_tcp["max_size"] = 256;
+    small_tcp["transports"] = {"tcp"};
+    json large_rdma;
+    large_rdma["name"] = "large-rdma";
+    large_rdma["segment_type"] = "memory";
+    large_rdma["min_size"] = 257;
+    large_rdma["transports"] = {"rdma"};
+    cfg->set("policy", json::array({small_tcp, large_rdma}));
+
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->enableGpuCapsForTest();
+    fake_tcp->enableGpuCapsForTest();
+
+    std::vector<uint8_t> buf(4096, 0xAB);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    // Cycle 3 distinct slice sizes (64B -> TCP, 192B -> TCP, 512B -> RDMA)
+    // inside the same registered buffer, separated by gaps so they do not
+    // merge, exercising 4-way associativity for 3-slice-per-layer layouts
+    // (e.g. K/V/Indexer) alongside size-constrained policies.
+    std::vector<Request> reqs = {
+        makeLocalWriteRequest(buf.data() + 0, 64),
+        makeLocalWriteRequest(buf.data() + 128, 192),
+        makeLocalWriteRequest(buf.data() + 512, 512),
+        makeLocalWriteRequest(buf.data() + 1280, 64),
+        makeLocalWriteRequest(buf.data() + 1536, 192),
+        makeLocalWriteRequest(buf.data() + 2048, 512),
+    };
+    BatchID batch_id = engine.allocateBatch(reqs.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(fake_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(fake_rdma->submitted_request_counts.size(), 1u);
+    EXPECT_EQ(fake_tcp->submitted_request_counts[0], 4u);
+    EXPECT_EQ(fake_rdma->submitted_request_counts[0], 2u);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+// Verify DirectRouteCache is cleared and disabled for the rest of the batch if
+// any request triggers invalidateRemote() inside resolveTransport().
+TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
+    auto peer_cfg = makeMinimalP2PConfig();
+    peer_cfg->set("merge_requests", true);
+    TransferEngineImpl peer(peer_cfg);
+    ASSERT_TRUE(peer.available());
+    auto peer_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string peer_seg = peer.getSegmentName();
+    ASSERT_TRUE(peer_fabric->install(peer_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+    peer_fabric->enableGpuCapsForTest();
+    peer_tcp->enableGpuCapsForTest();
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+    peer.swapTransportForTest(TCP, peer_tcp);
+
+    std::vector<uint8_t> remote_buf_a(4096, 0x11);
+    std::vector<uint8_t> remote_buf_b(4096, 0x22);
+    // Initial remote state: buf_a supports FABRIC+TCP, buf_b supports TCP only.
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    auto client_cfg = makeMinimalP2PConfig();
+    client_cfg->set("merge_requests", true);
+
+    TransferEngineImpl client(client_cfg);
+    ASSERT_TRUE(client.available());
+    auto client_fabric = std::make_shared<FakeTransport>(FABRIC);
+    auto client_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string client_seg = client.getSegmentName();
+    ASSERT_TRUE(client_fabric->install(client_seg, nullptr, nullptr).ok());
+    ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+    client_fabric->enableGpuCapsForTest();
+    client_tcp->enableGpuCapsForTest();
+    client.swapTransportForTest(FABRIC, client_fabric);
+    client.swapTransportForTest(TCP, client_tcp);
+
+    SegmentID remote_id = 0;
+    ASSERT_TRUE(client.openSegment(remote_id, peer.getSegmentName()).ok());
+    // Prime client's thread-local remote cache with the initial peer metadata.
+    SegmentInfo initial_info;
+    ASSERT_TRUE(client.getSegmentInfo(remote_id, initial_info).ok());
+
+    // Now swap remote capabilities on peer: buf_a becomes TCP-only, buf_b
+    // gains FABRIC+TCP.
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, nullptr);
+    ASSERT_TRUE(
+        peer.registerLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    peer.swapTransportForTest(FABRIC, peer_fabric);
+
+    // Keep local_buf unregistered so pass_through preserves the A -> B -> C
+    // request order (matching UBMem / unregistered-source batches).
+    std::vector<uint8_t> local_buf(4096, 0x33);
+    auto make_remote_write = [&](size_t local_off, uint8_t* remote_base,
+                                 size_t remote_off, TransportType hint) {
+        Request r;
+        r.opcode = Request::WRITE;
+        r.source = local_buf.data() + local_off;
+        r.target_id = remote_id;
+        r.target_offset = reinterpret_cast<uint64_t>(remote_base) + remote_off;
+        r.length = 64;
+        r.transport_hint = hint;
+        return r;
+    };
+
+    // Request A hits stale cache -> FABRIC (or fresh -> TCP if proactive push
+    // already arrived). Request B hints FABRIC on buf_b, forcing
+    // invalidateRemote() if stale, refreshing buf_a to TCP-only. Request C
+    // targets buf_a with identical key to A and must NEVER reuse stale FABRIC.
+    std::vector<Request> reqs = {
+        make_remote_write(0, remote_buf_a.data(), 0, UNSPEC),
+        make_remote_write(128, remote_buf_b.data(), 0, FABRIC),
+        make_remote_write(256, remote_buf_a.data(), 128, UNSPEC),
+    };
+    BatchID batch_id = client.allocateBatch(reqs.size());
+    ASSERT_TRUE(client.submitTransfer(batch_id, reqs).ok());
+    ASSERT_EQ(client_tcp->submitted_request_counts.size(), 1u);
+    ASSERT_EQ(client_fabric->submitted_request_counts.size(), 1u);
+    // Request C (at minimum; also A if proactive invalidation beat submit)
+    // must route via TCP rather than reusing a stale FABRIC cache entry.
+    EXPECT_GE(client_tcp->submitted_request_counts[0], 1u);
+    EXPECT_LE(client_fabric->submitted_request_counts[0], 2u);
+    EXPECT_EQ(client_fabric->submitted_request_counts[0] +
+                  client_tcp->submitted_request_counts[0],
+              3u);
+
+    EXPECT_TRUE(client.freeBatch(batch_id).ok());
+    EXPECT_TRUE(client.closeSegment(remote_id).ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_a.data(), remote_buf_a.size())
+            .ok());
+    EXPECT_TRUE(
+        peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
+            .ok());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Merged public aliases share one physical task with their owner. Whether
+//    the owners form one policy group or several, every owner must read back
+//    its own SubBatch slot, and every alias must report its own owner's
+//    outcome.
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<Config> makeMergedPolicyConfig() {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    cfg->set("max_failover_attempts", 0);
+    json topology;
+    topology["cpu:0"] = {{"mlx5_0"}, {"mlx5_1"}};
+    cfg->set("topology/priority_matrix", topology);
+    json policy_a;
+    policy_a["name"] = "rdma-a";
+    policy_a["segment_type"] = "memory";
+    policy_a["transports"] = {"rdma"};
+    policy_a["devices"] = {"mlx5_0"};
+    policy_a["qp_pool"] = "pool-a";
+    json policy_b;
+    policy_b["name"] = "rdma-b";
+    policy_b["segment_type"] = "memory";
+    policy_b["transports"] = {"rdma"};
+    policy_b["devices"] = {"mlx5_1"};
+    policy_b["qp_pool"] = "pool-b";
+    cfg->set("policy", json::array({policy_a, policy_b}));
+    return cfg;
+}
+
+Request makePolicyWriteRequest(uint8_t* buf, size_t len, const char* policy) {
+    Request request = makeLocalWriteRequest(buf, len);
+    request.policy_name = policy;
+    return request;
+}
+
+std::vector<TransferStatusEnum> pollEachTask(
+    TransferEngineImpl& engine, BatchID batch_id,
+    const std::vector<Request>& requests) {
+    std::vector<TransferStatusEnum> result;
+    for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
+        TransferStatus status;
+        EXPECT_TRUE(engine.getTransferStatus(batch_id, task_id, status).ok());
+        if (status.s == TransferStatusEnum::COMPLETED) {
+            EXPECT_EQ(status.transferred_bytes, requests[task_id].length)
+                << "task " << task_id;
+        }
+        result.push_back(status.s);
+    }
+    return result;
+}
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerInOnePolicyGroup) {
+    // a0 and a1 are adjacent and merge into one owner; c is a second owner.
+    constexpr size_t kA0 = 1024, kA1 = 2048, kC = 512;
+    constexpr size_t kCOffset = 4096, kBufLen = 8192;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    // The alias either directly follows its owner or comes after c.
+    for (bool alias_last : {false, true}) {
+        for (size_t fail_length : {kA0 + kA1, kC}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "alias_last=" << alias_last
+                         << " fail_length=" << fail_length);
+            TransferEngineImpl engine(makeMergedPolicyConfig());
+            ASSERT_TRUE(engine.available());
+            std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+            installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+            fake_rdma->fail_length = fail_length;
+
+            std::vector<uint8_t> buf(kBufLen, 0xEE);
+            ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+            Request a0 = makePolicyWriteRequest(buf.data(), kA0, "rdma-a");
+            Request a1 =
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a");
+            Request c =
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a");
+            std::vector<Request> requests =
+                alias_last ? std::vector<Request>{a0, c, a1}
+                           : std::vector<Request>{a0, a1, c};
+
+            BatchID batch_id = engine.allocateBatch(requests.size());
+            ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+            // Both owners share one policy, so they go out in one call.
+            ASSERT_EQ(fake_rdma->submit_calls.load(), 1);
+            EXPECT_EQ(fake_rdma->submitted_request_counts,
+                      std::vector<size_t>{2});
+            const auto merged = fail_length == kA0 + kA1 ? kFail : kOk;
+            const auto single = fail_length == kC ? kFail : kOk;
+            std::vector<TransferStatusEnum> expected{merged, merged, single};
+            if (alias_last) expected = {merged, single, merged};
+            EXPECT_EQ(pollEachTask(engine, batch_id, requests), expected);
+
+            EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+            EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+        }
+    }
+}
+
+// Public order a0, b, a1, c: a0 and a1 merge under policy a, b uses policy b
+// and c is a second policy-a owner. The engine submits group A = {a0+a1, c}
+// first and group B = {b} second, so b lands in the last SubBatch slot even
+// though it is the second public task.
+struct MixedPolicyAliasLayout {
+    static constexpr size_t kA0 = 1024, kA1 = 2048, kB = 512, kC = 256;
+    static constexpr size_t kBOffset = 4096, kCOffset = 8192;
+    static constexpr size_t kBufLen = 12288;
+
+    std::vector<uint8_t> buf = std::vector<uint8_t>(kBufLen, 0xAB);
+
+    std::vector<Request> requests() {
+        return {makePolicyWriteRequest(buf.data(), kA0, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kBOffset, kB, "rdma-b"),
+                makePolicyWriteRequest(buf.data() + kA0, kA1, "rdma-a"),
+                makePolicyWriteRequest(buf.data() + kCOffset, kC, "rdma-a")};
+    }
+};
+
+TEST(TransportPolicy, MergedAliasesFollowTheirOwnerAcrossPolicyGroups) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    for (size_t fail_length :
+         {Layout::kA0 + Layout::kA1, Layout::kB, Layout::kC}) {
+        SCOPED_TRACE(::testing::Message() << "fail_length=" << fail_length);
+        TransferEngineImpl engine(makeMergedPolicyConfig());
+        ASSERT_TRUE(engine.available());
+        std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+        installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+        fake_rdma->fail_length = fail_length;
+
+        Layout layout;
+        ASSERT_TRUE(
+            engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+        const auto requests = layout.requests();
+        BatchID batch_id = engine.allocateBatch(requests.size());
+        ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+        ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+        EXPECT_EQ(fake_rdma->submitted_request_counts,
+                  (std::vector<size_t>{2, 1}));
+        EXPECT_EQ(fake_rdma->submitted_qp_pools,
+                  (std::vector<std::string>{"pool-a", "pool-b"}));
+        const auto merged =
+            fail_length == Layout::kA0 + Layout::kA1 ? kFail : kOk;
+        const auto b = fail_length == Layout::kB ? kFail : kOk;
+        const auto c = fail_length == Layout::kC ? kFail : kOk;
+        EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+                  (std::vector<TransferStatusEnum>{merged, b, merged, c}));
+
+        EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen)
+                .ok());
+    }
+}
+
+// A synchronous failure of group A must fail its merged alias with the owner,
+// and must not shift group B into a slot that was never appended.
+TEST(TransportPolicy, SyncGroupFailureFailsMergedAliasWithItsOwner) {
+    using Layout = MixedPolicyAliasLayout;
+    constexpr auto kOk = TransferStatusEnum::COMPLETED;
+    constexpr auto kFail = TransferStatusEnum::FAILED;
+    TransferEngineImpl engine(makeMergedPolicyConfig());
+    ASSERT_TRUE(engine.available());
+    std::shared_ptr<FakeTransport> fake_rdma, fake_tcp;
+    installFakeRdmaAndTcp(engine, fake_rdma, fake_tcp);
+    fake_rdma->fail_qp_pool_once = "pool-a";
+
+    Layout layout;
+    ASSERT_TRUE(
+        engine.registerLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
+    const auto requests = layout.requests();
+    BatchID batch_id = engine.allocateBatch(requests.size());
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    ASSERT_EQ(fake_rdma->submit_calls.load(), 2);
+    EXPECT_EQ(fake_rdma->submitted_request_counts, (std::vector<size_t>{2, 1}));
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 0);
+    EXPECT_EQ(pollEachTask(engine, batch_id, requests),
+              (std::vector<TransferStatusEnum>{kFail, kOk, kFail, kFail}));
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(layout.buf.data(), Layout::kBufLen).ok());
+}
+
+TEST(TransportHintTest, CrossProcessNvLinkRequiresPeerExportAttr) {
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE("mode=" + std::to_string(mode));
+        auto peer_cfg = makeMinimalP2PConfig();
+        auto client_cfg = makeMinimalP2PConfig();
+        if (mode == 1) {
+            json policy;
+            policy["name"] = "nvlink_first";
+            policy["segment_type"] = "memory";
+            policy["transports"] = {"nvlink", "tcp"};
+            client_cfg->set("policy", json::array({policy}));
+        } else if (mode == 2) {
+            client_cfg->set("use_legacy_transport_selection", true);
+        }
+        std::vector<uint8_t> peer_no_export(4096, 0x11);
+        std::vector<uint8_t> peer_with_export(4096, 0x22);
+        std::vector<uint8_t> local_buf(4096, 0x33);
+
+        TransferEngineImpl peer(peer_cfg);
+        TransferEngineImpl client(client_cfg);
+        ASSERT_TRUE(peer.available());
+        ASSERT_TRUE(client.available());
+
+        auto peer_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto peer_tcp = std::make_shared<FakeTransport>(TCP);
+        auto client_nvlink = std::make_shared<FakeTransport>(NVLINK);
+        auto client_tcp = std::make_shared<FakeTransport>(TCP);
+        std::string peer_seg = peer.getSegmentName();
+        std::string client_seg = client.getSegmentName();
+        ASSERT_TRUE(peer_nvlink->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(peer_tcp->install(peer_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_nvlink->install(client_seg, nullptr, nullptr).ok());
+        ASSERT_TRUE(client_tcp->install(client_seg, nullptr, nullptr).ok());
+        peer.swapTransportForTest(NVLINK, peer_nvlink);
+        peer.swapTransportForTest(TCP, peer_tcp);
+        client.swapTransportForTest(NVLINK, client_nvlink);
+        client.swapTransportForTest(TCP, client_tcp);
+
+        ASSERT_TRUE(peer.registerLocalMemory(peer_no_export.data(),
+                                             peer_no_export.size())
+                        .ok());
+        peer_nvlink->export_attr = "fake-nvlink-handle";
+        ASSERT_TRUE(peer.registerLocalMemory(peer_with_export.data(),
+                                             peer_with_export.size())
+                        .ok());
+        ASSERT_TRUE(
+            client.registerLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+
+        SegmentID peer_id = 0;
+        ASSERT_TRUE(client.openSegment(peer_id, peer.getSegmentName()).ok());
+
+        auto run_one = [&](SegmentID target_id, void* target_ptr) {
+            BatchID batch = client.allocateBatch(1);
+            Request req;
+            req.opcode = Request::READ;
+            req.source = local_buf.data();
+            req.target_id = target_id;
+            req.target_offset = reinterpret_cast<uint64_t>(target_ptr);
+            req.length = 64;
+            ASSERT_TRUE(client.submitTransfer(batch, {req}).ok());
+            ASSERT_TRUE(client.freeBatch(batch).ok());
+        };
+
+        // Peer CPU buffer tagged NVLINK+TCP without export attr skips NVLINK.
+        run_one(peer_id, peer_no_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 0);
+        EXPECT_EQ(client_tcp->submit_calls.load(), 1);
+
+        // Peer buffer with NVLink export attr still selects NVLINK.
+        run_one(peer_id, peer_with_export.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 1);
+
+        // Local-segment transfer without export attr still selects NVLINK.
+        run_one(LOCAL_SEGMENT_ID, local_buf.data());
+        EXPECT_EQ(client_nvlink->submit_calls.load(), 2);
+
+        EXPECT_TRUE(client.closeSegment(peer_id).ok());
+        EXPECT_TRUE(
+            client.unregisterLocalMemory(local_buf.data(), local_buf.size())
+                .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_with_export.data(),
+                                               peer_with_export.size())
+                        .ok());
+        EXPECT_TRUE(peer.unregisterLocalMemory(peer_no_export.data(),
+                                               peer_no_export.size())
+                        .ok());
+    }
 }
 
 }  // namespace

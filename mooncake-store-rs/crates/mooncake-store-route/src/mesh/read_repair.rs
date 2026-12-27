@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use mooncake_store_core::{ClientLease, ObjectKey, ObjectRoute, RouteCasRequest, RouteVersion};
+use mooncake_store_core::{
+    ClientLease, ObjectKey, ObjectRoute, RouteCasRequest, RouteState, RouteVersion,
+};
 use tracing::warn;
 
 use crate::mesh::selection::RouteAuthoritySelection;
@@ -123,6 +125,31 @@ pub(crate) fn merge_authority_value(
     }
 }
 
+fn prefer_same_version_candidate(
+    existing: &ObjectRoute,
+    candidate: &ObjectRoute,
+    namespace: &str,
+) -> bool {
+    // At the same version, Deleting precedes Active regardless of readability
+    // so read repair does not replace a delete fence with a readable Active route.
+    match (
+        candidate.state == RouteState::Deleting,
+        existing.state == RouteState::Deleting,
+    ) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => {
+            let candidate_readable = crate::route_has_readable_replicas(namespace, candidate);
+            let existing_readable = crate::route_has_readable_replicas(namespace, existing);
+            match (candidate_readable, existing_readable) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => canonical_route_key(candidate) < canonical_route_key(existing),
+            }
+        }
+    }
+}
+
 pub(crate) fn merge_fresher_route(
     current: &mut Option<ObjectRoute>,
     candidate: ObjectRoute,
@@ -134,13 +161,7 @@ pub(crate) fn merge_fresher_route(
         None => *current = Some(candidate),
         Some(existing) if candidate.version > existing.version => *current = Some(candidate),
         Some(existing) if candidate.version == existing.version && *existing != candidate => {
-            let candidate_readable = crate::route_has_readable_replicas(namespace, &candidate);
-            let existing_readable = crate::route_has_readable_replicas(namespace, existing);
-            let choose_candidate = match (candidate_readable, existing_readable) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => canonical_route_key(&candidate) < canonical_route_key(existing),
-            };
+            let choose_candidate = prefer_same_version_candidate(existing, &candidate, namespace);
             let version = candidate.version.0;
             warn!(
                 key = %key.0,
@@ -171,13 +192,7 @@ pub(crate) fn merge_route_listing(
             routes.insert(candidate.key.0.clone(), candidate);
         }
         Some(current) if candidate.version == current.version && *current != candidate => {
-            let candidate_readable = crate::route_has_readable_replicas(namespace, &candidate);
-            let existing_readable = crate::route_has_readable_replicas(namespace, current);
-            let choose_candidate = match (candidate_readable, existing_readable) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => canonical_route_key(&candidate) < canonical_route_key(current),
-            };
+            let choose_candidate = prefer_same_version_candidate(current, &candidate, namespace);
             let key_str = candidate.key.0.clone();
             let version = candidate.version.0;
             warn!(
@@ -245,6 +260,7 @@ mod tests {
 
     fn test_route(key: &str, version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,
@@ -272,6 +288,7 @@ mod tests {
 
     fn test_route_different_replica(key: &str, version: u64) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,
@@ -522,6 +539,141 @@ mod tests {
             assert_eq!(request.key, key);
             assert_eq!(request.expected, Some(RouteVersion(3)));
             assert_eq!(request.next, None);
+        }
+    }
+
+    #[test]
+    fn merge_fresher_route_prefers_materialized_nof_only_route_over_unreadable() {
+        struct ReadableFilterGuard(&'static str);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(self.0, None);
+            }
+        }
+
+        let namespace = "read-repair-nof-readable-test";
+        let _guard = ReadableFilterGuard(namespace);
+        crate::update_readable_filter(namespace, Some(std::collections::BTreeSet::new()));
+
+        let key = ObjectKey::new("key-nof".to_string());
+        let mut unreadable = test_route("key-nof", 3);
+        unreadable.replicas.clear();
+        unreadable.nof_backing = Some(mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: ClientRuntimeId::new("owner", ClientEpoch(1)),
+            object_locator: "loc-pending".to_string(),
+            length: 100,
+            checksum: Some(42),
+            state: mooncake_store_core::ColdBackingState::PendingOffload,
+            replicas: Vec::new(),
+        });
+
+        let mut materialized_nof = unreadable.clone();
+        materialized_nof.nof_backing.as_mut().unwrap().state =
+            mooncake_store_core::ColdBackingState::Materialized;
+
+        for (first, second) in [
+            (unreadable.clone(), materialized_nof.clone()),
+            (materialized_nof.clone(), unreadable.clone()),
+        ] {
+            let mut current = Some(first.clone());
+            merge_fresher_route(&mut current, second.clone(), "auth-a", &key, namespace);
+            assert_eq!(current, Some(materialized_nof.clone()));
+
+            let mut routes = BTreeMap::new();
+            merge_route_listing(&mut routes, first, "auth-a", namespace);
+            merge_route_listing(&mut routes, second, "auth-b", namespace);
+            assert_eq!(routes.get("key-nof"), Some(&materialized_nof));
+        }
+    }
+
+    #[test]
+    fn merge_equal_version_deleting_precedes_readable_active_in_all_orders_and_filter_modes() {
+        struct ReadableFilterGuard(&'static str);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(self.0, None);
+            }
+        }
+
+        let namespace = "read-repair-equal-version-deleting-test";
+        let _guard = ReadableFilterGuard(namespace);
+
+        let key = ObjectKey::new("key-del-fence".to_string());
+        let owner = ClientRuntimeId::new("owner", ClientEpoch(1));
+        let nof_backing = mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: owner.clone(),
+            object_locator: "loc-fence".to_string(),
+            length: 100,
+            checksum: Some(42),
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+
+        let mut active = test_route("key-del-fence", 4);
+        active.state = RouteState::Active;
+        active.nof_backing = Some(nof_backing.clone());
+
+        let mut deleting = active.clone();
+        deleting.state = RouteState::Deleting;
+        deleting.replicas.clear();
+
+        for filter in [
+            None,
+            Some(std::collections::BTreeSet::new()),
+            Some(std::collections::BTreeSet::from([owner.clone()])),
+        ] {
+            crate::update_readable_filter(namespace, filter);
+
+            for (first, second) in [
+                (deleting.clone(), active.clone()),
+                (active.clone(), deleting.clone()),
+            ] {
+                let mut current = Some(first.clone());
+                merge_fresher_route(&mut current, second.clone(), "auth-a", &key, namespace);
+                assert_eq!(current, Some(deleting.clone()));
+
+                let mut merged_val = Some(RouteAuthorityValue::Route(Box::new(first.clone())));
+                merge_authority_value(
+                    &mut merged_val,
+                    RouteAuthorityValue::Route(Box::new(second.clone())),
+                    "auth-b",
+                    &key,
+                    namespace,
+                );
+                assert_eq!(
+                    merged_val,
+                    Some(RouteAuthorityValue::Route(Box::new(deleting.clone())))
+                );
+
+                // Read repair must never replace Deleting(v4) with Active(v4); instead
+                // it repairs Active(v4) to Deleting(v4) while preserving nof_backing.
+                let best = merged_val.unwrap();
+                assert!(repair_request(
+                    &key,
+                    &best,
+                    &RouteAuthorityObservation::Present(RouteAuthorityValue::Route(Box::new(
+                        deleting.clone(),
+                    ))),
+                )
+                .is_none());
+                let repair = repair_request(
+                    &key,
+                    &best,
+                    &RouteAuthorityObservation::Present(RouteAuthorityValue::Route(Box::new(
+                        active.clone(),
+                    ))),
+                )
+                .expect("stale Active(v4) authority should be repaired to Deleting(v4)");
+                assert_eq!(repair.expected, Some(RouteVersion(4)));
+                assert_eq!(repair.next, Some(deleting.clone()));
+
+                let mut routes = BTreeMap::new();
+                merge_route_listing(&mut routes, first, "auth-a", namespace);
+                merge_route_listing(&mut routes, second, "auth-b", namespace);
+                assert_eq!(routes.get("key-del-fence"), Some(&deleting));
+            }
         }
     }
 }

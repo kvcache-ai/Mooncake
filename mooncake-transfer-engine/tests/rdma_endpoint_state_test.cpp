@@ -292,7 +292,7 @@ class RdmaEndPointTestPeer {
     class FakePostSend {
        public:
         FakePostSend(RdmaEndPoint &endpoint, WorkerPool &pool,
-                     PeerAutoGidSelection selection = {})
+                     PeerAutoGidSelection selection = {}, size_t qp_count = 1)
             : endpoint_(endpoint) {
             EXPECT_TRUE(endpoint_.qp_list_.empty());
             previous_pool_ = RdmaContextTestPeer::bindWorkerPool(
@@ -302,9 +302,11 @@ class RdmaEndPointTestPeer {
             qp_.context = &verbs_;
             qp_.qp_context = this;
             delete[] endpoint_.wr_depth_list_;
-            endpoint_.wr_depth_list_ = new std::atomic<int>[1]();
-            endpoint_.qp_list_ = {&qp_};
-            endpoint_.posted_fifo_.assign(1, {});
+            // The endpoint owns this array and releases it on destruction.
+            endpoint_.wr_depth_list_ =
+                std::make_unique<std::atomic<int>[]>(qp_count).release();
+            endpoint_.qp_list_.assign(qp_count, &qp_);
+            endpoint_.posted_fifo_.assign(qp_count, {});
             endpoint_.max_wr_depth_ = 1;
             endpoint_.status_.store(RdmaEndPoint::CONNECTED);
             endpoint_.connected_auto_gid_ = std::move(selection);
@@ -323,8 +325,9 @@ class RdmaEndPointTestPeer {
                     adaptive_congestion_control::OutcomeClass::kDerivedFlush,
                     adaptive_congestion_control::FailureScope::kOperation);
 #endif
-            endpoint_.cq_outstanding_->fetch_sub(
-                endpoint_.wr_depth_list_[0].exchange(0));
+            for (size_t i = 0; i < endpoint_.qp_list_.size(); ++i)
+                endpoint_.cq_outstanding_->fetch_sub(
+                    endpoint_.wr_depth_list_[i].exchange(0));
             endpoint_.posted_fifo_.clear();
             endpoint_.qp_list_.clear();
             RdmaContextTestPeer::bindWorkerPool(endpoint_.context_,
@@ -332,12 +335,15 @@ class RdmaEndPointTestPeer {
         }
 
         size_t calls = 0;
+        Transport::BatchDesc *cancel_on_first = nullptr;
         std::vector<Transport::Slice *> posted;
 
        private:
         static int postSend(ibv_qp *qp, ibv_send_wr *first, ibv_send_wr **bad) {
             auto &probe = *static_cast<FakePostSend *>(qp->qp_context);
             ++probe.calls;
+            if (probe.calls == 1 && probe.cancel_on_first)
+                probe.cancel_on_first->markCancelled();
             for (auto *wr = first; wr; wr = wr->next) {
                 auto *slice = reinterpret_cast<Transport::Slice *>(wr->wr_id);
                 EXPECT_EQ(slice->rdma.endpoint, &probe.endpoint_);
@@ -1081,6 +1087,36 @@ class PendingHandshakeTest : public ::testing::Test {
     Transport::TransferTask tasks[2];
     int old_conn_pause_ttl_ = 0;
 };
+
+TEST_F(PendingHandshakeTest, CancellationDuringFirstPostStopsSecondQp) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    auto &task = batch.task_list.emplace_back();
+    task.batch_id = batch.id;
+    task.slice_count = 2;
+    char data[2]{};
+    std::vector<Transport::Slice *> pending, failed;
+    for (size_t i = 0; i < 2; ++i) {
+        auto &slice = slices[i];
+        slice.task = &task;
+        slice.source_addr = &data[i];
+        slice.length = 1;
+        slice.opcode = Transport::TransferRequest::WRITE;
+        slice.status = Transport::Slice::PENDING;
+        pending.push_back(&slice);
+    }
+    auto endpoint = peers[0].context->findEndpoint(paths[0]);
+    RdmaEndPointTestPeer::FakePostSend posting(*endpoint, *peers[0].worker_pool,
+                                               {}, 2);
+    posting.cancel_on_first = &batch;
+    endpoint->submitPostSend(pending, failed);
+    EXPECT_EQ(posting.calls, 1u);
+    EXPECT_EQ(posting.posted, std::vector<Transport::Slice *>{&slices[0]});
+    EXPECT_EQ(pending, std::vector<Transport::Slice *>{&slices[1]});
+    EXPECT_EQ(slices[1].status, Transport::Slice::PENDING);
+    EXPECT_TRUE(failed.empty());
+}
 
 TEST_F(PendingHandshakeTest, NoCreditLeavesPendingCompletionContextUntouched) {
     auto endpoint = peers[0].context->findEndpoint(paths[0]);

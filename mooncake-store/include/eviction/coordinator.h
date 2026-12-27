@@ -8,6 +8,10 @@
 #include <optional>
 
 namespace mooncake {
+namespace test {
+class MasterServiceTestPeer;
+}  // namespace test
+
 namespace eviction {
 
 // Coordinates event-driven memory eviction wakeups, continuous draining,
@@ -92,6 +96,8 @@ class EvictionCoordinator {
     void Stop();
 
    private:
+    friend class ::mooncake::test::MasterServiceTestPeer;
+
     enum class MemState : uint8_t {
         kIdle,
         kAllocCooldown,
@@ -101,7 +107,17 @@ class EvictionCoordinator {
 
     void NotifyMemoryPressureSlow();
 
-    const Options options_;
+    void SetIdleSleepForTesting(std::chrono::milliseconds idle_sleep) {
+        {
+            std::lock_guard lock(mutex_);
+            options_.idle_sleep = idle_sleep;
+            mem_state_.store(MemState::kWakePending, std::memory_order_release);
+        }
+        wake_cv_.notify_all();
+    }
+
+    // Guarded by mutex_.
+    Options options_;
 
     alignas(64) std::atomic<MemState> mem_state_{MemState::kIdle};
 
@@ -114,6 +130,7 @@ class EvictionCoordinator {
     // recorded.
     uint64_t async_progress_{0};
     uint64_t async_progress_recorded_{0};
+    std::atomic<bool> waiting_{false};
     bool stopped_{false};
 };
 

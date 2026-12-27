@@ -1,141 +1,62 @@
-struct MembershipSyncHandle {
-    shutdown: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl MembershipSyncHandle {
-    fn disabled() -> Self {
-        Self {
-            shutdown: None,
-            thread: None,
+fn spawn_membership_sync(
+    runtime: &ClientRuntimeId,
+    metadata: Arc<dyn MetadataBackend>,
+    live_client_cache: SharedLiveClientCache,
+    cold_tier_device_cache: Option<SharedColdTierDeviceCache>,
+    interval: Duration,
+    namespace: String,
+    suspect_runtime_cache: SharedSuspectRuntimeCache,
+) -> Result<MembershipSyncHandle> {
+    MembershipSyncHandle::spawn(runtime, interval, move |consecutive_failures| {
+        let mut any_failed = false;
+        match refresh_live_client_cache(
+            metadata.as_ref(),
+            &live_client_cache,
+            "live_client_snapshot_refresh",
+        ) {
+            Ok(leases) => {
+                let readable = suspect_runtime_cache.readable_runtimes(&leases);
+                mooncake_store_route::update_readable_filter(
+                    &namespace,
+                    Some(readable),
+                );
+            }
+            Err(error) => {
+                any_failed = true;
+                tracing::warn!(
+                    error = %error,
+                    consecutive_failures,
+                    "background live-client refresh failed"
+                );
+            }
         }
-    }
-
-    fn spawn(
-        runtime: &ClientRuntimeId,
-        metadata: Arc<dyn MetadataBackend>,
-        live_client_cache: SharedLiveClientCache,
-        cold_tier_device_cache: Option<SharedColdTierDeviceCache>,
-        interval: Duration,
-        namespace: String,
-        suspect_runtime_cache: SharedSuspectRuntimeCache,
-    ) -> Result<Self> {
-        if interval.is_zero() {
-            return Ok(Self::disabled());
+        if let Err(error) = refresh_due_tenant_quota_policy_cache(
+            metadata.as_ref(),
+            &live_client_cache,
+        ) {
+            any_failed = true;
+            tracing::warn!(
+                error = %error,
+                "background tenant policy cache refresh failed"
+            );
         }
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
-        let stable_id = runtime.stable_id.0.clone();
-        let initial_delay = membership_initial_refresh_delay(runtime, interval);
-        let thread = std::thread::Builder::new()
-            .name(format!("mooncake-membership-sync-{stable_id}"))
-            .spawn(move || {
-                let mut wait = initial_delay;
-                let mut consecutive_failures: u32 = 0;
-                const MAX_BACKOFF_MULTIPLIER: u32 = 6; // caps at interval * 2^6 = 64x
-                loop {
-                    match shutdown_rx.recv_timeout(wait) {
-                        Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            let mut any_failed = false;
-                            match refresh_live_client_cache(
-                                metadata.as_ref(),
-                                &live_client_cache,
-                                "live_client_snapshot_refresh",
-                            ) {
-                                Ok(leases) => {
-                                    let readable = {
-                                        let mut suspects = suspect_runtime_cache.lock();
-                                        suspects.reconcile_with_leases(&leases);
-                                        leases
-                                            .iter()
-                                            .filter(|l| l.state.serves_reads())
-                                            .filter(|l| !suspects.contains(&l.runtime))
-                                            .map(|l| l.runtime.clone())
-                                            .collect::<BTreeSet<_>>()
-                                    };
-                                    mooncake_store_route::update_readable_filter(
-                                        &namespace,
-                                        Some(readable),
-                                    );
-                                }
-                                Err(error) => {
-                                    any_failed = true;
-                                    tracing::warn!(
-                                        error = %error,
-                                        consecutive_failures,
-                                        "background live-client refresh failed"
-                                    );
-                                }
-                            }
-                            if let Err(error) = refresh_due_tenant_quota_policy_cache(
-                                metadata.as_ref(),
-                                &live_client_cache,
-                            ) {
-                                any_failed = true;
-                                tracing::warn!(
-                                    error = %error,
-                                    "background tenant policy cache refresh failed"
-                                );
-                            }
-                            // Cold-tier device refresh is best-effort and excluded
-                            // from the main membership backoff. Skip it entirely
-                            // when this runtime has no local backend.
-                            if let Some(ref cache) = cold_tier_device_cache {
-                                if let Err(error) = refresh_cold_tier_device_cache(
-                                    metadata.as_ref(),
-                                    cache,
-                                    "cold_tier_device_snapshot_refresh",
-                                ) {
-                                    tracing::warn!(
-                                        error = %error,
-                                        "background cold tier device cache refresh failed"
-                                    );
-                                }
-                            }
-                            if any_failed {
-                                consecutive_failures = consecutive_failures
-                                    .saturating_add(1)
-                                    .min(MAX_BACKOFF_MULTIPLIER);
-                                let backoff = interval
-                                    .saturating_mul(1u32 << consecutive_failures)
-                                    .min(Duration::from_secs(120));
-                                tracing::debug!(
-                                    consecutive_failures,
-                                    backoff_ms = backoff.as_millis() as u64,
-                                    "membership sync backing off after failure"
-                                );
-                                wait = backoff;
-                            } else {
-                                consecutive_failures = 0;
-                                wait = interval;
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|error| {
-                StoreError::Transport(format!("failed to spawn membership sync worker: {error}"))
-            })?;
-        Ok(Self {
-            shutdown: Some(shutdown_tx),
-            thread: Some(thread),
-        })
-    }
-
-    fn shutdown(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
+        // Cold-tier device refresh is best-effort and excluded
+        // from the main membership backoff. Skip it entirely
+        // when this runtime has no local backend.
+        if let Some(ref cache) = cold_tier_device_cache {
+            if let Err(error) = refresh_cold_tier_device_cache(
+                metadata.as_ref(),
+                cache,
+                "cold_tier_device_snapshot_refresh",
+            ) {
+                tracing::warn!(
+                    error = %error,
+                    "background cold tier device cache refresh failed"
+                );
+            }
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Drop for MembershipSyncHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+        any_failed
+    })
 }
 
 struct AsyncEvictionHandle {
@@ -856,34 +777,5 @@ pub(crate) fn refresh_cold_tier_device_cache(
             Ok(cached_devices)
         }
         Err(error) => Err(error),
-    }
-}
-
-fn membership_initial_refresh_delay(runtime: &ClientRuntimeId, interval: Duration) -> Duration {
-    let interval_ms = interval.as_millis().min(u128::from(u64::MAX)) as u64;
-    Duration::from_millis(stable_phase_spread_ms(
-        &runtime.to_string(),
-        interval_ms,
-        "membership_refresh",
-    ))
-}
-
-#[cfg(test)]
-mod membership_sync_tests {
-    use super::*;
-
-    #[test]
-    fn membership_initial_refresh_delay_is_stably_spread() {
-        let runtime = ClientRuntimeId::new("membership-a", ClientEpoch(7));
-        let delay = membership_initial_refresh_delay(&runtime, Duration::from_millis(3_000));
-        assert!((1..=3_000).contains(&delay.as_millis()));
-        assert_eq!(
-            delay,
-            membership_initial_refresh_delay(&runtime, Duration::from_millis(3_000))
-        );
-        assert_eq!(
-            membership_initial_refresh_delay(&runtime, Duration::ZERO),
-            Duration::ZERO
-        );
     }
 }

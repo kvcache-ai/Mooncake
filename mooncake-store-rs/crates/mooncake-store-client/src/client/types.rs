@@ -179,6 +179,7 @@ impl NamespaceQuota {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplicationPolicy {
+    pub storage_policy: mooncake_store_core::ObjectStoragePolicy,
     pub replica_count: Option<usize>,
     pub with_soft_pin: bool,
     pub preferred_segments: Vec<SegmentName>,
@@ -190,6 +191,7 @@ pub struct ReplicationPolicy {
 impl Default for ReplicationPolicy {
     fn default() -> Self {
         Self {
+            storage_policy: mooncake_store_core::ObjectStoragePolicy::default(),
             replica_count: None,
             with_soft_pin: false,
             preferred_segments: Vec::new(),
@@ -203,6 +205,11 @@ impl Default for ReplicationPolicy {
 impl ReplicationPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn storage_policy(mut self, policy: mooncake_store_core::ObjectStoragePolicy) -> Self {
+        self.storage_policy = policy;
+        self
     }
 
     pub fn replica_count(mut self, replica_count: usize) -> Self {

@@ -2,8 +2,10 @@ mod cold_tier_exporter;
 mod cold_tier_registry;
 mod exporter;
 mod metadata;
+mod peer_rpc;
 mod process;
 mod profiling;
+pub(crate) use peer_rpc::install_peer_rpc_metrics;
 pub(crate) mod registry;
 
 use is_terminal::IsTerminal;
@@ -231,6 +233,7 @@ impl Drop for InflightGuard {
 }
 
 pub fn init_tracing(filter: Option<&str>) -> Result<()> {
+    install_peer_rpc_metrics();
     if TRACING_STATE.get().is_some() {
         return Ok(());
     }

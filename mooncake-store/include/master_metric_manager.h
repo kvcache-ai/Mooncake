@@ -188,6 +188,8 @@ class MasterMetricManager {
     void inc_exist_key_failures(int64_t val = 1);
     void inc_remove_requests(int64_t val = 1);
     void inc_remove_failures(int64_t val = 1);
+    void inc_remove_by_prefixes_requests(int64_t val = 1);
+    void inc_remove_by_prefixes_failures(int64_t val = 1);
     void inc_remove_by_regex_requests(int64_t val = 1);
     void inc_remove_by_regex_failures(int64_t val = 1);
     void inc_remove_all_requests(int64_t val = 1);
@@ -727,6 +729,8 @@ class MasterMetricManager {
     ylt::metric::counter_t exist_key_failures_;
     ylt::metric::counter_t remove_requests_;
     ylt::metric::counter_t remove_failures_;
+    ylt::metric::counter_t remove_by_prefixes_requests_;
+    ylt::metric::counter_t remove_by_prefixes_failures_;
     ylt::metric::counter_t remove_by_regex_requests_;
     ylt::metric::counter_t remove_by_regex_failures_;
     ylt::metric::counter_t remove_all_requests_;

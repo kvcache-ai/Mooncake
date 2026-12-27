@@ -67,8 +67,10 @@ ClientBufferAllocator::ClientBufferAllocator(
         allocator_ = nullptr;
         return;
     }
-    // Align to 64 bytes(cache line size) for better cache performance
-    constexpr size_t alignment = 64;
+    // NoF without SGL requires block-aligned slices. A 4 KiB DMA pool base
+    // preserves alignment for block-sized staging allocations; ordinary host
+    // pools retain their cache-line alignment.
+    const size_t alignment = dma_allocator_ ? 4096 : 64;
     if (use_hugepage_) {
         buffer_ = allocate_buffer_mmap_memory(size, alignment);
 #ifndef USE_VRAM_SEGMENT
@@ -136,6 +138,22 @@ std::optional<BufferHandle> ClientBufferAllocator::allocate(size_t size) {
 
     return std::make_optional<BufferHandle>(shared_from_this(),
                                             std::move(*handle));
+}
+
+std::optional<BufferHandle> ClientBufferAllocator::allocateExact(size_t size) {
+    if (!allocator_) {
+        return std::nullopt;
+    }
+    auto handle = allocator_->allocateExact(size);
+    if (!handle) {
+        return std::nullopt;
+    }
+    return std::make_optional<BufferHandle>(shared_from_this(),
+                                            std::move(*handle));
+}
+
+uint64_t ClientBufferAllocator::totalFreeSpace() const {
+    return allocator_ ? allocator_->storageReport().totalFreeSpace : 0;
 }
 
 BufferHandle::BufferHandle(
