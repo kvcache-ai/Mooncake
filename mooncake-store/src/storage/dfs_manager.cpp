@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "config/distributed_storage_config.h"
+#include "eviction/cache_entry_age.h"
 #include "metadata/namespace_table.h"
 #include "metadata/object_view.h"
 #include "storage/distributed/dfs_allocator_interface.h"
@@ -363,6 +364,8 @@ void DfsManager::RunShardEviction() {
                 }
 
                 accepted[i] = true;
+                eviction::CacheEntryAge age(metadata,
+                                            host_.cache_entry_metrics_sample);
                 const size_t erased =
                     metadata.EraseReplicas([&](const Replica& replica) {
                         return MatchesShardCandidate(replica,
@@ -370,8 +373,11 @@ void DfsManager::RunShardEviction() {
                                                      candidate.offset) &&
                                !replica.is_processing();
                     });
-                if (erased > 0 && !metadata.IsValid()) {
-                    host_.tear_down(*ns, *guard);
+                if (erased > 0) {
+                    age.ObserveIfEvicted();
+                    if (!metadata.IsValid()) {
+                        host_.tear_down(*ns, *guard);
+                    }
                 }
             }
         });
@@ -501,11 +507,14 @@ bool DfsManager::RunBucketEvictionInternal(bool force_one) {
                     }
                     auto& metadata = guard->metadata();
                     const auto lease_deadline = metadata.EvictionDeadline();
+                    eviction::CacheEntryAge age(
+                        metadata, host_.cache_entry_metrics_sample);
                     const size_t erased =
                         metadata.EraseReplicas([&](const Replica& replica) {
                             return MatchesCandidate(replica, candidate);
                         });
                     if (erased > 0) {
+                        age.ObserveIfEvicted();
                         keep_until = std::max(keep_until, lease_deadline);
                         if (!metadata.IsValid()) {
                             host_.tear_down(*ns, *guard);

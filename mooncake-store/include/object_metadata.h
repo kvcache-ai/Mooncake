@@ -135,6 +135,15 @@ struct ObjectMetadata {
     ObjectMetadata(ObjectMetadata&&) = delete;
     ObjectMetadata& operator=(ObjectMetadata&&) = delete;
 
+    bool HasCacheStoreReplica() const {
+        return HasReplica([](const Replica& replica) {
+            return replica.is_completed() &&
+                   !replica.has_invalid_mem_handle() &&
+                   !replica.has_invalid_nof_handle() &&
+                   !replica.has_stale_local_disk_client();
+        });
+    }
+
     // Updated by UpsertStart (Case B) to reflect the new writer.
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
@@ -188,7 +197,10 @@ struct ObjectMetadata {
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
+    bool disk_cache_total_accounted : 1 {false};
+    // Shares the accounting flag's byte. HA restore publishes with a
+    // synthetic put_start_time, which must not be used as a write timestamp.
+    bool restored_without_write_time : 1 {false};
     // Occupies the existing 1-byte padding slot immediately before the 16-byte
     // lease union so the tag and `inline_lease_` share one cache line with zero
     // sizeof(ObjectMetadata) growth relative to a standalone shared_ptr<Lease>.
