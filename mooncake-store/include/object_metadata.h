@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -663,6 +664,35 @@ struct ObjectMetadata {
 
     size_t CountReplicas() const {
         return CountReplicas([](const Replica&) { return true; });
+    }
+
+    // Sum of part lengths over replicas matching `pred_fn`. Each replica of a
+    // part carries that part alone, so summing per part matches the memory or
+    // storage actually held by those replicas.
+    template <typename Pred>
+    uint64_t SumReplicaBytes(Pred&& pred_fn) const {
+        uint64_t bytes = 0;
+        for (const auto& [index, slot] : slots_) {
+            (void)index;
+            if (!slot.part.has_value()) {
+                continue;
+            }
+            const auto matched = static_cast<uint64_t>(
+                std::ranges::count_if(slot.part->replicas(), pred_fn));
+            if (matched == 0) {
+                continue;
+            }
+            const unsigned __int128 part_bytes =
+                static_cast<unsigned __int128>(slot.part->length()) * matched;
+            const uint64_t capped =
+                part_bytes > std::numeric_limits<uint64_t>::max()
+                    ? std::numeric_limits<uint64_t>::max()
+                    : static_cast<uint64_t>(part_bytes);
+            bytes = capped > std::numeric_limits<uint64_t>::max() - bytes
+                        ? std::numeric_limits<uint64_t>::max()
+                        : bytes + capped;
+        }
+        return bytes;
     }
 
     Replica* GetReplicaByID(const ReplicaID& id) {

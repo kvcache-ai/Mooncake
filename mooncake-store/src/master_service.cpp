@@ -336,14 +336,15 @@ struct MasterService::MemoryEviction {
             metadata::Namespace&, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
             ObjectMetadata& metadata = hold.metadata();
-            // Taken before the replicas go: a part leaves the object with the
-            // last of its replicas, so its length is gone with them.
-            const size_t object_length = metadata.TotalLength();
+            const auto in_plan = [&plan](const Replica& replica) {
+                return InPlan(plan, replica);
+            };
+            // Sum per part before the replicas go: a part leaves the object
+            // with the last of its replicas, so its length is gone with them.
+            const uint64_t released_bytes = metadata.SumReplicaBytes(in_plan);
             eviction::Effect effect;
-            effect.detached = service_.PopReplicasWithCacheTotalAccounting(
-                metadata, [&plan](const Replica& replica) {
-                    return InPlan(plan, replica);
-                });
+            effect.detached =
+                service_.PopReplicasWithCacheTotalAccounting(metadata, in_plan);
             std::vector<ReplicaID> released_ids;
             released_ids.reserve(effect.detached.size());
             for (const auto& replica : effect.detached) {
@@ -351,7 +352,7 @@ struct MasterService::MemoryEviction {
             }
             service_.dynamic_replication_.RecordReplicaRemoval(metadata,
                                                                released_ids);
-            effect.released_bytes = object_length * effect.detached.size();
+            effect.released_bytes = released_bytes;
             effect.needs_teardown = !metadata.IsValid();
             effect.outcome = effect.needs_teardown
                                  ? eviction::Outcome::kDropped
@@ -396,6 +397,7 @@ struct MasterService::MemoryEviction {
                     << ", stopping eviction scan";
                 return tl::make_unexpected(reservation.error());
             }
+            const uint64_t released_bytes = metadata.SumReplicaBytes(in_plan);
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(in_plan, [&removed_ids](Replica& replica) {
                 removed_ids.push_back(replica.id());
@@ -426,7 +428,7 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(persisted.error());
             }
             eviction::Effect effect;
-            effect.released_bytes = metadata.TotalLength() * removed_ids.size();
+            effect.released_bytes = released_bytes;
             effect.outcome = remaining.empty() ? eviction::Outcome::kDropped
                                                : eviction::Outcome::kDemoted;
             return effect;
@@ -9664,9 +9666,13 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
             result.skipped_object = true;
             continue;
         }
+        const uint64_t freed_bytes =
+            metadata.SumReplicaBytes(&Replica::fn_is_memory_replica);
         const int64_t freed =
-            metadata.TotalLength() *
-            metadata.CountReplicas(&Replica::fn_is_memory_replica);
+            freed_bytes >
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                ? std::numeric_limits<int64_t>::max()
+                : static_cast<int64_t>(freed_bytes);
         if (enable_ha_ && enable_oplog_) {
             auto persisted =
                 MarkRemovedAndPersist(tenant_id, candidate.key, metadata);
@@ -11970,15 +11976,17 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         }
         if (task->alloc_id != 0) {
             const ReplicaID alloc_id = task->alloc_id;
-            const auto* alloc = metadata.GetReplicaByID(alloc_id);
-            const bool was_memory =
-                alloc != nullptr && alloc->is_memory_replica();
+            const uint64_t alloc_memory_bytes =
+                metadata.SumReplicaBytes([alloc_id](const Replica& replica) {
+                    return replica.id() == alloc_id &&
+                           replica.is_memory_replica();
+                });
             const size_t erased = EraseReplicasWithCacheTotalAccounting(
                 accessor, [alloc_id](const Replica& replica) {
                     return replica.id() == alloc_id;
                 });
-            if (was_memory && erased > 0) {
-                freed_memory_bytes += metadata.TotalLength();
+            if (erased > 0) {
+                freed_memory_bytes += alloc_memory_bytes;
             }
         }
         LOG(WARNING) << "Promotion task expired for key: " << key;
@@ -12357,13 +12365,14 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", skipping eviction";
                 continue;
             }
+            const uint64_t released_bytes =
+                metadata.SumReplicaBytes(is_evictable_nof_replica);
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(is_evictable_nof_replica,
                                    [&removed_ids](Replica& replica) {
                                        removed_ids.push_back(replica.id());
                                        replica.mark_removed();
                                    });
-            const size_t removed_count = removed_ids.size();
             tl::expected<uint64_t, ErrorCode> persist_result;
             if (remaining.empty()) {
                 persist_result = AppendReservedOpLogWithDurableFinalize(
@@ -12393,20 +12402,21 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", skipping eviction";
                 continue;
             }
-            total_freed_size += metadata.TotalLength() * removed_count;
+            total_freed_size += released_bytes;
             evicted_count++;
             continue;
         }
 
-        // Taken before the replicas go: a part leaves the object with the last
-        // of its replicas, so its length is gone with them.
-        const size_t object_length = metadata.TotalLength();
+        // Sum per part before the replicas go: a part leaves the object with
+        // the last of its replicas, so its length is gone with them.
+        const uint64_t released_bytes =
+            metadata.SumReplicaBytes(is_evictable_nof_replica);
         const size_t erased = metadata.EraseReplicas(is_evictable_nof_replica);
         if (erased == 0) {
             continue;
         }
 
-        total_freed_size += object_length * erased;
+        total_freed_size += released_bytes;
         evicted_count++;
         if (!metadata.IsValid()) {
             accessor.Erase();

@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include "master_metric_manager.h"
 #include "master_service_test_fixture.h"
 #include "metadata_store.h"
 
@@ -618,6 +619,93 @@ TEST_F(MasterServicePartTest, DoesNotEvictAnIncompleteObject) {
     MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
 
     EXPECT_FALSE(service.ExistKey(key, TenantId::Default()).value());
+}
+
+// Each replica of a part holds that part alone. Evicting a multi-part object
+// must credit the sum of the detached parts' lengths rather than multiplying
+// TotalLength() by the detached replica count, so ByteGoal eviction does not
+// stop early and eviction byte metrics match what was actually freed.
+TEST_F(MasterServicePartTest, EvictNamespaceMemoryCountsMultiPartBytesPerPart) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    constexpr size_t kSegmentSize = 64 * 1024 * 1024;
+    const UUID client = PrepareSimpleSegment(service, "part_evict_segment",
+                                             kDefaultSegmentBase, kSegmentSize)
+                            .client_id;
+
+    constexpr uint32_t kPartCount = 4;
+    constexpr uint64_t kPartLength =
+        1024 * 1024;  // 1 MiB per part -> 4 MiB/obj
+    constexpr size_t kObjectCount = 5;
+    std::vector<std::string> keys;
+    keys.reserve(kObjectCount);
+    for (size_t i = 0; i < kObjectCount; ++i) {
+        keys.push_back("multipart_byte_goal_" + std::to_string(i));
+        for (uint32_t p = 0; p < kPartCount; ++p) {
+            auto started = service.PutStart(client, keys.back(),
+                                            TenantId::Default(), kPartLength,
+                                            OneMemoryReplica(), p, kPartCount);
+            ASSERT_TRUE(started.has_value()) << toString(started.error());
+            ASSERT_TRUE(service
+                            .PutEnd(client,
+                                    ObjectMeta{keys.back(), std::nullopt},
+                                    TenantId::Default(), ReplicaType::MEMORY, p,
+                                    StartedIds(started))
+                            .has_value());
+        }
+        ASSERT_TRUE(service.ExistKey(keys.back(), TenantId::Default()).value());
+    }
+
+    constexpr uint64_t kTargetBytes = 16ULL * 1024 * 1024;  // 4 objects
+    const auto result = MasterServiceTestPeer(service).EvictNamespaceMemory(
+        TenantId::Default(), kTargetBytes);
+    EXPECT_EQ(result.evicted_objects, 4u);
+    EXPECT_EQ(result.freed_bytes, kTargetBytes);
+
+    size_t remaining = 0;
+    for (const auto& key : keys) {
+        if (service.ExistKey(key, TenantId::Default()).value_or(false)) {
+            ++remaining;
+        }
+    }
+    EXPECT_EQ(remaining, 1u);
+}
+
+TEST_F(MasterServicePartTest,
+       BatchEvictReportsHeterogeneousMultiPartBytesAccurately) {
+    MasterService service(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build());
+    const UUID client = PrepareSimpleSegment(service).client_id;
+
+    const std::string key = "multipart_heterogeneous_evict";
+    const std::vector<uint64_t> part_lengths = {64 * 1024, 128 * 1024,
+                                                256 * 1024, 512 * 1024};
+    uint64_t expected_total = 0;
+    for (uint32_t p = 0; p < part_lengths.size(); ++p) {
+        expected_total += part_lengths[p];
+        auto started = service.PutStart(
+            client, key, TenantId::Default(), part_lengths[p],
+            OneMemoryReplica(), p, static_cast<uint32_t>(part_lengths.size()));
+        ASSERT_TRUE(started.has_value()) << toString(started.error());
+        ASSERT_TRUE(service
+                        .PutEnd(client, ObjectMeta{key, std::nullopt},
+                                TenantId::Default(), ReplicaType::MEMORY, p,
+                                StartedIds(started))
+                        .has_value());
+    }
+    ASSERT_TRUE(service.ExistKey(key, TenantId::Default()).value());
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t evicted_before = metrics.get_evicted_size();
+    const int64_t mem_evicted_before = metrics.get_mem_evicted_size();
+
+    MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
+
+    EXPECT_FALSE(service.ExistKey(key, TenantId::Default()).value());
+    EXPECT_EQ(metrics.get_evicted_size() - evicted_before,
+              static_cast<int64_t>(expected_total));
+    EXPECT_EQ(metrics.get_mem_evicted_size() - mem_evicted_before,
+              static_cast<int64_t>(expected_total));
 }
 
 // A master that replicates metadata refuses to create an object of several
