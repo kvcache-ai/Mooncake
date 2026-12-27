@@ -2278,6 +2278,16 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 }
 
+struct PendingRangeReadFragment {
+    buf_idx: usize,
+    key_idx: usize,
+    frag_idx: usize,
+    resolved_idx: usize,
+    dst_ptr: *mut u8,
+    src_offset: usize,
+    size: usize,
+}
+
 impl StoreClient {
     pub fn batch_query_read_cache_in_scope(
         &self,
@@ -2396,7 +2406,9 @@ impl StoreClient {
                 .collect();
         }
 
-        let mut metadata_cache: HashMap<&str, Result<ResolvedObject>> = HashMap::new();
+        let mut metadata_cache: HashMap<&str, Result<usize>> = HashMap::new();
+        let mut resolved_objects: Vec<ResolvedObject> = Vec::new();
+        let mut pending_fragments: Vec<PendingRangeReadFragment> = Vec::new();
         let local_segments = self.local_storage_segments();
         let readable_runtimes = match self.readable_runtime_set(false) {
             Ok(readable) => readable,
@@ -2438,7 +2450,9 @@ impl StoreClient {
 
                 let resolved = metadata_cache.entry(key).or_insert_with(|| {
                     let object_key = ObjectKey::from_scope(scope, key);
-                    if let Some(cached) = query_cache.and_then(|cache| cache.get(&object_key)) {
+                    let route = if let Some(cached) =
+                        query_cache.and_then(|cache| cache.get(&object_key))
+                    {
                         self.resolve_readable_route(
                             tenant,
                             key,
@@ -2467,16 +2481,22 @@ impl StoreClient {
                             );
                         }
                         route
-                    }
+                    };
+                    route.map(|obj| {
+                        let index = resolved_objects.len();
+                        resolved_objects.push(obj);
+                        index
+                    })
                 });
 
-                let resolved_obj = match resolved {
+                let resolved_idx = match resolved {
                     Err(_) => {
                         key_results.push(vec![RANGE_READ_ERROR; fragment_count.max(1)]);
                         continue;
                     }
-                    Ok(obj) => obj,
+                    Ok(index) => *index,
                 };
+                let object_length = resolved_objects[resolved_idx].replica.length as usize;
 
                 let mut fragment_results: Vec<i64> = Vec::with_capacity(fragment_count);
                 for k in 0..fragment_count {
@@ -2499,7 +2519,6 @@ impl StoreClient {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
-                    let object_length = resolved_obj.replica.length as usize;
                     if src_offset
                         .checked_add(size)
                         .is_none_or(|end| end > object_length)
@@ -2509,16 +2528,23 @@ impl StoreClient {
                     }
 
                     let dst_ptr = buffer_ptr.add(dst_offset);
-                    let target_slice = std::slice::from_raw_parts_mut(dst_ptr, size);
-                    let mut obj_clone = resolved_obj.clone();
-                    match self.execute_range_read(&mut obj_clone, target_slice, src_offset) {
-                        Ok(n) => fragment_results.push(n as i64),
-                        Err(_) => fragment_results.push(RANGE_READ_ERROR),
-                    }
+                    fragment_results.push(RANGE_READ_ERROR);
+                    pending_fragments.push(PendingRangeReadFragment {
+                        buf_idx: i,
+                        key_idx: j,
+                        frag_idx: k,
+                        resolved_idx,
+                        dst_ptr,
+                        src_offset,
+                        size,
+                    });
                 }
                 key_results.push(fragment_results);
             }
             results.push(key_results);
+        }
+        if !pending_fragments.is_empty() {
+            self.execute_range_reads_batched(&resolved_objects, &pending_fragments, &mut results);
         }
         results
     }
