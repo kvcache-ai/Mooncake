@@ -2373,70 +2373,29 @@ TEST_F(RealClientTest,
     ASSERT_NE(created, nullptr);
     ssd_path_ = created;
 
+    constexpr int kLeaseMs = 1500;
+    const std::string owner = "localhost:17961";
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10000)
+                                  .set_default_kv_lease_ttl(kLeaseMs)
                                   .build()));
     master_address_ = master_.master_address();
-    ASSERT_EQ(
-        py_client_->setup_real("localhost:17961", "P2PHANDSHAKE",
-                               16 * 1024 * 1024, 16 * 1024 * 1024, "tcp", "",
-                               master_address_, nullptr, "", true, ssd_path_),
-        0);
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
 
     constexpr size_t kNumKeys = 4;
     constexpr size_t kObjSize = 64 * 1024;
     std::vector<std::string> keys;
+    std::vector<std::string> values;
     keys.reserve(kNumKeys);
+    values.reserve(kNumKeys);
     for (size_t i = 0; i < kNumKeys; ++i) {
         keys.push_back("ranged_cold_disk_key_" + std::to_string(i));
-        std::string payload(kObjSize, static_cast<char>('A' + i));
-        ASSERT_EQ(py_client_->put(keys.back(), std::span<const char>(payload)),
-                  0);
+        values.emplace_back(kObjSize, static_cast<char>('A' + i));
     }
-
-    const auto offload_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (std::chrono::steady_clock::now() < offload_deadline) {
-        bool all_on_disk = true;
-        for (const auto& key : keys) {
-            bool has_disk = false;
-            for (const auto& replica : py_client_->get_replica_desc(key)) {
-                if (replica.is_local_disk_replica()) {
-                    has_disk = true;
-                    break;
-                }
-            }
-            if (!has_disk) {
-                all_on_disk = false;
-                break;
-            }
-        }
-        if (all_on_disk) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-
-    const auto clear_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < clear_deadline) {
-        py_client_->batch_replica_clear(keys, "localhost:17961");
-        bool all_disk_only = true;
-        for (const auto& key : keys) {
-            auto replicas = py_client_->get_replica_desc(key);
-            if (replicas.size() != 1u ||
-                !replicas.front().is_local_disk_replica()) {
-                all_disk_only = false;
-                break;
-            }
-        }
-        if (all_disk_only) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    for (const auto& key : keys) {
-        auto replicas = py_client_->get_replica_desc(key);
-        ASSERT_EQ(replicas.size(), 1u);
-        ASSERT_TRUE(replicas.front().is_local_disk_replica());
-    }
+    ASSERT_TRUE(PutDiskOnly(*py_client_, owner, keys, values, kLeaseMs));
 
     std::string dst0(kNumKeys * 64, '.');
     std::string dst1(kNumKeys * 64, '.');
@@ -2480,6 +2439,205 @@ TEST_F(RealClientTest,
 
     ASSERT_EQ(py_client_->unregister_buffer(dst0.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst1.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesCallerCacheRebuildsOnForceReplaceAndFailsOnDelete) {
+    StartMasterAndSetupClient();
+    const std::string key_replaced = "ranged_caller_cache_replaced";
+    const std::string key_deleted = "ranged_caller_cache_deleted";
+    const std::string old_payload(64, 'A');
+    const std::string new_payload(64, 'Z');
+    const std::string deleted_payload(64, 'D');
+    ASSERT_EQ(py_client_->put(key_replaced, std::span<const char>(old_payload)),
+              0);
+    ASSERT_EQ(
+        py_client_->put(key_deleted, std::span<const char>(deleted_payload)),
+        0);
+
+    auto queried = py_client_->batch_query({key_replaced, key_deleted});
+    ASSERT_EQ(queried.size(), 2u);
+    ASSERT_TRUE(queried[0].has_value());
+    ASSERT_TRUE(queried[1].has_value());
+    PyClient::QueryResultCache caller_cache;
+    caller_cache.emplace(key_replaced, *queried[0]);
+    caller_cache.emplace(key_deleted, *queried[1]);
+
+    // Force-remove ignores active leases: replace one key with a new replica
+    // and delete the other before get_into_ranges runs with the stale cache.
+    ASSERT_EQ(py_client_->remove(key_replaced, /*force=*/true), 0);
+    ASSERT_EQ(py_client_->put(key_replaced, std::span<const char>(new_payload)),
+              0);
+    ASSERT_EQ(py_client_->remove(key_deleted, /*force=*/true), 0);
+
+    std::string dst(64, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+    auto res = py_client_->get_into_ranges(
+        {dst.data()}, {{key_replaced, key_deleted}}, {{{0}, {32}}},
+        {{{0}, {0}}}, {{{16}, {16}}}, &caller_cache);
+    ASSERT_EQ(res.size(), 1u);
+    ASSERT_EQ(res[0].size(), 2u);
+    EXPECT_EQ(res[0][0], (std::vector<int64_t>{16}));
+    EXPECT_EQ(dst.substr(0, 16), std::string(16, 'Z'));
+    EXPECT_EQ(res[0][1],
+              (std::vector<int64_t>{toInt(ErrorCode::OBJECT_NOT_FOUND)}));
+    ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(RealClientTest,
+       GetIntoRangesRenewsMemoryAfterSlowBlockingReadsAndTrimsFinishedKeys) {
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    char path[] = "/tmp/mooncake_ranged_slow_disk_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    constexpr int kLeaseMs = 100;
+    const std::string owner = "localhost:17962";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kDiskObjSize = 256 * 1024;
+    constexpr size_t kSlowChunkSize = 128 * 1024;
+    ReplicateConfig dfs_config;
+    dfs_config.replica_num = 1;
+    dfs_config.dfs_replica_num = 1;
+
+    const std::string key_finished = "ranged_trim_finished_disk";
+    const std::string key_slow = "ranged_trim_slow_disk";
+    const std::string key_calib = "ranged_trim_calib_disk";
+    const std::string key_mem_before = "ranged_before_slow_disk_mem";
+    const std::string key_mem_after = "ranged_after_slow_disk_mem";
+
+    std::string finished_payload(kDiskObjSize, 'F');
+    std::string slow_payload(kDiskObjSize, 'S');
+    std::string calib_payload(kDiskObjSize, 'C');
+    std::string mem_before_payload(64, 'B');
+    std::string mem_after_payload(64, 'M');
+    ASSERT_EQ(py_client_->put(key_slow, slow_payload, dfs_config), 0);
+    ASSERT_EQ(py_client_->put(key_calib, calib_payload, dfs_config), 0);
+    ASSERT_EQ(
+        py_client_->batch_replica_clear({key_slow, key_calib}, owner).size(),
+        2u);
+    ASSERT_EQ(py_client_->put(key_mem_before,
+                              std::span<const char>(mem_before_payload)),
+              0);
+    ASSERT_EQ(py_client_->put(key_mem_after,
+                              std::span<const char>(mem_after_payload)),
+              0);
+
+    std::string dst_small(192, '.');
+    std::string dst_slow(kSlowChunkSize, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst_small.data(), dst_small.size()),
+              0);
+    ASSERT_EQ(py_client_->register_buffer(dst_slow.data(), dst_slow.size()), 0);
+
+    // Warm the DFS read path, then measure the marginal cost per partial DFS
+    // read by subtracting a 1-range baseline (which includes fixed RPC cost)
+    // from a 33-range batch so slow_ranges reliably exceeds the short TTL.
+    constexpr size_t kCalibExtraRanges = 32;
+    std::vector<size_t> calib1_dst(1, 0), calib1_src(1, 0),
+        calib1_sz(1, kSlowChunkSize);
+    std::vector<size_t> calib33_dst(1 + kCalibExtraRanges, 0),
+        calib33_src(1 + kCalibExtraRanges, 0),
+        calib33_sz(1 + kCalibExtraRanges, kSlowChunkSize);
+    (void)py_client_->get_into_ranges({dst_slow.data()}, {{key_calib}},
+                                      {{calib33_dst}}, {{calib33_src}},
+                                      {{calib33_sz}}, nullptr);
+    const auto base_start = std::chrono::steady_clock::now();
+    auto base_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib1_dst}}, {{calib1_src}},
+        {{calib1_sz}}, nullptr);
+    const auto base_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - base_start)
+                             .count();
+    ASSERT_EQ(base_res.size(), 1u);
+    ASSERT_EQ(base_res[0][0].size(), 1u);
+
+    const auto calib_start = std::chrono::steady_clock::now();
+    auto calib_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib33_dst}}, {{calib33_src}},
+        {{calib33_sz}}, nullptr);
+    const auto calib_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - calib_start)
+                              .count();
+    ASSERT_EQ(calib_res.size(), 1u);
+    ASSERT_EQ(calib_res[0][0].size(), 1 + kCalibExtraRanges);
+    const int64_t marginal_us = std::max<int64_t>(1, calib_us - base_us);
+    size_t slow_ranges = std::clamp<size_t>(
+        static_cast<size_t>((kCalibExtraRanges * (kLeaseMs * 4000LL)) /
+                            marginal_us),
+        64, 65536);
+
+    int64_t elapsed_ms = 0;
+    std::string tested_finished_key;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        tested_finished_key = key_finished + "_" + std::to_string(attempt);
+        ASSERT_EQ(
+            py_client_->put(tested_finished_key, finished_payload, dfs_config),
+            0);
+        ASSERT_EQ(py_client_->batch_replica_clear({tested_finished_key}, owner)
+                      .size(),
+                  1u);
+        std::vector<size_t> slow_dst(slow_ranges, 0);
+        std::vector<size_t> slow_src(slow_ranges, 0);
+        std::vector<size_t> slow_sz(slow_ranges, kSlowChunkSize);
+
+        const auto start = std::chrono::steady_clock::now();
+        auto res = py_client_->get_into_ranges(
+            {dst_small.data(), dst_slow.data(), dst_small.data()},
+            {{tested_finished_key, key_mem_before},
+             {key_slow},
+             {key_mem_after}},
+            {{{0}, {128}}, {slow_dst}, {{64}}}, {{{0}, {0}}, {slow_src}, {{0}}},
+            {{{64}, {64}}, {slow_sz}, {{64}}}, nullptr);
+        elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+
+        ASSERT_EQ(res.size(), 3u);
+        EXPECT_EQ(res[0][0], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(0, 64), std::string(64, 'F'));
+        EXPECT_EQ(res[0][1], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(128, 64), std::string(64, 'B'));
+        ASSERT_EQ(res[1][0].size(), slow_ranges);
+        for (int64_t bytes : res[1][0]) {
+            EXPECT_EQ(bytes, static_cast<int64_t>(kSlowChunkSize));
+        }
+        EXPECT_EQ(res[2][0], (std::vector<int64_t>{64}));
+        EXPECT_EQ(dst_small.substr(64, 64), std::string(64, 'M'));
+
+        if (elapsed_ms >= kLeaseMs + 20) break;
+        slow_ranges = std::min<size_t>(slow_ranges * 2, 131072);
+    }
+
+    // Hard-assert the blocking read lasted past the lease TTL so we genuinely
+    // exercised both scatter renewals (before and after slow blocking I/O) and
+    // trimming of the finished key.
+    ASSERT_GE(elapsed_ms, kLeaseMs + 20);
+    EXPECT_EQ(py_client_->remove(tested_finished_key), 0);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst_small.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_slow.data()), 0);
 }
 
 // Test Get Operation will fail if the lease has expired.
