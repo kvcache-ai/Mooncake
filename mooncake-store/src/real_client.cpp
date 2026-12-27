@@ -5900,8 +5900,8 @@ RealClient::get_into_ranges_internal(
     }
 
     auto has_in_bounds_range = [&](size_t i, size_t j) {
-        const auto& dst_offsets = all_dst_offsets[i][j];
-        const auto& sizes = all_sizes[i][j];
+        const auto &dst_offsets = all_dst_offsets[i][j];
+        const auto &sizes = all_sizes[i][j];
         for (size_t k = 0; k < dst_offsets.size(); ++k) {
             if (dst_offsets[k] <= capacities[i] &&
                 sizes[k] <= capacities[i] - dst_offsets[k]) {
@@ -5952,16 +5952,16 @@ RealClient::get_into_ranges_internal(
         std::optional<ErrorCode> error;
         bool renewable = true;
     };
-    auto all_sources_present = [](const ScatterLease& lease,
-                                  const QueryResult& queried) {
-        return std::ranges::all_of(lease.sources, [&](const auto& source) {
+    auto all_sources_present = [](const ScatterLease &lease,
+                                  const QueryResult &queried) {
+        return std::ranges::all_of(lease.sources, [&](const auto &source) {
             return std::ranges::any_of(
-                queried.replicas, [&](const Replica::Descriptor& replica) {
+                queried.replicas, [&](const Replica::Descriptor &replica) {
                     if (replica.id != source.first ||
                         !replica.is_memory_replica()) {
                         return false;
                     }
-                    const auto& buffer =
+                    const auto &buffer =
                         replica.get_memory_descriptor().buffer_descriptor;
                     return buffer.buffer_address_ ==
                                source.second.buffer_address_ &&
@@ -5973,14 +5973,14 @@ RealClient::get_into_ranges_internal(
         });
     };
     std::deque<ScatterLease> scatter_leases;
-    std::unordered_map<std::string, ScatterLease*> active_scatter_leases;
+    std::unordered_map<std::string, ScatterLease *> active_scatter_leases;
     auto sync_active_scatter_lease =
-        [&](const std::string& key, const RangedReadMetadata& metadata,
+        [&](const std::string &key, const RangedReadMetadata &metadata,
             std::chrono::steady_clock::time_point refresh_at,
             std::chrono::steady_clock::time_point fetched_at) {
             auto active_it = active_scatter_leases.find(key);
             if (active_it == active_scatter_leases.end()) return;
-            auto* lease_ptr = active_it->second;
+            auto *lease_ptr = active_it->second;
             const bool sources_live =
                 all_sources_present(*lease_ptr, metadata.query_result);
             if (lease_ptr->renewable && !lease_ptr->error &&
@@ -6002,15 +6002,15 @@ RealClient::get_into_ranges_internal(
             }
         };
     auto sync_active_scatter_backoff =
-        [&](const std::string& key, std::chrono::steady_clock::time_point now) {
+        [&](const std::string &key, std::chrono::steady_clock::time_point now) {
             auto active_it = active_scatter_leases.find(key);
             if (active_it == active_scatter_leases.end()) return;
-            auto* lease_ptr = active_it->second;
+            auto *lease_ptr = active_it->second;
             if (now < lease_ptr->expires_at) {
                 lease_ptr->refresh_at = now + (lease_ptr->expires_at - now) / 2;
             }
         };
-    auto retire_active_scatter_lease = [&](const std::string& key,
+    auto retire_active_scatter_lease = [&](const std::string &key,
                                            std::optional<ErrorCode> error) {
         auto active_it = active_scatter_leases.find(key);
         if (active_it == active_scatter_leases.end()) return;
@@ -6024,8 +6024,8 @@ RealClient::get_into_ranges_internal(
     auto any_active_scatter_due =
         [&](std::chrono::steady_clock::time_point now) {
             return std::ranges::any_of(
-                active_scatter_leases, [&](const auto& item) {
-                    const auto* lease = item.second;
+                active_scatter_leases, [&](const auto &item) {
+                    const auto *lease = item.second;
                     return lease->renewable && !lease->error &&
                            now < lease->expires_at && now >= lease->refresh_at;
                 });
@@ -6035,15 +6035,15 @@ RealClient::get_into_ranges_internal(
                err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     };
     auto apply_renewal_result =
-        [&](const std::string& key, ResolvedMetadataEntry& entry,
-            const tl::expected<QueryResult, ErrorCode>& queried,
+        [&](const std::string &key, ResolvedMetadataEntry &entry,
+            const tl::expected<QueryResult, ErrorCode> &queried,
             std::chrono::steady_clock::time_point fetched_at)
         -> tl::expected<void, ErrorCode> {
         if (!entry.metadata) return tl::unexpected(entry.error);
         const auto now = std::chrono::steady_clock::now();
         if (queried) {
             auto matched = std::ranges::find_if(
-                queried->replicas, [&](const Replica::Descriptor& candidate) {
+                queried->replicas, [&](const Replica::Descriptor &candidate) {
                     return candidate.status == ReplicaStatus::COMPLETE &&
                            matches_replica_identity(candidate,
                                                     entry.metadata->replica);
@@ -6126,8 +6126,8 @@ RealClient::get_into_ranges_internal(
     };
 
     auto renew_ranged_read_metadata =
-        [&](const std::string& key,
-            ResolvedMetadataEntry& entry) -> tl::expected<void, ErrorCode> {
+        [&](const std::string &key,
+            ResolvedMetadataEntry &entry) -> tl::expected<void, ErrorCode> {
         if (!entry.metadata) return tl::unexpected(entry.error);
         const auto now_before = std::chrono::steady_clock::now();
         const bool current_due =
@@ -6147,7 +6147,7 @@ RealClient::get_into_ranges_internal(
         keys.reserve(remaining_key_groups.size() +
                      active_scatter_leases.size() + 1);
         auto enqueue_if_due =
-            [&](const std::string& candidate_key,
+            [&](const std::string &candidate_key,
                 std::chrono::steady_clock::time_point due_at) {
                 if (now_before < due_at ||
                     !queued_keys.insert(candidate_key).second) {
@@ -6155,7 +6155,7 @@ RealClient::get_into_ranges_internal(
                 }
                 keys.push_back(candidate_key);
             };
-        for (const auto& [candidate_key, remaining] : remaining_key_groups) {
+        for (const auto &[candidate_key, remaining] : remaining_key_groups) {
             if (remaining == 0) continue;
             const auto entry_it = metadata_cache.find(candidate_key);
             if (entry_it == metadata_cache.end() ||
@@ -6164,7 +6164,7 @@ RealClient::get_into_ranges_internal(
             }
             enqueue_if_due(candidate_key, entry_it->second.refresh_at);
         }
-        for (const auto& [candidate_key, lease] : active_scatter_leases) {
+        for (const auto &[candidate_key, lease] : active_scatter_leases) {
             if (!lease->renewable || lease->error ||
                 now_before >= lease->expires_at) {
                 continue;
@@ -6257,8 +6257,8 @@ RealClient::get_into_ranges_internal(
             auto &entry = entry_it->second;
             const bool valid_group = has_in_bounds_range(i, j);
             struct RemainingGroupGuard {
-                std::unordered_map<std::string, size_t>& remaining;
-                const std::string& key;
+                std::unordered_map<std::string, size_t> &remaining;
+                const std::string &key;
                 bool active;
                 ~RemainingGroupGuard() {
                     if (!active) return;
@@ -6293,7 +6293,7 @@ RealClient::get_into_ranges_internal(
                 }
             }
 
-            const auto& metadata = entry.metadata.value();
+            const auto &metadata = entry.metadata.value();
             if (direct_only &&
                 (!metadata.replica.is_memory_replica() ||
                  (runtime_accelerator.FindDeviceForPointer(buffers[i]) &&
@@ -6372,10 +6372,10 @@ RealClient::get_into_ranges_internal(
                 }
                 const auto &handle =
                     metadata.replica.get_memory_descriptor().buffer_descriptor;
-                ScatterLease* lease_ptr = nullptr;
+                ScatterLease *lease_ptr = nullptr;
                 auto active_it = active_scatter_leases.find(keys[j]);
                 if (active_it == active_scatter_leases.end()) {
-                    auto& lease = scatter_leases.emplace_back();
+                    auto &lease = scatter_leases.emplace_back();
                     lease.expires_at = metadata.query_result.lease_timeout;
                     lease.refresh_at = entry.refresh_at;
                     active_scatter_leases.emplace(keys[j], &lease);
@@ -6395,7 +6395,7 @@ RealClient::get_into_ranges_internal(
                     .lengths = sizes,
                     .on_fragment_complete =
                         [results = &range_results, sizes = &sizes,
-                         lease = lease_ptr](size_t k, const Status& status) {
+                         lease = lease_ptr](size_t k, const Status &status) {
                             const bool expired =
                                 std::chrono::steady_clock::now() >=
                                 lease->expires_at;
@@ -6492,7 +6492,7 @@ RealClient::get_into_ranges_internal(
                         }
                     }
                 }
-                const auto& current_metadata = entry.metadata.value();
+                const auto &current_metadata = entry.metadata.value();
                 range_results[k] = execute_ranged_read(
                     keys[j], buffers[i], dst_offset, src_offsets[k], sizes[k],
                     current_metadata, false, false);
@@ -6507,7 +6507,7 @@ RealClient::get_into_ranges_internal(
     auto next_refresh_delay = [&]() {
         const auto now = std::chrono::steady_clock::now();
         auto delay = std::chrono::nanoseconds::max();
-        for (const auto& [key, lease] : active_scatter_leases) {
+        for (const auto &[key, lease] : active_scatter_leases) {
             (void)key;
             if (!lease->renewable || lease->error || now >= lease->expires_at) {
                 continue;
@@ -6524,7 +6524,7 @@ RealClient::get_into_ranges_internal(
         std::vector<std::string> keys;
         keys.reserve(active_scatter_leases.size());
         const auto now = std::chrono::steady_clock::now();
-        for (const auto& [key, lease] : active_scatter_leases) {
+        for (const auto &[key, lease] : active_scatter_leases) {
             if (lease->renewable && !lease->error && now < lease->expires_at) {
                 keys.push_back(key);
             }
@@ -6533,7 +6533,7 @@ RealClient::get_into_ranges_internal(
         auto refreshed = client_->BatchQuery(keys);
         const auto refreshed_at = std::chrono::steady_clock::now();
         for (size_t i = 0; i < keys.size(); ++i) {
-            auto& lease = *active_scatter_leases.at(keys[i]);
+            auto &lease = *active_scatter_leases.at(keys[i]);
             if (i >= refreshed.size()) {
                 if (refreshed_at < lease.expires_at) {
                     lease.refresh_at =
@@ -6573,8 +6573,8 @@ RealClient::get_into_ranges_internal(
     if (allow_query_refresh && !active_scatter_leases.empty()) {
         const auto now = std::chrono::steady_clock::now();
         const bool needs_refresh =
-            std::ranges::any_of(active_scatter_leases, [&](const auto& entry) {
-                const auto* lease = entry.second;
+            std::ranges::any_of(active_scatter_leases, [&](const auto &entry) {
+                const auto *lease = entry.second;
                 return lease->renewable && !lease->error &&
                        now >= lease->refresh_at;
             });
