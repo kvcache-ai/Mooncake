@@ -1,3 +1,4 @@
+import ctypes
 import threading
 import unittest
 
@@ -12,6 +13,8 @@ from pg_test_utils import (
     MooncakePGMUSABackendTestCase,
     MooncakePGWorkerContext,
     MooncakePGXPUBackendTestCase,
+    cuda_runtime_available,
+    temporary_env,
     wait_until,
 )
 from transfer_fault_injection import TransferFault, preload_transfer_fault
@@ -1196,6 +1199,59 @@ class TestMooncakePGCollectivesCPU(_CollectiveTestMixin, MooncakePGCPUBackendTes
         self.assert_all_ok(rows)
 
 
+def _all_pairs_support_native_atomics(device_count: int) -> bool:
+    if not torch.version.cuda:
+        return False
+    cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+    native_atomic_supported = 3  # cudaDevP2PAttrNativeAtomicSupported
+    native_atomics = ctypes.c_int()
+    for src in range(device_count):
+        for dst in range(device_count):
+            if src == dst:
+                continue
+            if not torch.cuda.can_device_access_peer(src, dst):
+                return False
+            if (
+                cudart.cudaDeviceGetP2PAttribute(
+                    ctypes.byref(native_atomics), native_atomic_supported, src, dst
+                )
+                != 0
+                or native_atomics.value == 0
+            ):
+                return False
+    return True
+
+
+def _fp16_bf16_precision_allreduce_worker(ctx: MooncakePGWorkerContext) -> None:
+    device = ctx.init_group()
+    cases = [
+        (
+            torch.float16,
+            dist.ReduceOp.SUM,
+            [40000.0, 40000.0, -40000.0, -40000.0],
+            0.0,
+        ),
+        (
+            torch.float16,
+            dist.ReduceOp.PRODUCT,
+            [512.0, 512.0, 1.0 / 256.0, 1.0],
+            1024.0,
+        ),
+        (torch.bfloat16, dist.ReduceOp.SUM, [256.0, 0.75, 0.75, 0.5], 258.0),
+    ]
+    for dtype, op, values, expected in cases:
+        for count in (1, 32):
+            tensor = torch.full((count,), values[ctx.rank], dtype=dtype, device=device)
+            dist.all_reduce(tensor, op=op)
+            torch.cuda.synchronize(device)
+            actual = tensor.float().cpu().tolist()
+            if not all(v == expected for v in actual):
+                raise AssertionError(
+                    f"dtype={dtype} op={op} count={count}: expected {expected}, got {actual[:4]}"
+                )
+    ctx.record_result({"checked": len(cases) * 2})
+
+
 class TestMooncakePGCollectivesCUDA(
     _CollectiveTestMixin, _GpuStreamTestMixin, MooncakePGCUDABackendTestCase
 ):
@@ -1225,6 +1281,27 @@ class TestMooncakePGCollectivesCUDA(
         self.assert_all_ok(rows)
         for row in rows:
             self.assertEqual(row["replays"], 12)
+
+    def test_new_backend_half_precision_allreduce_avoids_overflow(self) -> None:
+        if not cuda_runtime_available(4):
+            self.skipTest("requires 4 CUDA devices")
+        if not _all_pairs_support_native_atomics(4):
+            self.skipTest("requires native atomic P2P across all 4 CUDA devices")
+        for algorithm in ("oneshot", "twoshot"):
+            with self.subTest(algorithm=algorithm):
+                with temporary_env(
+                    {
+                        "MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND": "new",
+                        "MOONCAKE_PG_COLLECTIVE_ALGORITHM": algorithm,
+                    }
+                ):
+                    rows = self.spawn_backend_and_collect(
+                        _fp16_bf16_precision_allreduce_worker,
+                        world_size=4,
+                        nprocs=4,
+                    )
+                    self.assert_all_ok(rows)
+                    self.assertEqual([row["checked"] for row in rows], [6, 6, 6, 6])
 
 
 class TestMooncakePGCollectivesMUSA(
