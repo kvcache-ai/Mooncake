@@ -31,6 +31,7 @@ struct HaJournalConfig {
     bool multi_tenant{false};
     std::string cluster_id;
     uint32_t max_entries_per_batch{1024};
+    uint32_t batch_oplog_retry_timeout_sec{180};
     ViewVersionId view_version{0};
     std::string ha_backend_type;
     std::string ha_backend_connstring;
