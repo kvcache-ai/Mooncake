@@ -27,6 +27,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -2798,7 +2799,8 @@ TEST_F(RdmaContextFakeVerbsTest, RefreshFailsCleanlyWhenQueryPortFails) {
 // real: enable() puts the async fd and every completion-channel fd into an
 // epoll set.
 struct FakeRnic {
-    static constexpr int kChannels = 2;
+    // Two live contexts each need a data channel and a notification channel.
+    static constexpr int kChannels = 4;
     static constexpr int kCqs = 8;
     static constexpr const char* kName = "mc-fake-rnic-0";
 
@@ -3006,6 +3008,7 @@ class RdmaContextEnableTest : public ::testing::Test {
    protected:
     void SetUp() override {
         fake_rnic = FakeRnic{};
+        channel_fd_.fill(-1);
         async_fd_ = eventfd(0, 0);
         ASSERT_GE(async_fd_, 0);
         fake_rnic.native.async_fd = async_fd_;
@@ -3079,7 +3082,7 @@ class RdmaContextEnableTest : public ::testing::Test {
     std::unique_ptr<RdmaContext> context_;
     std::shared_ptr<RdmaParams> params_;
     int async_fd_ = -1;
-    int channel_fd_[FakeRnic::kChannels] = {-1, -1};
+    std::array<int, FakeRnic::kChannels> channel_fd_;
 };
 
 TEST_F(RdmaContextEnableTest, ReportUsesEachCqLimitBeforeSharedParamsConverge) {
@@ -3097,6 +3100,7 @@ TEST_F(RdmaContextEnableTest, ReportUsesEachCqLimitBeforeSharedParamsConverge) {
     fake_rnic.max_qp_wr = 1024;
     fake_rnic.port_state = IBV_PORT_DOWN;
     ASSERT_EQ(second->enable(), 0);
+    EXPECT_EQ(fake_rnic.channels_open, 4);
     ASSERT_EQ(second->status(), RdmaContext::DEVICE_PAUSED);
     RdmaContextTestPeer::seedAddress(*second, "mc-fake-rnic-1", 7, 3, {},
                                      second->status());
