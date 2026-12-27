@@ -862,6 +862,43 @@ strings and `--kv_events_block_size=0` are encoded as nil.
 | `--kv_events_dp_rank` | `0` | Emitted as `dp_rank`, both per event and in the batch trailer |
 | `--kv_events_tenant_id` | `default` | Accepted for configuration compatibility but not emitted. Every event carries the tenant of the Store operation that produced it |
 
+(master-sglang-topics)=
+#### Optional SGLang HiCache topics
+
+Keep the original PUB for existing clients. To route HiCache pages by the
+writer's full `key_prefix`, enable a second PUB once. New prefixes are
+discovered from stores and removals without restarting the master.
+
+```bash
+mooncake_master \
+  --enable_kv_events=true \
+  --kv_events_backend_id=store-node-1 \
+  --kv_events_bind_endpoint=tcp://0.0.0.0:5557 \
+  --kv_events_topic_bind_endpoint=tcp://0.0.0.0:5558
+```
+
+Set `--kv_events_topic_bind_endpoint` (JSON key `kv_events_topic_bind_endpoint`)
+to a distinct ZMQ bind address. An empty value, the default, disables topics.
+Keep `kv_events_emit_object_key=true` and a positive queue capacity. Invalid
+topic settings or failure to bind the second address leave the original
+publisher running. Older masters do not accept the new flag.
+
+Use the exact `key_prefix` advertised by SGLang, including any normalized
+model name and topology. For example, `blue_Qwen-Qwen3` and `blue_Qwen-Qwen3_tp2`
+have separate topics even with the same `extra_backend_tag`. A model without
+a tag can still have a prefix. Identical prefixes share a topic across
+writers and tenants. Topic filtering provides no access control.
+
+Prefixes must contain 1–256 UTF-8 bytes without ASCII control characters.
+Physical component suffixes may contain up to 256 bytes, including the
+leading underscore. Only surviving events create topics.
+Prefixless and unrecognized keys stay on the original PUB. Check the
+{ref}`supported key formats <master-sglang-topic-keys>`
+before switching a writer. The master retains up to 128 topics. Monitor
+`topics_enabled`, `active_topics` and `topic_evictions` via `GET /kv_events/status`.
+Frequent evictions force subscribers to invalidate state. See the
+[subscriber guide](../design/conductor/subscriber-guide.md#transport) for recovery.
+
 ### HTTP Metadata Server (Embedded)
 
 | Flag | Default | Description |

@@ -204,6 +204,7 @@ curl http://localhost:9003/leader
 - `leader_address` (string, optional): Leader address when `present` is `true`
 - `view_version` (integer, optional): Leader view version when `present` is `true`
 
+(master-kv-events-status)=
 #### `/kv_events/status`
 Return publish statistics of the master's KV event publisher (ZeroMQ based event
 stream for cache consumers such as vLLM).
@@ -224,16 +225,26 @@ curl http://localhost:9003/kv_events/status
   "published_batches": 1024,
   "published_events": 65536,
   "dropped_events": 0,
-  "skipped_unparsed_keys": 3
+  "skipped_keyless_events": 3,
+  "topics_enabled": true,
+  "topic_published_batches": 1536,
+  "topic_send_errors": 0,
+  "active_topics": 4,
+  "topic_evictions": 0
 }
 ```
 
 **Fields**:
 - `enabled` (boolean): Whether KV event publishing is enabled (`--enable_kv_events`)
-- `published_batches` (integer): Total published event batches
-- `published_events` (integer): Total published events
-- `dropped_events` (integer): Events dropped due to queue pressure
-- `skipped_unparsed_keys` (integer): Events skipped because the key could not be parsed
+- `published_batches` (integer): Published batches on the original PUB
+- `published_events` (integer): Published events on the original PUB
+- `dropped_events` (integer): Events lost to queue pressure or original PUB send errors
+- `skipped_keyless_events` counts suppressed events without an emitted key.
+- `topics_enabled` indicates whether the optional PUB bound successfully.
+- `topic_published_batches` counts successful topic sends, including loss and eviction markers.
+- `active_topics` counts resident key prefixes (0–128).
+- `topic_evictions` counts LRU evictions since the publisher started.
+- `topic_send_errors` counts failed topic sends. Successful sends do not guarantee delivery.
 
 ### Data Management Endpoints
 

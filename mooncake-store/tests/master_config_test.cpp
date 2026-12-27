@@ -10,6 +10,19 @@
 namespace mooncake::test {
 namespace {
 
+TEST(KvEventConfigTest, TopicSettingsReachStandaloneAndSupervisedMaster) {
+    MasterConfig master{};
+    EXPECT_TRUE(master.kv_events_topic_bind_endpoint.empty());
+    master.kv_events_topic_bind_endpoint = "tcp://127.0.0.1:5558";
+    auto check = [&](const WrappedMasterServiceConfig& wrapped) {
+        const MasterServiceConfig service(wrapped);
+        EXPECT_EQ(service.kv_events_topic_bind_endpoint,
+                  master.kv_events_topic_bind_endpoint);
+    };
+    check(WrappedMasterServiceConfig(master, 0));
+    check(WrappedMasterServiceConfig(MasterServiceSupervisorConfig(master), 1));
+}
+
 TEST(RedisHaConfigTest, ReplicaCountMustFitPositiveRedisInteger) {
     EXPECT_FALSE(ha::IsValidRedisReplicaCount(0));
     EXPECT_FALSE(ha::IsValidRedisReplicaCount(static_cast<size_t>(-1)));

@@ -337,7 +337,7 @@ format, publication rules, and loss semantics are documented in the
 [publisher design](../../design/conductor/publisher-design.md). Master flags are
 listed in the Store deployment guide.
 
-The master never parses object keys. It forwards the raw Store key as
+The master forwards the raw Store key as
 `object_key` and always emits an empty `seq_hashes`, with nil `parent_hash`,
 `token_ids`, and `base_block_idx`. Conductor derives the block identity from
 the key itself, using the convention selected by the registered hash profile:
