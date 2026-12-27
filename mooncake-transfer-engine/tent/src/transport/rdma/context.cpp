@@ -26,8 +26,11 @@
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <cstdlib>
@@ -570,6 +573,56 @@ int RdmaContext::resume() {
                : -1;
 }
 
+std::optional<RdmaContext::HugeTlbRange> RdmaContext::enclosingHugeTlbRange(
+    uintptr_t begin, uintptr_t end) {
+    std::ifstream smaps("/proc/self/smaps");
+    if (!smaps.is_open()) return std::nullopt;
+    return findEnclosingHugeTlbRange(smaps, begin, end);
+}
+
+std::optional<RdmaContext::HugeTlbRange>
+RdmaContext::findEnclosingHugeTlbRange(std::istream& smaps, uintptr_t begin,
+                                       uintptr_t end) {
+    const long base_page_raw = sysconf(_SC_PAGESIZE);
+    if (base_page_raw <= 0 || begin >= end) return std::nullopt;
+    const size_t base_page = static_cast<size_t>(base_page_raw);
+    std::string line;
+    while (std::getline(smaps, line)) {
+        unsigned long vma_begin = 0;
+        unsigned long vma_end = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx", &vma_begin, &vma_end) != 2)
+            continue;
+        if (begin < vma_begin || end > vma_end) continue;
+
+        size_t page_size = 0;
+        while (std::getline(smaps, line)) {
+            unsigned long next_begin = 0;
+            unsigned long next_end = 0;
+            if (std::sscanf(line.c_str(), "%lx-%lx", &next_begin, &next_end) ==
+                2)
+                break;
+            unsigned long kb = 0;
+            if (std::sscanf(line.c_str(), "KernelPageSize: %lu kB", &kb) ==
+                    1 &&
+                kb > 0) {
+                page_size = static_cast<size_t>(kb) * 1024;
+                break;
+            }
+        }
+        if (page_size <= base_page) return std::nullopt;
+        const uintptr_t mask = page_size - 1;
+        const uintptr_t aligned_begin = begin & ~mask;
+        if (end > std::numeric_limits<uintptr_t>::max() - mask)
+            return std::nullopt;
+        const uintptr_t aligned_end = (end + mask) & ~mask;
+        if (aligned_begin < vma_begin || aligned_end > vma_end)
+            return std::nullopt;
+        if (aligned_begin == begin && aligned_end == end) return std::nullopt;
+        return HugeTlbRange{aligned_begin, aligned_end};
+    }
+    return std::nullopt;
+}
+
 RdmaContext::MemReg RdmaContext::registerMemReg(
     void* addr, size_t length, int access, const DmabufExport* shared_export) {
     if (status_ == DEVICE_DISABLED || status_ == DEVICE_UNINIT) {
@@ -724,9 +777,37 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         memory_type == MTYPE_TPU)
         return nullptr;
 
-    // Standard CPU memory registration
+    // Standard CPU memory registration. ibv_fork_init() makes ibv_reg_mr()
+    // run MADV_DONTFORK over the registered range; a HugeTLB VMA cannot be
+    // split inside a huge page, so a sub-view fails with EINVAL. Retry once
+    // with the enclosing huge pages, like the classic RDMA transport, while
+    // the published descriptor keeps the caller's range.
+    errno = 0;
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
+    int reg_errno = errno;
+    if (!entry && reg_errno == EINVAL && length > 0) {
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(addr);
+        if (begin <= std::numeric_limits<uintptr_t>::max() - length) {
+            const uintptr_t end = begin + length;
+            auto widened = huge_tlb_range_detector_
+                               ? huge_tlb_range_detector_(begin, end)
+                               : enclosingHugeTlbRange(begin, end);
+            if (widened && widened->begin < widened->end &&
+                (widened->begin != begin || widened->end != end)) {
+                VLOG(1) << "Widening HugeTLB memory registration from " << addr
+                        << " (" << length << " bytes) to ["
+                        << reinterpret_cast<void*>(widened->begin) << ", "
+                        << reinterpret_cast<void*>(widened->end) << ")";
+                errno = 0;
+                entry = verbs_.ibv_reg_mr_default(
+                    native_pd_, reinterpret_cast<void*>(widened->begin),
+                    widened->end - widened->begin, access);
+                reg_errno = errno;
+            }
+        }
+    }
     if (!entry) {
+        errno = reg_errno;
         const void* end = static_cast<const char*>(addr) + length;
         PLOG(ERROR) << "Failed to register memory from " << addr << " to "
                     << end << " in RDMA device " << device_name_;
