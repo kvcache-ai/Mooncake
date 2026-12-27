@@ -223,7 +223,9 @@ enum class ReclaimCase {
     kQueryFails,
     kExistingData,
     kOffloadFails,
-    kMultipleBatches
+    kMultipleBatches,
+    kPartlyUnmappedBatches,
+    kWrap
 };
 
 // Sets (or unsets, for nullptr) one environment variable for a scope.
@@ -569,6 +571,7 @@ class FileStorageTest : public ::testing::Test {
     }
 
     void RunReclaimScenario(ReclaimCase reclaim_case) {
+        ScopedEnv client_metrics("MC_STORE_CLIENT_METRIC", "1");
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
                                      .set_enable_offload(true)
@@ -617,7 +620,10 @@ class FileStorageTest : public ::testing::Test {
         fs::create_directories(config.storage_filepath);
         FileStorage storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
-        bucket_config.bucket_keys_limit = 1;
+        bucket_config.bucket_keys_limit =
+            reclaim_case == ReclaimCase::kPartlyUnmappedBatches ? 500 : 1;
+        bucket_config.flush_partial_buckets =
+            reclaim_case == ReclaimCase::kPartlyUnmappedBatches;
         auto backend =
             std::make_shared<FailingWriteBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
@@ -669,6 +675,22 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(master_has_our_replica());
         const auto populated = StoredFileBytes(config.storage_filepath);
         ASSERT_GT(populated, baseline);
+
+        auto read_only_rpcs = [&]() -> int64_t {
+            auto metrics = client->SerializeMetrics();
+            EXPECT_TRUE(metrics);
+            if (!metrics) return int64_t{-1};
+            std::istringstream lines(*metrics);
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.starts_with("mooncake_client_rpc_count{") &&
+                    line.find("rpc_name=\"BatchGetReplicaListForAdmin\"") !=
+                        std::string::npos) {
+                    return std::stoll(line.substr(line.find_last_of(' ') + 1));
+                }
+            }
+            return int64_t{0};
+        };
 
         switch (reclaim_case) {
             case ReclaimCase::kRemoved:
@@ -728,6 +750,77 @@ class FileStorageTest : public ::testing::Test {
                 EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
                 break;
             }
+            case ReclaimCase::kPartlyUnmappedBatches: {
+                constexpr size_t kBuckets = 20;
+                constexpr size_t kListedKeys = 500;
+                constexpr size_t kMappedKeys = 50;
+                std::string value(kSize, 's');
+                std::vector<int64_t> bucket_ids;
+                for (size_t b = 0; b < kBuckets; ++b) {
+                    std::unordered_map<std::string, std::vector<Slice>> batch;
+                    std::vector<std::string> unmapped;
+                    for (size_t i = 0; i < kListedKeys; ++i) {
+                        const auto candidate =
+                            TenantId::Default().MakeScopedKey(
+                                "reclaim-partial-" + std::to_string(b) + "-" +
+                                std::to_string(i));
+                        batch.emplace(candidate, std::vector<Slice>{
+                                                     {value.data(), kSize}});
+                        if (i >= kMappedKeys) unmapped.push_back(candidate);
+                    }
+                    auto bucket_id = backend->BatchOffload(batch, nullptr);
+                    ASSERT_TRUE(bucket_id);
+                    bucket_ids.push_back(*bucket_id);
+                    backend->UnmapKeys({{*bucket_id, std::move(unmapped)}});
+                }
+                auto initial_query = client->BatchQueryReadOnly({key});
+                ASSERT_EQ(1u, initial_query.size());
+                ASSERT_TRUE(initial_query[0]);
+                const auto rpc_before = read_only_rpcs();
+                ASSERT_GT(rpc_before, 0);
+                storage.reclaim_cursor_ = *first_bucket;
+                storage.reclaim_passes_left_ = 1;
+                storage.reclaim_keys_per_pass_ = kBuckets * kMappedKeys;
+                storage.next_reclaim_at_ = {};
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(1, read_only_rpcs() - rpc_before);
+                EXPECT_EQ(bucket_ids.back(), storage.reclaim_cursor_);
+                ASSERT_EQ(kBuckets, storage.reclaim_dead_keys_.size());
+                for (const auto bucket_id : bucket_ids) {
+                    EXPECT_EQ(kMappedKeys,
+                              storage.reclaim_dead_keys_.at(bucket_id).size());
+                }
+
+                storage.next_reclaim_at_ =
+                    std::chrono::steady_clock::time_point::max();
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(first_bucket, bucket_of());
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            }
+            case ReclaimCase::kWrap: {
+                auto initial_query = client->BatchQueryReadOnly({key});
+                ASSERT_EQ(1u, initial_query.size());
+                ASSERT_TRUE(initial_query[0]);
+                const auto rpc_before = read_only_rpcs();
+                ASSERT_GT(rpc_before, 0);
+                storage.reclaim_cursor_ = *first_bucket;
+                storage.reclaim_passes_left_ = 1;
+                storage.reclaim_keys_per_pass_ = 10;
+                storage.next_reclaim_at_ = {};
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(1, read_only_rpcs() - rpc_before);
+                EXPECT_EQ(*first_bucket, storage.reclaim_cursor_);
+                ASSERT_EQ(1u, storage.reclaim_dead_keys_.size());
+                EXPECT_TRUE(
+                    storage.reclaim_dead_keys_.at(*first_bucket).empty());
+                storage.next_reclaim_at_ =
+                    std::chrono::steady_clock::time_point::max();
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(first_bucket, bucket_of());
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            }
             case ReclaimCase::kRetriedTask:
                 std::ignore = storage.OffloadObjects(tasks);
                 EXPECT_EQ(first_bucket, bucket_of());
@@ -760,17 +853,24 @@ class FileStorageTest : public ::testing::Test {
                 EXPECT_TRUE(master_has_our_replica());
                 EXPECT_EQ(first_bucket, bucket_of());
                 break;
-            case ReclaimCase::kQueryFails:
+            case ReclaimCase::kQueryFails: {
                 ASSERT_TRUE(client->Remove(key, true));
                 storage.ReclaimRemovedObjects();
                 ASSERT_EQ(1,
                           storage.reclaim_dead_keys_.at(*first_bucket).size());
+                // The failed pass must not advance even when it encounters a
+                // candidate different from its starting cursor.
+                storage.reclaim_cursor_ = -1;
+                const auto cursor_before_failure = storage.reclaim_cursor_;
+                ASSERT_NE(*first_bucket, cursor_before_failure);
                 master.Stop();
                 storage.next_reclaim_at_ = {};
                 storage.ReclaimRemovedObjects();
+                EXPECT_EQ(cursor_before_failure, storage.reclaim_cursor_);
                 EXPECT_EQ(first_bucket, bucket_of());
                 EXPECT_TRUE(storage.reclaim_dead_keys_.empty());
                 return;
+            }
             case ReclaimCase::kExistingData: {
                 storage.storage_backend_.reset();
                 storage.cold_write_journal_.reset();
@@ -5273,11 +5373,17 @@ TEST_P(FileStorageReclaimTest, Scenario) { RunReclaimScenario(GetParam()); }
 
 std::string ReclaimCaseName(const ::testing::TestParamInfo<ReclaimCase>& info) {
     constexpr const char* kNames[] = {
-        "DeletesBucketOfRemovedObject",        "OffloadsRePutKeyAfresh",
-        "KeepsLiveCopyOnRetriedTask",          "WaitsForRescanAfterSegmentLoss",
-        "ReopensAfterRemountRescan",           "PassFailsWhenQueryFails",
-        "DisabledOnNonEmptyDirectory",         "RunsWhenOffloadFails",
-        "VisitsNextBatchAfterAnUnmappedBucket"};
+        "DeletesBucketOfRemovedObject",
+        "OffloadsRePutKeyAfresh",
+        "KeepsLiveCopyOnRetriedTask",
+        "WaitsForRescanAfterSegmentLoss",
+        "ReopensAfterRemountRescan",
+        "PassFailsWhenQueryFails",
+        "DisabledOnNonEmptyDirectory",
+        "RunsWhenOffloadFails",
+        "VisitsNextBatchAfterAnUnmappedBucket",
+        "BatchesPartlyUnmappedBucketsIntoOneQuery",
+        "StopsOnWrapWithoutRemovingLiveBucket"};
     return kNames[static_cast<int>(info.param)];
 }
 
@@ -5287,7 +5393,8 @@ INSTANTIATE_TEST_SUITE_P(
                       ReclaimCase::kRetriedTask, ReclaimCase::kSegmentLost,
                       ReclaimCase::kSegmentRemounted, ReclaimCase::kQueryFails,
                       ReclaimCase::kExistingData, ReclaimCase::kOffloadFails,
-                      ReclaimCase::kMultipleBatches),
+                      ReclaimCase::kMultipleBatches,
+                      ReclaimCase::kPartlyUnmappedBatches, ReclaimCase::kWrap),
     ReclaimCaseName);
 
 }  // namespace mooncake

@@ -1540,25 +1540,37 @@ void FileStorage::ReclaimRemovedObjects() {
 
         const auto deadline = now + kReclaimPassBudget;
         size_t keys_remaining = reclaim_keys_per_pass_;
-        // Only copy the next batch of whole buckets. If a query runs out
-        // the budget, we have not copied any of the remaining candidates.
-        while (keys_remaining > 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-            auto candidates = bucket_backend->GetReclaimCandidates(
-                reclaim_cursor_, std::min(keys_remaining, kReclaimQueryKeys));
-            std::vector<std::pair<int64_t, std::string>> bucket_keys;
-            auto last_bucket_id = reclaim_cursor_;
-            bool wrapped = false;
-            for (auto& [bucket_id, storage_keys] : candidates) {
-                if (!reclaim_dead_keys_.try_emplace(bucket_id).second) {
-                    wrapped = true;
-                    break;
+        // Keep each candidate scan bounded by listed keys, but accumulate
+        // mapped keys across scans so partially unmapped buckets do not
+        // create a separate RPC batch for every scan.
+        std::vector<std::pair<int64_t, std::string>> bucket_keys;
+        auto last_bucket_id = reclaim_cursor_;
+        bool scan_done = false;
+        while (!scan_done) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                scan_done = true;
+            } else {
+                auto candidates = bucket_backend->GetReclaimCandidates(
+                    last_bucket_id,
+                    std::min(keys_remaining, kReclaimQueryKeys) -
+                        bucket_keys.size());
+                scan_done = candidates.empty();
+                for (auto& [bucket_id, storage_keys] : candidates) {
+                    if (!reclaim_dead_keys_.try_emplace(bucket_id).second) {
+                        scan_done = true;
+                        break;
+                    }
+                    last_bucket_id = bucket_id;
+                    for (auto& key : storage_keys) {
+                        bucket_keys.emplace_back(bucket_id, std::move(key));
+                    }
                 }
-                last_bucket_id = bucket_id;
-                for (auto& key : storage_keys) {
-                    bucket_keys.emplace_back(bucket_id, std::move(key));
-                }
+                scan_done |= bucket_keys.size() >= keys_remaining;
             }
+            if (!scan_done && bucket_keys.size() < kReclaimQueryKeys) {
+                continue;
+            }
+
             // A master that does not answer for every key voids this pass
             // and the previous one's verdicts; a later pass takes them again.
             if (!FindDeadKeys(bucket_keys, /*offload_targets=*/false,
@@ -1569,11 +1581,11 @@ void FileStorage::ReclaimRemovedObjects() {
                 return;
             }
             reclaim_cursor_ = last_bucket_id;
-            if (candidates.empty() || wrapped ||
-                bucket_keys.size() >= keys_remaining) {
+            if (scan_done) {
                 break;
             }
             keys_remaining -= bucket_keys.size();
+            bucket_keys.clear();
         }
     }
     if (!verdicts.empty()) {
