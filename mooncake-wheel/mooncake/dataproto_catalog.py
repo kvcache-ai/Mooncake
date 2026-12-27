@@ -815,10 +815,12 @@ class DataProtoCatalogTransfer:
                 return self._publish(publication)
             except _ConfirmedPublicationError:
                 raise
-            except ValueError:
-                raise
-            except Exception:
-                if attempt:
+            except Exception as error:
+                decode_failure = isinstance(error, ValueError)
+                if decode_failure and publication["method"] != "publish":
+                    raise
+                # Ordinary publish has already replayed an undecodable reply once.
+                if decode_failure or attempt:
                     with self._cleanup_lock:
                         self._pending_publications.append(dict(publication))
                     raise
