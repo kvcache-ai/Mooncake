@@ -41,10 +41,10 @@ Mooncake Transfer Engine supports multiple communication protocols for data tran
 ```python
 # Python API
 engine.initialize(
-    hostname="localhost",
-    metadata_server="P2PHANDSHAKE",
-    protocol="tcp",  # No device_name needed
-    device_name=""
+    "localhost",
+    "P2PHANDSHAKE",
+    "tcp",  # No device_name needed
+    ""
 )
 ```
 
@@ -92,20 +92,20 @@ export MOONCAKE_PROTOCOL="tcp"
 
 **Configuration:**
 ```python
-# Python API - With specific device
+# Python API - With specific device (positional arguments)
 engine.initialize(
-    hostname="node1",
-    metadata_server="etcd://10.0.0.1:2379",
-    protocol="rdma",
-    device_name="mlx5_0"  # Specify your RDMA device
+    "node1",
+    "etcd://10.0.0.1:2379",
+    "rdma",
+    "mlx5_0"  # Specify your RDMA device
 )
 
-# Python API - With auto-discovery
+# Python API - With auto-discovery (empty device_name; "auto-discovery" is for Mooncake Store's rdma_devices)
 engine.initialize(
-    hostname="node1",
-    metadata_server="P2PHANDSHAKE",
-    protocol="rdma",
-    device_name="auto-discovery"  # Automatically detect optimal device
+    "node1",
+    "P2PHANDSHAKE",
+    "rdma",
+    ""  # Automatically detect optimal devices
 )
 ```
 
@@ -154,10 +154,10 @@ ibv_devices  # List InfiniBand/RDMA devices
 ```python
 # Python API
 engine.initialize(
-    hostname="localhost",
-    metadata_server="P2PHANDSHAKE",
-    protocol="efa",
-    device_name=""
+    "localhost",
+    "P2PHANDSHAKE",
+    "efa",
+    ""
 )
 ```
 
@@ -696,10 +696,10 @@ cmake --build build -j
 **Configuration:**
 ```python
 engine.initialize(
-    hostname="node1",
-    metadata_server="P2PHANDSHAKE",
-    protocol="flagcx",
-    device_name=""
+    "node1",
+    "P2PHANDSHAKE",
+    "flagcx",
+    ""
 )
 ```
 

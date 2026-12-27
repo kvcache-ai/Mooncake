@@ -57,7 +57,7 @@ With the help of Transfer Engine, Mooncake Store can achieve local DRAM/VRAM rea
 - Local memcpy: If the target Segment is actually in the local DRAM/VRAM, direct data copy interfaces such as memcpy, cudaMemcpy are used.
 - SHM: Same-host DRAM transfers of POSIX shm-backed buffers (`MC_FORCE_SHM=1`). With `-DENABLE_MULTI_PROTOCOL=ON` this installs SHM alongside RDMA/TCP; without it, SHM is the only transport. Objects are `0600` (same UID). Same hostname does not imply a shared `/dev/shm`. In-flight copies pin the cached mmap so prune/cap cannot unmap it.
 - TCP: Supports data transfer between local DRAM and remote DRAM.
-- RDMA: Supports data transfer between local DRAM/VRAM and remote DRAM. It supports multi-network card pooling and retry functions in implementation.
+- RDMA: Supports data transfer between local DRAM/VRAM and remote DRAM/VRAM. It supports multi-network card pooling and retry functions in implementation.
 - HIP: Supports intra-node data transfers between GPU VRAM and GPU VRAM, as well as between GPU VRAM and CPU DRAM, using IPC handles or Shareable handles for ROCm.
 - cuFile (GPUDirect Storage): Implements data transfer between local DRAM/VRAM and Local/Remote NVMeof.
 
@@ -76,7 +76,7 @@ The process involves identifying the appropriate local and target NICs based on 
 
 For instance, as illustrated in figure above, to transfer data from buffer 0 (assigned to cpu:0) in the local node to buffer 1 (assigned to cpu:1) in the target node, the engine first identifies the preferred NICs for cpu:0 using the local server's topology matrix and selects one, such as mlx5_1, as the local NIC. Similarly, the target NIC, such as mlx5_3, is selected based on the target memory address. This setup enables establishing an RDMA connection from mlx5_1@local to mlx5_3@target to carry out RDMA read and write operations.
 
-To further maximize bandwidth utilization, if a single request's transfer is internally divided into multiple slices if its length exceeds 64KB.
+To further maximize bandwidth utilization, a single request's transfer is internally divided into multiple slices when it exceeds the slice size plus the default fragment-merging threshold (default `MC_SLICE_SIZE` = 64 KiB and `MC_FRAGMENT_RATIO` = 4, so trailing fragments up to 16 KiB are merged and requests up to 80 KiB remain a single slice).
 Each slice might use a different path, enabling collaborative work among all RDMA NICs.
 
 ### Endpoint Management
@@ -105,7 +105,7 @@ and completion queues. It temporarily avoids using these
 resources until the issue, such as a downed link, is resolved.
 
 ## Example: Transfer Engine Bench
-The sample program provided in `mooncake-transfer-engine/example/transfer_engine_bench.cpp` demonstrates the basic usage of Transfer Engine by repeatedly reading/writing data blocks from the DRAM of the target node to the initiator node through the Transfer Engine interface. It can also be used to measure read and write throughput. Currently, the Transfer Engine Bench tool supports RDMA and TCP protocols.
+The sample program provided in `mooncake-transfer-engine/example/transfer_engine_bench.cpp` demonstrates the basic usage of Transfer Engine by repeatedly reading/writing data blocks from the DRAM of the target node to the initiator node through the Transfer Engine interface. It can also be used to measure read and write throughput. Currently, the Transfer Engine Bench tool supports `rdma`, `barex`, `tcp`, `efa`, `nvlink`, `musa`, `nvlink_intra`, `hip`, `hylink`, `sunrise_link`, `ub`, `ubshmem`, and `flagcx` protocols.
 
 After successfully compiling Transfer Engine, the test program `transfer_engine_bench` can be found in the `build/mooncake-transfer-engine/example` directory.
 
@@ -136,7 +136,7 @@ After successfully compiling Transfer Engine, the test program `transfer_engine_
     ./transfer_engine_bench --mode=target \
                             --metadata_server=etcd://10.0.0.1:2379 \
                             [--local_server_name=TARGET_NAME] \
-                            [--device_name=erdma_0 | --auto-discovery]
+                            [--device_name=erdma_0 | --auto_discovery]
     ```
    The meanings of the various parameters are as follows:
    - `--mode=target` indicates the start of the target node. The target node does not initiate read/write requests; it passively supplies or writes data as required by the initiator node.
@@ -155,7 +155,7 @@ After successfully compiling Transfer Engine, the test program `transfer_engine_
     ./transfer_engine_bench --metadata_server=etcd://10.0.0.1:2379 \
                             --segment_id=TARGET_NAME \
                             [--local_server_name=INITIATOR_NAME] \
-                            [--device_name=erdma_1 | --auto-discovery]
+                            [--device_name=erdma_1 | --auto_discovery]
     ```
    The meanings of the various parameters are as follows (the rest are the same as before):
    - `--segment_id` is the segment name of target node. It needs to be consistent with the value passed to `--local_server_name` when starting the target node (if any).
@@ -212,7 +212,7 @@ Value = {
 // Modified: TransferEngine at runtime through register / unregister to add or delete Buffer.
 Key = mooncake/ram/[segment_name]
 Value = {
-    'server_name': server_name,
+    'name': server_name,
     'protocol': rdma,
     'devices': [
         { 'name': 'mlx5_2', 'lid': 17, 'gid': 'fe:00:...' },
@@ -228,7 +228,8 @@ Value = {
             'name': 'cpu:0',
             'addr': 0x7fa16bdf5000,
             'length': 1073741824,
-            'rkey': [1fe000, 1fdf00, ...], // The length is the same as the number of elements in the 'devices' field
+            'rkey': [1fe000, 1fdf00, ...], // Same length as 'devices' and 'lkey'
+            'lkey': [1fe000, 1fdf00, ...], // Same length as 'devices' and 'rkey'
         },
     ],
 }
@@ -237,7 +238,7 @@ Value = {
 // Modified: command line tool mount.py, add a mapping of the machine mounting the file to the file path on the mounting machine to the buffers.local_path_map.
 Key = mooncake/nvmeof/[segment_name]
 Value = {
-    'server_name': server_name,
+    'name': server_name,
     'protocol': nvmeof,
     'buffers':[
     {
@@ -454,7 +455,7 @@ if __name__ == "__main__":
 For more Python APIs, see [Transfer Engine Python API](../../api-reference/python/transfer-engine.md).
 
 ### Using C/C++ Interface
-After compiling Mooncake Store, you can move the compiled static library file `libtransfer_engine.a` and the C header file `transfer_engine_c.h` into your own project. There is no need to reference other files under `src/transfer_engine`.
+After compiling Mooncake Store, you can move the compiled static library file `libtransfer_engine.a` and the C header files `transfer_engine_c.h` and `task_congestion_status_c.h` (unconditionally included by `transfer_engine_c.h`) into your own project. There is no need to reference other files under `src/transfer_engine`.
 
 ### Using Golang Interface
 To support the operational needs of P2P Store, Transfer Engine provides a Golang interface wrapper, see `mooncake-p2p-store/src/p2pstore/transfer_engine.go`.
@@ -477,7 +478,7 @@ signatures and the crate `README.md` for Cargo-only builds.
 ## Advanced Runtime Options
 For advanced users, TransferEngine provides the following advanced runtime options, all of which can be passed in through **environment variables**.
 
-- `MC_NUM_CQ_PER_CTX` The number of CQs created per device instance, default value 1
+- `MC_NUM_CQ_PER_CTX` The configured number of CQs per device instance defaults to `1`, but `RdmaContext::construct()` raises the actual count to at least `MC_WORKERS_PER_CTX` (default `2`) so each transfer worker has a dedicated CQ. The effective default is therefore `2`.
 - `MC_NUM_COMP_CHANNELS_PER_CTX` The number of Completion Channel created per device instance, default value 1
 - `MC_IB_PORT` The IB port number used per device instance, default value 1
 - `MC_IB_TC` Adjust RDMA NIC Traffic Class when switch/NIC defaults differ or for traffic planning. Default value -1
@@ -500,7 +501,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_MAX_RD_ATOMIC` Initiator RD-atomic depth (`max_rd_atomic`, set when the QP moves to RTS): how many RDMA READ/atomic operations a data RC QP may have outstanding. 1-255, clamped to the device's `max_qp_init_rd_atom`. When unset (the default) the transport uses the device limit capped at 16.
 - `MC_MAX_DEST_RD_ATOMIC` Responder RD-atomic depth (`max_dest_rd_atomic`, set when the QP moves to RTR): how many incoming RDMA READ/atomic operations a data RC QP accepts. 1-255, clamped to the device's `max_qp_rd_atom`. When unset (the default) the transport uses the device limit capped at 16. Lower these on NICs that misbehave at a deeper READ depth; use the same value on both sides, because the responder depth must be at least the peer's initiator depth. The effective per-device values are logged at startup when either variable is set.
 - `MC_RDMA_SIGNAL_INTERVAL` How often classic RDMA posts a signaled WR. Default 1 (every WR produces a CQE, the historical path). Values greater than 1 post unsignaled WRs and complete them from a per-QP FIFO when a signaled CQE arrives; the last WR of each `ibv_post_send` chain is always signaled so the SQ cannot fill with only unsignaled WRs. Unsignaled WRs occupy SQ slots until that CQE, so large intervals may need a larger `MC_MAX_WR`. Interval `>1` also requires that failed and flushed WRs still generate CQEs without `IBV_SEND_SIGNALED` (InfiniBand RC). Providers that omit those CQEs must keep the default of 1. Invalid values are ignored. This option applies to classic `RdmaTransport` only. Ignored when `MC_USE_RDMA_DC` is enabled (DC mode forces every WR signaled).
-- `MC_MAX_INLINE` The maximum Inline write data volume (bytes) supported per QP, default value 64 (or the highest value supported by the platform)
+- `MC_MAX_INLINE` The maximum inline write data volume (bytes) supported per QP, default value `64`. Values above hardware capability are not automatically clamped and may cause `ibv_create_qp()` to fail.
 - `MC_MTU` The MTU length used per device instance, can be 512, 1024, 2048, 4096, default value 4096 (or the maximum length supported by the platform)
 - `MC_WORKERS_PER_CTX` The number of asynchronous worker threads corresponding to each device instance
 - `MC_BATCH_SUBMIT_THREADS` Worker threads per engine for synchronous batch preparation and submission. The default of `0` starts no batch-submit workers. Set `1` for a single sub-batch or use `2` or `4` to split an eligible batch into independent sub-batches. Values must be integers in `0..32`. This is separate from classic posting workers and TENT lanes.
@@ -509,8 +510,8 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_RDMA_WORKER_IDLE_SPIN_US` How long (in microseconds) an RDMA worker thread keeps busy-polling after its device instance becomes idle before it sleeps, default value 100000 (100 ms), range 0-10000000. Each polling worker occupies a whole CPU core, so a lower value saves CPU when transfers are intermittent, at the cost of a thread wake-up when the next transfer arrives. 0 sleeps as soon as the device instance is idle
 - `MC_SLICE_SIZE` The segmentation granularity of user requests in Transfer Engine
 - `MC_RETRY_CNT` The maximum number of retries in Transfer Engine
-- `MC_TE_FILTERS` Restrict which RDMA NICs the engine discovers and uses, as a comma-separated allow-list of device names (e.g. `mlx5_bond_0,mlx5_bond_1`). Only the listed NICs are kept; all others are ignored. Unset (default) discovers all NICs. This is the **same env var and semantics as the legacy Transfer Engine's device whitelist** (see below), so a single variable scopes NICs across both engines. Useful on multi-NIC / multi-NUMA hosts to keep the engine (and its rail selection) off NICs that are not routable to the peer.
-- `MC_TE_FILTERS_EXCLUDE` The deny-list counterpart of `MC_TE_FILTERS`: a comma-separated list of device names to exclude from discovery. Ignored if `MC_TE_FILTERS` is set (allow-list takes precedence). Unset (default) excludes nothing. (New; the legacy engine has an allow-list only.)
+- `MC_TE_FILTERS` Restrict which RDMA NICs the engine discovers and uses, as a comma-separated allow-list of device names (e.g. `mlx5_bond_0,mlx5_bond_1`). Only the listed NICs are kept; all others are ignored. Unset (default) discovers all NICs. Honored by both Classic Transfer Engine and TENT (maps to `topology/rdma_whitelist`). Useful on multi-NIC / multi-NUMA hosts to keep the engine (and its rail selection) off NICs that are not routable to the peer.
+- `MC_TE_FILTERS_EXCLUDE` (TENT only; ignored by Classic TE) The deny-list counterpart of `MC_TE_FILTERS`: a comma-separated list of device names to exclude from discovery. Ignored if `MC_TE_FILTERS` is set (allow-list takes precedence). Unset (default) excludes nothing.
 - `MC_AUTO_GID_MAX_RETRIES` The maximum number of automatic local GID reprobe retries during classic RDMA handshake recovery. Default value 2. Set to 0 to disable automatic GID retry.
 - `MC_LOG_LEVEL` This option can be set as `TRACE`/`INFO`/`WARNING`/`ERROR` (see [glog doc](https://github.com/google/glog/blob/master/docs/logging.md)), and more detailed logs will be output during runtime
 - `MC_DISABLE_METACACHE` Disable local meta cache to prevent transfer failure due to dynamic memory registrations, which may downgrades the performance
@@ -539,7 +540,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_FORCE_HCA` Force to use RDMA as the active transport, return error if no HCA has been found.
 - `MC_FORCE_MNNVL` Force to use Multi-Node NVLink as the active transport regardless whether RDMA devices are installed.
 - `MC_FORCE_MUSA` (MUSA only) Force the `musa` GPU IPC transport even when RDMA devices are installed. `MC_FORCE_MNNVL` remains accepted as a compatibility alias in MUSA builds.
-- `MC_INTRA_NVLINK` Enable intra-node NVLINK transport, and cannot be used together with MC_FORCE_MNNVL.
+- `MC_INTRANODE_NVLINK` Enable intra-node NVLink transport. When both `MC_INTRANODE_NVLINK` and `MC_FORCE_MNNVL` are set, `MC_INTRANODE_NVLINK` takes precedence rather than returning an error.
 - `MC_USE_NVLINK_IPC` How GPU memory is shared over NVLink. `0` uses fabric (MNNVL) memory where every visible GPU supports it; any other value uses CUDA IPC. Unset keeps each component's default: the NVLink transport and HOST_NUMA allocations use fabric memory when supported, while the Device API P2P transport, Mooncake PG and the HIP transport use IPC.
 - `MC_NVLINK_REMAP_IDLE_SEC` Seconds a peer buffer mapped by the NVLink transport may stay unused before it is unmapped. The default is 60 and the maximum 86400; an invalid value logs a warning and uses the default. `0` keeps mappings until the transport is destroyed. A mapping replaced by a new allocation at the same address is unmapped as soon as its in-flight copies complete. A mapping keeps the peer's memory allocated, so this bounds how long the memory of an exited peer, or of a segment its owner unmounted, stays resident. With CUDA IPC, freeing memory that an importer still has open is undefined behavior, so an owner that stays alive should keep an unmounted segment allocated for longer than this window before freeing it.
 - `MC_MUSA_IPC_OPEN_DEVICE` (`musa` transport only) Select the device context used to open imported IPC memory. The default `current` preserves the caller's context; `metadata` is an opt-in that uses the runtime-visible logical ordinal advertised by the remote buffer. With `metadata`, every peer must map each logical ordinal to the same physical GPU. `MTHREADS_VISIBLE_DEVICES` is a container-toolkit setting and is not used by Mooncake to infer this mapping.
@@ -549,8 +550,7 @@ For advanced users, TransferEngine provides the following advanced runtime optio
 - `MC_FORCE_SHM` Opt in to POSIX SHM (or hugetlbfs-backed SHM via `allocateSharedMemory(..., SharedMemoryOptions)`) for same-host DRAM copies of buffers allocated with `allocateSharedMemory`. Default off. With `-DENABLE_MULTI_PROTOCOL=ON`, SHM is installed alongside RDMA/TCP (`rdma,shm` / `tcp,shm`). Without multi-protocol, SHM is the only transport (skip RDMA/TCP auto-install), like `MC_FORCE_TCP`. `MC_FORCE_TCP` is handled first in `init` and returns before SHM install. Alternative: `installTransport("shm")`, which logs a WARNING if it overwrites a non-empty rdma/tcp protocol. Objects are created `0600` (same UID). `freeSharedMemory` unlinks the object; `SIGKILL` leftovers in `/dev/shm` or on the hugetlbfs mount are not reaped (hugetlbfs files continue to reserve hugepages — do not wipe all `mooncake_*` on start). A peer `free`+`allocate` that reuses the same virtual address is remapped after the name disappears; a new address still needs a fresh `BufferDesc` (see `MC_TE_METADATA_REFRESH_INTERVAL_SECONDS`).
 - `MC_MIN_RPC_PORT` Specifies the minimum port number for RPC service. The default value is 15000.
 - `MC_MAX_RPC_PORT` Specifies the maximum port number for RPC service. The default value is 17000.
-- `MC_PATH_ROUNDROBIN` Use round-robin mode in the RDMA path selection. This may be beneficial for transferring large bulks.
-- `MC_TE_FILTERS` Optional comma-separated whitelist of IB device names (e.g. `mlx5_0,mlx5_2`) for legacy Transfer Engine topology discovery. When unset, all available devices are discovered.
+- `MC_PATH_ROUNDROBIN` Use round-robin mode in RDMA path selection. Enabled by default (`true`); set to `0` or `false` to disable.
 - `WITH_NVIDIA_PEERMEM` Set to `1`, `ON`, or `TRUE` to register GPU memory with `ibv_reg_mr()` directly (requires the `nvidia-peermem` kernel module), or to `0` to use the DMA-BUF path without it. When unset, Mooncake uses `ibv_reg_mr()` if a peer-memory module (`nvidia-peermem` or `nv_peer_mem`) is loaded and DMA-BUF otherwise. `MC_RDMA_DATA_DIRECT=1` takes precedence for the classic RDMA transport.
 - `MC_RDMA_DATA_DIRECT` Set to `1` to enable NVIDIA Data Direct for CUDA device memory in the classic RDMA transport (default: disabled). Overrides `WITH_NVIDIA_PEERMEM`. Requires a [supported platform](https://docs.nvidia.com/multi-node-nvlink-systems/grace-blackwell-cx8-gpudirect-rdma-guide/platform_software_and_configuration.html), compatible runtime `libmlx5`, and compatible NICs selected with `MC_TE_FILTERS` or custom topology. Unsupported configurations fail without fallback.
 - `MC_RDMA_DATA_DIRECT_PAIRING` Set to `1` (with `MC_RDMA_DATA_DIRECT=1`) to pair each GPU with the NICs whose Data Direct function shares the GPU's PCI root and to keep all other NICs out of that GPU's HCA list. Fail-closed: topology discovery is rejected when any NIC reports no Data Direct function or any GPU has no paired NIC, instead of falling back to PCIe distance (default: disabled).
