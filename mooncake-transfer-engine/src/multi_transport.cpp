@@ -141,6 +141,12 @@ MultiTransport::~MultiTransport() {
     if (deferred_cleanup_thread_.joinable()) {
         deferred_cleanup_thread_.join();
     }
+    // Stop any shared handshake daemon before destroying transports so
+    // raw-this transport callbacks cannot run during teardown even when
+    // MultiTransport is destroyed outside TransferEngineImpl::freeEngine().
+    if (metadata_) {
+        metadata_->stopHandshakeDaemon();
+    }
     // Joining transports first stops CQ threads before the completion queue
     // is destroyed, so a last callback cannot push onto a freed list.
     transport_map_.clear();

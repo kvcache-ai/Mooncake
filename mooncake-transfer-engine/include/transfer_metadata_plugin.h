@@ -71,6 +71,12 @@ struct HandShakePlugin {
     // running daemon. Passing the daemon's existing listener keeps it open.
     virtual int startDaemon(uint16_t listen_port, int sockfd) = 0;
 
+    // Stop accepting new handshakes, wait for any in-flight callback to finish,
+    // and release registered callbacks. Idempotent. P2P callers restarting
+    // after stopDaemon() must re-register metadata callbacks (e.g. via
+    // addRpcMetaEntry()) in addition to calling startHandshakeDaemon().
+    virtual void stopDaemon() {}
+
     // Connect to peer endpoint, and wait for receiving
     // peer endpoint's attributes
     virtual int send(std::string ip_or_host_name, uint16_t rpc_port,
