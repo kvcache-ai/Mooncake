@@ -95,6 +95,54 @@ fn has_library(search_dirs: &[PathBuf], candidates: &[&str]) -> bool {
     })
 }
 
+// CMake's static archives carry no link interface into Cargo. Protobuf
+// 22+ in particular also needs the Abseil libraries listed in its .pc file.
+fn link_brpc(search_dirs: &[PathBuf]) {
+    let mut linked = false;
+    for name in ["mooncake_store_master_proto", "brpc_fast", "brpc"] {
+        if search_dirs
+            .iter()
+            .any(|dir| dir.join(format!("lib{name}.a")).is_file())
+        {
+            println!("cargo:rustc-link-lib=static={name}");
+            linked = true;
+        }
+    }
+    if !linked {
+        return;
+    }
+
+    let flags = Command::new("pkg-config")
+        .args(["--libs", "protobuf"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_default();
+    if !flags.split_whitespace().any(|flag| flag == "-lprotobuf") {
+        println!("cargo:rustc-link-lib=protobuf");
+    }
+    for flag in flags.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            if !path.is_empty() {
+                println!("cargo:rustc-link-search=native={path}");
+            }
+        } else if let Some(name) = flag.strip_prefix("-l") {
+            if !name.is_empty() {
+                println!("cargo:rustc-link-lib={name}");
+            }
+        } else {
+            println!("cargo:rustc-link-arg={flag}");
+        }
+    }
+    for name in ["ssl", "crypto", "z"] {
+        println!("cargo:rustc-link-lib={name}");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=rt");
+    }
+}
+
 fn oss_adapter_enabled(build_dir: &std::path::Path) -> Option<bool> {
     let cache_path = build_dir.join("CMakeCache.txt");
     println!("cargo:rerun-if-changed={}", cache_path.display());
@@ -264,30 +312,6 @@ fn main() {
         lib_path.join("local_ssd").display()
     );
 
-    println!("cargo:rustc-link-lib=mooncake_store");
-    println!("cargo:rustc-link-lib=mooncake_local_ssd");
-
-    // Dependencies of mooncake_store that must be satisfied at link time.
-    // The list mirrors what mooncake-store/src/CMakeLists.txt links against.
-    println!("cargo:rustc-link-lib=transfer_engine");
-    println!("cargo:rustc-link-lib=mooncake_common"); // Environ and other common utilities
-    println!("cargo:rustc-link-lib=base"); // mooncake::Status etc.
-    println!("cargo:rustc-link-lib=asio"); // shared library built by mooncake-common
-    println!("cargo:rustc-link-lib=jsoncpp"); // transfer_engine dependency
-    println!("cargo:rustc-link-lib=cachelib_memory_allocator"); // static
-    println!("cargo:rustc-link-lib=stdc++");
-    println!("cargo:rustc-link-lib=glog");
-    println!("cargo:rustc-link-lib=gflags");
-    println!("cargo:rustc-link-lib=numa"); // NUMA binding
-    println!("cargo:rustc-link-lib=curl"); // HTTP metadata plugin
-    println!("cargo:rustc-link-lib=ibverbs"); // RDMA transport
-    println!("cargo:rustc-link-lib=yaml-cpp"); // tenant quota policy connector
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=xxhash");
-
-    // -----------------------------------------------------------------------
-    // Header path for bindgen
-    // -----------------------------------------------------------------------
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("missing CARGO_MANIFEST_DIR"));
     let mut search_dirs = Vec::new();
@@ -296,6 +320,12 @@ fn main() {
     if let Some(dir) = explicit_lib_dir.clone() {
         push_existing_dir(&mut search_dirs, dir);
     }
+
+    push_existing_dir(&mut search_dirs, build_dir.join("_deps/brpc_fast-build"));
+    push_existing_dir(
+        &mut search_dirs,
+        build_dir.join("_deps/brpc-build/output/lib"),
+    );
 
     if let Ok(build_dir) = env::var("MOONCAKE_BUILD_DIR") {
         let build_dir = PathBuf::from(build_dir);
@@ -376,11 +406,14 @@ fn main() {
         println!("cargo:rustc-link-lib=asan");
     }
 
+    // Static archives must precede the libraries that resolve their symbols.
+    println!("cargo:rustc-link-lib=mooncake_store");
+    link_brpc(&search_dirs);
     for library in [
-        "mooncake_store",
         "mooncake_local_ssd",
         "cachelib_memory_allocator",
         "transfer_engine",
+        "mooncake_common",
         "base",
         "asio",
         "stdc++",
@@ -389,6 +422,7 @@ fn main() {
         "pthread",
         "xxhash",
         "numa",
+        "curl",
         "ibverbs",
         "jsoncpp",
         "yaml-cpp",
@@ -404,7 +438,6 @@ fn main() {
     for (link_name, candidates) in [
         ("etcd_wrapper", &["etcd_wrapper"] as &[&str]),
         ("hiredis", &["hiredis"]),
-        ("curl", &["curl"]),
         ("cudart", &["cudart"]),
         ("mlx5", &["mlx5"]), // IBGDA device transport (mlx5 DevX) pulled into transfer_engine, CUDA-only
         ("uring", &["uring"]),
@@ -442,6 +475,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MOONCAKE_STORE_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=LD_LIBRARY_PATH");
     println!("cargo:rerun-if-env-changed=LIBRARY_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=MOONCAKE_LINK_ASAN");

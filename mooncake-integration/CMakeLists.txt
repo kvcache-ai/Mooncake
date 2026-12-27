@@ -221,8 +221,20 @@ if(WITH_STORE)
     target_link_libraries(store PRIVATE mooncake_compression)
     target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
   endif()
-  set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
-                                                              "$ORIGIN")
+  set_target_properties(
+    store
+    PROPERTIES OUTPUT_NAME "_store"
+               INSTALL_RPATH "$ORIGIN"
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON)
+  set(_store_map "${CMAKE_CURRENT_SOURCE_DIR}/store/_store.map")
+  set_property(
+    TARGET store
+    APPEND
+    PROPERTY LINK_DEPENDS "$<$<PLATFORM_ID:Linux>:${_store_map}>")
+  target_link_options(
+    store PRIVATE "$<$<PLATFORM_ID:Linux>:-Wl,--exclude-libs,ALL>"
+    "$<$<PLATFORM_ID:Linux>:-Wl,--version-script=${_store_map}>")
   if(COMMAND mooncake_set_heavy_compile_target)
     mooncake_set_heavy_compile_target(store)
   endif()

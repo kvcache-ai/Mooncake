@@ -84,6 +84,45 @@ function(mooncake_provide_hiredis)
   endif()
 endfunction()
 
+# A dependency may pass GH_MIRROR straight through to another FetchContent URL.
+function(_mooncake_first_mirror)
+  string(REGEX REPLACE ",.*" "" _mirror "${GH_MIRROR}")
+  string(STRIP "${_mirror}" _mirror)
+  if(_mirror AND NOT _mirror MATCHES "/$")
+    string(APPEND _mirror "/")
+  endif()
+  set(GH_MIRROR
+      "${_mirror}"
+      PARENT_SCOPE)
+endfunction()
+
+# Docker prefetches each pinned archive in a separate layer.
+function(_mooncake_download archive sha256 url)
+  set(_urls "${url}")
+  if(GH_MIRROR)
+    list(PREPEND _urls "${GH_MIRROR}${url}")
+  endif()
+  foreach(_url IN LISTS _urls)
+    file(
+      DOWNLOAD "${_url}" "${archive}"
+      STATUS _status
+      TLS_VERIFY ON
+      INACTIVITY_TIMEOUT 60
+      TIMEOUT 600)
+    list(GET _status 0 _code)
+    if(_code EQUAL 0)
+      file(SHA256 "${archive}" _actual)
+      if(_actual STREQUAL sha256)
+        return()
+      endif()
+      set(_status "SHA256 mismatch: expected ${sha256}, got ${_actual}")
+    endif()
+    file(REMOVE "${archive}")
+  endforeach()
+  message(
+    FATAL_ERROR "Failed to download verified archive: ${url} (${_status})")
+endfunction()
+
 function(mooncake_provide_boost)
   if(TARGET Mooncake::boost)
     return()
@@ -101,46 +140,17 @@ function(mooncake_provide_boost)
   set(_boost_url
       "https://github.com/boostorg/boost/releases/download/boost-${_boost_version}/boost-${_boost_version}-b2-nodocs.tar.xz"
   )
-  set(_boost_urls "${_boost_url}")
-  if(GH_MIRROR)
-    string(REPLACE "," ";" _gh_mirrors "${GH_MIRROR}")
-    list(GET _gh_mirrors 0 _first_mirror)
-    string(STRIP "${_first_mirror}" _first_mirror)
-    if(_first_mirror)
-      if(NOT _first_mirror MATCHES "/$")
-        set(_first_mirror "${_first_mirror}/")
-      endif()
-      set(_boost_urls "${_first_mirror}${_boost_url}" "${_boost_url}")
-    endif()
-  endif()
-
-  # Docker uses script mode to prefetch the same pinned, verified archive.
+  _mooncake_first_mirror()
   if(CMAKE_SCRIPT_MODE_FILE)
-    set(_boost_downloaded FALSE)
-    foreach(_boost_download_url IN LISTS _boost_urls)
-      file(
-        DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
-        STATUS _boost_download_status
-        TLS_VERIFY ON
-        INACTIVITY_TIMEOUT 60
-        TIMEOUT 600)
-      list(GET _boost_download_status 0 _boost_download_code)
-      if(_boost_download_code EQUAL 0)
-        file(SHA256 "${BOOST_ARCHIVE}" _boost_actual_sha256)
-        if(_boost_actual_sha256 STREQUAL _boost_sha256)
-          set(_boost_downloaded TRUE)
-          break()
-        endif()
-      endif()
-      file(REMOVE "${BOOST_ARCHIVE}")
-    endforeach()
-    if(NOT _boost_downloaded)
-      message(FATAL_ERROR "Failed to download the pinned Boost archive")
-    endif()
+    _mooncake_download("${BOOST_ARCHIVE}" "${_boost_sha256}" "${_boost_url}")
     cmake_policy(POP)
     return()
   endif()
 
+  set(_boost_urls "${_boost_url}")
+  if(GH_MIRROR)
+    list(PREPEND _boost_urls "${GH_MIRROR}${_boost_url}")
+  endif()
   if(BOOST_ARCHIVE)
     set(_boost_urls "${BOOST_ARCHIVE}")
   endif()
@@ -178,6 +188,121 @@ function(mooncake_provide_boost)
                "${boost_headers_SOURCE_DIR}")
 endfunction()
 
+function(mooncake_provide_brpc_fast)
+  _mooncake_first_mirror()
+  set(_fast_commit a735942eb89036144b3d4b983d8d31c514ac987a)
+  set(_fast_url
+      "https://github.com/Aionw/brpc-fast/archive/${_fast_commit}.tar.gz")
+  set(_fast_sha256
+      "6a658f29f0128ba646e6f95e87fd2bca8570ac30ed6a3da033d26c41ff0525eb")
+  set(_brpc_url
+      "https://github.com/apache/brpc/archive/refs/tags/1.18.0.tar.gz")
+  set(_brpc_sha256
+      "763795b13309e353642105fe8b55583ebf5a19a0e3b398a5fb4f9268c728cafc")
+  if(CMAKE_SCRIPT_MODE_FILE)
+    if(BRPC_FAST_ARCHIVE)
+      _mooncake_download("${BRPC_FAST_ARCHIVE}" "${_fast_sha256}"
+                         "${_fast_url}")
+    endif()
+    if(BRPC_ARCHIVE)
+      _mooncake_download("${BRPC_ARCHIVE}" "${_brpc_sha256}" "${_brpc_url}")
+    endif()
+    return()
+  endif()
+
+  # CONFIG brings in transitive Abseil targets on Protobuf 22+. bRPC also
+  # expects FindProtobuf's legacy variables, including the singular include dir.
+  set(protobuf_MODULE_COMPATIBLE ON)
+  find_package(Protobuf CONFIG QUIET)
+  if(Protobuf_FOUND)
+    set(Protobuf_INCLUDE_DIR "${Protobuf_INCLUDE_DIRS}")
+    set(PROTOBUF_INCLUDE_DIR "${Protobuf_INCLUDE_DIR}")
+  else()
+    find_package(Protobuf REQUIRED)
+  endif()
+  if(NOT Protobuf_PROTOC_EXECUTABLE OR Protobuf_VERSION VERSION_LESS "3.12")
+    message(FATAL_ERROR "brpc-fast requires Protobuf and protoc 3.12 or newer")
+  endif()
+  # brpc_fast_generate runs from sibling directories and checks the version
+  # to decide whether protoc needs --experimental_allow_proto3_optional.
+  set(Protobuf_VERSION
+      "${Protobuf_VERSION}"
+      PARENT_SCOPE)
+
+  if(APPLE)
+    # Resolve Homebrew's native prefix before bRPC defaults to /usr/local.
+    find_package(OpenSSL REQUIRED)
+  endif()
+  set(BRPC_FAST_BUILD_TESTS OFF)
+  set(BRPC_FAST_BUILD_BENCHMARK OFF)
+  set(BRPC_FAST_ENABLE_ASAN "${ENABLE_ASAN}")
+  set(BRPC_FAST_ENABLE_DEBUG_SYMBOLS "${ENABLE_DEBUG_SYMBOLS}")
+
+  include(FetchContent)
+  cmake_policy(PUSH)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  set(_exclude)
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+    set(_exclude EXCLUDE_FROM_ALL)
+  endif()
+  if(BRPC_FAST_ARCHIVE)
+    set(_fast_url "${BRPC_FAST_ARCHIVE}")
+  elseif(GH_MIRROR)
+    list(PREPEND _fast_url "${GH_MIRROR}${_fast_url}")
+  endif()
+  FetchContent_Declare(
+    brpc_fast
+    URL ${_fast_url}
+    URL_HASH SHA256=${_fast_sha256}
+    ${_exclude})
+  if(BRPC_ARCHIVE
+     OR GH_MIRROR
+     OR NOT _exclude)
+    # The patch lives in brpc-fast. Populate it before FindBRPC declares
+    # its network URL, since FetchContent honors the first declaration.
+    cmake_policy(PUSH)
+    if(POLICY CMP0169)
+      cmake_policy(SET CMP0169 OLD)
+    endif()
+    FetchContent_Populate(brpc_fast)
+    cmake_policy(POP)
+    if(BRPC_ARCHIVE OR GH_MIRROR)
+      if(BRPC_ARCHIVE)
+        set(_brpc_url "${BRPC_ARCHIVE}")
+      else()
+        # FindBRPC would otherwise retry only the mirror for the nested fetch.
+        list(PREPEND _brpc_url "${GH_MIRROR}${_brpc_url}")
+      endif()
+      find_program(BRPC_FAST_GIT_EXECUTABLE git REQUIRED)
+      FetchContent_Declare(
+        brpc
+        URL ${_brpc_url}
+        URL_HASH SHA256=${_brpc_sha256}
+        PATCH_COMMAND
+          ${CMAKE_COMMAND} -E env
+          "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}"
+          ${BRPC_FAST_GIT_EXECUTABLE} apply --whitespace=nowarn
+          "${brpc_fast_SOURCE_DIR}/patches/brpc-without-leveldb.patch"
+          ${_exclude})
+    endif()
+    add_subdirectory("${brpc_fast_SOURCE_DIR}" "${brpc_fast_BINARY_DIR}"
+                     EXCLUDE_FROM_ALL)
+  else()
+    FetchContent_MakeAvailable(brpc_fast)
+  endif()
+  cmake_policy(POP)
+  get_target_property(_includes brpc_fast INTERFACE_INCLUDE_DIRECTORIES)
+  set_property(TARGET brpc_fast PROPERTY INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
+                                         "${_includes}")
+endfunction()
+
 if(CMAKE_SCRIPT_MODE_FILE)
-  mooncake_provide_boost()
+  if(BOOST_ARCHIVE)
+    mooncake_provide_boost()
+  endif()
+  if(BRPC_FAST_ARCHIVE OR BRPC_ARCHIVE)
+    mooncake_provide_brpc_fast()
+  endif()
 endif()

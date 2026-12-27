@@ -86,6 +86,7 @@ elif command -v yum &> /dev/null; then
             numactl-devel \
             boost-devel \
             openssl-devel \
+            protobuf-devel protobuf-compiler zlib-devel \
             hiredis-devel \
             libcurl-devel \
             jsoncpp-devel \

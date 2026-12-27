@@ -1,5 +1,34 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
+brpc_fast_generate(OUT_HDRS smoke_headers OUT_SRCS smoke_sources PROTO_FILES
+                   brpc_fast_smoke.proto)
+add_executable(brpc_fast_smoke_test brpc_fast_smoke_test.cpp ${smoke_headers}
+                                    ${smoke_sources})
+target_include_directories(brpc_fast_smoke_test
+                           PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(brpc_fast_smoke_test PRIVATE brpc_fast::brpc_fast
+                                                   gtest_main)
+add_test(NAME brpc_fast_smoke_test COMMAND brpc_fast_smoke_test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Exercise the Python export map even when Store has no bRPC callers.
+  add_library(brpc_fast_isolation MODULE brpc_fast_isolation.cpp)
+  target_link_libraries(brpc_fast_isolation PRIVATE brpc_fast::brpc_fast)
+  set(_map "${PROJECT_SOURCE_DIR}/../mooncake-integration/store/_store.map")
+  set_property(
+    TARGET brpc_fast_isolation
+    APPEND
+    PROPERTY LINK_DEPENDS "${_map}")
+  target_link_options(brpc_fast_isolation PRIVATE "-Wl,--exclude-libs,ALL"
+                      "-Wl,--version-script=${_map}")
+  add_test(NAME brpc_fast_isolation_test
+           COMMAND "${CMAKE_NM}" -D --defined-only
+                   $<TARGET_FILE:brpc_fast_isolation>)
+  set_tests_properties(
+    brpc_fast_isolation_test PROPERTIES PASS_REGULAR_EXPRESSION
+                                        "^[0-9a-fA-F]+ T PyInit__store[\r\n]*$")
+endif()
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})

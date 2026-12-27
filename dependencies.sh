@@ -187,6 +187,8 @@ if [ "$OS" = "ubuntu" ] || [ "$OS" = "debian" ]; then
                      libgrpc-dev \
                      libgrpc++-dev \
                      libprotobuf-dev \
+                     protobuf-compiler \
+                     zlib1g-dev \
                      libyaml-cpp-dev \
                      protobuf-compiler-grpc \
                      libcurl4-openssl-dev \
@@ -236,6 +238,8 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      python3-devel \
                      openssl-devel \
                      protobuf-devel \
+                     protobuf-compiler \
+                     zlib-devel \
                      yaml-cpp-devel \
                      libcurl-devel \
                      hiredis-devel \
@@ -276,6 +280,8 @@ elif [ "$OS" = "kylin" ]; then
                      python3-devel \
                      openssl-devel \
                      protobuf-devel \
+                     protobuf-compiler \
+                     zlib-devel \
                      yaml-cpp-devel \
                      libcurl-devel \
                      hiredis-devel \
@@ -318,6 +324,36 @@ elif [ "$OS" = "kylin" ]; then
         --enablerepo=kylin-epkl install -y cli11-devel || echo -e "${YELLOW}cli11-devel is not available; install CLI11 headers manually to build the TENT CLI.${NC}"
 else
     print_error "Unsupported OS: $OS"
+fi
+
+# EL8 and some Kylin releases predate proto3 optional. Use PIC archives
+# so Python wheels need no additional shared Protobuf runtime.
+if [ "$OS" != ubuntu ] && [ "$OS" != debian ]; then
+    protoc_version=$(protoc --version 2>/dev/null | awk '{print $2}')
+    if [ -z "$protoc_version" ] || ! printf '%s\n' 3.12.0 "$protoc_version" | sort -VC; then
+        print_section "Building static Protobuf 3.21.12"
+        (
+            set -e
+            work_dir=$(mktemp -d)
+            trap 'rm -rf "$work_dir"' EXIT
+            cd "$work_dir"
+            wget -O v21.12.tar.gz "${GITHUB_PROXY%/}/protocolbuffers/protobuf/archive/refs/tags/v21.12.tar.gz"
+            echo "22fdaf641b31655d4b2297f9981fa5203b2866f8332d3c6333f6b0107bb320de  v21.12.tar.gz" | sha256sum -c -
+            tar xzf v21.12.tar.gz
+            cmake -S protobuf-21.12 -B build -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+                -Dprotobuf_BUILD_TESTS=OFF
+            cmake --build build --parallel "$(nproc)"
+            # Keep distro headers, protoc and protobuf.pc from shadowing /usr/local.
+            if command -v dnf >/dev/null 2>&1; then
+                dnf remove -y protobuf-devel protobuf-compiler || true
+            else
+                yum remove -y protobuf-devel protobuf-compiler || true
+            fi
+            cmake --install build
+        )
+        check_success "Failed to install static Protobuf"
+    fi
 fi
 
 print_success "System packages installed successfully"
