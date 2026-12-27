@@ -2798,7 +2798,8 @@ TEST_F(RdmaContextFakeVerbsTest, RefreshFailsCleanlyWhenQueryPortFails) {
 // real: enable() puts the async fd and every completion-channel fd into an
 // epoll set.
 struct FakeRnic {
-    static constexpr int kChannels = 2;
+    // Each enabled context owns a data channel and a notification channel.
+    static constexpr int kChannels = 4;
     static constexpr int kCqs = 8;
     static constexpr const char* kName = "mc-fake-rnic-0";
 
@@ -3079,7 +3080,7 @@ class RdmaContextEnableTest : public ::testing::Test {
     std::unique_ptr<RdmaContext> context_;
     std::shared_ptr<RdmaParams> params_;
     int async_fd_ = -1;
-    int channel_fd_[FakeRnic::kChannels] = {-1, -1};
+    int channel_fd_[FakeRnic::kChannels] = {-1, -1, -1, -1};
 };
 
 TEST_F(RdmaContextEnableTest, ReportUsesEachCqLimitBeforeSharedParamsConverge) {
