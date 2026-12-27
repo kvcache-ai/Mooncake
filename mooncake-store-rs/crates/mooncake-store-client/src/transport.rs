@@ -2065,7 +2065,7 @@ pub(crate) mod tests {
         fn uses_auto_gid(&self) -> bool {
             true
         }
-      
+
         fn segment_name(&self) -> Result<String> {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }
