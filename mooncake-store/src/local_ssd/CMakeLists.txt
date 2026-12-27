@@ -1,6 +1,7 @@
 find_package(Threads REQUIRED)
 
-add_library(mooncake_local_ssd STATIC manager.cpp)
+add_library(mooncake_local_ssd STATIC manager.cpp task_dispatcher.cpp
+                                      mount_lock.cpp)
 
 target_include_directories(
   mooncake_local_ssd PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>

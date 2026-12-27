@@ -14,7 +14,8 @@ use crate::dummy_service::{pb, start_dummy_store_server, DummyStoreServerHandle}
 use crate::test_support::{
     bind_addr, build_client, build_client_with_metadata, build_client_with_metadata_and_expiry,
     build_client_with_metadata_and_state, build_client_with_metadata_and_transport, env_test_lock,
-    BlockingHealthMetadata, EnvVarGuard, RecoveryCountingMetadata, TestTransport,
+    with_shm_hot_cache, BlockingHealthMetadata, EnvVarGuard, RecoveryCountingMetadata,
+    TestTransport,
 };
 use crate::{
     finalize_real_dispatcher_setup, CompatNamespaceScope, CompatTimeoutConfig, DummySession,
@@ -264,6 +265,277 @@ fn dispatcher_buffer_registration_timeout_uses_adaptive_floor_without_override()
         dispatcher.registration_timeout_for_bytes(64),
         Duration::from_secs(20)
     );
+}
+
+fn assert_shared_bytes(ptr: usize, expected: &[u8]) {
+    let registration = crate::shm::shared_region_for_registration(ptr, 64).unwrap();
+    let mapping = crate::shm::map_registered_region(registration.fd, 64).unwrap();
+    assert_eq!(mapping.slice(0, expected.len()).unwrap(), expected);
+}
+
+#[test]
+fn hot_cache_range_reads_use_the_full_scope_with_and_without_query_cache() {
+    with_shm_hot_cache(|dispatcher, dummy, ptr| {
+        assert_eq!(dummy.put("k", b"new", None, None).unwrap(), 0);
+        dispatcher
+            .run(|client| {
+                client.put("k", b"OLD")?;
+                client.put_in_tenant("tenant", "k", b"BAD")
+            })
+            .unwrap();
+        let keys = vec![vec!["k".to_string()]];
+        let offsets = vec![vec![vec![0]]];
+        let lengths = vec![vec![vec![3]]];
+        assert_eq!(
+            dummy
+                .get_into_ranges(&[ptr], &[64], &keys, &offsets, &offsets, &lengths, None)
+                .unwrap(),
+            vec![vec![vec![3]]]
+        );
+        assert_shared_bytes(ptr, b"new");
+        let cache = dispatcher
+            .batch_query_read_cache(vec!["k".into()], None)
+            .unwrap();
+        for query in [None, Some(cache)] {
+            let mut buffer = [0u8; 3];
+            let copied = dispatcher
+                .get_into_ranges_with_query_cache(
+                    vec![buffer.as_mut_ptr() as usize],
+                    vec![3],
+                    keys.clone(),
+                    offsets.clone(),
+                    offsets.clone(),
+                    lengths.clone(),
+                    None,
+                    query,
+                )
+                .unwrap();
+            assert_eq!(copied, vec![vec![vec![3]]]);
+            assert_eq!(&buffer, b"new");
+        }
+    });
+}
+
+// Remove only the backing object so the next create must invalidate the old
+// cached bytes itself. A dispatcher-level remove would invalidate them early.
+fn remove_backing_preserving_hot_cache(dispatcher: &StoreDispatcher) {
+    let cached = dispatcher.get_value("key".into(), None).unwrap();
+    dispatcher
+        .run(|client| {
+            let object = mooncake_store_client::ObjectRef::new("key")
+                .tenant("tenant")
+                .domain("domain")
+                .object_set("set");
+            client.batch_remove(&[object], true)
+        })
+        .unwrap();
+    assert!(dispatcher.hot_cache_contains_for_test("tenant", "key"));
+    assert_eq!(dispatcher.get_value("key".into(), None).unwrap(), cached);
+}
+
+#[test]
+fn hot_cache_sibling_workers_invalidate_each_other() {
+    with_shm_hot_cache(|dispatcher, first, ptr| {
+        let server =
+            start_dummy_store_server(dispatcher.clone(), &bind_addr(), "other-worker").unwrap();
+        let second = DummySession::connect(server.address(), "other-worker").unwrap();
+        assert!(second.has_hot_cache_mapping());
+        let items = [("key".to_string(), ptr, 3)];
+        assert_eq!(first.put("key", b"old", None, None).unwrap(), 0);
+        assert_eq!(first.batch_get_into(&items, None).unwrap(), [3]);
+        assert_shared_bytes(ptr, b"old");
+        assert_eq!(second.put("key", b"new", None, None).unwrap(), -1);
+        remove_backing_preserving_hot_cache(dispatcher);
+        assert_eq!(second.put("key", b"new", None, None).unwrap(), 0);
+        assert_eq!(first.batch_get_into(&items, None).unwrap(), [3]);
+        assert_shared_bytes(ptr, b"new");
+        assert_eq!(second.get("key", None).unwrap().1, b"new");
+        assert_eq!(first.remove("key", None, true).unwrap(), 0);
+        assert_eq!(second.get("key", None).unwrap().0, -1);
+        second.close();
+        server.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn hot_cache_partial_debug_eviction_clears_cached_replicas() {
+    let _guard = env_test_lock().lock();
+    let _size = EnvVarGuard::set("MC_STORE_LOCAL_HOT_CACHE_SIZE", "2048");
+    let _block = EnvVarGuard::set("MC_STORE_LOCAL_HOT_BLOCK_SIZE", "1024");
+    let _shm = EnvVarGuard::unset("MC_STORE_LOCAL_HOT_CACHE_USE_SHM");
+    let metadata = Arc::new(RecoveryCountingMetadata::new());
+    let dispatcher = StoreDispatcher::spawn(
+        build_client_with_metadata("partial", metadata.clone()),
+        "partial",
+    )
+    .unwrap();
+    dispatcher.register_local_memory().unwrap();
+    for key in ["a", "b"] {
+        dispatcher
+            .run(move |client| client.put(key, b"old"))
+            .unwrap();
+        assert_eq!(dispatcher.get_value(key.into(), None).unwrap(), b"old");
+        assert!(dispatcher.hot_cache_contains_for_test("default", key));
+    }
+    metadata.fail_route_reads_after(1);
+    let result = dispatcher.debug_evict_all().unwrap();
+    assert!(!result.completed);
+    assert_eq!(result.evicted, 1);
+    for key in ["a", "b"] {
+        assert!(!dispatcher.hot_cache_contains_for_test("default", key));
+    }
+}
+
+#[test]
+fn hot_cache_http_evict_all_clears_workers() {
+    use mooncake_store_client::{start_metrics_http_server, stop_metrics_http_server};
+    use std::io::{Read, Write};
+
+    with_shm_hot_cache(|dispatcher, dummy, _| {
+        let addr = start_metrics_http_server("127.0.0.1:0").unwrap();
+        assert_eq!(dummy.put("key", b"old", None, None).unwrap(), 0);
+        assert_eq!(dummy.get("key", None).unwrap().1, b"old");
+        assert_eq!(dispatcher.get_value("key".into(), None).unwrap(), b"old");
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                b"POST /debug/evict-all HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(!dispatcher.hot_cache_contains_for_test("tenant", "key"));
+        assert_eq!(dummy.get("key", None).unwrap().0, -1);
+        stop_metrics_http_server().unwrap();
+    });
+}
+
+#[test]
+fn hot_cache_scoped_recreate_and_remove_reach_direct_and_shm_readers() {
+    with_shm_hot_cache(|dispatcher, dummy, ptr| {
+        let read = || dispatcher.get_value("key".into(), None).unwrap();
+        assert_eq!(dummy.put("key", b"old", None, None).unwrap(), 0);
+        assert_eq!(dummy.get("key", None).unwrap().1, b"old");
+        remove_backing_preserving_hot_cache(dispatcher);
+        assert_eq!(dummy.put("key", b"new", None, None).unwrap(), 0);
+        assert_eq!(dummy.get("key", None).unwrap().1, b"new");
+        assert_eq!(read(), b"new");
+        assert_eq!(dummy.batch_is_exist(&["key".into()], None).unwrap(), [1]);
+
+        assert_eq!(dummy.put("key", b"other", Some("other"), None).unwrap(), 0);
+        assert!(dispatcher.hot_cache_contains_for_test("tenant", "key"));
+        assert_eq!(dummy.get_into("key", ptr, 5, Some("other")).unwrap(), 5);
+        assert_shared_bytes(ptr, b"other");
+        remove_backing_preserving_hot_cache(dispatcher);
+        assert_eq!(dummy.put_from("key", ptr, 5, None, None).unwrap(), 0);
+        assert_eq!(read(), b"other");
+        assert_eq!(dummy.get("key", None).unwrap().1, b"other");
+
+        let items = [("key".into(), vec![(ptr, 1), (ptr + 1, 2)])];
+        assert_eq!(
+            dummy
+                .batch_put_from_multi_buffers(&items, None, None)
+                .unwrap(),
+            [-1]
+        );
+        assert_eq!(read(), b"other");
+        remove_backing_preserving_hot_cache(dispatcher);
+        assert_eq!(
+            dummy
+                .batch_put_from_multi_buffers(&items, None, None)
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(
+            dummy.batch_get_into_multi_buffers(&items, None).unwrap(),
+            [3]
+        );
+        assert_shared_bytes(ptr, b"oth");
+        assert_eq!(read(), b"oth");
+        assert_eq!(
+            dummy.batch_remove(&["key".into()], None, true).unwrap(),
+            [0]
+        );
+        assert!(dispatcher.get_value("key".into(), None).is_err());
+        assert_eq!(dummy.get("key", None).unwrap().0, -1);
+        assert_eq!(dummy.get("key", Some("other")).unwrap().1, b"other");
+        assert_eq!(dummy.remove("key", Some("other"), true).unwrap(), 0);
+        assert_eq!(dummy.get("key", Some("other")).unwrap().0, -1);
+    });
+}
+
+#[test]
+fn hot_cache_direct_invalidations_reach_both_shm_batch_paths() {
+    with_shm_hot_cache(|dispatcher, dummy, ptr| {
+        assert_eq!(dummy.put("key", b"old", None, None).unwrap(), 0);
+        assert_eq!(dummy.get_into("key", ptr, 3, None).unwrap(), 3);
+        assert_shared_bytes(ptr, b"old");
+        remove_backing_preserving_hot_cache(dispatcher);
+        dispatcher
+            .run(|client| {
+                client.put_request(
+                    &mooncake_store_client::PutRequest::new("key", b"new")
+                        .tenant("tenant")
+                        .domain("domain")
+                        .object_set("set"),
+                )
+            })
+            .unwrap();
+        dispatcher.invalidate_key("key".into(), None);
+        let items = [("key".into(), vec![(ptr, 1), (ptr + 1, 2)])];
+        assert_eq!(
+            dummy.batch_get_into_multi_buffers(&items, None).unwrap(),
+            [3]
+        );
+        assert_shared_bytes(ptr, b"new");
+        assert_eq!(dummy.get("key", None).unwrap().1, b"new");
+
+        dispatcher
+            .run(|client| {
+                let object = mooncake_store_client::ObjectRef::new("key")
+                    .tenant("tenant")
+                    .domain("domain")
+                    .object_set("set");
+                client.batch_remove(&[object], true)
+            })
+            .unwrap();
+        dispatcher.invalidate_keys(vec!["key".into()], Some("tenant".into()));
+        assert_eq!(dummy.get("key", None).unwrap().0, -1);
+    });
+}
+
+#[test]
+fn hot_cache_remove_all_clears_every_tenant_and_worker() {
+    with_shm_hot_cache(|dispatcher, dummy, ptr| {
+        for tenant in [None, Some("other")] {
+            assert_eq!(dummy.put("key", b"old", tenant, None).unwrap(), 0);
+            assert_eq!(dummy.get_into("key", ptr, 3, tenant).unwrap(), 3);
+            assert_eq!(dummy.get("key", tenant).unwrap().1, b"old");
+        }
+        dispatcher
+            .run(|client| {
+                client.put_request(
+                    &mooncake_store_client::PutRequest::new("direct", b"old")
+                        .tenant("tenant")
+                        .domain("domain")
+                        .object_set("set"),
+                )
+            })
+            .unwrap();
+        assert_eq!(dispatcher.get_value("direct".into(), None).unwrap(), b"old");
+        assert_eq!(dummy.remove_all(true).unwrap(), (0, 3));
+        assert!(!dispatcher.hot_cache_contains_for_test("tenant", "direct"));
+        for tenant in [None, Some("other")] {
+            assert_eq!(dummy.get("key", tenant).unwrap().0, -1);
+            assert!(dispatcher
+                .get_value("key".into(), tenant.map(str::to_string))
+                .is_err());
+        }
+    });
 }
 
 #[test]

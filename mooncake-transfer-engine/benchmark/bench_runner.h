@@ -91,11 +91,11 @@ class BenchRunner {
     // Returns elapsed microseconds on success, or a negative value if the
     // transfer failed or the run stopped. Implementations must not call
     // exit() from worker threads; use noteTransferFailed() instead.
-    virtual double runSingleTransfer(uint64_t local_addr, uint64_t target_id,
-                                     uint64_t target_addr, uint64_t block_size,
-                                     uint64_t batch_size, OpCode opcode,
-                                     uint64_t deadline_ns,
-                                     IntentType intent_type) = 0;
+    virtual double runSingleTransfer(
+        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
+        uint64_t block_size, uint64_t batch_size, OpCode opcode,
+        uint64_t deadline_ns, IntentType intent_type,
+        const uint64_t* block_offsets = nullptr) = 0;
 
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;

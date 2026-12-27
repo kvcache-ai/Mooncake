@@ -198,9 +198,7 @@ impl RouteMembershipProvider for ClientRouteMembership {
     }
 
     fn reconcile_suspects(&self, leases: &[ClientLease]) {
-        self.suspect_runtime_cache
-            .lock()
-            .reconcile_with_leases(leases);
+        self.suspect_runtime_cache.reconcile_with_leases(leases);
     }
 
     fn retained_live_clients(&self, _operation: &'static str) -> Result<Vec<ClientLease>> {
@@ -208,7 +206,7 @@ impl RouteMembershipProvider for ClientRouteMembership {
     }
 
     fn is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
-        self.suspect_runtime_cache.lock().contains(runtime)
+        self.suspect_runtime_cache.contains(runtime)
     }
 
     fn mark_suspect(
@@ -218,12 +216,11 @@ impl RouteMembershipProvider for ClientRouteMembership {
         observed: Option<&ClientLease>,
     ) {
         self.suspect_runtime_cache
-            .lock()
             .mark(runtime, quarantine_until, observed);
     }
 
     fn clear_suspect(&self, runtime: &ClientRuntimeId) {
-        self.suspect_runtime_cache.lock().clear(runtime);
+        self.suspect_runtime_cache.clear(runtime);
     }
 }
 

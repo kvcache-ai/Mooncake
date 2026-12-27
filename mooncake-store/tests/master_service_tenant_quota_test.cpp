@@ -18,8 +18,10 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
-#include "allocation_strategy.h"
+#include "segment/pool.h"
+#include "segment/pool_write_access.h"
 #include "tenant/quota_policy_store.h"
+#include "test_buffer_allocator.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -54,54 +56,6 @@ class BlockingTenantQuotaPolicyStore final : public TenantQuotaPolicyStore {
     std::promise<void> allow_save_promise_;
     std::future<void> allow_save_;
 };
-
-#ifdef USE_NOF
-class BlockingAllocationStrategy final : public AllocationStrategy {
-   public:
-    BlockingAllocationStrategy()
-        : allow_allocation_(allow_allocation_promise_.get_future()) {}
-
-    std::future<void> AllocationStarted() {
-        return allocation_started_promise_.get_future();
-    }
-
-    void AllowAllocation() { allow_allocation_promise_.set_value(); }
-
-    tl::expected<std::vector<Replica>, ErrorCode> Allocate(
-        const AllocatorManager& allocator_manager, const size_t slice_length,
-        const size_t replica_num,
-        const std::vector<std::string>& preferred_segments,
-        const std::set<std::string>& excluded_segments,
-        const ReplicaType replica_type) override {
-        BlockOnce();
-        return delegate_.Allocate(allocator_manager, slice_length, replica_num,
-                                  preferred_segments, excluded_segments,
-                                  replica_type);
-    }
-
-    tl::expected<Replica, ErrorCode> AllocateFrom(
-        const AllocatorManager& allocator_manager, const size_t slice_length,
-        const std::string& segment_name) override {
-        return delegate_.AllocateFrom(allocator_manager, slice_length,
-                                      segment_name);
-    }
-
-   private:
-    void BlockOnce() {
-        bool expected = true;
-        if (block_next_allocation_.compare_exchange_strong(expected, false)) {
-            allocation_started_promise_.set_value();
-            allow_allocation_.wait();
-        }
-    }
-
-    RandomAllocationStrategy delegate_;
-    std::atomic<bool> block_next_allocation_{true};
-    std::promise<void> allocation_started_promise_;
-    std::promise<void> allow_allocation_promise_;
-    std::future<void> allow_allocation_;
-};
-#endif
 
 class MasterServiceTenantQuotaTest : public ::testing::Test {
    protected:
@@ -235,7 +189,7 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
     void ReloadTenantQuotaPolicyFromStore(MasterService& service) {
         MasterServiceTestPeer(service)
             .LoadTenantQuotaPoliciesFromStoreOrThrow();
-        service.tenant_quota_policy()->OnRestored();
+        MasterServiceTestPeer(service).NotifyPolicyRestored();
     }
 
     void ReplaceTenantQuotaPolicyStore(
@@ -253,14 +207,6 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
         }
         return usage->used_bytes;
     }
-
-#ifdef USE_NOF
-    void ReplaceAllocationStrategy(
-        MasterService& service, std::shared_ptr<AllocationStrategy> strategy) {
-        MasterServiceTestPeer::AllocationStrategy(service) =
-            std::move(strategy);
-    }
-#endif
 
     // Asks the tenant's policy for `bytes` of growth on a probe key, the way
     // a write asks before it allocates. The probe holds no object, so the
@@ -356,9 +302,9 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
             MasterServiceTestPeer::TenantQuotaRecomputeMutex(service));
     }
 
-    std::unique_lock<std::mutex> LockTenantQuotaPolicyForTest(
+    std::unique_lock<std::shared_mutex> LockTenantQuotaPolicyForTest(
         MasterService& service) {
-        return std::unique_lock<std::mutex>(
+        return std::unique_lock<std::shared_mutex>(
             MasterServiceTestPeer::TenantQuotaPolicyMutex(service));
     }
 
@@ -374,7 +320,7 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
         next_segment_offset_ += size + 4096;
 
         auto segment_access =
-            MasterServiceTestPeer::SegmentManager(service).getSegmentAccess();
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
         return segment_access.MountSegment(
             segment, std::make_shared<ClientLivenessRecord>(
                          generate_uuid(), ClientLivenessRecord::Clock::now()));
@@ -970,15 +916,14 @@ TEST_F(MasterServiceTenantQuotaTest, DeletePolicyRequiresTenantWithoutObjects) {
     PutComplete(service, client_id, "key", TenantId("tenant-a"), 100);
 
     auto delete_non_empty =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a"));
+        service.DeleteTenantQuotaPolicy(TenantId("tenant-a"));
     ASSERT_FALSE(delete_non_empty.has_value());
     EXPECT_EQ(delete_non_empty.error(), ErrorCode::TENANT_NOT_EMPTY);
 
     auto upsert =
         service.tenant_quota_policy()->UpsertPolicy(TenantId("tenant-b"), 100);
     ASSERT_TRUE(upsert.has_value()) << toString(upsert.error());
-    auto delete_empty =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-b"));
+    auto delete_empty = service.DeleteTenantQuotaPolicy(TenantId("tenant-b"));
     ASSERT_TRUE(delete_empty.has_value()) << toString(delete_empty.error());
     EXPECT_FALSE(delete_empty.value().has_value());
 }
@@ -1001,7 +946,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     std::optional<DeleteResult> delete_result;
     std::thread delete_thread([&] {
         delete_result.emplace(
-            service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a")));
+            service.DeleteTenantQuotaPolicy(TenantId("tenant-a")));
     });
 
     if (save_started.wait_for(std::chrono::seconds(5)) !=
@@ -1011,6 +956,11 @@ TEST_F(MasterServiceTenantQuotaTest,
         FAIL() << "timed out waiting for connector save";
     }
 
+    auto admission = std::async(std::launch::async, [&] {
+        return service.tenant_quota_policy()->AdmitWrite(TenantId("tenant-a"));
+    });
+    EXPECT_EQ(admission.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
     auto charge = ChargeTenantQuotaForTest(service, TenantId("tenant-a"), 1);
     EXPECT_FALSE(charge.has_value());
     EXPECT_EQ(charge.error(), ErrorCode::TENANT_NOT_REGISTERED);
@@ -1022,6 +972,7 @@ TEST_F(MasterServiceTenantQuotaTest,
 
     blocking_store_ptr->AllowSave();
     delete_thread.join();
+    EXPECT_FALSE(admission.get());
 
     ASSERT_TRUE(delete_result.has_value());
     ASSERT_TRUE(delete_result->has_value()) << toString(delete_result->error());
@@ -1065,7 +1016,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     std::optional<DeleteResult> delete_result;
     std::thread delete_thread([&] {
         delete_result.emplace(
-            service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a")));
+            service.DeleteTenantQuotaPolicy(TenantId("tenant-a")));
     });
 
     const auto premature_save =
@@ -1094,12 +1045,29 @@ TEST_F(MasterServiceTenantQuotaTest,
 TEST_F(MasterServiceTenantQuotaTest,
        DeletePolicyRefusesWhileZeroChargePutStartAllocates) {
     MasterService service(MakeConfig({{TenantId("tenant-a"), 1000}}));
-    UUID client_id = MountNoFSegment(service);
+    const UUID client_id = generate_uuid();
+    auto allocator = std::make_shared<TestBufferAllocator>(
+        "quota_nof_segment", "quota_nof_segment", 4096,
+        kSegmentBase + next_segment_offset_, "nvmeof");
+    next_segment_offset_ += 8192;
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "quota_nof_segment";
+    segment.base = allocator->base();
+    segment.size = allocator->capacity();
+    segment.te_endpoint = segment.name;
+    segment.protocol = "nvmeof";
+    MountedRegion mounted{segment, client_id, SegmentStatus::OK,
+                          RegionKind::NOF};
+    {
+        auto access =
+            MasterServiceTestPeer::GetSegmentPool(service).AcquireWriteAccess();
+        ASSERT_EQ(access.AdoptSegment(std::move(mounted), allocator, true),
+                  ErrorCode::OK);
+    }
 
-    auto blocking_strategy = std::make_shared<BlockingAllocationStrategy>();
-    auto* blocking_strategy_ptr = blocking_strategy.get();
-    auto allocation_started = blocking_strategy_ptr->AllocationStarted();
-    ReplaceAllocationStrategy(service, std::move(blocking_strategy));
+    allocator->BlockNext();
+    auto allocation_started = allocator->AllocationStarted();
 
     ReplicateConfig config;
     config.replica_num = 0;
@@ -1116,7 +1084,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     if (allocation_started.wait_for(std::chrono::seconds(5)) !=
         std::future_status::ready) {
         policy_lock.unlock();
-        blocking_strategy_ptr->AllowAllocation();
+        allocator->AllowAllocation();
         put_thread.join();
         FAIL() << "zero-charge PutStart waited for tenant quota policy mutex";
     }
@@ -1124,10 +1092,9 @@ TEST_F(MasterServiceTenantQuotaTest,
 
     // The write charges nothing and has not published its object, yet it
     // keeps the tenant from being deleted.
-    auto delete_result =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a"));
+    auto delete_result = service.DeleteTenantQuotaPolicy(TenantId("tenant-a"));
 
-    blocking_strategy_ptr->AllowAllocation();
+    allocator->AllowAllocation();
     put_thread.join();
 
     ASSERT_FALSE(delete_result.has_value());

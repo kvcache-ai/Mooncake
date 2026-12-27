@@ -7,7 +7,9 @@ if(USE_XPU)
   # libsycl directly, so they must be compiled by the Intel DPC++ compiler
   # (icpx) with -fsycl. common.cmake enforces that CMAKE_CXX_COMPILER is a SYCL
   # compiler when USE_XPU=ON. -fsycl is PUBLIC so every target that links
-  # platform_xpu also links libsycl and runs the SYCL device-link step.
-  target_compile_options(platform_xpu PUBLIC -fsycl)
+  # platform_xpu also links libsycl and runs the SYCL device-link step. The
+  # compile flag applies to C++ sources only: icx rejects -fsycl together with
+  # a C standard (-std=gnu99), which targets with C sources set.
+  target_compile_options(platform_xpu PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-fsycl>)
   target_link_options(platform_xpu PUBLIC -fsycl)
 endif()

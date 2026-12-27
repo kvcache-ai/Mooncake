@@ -72,8 +72,9 @@ set_target_properties(
 if(BUILD_UNIT_TESTS)
   if(USE_TENT)
     add_executable(
-      tebench_tent_config_test tests/tent_config_test.cpp tent_backend.cpp
-                               bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_config_test
+      tests/tent_config_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
       tebench_tent_config_test PRIVATE transfer_engine tent_link_group gtest
                                        gtest_main)
@@ -82,8 +83,9 @@ if(BUILD_UNIT_TESTS)
     add_test(NAME tebench_tent_config_test COMMAND tebench_tent_config_test)
 
     add_executable(
-      tebench_tent_layout_test tests/tent_layout_test.cpp tent_backend.cpp
-                               bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_layout_test
+      tests/tent_layout_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
       tebench_tent_layout_test PRIVATE transfer_engine tent_link_group gtest
                                        gtest_main)
@@ -92,8 +94,9 @@ if(BUILD_UNIT_TESTS)
     add_test(NAME tebench_tent_layout_test COMMAND tebench_tent_layout_test)
 
     add_executable(
-      tebench_tent_teardown_test tests/tent_teardown_test.cpp tent_backend.cpp
-                                 bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_teardown_test
+      tests/tent_teardown_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
       tebench_tent_teardown_test
       PRIVATE $<TARGET_PROPERTY:tebench,LINK_LIBRARIES> gtest gtest_main)
@@ -272,6 +275,24 @@ if(BUILD_UNIT_TESTS)
   target_include_directories(tebench_split_output_test
                              PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME tebench_split_output_test COMMAND tebench_split_output_test)
+
+  add_executable(
+    tebench_bench_config_test tests/bench_config_test.cpp bench_config.cpp
+                              workload_config.cpp utils.cpp)
+  if(NOT USE_TENT)
+    target_sources(tebench_bench_config_test
+                   PRIVATE ../tent/src/common/qos_metrics.cpp)
+  endif()
+  target_link_libraries(tebench_bench_config_test PRIVATE transfer_engine gtest
+                                                          gtest_main)
+  if(USE_TENT)
+    target_link_libraries(tebench_bench_config_test PRIVATE tent_common)
+  endif()
+  target_include_directories(
+    tebench_bench_config_test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tent/include")
+  add_test(NAME tebench_bench_config_test COMMAND tebench_bench_config_test)
 
   add_test(
     NAME tebench_multinode_script_test

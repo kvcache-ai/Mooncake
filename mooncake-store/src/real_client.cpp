@@ -40,6 +40,7 @@
 #include "client_buffer.h"
 #include "replica_selection.h"
 #include "batch_read_fanout.h"
+#include "offload_read_scheduler.h"
 #include "common.h"
 #include "config.h"
 #include "config/distributed_storage_config.h"
@@ -133,20 +134,22 @@ bool RestoreAgentModeDeviceZero() {
 
 void *AllocateAscendStoreSegment(size_t segment_size,
                                  const std::string &protocol, bool use_hugepage,
-                                 bool defer_hugetlb, size_t *mapped_size) {
+                                 bool defer_hugetlb, bool prefer_host_mmap,
+                                 size_t *mapped_size) {
     size_t actual_size = 0;
     AscendHostAllocFn host_alloc = nullptr;
     size_t host_align = 0;
     size_t alloc_size = segment_size;
-    if (use_hugepage && !globalConfig().ascend_use_fabric_mem) {
+    if (use_hugepage && protocol != "ubshmem" &&
+        !globalConfig().ascend_use_fabric_mem) {
         host_align = get_hugepage_size_from_env();
         alloc_size = align_up(segment_size, host_align);
         host_alloc =
             static_cast<AscendHostAllocFn>(allocate_buffer_mmap_memory);
     }
-    void *ptr = ascend_allocate_memory_best_effort(alloc_size, protocol,
-                                                   &actual_size, host_alloc,
-                                                   host_align, defer_hugetlb);
+    void *ptr = ascend_allocate_memory_best_effort(
+        alloc_size, protocol, &actual_size, host_alloc, host_align,
+        defer_hugetlb, prefer_host_mmap);
     if (ptr != nullptr) {
         *mapped_size = actual_size;
     }
@@ -435,6 +438,18 @@ size_t sum_successful_nested_sizes(
     return total;
 }
 
+size_t sum_successful_item_sizes(
+    const std::vector<tl::expected<void, ErrorCode>> &results,
+    std::span<const Client::PutItem> items) {
+    size_t total = 0;
+    for (size_t i = 0; i < results.size() && i < items.size(); ++i) {
+        if (results[i].has_value()) {
+            total += static_cast<size_t>(items[i].buffer.TotalBytes());
+        }
+    }
+    return total;
+}
+
 size_t sum_positive_results(const std::vector<int64_t> &results) {
     size_t total = 0;
     for (int64_t result : results) {
@@ -522,7 +537,19 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.hot_cache_token);
+}
+
+const Replica::Descriptor *SelectLocalDiskFallback(const QueryResult &query,
+                                                   uint64_t total_size) {
+    for (const auto &replica : query.replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            replica.is_local_disk_replica() &&
+            calculate_total_size(replica) == total_size) {
+            return &replica;
+        }
+    }
+    return nullptr;
 }
 
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,
@@ -620,12 +647,16 @@ class RealClient::OffloadRestoreLease {
    public:
     OffloadRestoreLease(
         RealClient *owner, std::string endpoint, bool local_batch,
+        bool use_local_address,
+        std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight,
         std::optional<FileStorage::LocalBatchResult> local_owner,
         BatchGetOffloadObjectResponse response,
         std::chrono::steady_clock::time_point start_time)
         : owner_(owner),
           endpoint_(std::move(endpoint)),
           local_batch_(local_batch),
+          use_local_address_(use_local_address),
+          local_inflight_(std::move(local_inflight)),
           local_owner_(std::move(local_owner)),
           response_(std::move(response)),
           start_time_(start_time) {}
@@ -645,6 +676,7 @@ class RealClient::OffloadRestoreLease {
     OffloadRestoreLease &operator=(OffloadRestoreLease &&) = delete;
 
     bool local_batch() const { return local_batch_; }
+    bool use_local_address() const { return use_local_address_; }
     BatchGetOffloadObjectResponse &response() { return response_; }
     const BatchGetOffloadObjectResponse &response() const { return response_; }
 
@@ -663,6 +695,10 @@ class RealClient::OffloadRestoreLease {
     RealClient *owner_;
     std::string endpoint_;
     bool local_batch_;
+    bool use_local_address_;
+    // Declared before local_owner_ so staging buffers free before teardown
+    // drain unblocks.
+    std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight_;
     std::optional<FileStorage::LocalBatchResult> local_owner_;
     BatchGetOffloadObjectResponse response_;
     std::chrono::steady_clock::time_point start_time_;
@@ -1159,19 +1195,24 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_hostname = local_hostname;
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(hostname), local_rpc_port);
-        auto client_opt = mooncake::Client::Create(
+        auto client_result = mooncake::Client::CreateWithError(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
             {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
-        if (!client_opt) {
-            LOG(ERROR) << "Failed to create client";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        if (!client_result) {
+            const auto failure = client_result.error();
+            LOG(ERROR) << "Failed to create client: error="
+                       << toString(failure.code);
+            return tl::unexpected(failure.code);
         }
-        client_ = *client_opt;
+        client_ = std::move(client_result.value());
     } else {
-        // Auto port binding with retry on metadata registration failure
+        // Retry when no local port can be reserved or the metadata service
+        // rejects a duplicate rpc_meta key. Other setup errors are not fixed
+        // by selecting another Store endpoint.
         const auto auto_port_config = ClientAutoPortConfig::FromEnvironment();
         bool success = false;
+        ErrorCode last_error = ErrorCode::INTERNAL_ERROR;
 
         for (int retry = 0; retry < auto_port_config.max_retries; ++retry) {
             // Create port binder to hold a port
@@ -1190,31 +1231,42 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->local_hostname = buildHostNameWithPort(hostname, port);
             this->local_rpc_addr =
                 buildHostNameWithPort(hostname, local_rpc_port);
-            auto client_opt = mooncake::Client::Create(
+            auto client_result = mooncake::Client::CreateWithError(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
                 {{"client_mode", "real"}}, tenant_id, nof_runtime_.initiator);
-            if (client_opt) {
-                client_ = *client_opt;
+            if (client_result) {
+                client_ = std::move(client_result.value());
                 success = true;
                 LOG(INFO) << "Successfully created client on port " << port
                           << " after " << (retry + 1) << " attempt(s)";
                 break;
             }
 
-            // Failed to create client (possibly due to metadata registration
-            // conflict), release port and retry with a different port
-            LOG(WARNING) << "Failed to create client on port " << port
+            const auto failure = client_result.error();
+            last_error = failure.code;
+            if (!failure.retryable_on_new_endpoint) {
+                LOG(ERROR) << "Client setup failed on port " << port
+                           << ": error=" << toString(failure.code)
+                           << "; a different endpoint cannot recover this "
+                              "failure";
+                port_binder_.reset();
+                return tl::unexpected(failure.code);
+            }
+
+            LOG(WARNING) << "RPC metadata key conflict on port " << port
                          << ", retry " << (retry + 1) << "/"
-                         << auto_port_config.max_retries;
+                         << auto_port_config.max_retries
+                         << " with a new Store endpoint";
             port_binder_.reset();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
         if (!success) {
             LOG(ERROR) << "Failed to create client after "
-                       << auto_port_config.max_retries << " retries";
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                       << auto_port_config.max_retries
+                       << " retries: error=" << toString(last_error);
+            return tl::unexpected(last_error);
         }
     }
 
@@ -1229,8 +1281,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // fail in some rdma implementations.
     // Dummy Client can create shm and share it with Real Client, so Real Client
     // can create client buffer allocator on the shared memory later.
-    bool use_hugepage_for_client_buffer =
-        use_hugepage_ && !globalConfig().ascend_use_fabric_mem;
+    bool use_hugepage_for_client_buffer = use_hugepage_ &&
+                                          this->protocol != "ubshmem" &&
+                                          !globalConfig().ascend_use_fabric_mem;
 #ifdef USE_MEMFABRIC
     use_hugepage_for_client_buffer &= !memfabric_use_fabric_mem(this->protocol);
 #endif
@@ -1273,6 +1326,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     } else {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
+
+    prefer_direct_io_host_mmap_ =
+        enable_ssd_offload &&
+        FileStorage::NeedsDirectIOMemory(FileStorageConfig::FromEnvironment());
 
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
@@ -1459,7 +1516,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             } else if (protocol == "ascend" || protocol == "ubshmem") {
                 ptr = AllocateAscendStoreSegment(
                     segment_size, this->protocol, use_hugepage_,
-                    parallel_hugetlb_population, &mapped_size);
+                    parallel_hugetlb_population, prefer_direct_io_host_mmap_,
+                    &mapped_size);
 #elif defined(USE_MEMFABRIC)
             } else if (protocol == "ascend") {
                 ptr = AllocateMemFabricStoreSegment(
@@ -1489,8 +1547,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 use_mmap_segment = true;
 #endif
             } else {
-                ptr = allocate_buffer_allocator_memory(segment_size,
-                                                       this->protocol);
+                ptr = allocate_buffer_allocator_memory(
+                    segment_size, this->protocol,
+                    facebook::cachelib::Slab::kSize, /*dma_allocator=*/nullptr,
+                    prefer_direct_io_host_mmap_);
             }
 
             if (!ptr) {
@@ -1519,7 +1579,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                         ptr, MemFabricSegmentDeleter{this->protocol});
                 }
 #else
-                if (use_hugepage_ && !globalConfig().ascend_use_fabric_mem) {
+                if (use_hugepage_ && this->protocol != "ubshmem" &&
+                    !globalConfig().ascend_use_fabric_mem) {
                     hugepage_segment_ptrs_.emplace_back(
                         ptr, HugepageSegmentDeleter{mapped_size});
                 } else {
@@ -2103,6 +2164,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     local_hostname = "";
     device_name = "";
     protocol = "";
+    prefer_direct_io_host_mmap_ = false;
     auto shm_it = shm_contexts_.begin();
     while (shm_it != shm_contexts_.end()) {
         auto &context = shm_it->second;
@@ -2570,7 +2632,9 @@ int RealClient::allocateAndMountSegment(
             GetNextSegmentSize(remaining, split_limit, slab_size);
         if (chunk_size == 0) break;
 
-        void *ptr = allocate_buffer_allocator_memory(chunk_size, protocol);
+        void *ptr = allocate_buffer_allocator_memory(
+            chunk_size, protocol, slab_size, /*dma_allocator=*/nullptr,
+            prefer_direct_io_host_mmap_);
         if (!ptr) {
             LOG(ERROR) << "allocate_buffer_allocator_memory failed for size "
                        << chunk_size;
@@ -3162,6 +3226,14 @@ tl::expected<long, ErrorCode> RealClient::removeByRegex_internal(
 
 long RealClient::removeByRegex(const std::string &str, bool force) {
     return to_py_ret(removeByRegex_internal(str, force));
+}
+
+long RealClient::removeByPrefixes(const std::vector<std::string> &prefixes,
+                                  bool force) {
+    if (!client_) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    return to_py_ret(client_->RemoveByPrefixes(prefixes, force));
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {
@@ -4228,8 +4300,51 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     auto buffer_handle =
         std::make_shared<BufferHandle>(std::move(*alloc_result));
 
+    std::optional<QueryResult> disk_query;
+    if (!best_replica->is_local_disk_replica()) {
+        // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves
+        // the selected medium while allowing memory affinity to follow the
+        // destination.
+        auto runtime_accelerator =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
+            runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
+            LOG(WARNING)
+                << (replica.is_dfs_replica() ? "DFS" : "DISK")
+                << " replica for key '" << key
+                << "' received a device pointer from the allocator; "
+                << "file I/O cannot write to GPU memory — read will fail. "
+                << "Ensure client_buffer_allocator_ returns host memory.";
+        }
+
+        std::vector<Slice> slices;
+        allocateSlices(slices, replica, buffer_handle->ptr());
+        auto filtered_qr = FilterQueryResult(query_result.value(), replica);
+        auto get_result = client_->Get(key, filtered_qr, slices);
+        if (get_result) {
+            return buffer_handle;
+        }
+        LOG(ERROR) << "Get failed for key: " << key
+                   << " with error: " << toString(get_result.error());
+        if (!replica.is_memory_replica() ||
+            get_result.error() != ErrorCode::TRANSFER_FAIL) {
+            return nullptr;
+        }
+        // The hot transfer may have outlived the original read lease.
+        auto refreshed = client_->Query(key);
+        if (!refreshed) {
+            return nullptr;
+        }
+        disk_query.emplace(std::move(*refreshed));
+        best_replica = SelectLocalDiskFallback(*disk_query, total_length);
+        if (!best_replica) {
+            return nullptr;
+        }
+    }
+
     if (best_replica->is_local_disk_replica()) {
         // LOCAL_DISK: data is on remote node's SSD. Use offload RPC.
+        const auto &read_query = disk_query ? *disk_query : *query_result;
         const auto &endpoint =
             best_replica->get_local_disk_descriptor().transport_endpoint;
         std::unordered_map<std::string, std::vector<Slice>> objects;
@@ -4245,8 +4360,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             // once). kUnknown surfaces the plain miss.
             if (heal_dangling_disk_replica) {
                 const auto heal = heal_disk_replica_for_read(
-                    key, *best_replica,
-                    query_result.value().resolved_tenant_id);
+                    key, *best_replica, read_query.resolved_tenant_id);
                 if (heal != DiskReadHealResult::kUnknown) {
                     return get_buffer_internal(key, client_buffer_allocator,
                                                /*heal_dangling_disk_replica=*/
@@ -4255,44 +4369,20 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
             }
             return nullptr;
         }
-        auto checksum_result =
-            client_->VerifyObjectChecksum(key, objects.at(key), total_length,
-                                          query_result.value().object_checksum);
+        auto checksum_result = client_->VerifyObjectChecksum(
+            key, objects.at(key), total_length, read_query.object_checksum);
         if (!checksum_result) {
             LOG(ERROR) << "SSD checksum verification failed for key '" << key
                        << "': " << toString(checksum_result.error());
             return nullptr;
         }
-        if (IsLocalDiskMasterLeaseExpired(query_result.value(), key)) {
+        if (IsLocalDiskMasterLeaseExpired(read_query, key)) {
             return nullptr;
         }
         return buffer_handle;
     }
 
-    // MEMORY / DISK / DFS: use client_->Get. FilterQueryResult preserves the
-    // selected medium while allowing memory affinity to follow the destination.
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
-        runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
-        LOG(WARNING) << (replica.is_dfs_replica() ? "DFS" : "DISK")
-                     << " replica for key '" << key
-                     << "' received a device pointer from the allocator; "
-                     << "file I/O cannot write to GPU memory — read will fail. "
-                     << "Ensure client_buffer_allocator_ returns host memory.";
-    }
-
-    std::vector<Slice> slices;
-    allocateSlices(slices, replica, buffer_handle->ptr());
-    auto filtered_qr = FilterQueryResult(query_result.value(), replica);
-    auto get_result = client_->Get(key, filtered_qr, slices);
-    if (!get_result) {
-        LOG(ERROR) << "Get failed for key: " << key
-                   << " with error: " << toString(get_result.error());
-        return nullptr;
-    }
-
-    return buffer_handle;
+    return nullptr;
 }
 
 // Implementation of get_buffer method
@@ -4708,6 +4798,10 @@ RealClient::batch_get_buffer_internal(
         }
         FanOutDuplicates(dup_jobs, op_status);
 
+        std::vector<std::string> fallback_keys;
+        std::unordered_map<std::string, size_t> fallback_query_indices;
+        std::vector<std::pair<size_t, size_t>> fallback_ops;
+
         // 4. Process results and create BufferHandles. Duplicates copied from
         // their primary above, before any handle is moved out here.
         for (size_t i = 0; i < valid_ops.size(); ++i) {
@@ -4716,6 +4810,38 @@ RealClient::batch_get_buffer_internal(
                 final_results[op.original_index] =
                     std::make_shared<BufferHandle>(
                         std::move(*op.buffer_handle));
+            } else if (op_status[i].error() == ErrorCode::TRANSFER_FAIL &&
+                       valid_ops[i]
+                           .query_result.replicas.front()
+                           .is_memory_replica()) {
+                auto &op = valid_ops[i];
+                auto [entry, inserted] = fallback_query_indices.try_emplace(
+                    op.key, fallback_keys.size());
+                if (inserted) {
+                    fallback_keys.push_back(op.key);
+                }
+                fallback_ops.emplace_back(i, entry->second);
+            }
+        }
+
+        if (!fallback_keys.empty()) {
+            auto disk_queries = client_->BatchQuery(fallback_keys);
+            for (const auto &[op_index, query_index] : fallback_ops) {
+                auto &op = valid_ops[op_index];
+                const auto &disk_query = disk_queries[query_index];
+                if (!disk_query) {
+                    continue;
+                }
+                const auto *disk =
+                    SelectLocalDiskFallback(*disk_query, op.total_size);
+                if (disk) {
+                    disk_ops.emplace_back(DiskKeyOp{
+                        .original_index = op.original_index,
+                        .key = op.key,
+                        .query_result = FilterQueryResult(*disk_query, *disk),
+                        .buffer_handle = std::move(op.buffer_handle),
+                        .total_size = op.total_size});
+                }
             }
         }
     }
@@ -4761,14 +4887,24 @@ RealClient::batch_get_buffer_internal(
 
         std::vector<tl::expected<int64_t, ErrorCode>> op_status(
             disk_ops.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+        const auto lease_expired = [&disk_ops,
+                                    &disk_key_to_idx](const std::string &key) {
+            return IsLocalDiskMasterLeaseExpired(
+                disk_ops[disk_key_to_idx.at(key)].query_result, key);
+        };
         for (auto &[endpoint, objects] : offload_objects) {
             if (objects.empty()) continue;
-            auto read_result =
-                batch_get_into_offload_object_internal(endpoint, objects);
+            const auto read =
+                read_local_disk_objects(endpoint, objects, lease_expired);
             for (auto &[key, slices] : objects) {
                 auto idx_it = disk_key_to_idx.find(key);
                 if (idx_it == disk_key_to_idx.end()) continue;
                 auto &op = disk_ops[idx_it->second];
+                const auto failed_it = read.failed_keys.find(key);
+                const tl::expected<void, ErrorCode> read_result =
+                    failed_it == read.failed_keys.end()
+                        ? tl::expected<void, ErrorCode>{}
+                        : tl::make_unexpected(failed_it->second);
                 if (read_result) {
                     auto checksum_result = client_->VerifyObjectChecksum(
                         key, slices, op.total_size,
@@ -4782,7 +4918,8 @@ RealClient::batch_get_buffer_internal(
                             tl::make_unexpected(checksum_result.error());
                         continue;
                     }
-                    if (IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
+                    if (!read.lease_checked &&
+                        IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
                         op_status[idx_it->second] =
                             tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
                         continue;
@@ -4794,6 +4931,13 @@ RealClient::batch_get_buffer_internal(
                                << "': " << toString(read_result.error());
                     op_status[idx_it->second] =
                         tl::make_unexpected(read_result.error());
+                    // A chunked read rechecks the master lease after each
+                    // chunk and stops once it has run out. Like an expired
+                    // lease found after an unsplit read above, that fails the
+                    // key without healing: the replica is not suspect.
+                    if (read_result.error() == ErrorCode::LEASE_EXPIRED) {
+                        continue;
+                    }
                     // A dead LOCAL_DISK replica must not stay failed forever:
                     // the owner is asked over the offload RPC whether the
                     // backing file is gone, a proven-gone answer evicts the
@@ -4802,16 +4946,17 @@ RealClient::batch_get_buffer_internal(
                     // survives, the retry surfaces a real miss. The failed
                     // replica is matched by the endpoint this batch read
                     // from, so a sibling replica on another owner is never
-                    // blamed. A batch read also dies wholesale, so a key whose
-                    // file provably exists is retried as-is: its failure came
-                    // from a sibling's wiped bucket file, not from its own
-                    // data. The retry runs with healing off so a replica whose
-                    // file exists but keeps failing (e.g. a truncated bucket)
-                    // surfaces its error instead of recursing until the stack
-                    // or the allocator gives out. On success the bytes land in
-                    // this op's own buffer and op_status flips to success, so
-                    // the duplicate fan-out and handle assembly below treat
-                    // the healed key like any other successful read.
+                    // blamed. A batch read (or one chunk of it) also dies
+                    // wholesale, so a key whose file provably exists is
+                    // retried as-is: its failure came from a sibling's wiped
+                    // bucket file, not from its own data. The retry runs with
+                    // healing off so a replica whose file exists but keeps
+                    // failing (e.g. a truncated bucket) surfaces its error
+                    // instead of recursing until the stack or the allocator
+                    // gives out. On success the bytes land in this op's own
+                    // buffer and op_status flips to success, so the duplicate
+                    // fan-out and handle assembly below treat the healed key
+                    // like any other successful read.
                     if (client_ && heal_dangling_disk_replica) {
                         const Replica::Descriptor *failed_replica = nullptr;
                         for (const auto &r : op.query_result.replicas) {
@@ -4907,17 +5052,10 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void *buffer, size_t size) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    {
-        std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-        if (registered_buffer_sizes_.count(buffer)) {
-            LOG(ERROR) << "Buffer " << buffer << " is already registered";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
     }
 
     // Only a HugeTLB segment's base address is widened to the physical
@@ -4943,18 +5081,25 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         }
     }
 
+    {
+        std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        if (registered_buffer_sizes_.count(buffer) ||
+            !registering_buffers_.insert(buffer).second) {
+            LOG(ERROR) << "Buffer " << buffer << " is already registered or "
+                       << "being registered";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+
     // Gather reads are owner-initiated WRITEs. Publish Store output buffers
     // on supported classic transports; TE's registration defaults stay intact.
     auto result = client_->RegisterLocalMemory(
         buffer, registration_size, kWildcardLocation,
         client_->SupportsGatherRead(), true);
-    if (!result) {
-        return result;
-    }
     // #3131: SPDK's RDMA transport keeps its own translation table, which TE
     // registration does not cover. Register the same (possibly widened) range
     // as TE; failure is non-fatal (same policy as the shm paths).
-    if (nof_runtime_.initiator) {
+    if (result && nof_runtime_.initiator) {
         auto rc =
             nof_runtime_.initiator->RegisterMemory(buffer, registration_size);
         if (rc == ErrorCode::NOF_REGISTRATION_STUCK) {
@@ -4977,9 +5122,10 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     }
     {
         std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        registering_buffers_.erase(buffer);
         // The record keeps the logical size: writable-region resolution must
         // not expose the physical segment beyond what the caller registered.
-        registered_buffer_sizes_[buffer] = {size};
+        if (result) registered_buffer_sizes_[buffer] = {size};
     }
     return result;
 }
@@ -4990,48 +5136,42 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto unregister_result = [&]() -> tl::expected<void, ErrorCode> {
-        {
-            std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-            auto rec_it = registered_buffer_sizes_.find(buffer);
-            if (rec_it != registered_buffer_sizes_.end() &&
-                rec_it->second.te_released)
-                return {};
+    std::shared_ptr<BufferCleanup> cleanup;
+    {
+        std::unique_lock lock(registered_buffer_mutex_);
+        auto it = registered_buffer_sizes_.find(buffer);
+        if (it == registered_buffer_sizes_.end()) {
+            return tl::unexpected(ErrorCode::NOT_REGISTERED);
         }
-        auto &hook = TeUnregisterHookForTestingSlot();
-        if (hook) {
-            return hook(buffer);
-        }
-        return client_->unregisterLocalMemory(buffer, true);
-    }();
-
-    // Record check, NoF cleanup and record erase stay in one critical
-    // section (teardown's unregister walk takes the same lock).
-    std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-    auto rec_it = registered_buffer_sizes_.find(buffer);
-    if (!unregister_result) {
-        // Fall through to the NoF cleanup only when TE reports the buffer as
-        // not registered and the record is still present. NOT_REGISTERED is
-        // truthful: RdmaTransport retries any stuck MR deregistration before
-        // reporting it. Any other TE failure may leave the TE registration
-        // alive: keep the record and propagate.
-        if (unregister_result.error() != ErrorCode::NOT_REGISTERED ||
-            rec_it == registered_buffer_sizes_.end()) {
-            LOG(ERROR) << "Unregister buffer failed with error: "
-                       << toString(unregister_result.error());
-            return tl::unexpected(unregister_result.error());
-        }
-        LOG(WARNING) << "TE reports buffer " << buffer
-                     << " as already unregistered; retrying the NoF cleanup";
+        auto &pending = it->second.cleanup;
+        if (!pending) pending = std::make_shared<BufferCleanup>();
+        cleanup = pending;
     }
-    // TENT may successfully unregister an unknown address. Without a Store
-    // record there is no pending NoF cleanup to retry.
-    if (rec_it == registered_buffer_sizes_.end()) {
+
+    std::lock_guard cleanup_lock(cleanup->mutex);
+    if (cleanup->stage == BufferCleanup::Stage::kComplete) {
         return tl::unexpected(ErrorCode::NOT_REGISTERED);
+    }
+    if (cleanup->stage == BufferCleanup::Stage::kTransferEngine) {
+        auto &hook = TeUnregisterHookForTestingSlot();
+        auto result =
+            hook ? hook(buffer) : client_->unregisterLocalMemory(buffer, true);
+        if (!result && result.error() != ErrorCode::NOT_REGISTERED) {
+            LOG(ERROR) << "Unregister buffer failed with error: "
+                       << toString(result.error());
+            return result;
+        }
+        if (!result) {
+            LOG(WARNING)
+                << "TE reports buffer " << buffer
+                << " as already unregistered; retrying the NoF cleanup";
+        }
+        cleanup->stage = BufferCleanup::Stage::kNof;
     }
     if (nof_runtime_.initiator) {
         auto rc = nof_runtime_.initiator->UnregisterMemory(buffer);
@@ -5042,13 +5182,12 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
                        << buffer << ": " << toString(rc)
                        << "; buffer stays recorded and the NoF pages stay "
                           "quarantined. Do not free or remap this buffer.";
-            rec_it->second.te_released = true;
             return tl::unexpected(rc);
         }
     }
-    if (rec_it != registered_buffer_sizes_.end()) {
-        registered_buffer_sizes_.erase(rec_it);
-    }
+    std::unique_lock lock(registered_buffer_mutex_);
+    registered_buffer_sizes_.erase(buffer);
+    cleanup->stage = BufferCleanup::Stage::kComplete;
     return {};
 }
 
@@ -5066,7 +5205,7 @@ RealClient::resolve_writable_buffer_region(void *buffer) const {
             continue;
         }
         const auto offset = target - base;
-        if (offset < record.size) {
+        if (offset < record.size && !record.cleanup) {
             return WritableBufferRegion{
                 .base = registered_buffer,
                 .size = record.size,
@@ -5496,7 +5635,8 @@ RealClient::get_into_ranges_internal(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const std::vector<size_t> *buffer_capacities,
-    const QueryResultCache *query_result_cache, bool allow_query_refresh) {
+    const QueryResultCache *query_result_cache, bool allow_query_refresh,
+    bool direct_only) {
     auto results = build_ranged_read_internal_error_results(
         buffers.size(), all_keys, all_dst_offsets, ErrorCode::INVALID_PARAMS);
     if (!client_) {
@@ -5594,8 +5734,19 @@ RealClient::get_into_ranges_internal(
             }
 
             const auto &metadata = metadata_result.value();
+            if (direct_only &&
+                (!metadata.replica.is_memory_replica() ||
+                 (runtime_accelerator.FindDeviceForPointer(buffers[i]) &&
+                  !client_->CanReadDirectToDevice(metadata.replica, true)))) {
+                LOG(ERROR) << "Strict direct read has no supported memory path "
+                           << "for key " << keys[j];
+                std::fill(range_results.begin(), range_results.end(),
+                          tl::unexpected(ErrorCode::INVALID_REPLICA));
+                continue;
+            }
             if (metadata.replica.is_memory_replica()) {
-                if (client_->CanUseLocalMemcpy(metadata.replica) &&
+                if (!direct_only &&
+                    client_->CanUseLocalMemcpy(metadata.replica) &&
                     runtime_accelerator.FindDeviceForPointer(buffers[i])) {
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
@@ -5732,7 +5883,11 @@ RealClient::get_into_ranges_internal(
                     if (select_replica(candidates.replicas,
                                        std::span<const Slice>(&destination, 1),
                                        selected) != ErrorCode::OK ||
-                        !selected.is_memory_replica()) {
+                        !selected.is_memory_replica() ||
+                        (direct_only &&
+                         runtime_accelerator.FindDeviceForPointer(
+                             destination.ptr) &&
+                         !client_->CanReadDirectToDevice(selected, true))) {
                         range_results[k] =
                             tl::unexpected(ErrorCode::INVALID_REPLICA);
                         continue;
@@ -5847,7 +6002,7 @@ RealClient::get_into_ranges_internal(
     // Choose only compatible contiguous-output groups. Both ordinary and
     // snapshot reads share this planner and preserve their lease semantics.
     auto plans =
-        client_->SupportsGatherRead()
+        !direct_only && client_->SupportsGatherRead()
             ? store::PlanGatherReads(memory_transfers, gather_endpoints)
             : std::vector<store::GatherReadPlan>{};
     std::vector<std::pair<size_t, store::GatherReadOperation>> gathered;
@@ -5966,6 +6121,27 @@ RealClient::get_into_ranges_internal(
         refresh_leases();
     }
     return results;
+}
+
+std::vector<std::vector<std::vector<int64_t>>>
+RealClient::get_into_ranges_direct(
+    const std::vector<void *> &buffers,
+    const std::vector<std::vector<std::string>> &all_keys,
+    const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
+    // Strict reads must retain the caller's destination until physical drain.
+    // The Store TENT scatter timeout currently releases its logical batch
+    // first. Check the active engine, not whether TENT was compiled in.
+    if (client_ && !client_->SupportsStrictDirectRead()) {
+        return convert_ranged_read_results(
+            build_ranged_read_internal_error_results(buffers.size(), all_keys,
+                                                     all_dst_offsets,
+                                                     ErrorCode::NOT_SUPPORTED));
+    }
+    return convert_ranged_read_results(get_into_ranges_internal(
+        buffers, all_keys, all_dst_offsets, all_src_offsets, all_sizes, nullptr,
+        nullptr, true, true));
 }
 
 std::vector<std::vector<std::vector<int64_t>>>
@@ -6188,6 +6364,23 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
     }
 
     return {};
+}
+
+int RealClient::put_from_direct(const std::string &key, void *buffer,
+                                size_t size, const ReplicateConfig &config) {
+    if (!client_ || config.prefer_alloc_in_same_node) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    if (!client_->SupportsStrictDirectRead()) {
+        return static_cast<int>(ErrorCode::NOT_SUPPORTED);
+    }
+    if (size == 0) return 0;
+    const auto region = resolve_writable_buffer_region(buffer);
+    if (!region || size > region->size - region->offset) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    auto slices = split_into_slices(buffer, size);
+    return to_py_ret(client_->Put(key, slices, config, true));
 }
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,
@@ -6710,39 +6903,95 @@ RealClient::batch_get_into_dummy_helper(
     co_return try_result.value();
 }
 
+template <typename ResultT, typename Fn>
+std::vector<tl::expected<ResultT, ErrorCode>>
+RealClient::WithMappedDummyMultiBuffers(
+    const UUID &client_id, int32_t device_id,
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn) {
+#ifdef USE_ASCEND_DIRECT
+    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
+            device_id)) {
+        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+#else
+    (void)device_id;
+#endif
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end()) {
+        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
+        it->second, dummy_all_buffers, all_sizes, keys, client_id);
+    if (!real_buffers_result) {
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(real_buffers_result.error()));
+    }
+
+    return std::forward<Fn>(fn)(real_buffers_result.value());
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_put_from_multi_buffers_internal(keys, real_buffers,
+                                                         all_sizes, config);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+    int32_t device_id, const UUID &client_id) {
+    if (keys.size() != dummy_all_buffers.size() ||
+        keys.size() != all_sizes.size() || keys.size() != targets.size()) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    if (keys.empty()) {
+        return {};
     }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_put_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            std::vector<Client::PutItem> put_items;
+            put_items.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                SliceBuffer buffer;
+                buffer.slices.reserve(real_buffers[i].size());
+                for (size_t j = 0; j < real_buffers[i].size(); ++j) {
+                    buffer.slices.push_back(
+                        Slice{real_buffers[i][j], all_sizes[i][j]});
+                }
+                put_items.push_back(Client::PutItem{
+                    .key = keys[i],
+                    .buffer = std::move(buffer),
+                    .target = targets[i],
+                });
+            }
+            return client_->BatchPut(put_items, config);
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -6874,33 +7123,12 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_upsert_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_upsert_from_multi_buffers_internal(keys, real_buffers,
+                                                            all_sizes, config);
+        });
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -6909,34 +7137,12 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_get_into_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes,
-        prefer_alloc_in_same_node);
+    return WithMappedDummyMultiBuffers<int64_t>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            return batch_get_into_multi_buffers_internal(
+                keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+        });
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
@@ -7075,11 +7281,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
 
     const auto query_results = client_->BatchQuery(keys);
-    return batch_get_into_internal(
-        keys, buffers, sizes, query_results,
-        [this](const std::string &endpoint, LocalDiskOffloadObjects &objects) {
-            return batch_get_into_offload_object_internal(endpoint, objects);
-        });
+    return batch_get_into_internal(keys, buffers, sizes, query_results,
+                                   LocalDiskOffloadReader{});
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -7432,23 +7635,32 @@ RealClient::batch_get_into_internal(
     [[maybe_unused]] size_t offload_object_count = 0;
     [[maybe_unused]] auto start_read_store_time =
         std::chrono::steady_clock::now();
+    const auto lease_expired =
+        [&valid_local_disk_operations](const std::string &key) {
+            return IsLocalDiskMasterLeaseExpired(
+                valid_local_disk_operations.at(key).query_result, key);
+        };
     for (auto &offload_objects_it : offload_objects) {
         offload_object_count += offload_objects_it.second.size();
-        auto batch_get_offload_result = local_disk_reader(
-            offload_objects_it.first, offload_objects_it.second);
-        if (!batch_get_offload_result) {
-            LOG(ERROR) << "Batch get store object failed with error: "
-                       << batch_get_offload_result.error();
-            for (const auto &offload_object_it : offload_objects_it.second) {
-                results[valid_local_disk_operations.at(offload_object_it.first)
-                            .original_index] =
-                    tl::make_unexpected(batch_get_offload_result.error());
-            }
-            continue;
+        const auto read = read_local_disk_objects(
+            offload_objects_it.first, offload_objects_it.second, lease_expired,
+            local_disk_reader ? &local_disk_reader : nullptr);
+        if (!read.failed_keys.empty()) {
+            LOG(ERROR) << "Batch get store object from "
+                       << offload_objects_it.first << " failed for "
+                       << read.failed_keys.size() << " of "
+                       << offload_objects_it.second.size() << " keys ("
+                       << FormatOffloadReadErrorCounts(read.failed_keys) << ")";
         }
         for (const auto &offload_object_it : offload_objects_it.second) {
             const auto &op =
                 valid_local_disk_operations.at(offload_object_it.first);
+            if (auto failed = read.failed_keys.find(offload_object_it.first);
+                failed != read.failed_keys.end()) {
+                results[op.original_index] =
+                    tl::make_unexpected(failed->second);
+                continue;
+            }
             auto checksum_result = client_->VerifyObjectChecksum(
                 offload_object_it.first, offload_object_it.second,
                 op.total_size, op.query_result.object_checksum);
@@ -7457,7 +7669,8 @@ RealClient::batch_get_into_internal(
                     tl::make_unexpected(checksum_result.error());
                 continue;
             }
-            if (IsLocalDiskMasterLeaseExpired(op.query_result,
+            if (!read.lease_checked &&
+                IsLocalDiskMasterLeaseExpired(op.query_result,
                                               offload_object_it.first)) {
                 results[op.original_index] =
                     tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
@@ -7598,6 +7811,29 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
                     TransferOperationKind::kWrite,
                     "batch_put_from_multi_buffers",
                     sum_successful_nested_sizes(py_results, sizes), latency_us);
+            });
+    return ToPyResults(internal_results);
+}
+
+std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
+                                       const ReplicateConfig &config) {
+    if (items.empty()) {
+        return {};
+    }
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<int>(
+            items.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+    auto internal_results =
+        execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
+            [&]() { return client_->BatchPut(items, config); },
+            [this](const auto &) { return client_ != nullptr; },
+            [&](uint64_t latency_us, const auto &ret) {
+                client_->ObserveTransferOperation(
+                    TransferOperationKind::kWrite, "batch_put",
+                    sum_successful_item_sizes(ret, items), latency_us);
             });
     return ToPyResults(internal_results);
 }
@@ -9421,28 +9657,30 @@ RealClient::batch_get_into_multi_buffers_internal(
                     .emplace(key, std::move(user_slices));
             }
 
+            const auto lease_expired =
+                [&valid_local_disk_ops](const std::string &key) {
+                    return IsLocalDiskMasterLeaseExpired(
+                        valid_local_disk_ops.at(key).query_result, key);
+                };
             for (auto &[endpoint, objects] : offload_objects) {
                 if (objects.empty()) continue;
-                auto read_result =
-                    batch_get_into_offload_object_internal(endpoint, objects);
+                const auto read =
+                    read_local_disk_objects(endpoint, objects, lease_expired);
                 // On success: results[original_index] was already pre-filled
                 // with total_size when valid_local_disk_ops was built; nothing
                 // to update. Only overwrite on failure.
-                if (!read_result) {
-                    for (auto &[key, slices] : objects) {
-                        auto disk_it = valid_local_disk_ops.find(key);
-                        if (disk_it == valid_local_disk_ops.end()) continue;
-                        LOG(ERROR) << "SSD read failed for key '" << key
-                                   << "': " << toString(read_result.error());
-                        results[disk_it->second.original_index] =
-                            tl::make_unexpected(read_result.error());
-                    }
-                    continue;
-                }
                 for (auto &[key, slices] : objects) {
                     auto disk_it = valid_local_disk_ops.find(key);
                     if (disk_it == valid_local_disk_ops.end()) continue;
                     auto &op = disk_it->second;
+                    if (auto failed = read.failed_keys.find(key);
+                        failed != read.failed_keys.end()) {
+                        LOG(ERROR) << "SSD read failed for key '" << key
+                                   << "': " << toString(failed->second);
+                        results[op.original_index] =
+                            tl::make_unexpected(failed->second);
+                        continue;
+                    }
                     auto checksum_result = client_->VerifyObjectChecksum(
                         key, slices, op.total_size,
                         op.query_result.object_checksum);
@@ -9451,7 +9689,8 @@ RealClient::batch_get_into_multi_buffers_internal(
                             tl::make_unexpected(checksum_result.error());
                         continue;
                     }
-                    if (IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
+                    if (!read.lease_checked &&
+                        IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
                         results[op.original_index] =
                             tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
                     }
@@ -9668,26 +9907,21 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     return PingResponse(view_version_, client_status);
 }
 
-void RealClient::dummy_client_monitor_func() {
+void RealClient::run_dummy_client_monitor_tick() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
-    while (dummy_client_monitor_running_) {
-        std::vector<UUID> expired_clients;
-        {
-            std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
-            const auto now = std::chrono::steady_clock::now();
-            for (const auto &[id, heartbeat] : dummy_heartbeats_) {
-                if (now - heartbeat.last_seen > ttl &&
-                    !pending_dummy_registrations_.contains(id)) {
-                    expired_clients.push_back(id);
-                }
+    std::vector<UUID> expired_clients;
+    {
+        std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &[id, heartbeat] : dummy_heartbeats_) {
+            if (now - heartbeat.last_seen > ttl &&
+                !pending_dummy_registrations_.contains(id)) {
+                expired_clients.push_back(id);
             }
         }
-        for (const auto &client_id : expired_clients) {
-            try_expire_dummy_client(client_id);
-        }
-
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+    }
+    for (const auto &client_id : expired_clients) {
+        try_expire_dummy_client(client_id);
     }
 }
 
@@ -9724,22 +9958,23 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
 }
 
 int RealClient::start_dummy_client_monitor() {
-    // Start client monitor thread in all modes so TTL/heartbeat works
-    dummy_client_monitor_running_ = true;
-    dummy_client_monitor_thread_ =
-        std::thread(&RealClient::dummy_client_monitor_func, this);
-    if (!dummy_client_monitor_thread_.joinable()) {
-        LOG(ERROR) << "Failed to start dummy_client_monitor_thread";
-        return -1;
-    }
+    // Start client monitor timer in all modes so TTL/heartbeat works
+    dummy_client_monitor_scheduler_.Stop();
+    dummy_client_monitor_timer_ = dummy_client_monitor_scheduler_.CreateTimer(
+        [this](TimerScheduler::Timer &self) {
+            run_dummy_client_monitor_tick();
+            self.Enable(std::chrono::milliseconds(kDummyClientMonitorSleepMs));
+        });
+    dummy_client_monitor_timer_->Enable();
+    dummy_client_monitor_scheduler_.Start();
     LOG(INFO) << "start dummy_client_monitor_thread";
     return 0;
 }
 
 void RealClient::stop_dummy_client_monitor() {
-    dummy_client_monitor_running_ = false;
-    if (dummy_client_monitor_thread_.joinable()) {
-        dummy_client_monitor_thread_.join();
+    if (dummy_client_monitor_scheduler_.IsRunning()) {
+        dummy_client_monitor_scheduler_.Stop();
+        dummy_client_monitor_timer_.reset();
         LOG(INFO) << "dummy_client_monitor_thread stopped";
     }
 }
@@ -11063,9 +11298,11 @@ RealClient::restore_offload_objects(
     }
     offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
     const auto start_time = std::chrono::steady_clock::now();
-    const bool local_batch =
+    const bool prefer_pinned =
         allow_pinned &&
         can_use_pinned_restore_arena(target_rpc_service_addr, objects);
+    const bool local_batch = file_storage_ && !local_rpc_addr.empty() &&
+                             target_rpc_service_addr == local_rpc_addr;
 
     const TenantId tenant_id(client_->tenant_id());
     std::vector<std::string> storage_keys;
@@ -11074,6 +11311,7 @@ RealClient::restore_offload_objects(
         storage_keys.emplace_back(tenant_id.MakeScopedKey(key));
     }
 
+    std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight;
     std::optional<FileStorage::LocalBatchResult> local_owner;
     auto response =
         [&]() -> tl::expected<BatchGetOffloadObjectResponse, ErrorCode> {
@@ -11086,12 +11324,17 @@ RealClient::restore_offload_objects(
             return client_requester_->batch_get_offload_object(
                 target_rpc_service_addr, storage_keys, restore_sizes);
         }
-        auto result =
-            value_offsets != nullptr
-                ? file_storage_->BatchGetLocalRanges(
-                      storage_keys, *value_offsets, restore_sizes,
-                      *object_sizes)
-                : file_storage_->BatchGetLocal(storage_keys, restore_sizes);
+        local_inflight =
+            std::make_unique<RpcDrainGuard::ScopedCall>(offload_rpc_drain_);
+        if (!local_inflight->ok() || closed_.load(std::memory_order_acquire)) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        auto result = value_offsets != nullptr
+                          ? file_storage_->BatchGetLocalRanges(
+                                storage_keys, *value_offsets, restore_sizes,
+                                *object_sizes, prefer_pinned)
+                          : file_storage_->BatchGetLocal(
+                                storage_keys, restore_sizes, prefer_pinned);
         if (!result) {
             return tl::unexpected(result.error());
         }
@@ -11106,9 +11349,12 @@ RealClient::restore_offload_objects(
         return tl::unexpected(response.error());
     }
 
+    const bool use_local_address =
+        local_owner.has_value() && local_owner->from_pinned_arena;
     auto lease = std::make_unique<OffloadRestoreLease>(
-        this, target_rpc_service_addr, local_batch, std::move(local_owner),
-        std::move(*response), start_time);
+        this, target_rpc_service_addr, local_batch, use_local_address,
+        std::move(local_inflight), std::move(local_owner), std::move(*response),
+        start_time);
     if (lease->response().pointers.size() != keys.size()) {
         LOG(ERROR) << "Pointer count mismatch from owner: expected="
                    << keys.size()
@@ -11118,11 +11364,37 @@ RealClient::restore_offload_objects(
     return lease;
 }
 
+RealClient::LocalDiskReadResult RealClient::read_local_disk_objects(
+    const std::string &endpoint, LocalDiskOffloadObjects &objects,
+    const LocalDiskLeaseCheck &lease_expired,
+    const LocalDiskOffloadReader *read_chunk) {
+    const auto &config = offload_read_chunk_config_;
+    const bool split = OffloadReadIsSplit(objects, config.chunk_bytes);
+    const LocalDiskOffloadReader owner_reader =
+        [this, split](const std::string &target,
+                      LocalDiskOffloadObjects &chunk) {
+            return batch_get_into_offload_object_internal(
+                target, chunk, /*read_range=*/nullptr,
+                /*chunk_of_split_read=*/split);
+        };
+    OffloadKeyCheck check_lease;
+    if (lease_expired) {
+        check_lease = [&lease_expired](const std::string &key) {
+            return lease_expired(key) ? ErrorCode::LEASE_EXPIRED
+                                      : ErrorCode::OK;
+        };
+    }
+    auto read = ReadOffloadObjectsInChunks(
+        endpoint, objects, config.chunk_bytes, config.chunk_concurrency,
+        read_chunk ? *read_chunk : owner_reader, check_lease);
+    return LocalDiskReadResult{std::move(read.failed_keys), read.keys_checked};
+}
+
 tl::expected<void, ErrorCode>
 RealClient::batch_get_into_offload_object_internal(
     const std::string &target_rpc_service_addr,
     std::unordered_map<std::string, std::vector<Slice>> &objects,
-    const OffloadReadRange *read_range) {
+    const OffloadReadRange *read_range, bool chunk_of_split_read) {
     std::vector<std::string> keys;
     std::vector<int64_t> sizes;
     if (read_range && objects.size() != 1) {
@@ -11177,15 +11449,16 @@ RealClient::batch_get_into_offload_object_internal(
     auto result = client_->BatchGetOffloadObject(
         lease.response().transfer_engine_addr, keys, lease.response().pointers,
         objects,
-        lease.local_batch() ? OffloadBufferAccess::kLocalAddress
-                            : OffloadBufferAccess::kTransferEngine);
+        lease.use_local_address() ? OffloadBufferAccess::kLocalAddress
+                                  : OffloadBufferAccess::kTransferEngine);
     const auto elapsed_time = lease.ElapsedMs();
-    LOG(INFO) << "Time taken for batch_get_into_offload_object_internal: "
-              << elapsed_time
-              << "ms, with target_rpc_service_addr: " << target_rpc_service_addr
-              << ", key size: " << objects.size()
-              << ", batch_id: " << lease.response().batch_id
-              << ", gc ttl: " << lease.response().gc_ttl_ms << "ms.";
+    if (!chunk_of_split_read || VLOG_IS_ON(1)) {
+        LOG(INFO) << "Time taken for batch_get_into_offload_object_internal: "
+                  << elapsed_time << "ms, with target_rpc_service_addr: "
+                  << target_rpc_service_addr << ", key size: " << objects.size()
+                  << ", batch_id: " << lease.response().batch_id
+                  << ", gc ttl: " << lease.response().gc_ttl_ms << "ms.";
+    }
 
     if (!result) {
         LOG(ERROR) << "Batch get into offload object failed with error: "
@@ -11363,7 +11636,7 @@ tl::expected<ReturnType, ErrorCode> ClientRequester::invoke_rpc(
                            << ", detail=" << result.error().msg;
                 co_return tl::make_unexpected(err_code);
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 }  // namespace mooncake

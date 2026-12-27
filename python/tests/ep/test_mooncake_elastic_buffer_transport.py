@@ -190,6 +190,121 @@ def test_buffer_size_hint_reserves_room_for_ranks_on_other_nodes(
     assert hint(False) <= hint(True)
 
 
+def test_buffer_size_hint_exact_layout_bounds_and_parity(monkeypatch) -> None:
+    monkeypatch.setattr(elastic_buffer_module, "_ep_device_type", lambda: "cuda")
+    prefix = (
+        ElasticBuffer._workspace_num_bytes() + ElasticBuffer._atomic_scratch_num_bytes()
+    )
+
+    native_calc = None
+    if importlib.util.find_spec("mooncake._ep") is not None:
+        from mooncake import _ep
+
+        if getattr(_ep, "DEVICE_TYPE", None) == "cuda" and hasattr(
+            _ep, "calculate_elastic_buffer_size"
+        ):
+            native_calc = _ep.calculate_elastic_buffer_size
+
+    def py_hint(
+        num_ranks: int,
+        max_tokens: int,
+        hidden: int,
+        num_topk: int,
+        use_fp8: bool,
+        allow_hybrid: bool,
+        allow_mult: bool,
+    ) -> int:
+        # Exercise the pure-Python fallback even when native _ep is installed.
+        with monkeypatch.context() as ctx:
+            ctx.setitem(sys.modules, "mooncake.ep", types.ModuleType("mooncake.ep"))
+            return ElasticBuffer.get_buffer_size_hint(
+                num_ranks,
+                max_tokens,
+                hidden,
+                num_topk=num_topk,
+                use_fp8_dispatch=use_fp8,
+                allow_hybrid_mode=allow_hybrid,
+                allow_multiple_reduction=allow_mult,
+            )
+
+    # Zero-rank / zero-token cases return only the fixed workspace + scratch prefix.
+    for args in [
+        (0, 128, 7168, 8, False, True, True),
+        (8, 0, 7168, 8, True, True, False),
+    ]:
+        got = py_hint(*args)
+        assert got == prefix
+        if native_calc is not None:
+            assert native_calc(*args) == got
+
+    # Strict hybrid > direct invariant for R > 1, M > 0 and native/Python parity.
+    for num_ranks in (1, 2, 8, 16, 64):
+        for max_tokens in (1, 128, 1280, 1281):
+            for hidden in (0, 1024, 7168):
+                for num_topk in (0, 1, 8):
+                    for use_fp8 in (False, True):
+                        for allow_mult in (True, False):
+                            direct = py_hint(
+                                num_ranks,
+                                max_tokens,
+                                hidden,
+                                num_topk,
+                                use_fp8,
+                                False,
+                                allow_mult,
+                            )
+                            hybrid = py_hint(
+                                num_ranks,
+                                max_tokens,
+                                hidden,
+                                num_topk,
+                                use_fp8,
+                                True,
+                                allow_mult,
+                            )
+                            if num_ranks > 1:
+                                assert direct < hybrid
+                            else:
+                                assert direct == hybrid
+                            if native_calc is not None:
+                                assert (
+                                    native_calc(
+                                        num_ranks,
+                                        max_tokens,
+                                        hidden,
+                                        num_topk,
+                                        use_fp8,
+                                        False,
+                                        allow_mult,
+                                    )
+                                    == direct
+                                )
+                                assert (
+                                    native_calc(
+                                        num_ranks,
+                                        max_tokens,
+                                        hidden,
+                                        num_topk,
+                                        use_fp8,
+                                        True,
+                                        allow_mult,
+                                    )
+                                    == hybrid
+                                )
+
+    # Small-M FP8 hybrid combine transfers nv_bfloat16 and pads scale-out
+    # channels to C * ceil(M / C); verify the hint covers that high-water mark.
+    small_m_fp8 = py_hint(16, 1, 7168, 1, True, True, True)
+    combine_slot = ((7168 * 2 + 31) // 32) * 32 + ((8 * 1 + 31) // 32) * 32
+    # Example topology: SO=2, SU=8, C=192 channels (24 SMs * 8 ch/SM).
+    needed_small_m = prefix + ((1 * 2 + 1) * 1 + 2 * 192) * combine_slot
+    assert small_m_fp8 >= needed_small_m
+
+    # Realistic MoE decode/prefill shape stays tightly bounded vs old heuristic.
+    prefill_8g = py_hint(8, 512, 7168, 8, False, True, True)
+    assert prefill_8g < 300 * 1024 * 1024
+
+
 def test_environment_can_roll_auto_mode_back_to_ibgda(monkeypatch) -> None:
     monkeypatch.setenv("MOONCAKE_EP_TRANSPORT", "IBGDA")
     assert _requested_transport("auto") == "ibgda"

@@ -1837,6 +1837,55 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest,
+       RuntimeStateProviderPullsDynamicStateAndClearsOnOverrideOrStop) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    std::atomic<ha::MasterRuntimeState> dynamic_state{
+        ha::MasterRuntimeState::kStandby};
+    std::atomic<int> provider_calls{0};
+    admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
+    admin.SetRuntimeStateProvider([&] {
+        provider_calls.fetch_add(1, std::memory_order_relaxed);
+        return dynamic_state.load(std::memory_order_acquire);
+    });
+
+    auto resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "standby");
+
+    dynamic_state.store(ha::MasterRuntimeState::kRecovering,
+                        std::memory_order_release);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "recovering");
+    EXPECT_GE(provider_calls.load(std::memory_order_relaxed), 2);
+
+    // Explicit SetRuntimeState clears the provider and returns the static
+    // state.
+    const int calls_before_override =
+        provider_calls.load(std::memory_order_relaxed);
+    admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    resp = HttpGet(port, "/ha_status");
+    EXPECT_EQ(resp.http_status, 200);
+    EXPECT_EQ(resp.body, "candidate");
+    EXPECT_EQ(calls_before_override,
+              provider_calls.load(std::memory_order_relaxed));
+
+    // Re-registering a provider and calling Stop() clears it cleanly.
+    auto canary = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_canary = canary;
+    admin.SetRuntimeStateProvider([canary = std::move(canary)] {
+        (void)canary;
+        return ha::MasterRuntimeState::kStandby;
+    });
+    EXPECT_FALSE(weak_canary.expired());
+    admin.Stop();
+    EXPECT_TRUE(weak_canary.expired());
+}
+
 }  // namespace test
 }  // namespace mooncake
 

@@ -23,7 +23,8 @@ namespace tent {
 
 class SunrisePlatform : public Platform {
    public:
-    SunrisePlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    SunrisePlatform(std::shared_ptr<Config> config)
+        : Platform(std::move(config)) {}
 
     virtual ~SunrisePlatform() {}
 
@@ -42,9 +43,6 @@ class SunrisePlatform : public Platform {
         void* start, size_t len, bool skip_prefault = false);
 
     virtual const std::string type() const { return "sunrise"; }
-
-   private:
-    std::shared_ptr<Config> conf;
 };
 
 }  // namespace tent

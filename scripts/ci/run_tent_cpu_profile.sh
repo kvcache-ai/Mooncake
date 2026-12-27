@@ -42,7 +42,7 @@ if [[ "$profile" == "build-flags" ]]; then
     "-DCMAKE_C_FLAGS_RELWITHDEBINFO=${relwithdebinfo_flags}" \
     "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=${relwithdebinfo_flags}" \
     -DENABLE_DEBUG_SYMBOLS=OFF
-  cmake --build "$build_dir"
+  cmake --build "$build_dir" --parallel "$(nproc)"
   DESTDIR="$install_dir" cmake --install "$build_dir"
   rm -rf "$build_dir" "$install_dir"
   df -h
@@ -96,16 +96,10 @@ esac
 rm -rf "$build_dir" "$install_dir"
 cmake -S "$GITHUB_WORKSPACE" -B "$build_dir" "${common_flags[@]}" "${extra_flags[@]}"
 
-build_args=()
-if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-  # Limit optimized Store compiles to fit GitHub-hosted runner memory.
-  build_args=(--parallel 2)
-fi
-
 if [[ ${#build_targets[@]} -gt 0 ]]; then
-  cmake --build "$build_dir" ${build_args[@]+"${build_args[@]}"} --target "${build_targets[@]}"
+  cmake --build "$build_dir" --parallel "$(nproc)" --target "${build_targets[@]}"
 else
-  cmake --build "$build_dir" ${build_args[@]+"${build_args[@]}"}
+  cmake --build "$build_dir" --parallel "$(nproc)"
   DESTDIR="$install_dir" cmake --install "$build_dir"
 fi
 

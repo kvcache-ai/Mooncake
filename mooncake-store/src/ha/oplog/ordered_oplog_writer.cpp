@@ -478,6 +478,9 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
         impl_->PublishRuntime();
         return tl::make_unexpected(error);
     };
+    if (reservation.slots_ != 1) {
+        return reject_reservation(ErrorCode::INVALID_PARAMS);
+    }
     if (impl_->terminal_state.has_value()) {
         return reject_reservation(impl_->terminal_state->error);
     }
