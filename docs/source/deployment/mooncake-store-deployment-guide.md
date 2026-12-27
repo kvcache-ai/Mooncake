@@ -847,6 +847,7 @@ master publisher <mooncake-store-master-publisher>` reference.
 | `--kv_events_backend_id` | empty | Cache-owner identity emitted as `backend_id`; required when enabled |
 | `--kv_events_emit_legacy_compat` | `true` | Include vLLM/SGLang-compatible aliases such as `type` and `block_hashes` |
 | `--kv_events_emit_object_key` | `true` | Emit the raw Mooncake `object_key`. Setting this to `false` suppresses `stored` and `removed` entirely, since those events then carry no object identity; `cleared` is unaffected |
+| `--kv_events_emit_access_events` | `false` | Also publish `accessed` (client replica reads) and `lookup` (existence queries) events, and add `size_bytes` to `stored`. When `false`, events are unchanged. The conductor indexer rejects each extra event with a warning log line (it still applies `stored`, `removed` and `cleared`), so leave this off when only the conductor subscribes |
 | `--kv_events_queue_capacity` | `65536` | Maximum pending events; the publisher drops the oldest event when the queue is full and reserves its sequence number so the loss stays visible. Set to `0` for an unbounded queue |
 
 One master publisher serves one fixed model and parallel context, so the

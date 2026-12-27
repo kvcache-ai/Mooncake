@@ -394,6 +394,8 @@ DEFINE_bool(kv_events_emit_legacy_compat, true,
             "Include vLLM/SGLang-compatible type/block_hashes fields");
 DEFINE_bool(kv_events_emit_object_key, true,
             "Include Mooncake object_key in published KV events");
+DEFINE_bool(kv_events_emit_access_events, false,
+            "Also publish accessed/lookup KV events and size_bytes on stored");
 DEFINE_uint32(kv_events_queue_capacity, 65536,
               "Maximum pending KV events; oldest events are dropped when "
               "the queue is full (0 = unbounded)");
@@ -781,6 +783,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("kv_events_emit_object_key",
                            &master_config.kv_events_emit_object_key,
                            FLAGS_kv_events_emit_object_key);
+    default_config.GetBool("kv_events_emit_access_events",
+                           &master_config.kv_events_emit_access_events,
+                           FLAGS_kv_events_emit_access_events);
     default_config.GetUInt32("kv_events_queue_capacity",
                              &master_config.kv_events_queue_capacity,
                              FLAGS_kv_events_queue_capacity);
@@ -1240,6 +1245,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.kv_events_emit_object_key =
             FLAGS_kv_events_emit_object_key;
+    }
+    if ((google::GetCommandLineFlagInfo("kv_events_emit_access_events",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kv_events_emit_access_events =
+            FLAGS_kv_events_emit_access_events;
     }
     if ((google::GetCommandLineFlagInfo("kv_events_queue_capacity", &info) &&
          !info.is_default) ||

@@ -25,7 +25,7 @@ Every event map contains these fields:
 |---|---|
 | `event_id` | `u64`, monotonic per publisher process |
 | `timestamp` | `i64` milliseconds |
-| `event_type` | `stored`, `removed`, or `cleared` |
+| `event_type` | `stored`, `removed`, or `cleared`; also `accessed` and `lookup` when enabled (see [Access events](#access-events)) |
 | `model_name` | string or nil |
 | `block_size` | `u32`, nil when configured as 0 |
 | `additional_salt` | string or nil |
@@ -92,6 +92,33 @@ and carries `medium=nil`. It means every object under the event's
 Mooncake emits `cleared` when a `RemoveAll` actually empties a tenant. It is not
 emitted for a tenant that held no objects, and it is not emitted when any object
 was skipped (for example a still-leased object without `force`).
+
+## Access events
+
+With `kv_events_emit_access_events=true` (default `false`) the master also
+publishes how objects are read, so a subscriber can measure how long an object
+lives before it is read, how often it is reread, how much is never read, and how
+often a key is requested again after it was removed. With the flag off, frames
+are unchanged.
+
+- `stored` gains `size_bytes`, the object size.
+- `accessed` is published when a client `GetReplicaList` or
+  `BatchGetReplicaList` returns replicas for an object (admin reads do not
+  count). It carries `group_id`, `object_key`, `session_id` (as on `stored`),
+  and `size_bytes`. `medium` is `cpu` when a memory replica was offered, else
+  `disk`. It is published under the object's lock, so it is ordered against
+  that object's `stored` and `removed`.
+- `lookup` is published once per key for `ExistKey`, `BatchExistKey`,
+  `ProbeKey`, and `BatchProbeKey`. It carries `object_key` (the queried key,
+  also on a miss) and a boolean `hit`, and `medium` is nil. It is published
+  after the query returns, so it may follow a concurrent `stored` or `removed`
+  for the same key.
+
+Both use the same queue, `event_id` sequence, and drop-oldest rule as the other
+events, and neither carries a legacy `type`, since vLLM and SGLang have no
+equivalent event. Subscribers that only handle `stored`, `removed`, and
+`cleared` must skip unknown `event_type` values; the conductor indexer rejects
+each such event with a warning log line.
 
 ## Legacy compatibility
 

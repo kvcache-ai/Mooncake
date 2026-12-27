@@ -29,6 +29,7 @@ master flags are:
 - `kv_events_dp_rank`
 - `kv_events_emit_object_key`
 - `kv_events_emit_legacy_compat`
+- `kv_events_emit_access_events`
 - `kv_events_queue_capacity`
 
 The feature is compiled only when `ENABLE_KV_EVENTS=ON`; public client APIs
