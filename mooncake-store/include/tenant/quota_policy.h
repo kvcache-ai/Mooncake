@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,9 @@
 
 namespace mooncake {
 
+namespace metadata {
+class NamespaceTable;
+}
 namespace test {
 class MasterServiceTestPeer;
 }  // namespace test
@@ -59,9 +63,7 @@ class TenantQuotaPolicy final : public NamespacePolicy {
         std::chrono::milliseconds eviction_check_interval{1000};
     };
 
-    // `store` outlives the policy; the allocatable capacity every quota is
-    // carved from is read from it.
-    TenantQuotaPolicy(StoreControl& store, Options options);
+    TenantQuotaPolicy(TenantQuotaManager::CapacityFn capacity, Options options);
 
     // Opens the connector the policies persist to and loads them. Throws when
     // the store cannot be opened or read, or holds a policy out of range.
@@ -81,7 +83,7 @@ class TenantQuotaPolicy final : public NamespacePolicy {
     // TENANT_NOT_EMPTY while the tenant still charges anything, has a write
     // in flight, or holds an object.
     tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode> DeletePolicy(
-        const TenantId& tenant_id);
+        const TenantId& tenant_id, const metadata::NamespaceTable& namespaces);
     uint64_t AllocatableCapacityBytes() const;
 
     // What an object's memory costs: its size for every memory replica that
@@ -89,30 +91,37 @@ class TenantQuotaPolicy final : public NamespacePolicy {
     // yet dropped), saturating at kMaxChargedBytes.
     static uint64_t MemoryCharge(const ObjectMetadata& metadata);
 
-    // --- NamespacePolicy ----------------------------------------------------
-
     std::unique_ptr<PolicyAttachment> OnNamespaceCreated(
-        const TenantId& tenant_id) override;
-    tl::expected<std::unique_ptr<AdmissionToken>, ErrorCode> AdmitWrite(
-        const TenantId& tenant_id) override;
+        const TenantId& tenant_id);
+    using AdmissionGuard = std::shared_lock<std::shared_mutex>;
+    [[nodiscard]] tl::expected<AdmissionGuard, ErrorCode> AdmitWrite(
+        const TenantId& tenant_id);
+    void OnCapacityChanged();
+
+    // --- NamespacePolicy ----------------------------------------------------
     tl::expected<void, ErrorCode> OnGrow(const PolicyContext& ctx,
                                          uint64_t bytes) override;
     void OnReplace(const PolicyContext& ctx) override;
     void OnTearDown(const PolicyContext& ctx) override;
     void OnWriteRelease(const PolicyContext& ctx) override;
-    void OnRestored() override;
-    void OnCapacityChanged() override;
-    void OnMaintenance() override;
+    void OnRestored(const metadata::NamespaceTable& namespaces);
+    struct EvictionTarget {
+        TenantId tenant_id;
+        uint64_t target_bytes;
+    };
+    // Called by the eviction thread before it acquires any object locks.
+    std::vector<EvictionTarget> CollectEvictionTargets(
+        std::chrono::steady_clock::time_point now);
 
    private:
     friend class test::MasterServiceTestPeer;
 
     static TenantQuotaAccount& AccountOf(const PolicyContext& ctx);
 
-    StoreControl& store_;
     const Options options_;
     TenantQuotaManager manager_;
-    // Touched only by OnMaintenance, which the eviction thread alone calls.
+    // Touched only by CollectEvictionTargets, which the eviction thread alone
+    // calls.
     std::chrono::steady_clock::time_point next_eviction_check_{};
 };
 

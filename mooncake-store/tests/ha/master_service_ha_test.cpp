@@ -259,6 +259,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         std::chrono::milliseconds timeout = std::chrono::seconds(1)) {
         std::unique_lock<std::mutex> lock(mutex_);
         released_through_ = sequence_id;
+        cv_.notify_all();
         return cv_.wait_for(lock, timeout,
                             [&] { return completed_through_ >= sequence_id; });
     }
@@ -4163,20 +4164,72 @@ TEST_F(MasterServiceHATest,
 }
 
 TEST_F(MasterServiceHATest,
-       WeightMetadataWaitsForDurableCallbackBeyondThirtySeconds) {
-    auto backend = std::make_shared<FakeBatchHaKvBackend>();
-    auto config = MasterServiceConfig::builder()
-                      .set_enable_ha(true)
-                      .set_enable_oplog(true)
-                      .set_weight_management_oplog_capability_confirmed(true)
-                      .set_cluster_id("weight_metadata_durable_first")
-                      .build();
-    MasterService service(config);
-    auto* writer = InstallGatedWriter(service, backend);
-    ASSERT_NE(nullptr, writer);
-    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
+       WeightMetadataAndLeaseWaitForDurableCallbackBeyondThirtySeconds) {
+    auto metadata_backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto metadata_config =
+        MasterServiceConfig::builder()
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_weight_management_oplog_capability_confirmed(true)
+            .set_cluster_id("weight_metadata_durable_first")
+            .build();
+    MasterService metadata_service(metadata_config);
+    auto* metadata_writer =
+        InstallGatedWriter(metadata_service, metadata_backend);
+    ASSERT_NE(nullptr, metadata_writer);
+    ASSERT_TRUE(metadata_writer->PauseCallbacksAfter(0));
 
-    WeightRevisionIdentity identity{
+    auto lease_backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto lease_config =
+        MasterServiceConfig::builder()
+            .set_enable_ha(true)
+            .set_enable_oplog(true)
+            .set_weight_management_oplog_capability_confirmed(true)
+            .set_cluster_id("weight_lease_durable_first")
+            .build();
+    MasterService lease_service(lease_config);
+    const WeightRevisionIdentity lease_identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "llama-70b",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    WeightMetadataSnapshot snapshot{
+        .metadata = {WeightRevisionMetadata{
+            .identity = lease_identity,
+            .manifest =
+                WeightManifestReference{
+                    .manifest_key =
+                        "weights/production/llama-70b/step-100/7/manifest",
+                    .manifest_sha256 = std::string(64, 'a'),
+                    .payload_group_id =
+                        MakeWeightPayloadGroupId(lease_identity),
+                    .payload_keys_sha256 = std::string(64, 'b'),
+                    .payload_count = 1,
+                    .logical_bytes = 1024,
+                },
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = 200,
+            .last_accessed_at_ms = 150,
+        }},
+        .leases = {},
+        .operations = {},
+        .next_lease_id = 1,
+        .next_operation_id = 1,
+    };
+    ASSERT_TRUE(lease_service.RestoreFromStandbySnapshot({}, 0, {}, snapshot));
+    auto* lease_writer = InstallGatedWriter(lease_service, lease_backend);
+    ASSERT_NE(nullptr, lease_writer);
+    ASSERT_TRUE(lease_writer->PauseCallbacksAfter(0));
+
+    const WeightRevisionIdentity metadata_identity{
         .tenant_id = "default",
         .name_space = "production",
         .resource_id = "llama-70b",
@@ -4184,8 +4237,8 @@ TEST_F(MasterServiceHATest,
         .weight_generation = 7,
     };
     auto accepted = std::async(std::launch::async, [&] {
-        return service.BeginWeightImport(BeginWeightImportRequest{
-            .identity = identity,
+        return metadata_service.BeginWeightImport(BeginWeightImportRequest{
+            .identity = metadata_identity,
             .payload_group_id = {},
             .expected_payload_count = 2,
             .expected_logical_bytes = 2048,
@@ -4201,35 +4254,83 @@ TEST_F(MasterServiceHATest,
                 },
         });
     });
+    auto acquiring = std::async(std::launch::async, [&] {
+        return lease_service.AcquireWeightRevisionLease(
+            AcquireWeightRevisionLeaseRequest{
+                .identity = lease_identity,
+                .expected_metadata_generation = 2,
+                .holder = "worker-0",
+                .ttl_ms = 60'000,
+            });
+    });
 
-    OpLogBatchStorage storage("weight_metadata_durable_first", *backend);
-    OpLogBatchRecord batch;
-    ReadBatchEventually(storage, 1, batch);
-    if (batch.entries.size() != 1) {
-        writer->Stop();
+    OpLogBatchStorage metadata_storage("weight_metadata_durable_first",
+                                       *metadata_backend);
+    OpLogBatchRecord metadata_batch;
+    ReadBatchEventually(metadata_storage, 1, metadata_batch);
+    if (metadata_batch.entries.size() != 1) {
+        metadata_writer->Stop();
+        lease_writer->Stop();
         accepted.get();
+        acquiring.get();
         FAIL() << "Expected one durable weight metadata entry";
     }
-    EXPECT_EQ(OpType::WEIGHT_METADATA_UPSERT, batch.entries.front().op_type);
-    const auto pending = accepted.wait_for(std::chrono::seconds(31));
-    EXPECT_FALSE(
-        service
-            .GetWeightRevision(GetWeightRevisionRequest{.identity = identity})
-            .has_value());
+    EXPECT_EQ(OpType::WEIGHT_METADATA_UPSERT,
+              metadata_batch.entries.front().op_type);
+    OpLogBatchStorage lease_storage("weight_lease_durable_first",
+                                    *lease_backend);
+    OpLogBatchRecord lease_batch;
+    ReadBatchEventually(lease_storage, 1, lease_batch);
+    if (lease_batch.entries.size() != 1) {
+        metadata_writer->Stop();
+        lease_writer->Stop();
+        accepted.get();
+        acquiring.get();
+        FAIL() << "Expected one durable weight lease entry";
+    }
+    EXPECT_EQ(OpType::WEIGHT_LEASE_UPSERT, lease_batch.entries.front().op_type);
 
-    const bool callbacks_completed =
-        writer->RunCallbacksThrough(batch.entries.front().sequence_id);
-    if (!callbacks_completed) {
-        writer->Stop();
+    // One shared wait window covers both durable-callback waits.
+    const auto metadata_pending = accepted.wait_for(std::chrono::seconds(31));
+    const auto lease_pending = acquiring.wait_for(std::chrono::seconds(0));
+    EXPECT_FALSE(metadata_service
+                     .GetWeightRevision(GetWeightRevisionRequest{
+                         .identity = metadata_identity})
+                     .has_value());
+    auto before = lease_service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = lease_identity});
+    EXPECT_TRUE(before.has_value());
+    if (before) {
+        EXPECT_EQ(0u, before->active_lease_count);
+    }
+
+    const bool metadata_callbacks_completed =
+        metadata_writer->RunCallbacksThrough(
+            metadata_batch.entries.front().sequence_id);
+    if (!metadata_callbacks_completed) {
+        metadata_writer->Stop();
+    }
+    const bool lease_callbacks_completed = lease_writer->RunCallbacksThrough(
+        lease_batch.entries.front().sequence_id);
+    if (!lease_callbacks_completed) {
+        lease_writer->Stop();
     }
     auto result = accepted.get();
-    EXPECT_TRUE(callbacks_completed);
-    EXPECT_EQ(std::future_status::timeout, pending);
+    auto acquired = acquiring.get();
+    EXPECT_TRUE(metadata_callbacks_completed);
+    EXPECT_TRUE(lease_callbacks_completed);
+    EXPECT_EQ(std::future_status::timeout, metadata_pending);
+    EXPECT_EQ(std::future_status::timeout, lease_pending);
     ASSERT_TRUE(result.has_value());
-    auto visible = service.GetWeightRevision(
-        GetWeightRevisionRequest{.identity = identity});
+    auto visible = metadata_service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = metadata_identity});
     ASSERT_TRUE(visible.has_value());
     EXPECT_EQ(*result, visible->metadata);
+    ASSERT_TRUE(acquired.has_value());
+    auto after = lease_service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = lease_identity});
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(1u, after->active_lease_count);
 }
 
 TEST_F(MasterServiceHATest,
@@ -4443,7 +4544,8 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
                       .set_enable_oplog(true)
                       .set_weight_management_oplog_capability_confirmed(true)
                       .set_cluster_id("weight_cleanup_isolation")
-                      .set_weight_import_idle_timeout_ms(1)
+                      .set_weight_import_idle_timeout_ms(1000)
+                      .set_weight_reconciliation_interval_ms(100)
                       .set_pending_task_timeout_sec(1)
                       .set_max_retry_attempts(0)
                       .build();
@@ -4488,6 +4590,10 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
     const auto pending = service.QueryTask(task_id);
     ASSERT_TRUE(pending.has_value());
     ASSERT_EQ(TaskStatus::PENDING, pending->status);
+    // Keep the real cleanup timer path, but arm it shortly after the pending
+    // timeout instead of waiting for the 30s default period.
+    MasterServiceTestPeer(service).ScheduleTaskCleanupTickForTesting(
+        std::chrono::milliseconds(1500));
     // Let the real pending timeout expire while weight reconciliation blocks.
     bool cleaned = false;
     const auto deadline =
@@ -4629,97 +4735,6 @@ TEST_F(MasterServiceHATest,
     const auto second_result = second.get();
     EXPECT_TRUE(first_result.has_value());
     EXPECT_FALSE(second_result.has_value());
-}
-
-TEST_F(MasterServiceHATest,
-       WeightLeaseWaitsForDurableCallbackBeyondThirtySeconds) {
-    auto backend = std::make_shared<FakeBatchHaKvBackend>();
-    auto config = MasterServiceConfig::builder()
-                      .set_enable_ha(true)
-                      .set_enable_oplog(true)
-                      .set_weight_management_oplog_capability_confirmed(true)
-                      .set_cluster_id("weight_lease_durable_first")
-                      .build();
-    MasterService service(config);
-    const WeightRevisionIdentity identity{
-        .tenant_id = "default",
-        .name_space = "production",
-        .resource_id = "llama-70b",
-        .revision = "step-100",
-        .weight_generation = 7,
-    };
-    WeightMetadataSnapshot snapshot{
-        .metadata = {WeightRevisionMetadata{
-            .identity = identity,
-            .manifest =
-                WeightManifestReference{
-                    .manifest_key =
-                        "weights/production/llama-70b/step-100/7/manifest",
-                    .manifest_sha256 = std::string(64, 'a'),
-                    .payload_group_id = MakeWeightPayloadGroupId(identity),
-                    .payload_keys_sha256 = std::string(64, 'b'),
-                    .payload_count = 1,
-                    .logical_bytes = 1024,
-                },
-            .availability = WeightAvailabilityState::READY,
-            .residency = WeightResidencyState::HOT,
-            .affinity_count = 1,
-            .affinity_digest = std::string(64, 'c'),
-            .observed_hot_ratio = 1.0,
-            .metadata_generation = 2,
-            .created_at_ms = 100,
-            .updated_at_ms = 200,
-            .last_accessed_at_ms = 150,
-        }},
-        .leases = {},
-        .operations = {},
-        .next_lease_id = 1,
-        .next_operation_id = 1,
-    };
-    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, snapshot));
-    auto* writer = InstallGatedWriter(service, backend);
-    ASSERT_NE(nullptr, writer);
-    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
-
-    auto acquiring = std::async(std::launch::async, [&] {
-        return service.AcquireWeightRevisionLease(
-            AcquireWeightRevisionLeaseRequest{
-                .identity = identity,
-                .expected_metadata_generation = 2,
-                .holder = "worker-0",
-                .ttl_ms = 60'000,
-            });
-    });
-    OpLogBatchStorage storage("weight_lease_durable_first", *backend);
-    OpLogBatchRecord batch;
-    ReadBatchEventually(storage, 1, batch);
-    if (batch.entries.size() != 1) {
-        writer->Stop();
-        acquiring.get();
-        FAIL() << "Expected one durable weight lease entry";
-    }
-    EXPECT_EQ(OpType::WEIGHT_LEASE_UPSERT, batch.entries.front().op_type);
-    auto before = service.GetWeightRevision(
-        GetWeightRevisionRequest{.identity = identity});
-    EXPECT_TRUE(before.has_value());
-    if (before) {
-        EXPECT_EQ(0u, before->active_lease_count);
-    }
-    const auto pending = acquiring.wait_for(std::chrono::seconds(31));
-
-    const bool callbacks_completed =
-        writer->RunCallbacksThrough(batch.entries.front().sequence_id);
-    if (!callbacks_completed) {
-        writer->Stop();
-    }
-    auto acquired = acquiring.get();
-    EXPECT_TRUE(callbacks_completed);
-    EXPECT_EQ(std::future_status::timeout, pending);
-    ASSERT_TRUE(acquired.has_value());
-    auto after = service.GetWeightRevision(
-        GetWeightRevisionRequest{.identity = identity});
-    ASSERT_TRUE(after.has_value());
-    EXPECT_EQ(1u, after->active_lease_count);
 }
 
 TEST_F(MasterServiceHATest,
@@ -5398,6 +5413,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     } release{*backend, *writer};
 
     auto mounted = PrepareSimpleSegment(service, "batch_e2e_remove_segment");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
     const std::string key = "batch_e2e_remove_key";
     PutObjectOnSegment(service, mounted.client_id, key,
                        "batch_e2e_remove_segment");
@@ -5466,9 +5482,14 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         ~ResumeOnExit() { writer.ResumeCallbacks(); }
     } resume{*writer};
 
+    // With oplog_batch_max_entries=1, OrderedOpLogWriter admits at most one
+    // waiting slot before the writer thread drains it. Drain each async
+    // MountSegment entry before queuing the next async OpLog record.
     const auto first = PrepareSimpleSegment(service, "upsert_pending_first");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(1));
     PrepareSimpleSegment(service, "upsert_pending_second",
                          kDefaultSegmentBase + kDefaultSegmentSize);
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
     const std::string key = "upsert_pending_key";
     ReplicateConfig write_config;
     write_config.replica_num = 2;
@@ -5541,6 +5562,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
             } resume{*writer};
 
             const auto mounted = PrepareSimpleSegment(service);
+            ASSERT_TRUE(writer->PauseCallbacksAfter(1));
             const std::string key = "same_tier_recovery";
             ASSERT_TRUE(service.PutStart(mounted.client_id, key, kDefaultTenant,
                                          1024, ReplicateConfig{}));
@@ -8712,7 +8734,14 @@ TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
             .ttl_ms = 60'000,
         });
     });
-    const auto waiting = renewing.wait_for(std::chrono::seconds(5));
+    const auto lease_expiry = std::chrono::system_clock::time_point(
+        std::chrono::milliseconds(acquired->expires_at_ms));
+    const auto wait_budget =
+        std::max(std::chrono::milliseconds(0),
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     lease_expiry + std::chrono::milliseconds(200) -
+                     std::chrono::system_clock::now()));
+    const auto waiting = renewing.wait_for(wait_budget);
     writer->ResumeCallbacks();
     const auto completed = renewing.wait_for(std::chrono::seconds(2));
     // Stop releases every callback gate before joining asynchronous requests.

@@ -123,14 +123,17 @@ default (`run_xpu_integration: true`).
 
 Core executes sequentially:
 
-- 19 platform cases, including foreign/interior USM, dma-buf export, and
-  same-/cross-device IPC and copies.
-- 7 XPU transport cases.
-- 114 engine cases: local copies, TCP/HP-TCP staging (tests explicitly disable
-  IPC for those paths), retry/routing, IPC lifetime/policies, and io_uring.
-- 10 real cross-process IPC/fallback cases, including permission-denied peers
-  and mapping cleanup after peer exit in both selection modes.
-- 1 C++ Store foreign-USM roundtrip with an in-process master.
+- All discovered `tent_xpu_platform_test` cases, including foreign/interior USM,
+  dma-buf export, and same-/cross-device IPC and copies.
+- All discovered `tent_xpu_transport_test` cases.
+- All discovered non-RDMA `tent_xpu_engine_test` cases: local copies, TCP/HP-TCP
+  staging (tests explicitly disable IPC for those paths), retry/routing, IPC
+  lifetime/policies, parallel submission, and io_uring.
+- All discovered `tent_xpu_ipc_process_test` cross-process IPC/fallback cases,
+  including permission-denied peers and mapping cleanup after peer exit in both
+  selection modes.
+- XPU Store cases in `pybind_client_test` (requiring at least
+  `RealClientTest.XpuDeviceBufferPutGetRoundTrips`) with an in-process master.
 - 1 existing Python Store tensor/registered-buffer roundtrip with a packaged
   local master.
 - Native EP on two ranks: eight fixed-seed rounds covering BF16/FP8,
@@ -139,11 +142,13 @@ Core executes sequentially:
   The existing script asserts native selection and must print its exact final
   completion record; missing rounds or zero-test execution fail.
 
-The **152 C++ cases** require exact GoogleTest identities and completed XML
-results. Ten parameter combinations that unconditionally skip because they
-are inapplicable are excluded *before* execution, with reasons in
-`selection.json`. No runtime skips are allowed. The eight direct-RDMA
-parameterizations are explicitly excluded; dma-buf export itself needs no NIC.
+Test inventories are discovered adaptively from the hashed build-time
+`--gtest_list_tests` manifests (verified against runtime `--gtest_list_tests`
+before execution), and every selected C++ case requires an exact GoogleTest
+identity and completed XML result. Known inapplicable parameter combinations and
+`XpuDirectRdmaTest` cases are excluded *before* execution, with reasons in
+`selection.json`. No runtime skips are allowed; dma-buf export itself needs no
+NIC.
 GDS, multi-node, more than two EP ranks, and vLLM are not claimed as coverage.
 
 Artifacts retain runner/container cleanup state, device/runtime identity,

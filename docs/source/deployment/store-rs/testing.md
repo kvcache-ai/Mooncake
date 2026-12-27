@@ -416,7 +416,8 @@ The current end-to-end binary covers:
 - single and batch put/get
 - registered-buffer and multi-buffer paths
 - request-level replication policy
-- overwrite reclaim and delete reclaim
+- duplicate-put conflict with the original payload and route preserved
+- reuse of reclaimed segment space by distinct new keys
 - routed writes and multi-replica publication
 - multi-tenant access
 - dynamic expansion, true client shrink, and hot-upgrade handoff

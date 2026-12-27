@@ -60,7 +60,7 @@ strict tenant quota
 Current success output includes:
 
 ```text
-e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, true delete reclaim, routed remote write, multi-replica publish, registered-buffer path, overwrite reclaim, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation
+e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, duplicate put rejection, delete reclaim, routed remote write, multi-replica publish, registered-buffer path, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation
 ```
 
 ## What the Scenario Checks
@@ -190,7 +190,7 @@ If QA needs deeper inspection, they can also confirm the repository already has 
 Examples include coverage for:
 
 - over-limit write rejection
-- overwrite delta charging
+- duplicate-put conflicts preserve quota usage
 - delete refund behavior
 - routed batch all-or-nothing quota admission
 - tenant-local quota eviction observability via `mooncake_store_tenant_local_eviction_total`

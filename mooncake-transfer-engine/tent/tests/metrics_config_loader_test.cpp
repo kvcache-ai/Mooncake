@@ -242,6 +242,30 @@ TEST(MetricsConfigLoaderTest, InvalidNumericEnvironmentValuesUseDefaults) {
     EXPECT_EQ(config.report_interval_seconds, 30);
 }
 
+TEST(MetricsConfigLoaderTest,
+     ReportDistinguishesInvalidEnvironmentFromExplicitDefaults) {
+    const auto* name = config_keys::ENV_METRICS_HTTP_PORT;
+    auto check = [name](const char* raw, const std::string& source) {
+        EnvVarGuard port(name, raw);
+        ConfigResolver resolver;
+        const auto config =
+            MetricsConfigLoader::loadWithDefaults(nullptr, resolver);
+        resolver.record(TentConfigKeys::all().metrics_http_port,
+                        config.http_port);
+        const auto report = json::parse(resolver.freezeReport());
+        const auto& entry =
+            report.at("settings").at("mooncake.tent.metrics.http_port");
+        EXPECT_EQ(entry.at("resolved"), 9100);
+        EXPECT_EQ(entry.at("source"), source);
+        const auto& history = entry.at("history");
+        ASSERT_EQ(history.size(), source == name ? 2u : 1u);
+        EXPECT_EQ(history.back().at("source"), name);
+        EXPECT_EQ(history.back().at("value"), raw);
+    };
+    check("9100", name);
+    check("bad", "native_default");
+}
+
 //------------------------------------------------------------------------------
 // MetricsConfigLoader::loadWithDefaults Tests
 //------------------------------------------------------------------------------

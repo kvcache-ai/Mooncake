@@ -151,6 +151,15 @@ struct ColdTierOffloadManager {
     queue: Mutex<PendingOffloadQueue>,
     materializing: AtomicBool,
     settling_backings: Mutex<BTreeMap<ColdBackingIdentity, usize>>,
+    /// Serializes local offload publication against extent-store orphan
+    /// reclamation. Materialization holds read access from payload reservation
+    /// through route CAS, rollback, and settlement; an orphan sweep takes write
+    /// access around live-index construction and reclamation.
+    publication_gate: parking_lot::RwLock<()>,
+    #[cfg(test)]
+    orphan_sweep_waiters: Mutex<usize>,
+    #[cfg(test)]
+    orphan_sweep_waiters_changed: parking_lot::Condvar,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -557,6 +566,8 @@ struct PendingOffloadMaterialization {
     route: ObjectRoute,
     cold_backing: mooncake_store_core::ColdBackingRoute,
     transient_nof: bool,
+    /// The backing targets a provider-addressed physical KV target registered through NoF.
+    physical_nof: bool,
     managed_nof: bool,
     payload: PendingOffloadPayload,
     device: Option<ColdTierDeviceRecord>,
