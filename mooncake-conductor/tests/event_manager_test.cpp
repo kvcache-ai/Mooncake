@@ -2425,6 +2425,37 @@ TEST(KVEventHandlerTest, VllmClearPreservesOtherEngineAndSharedOwners) {
     EXPECT_TRUE(presence.disk_owners.empty());
 }
 
+TEST(KVEventHandlerTest, MooncakeAscendRawKeyTracksSharedPrefix) {
+    EventManager manager({}, 0);
+    const auto engine = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
+    const auto pool = MooncakeService(engine);
+    KVEventHandler handler(&manager, pool);
+    const auto context = ContextFor(engine);
+    const auto tokens = Sequence(1, 4);
+    const auto prefix =
+        ProjectedFor(context, engine.hash_profile, tokens).at(0);
+    auto stored =
+        MooncakeStored(engine, prefix.value,
+                       engine.model_name +
+                           "@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@"
+                           "cache_role:kv@cache_family:default@" +
+                           ConnectorHashFor(prefix.value));
+    // The Store master forwards only the raw object key for block identity.
+    stored.object.group_id.reset();
+    stored.object.connector_block_hash.reset();
+    stored.object.seq_hashes.clear();
+    ASSERT_TRUE(DispatchMooncake(handler, pool, {stored}).empty());
+    const auto hit = manager.GetIndexer()->Query(context, tokens).at("engine");
+    EXPECT_EQ(hit.device, 0);
+    EXPECT_EQ(hit.cpu_share, 4);
+    ASSERT_TRUE(
+        DispatchMooncake(handler, pool, {MooncakeRemoved(stored)}).empty());
+    EXPECT_EQ(
+        manager.GetIndexer()->Query(context, tokens).at("engine").cpu_share, 0);
+}
+
 TEST(KVEventHandlerTest, MooncakeExactBindingsSurviveLow64Collision) {
     EventManager manager({}, 0);
     const auto engine = VllmService("engine", "default", 0, 4);

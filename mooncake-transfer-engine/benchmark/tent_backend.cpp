@@ -296,7 +296,7 @@ int TENTBenchRunner::allocateBuffers() {
             void* buf = nullptr;
             CHECK_FAIL(
                 engine_->allocateLocalMemory(&buf, total_buffer_size, options));
-            if (XferBenchConfig::cold_path && device_prefix == "cpu") {
+            if (device_prefix == "cpu") {
                 CpuAffinityGuard guard(idx);
                 firstTouchPages(buf, total_buffer_size);
             }

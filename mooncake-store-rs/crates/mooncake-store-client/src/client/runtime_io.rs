@@ -3053,6 +3053,7 @@ impl StoreClient {
         let local_segments = self.local_storage_segments();
         let mut copy_instructions: Vec<(PreparedCopy, *mut u8, Option<Vec<u8>>)> = Vec::new();
         let mut remote_requests: Vec<TransferRequest> = Vec::new();
+        let mut owners_by_target = BTreeMap::new();
         let mut bytes_out: u64 = 0;
         let mut tenant = resolved[0].tenant.clone();
 
@@ -3134,6 +3135,7 @@ impl StoreClient {
                     let mut state = self.state.lock();
                     let (segment, mut info) =
                         state.open_segment_with_info(transport, &open_segment_name)?;
+                    owners_by_target.insert(segment, &entry.replica.owner);
                     state.augment_segment_info_from_target_metadata(
                         &mut info,
                         &entry.replica.owner,
@@ -3194,10 +3196,10 @@ impl StoreClient {
                 bytes_out,
                 TransferPacingMode::ThroughputOptimized,
             );
-            let mut batches: Vec<u64> = Vec::with_capacity(requests_by_target.len());
+            let mut batches = Vec::with_capacity(requests_by_target.len());
             let mut submit_error: Option<StoreError> = None;
             let submit_started = std::time::Instant::now();
-            for requests in requests_by_target.values() {
+            for (target, requests) in &requests_by_target {
                 let batch_id = match transport.allocate_batch(requests.len()) {
                     Ok(batch_id) => batch_id,
                     Err(error) => {
@@ -3210,17 +3212,17 @@ impl StoreClient {
                     submit_error = Some(error);
                     break;
                 }
-                batches.push(batch_id);
+                batches.push((batch_id, owners_by_target.get(target).copied()));
             }
             let submit_elapsed = submit_started.elapsed();
             let wait_started = std::time::Instant::now();
             let mut wait_error: Option<StoreError> = submit_error;
-            for batch_id in &batches {
-                let wait_result = wait_for_batch_completion_detailed(
+            for (batch_id, owner) in &batches {
+                let wait_result = self.wait_for_peer_batch(
                     transport,
                     *batch_id,
-                    self.transfer_stall_timeout,
-                    request_deadline.instant(),
+                    owner.iter().copied(),
+                    request_deadline,
                 );
                 let free_result = transport.free_batch(*batch_id);
                 if wait_error.is_none() {
@@ -5409,11 +5411,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                remote_indices.iter().map(|&i| &resolved[i].replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -5584,11 +5586,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                remote_indices.iter().map(|&i| &resolved[i].replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -5749,11 +5751,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                std::iter::once(&resolved.replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -6036,11 +6038,11 @@ impl StoreClient {
             return Err(error);
         }
         let request_deadline = self.request_deadline_for_transfer(size as u64, 1);
-        let wait_result = wait_for_batch_completion_detailed(
+        let wait_result = self.wait_for_peer_batch(
             transport,
             batch_id,
-            self.transfer_stall_timeout,
-            request_deadline.instant(),
+            std::iter::once(&resolved.replica.owner),
+            request_deadline,
         )
         .map_err(StoreError::from);
         let _ = transport.free_batch(batch_id);
