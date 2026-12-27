@@ -67,6 +67,10 @@ struct BucketMetadata {
     // BucketStorageBackend::mutex_ and not serialized. Advanced when eviction
     // is refused for a protected bucket so it rotates behind cold buckets.
     uint64_t fifo_seq_ = 0;
+    // Deadline until which eviction skips this bucket after the master
+    // rejected it with KEYS_EXCEED_BUCKET_LIMIT. Guarded by
+    // BucketStorageBackend::mutex_ and not serialized.
+    std::optional<std::chrono::steady_clock::time_point> oversized_skip_until_;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
     bool offload_notification_pending_ = false;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
@@ -1382,6 +1386,9 @@ class BucketStorageBackend : public StorageBackendInterface {
         // whose fifo_seq_ advances on restore, leaving throttled and failed
         // buckets at their original FIFO positions.
         std::unordered_set<int64_t> rotated_buckets;
+        // Oversized buckets (KEYS_EXCEED_BUCKET_LIMIT) that enter a temporary
+        // skip cooldown on restore without changing LRU or FIFO order.
+        std::unordered_set<int64_t> oversized_buckets;
         std::vector<std::string> write_keys;
         // Duplicates bypassed instead of failing the batch: already
         // persisted, or being persisted by a concurrent offload. The
@@ -1468,18 +1475,23 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     void InvalidatePhysicalUsage(int disk_index);
 
+    static constexpr std::chrono::seconds kOversizedSkipCooldown{30};
+    std::chrono::steady_clock::time_point NowForEvictionLocked() const;
+
     /**
      * @brief Select the next bucket to evict on the given disk, according to
      * the configured eviction policy. Must be called with mutex_ held
      * (exclusive).
      * @param disk_index Restricts candidates to buckets on this disk.
      * @param excluded Buckets refused earlier in this eviction pass.
+     * @param now Time used to check oversized bucket cooldowns.
      * @return Iterator into buckets_ pointing at the candidate, or
      *         buckets_.end() if that disk has no candidate.
      */
     std::map<int64_t, std::shared_ptr<BucketMetadata>>::iterator
     SelectEvictionCandidate(int disk_index,
-                            const std::unordered_set<int64_t>& excluded);
+                            const std::unordered_set<int64_t>& excluded,
+                            std::chrono::steady_clock::time_point now);
 
     /**
      * @brief Actual on-disk bytes of one disk's offload directory, measured
@@ -1569,6 +1581,14 @@ class BucketStorageBackend : public StorageBackendInterface {
         test_direct_write_efaults_.store(count, std::memory_order_relaxed);
     }
 
+    // Test-only: override the clock used for oversized-bucket skip cooldowns.
+    using EvictionClock =
+        std::function<std::chrono::steady_clock::time_point()>;
+    void SetEvictionClockForTest(EvictionClock clock) {
+        SharedMutexLocker lock(&mutex_);
+        eviction_clock_for_test_ = std::move(clock);
+    }
+
    private:
     void NotifyDiskError(int err, const char* op) const {
         if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
@@ -1632,6 +1652,7 @@ class BucketStorageBackend : public StorageBackendInterface {
      * - disks_: per-disk quota accounting and eviction indexes
      */
     mutable SharedMutex mutex_;
+    EvictionClock GUARDED_BY(mutex_) eviction_clock_for_test_;
     mutable Mutex iterator_mutex_;
     // Storage root of each disk. Populated by the constructor and normalised
     // by Init() under mutex_; never mutated afterwards, so the write and
