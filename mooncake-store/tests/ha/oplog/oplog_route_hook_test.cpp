@@ -175,8 +175,28 @@ TEST_F(OpLogRouteHookTest, ARefusedRemovalRecordsNothing) {
         // The caller decides against the removal; nothing was touched.
     }
 
-    EXPECT_EQ(backend()->Records().size(), before);
+    // A later write makes a stray asynchronous REMOVE observable.
+    ASSERT_NE(PublishRecorded(ns(), "next"), 0u);
+    ASSERT_TRUE(backend()->WaitForRecords(before + 1));
+    const auto records = backend()->Records();
+    EXPECT_EQ(Count(records, OpType::PUT_END, "next"), 1u);
+    EXPECT_EQ(Count(records, OpType::REMOVE, "k"), 0u);
+    EXPECT_EQ(records.size(), before + 1);
     EXPECT_TRUE(ns().objects.Contains("k"));
+}
+
+TEST_F(OpLogRouteHookTest, RemovingTheLastReplicaRecordsARemove) {
+    ASSERT_NE(PublishRecorded(ns(), "k"), 0u);
+    {
+        auto removed = ns().objects.Write("k", WriteChange::kReplicasRemoved);
+        ASSERT_TRUE(removed.has_value() && removed->has_value());
+        removed->value().TearDown();
+    }
+    ASSERT_TRUE(backend()->WaitForRecords(2));
+    const auto records = backend()->Records();
+    EXPECT_EQ(Count(records, OpType::PUT_END, "k"), 1u);
+    EXPECT_EQ(Count(records, OpType::REMOVE, "k"), 1u);
+    EXPECT_FALSE(ns().objects.Contains("k"));
 }
 
 TEST_F(OpLogRouteHookTest, ACommittedRemovalRecordsARemove) {

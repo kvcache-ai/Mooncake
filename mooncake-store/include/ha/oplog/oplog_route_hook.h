@@ -76,18 +76,14 @@ class OpLogRouteHook : public metadata::WriteHook {
         if (held == nullptr || held->writer_ != writer_) {
             return;
         }
-        // The kind of change decides the record, not the post-state: a
-        // removal commits as REMOVE while its replicas are still there, which
-        // is what lets a deferred removal keep them until the record is
-        // durable. The serializer never runs for one.
+        // Explicit deletion may retain replicas until durability. Other
+        // writes also remove the key if no readable state remains.
         std::optional<std::string> payload;
         if (change != metadata::WriteChange::kKeyRemoved) {
             payload = serializer_(guard);
         }
         OpLogEntry entry;
-        entry.op_type = change == metadata::WriteChange::kKeyRemoved
-                            ? OpType::REMOVE
-                            : OpType::PUT_END;
+        entry.op_type = payload.has_value() ? OpType::PUT_END : OpType::REMOVE;
         entry.tenant_id = tenant_id_;
         entry.object_key = guard.key();
         entry.payload = std::move(payload).value_or(std::string{});
