@@ -5319,6 +5319,90 @@ TEST_F(MasterServiceBatchRecordE2ETest, PromotionCatchesUpToDurablePrefix) {
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,
+       PromotionAcceptsPendingLegacyDiskWriteResults) {
+    const std::string cluster_id = "pending_legacy_disk_write";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    const auto config = MasterServiceConfig::builder()
+                            .set_enable_ha(true)
+                            .set_enable_oplog(true)
+                            .set_cluster_id(cluster_id)
+                            .set_root_fs_dir("/tmp")
+                            .set_oplog_batch_max_entries(1)
+                            .build();
+    MasterService primary(config);
+    auto* writer = InstallGatedWriter(primary, backend);
+    ASSERT_NE(writer, nullptr);
+
+    PrepareSimpleSegment(primary, "legacy_disk_segment");
+    const auto client_id = generate_uuid();
+    const std::string completed_key = "disk_write_succeeds";
+    const std::string revoked_key = "disk_write_fails";
+    for (const auto& key : {completed_key, revoked_key}) {
+        ASSERT_TRUE(primary.PutStart(client_id, key, kDefaultTenant, 1024,
+                                     ReplicateConfig{}));
+        ASSERT_TRUE(primary.PutEnd(client_id, key, kDefaultTenant,
+                                   ReplicaType::MEMORY));
+    }
+    ASSERT_TRUE(writer->RunCallbacksThrough(3, std::chrono::seconds(5)));
+
+    HotStandbyConfig standby_config;
+    standby_config.enable_verification = false;
+    standby_config.enable_oplog_following = true;
+    standby_config.enable_snapshot_bootstrap = false;
+    HotStandbyService standby(standby_config);
+    standby.SetCatchUpBatchKvBackendForTesting(backend);
+    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", cluster_id));
+    StandbySnapshot snapshot;
+    ASSERT_EQ(ErrorCode::OK, standby.PromoteAndExportSnapshot(snapshot));
+    ASSERT_EQ(snapshot.objects.size(), 2u);
+
+    for (bool chunked_restore : {false, true}) {
+        SCOPED_TRACE(chunked_restore);
+        MasterService promoted(MasterServiceConfig::builder().build());
+        if (chunked_restore) {
+            BatchOpLogPromotionHandoff handoff;
+            handoff.metadata_store = std::make_unique<StandbyMetadataStore>();
+            for (const auto& object : snapshot.objects) {
+                ASSERT_TRUE(handoff.metadata_store->PutMetadata(
+                    object.tenant_id, object.key, object.metadata));
+            }
+            ASSERT_TRUE(handoff.metadata_store->ValidateReplicaIds(
+                handoff.max_replica_id));
+            handoff.segments = snapshot.segments;
+            handoff.applied_cursor = {.batch_id = 3,
+                                      .last_seq = snapshot.oplog_sequence_id};
+            ASSERT_TRUE(promoted.RestoreFromBatchOpLogPromotion(handoff, 1));
+        } else {
+            ASSERT_TRUE(promoted.RestoreFromStandbySnapshot(
+                snapshot.objects, snapshot.oplog_sequence_id,
+                snapshot.segments));
+        }
+
+        for (const auto& key : {completed_key, revoked_key}) {
+            auto pending = promoted.Remove(key, kDefaultTenant, /*force=*/true);
+            ASSERT_FALSE(pending);
+            EXPECT_EQ(pending.error(), ErrorCode::REPLICA_IS_NOT_READY);
+        }
+        auto wrong_writer = promoted.PutEnd(generate_uuid(), completed_key,
+                                            kDefaultTenant, ReplicaType::DISK);
+        ASSERT_FALSE(wrong_writer);
+        EXPECT_EQ(wrong_writer.error(), ErrorCode::ILLEGAL_CLIENT);
+
+        auto completed = promoted.PutEnd(client_id, completed_key,
+                                         kDefaultTenant, ReplicaType::DISK);
+        EXPECT_TRUE(completed)
+            << (completed ? "" : toString(completed.error()));
+        auto revoked = promoted.PutRevoke(client_id, revoked_key,
+                                          kDefaultTenant, ReplicaType::DISK);
+        EXPECT_TRUE(revoked) << (revoked ? "" : toString(revoked.error()));
+        EXPECT_TRUE(promoted.Remove(completed_key, kDefaultTenant,
+                                    /*force=*/true));
+        EXPECT_TRUE(promoted.Remove(revoked_key, kDefaultTenant,
+                                    /*force=*/true));
+    }
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
        BackendFailureStopsNewBatchReservations) {
     const std::string cluster_id = "test_batch_record_e2e_backend_failure";
     auto backend = std::make_shared<FailingBatchHaKvBackend>();

@@ -166,6 +166,10 @@ bool IsDeadAllocatorReplica(const Replica& replica) {
     return replica.is_memory_replica() && replica.has_invalid_mem_handle();
 }
 
+bool IsPendingLegacyDiskReplica(const Replica& replica) {
+    return replica.is_disk_replica() && replica.is_processing();
+}
+
 // Microseconds of the system clock since `since`.
 int64_t MicrosSince(std::chrono::system_clock::time_point since) {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -6572,7 +6576,11 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // no-op only when every replica targeted by that End is already COMPLETE.
     // In particular, a promotion-owned PROCESSING replica keeps this check
     // from accepting a MEMORY/ALL End and is never modified here.
-    if (!accessor.InProcessing()) {
+    // Standby replay retains the legacy DISK reservation and writer without
+    // the foreground write marker. A pending DISK replica can still finish.
+    if (!accessor.InProcessing() &&
+        !(replica_type == ReplicaType::DISK &&
+          metadata.HasReplica(IsPendingLegacyDiskReplica))) {
         bool has_target_replica = false;
         bool all_target_replicas_complete = true;
         for (const auto& replica : metadata.GetAllReplicas()) {
@@ -6879,7 +6887,11 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
-    if (!accessor.InProcessing()) {
+    // The same replayed DISK reservation also authorizes a failed write's
+    // revocation by its original writer.
+    if (!accessor.InProcessing() &&
+        !(replica_type == ReplicaType::DISK &&
+          metadata.HasReplica(IsPendingLegacyDiskReplica))) {
         LOG(ERROR) << "key=" << key << ", error=no_primary_write_in_progress";
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
