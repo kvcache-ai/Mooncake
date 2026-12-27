@@ -194,7 +194,7 @@ class SpdkEnvGuard {
         // Deliberately leaked (like RegistryMutex): a probe-only initiator
         // never registers memory, so the NofRegistryBundle below is first
         // constructed by its ~Impl backstop during static destruction —
-        // after function-local statics like this one have already been
+        // after function-local static objects like this one have been
         // destroyed. The bundle's constructor calls Acquire(), which must
         // not touch a destroyed static. Leaking also means the pin below
         // never releases, so spdk_env_fini never runs at all; the OS
@@ -311,6 +311,7 @@ class SpdkInitiator::Impl {
                     }
                 }
             }
+            endpoint_handles_.clear();
             connected_ctrlrs_.clear();
         }
         {
@@ -342,6 +343,13 @@ class SpdkInitiator::Impl {
     }
 
     NofSegmentHandle* OpenSegment(const std::string& tr_str) {
+        {
+            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
+            auto it = endpoint_handles_.find(tr_str);
+            if (it != endpoint_handles_.end()) {
+                return it->second;
+            }
+        }
         if (!EnsureEnv()) {
             return nullptr;
         }
@@ -414,6 +422,12 @@ class SpdkInitiator::Impl {
             new_seg->ns = ns;
             seg_handle = new_seg.get();
             ns_seg[tr.ns] = std::move(new_seg);
+        }
+        // Index only the spelling that created the handle. Equivalent aliases
+        // still resolve via ns_seg without growing the index.
+        {
+            std::lock_guard<std::mutex> lock(ctrlrs_mutex_);
+            endpoint_handles_.emplace(tr_str, seg_handle);
         }
         return seg_handle;
     }
@@ -782,6 +796,9 @@ class SpdkInitiator::Impl {
         g_nof_owner_token.fetch_add(1, std::memory_order_relaxed);
     std::mutex env_mutex_;
     std::map<std::string, std::unique_ptr<ctrlr_info>> connected_ctrlrs_;
+    // Protected by ctrlrs_mutex_. Keys include the namespace, and ns_seg
+    // owns the handles until initiator teardown.
+    std::map<std::string, NofSegmentHandle*> endpoint_handles_;
     std::mutex ctrlrs_mutex_;
     std::map<std::string, std::unique_ptr<ProbeBuffer>> probe_buffers_;
     std::mutex probe_buffers_mutex_;
