@@ -573,6 +573,42 @@ while throughput and latency metrics count only payload bytes.
   --start_batch_size=64 --max_batch_size=64 --addr_layout=skewed:8
 ```
 
+#### Replay a WRITE batch with independent offsets
+
+Use `--write_layout=FILE` on the initiator when source and target blocks
+have different gaps or when lengths vary within one batch. For example,
+these two adjacent source ranges leave a gap on the target:
+
+```bash
+printf '0,0,32768\n32768,4128768,98304\n' > batch.csv
+./tebench --backend=classic --xport_type=tcp --target_seg_name="$SEG" \
+  --op_type=write --write_layout=batch.csv --check_consistency
+./tebench --backend=classic --xport_type=tcp --target_seg_name="$SEG" \
+  --op_type=write --write_layout=batch.csv --warmup_ms=100 --duration=2
+```
+
+Start a matching DRAM target first and set `SEG` to its segment name.
+For TENT use `--backend=tent` at both ends. Each row contains exactly three
+unsigned decimal byte counts: `source_offset,target_offset,length`. Omit
+headers, blank lines and absolute addresses. Lengths must be positive, ranges
+must fit the respective buffers, and overlaps on either side are rejected.
+Offsets are relative to the selected buffers, after `--target_offset` on
+the target. The file specifies one nonempty batch in submission order.
+
+The default (empty path) retains the block and batch sweeps. A file replaces
+both sweeps and requires one worker, one fixed target, `--op_type=write` and
+a single segment type. Omit `--addr_layout`, cold path, QoS/workload classes,
+deadlines and JSONL outputs. Transport alignment requirements still apply.
+
+* `--check_consistency` runs one untimed DRAM check. **Use a dedicated
+  target range:** it initializes the entire target span, including holes,
+  writes the batch, then reads back sequentially to check data and gaps.
+  Verification traffic can far exceed the payload for sparse layouts.
+* Without the check, tebench repeats the batch for warmup and measurement.
+  `explicit` in the block-size column means the file supplies each length.
+  Bandwidth counts only `payload_bytes` per batch. Here that is 131072 bytes;
+  the source and target spans are 131072 and 4227072 bytes respectively.
+
 #### Multi-node orchestration
 
 `benchmark/scripts/run_tebench_multinode.sh` launches targets and initiators

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -336,6 +337,46 @@ bool validateSweep(std::string* error) {
     return true;
 }
 
+bool loadWriteLayout(BenchConfig* config, std::string* error) {
+    using Flags = XferBenchConfig;
+    if (Flags::op_type != "write" || Flags::target_access != "fixed" ||
+        splitCommaSeparated(Flags::target_seg_name).size() != 1 ||
+        Flags::start_num_threads != 1 || Flags::max_num_threads != 1 ||
+        !Flags::seg_type_mix.empty()) {
+        return fail(error,
+                    "--write_layout requires --op_type=write, one "
+                    "thread, one segment type and one fixed target");
+    }
+    if (!Flags::addr_layout.empty() || Flags::cold_path ||
+        !config->qos_classes.empty() || Flags::deadline_us != 0 ||
+        !Flags::qos_output_jsonl.empty() ||
+        !Flags::result_output_jsonl.empty() ||
+        !Flags::split_output_jsonl.empty()) {
+        return fail(
+            error,
+            "--write_layout cannot be combined with --addr_layout, "
+            "cold path, workload/QoS classes, deadlines or JSONL output");
+    }
+    if (Flags::check_consistency && Flags::seg_type != "DRAM") {
+        return fail(error,
+                    "--write_layout with --check_consistency requires DRAM");
+    }
+    std::ifstream file(Flags::write_layout);
+    if (!file)
+        return fail(error,
+                    "Cannot open --write_layout: " + Flags::write_layout);
+    if (!parseWriteLayout(file, &config->write_layout, error)) return false;
+    const auto& layout = config->write_layout;
+    if (layout.source_span > Flags::total_buffer_size)
+        return fail(error, "--write_layout source exceeds --total_buffer_size");
+    if (Flags::target_range_size &&
+        layout.target_span > Flags::target_range_size)
+        return fail(error, "--write_layout target exceeds --target_range_size");
+    config->op_mode.opcode = WRITE;
+    config->op_mode.mixed_opcode = false;
+    return true;
+}
+
 bool validateLayouts(const BenchConfig& config, std::string* error) {
     AddressLayout layout;
     if (!config.workload_classes.empty()) {
@@ -360,6 +401,56 @@ bool validateLayouts(const BenchConfig& config, std::string* error) {
 }
 
 }  // namespace
+
+bool parseWriteLayout(std::istream& input, WriteLayout* result,
+                      std::string* error) {
+    WriteLayout layout;
+    std::string line;
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto fields = split(line, ',');
+        WriteRange r;
+        if (fields.size() != 3 || !parseUint64(fields[0], &r.source_offset) ||
+            !parseUint64(fields[1], &r.target_offset) ||
+            !parseUint64(fields[2], &r.length) || !r.length ||
+            r.length > max - r.source_offset ||
+            r.length > max - r.target_offset ||
+            r.length > max - layout.payload_bytes) {
+            return fail(error, "Invalid or overflowing --write_layout row " +
+                                   std::to_string(layout.ranges.size() + 1));
+        }
+        layout.source_span =
+            std::max(layout.source_span, r.source_offset + r.length);
+        layout.target_span =
+            std::max(layout.target_span, r.target_offset + r.length);
+        layout.payload_bytes += r.length;
+        layout.ranges.push_back(r);
+    }
+    if (input.bad() || !input.eof() || layout.ranges.empty())
+        return fail(error, "Empty or unreadable --write_layout");
+
+    // Sort a copy: the submission order is part of the workload.
+    auto sorted = layout.ranges;
+    auto overlaps = [&](uint64_t WriteRange::* offset) {
+        std::sort(sorted.begin(), sorted.end(),
+                  [offset](const auto& a, const auto& b) {
+                      return a.*offset < b.*offset;
+                  });
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            if (sorted[i - 1].*offset + sorted[i - 1].length >
+                sorted[i].*offset)
+                return true;
+        }
+        return false;
+    };
+    if (overlaps(&WriteRange::source_offset))
+        return fail(error, "Overlapping --write_layout source ranges");
+    if (overlaps(&WriteRange::target_offset))
+        return fail(error, "Overlapping --write_layout target ranges");
+    *result = std::move(layout);
+    return true;
+}
 
 bool buildAddressLayout(const std::string& spec, uint64_t block_size,
                         uint64_t batch_size, AddressLayout* layout,
@@ -466,10 +557,17 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;
     // The target ignores the operation and sweep flags.
-    if (XferBenchConfig::target_seg_name.empty()) return true;
+    if (XferBenchConfig::target_seg_name.empty()) {
+        if (!XferBenchConfig::write_layout.empty())
+            return fail(error, "--write_layout requires --target_seg_name");
+        return true;
+    }
     if (!validateColdPath(*config, error)) return false;
     if (!parseOpMode(&config->op_mode, error)) return false;
-    return validateSweep(error) && validateLayouts(*config, error);
+    if (!validateSweep(error)) return false;
+    if (!XferBenchConfig::write_layout.empty())
+        return loadWriteLayout(config, error);
+    return validateLayouts(*config, error);
 }
 
 }  // namespace tent
