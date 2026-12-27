@@ -7,6 +7,7 @@
 #include "metadata/object_route.h"
 
 namespace mooncake {
+class DeferredRelease;
 
 namespace metadata {
 class Namespace;
@@ -38,7 +39,8 @@ struct StorageEvictionHost {
                                       std::chrono::system_clock::time_point,
                                       bool fallback)>
         decide_dfs;
-    std::function<void(metadata::Namespace&, const route::WriteGuard&)>
+    std::function<void(metadata::Namespace&, const route::WriteGuard&,
+                       DeferredRelease&)>
         tear_down;
     // Lock-free admission probe consulted before remote capacity I/O.
     std::function<bool()> admits_workers;

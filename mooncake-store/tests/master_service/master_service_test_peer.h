@@ -419,9 +419,10 @@ class MasterServiceTestPeer {
                              : ns->objects.Write(object_id.user_key);
     }
 
-    void EraseMetadata(metadata::Namespace& ns,
-                       const route::WriteGuard& guard) {
-        service_.EraseMetadata(ns, guard);
+    void EraseMetadata(metadata::Namespace& ns, route::WriteGuard&& guard) {
+        DeferredRelease release;
+        auto held = std::move(guard);
+        service_.finalizer_.EraseMetadata(ns, held, release);
     }
 
     static auto& NeedMemEviction(MasterService& service) {
@@ -650,7 +651,7 @@ class MasterServiceTestPeer {
     uint64_t ReleaseExpiredDiscardedReplicas(
         const std::chrono::system_clock::time_point& now) {
         std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
-        return service_.ReleaseExpiredDiscardedReplicas(now);
+        return service_.discarded_replicas_.ReleaseDue(now);
     }
 
     bool SetPutStartTimeForTesting(
@@ -694,21 +695,27 @@ class MasterServiceTestPeer {
     void FinalizeExpiredProcessingReplicasAfterDurable(
         route::ObjectRef object, const OpLogEntry& durable_entry,
         const std::chrono::system_clock::time_point& ttl) {
-        service_.FinalizeExpiredProcessingReplicasAfterDurable(
-            std::move(object), durable_entry, ttl);
+        const TenantId tenant(durable_entry.tenant_id);
+        auto* ns = service_.namespaces_.Lookup(tenant);
+        if (!ns) return;
+        auto hold = ns->objects.Write(object);
+        if (!hold) return;
+        // Simulate the successful submission paired with this completion.
+        constexpr uint64_t sequence = 1;
+        hold->state().SetPendingWriteExpiry(sequence);
+        hold.reset();
+        service_.finalizer_.ExpireWrite(tenant, object, sequence, ttl);
     }
 
     void FinalizeMetadataEraseAfterDurable(route::ObjectRef object,
                                            const TenantId& tenant_id) {
-        service_.FinalizeMetadataEraseAfterDurable(std::move(object),
-                                                   tenant_id);
+        service_.finalizer_.Erase(tenant_id, object);
     }
 
     void FinalizeRemovedReplicasAfterDurable(
         const OpLogEntry& durable_entry,
         const std::vector<ReplicaID>& replica_ids) {
-        service_.FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                     replica_ids);
+        service_.finalizer_.Removed(durable_entry, replica_ids);
     }
 
     std::shared_ptr<ClientLivenessRecord> FindClientRecord(

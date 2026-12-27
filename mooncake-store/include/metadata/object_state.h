@@ -44,6 +44,31 @@ struct ObjectState {
     }
     bool HasTaskFields() const noexcept { return tasks_.has_value(); }
 
+    // Only an expired write awaiting durability needs a token. Keep it in
+    // the sparse task block so idle keys pay no extra space. An in-place
+    // upsert can reuse the publication and all of its replica IDs.
+    uint64_t PendingWriteExpiry() const noexcept {
+        return tasks_ ? tasks_->write_expiry : 0;
+    }
+    void SetPendingWriteExpiry(uint64_t sequence) {
+        if (sequence == 0) {
+            ClearWriteExpiry();
+            return;
+        }
+        EnsureTasks().write_expiry = sequence;
+    }
+    void ClearWriteExpiry() noexcept {
+        if (tasks_ && tasks_->write_expiry != 0) {
+            tasks_->write_expiry = 0;
+            ReleaseIdleTasks();
+        }
+    }
+    bool ConsumeWriteExpiry(uint64_t sequence) noexcept {
+        if (sequence == 0 || PendingWriteExpiry() != sequence) return false;
+        ClearWriteExpiry();
+        return is_processing;
+    }
+
     const PieceWriteState* piece_write() const noexcept {
         if (!tasks_ || !tasks_->piece_write) {
             return nullptr;
@@ -189,6 +214,7 @@ struct ObjectState {
     }
 
     struct TaskFields {
+        uint64_t write_expiry{0};
         // Present only while is_processing is true (PiecePut).
         HeapOptional<PieceWriteState> piece_write;
         HeapOptional<ReplicationTask> replication_task;
@@ -228,9 +254,9 @@ struct ObjectState {
     }
 
     void ReleaseIdleTasks() noexcept {
-        if (!tasks_->piece_write && !tasks_->replication_task &&
-            !tasks_->offloading_task && !tasks_->promotion_task &&
-            !tasks_->promotion_candidate &&
+        if (!tasks_->write_expiry && !tasks_->piece_write &&
+            !tasks_->replication_task && !tasks_->offloading_task &&
+            !tasks_->promotion_task && !tasks_->promotion_candidate &&
             !tasks_->dynamic_replication_pending &&
             (tasks_->dynamic_replication_cooldown == TimePoint{} ||
              tasks_->dynamic_replication_cooldown <=

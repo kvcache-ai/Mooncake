@@ -750,8 +750,8 @@ class ParallelReclaimer final : public eviction::Reclaimer {
         return effect;
     }
 
-    void TearDown(metadata::Namespace&,
-                  const route::WriteGuard& hold) override {
+    void TearDown(metadata::Namespace&, const route::WriteGuard& hold,
+                  DeferredRelease&) override {
         hold.TearDown();
     }
 };
@@ -781,7 +781,8 @@ class QueueingReclaimer final : public eviction::Reclaimer {
         return effect;
     }
 
-    void TearDown(metadata::Namespace&, const route::WriteGuard&) override {}
+    void TearDown(metadata::Namespace&, const route::WriteGuard&,
+                  DeferredRelease&) override {}
 
     uint64_t exhaust_at = 0;
     bool keep = false;

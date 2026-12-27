@@ -170,8 +170,8 @@ class LocalImmediateReclaimer final : public eviction::Reclaimer {
         return effect;
     }
 
-    void TearDown(metadata::Namespace& ns,
-                  const route::WriteGuard& hold) override {
+    void TearDown(metadata::Namespace& ns, const route::WriteGuard& hold,
+                  DeferredRelease&) override {
         (void)ns;
         {
             std::lock_guard<std::mutex> lock(teardown_mutex_);

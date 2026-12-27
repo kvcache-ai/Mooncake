@@ -96,9 +96,9 @@ class OffloadingReclaimer final : public Reclaimer {
                                           const route::WriteGuard& hold,
                                           const Plan& plan,
                                           const Report& so_far) override;
-    void TearDown(metadata::Namespace& ns,
-                  const route::WriteGuard& hold) override {
-        inner_.TearDown(ns, hold);
+    void TearDown(metadata::Namespace& ns, const route::WriteGuard& hold,
+                  DeferredRelease& release) override {
+        inner_.TearDown(ns, hold, release);
     }
 
     // Async: whether the runs from now on free memory a write is waiting for
