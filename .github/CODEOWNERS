@@ -8,13 +8,14 @@
 
 .github @stmatengss @ykwd @Ann-1024 @luketong777 @Aionw
 /README.md @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen
-/docs @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen @Aionw @llfl @Bo-Vincent @zxpdemonio @whn09 
+/docs @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen @Aionw @llfl @Bo-Vincent @zxpdemonio @whn09
 /mooncake-ep @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
 /mooncake-integration/transfer_engine @ShangmingCai @alogfans
 /mooncake-integration/store @ykwd @stmatengss @zxpdemonio
 /mooncake-pg @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
 /mooncake-reshard @ShangmingCai @stmatengss @Bo-Vincent @zxpdemonio
 /mooncake-store @ykwd @stmatengss @XucSh @YiXR @Aionw
+/mooncake-store-p2p/ @wanyue-wy @zhaoyongke
 /mooncake-store-rs/ @llfl @Bo-Vincent @zxpdemonio
 /mooncake-store/*/ha/ @Libotry @YiXR @00fish0 @Icedcoco @Aionw
 /python/mooncake @ykwd @stmatengss @zxpdemonio @UNIDY2002 @caozhanhao @ShangmingCai @alogfans
@@ -43,6 +44,11 @@
 /mooncake-transfer-engine/include/memfabric_allocator.h @alogfans @staryxchen @memfabric-king
 /mooncake-transfer-engine/tent/tests/memfabric_* @alogfans @staryxchen @memfabric-king
 /mooncake-wheel @ShangmingCai @stmatengss @zxpdemonio
+/scripts/build_store_p2p_wheel.sh @wanyue-wy @zhaoyongke
+/scripts/ci/check_p2p_naming.py @wanyue-wy @zhaoyongke
+/scripts/ci/run_store_p2p_nightly.sh @wanyue-wy @zhaoyongke
+/scripts/ci/run_store_p2p_smoke.sh @wanyue-wy @zhaoyongke
+/scripts/ci/tests/test_p2p_naming.py @wanyue-wy @zhaoyongke
 /scripts/tone_tests @luketong777
 /scripts/rocm_tests @andyluo7
 /scripts/e2e @luketong777 @andyluo7 @Aionw
