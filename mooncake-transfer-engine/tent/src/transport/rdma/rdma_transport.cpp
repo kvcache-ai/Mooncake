@@ -599,6 +599,11 @@ static int leastBusyWorker(const Workers& workers,
 
 Status RdmaTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
+    return submitTransferRange(batch, request_list);
+}
+
+Status RdmaTransport::submitTransferRange(
+    SubBatchRef batch, std::span<const Request> request_list) {
     auto rdma_batch = dynamic_cast<RdmaSubBatch*>(batch);
     if (!rdma_batch)
         return Status::InvalidArgument("Invalid RDMA sub-batch" LOC_MARK);

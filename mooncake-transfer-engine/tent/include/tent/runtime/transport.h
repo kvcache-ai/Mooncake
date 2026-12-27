@@ -26,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <queue>
+#include <span>
 #include <string>
 
 #include "tent/common/status.h"
@@ -110,6 +111,16 @@ class Transport {
         SubBatchRef batch, const std::vector<Request>& request_list) {
         return Status::NotImplemented(
             "submitTransferTasks not implemented" LOC_MARK);
+    }
+
+    // submitTransferTasks() for requests that lie next to each other in the
+    // caller's list. A transport that can read them where they are overrides
+    // this.
+    virtual Status submitTransferRange(SubBatchRef batch,
+                                       std::span<const Request> request_list) {
+        return submitTransferTasks(
+            batch,
+            std::vector<Request>(request_list.begin(), request_list.end()));
     }
 
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
