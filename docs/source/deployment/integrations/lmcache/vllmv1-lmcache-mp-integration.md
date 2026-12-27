@@ -117,7 +117,7 @@ vllm serve Qwen/Qwen3-4B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "LMCacheMPConnector",
-    "kv_role": "kv_both",
+    "kv_role": "kv_producer",
     "kv_connector_extra_config": {
       "lmcache.mp.host": "tcp://127.0.0.1",
       "lmcache.mp.port": 5555
@@ -141,7 +141,7 @@ vllm serve Qwen/Qwen3-4B \
   --no-enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "LMCacheMPConnector",
-    "kv_role": "kv_both",
+    "kv_role": "kv_consumer",
     "kv_connector_extra_config": {
       "lmcache.mp.host": "tcp://127.0.0.1",
       "lmcache.mp.port": 5555
