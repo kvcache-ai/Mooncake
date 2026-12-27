@@ -350,6 +350,24 @@ if(UNIX
     rdma_notify_wait_test PRIVATE "-Wl,--wrap=ibv_get_cq_event"
     "-Wl,--wrap=ibv_ack_cq_events" "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk")
   add_test(NAME rdma_notify_wait_test COMMAND rdma_notify_wait_test)
+
+  # CtrlChannel notifications between two transports on fake verbs.
+  add_executable(rdma_ctrl_channel_test ${WORKSPACE}/rdma_ctrl_channel_test.cpp)
+  target_link_libraries(rdma_ctrl_channel_test PUBLIC transfer_engine gtest
+                                                      gtest_main)
+  target_link_options(
+    rdma_ctrl_channel_test
+    PRIVATE
+    "-Wl,--wrap=ibv_create_cq"
+    "-Wl,--wrap=ibv_destroy_cq"
+    "-Wl,--wrap=ibv_create_qp"
+    "-Wl,--wrap=ibv_modify_qp"
+    "-Wl,--wrap=ibv_query_qp"
+    "-Wl,--wrap=ibv_destroy_qp"
+    "-Wl,--wrap=ibv_reg_mr"
+    "-Wl,--wrap=ibv_reg_mr_iova2"
+    "-Wl,--wrap=ibv_dereg_mr")
+  add_test(NAME rdma_ctrl_channel_test COMMAND rdma_ctrl_channel_test)
 endif()
 
 if(USE_CXL)
