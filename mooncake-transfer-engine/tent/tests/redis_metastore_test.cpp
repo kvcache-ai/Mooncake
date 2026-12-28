@@ -15,14 +15,30 @@
 // Tests RedisMetaStore without a live server: a fake runCommand() feeds the
 // real get()/set()/remove() paths fabricated replies. Covers the two fixes:
 // (1) client_mutex_ serializes concurrent ops; (2) get() keeps embedded NULs.
+//
+// The RedisMetaStoreReconnectTest cases run the real hiredis client against a
+// small server in this process that drops connections, goes away or stops
+// answering.
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,6 +139,408 @@ TEST(RedisMetaStore, ConcurrentAccessIsSerialized) {
     EXPECT_FALSE(store.saw_concurrent_.load())
         << "client_mutex_ failed to serialize access to the shared client";
     EXPECT_EQ(store.command_count_.load(), kThreads * kItersPerThread * 3);
+}
+
+// A Redis stand-in on a loopback port, served by one thread. It knows the five
+// commands RedisMetaStore sends.
+class FakeRedisServer {
+   public:
+    // kError answers every command with an error, kSilent does not answer.
+    enum class Mode { kAnswer, kError, kSilent };
+
+    ~FakeRedisServer() { stop(); }
+
+    // Listens on a free port or, after stop(), on the same one again.
+    bool start() {
+        address_.sin_family = AF_INET;
+        address_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+            const int enable = 1;
+            ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &enable,
+                         sizeof(enable));
+            socklen_t length = sizeof(address_);
+            if (::bind(listen_fd_, address(), length) == 0 &&
+                ::listen(listen_fd_, 16) == 0 &&
+                ::getsockname(listen_fd_, address(), &length) == 0) {
+                serving_ = true;
+                worker_ = std::thread([this] { serve(); });
+                return true;
+            }
+            stop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    }
+
+    void stop() {
+        stopServing();
+        for (int fd : waiting_) ::close(fd);
+        waiting_.clear();
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+
+    // Closes every connection. New ones are still accepted.
+    void dropConnections() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &[fd, input] : inputs_) ::shutdown(fd, SHUT_RDWR);
+    }
+
+    // Closes every connection and ignores new ones, as if the host were gone:
+    // once the accept queue is full, the kernel drops further SYNs. Returns
+    // false if that did not happen.
+    bool becomeUnreachable() {
+        stopServing();
+        ::listen(listen_fd_, 0);
+        for (int i = 0; i < 8; ++i) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            waiting_.push_back(fd);
+            ::connect(fd, address(), sizeof(address_));
+            pollfd connected{fd, POLLOUT, 0};
+            if (::poll(&connected, 1, 200) == 0) return true;
+        }
+        return false;
+    }
+
+    void setMode(Mode mode) { mode_ = mode; }
+    int acceptedConnections() const { return accepted_; }
+
+    // The commands received so far, words separated by spaces, and "(reset)"
+    // for every connection that was reset instead of closed. After
+    // dropConnections() that entry may be missing.
+    std::vector<std::string> commands() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return commands_;
+    }
+
+    std::string endpoint() const {
+        return "127.0.0.1:" + std::to_string(ntohs(address_.sin_port));
+    }
+
+   private:
+    sockaddr *address() { return reinterpret_cast<sockaddr *>(&address_); }
+
+    void stopServing() {
+        serving_ = false;
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void serve() {
+        while (serving_) {
+            std::vector<pollfd> fds{{listen_fd_, POLLIN, 0}};
+            for (auto &[fd, input] : inputs_) fds.push_back({fd, POLLIN, 0});
+            ::poll(fds.data(), fds.size(), 10);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (fds[0].revents) {
+                inputs_.emplace(::accept(listen_fd_, nullptr, nullptr), "");
+                ++accepted_;
+            }
+            for (size_t i = 1; i < fds.size(); ++i) {
+                if (!fds[i].revents || handleInput(fds[i].fd)) continue;
+                ::close(fds[i].fd);
+                inputs_.erase(fds[i].fd);
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto &[fd, input] : inputs_) ::close(fd);
+        inputs_.clear();
+    }
+
+    // Returns false once the connection is closed.
+    bool handleInput(int fd) {
+        char chunk[4096];
+        const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (received < 0) commands_.push_back("(reset)");
+        if (received <= 0) return false;
+        const std::string reply = execute(inputs_[fd].append(chunk, received));
+        ::send(fd, reply.data(), reply.size(), MSG_NOSIGNAL);
+        return true;
+    }
+
+    // Runs the command in input ("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n") once it is
+    // complete. The client waits for the reply before it sends the next one,
+    // and no argument here is empty or contains white space.
+    std::string execute(std::string &input) {
+        std::istringstream stream(input);
+        const std::vector<std::string> words{
+            std::istream_iterator<std::string>(stream), {}};
+        const size_t count = std::atoi(words[0].c_str() + 1);
+        if (words.size() < 1 + 2 * count || input.back() != '\n') return "";
+        input.clear();
+        std::string line = words[2];
+        for (size_t i = 4; i < words.size(); i += 2) line += " " + words[i];
+        commands_.push_back(line);
+
+        if (mode_ == Mode::kSilent) return "";
+        if (mode_ == Mode::kError) return "-ERR rejected by the test\r\n";
+        const std::string &name = words[2], &key = words[4];
+        if (name == "SET") values_[key] = words[5] + "\r\n" + words[6] + "\r\n";
+        if (name == "GET") return values_.count(key) ? values_[key] : "$-1\r\n";
+        if (name == "DEL") return values_.erase(key) ? ":1\r\n" : ":0\r\n";
+        return "+OK\r\n";
+    }
+
+    sockaddr_in address_{};
+    int listen_fd_ = -1;
+    std::vector<int> waiting_;  // connections that fill the accept queue
+    std::thread worker_;
+    std::atomic<bool> serving_{false};
+    std::atomic<Mode> mode_{Mode::kAnswer};
+    std::atomic<int> accepted_{0};
+    std::mutex mutex_;                           // guards the rest
+    std::map<int, std::string> inputs_;          // changed by worker_ only
+    std::map<std::string, std::string> values_;  // as the reply to GET
+    std::vector<std::string> commands_;
+};
+
+class RedisMetaStoreReconnectTest : public ::testing::Test {
+   protected:
+    using Clock = std::chrono::steady_clock;
+    using Seconds = std::chrono::duration<double>;
+
+    static constexpr const char *kKey = "segment/key";
+
+    void SetUp() override {
+        // hiredis writes without MSG_NOSIGNAL, so using a connection that the
+        // server has reset raises SIGPIPE. The engine ignores it process-wide
+        // through its RPC library, which this test does not link.
+        std::signal(SIGPIPE, SIG_IGN);
+        ASSERT_TRUE(server_.start());
+    }
+
+    void connectStore(const std::string &username = "",
+                      const std::string &password = "", uint8_t db_index = 0) {
+        Status status =
+            store_.connect(server_.endpoint(), username, password, db_index);
+        ASSERT_TRUE(status.ok()) << status.ToString();
+        status = store_.set(kKey, "value");
+        ASSERT_TRUE(status.ok()) << status.ToString();
+    }
+
+    bool getSucceeds() {
+        std::string value;
+        return store_.get(kKey, value).ok() && value == "value";
+    }
+
+    // Seconds a get() took that is expected to fail.
+    double timeFailingGet() {
+        const auto start = Clock::now();
+        EXPECT_FALSE(getSucceeds());
+        return Seconds(Clock::now() - start).count();
+    }
+
+    // Expects get() to fail within limit. If it is still blocked by then, that
+    // is a failure too, and stopping the server ends the call. Returns false in
+    // that case.
+    bool getFailsWithin(std::chrono::seconds limit) {
+        auto call =
+            std::async(std::launch::async, [this] { return getSucceeds(); });
+        const bool returned = call.wait_for(limit) == std::future_status::ready;
+        EXPECT_TRUE(returned)
+            << "get() was still blocked after " << limit.count() << " s";
+        if (!returned) server_.stop();
+        EXPECT_FALSE(call.get());
+        return returned;
+    }
+
+    // Whether get() fails without waiting for the server, as it must during the
+    // pause. On a slow machine, the pause may be over before the first call.
+    bool getFailsAtOnce() {
+        return waitFor(std::chrono::seconds(10),
+                       [this] { return timeFailingGet() < 1; });
+    }
+
+    // The last count entries of commands().
+    std::vector<std::string> lastCommands(size_t count) {
+        std::vector<std::string> commands = server_.commands();
+        if (commands.size() <= count) return commands;
+        return {commands.end() - count, commands.end()};
+    }
+
+    // Polls until done() is true. Returns false if that takes longer than
+    // limit.
+    static bool waitFor(std::chrono::seconds limit,
+                        const std::function<bool()> &done) {
+        const auto deadline = Clock::now() + limit;
+        while (!done()) {
+            if (Clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return true;
+    }
+
+    FakeRedisServer server_;
+    RedisMetaStore store_;
+};
+
+TEST_F(RedisMetaStoreReconnectTest, GetAfterDroppedConnection) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.dropConnections();
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+}
+
+TEST_F(RedisMetaStoreReconnectTest, SetAndRemoveAfterDroppedConnection) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.dropConnections();
+    EXPECT_TRUE(store_.set("segment/other", "value").ok());
+    server_.dropConnections();
+    EXPECT_TRUE(store_.remove(kKey).ok());
+    std::string value;
+    EXPECT_TRUE(store_.get("segment/other", value).ok());
+    EXPECT_EQ(value, "value");
+    EXPECT_TRUE(store_.get(kKey, value).IsInvalidEntry());
+}
+
+TEST_F(RedisMetaStoreReconnectTest, SetAndGetAfterServerRestart) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.stop();
+    ASSERT_TRUE(server_.start());
+    EXPECT_TRUE(store_.set(kKey, "value").ok());
+    EXPECT_TRUE(getSucceeds());
+}
+
+// The server has answered, so sending the command again cannot help.
+TEST_F(RedisMetaStoreReconnectTest, ErrorReplyIsNotRetried) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    const size_t received = server_.commands().size();
+    server_.setMode(FakeRedisServer::Mode::kError);
+    EXPECT_FALSE(store_.set(kKey, "other").ok());
+    EXPECT_EQ(server_.commands().size(), received + 1);
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 1);
+}
+
+// A server at its client limit accepts a connection, answers with an error and
+// closes it. The next reconnect must wait then, too.
+TEST_F(RedisMetaStoreReconnectTest, RejectedConnectionIsNotRetriedAtOnce) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    const auto start = Clock::now();
+    EXPECT_FALSE(getSucceeds());
+    server_.dropConnections();
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    EXPECT_TRUE(
+        waitFor(std::chrono::seconds(10), [this] { return getSucceeds(); }));
+    EXPECT_GE(Seconds(Clock::now() - start).count(), 1);
+}
+
+TEST_F(RedisMetaStoreReconnectTest, RecoversOnceTheServerIsBack) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.stop();
+    EXPECT_LT(timeFailingGet(), 10);
+    EXPECT_LT(timeFailingGet(), 1);
+    ASSERT_TRUE(server_.start());
+    EXPECT_TRUE(
+        waitFor(std::chrono::seconds(10), [this] { return getSucceeds(); }));
+}
+
+TEST_F(RedisMetaStoreReconnectTest, AuthAndSelectAreReplayed) {
+    ASSERT_NO_FATAL_FAILURE(connectStore("user", "secret", 3));
+    server_.dropConnections();
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(lastCommands(3),
+              (std::vector<std::string>{"AUTH user secret", "SELECT 3",
+                                        "GET segment/key"}));
+}
+
+// Without SELECT, the command would run on database 0.
+TEST_F(RedisMetaStoreReconnectTest, NoCommandAfterRejectedSelect) {
+    ASSERT_NO_FATAL_FAILURE(connectStore("", "", 3));
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    EXPECT_FALSE(getSucceeds());
+    EXPECT_EQ(lastCommands(1), std::vector<std::string>{"SELECT 3"});
+}
+
+TEST_F(RedisMetaStoreReconnectTest, ConcurrentCallersOfDroppedConnection) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    constexpr int kThreads = 8;
+    constexpr int kCallsPerThread = 200;
+    std::atomic<int> calls{0};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < kCallsPerThread; ++i) {
+                if (!getSucceeds()) ++failures;
+                // Halfway, at least four threads have calls left.
+                if (++calls == kThreads * kCallsPerThread / 2) {
+                    server_.dropConnections();
+                }
+            }
+        });
+    }
+    for (auto &thread : threads) thread.join();
+
+    EXPECT_EQ(failures, 0);
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+}
+
+TEST_F(RedisMetaStoreReconnectTest, NoReconnectAfterDisconnect) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    ASSERT_TRUE(store_.disconnect().ok());
+    EXPECT_FALSE(getSucceeds());
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+}
+
+// The server accepts connections and commands but never answers, so every
+// attempt runs into the command timeout. Attempts must get rarer.
+TEST_F(RedisMetaStoreReconnectTest, SilentServerIsRetriedLessAndLessOften) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    server_.setMode(FakeRedisServer::Mode::kSilent);
+    const auto start = Clock::now();
+    if (!getFailsWithin(std::chrono::seconds(15))) return;
+    // The command was sent once more. The resets keep TCP from delivering
+    // either of the two late, after a newer command.
+    const std::vector<std::string> expected{"SET segment/key value",
+                                            "GET segment/key", "(reset)",
+                                            "GET segment/key", "(reset)"};
+    waitFor(std::chrono::seconds(5),
+            [&] { return lastCommands(5) == expected; });
+    EXPECT_EQ(lastCommands(5), expected);
+
+    EXPECT_TRUE(getFailsAtOnce());
+    ASSERT_TRUE(waitFor(std::chrono::seconds(10), [this] {
+        EXPECT_FALSE(getSucceeds());
+        return server_.acceptedConnections() >= 3;
+    }));
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    EXPECT_TRUE(
+        waitFor(std::chrono::seconds(12), [this] { return getSucceeds(); }));
+    // Three timeouts of 3 s and pauses of 1 s and 2 s take 12 s. With two equal
+    // pauses it would be 11 s.
+    EXPECT_GT(Seconds(Clock::now() - start).count(), 11.9);
+
+    // The reply has ended the backoff: the next pause is 1 s again, not 4 s.
+    server_.stop();
+    EXPECT_FALSE(getSucceeds());
+    ASSERT_TRUE(server_.start());
+    EXPECT_TRUE(
+        waitFor(std::chrono::seconds(3), [this] { return getSucceeds(); }));
+}
+
+// AUTH needs a time limit as well.
+TEST_F(RedisMetaStoreReconnectTest, SilentServerDuringAuth) {
+    ASSERT_NO_FATAL_FAILURE(connectStore("user", "secret", 3));
+    server_.setMode(FakeRedisServer::Mode::kSilent);
+    server_.dropConnections();
+    getFailsWithin(std::chrono::seconds(10));
+}
+
+TEST_F(RedisMetaStoreReconnectTest, UnreachableServerDoesNotBlockForLong) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    if (!server_.becomeUnreachable()) {
+        GTEST_SKIP() << "the kernel still answers new connections";
+    }
+    if (getFailsWithin(std::chrono::seconds(10))) {
+        EXPECT_TRUE(getFailsAtOnce());
+    }
 }
 
 }  // namespace

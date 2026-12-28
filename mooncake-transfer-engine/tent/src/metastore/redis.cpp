@@ -15,10 +15,24 @@
 #include "tent/metastore/redis.h"
 
 #include <glog/logging.h>
+#include <sys/socket.h>
+
+#include <algorithm>
 #include <memory>
 
 namespace mooncake {
 namespace tent {
+
+namespace {
+
+// How long to wait for the server each time: for a reply, for sending a command
+// and, on a reconnect, for the TCP connect.
+constexpr timeval kRedisTimeout{3, 0};
+
+constexpr std::chrono::seconds kMinReconnectDelay{1};
+constexpr std::chrono::seconds kMaxReconnectDelay{30};
+
+}  // namespace
 
 // RAII wrapper for redisReply
 class RedisReplyGuard {
@@ -47,10 +61,48 @@ redisReply *RedisMetaStore::command(const char *format, ...) {
     va_start(ap, format);
     redisReply *reply = runCommand(format, ap);
     va_end(ap);
+    if (!reply && reconnect()) {
+        va_start(ap, format);
+        reply = runCommand(format, ap);
+        va_end(ap);
+        if (!reply) {
+            deferReconnect(Status::MetadataError(
+                "Redis sent no reply on the new connection" LOC_MARK));
+        } else {
+            LOG(WARNING) << "Reconnected to Redis after a command got no reply";
+            // A server at its client limit accepts a connection, answers with
+            // an error and closes it. Do not reconnect on every call then.
+            if (reply->type == REDIS_REPLY_ERROR) {
+                next_reconnect_ =
+                    std::chrono::steady_clock::now() + kMinReconnectDelay;
+            }
+        }
+    }
+    // Being able to connect is not enough to end the backoff: the server may
+    // accept connections and still not answer any command.
+    if (reply) reconnect_delay_ = std::chrono::seconds(0);
     return reply;
 }
 
+bool RedisMetaStore::reconnect() {
+    closeConnection();
+    if (std::chrono::steady_clock::now() < next_reconnect_) return false;
+    const Status status = openConnection(/*reconnecting=*/true);
+    if (!status.ok()) deferReconnect(status);
+    return status.ok();
+}
+
+void RedisMetaStore::deferReconnect(const Status &reason) {
+    closeConnection();
+    reconnect_delay_ = std::clamp(reconnect_delay_ * 2, kMinReconnectDelay,
+                                  kMaxReconnectDelay);
+    next_reconnect_ = std::chrono::steady_clock::now() + reconnect_delay_;
+    LOG(WARNING) << "Redis is not usable, next attempt in "
+                 << reconnect_delay_.count() << " s: " << reason.ToString();
+}
+
 redisReply *RedisMetaStore::runCommand(const char *format, va_list ap) {
+    if (!client_) return nullptr;
     return static_cast<redisReply *>(redisvCommand(client_, format, ap));
 }
 
@@ -68,6 +120,7 @@ Status RedisMetaStore::connect(const std::string &endpoint,
 Status RedisMetaStore::connect(const std::string &endpoint,
                                const std::string &username,
                                const std::string &password, uint8_t db_index) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (connected_) {
         return Status::MetadataError(
             "Redis connection already established" LOC_MARK);
@@ -88,8 +141,27 @@ Status RedisMetaStore::connect(const std::string &endpoint,
             LOC_MARK);
     }
 
-    auto hostname_port = parseHostNameWithPort(endpoint, REDIS_DEFAULT_PORT);
-    client_ = redisConnect(hostname_port.first.c_str(), hostname_port.second);
+    endpoint_ = endpoint;
+    username_ = username;
+    password_ = password;
+    db_index_ = db_index;
+    CHECK_STATUS(openConnection(/*reconnecting=*/false));
+
+    reconnect_delay_ = std::chrono::seconds(0);
+    next_reconnect_ = {};
+    connected_ = true;
+    return Status::OK();
+}
+
+Status RedisMetaStore::openConnection(bool reconnecting) {
+    auto hostname_port = parseHostNameWithPort(endpoint_, REDIS_DEFAULT_PORT);
+    // The first connection has no time limit, because the process exits when it
+    // fails (MetaStore::Create()) and a slow server is no reason for that.
+    client_ =
+        reconnecting
+            ? redisConnectWithTimeout(hostname_port.first.c_str(),
+                                      hostname_port.second, kRedisTimeout)
+            : redisConnect(hostname_port.first.c_str(), hostname_port.second);
     if (!client_) {
         std::string message = "Redis cannot connect to endpoint";
         return Status::MetadataError(message + LOC_MARK);
@@ -97,64 +169,94 @@ Status RedisMetaStore::connect(const std::string &endpoint,
     if (client_->err) {
         std::string message =
             "Redis connection failed: " + std::string(client_->errstr);
-        cleanupFailedConnection();
+        closeConnection();
         return Status::MetadataError(message + LOC_MARK);
     }
 
+    // Set before AUTH and SELECT: other callers wait for client_mutex_ during a
+    // reconnect.
+    if (reconnecting && redisSetTimeout(client_, kRedisTimeout) != REDIS_OK) {
+        closeConnection();
+        return Status::MetadataError(
+            "Redis command timeout could not be set" LOC_MARK);
+    }
+
     // Authenticate if password is provided
-    if (!password.empty()) {
+    if (!password_.empty()) {
         redisReply *reply = nullptr;
-        if (!username.empty()) {
+        if (!username_.empty()) {
             reply = (redisReply *)redisCommand(
-                client_, "AUTH %b %b", username.data(), username.size(),
-                password.data(), password.size());
+                client_, "AUTH %b %b", username_.data(), username_.size(),
+                password_.data(), password_.size());
         } else {
             reply = (redisReply *)redisCommand(
-                client_, "AUTH %b", password.data(), password.size());
+                client_, "AUTH %b", password_.data(), password_.size());
         }
         RedisReplyGuard reply_guard(reply);
 
         if (!reply || reply->type == REDIS_REPLY_ERROR) {
             // Don't leak specific error details that might contain sensitive
             // info
-            std::string message = "Redis authentication failed";
-            cleanupFailedConnection();
+            std::string message = reply ? "Redis authentication failed"
+                                        : "Redis did not answer AUTH";
+            closeConnection();
             return Status::MetadataError(message + LOC_MARK);
         }
     }
 
     // Select database if db_index is not 0
-    if (db_index != REDIS_DEFAULT_DB_INDEX) {
+    if (db_index_ != REDIS_DEFAULT_DB_INDEX) {
         redisReply *reply =
-            (redisReply *)redisCommand(client_, "SELECT %d", db_index);
+            (redisReply *)redisCommand(client_, "SELECT %d", db_index_);
         RedisReplyGuard reply_guard(reply);
 
         if (!reply || reply->type == REDIS_REPLY_ERROR) {
             std::string message =
-                "Redis failed to select database " + std::to_string(db_index);
-            cleanupFailedConnection();
+                "Redis failed to select database " + std::to_string(db_index_);
+            closeConnection();
             return Status::MetadataError(message + LOC_MARK);
         }
     }
 
-    connected_ = true;
+    // The connection works without these two. hiredis marks the context as
+    // failed when it cannot set a socket option, and would then refuse every
+    // command, so clear the mark.
+    //
+    // With keepalive, a command on a connection that the server closed while it
+    // was idle can raise SIGPIPE, since hiredis writes without MSG_NOSIGNAL.
+    // The RPC library of the engine ignores that signal process-wide
+    // (coro_io.hpp).
+    if (!reconnecting && redisSetTimeout(client_, kRedisTimeout) != REDIS_OK) {
+        LOG(WARNING) << "Redis command timeout could not be set";
+        client_->err = 0;
+    }
+    if (redisEnableKeepAlive(client_) != REDIS_OK) {
+        LOG(WARNING) << "Redis keepalive could not be enabled";
+        client_->err = 0;
+    }
     return Status::OK();
 }
 
 Status RedisMetaStore::disconnect() {
-    if (connected_) {
-        redisFree(client_);
-        connected_ = false;
-    }
+    std::lock_guard<std::mutex> lock(client_mutex_);
+    closeConnection();
+    connected_ = false;
     return Status::OK();
 }
 
-void RedisMetaStore::cleanupFailedConnection() {
-    if (client_) {
-        redisFree(client_);
-        client_ = nullptr;
+void RedisMetaStore::closeConnection() {
+    if (!client_) return;
+    // Without REDIS_CONNECTED, fd may not be ours: hiredis 0.14 leaves it at 0
+    // if the host name does not resolve.
+    if (client_->err && (client_->flags & REDIS_CONNECTED)) {
+        // TCP keeps trying to deliver a command that got no reply, even after
+        // close(). It could reach the server after a newer command and undo it,
+        // so reset the connection, which discards what was not delivered yet.
+        const linger reset{1, 0};
+        ::setsockopt(client_->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
     }
-    connected_ = false;
+    redisFree(client_);
+    client_ = nullptr;
 }
 
 Status RedisMetaStore::handleRedisReply(redisReply *reply,
