@@ -8,11 +8,14 @@ import torch.distributed as dist
 
 from mooncake.mooncake_elastic_buffer import ElasticBuffer
 
+# Intel GPUs run the same checks through torch.xpu and the xccl backend.
+DEVICE = "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cuda"
+
 
 def main():
     local_rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group("nccl")
+    getattr(torch, DEVICE).set_device(local_rank)
+    dist.init_process_group("xccl" if DEVICE == "xpu" else "nccl")
     rank = dist.get_rank()
     world = dist.get_world_size()
     n_experts = int(os.environ.get("MOONCAKE_TEST_EXPERTS", 8 * world))
@@ -33,22 +36,22 @@ def main():
     for mode in ("random", "local", "concentrated"):
         for asynchronous in (False, True):
             torch.manual_seed(1000 + rank)
-            x = torch.randn(13, hidden, dtype=torch.bfloat16, device="cuda")
+            x = torch.randn(13, hidden, dtype=torch.bfloat16, device=DEVICE)
             if mode == "random":
                 ids = torch.stack(
                     [
-                        torch.randperm(n_experts, device="cuda")[:topk]
+                        torch.randperm(n_experts, device=DEVICE)[:topk]
                         for _ in range(x.size(0))
                     ]
                 )
             else:
                 first = rank * local_experts if mode == "local" else 0
                 ids = (
-                    torch.arange(first, first + topk, device="cuda")
+                    torch.arange(first, first + topk, device=DEVICE)
                     .expand(x.size(0), -1)
                     .contiguous()
                 )
-            weights = torch.rand(x.size(0), topk, device="cuda")
+            weights = torch.rand(x.size(0), topk, device=DEVICE)
             received, _, recv_weights, handle, _ = buffer.dispatch(
                 x,
                 topk_idx=ids,

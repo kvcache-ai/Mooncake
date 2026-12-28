@@ -107,9 +107,10 @@ class HighPerformanceTcpClient::Lane
              current_->remote_addr, current_->length});
 
         try {
-            if (socket_.is_open()) {
+            if (socket_.is_open() && !peerClosedIdleStream()) {
                 writeHeader(operation_epoch_);
             } else {
+                closeDirty();
                 resolve(operation_epoch_);
             }
         } catch (const std::exception& error) {
@@ -119,6 +120,23 @@ class HighPerformanceTcpClient::Lane
             LOG(ERROR) << "HP TCP async initiation failed";
             finishCurrent(FAILED, 0, false);
         }
+    }
+
+    // is_open() only describes the local descriptor. A peer that exited,
+    // restarted or dropped the stream since the last response has normally left
+    // a FIN or an RST behind. Look for it while no byte of the next request is
+    // written: a WRITE header sent on a dead stream leaves the outcome unknown
+    // and fails the request, while reconnecting first is safe for any opcode.
+    // The protocol sends nothing between requests, so a pending byte also marks
+    // the stream unusable. Not caught: a close that arrives after this look,
+    // and a peer that vanished without sending either.
+    bool peerClosedIdleStream() {
+        char pending = 0;
+        std::error_code error;
+        const size_t received = socket_.receive(
+            asio::buffer(&pending, 1), asio::socket_base::message_peek, error);
+        return received != 0 || (error != asio::error::would_block &&
+                                 error != asio::error::try_again);
     }
 
     void resolve(uint64_t epoch) {
@@ -188,6 +206,15 @@ class HighPerformanceTcpClient::Lane
                 std::error_code option_error;
                 self->socket_.set_option(asio::ip::tcp::no_delay(true),
                                          option_error);
+                if (option_error) {
+                    self->finishIoError(option_error);
+                    return;
+                }
+                // Only peerClosedIdleStream() needs this: its synchronous
+                // receive() would otherwise wait for data on a healthy stream
+                // and block the worker. The mode is lost when the socket is
+                // closed, so every new connection sets it again.
+                self->socket_.non_blocking(true, option_error);
                 if (option_error) {
                     self->finishIoError(option_error);
                     return;
