@@ -780,6 +780,19 @@ Status TransferEngineImpl::deconstruct() {
     staging_proxy_.reset();
 
     if (local_segment_tracker_) {
+        const auto cleaned = local_segment_tracker_->retryPendingRemovals(
+            [&](BufferDesc& desc) { return deregisterRemovedBuffer(desc); });
+        std::erase_if(
+            deferred_stage_teardown_.stage_buffers, [&](const auto& arena) {
+                if (!arena.pending_cleanup_size) return false;
+                const auto range =
+                    std::make_pair(reinterpret_cast<uint64_t>(arena.chunks),
+                                   arena.pending_cleanup_size);
+                if (std::find(cleaned.begin(), cleaned.end(), range) ==
+                    cleaned.end())
+                    return false;
+                return freeLocalMemory(arena.chunks).ok();
+            });
         local_segment_tracker_->forEach([&](const BufferDesc& desc) -> Status {
             // Snapshot entries are immutable; transports may scrub fields of
             // their deregistration argument, so hand them a copy.
@@ -1091,20 +1104,11 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
     for (auto it = allocated_memory_.begin(); it != allocated_memory_.end();
          ++it) {
         if (it->addr == addr) {
-            if (it->options.global_address) {
-                auto segment = metadata_->segmentManager().getLocal();
-                if (segment) {
-                    const auto base = reinterpret_cast<uint64_t>(addr);
-                    for (const auto& buffer :
-                         std::get<MemorySegmentDesc>(segment->detail).buffers) {
-                        if (buffer.addr < base + it->size &&
-                            base < buffer.addr + buffer.length)
-                            return Status::InvalidArgument(
-                                "Unregister GVA memory before freeing "
-                                "it" LOC_MARK);
-                    }
-                }
-            }
+            if (local_segment_tracker_->hasRegisteredOverlap(
+                    reinterpret_cast<uint64_t>(addr), it->size,
+                    it->options.global_address != 0))
+                return Status::InvalidArgument(
+                    "Unregister local memory before freeing it" LOC_MARK);
             auto status = it->transport->freeLocalMemory(addr, it->size);
             if (!status.ok()) {
                 LOG(WARNING)
@@ -1231,14 +1235,17 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
             "No available transport for registerLocalMemory" LOC_MARK);
     }
 
-    // Build BufferDescs: warm-up → NUMA probe → fill location
-    std::vector<BufferDesc> desc_list;
-    desc_list.reserve(addr_list.size());
+    std::unique_lock<std::mutex> lock(mutex_);
+    std::vector<BufferDesc> desc_list(addr_list.size());
     for (size_t i = 0; i < addr_list.size(); ++i) {
-        BufferDesc desc;
-        desc.addr = (uint64_t)addr_list[i];
-        desc.length = size_list[i];
-
+        desc_list[i].addr = reinterpret_cast<uint64_t>(addr_list[i]);
+        desc_list[i].length = size_list[i];
+    }
+    // Warm-up can create temporary MRs. Reject the entire batch before
+    // preparing any range, while no unregister can change its eligibility.
+    CHECK_STATUS(local_segment_tracker_->checkPendingRemovals(desc_list));
+    for (size_t i = 0; i < addr_list.size(); ++i) {
+        auto& desc = desc_list[i];
         auto& platform = Platform::getLoader();
 #ifdef USE_CUDA
         // Warm-up can register memory temporarily, so validate it first.
@@ -1315,7 +1322,6 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         }
         if (options.internal) desc.internal = options.internal;
         desc.permission = options.perm;
-        desc_list.push_back(std::move(desc));
     }
 
     auto needs_export = [&](const BufferDesc& desc) {
@@ -1371,14 +1377,36 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                 (options.type == UNSPEC &&
                  conf_->get(TentConfigKeys::all().force_fabric.path, false));
             std::vector<TransportType> registered_transports;
+            std::vector<std::vector<TransportType>> failed_cleanup;
+            bool rdma_cleanup_pending = false;
+            auto rollbackTransport = [&](TransportType type) {
+                for (size_t i = 0; i < descs.size(); ++i) {
+                    // Keep the original cleanup tokens for retry. Other
+                    // transports may mutate the descriptor during removal.
+                    BufferDesc copy = descs[i];
+                    auto cleanup =
+                        transport_list_[type]->removeMemoryBuffer(copy);
+                    if (cleanup.ok()) continue;
+                    LOG(WARNING) << cleanup.ToString();
+                    if (failed_cleanup.empty())
+                        failed_cleanup.resize(descs.size());
+                    failed_cleanup[i].push_back(type);
+                    rdma_cleanup_pending |= type == RDMA;
+                }
+            };
             auto rollbackRegisteredTransports = [&] {
-                for (auto registered : registered_transports) {
-                    for (auto& desc : descs) {
-                        auto cleanup =
-                            transport_list_[registered]->removeMemoryBuffer(
-                                desc);
-                        if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
-                    }
+                for (auto registered : registered_transports)
+                    rollbackTransport(registered);
+                if (!rdma_cleanup_pending) return;
+                // The whole batch is unpublished. Retain cleanup for every
+                // affected range, even if its own RDMA removal succeeded.
+                for (size_t i = 0; i < failed_cleanup.size(); ++i) {
+                    if (failed_cleanup[i].empty()) continue;
+                    descs[i].transports = std::move(failed_cleanup[i]);
+                    local_segment_tracker_->retainFailedRegistration(
+                        std::move(descs[i]), [this](BufferDesc& desc) {
+                            return deregisterRemovedBuffer(desc, true).status;
+                        });
                 }
             };
             Status first_error = Status::OK();
@@ -1399,21 +1427,16 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     // transactional, but invoke remove on the failing
                     // transport as defensive cleanup for a partially
                     // constructed backend.
-                    for (auto& desc : descs) {
-                        auto cleanup =
-                            transport_list_[type]->removeMemoryBuffer(desc);
-                        if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
+                    rollbackTransport(type);
+                    if (rdma_cleanup_pending) {
+                        rollbackRegisteredTransports();
+                        return s;
                     }
-                    descs = before;
                     if (first_error.ok()) first_error = s;
                     if (type == MNNVL && required_export) {
                         TentMetrics::instance().recordMnnvlEvent(
                             TentMetrics::MnnvlEvent::StrictFailure);
-                        for (auto registered : registered_transports) {
-                            for (auto desc : descs)
-                                (void)transport_list_[registered]
-                                    ->removeMemoryBuffer(desc);
-                        }
+                        rollbackRegisteredTransports();
                         return s;
                     }
                     if (type == HP_TCP && hp_tcp_required) return s;
@@ -1427,6 +1450,8 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     // installed transports, but may not publish a buffer for
                     // which every backend failed.
                     if (options.type != UNSPEC) return s;
+                    failed_cleanup.clear();
+                    descs = before;
                     continue;
                 }
                 registered_transports.push_back(type);
@@ -1457,8 +1482,9 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         },
         [&](BufferDesc& desc) {
             need_sync = true;
-            return deregisterRemovedBuffer(desc);
+            return deregisterRemovedBuffer(desc).status;
         });
+    lock.unlock();
     // Synchronize local segment to metadata server so remote peers can see the
     // new buffers
     if (status.ok()) return metadata_->segmentManager().synchronizeLocal();
@@ -1472,12 +1498,14 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 // WARNING: before exiting TE, make sure that all local memory are
 // unregistered, otherwise the CUDA may halt!
 Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
+    std::unique_lock<std::mutex> lock(mutex_);
     bool removed = false;
     auto status = local_segment_tracker_->remove(
-        (uint64_t)addr, size, [&](BufferDesc& desc) -> Status {
+        (uint64_t)addr, size, [&](BufferDesc& desc) {
             removed = true;
             return deregisterRemovedBuffer(desc);
         });
+    lock.unlock();
     if (!removed) return status;
     auto synced = metadata_->segmentManager().synchronizeLocal();
     return status.ok() ? synced : status;
@@ -1489,13 +1517,14 @@ Status TransferEngineImpl::unregisterLocalMemory(
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in unregisterLocalMemory" LOC_MARK);
     }
+    std::unique_lock<std::mutex> lock(mutex_);
     bool removed_any = false;
     Status first_error;
     for (size_t i = 0; i < addr_list.size(); ++i) {
         bool removed = false;
         auto status = local_segment_tracker_->remove(
             (uint64_t)addr_list[i], size_list.empty() ? 0 : size_list[i],
-            [&](BufferDesc& desc) -> Status {
+            [&](BufferDesc& desc) {
                 removed = true;
                 return deregisterRemovedBuffer(desc);
             });
@@ -1505,29 +1534,40 @@ Status TransferEngineImpl::unregisterLocalMemory(
             break;
         }
     }
+    lock.unlock();
     if (!removed_any) return first_error;
     auto synced = metadata_->segmentManager().synchronizeLocal();
     return first_error.ok() ? synced : first_error;
 }
 
-Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
+BufferRemovalResult TransferEngineImpl::deregisterRemovedBuffer(
+    BufferDesc& desc, bool failed_registration) {
     Status first_error;
+    bool keep_unpublished = false;
     const BufferDesc original_desc = desc;
     const auto& registered_transports = original_desc.transports;
     for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
         auto& transport = transport_list_[type];
         if (!transport) continue;
         const auto transport_type = static_cast<TransportType>(type);
-        const bool advertised =
+        const bool listed =
             std::find(registered_transports.begin(),
                       registered_transports.end(),
                       transport_type) != registered_transports.end();
         BufferDesc transport_desc = desc;
-        if (!advertised && !transport->tracksLocalBuffer(transport_desc))
+        if (!listed && (failed_registration ||
+                        !transport->tracksLocalBuffer(transport_desc)))
             continue;
         auto status = transport->removeMemoryBuffer(transport_desc);
         if (!status.ok()) {
             if (first_error.ok()) first_error = status;
+            if (transport_type == RDMA) {
+                // A failed RNIC does not keep keys on the other RNICs alive.
+                // Keep the transport tag only to route the private retry.
+                keep_unpublished = true;
+                desc.lkey.clear();
+                desc.rkey.clear();
+            }
             continue;
         }
         desc = std::move(transport_desc);
@@ -1535,12 +1575,12 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
             std::remove(desc.transports.begin(), desc.transports.end(),
                         transport_type),
             desc.transports.end());
-        if (advertised) {
+        if (listed && !failed_registration) {
             TentMetrics::instance().recordRegisteredBufferBytes(
                 transport_type, -static_cast<int64_t>(original_desc.length));
         }
     }
-    return first_error;
+    return {first_error, keep_unpublished};
 }
 
 BatchID TransferEngineImpl::allocateBatch(size_t batch_size) {

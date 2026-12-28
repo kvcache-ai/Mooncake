@@ -768,14 +768,14 @@ int RdmaContext::unregisterMemReg(MemReg id) {
         return -1;
     }
     auto entry = (ibv_mr*)id;
+    std::lock_guard<std::mutex> lock(mr_set_mutex_);
+    auto tracked = mr_set_.find(entry);
+    if (tracked == mr_set_.end()) return 0;
+    auto dmabuf = dmabuf_mr_set_.find(entry);
     // Cache addr/length before ibv_dereg_mr: entry is freed by dereg_mr, so
     // reading entry->addr/entry->length afterwards is a use-after-free.
     void* region_addr = entry->addr;
     size_t region_length = entry->length;
-    mr_set_mutex_.lock();
-    mr_set_.erase(entry);
-    const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
-    mr_set_mutex_.unlock();
 
     if (verbs_.ibv_dereg_mr(entry)) {
         const void* end = static_cast<const char*>(region_addr) + region_length;
@@ -783,9 +783,8 @@ int RdmaContext::unregisterMemReg(MemReg id) {
                    << " to " << end << " in RDMA device " << device_name_;
         return -1;
     }
-    // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
-    // `addr`, not a host VMA, so there is no fork state to restore.
-    if (is_dmabuf) return 0;
+    mr_set_.erase(tracked);
+    if (dmabuf != dmabuf_mr_set_.end()) dmabuf_mr_set_.erase(dmabuf);
     // No MADV_DOFORK here (reverted #3660): ibv_dereg_mr() already restores the
     // fork state of a plain host MR through ibv_dofork_range(), and the extra
     // call only failed with EINVAL/ENOMEM on dma-buf and device ranges.

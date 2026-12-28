@@ -90,6 +90,56 @@ class PythonGuardTest(unittest.TestCase):
                             raise expected
                     self.assertIs(raised.exception, expected)
 
+    def test_memory_guard_can_retry_after_rdma_unregister(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "tent.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "metadata_type": "p2p",
+                        "rpc_server_hostname": "127.0.0.1",
+                        "rpc_server_port": 0,
+                        "transports": {"rdma": {"enable": True}},
+                    }
+                )
+            )
+            engine = tent.TransferEngine(str(config))
+            self.assertTrue(engine.available())
+            if not json.loads(engine.get_local_topology())["nics"]:
+                self.skipTest("requires an RDMA device")
+
+            guard = engine.allocate_memory_guard(4096, "cpu:0")
+            addr = guard.address()
+            options = tent.MemoryOptions()
+            options.type = tent.TransportType.RDMA
+            try:
+                engine.register_local_memory_ex(addr, guard.size(), options)
+            except tent.InvalidArgumentError as exc:
+                if "No available transport" in str(exc):
+                    self.skipTest("requires an available RDMA transport")
+                raise
+
+            try:
+                with self.assertRaisesRegex(
+                    tent.InvalidArgumentError, "Unregister local memory"
+                ):
+                    with guard:
+                        pass
+                self.assertEqual(guard.address(), addr)
+
+                expected = ValueError("exception from the with body")
+                with self.assertRaises(ValueError) as raised:
+                    with guard:
+                        raise expected
+                self.assertIs(raised.exception, expected)
+                self.assertEqual(guard.address(), addr)
+            finally:
+                engine.unregister_local_memory(addr, guard.size())
+
+            with guard as retry_addr:
+                self.assertEqual(retry_addr, addr)
+            self.assertEqual(guard.address(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

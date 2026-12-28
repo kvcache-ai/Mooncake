@@ -7966,6 +7966,7 @@ struct FakeMrVerbs {
     std::atomic<int> fail_nic{-1};
     std::atomic<bool> fail_plain_reg_mr{false};
     void* fail_addr = nullptr;
+    std::atomic<int> fail_next_dereg_nic{-1};
 
     int nicOf(ibv_pd* p) const { return p == &pd[0] ? 0 : 1; }
     int nicOf(ibv_mr* m) const {
@@ -8022,7 +8023,11 @@ ibv_mr* fakeRegDmabufMr(ibv_pd* pd, uint64_t offset, size_t length,
 }
 
 int fakeDeregMr(ibv_mr* mr) {
-    fake_mr.dereg_calls[fake_mr.nicOf(mr)]++;
+    const int nic = fake_mr.nicOf(mr);
+    fake_mr.dereg_calls[nic]++;
+    int expected = nic;
+    if (fake_mr.fail_next_dereg_nic.compare_exchange_strong(expected, -1))
+        return EBUSY;
     return 0;
 }
 
@@ -8109,6 +8114,37 @@ TEST_F(RdmaBufferRegistrationTest, EveryNicRegistersAndKeysAreNicIndexed) {
     EXPECT_EQ(fake_mr.dereg_calls[1].load(), 1);
     EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
     EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 0u);
+}
+
+TEST_F(RdmaBufferRegistrationTest, RetriesOnlyTheMrThatFailedToDeregister) {
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    ASSERT_TRUE(manager_.addBuffer(desc, options_).ok());
+    auto duplicate = describe(buffer_a_, sizeof(buffer_a_));
+    EXPECT_FALSE(manager_.addBuffer(duplicate, options_).ok());
+    fake_mr.fail_next_dereg_nic = 1;
+
+    EXPECT_TRUE(manager_.removeBuffer(desc).IsRdmaError());
+    EXPECT_TRUE(desc.lkey.empty());
+    EXPECT_TRUE(desc.rkey.empty());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 1u);
+
+    ASSERT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 0u);
+    EXPECT_EQ(fake_mr.dereg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dereg_calls[1].load(), 2);
+}
+
+TEST_F(RdmaBufferRegistrationTest, RetriesFailedRegistrationRollback) {
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    fake_mr.fail_nic = 1;
+    fake_mr.fail_addr = buffer_a_;
+    fake_mr.fail_next_dereg_nic = 0;
+
+    ASSERT_TRUE(manager_.addBuffer(desc, options_).IsRdmaError());
+    ASSERT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 1u);
+    ASSERT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
 }
 
 // Single-buffer registration runs NICs in parallel; a batch registers each

@@ -74,6 +74,8 @@ class ProxyManager {
     Status unpinStageBuffer(uint64_t addr);
 
    private:
+    Status deconstruct(bool retry_rdma);
+
     void runner(size_t id);
 
     // Pins `count` buffers per staged side, all or none. A full pool makes it
@@ -94,8 +96,8 @@ class ProxyManager {
 
     Status freeStageBuffers(const std::string& location);
 
-    Status cleanupRetainedStageBuffersLocked(
-        const std::string* location = nullptr);
+    Status cleanupRetainedStageBuffersLocked(const std::string* location,
+                                             bool retry_rdma = false);
 
     BatchID submitCrossStage(const Request& request,
                              const std::shared_ptr<const StagedRoute>& route,
@@ -151,6 +153,7 @@ class ProxyManager {
         std::string location;
         void* chunks{nullptr};
         bool unregistered{false};
+        bool rdma_cleanup_failed{false};
     };
     // Guards the map, not the chunk bitmaps in it: those are atomic_flags and
     // stay lock-free under a shared lock. Exclusive only to insert or erase an

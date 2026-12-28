@@ -21,11 +21,13 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -34,6 +36,14 @@
 
 namespace mooncake {
 namespace tent {
+struct BufferRemovalResult {
+    BufferRemovalResult(Status status, bool keep_unpublished = false)
+        : status(std::move(status)), keep_unpublished(keep_unpublished) {}
+
+    Status status;
+    bool keep_unpublished;
+};
+
 // Maintains the buffer list of the local SegmentDesc (ref-counted
 // registration / deregistration). All mutations are applied through
 // SegmentManager::updateLocal(), so concurrent readers of getLocal() always
@@ -58,8 +68,22 @@ class SegmentTracker {
     Status add(uint64_t base, size_t length,
                std::function<Status(BufferDesc&)> callback);
 
+    Status checkPendingRemovals(const std::vector<BufferDesc>& descs);
+
     Status remove(uint64_t base, size_t length,
-                  std::function<Status(BufferDesc&)> callback);
+                  std::function<BufferRemovalResult(BufferDesc&)> callback);
+
+    void retainFailedRegistration(BufferDesc desc,
+                                  std::function<Status(BufferDesc&)> cleanup);
+
+    // At shutdown, retry each unpublished range once and log any failures.
+    std::vector<std::pair<uint64_t, size_t>> retryPendingRemovals(
+        std::function<BufferRemovalResult(BufferDesc&)> callback);
+
+    // Pending removals and live RDMA registrations always block release.
+    // GVA allocations also require other live registrations to be removed.
+    bool hasRegisteredOverlap(uint64_t base, size_t length,
+                              bool check_all_transports);
 
     // Iterates over the current snapshot; entries are immutable. Callers
     // needing a mutable copy (e.g. transports scrubbing keys during
@@ -69,6 +93,18 @@ class SegmentTracker {
    private:
     std::recursive_mutex mutex_;
     SegmentManager& manager_;
+    struct PendingRemoval {
+        BufferDesc desc;
+        // Failed registrations never published metadata or recorded metrics.
+        std::function<Status(BufferDesc&)> rollback_cleanup;
+
+        Status retry(
+            const std::function<BufferRemovalResult(BufferDesc&)>& callback) {
+            return rollback_cleanup ? rollback_cleanup(desc)
+                                    : callback(desc).status;
+        }
+    };
+    std::map<std::pair<uint64_t, size_t>, PendingRemoval> pending_removals_;
 };
 }  // namespace tent
 }  // namespace mooncake

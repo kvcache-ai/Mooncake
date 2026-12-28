@@ -49,6 +49,7 @@ class SegmentDesc;
 class AllocatedMemory;
 class ControlService;
 class SegmentTracker;
+struct BufferRemovalResult;
 class Platform;
 class ProxyManager;
 class ProgressWorker;
@@ -504,7 +505,8 @@ class TransferEngineImpl {
     std::vector<TransportType> getSupportedTransports(
         TransportType request_type);
 
-    Status deregisterRemovedBuffer(BufferDesc& desc);
+    BufferRemovalResult deregisterRemovedBuffer(
+        BufferDesc& desc, bool failed_registration = false);
 
     Status resubmitTransferTask(Batch* batch, size_t task_id);
 
@@ -766,15 +768,15 @@ class TransferEngineImpl {
         MemoryOptions options;
     };
 
-    // Staging resources that ProxyManager could not drain before its shutdown
-    // deadline. Their slices may still be written by transport workers, so
-    // nothing here may be freed before transport_list_ is reset (which joins
-    // the workers and drains the completion queues).
+    // Staging resources retained across proxy shutdown. Undrained buffers can
+    // still be used by transport workers and must not be freed during cleanup.
     struct DeferredStageTeardown {
         struct StageBuffers {
             std::string location;
             void* chunks{nullptr};
             std::atomic_flag* bitmap{nullptr};
+            // Set only for a drained arena awaiting exact RDMA cleanup.
+            size_t pending_cleanup_size{0};
         };
         std::vector<BatchID> batches;
         std::vector<StageBuffers> stage_buffers;
@@ -814,6 +816,7 @@ class TransferEngineImpl {
     std::unique_ptr<SegmentTracker> local_segment_tracker_;
 
     std::vector<AllocatedMemory> allocated_memory_;
+    // Guards allocations and serializes register, unregister and free.
     std::mutex mutex_;
 
     // Self-targeted notifications (target == LOCAL_SEGMENT_ID) are delivered
