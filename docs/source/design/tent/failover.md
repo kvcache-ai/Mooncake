@@ -172,7 +172,7 @@ The counter is only built when TENT is compiled with `-DTENT_METRICS_ENABLED=ON`
 
 | Keyword | Interpretation |
 |---------|----------------|
-| `Transport failover: X -> Y (attempt N/M)` | A task has successfully switched transports. |
+| `Transport failover: X -> Y (attempt N/M)` | A fallback transport was resolved and a switch attempt is about to be submitted (logged before `submitTransferTasks` / `staging_proxy_->submit`, so a synchronous fallback rejection may still follow). |
 | `Task failover limit reached (M), last transport=X` | Task exhausted its budget and will surface `FAILED`. |
 | `No more transports available after X failed` | `resolveTransport` returned `UNSPEC`; no further fallback exists for this request. |
 | `Rail half-open: local_nic=... remote_nic=... (cooldown=Ns retained, trial admitted)` | Cooldown expired and `admit` armed a single Half-Open trial; escalation occurs only if the trial fails. |

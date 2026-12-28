@@ -526,6 +526,15 @@ Status registerLocalMemory(std::vector<void*> addr_list,
                            MemoryOptions& options);
 ```
 
+Registers externally allocated memory for use in transfers.
+
+- `addr`: Starting address of the memory region.
+- `size`: Size in bytes.
+- `permission`: Access permission (`kLocalReadWrite`, `kGlobalReadOnly`, `kGlobalReadWrite`).
+- `addr_list` / `size_list`: For batch registration of multiple buffers.
+- `options`: Advanced options for fine-grained control.
+- Return value: `Status::OK()` on success; otherwise a non-OK status.
+
 #### TransferEngine::mapRemoteMemory / unmapRemoteMemory
 
 ```cpp
@@ -536,18 +545,10 @@ Status unmapRemoteMemory(SegmentID peer, void* gva,
                          TransportType type = UNSPEC);
 ```
 
-Maps or unmaps a published CUDA VMM global VA region from `peer` on the
-caller's current device (supported on `NVLINK` and `MNNVL`). Both calls take
-the published region base.
-
-Registers externally allocated memory for use in transfers.
-
-- `addr`: Starting address of the memory region.
-- `size`: Size in bytes.
-- `permission`: Access permission (`kLocalReadWrite`, `kGlobalReadOnly`, `kGlobalReadWrite`).
-- `addr_list` / `size_list`: For batch registration of multiple buffers.
-- `options`: Advanced options for fine-grained control.
-- Return value: `Status::OK()` on success; otherwise a non-OK status.
+Maps or unmaps a published global VA (GVA) region from `peer` on the caller's
+current device (supported on `NVLINK` and `MNNVL` for CUDA VMM regions, and on
+`MEMFABRIC` when its GVA mode is enabled). Both calls take the published region
+base.
 
 #### TransferEngine::unregisterLocalMemory
 
