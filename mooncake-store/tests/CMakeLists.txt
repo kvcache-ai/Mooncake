@@ -741,8 +741,9 @@ add_executable(
   ha/persistence/metadata_persistence_store_test.cpp ../src/types.cpp)
 target_include_directories(persistence_unit_test
                            PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
-target_link_libraries(persistence_unit_test PRIVATE mooncake_persistence gtest
-                                                    gtest_main pthread)
+target_link_libraries(
+  persistence_unit_test PRIVATE mooncake_persistence Mooncake::boost gtest
+                                gtest_main pthread)
 add_test(NAME persistence_unit_test COMMAND persistence_unit_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 

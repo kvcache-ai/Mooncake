@@ -480,9 +480,8 @@ target_include_directories(mooncake_persistence
                            PUBLIC ${MOONCAKE_STORE_INCLUDE_ROOT})
 target_link_libraries(
   mooncake_persistence
-  PUBLIC Mooncake::boost glog::glog yalantinglibs::yalantinglibs
-         cachelib_memory_allocator
-  PRIVATE mooncake_persistence_proto)
+  PUBLIC yalantinglibs::yalantinglibs cachelib_memory_allocator
+  PRIVATE glog::glog mooncake_persistence_proto)
 
 if(USE_NOF)
   set(SPDK_INCLUDE_DIR

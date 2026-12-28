@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "kv_cache_kind.h"
-#include "replica.h"
 #include "types.h"
 
 namespace mooncake {
