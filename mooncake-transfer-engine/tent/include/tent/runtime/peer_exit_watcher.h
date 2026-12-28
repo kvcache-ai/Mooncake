@@ -53,8 +53,8 @@ class PeerExitWatcher {
     // Register callbacks to run outside internal locks for `pid`:
     // - `on_exit(pid)` runs only when `pid` is confirmed to have exited.
     // - `on_monitor_lost(pid)` (optional) runs only if an already-accepted
-    //   subscription loses monitoring because the watcher thread terminates on
-    //   an unrecoverable poll() error (not during unwatch() or normal
+    //   subscription loses monitoring because of a pidfd error or a
+    //   terminal poll() failure (not during unwatch() or normal
     //   shutdown()). Callers should retain open mappings and fall back to
     //   explicit close/uninstall cleanup rather than treating monitor loss as
     //   exporter exit.
@@ -82,12 +82,8 @@ class PeerExitWatcher {
 
    private:
     friend class PeerExitWatcherTestPeer;
-    using PidfdOpener = std::function<int(pid_t, int&)>;
-    explicit PeerExitWatcher(PidfdOpener pidfd_opener);
-
     struct State;
     bool startLocked();
-    const PidfdOpener pidfd_opener_;
     const std::shared_ptr<State> state_;
 };
 
