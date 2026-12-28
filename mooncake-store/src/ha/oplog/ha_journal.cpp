@@ -291,6 +291,27 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
     return Reservation(this, std::move(inner.value()), count);
 }
 
+bool HaJournal::WaitForAvailableSlot(std::chrono::milliseconds timeout,
+                                     const std::function<bool()>& should_stop) {
+    if (!config_.enabled || !ordered_oplog_writer_) {
+        return false;
+    }
+    return ordered_oplog_writer_->WaitForAvailableSlot(timeout, should_stop);
+}
+
+void HaJournal::NotifySlotWaiters() {
+    if (ordered_oplog_writer_) {
+        ordered_oplog_writer_->NotifySlotWaiters();
+    }
+}
+
+size_t HaJournal::SlotWaiterCount() const {
+    if (!ordered_oplog_writer_) {
+        return 0;
+    }
+    return ordered_oplog_writer_->SlotWaiterCount();
+}
+
 tl::expected<uint64_t, ErrorCode> HaJournal::Append(
     OpLogEntry entry, DurableCallback on_durable) {
     if (!config_.enabled) {

@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -81,8 +84,16 @@ class FakeReclaimer final : public eviction::Reclaimer {
     tl::expected<eviction::Effect, ErrorCode> Apply(
         metadata::Namespace& ns, const route::WriteGuard& hold,
         const eviction::Plan& plan, const eviction::Report&) override {
-        if (static_cast<int>(applies++) == fail_at) {
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        const size_t apply_index = applies++;
+        size_t& key_attempts = attempts_by_key[hold.key()];
+        if (key_attempts < queue_full_attempts_per_key) {
+            ++key_attempts;
+            failed_key = hold.key();
+            return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        if (static_cast<int>(apply_index) == fail_at) {
+            failed_key = hold.key();
+            return tl::make_unexpected(fail_error);
         }
         if (on_apply) {
             on_apply(ns, hold.key());
@@ -105,6 +116,17 @@ class FakeReclaimer final : public eviction::Reclaimer {
         return effect;
     }
 
+    bool WaitForRetry(ErrorCode error,
+                      std::chrono::milliseconds timeout) override {
+        ++wait_calls;
+        last_wait_error = error;
+        last_wait_timeout = timeout;
+        if (on_wait) {
+            return on_wait(error, timeout);
+        }
+        return wait_result;
+    }
+
     void TearDown(metadata::Namespace&,
                   const route::WriteGuard& hold) override {
         torn_down.push_back(hold.key());
@@ -112,12 +134,21 @@ class FakeReclaimer final : public eviction::Reclaimer {
     }
 
     int fail_at = -1;
+    ErrorCode fail_error = ErrorCode::INTERNAL_ERROR;
+    size_t queue_full_attempts_per_key = 0;
     int exhaust_at = -1;
     bool keep = false;
     // Whether it says it supports concurrent callbacks; it does not, but a
     // test may need an evictor that would run in parallel.
     bool parallel = false;
     std::function<void(metadata::Namespace&, const std::string&)> on_apply;
+    std::function<bool(ErrorCode, std::chrono::milliseconds)> on_wait;
+    bool wait_result = false;
+    size_t wait_calls = 0;
+    ErrorCode last_wait_error = ErrorCode::OK;
+    std::chrono::milliseconds last_wait_timeout{0};
+    std::string failed_key;
+    std::unordered_map<std::string, size_t> attempts_by_key;
     size_t applies = 0;
     std::vector<std::string> applied;
     std::vector<std::string> torn_down;
@@ -498,8 +529,135 @@ TEST_F(EvictorTest, AFailedReclaimStopsTheRun) {
     const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
 
     EXPECT_TRUE(report.stopped);
+    EXPECT_EQ(reclaimer_.wait_calls, 0u);
     EXPECT_EQ(reclaimer_.applied, std::vector<std::string>{"k1"});
     EXPECT_EQ(reclaimer_.applies, 2u);
+}
+
+TEST_F(EvictorTest, QueueFullRetryReleasesKeyLockAndContinuesSameRun) {
+    Publish("a", "k1", seconds(10));
+    Publish("a", "k2", seconds(8));
+    Publish("a", "k3", seconds(6));
+    reclaimer_.fail_at = 0;
+    reclaimer_.fail_error = ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
+    reclaimer_.wait_result = true;
+    reclaimer_.on_wait = [this](ErrorCode, std::chrono::milliseconds) {
+        auto& ns = namespaces_.GetOrCreate(TenantId("a"));
+        auto hold = ns.objects.TryWrite(reclaimer_.failed_key);
+        EXPECT_TRUE(hold.has_value());
+        return true;
+    };
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_FALSE(report.stopped);
+    EXPECT_EQ(report.evicted_objects, 3u);
+    EXPECT_EQ(reclaimer_.wait_calls, 1u);
+    EXPECT_EQ(reclaimer_.applies, 4u);
+    EXPECT_EQ(reclaimer_.applied, (std::vector<std::string>{"k1", "k2", "k3"}));
+}
+
+TEST_F(EvictorTest, QueueFullRetryLimitStopsRun) {
+    Publish("a", "k", seconds(10));
+    reclaimer_.queue_full_attempts_per_key = 4;
+    reclaimer_.wait_result = true;
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_TRUE(report.stopped);
+    EXPECT_EQ(reclaimer_.wait_calls, 3u);
+    EXPECT_EQ(reclaimer_.applies, 4u);
+    EXPECT_TRUE(reclaimer_.applied.empty());
+}
+
+TEST_F(EvictorTest, PublicationReplacedDuringQueueFullWaitIsNotEvicted) {
+    Publish("a", "k", seconds(10));
+    reclaimer_.fail_at = 0;
+    reclaimer_.fail_error = ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
+    reclaimer_.on_wait = [this](ErrorCode, std::chrono::milliseconds) {
+        auto& ns = namespaces_.GetOrCreate(TenantId("a"));
+        auto hold = ns.objects.Write(reclaimer_.failed_key);
+        EXPECT_TRUE(hold.has_value());
+        hold->TearDown();
+        std::vector<Replica> replicas;
+        replicas.emplace_back(allocator_->allocate(128),
+                              ReplicaStatus::COMPLETE);
+        (void)hold->Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                            std::move(replicas), std::nullopt, true,
+                            ObjectDataType::UNKNOWN, std::string());
+        SetDeadline(hold->metadata(), Clock::now() - seconds(10));
+        return true;
+    };
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_FALSE(report.stopped);
+    EXPECT_EQ(report.evicted_objects, 0u);
+    EXPECT_TRUE(reclaimer_.applied.empty());
+    auto& ns = namespaces_.GetOrCreate(TenantId("a"));
+    auto hold = ns.objects.Read("k");
+    ASSERT_TRUE(hold.has_value());
+    EXPECT_TRUE(hold->metadata().IsHardPinned());
+}
+
+TEST_F(EvictorTest, QueueFullWaitBudgetIsSharedAcrossNamespaces) {
+    for (int i = 0; i < 4; ++i) {
+        Publish("a", "a" + std::to_string(i), seconds(20 - i));
+    }
+    for (int i = 0; i < 15; ++i) {
+        Publish("b", "b" + std::to_string(i), seconds(20 - i));
+    }
+    reclaimer_.queue_full_attempts_per_key = 2;
+    std::mutex wait_mutex;
+    std::condition_variable wait_cv;
+    reclaimer_.on_wait = [&](ErrorCode, std::chrono::milliseconds timeout) {
+        std::unique_lock lock(wait_mutex);
+        wait_cv.wait_for(lock, timeout, [] { return false; });
+        return true;
+    };
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_TRUE(report.stopped);
+    // Must cross into the second namespace, yet stop within the single 1s
+    // run-wide budget (<= 20 slices of 50ms) rather than resetting per ns.
+    EXPECT_GT(report.evicted_objects, 4u);
+    EXPECT_LE(report.evicted_objects, 10u);
+    EXPECT_EQ(reclaimer_.applied.size(), report.evicted_objects);
+    EXPECT_LE(reclaimer_.wait_calls, 20u);
+}
+
+TEST_F(EvictorTest, GroupContinuesAfterMidGroupQueueFull) {
+    Publish("a", "g1", seconds(10), "g");
+    Publish("a", "g2", seconds(10), "g");
+    Publish("a", "later", seconds(5));
+    reclaimer_.fail_at = 1;
+    reclaimer_.fail_error = ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
+    reclaimer_.wait_result = true;
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_FALSE(report.stopped);
+    EXPECT_EQ(report.evicted_objects, 3u);
+    EXPECT_EQ(reclaimer_.wait_calls, 1u);
+    EXPECT_EQ(reclaimer_.applied.size(), 3u);
+    EXPECT_EQ(reclaimer_.torn_down.size(), 3u);
+}
+
+TEST_F(EvictorTest, GroupStopsOnMidGroupTerminalError) {
+    Publish("a", "g1", seconds(10), "g");
+    Publish("a", "g2", seconds(10), "g");
+    Publish("a", "later", seconds(5));
+    reclaimer_.fail_at = 1;
+    reclaimer_.fail_error = ErrorCode::ETCD_TRANSACTION_FAIL;
+
+    const auto report = Run(ObjectGoal{.target_ratio = 1.0, .min_ratio = 1.0});
+
+    EXPECT_TRUE(report.stopped);
+    EXPECT_EQ(reclaimer_.wait_calls, 0u);
+    EXPECT_EQ(reclaimer_.applied.size(), 1u);
+    EXPECT_EQ(reclaimer_.torn_down.size(), 1u);
+    EXPECT_EQ(report.evicted_objects, 1u);
 }
 
 TEST_F(EvictorTest, AGroupGoesTogetherByItsSharedLease) {

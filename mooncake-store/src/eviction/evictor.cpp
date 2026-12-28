@@ -3,6 +3,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -20,6 +21,9 @@ namespace {
 
 constexpr uint64_t kKeysPerWorker = 16'000'000;
 constexpr uint32_t kMaxEvictionWorkers = MAX_EVICTION_WORKER_THREADS;
+constexpr auto kOpLogWaitSlice = std::chrono::milliseconds(50);
+constexpr auto kOpLogRunWaitBudget = std::chrono::microseconds(1'000'000);
+constexpr size_t kMaxOpLogWaitRetriesPerKey = 3;
 
 // A ratio above 1 asks for every eligible object; one that is negative or not
 // a number asks for none.
@@ -101,7 +105,8 @@ class Evictor::Pass {
    public:
     Pass(const Evictor& evictor, metadata::Namespace& ns,
          metadata::EvictionIndex::Cursor& cursor, const Aim& aim,
-         Report& report, Clock::time_point now)
+         Report& report, Clock::time_point now,
+         std::chrono::microseconds& remaining_oplog_wait)
         : evictor_(evictor),
           ns_(ns),
           cursor_(cursor),
@@ -111,12 +116,14 @@ class Evictor::Pass {
           offload_before_(report.offload_bytes),
           aim_(aim),
           report_(report),
-          now_(now) {}
+          now_(now),
+          remaining_oplog_wait_(remaining_oplog_wait) {}
 
     // Walks the cursor serially until the namespace's share of the target is
     // met, then visits the objects the policy deferred until its share of the
-    // minimum is met; each also ends when an OpLog write fails, the reclaimer
-    // can take nothing more, or nothing is left. A group's members come in one
+    // minimum is met; each also ends on an unrecovered OpLog write failure,
+    // when the reclaimer can take nothing more, or nothing is left. A group's
+    // members come in one
     // entry and go together, one key lock at a time, in the walk and in the
     // fallback alike.
     void RunSerial() {
@@ -141,7 +148,8 @@ class Evictor::Pass {
         worker_passes.reserve(worker_count);
         for (uint32_t i = 0; i < worker_count; ++i) {
             worker_passes.emplace_back(evictor_, ns_, ranges, aim_,
-                                       local_reports[i], now_);
+                                       local_reports[i], now_,
+                                       remaining_oplog_wait_);
         }
 
         // Progress is counted as Met() counts it, queued offloads included
@@ -253,30 +261,79 @@ class Evictor::Pass {
         if (!hold) {
             return;
         }
-        // Freed as this returns, after the lock is let go.
-        const std::vector<Replica> detached = EvictLocked(*hold, entry);
-        hold.reset();
+        size_t retries = 0;
+        while (true) {
+            auto result = EvictLocked(*hold, entry);
+            if (result) {
+                auto detached = std::move(result.value());
+                hold.reset();
+                return;
+            }
+            const ErrorCode error = result.error();
+            const route::ObjectRef saved_ref = hold->ref();
+            hold.reset();
+            const bool retryable =
+                !evictor_.parallel_safe_ &&
+                error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
+            if (retryable && retries < kMaxOpLogWaitRetriesPerKey &&
+                remaining_oplog_wait_.count() > 0) {
+                const auto timeout = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(std::min(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        kOpLogWaitSlice),
+                    remaining_oplog_wait_));
+                if (timeout.count() > 0) {
+                    ++retries;
+                    const auto started = std::chrono::steady_clock::now();
+                    const bool retry =
+                        evictor_.reclaimer_.WaitForRetry(error, timeout);
+                    const auto elapsed =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - started);
+                    remaining_oplog_wait_ =
+                        elapsed >= remaining_oplog_wait_
+                            ? std::chrono::microseconds::zero()
+                            : remaining_oplog_wait_ - elapsed;
+                    if (retry) {
+                        auto reacquired = ns_.objects.Write(saved_ref);
+                        if (!reacquired) {
+                            return;
+                        }
+                        hold.emplace(std::move(*reacquired));
+                        continue;
+                    }
+                }
+            }
+            report_.stopped = true;
+            if (retryable) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "Eviction: OpLog capacity wait ended for key="
+                    << saved_ref.key << ", retries=" << retries
+                    << ", run_waited_us="
+                    << (kOpLogRunWaitBudget - remaining_oplog_wait_).count();
+            }
+            return;
+        }
     }
 
     // Reclaims the object `hold` holds if it qualifies, tears it down if that
     // left it nothing valid, and returns the replicas it took.
-    std::vector<Replica> EvictLocked(const route::WriteGuard& hold,
-                                     const Entry* entry) {
+    tl::expected<std::vector<Replica>, ErrorCode> EvictLocked(
+        const route::WriteGuard& hold, const Entry* entry) {
         ++report_.visited;
         // Outside the cursor's selected rank range or no longer the same
         // entry: releasing the lock refiles the current publication.
         if (entry != nullptr && !cursor_.StillAt(hold, *entry)) {
             Skip(hold, SkipReason::kMoved);
-            return {};
+            return std::vector<Replica>{};
         }
         auto plan = Judge(hold, /*fallback=*/entry == nullptr);
         if (!plan) {
-            return {};
+            return std::vector<Replica>{};
         }
         auto effect = evictor_.reclaimer_.Apply(ns_, hold, *plan, report_);
         if (!effect) {
-            report_.stopped = true;
-            return {};
+            return tl::make_unexpected(effect.error());
         }
         report_.Add(*effect);
         // One that also released memory is in evicted_objects already.
@@ -349,6 +406,7 @@ class Evictor::Pass {
     const Aim& aim_;
     Report& report_;
     const Clock::time_point now_;
+    std::chrono::microseconds& remaining_oplog_wait_;
     // In the order the walk met them, one list for each entry that had any.
     std::vector<std::vector<route::ObjectRef>> deferred_;
 };
@@ -433,6 +491,7 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
     const Clock::time_point now = Clock::now();
 
     Report report;
+    auto remaining_oplog_wait = kOpLogRunWaitBudget;
     // Snapshot every namespace's share before reclaiming any namespace, so
     // concurrent writes cannot change a later namespace's share mid-run.
     std::vector<NamespaceScan> scans;
@@ -472,7 +531,9 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
         metadata::Namespace& ns = *namespaces[i];
         NamespaceScan& scan = scans[i];
         if (!scan.ranges) {
-            Pass(*this, ns, scan.Cursor(), aim, report, now).RunSerial();
+            Pass(*this, ns, scan.Cursor(), aim, report, now,
+                 remaining_oplog_wait)
+                .RunSerial();
             continue;
         }
 
@@ -482,7 +543,7 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
                                ? EnsureWorkerPool(worker_count, filed)
                                : nullptr;
         report.workers = std::max(report.workers, worker_count);
-        Pass(*this, ns, *scan.ranges, aim, report, now)
+        Pass(*this, ns, *scan.ranges, aim, report, now, remaining_oplog_wait)
             .RunParallel(*scan.ranges, pool, scan.goal);
     }
 
