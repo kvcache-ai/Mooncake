@@ -171,12 +171,12 @@ jobs:
       env:
         # mooncake-wheel holds the pure-Python modules the installed wheel
         # merges into the package, such as mooncake._partial_read.
-        PYTHONPATH: ${{ github.workspace }}/python:${{ github.workspace }}/mooncake-wheel
+        PYTHONPATH: ${{ github.workspace }}/python:${{ github.workspace }}/mooncake-wheel:${{ github.workspace }}/mooncake-store/src
       run: |
         status=0
         for py in python3.10 python3.12; do
           echo "=== Running Engram CPU contracts with ${py} ==="
-          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py python/tests/store/rs/test_is_exist_contract.py || status=1
+          "${py}" -m pytest -q scripts/test_engram_tables.py scripts/test_engram_host.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py python/tests/store/rs/test_is_exist_contract.py || status=1
         done
         exit "$status"
       shell: bash

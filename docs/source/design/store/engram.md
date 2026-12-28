@@ -3,9 +3,9 @@
 EngramStore reads immutable tables of opaque byte rows. Models own hashing,
 quantization, scales, projections and distributed communication.
 
-Local CPU/CUDA tables and node-sharded `deepep_rdma` tables share the same
-byte-row lookup contract. The remote backend requires CUDA/NCCL GIN-capable
-owners; CPU-only remote owners are not supported.
+Local CPU/CUDA tables, node-sharded `deepep_rdma` tables and Ascend Host
+offload share a byte-row lookup contract. DeepEP requires CUDA/NCCL
+GIN-capable owners. Ascend Host offload uses MemFabric SHARED.
 
 ## Table API
 
@@ -184,9 +184,9 @@ is in-memory Master state; surviving a Master restart is outside this backend.
 The compatibility `populate_shard_and_sync` entry point retains the previous
 explicit HTTP-rendezvous path; configured stores use `populate_and_sync`.
 
-`backend="local"` uses `local_dir` and `persistent`; remote allocations are
-process-lifetime CPU memory and do not use these file settings. Other backend
-names, including the planned MNNVL and UB paths, fail until implemented.
+`backend="local"` uses `local_dir` and `persistent`; remote allocations do not
+use these file settings. DeepEP and MemFabric Host offload keep weights in
+CPU memory. The explicit experimental BM configuration uses HBM.
 
 ## Model coverage
 
@@ -231,3 +231,66 @@ Eight-caller storage tests checked byte correctness, shared CPU allocations,
 graph replay, whole-group restart and SIGKILL recovery with retained placement.
 Real Master RPC tests additionally checked expired owners in partial groups.
 These checks validate functionality under the tested configurations.
+
+## Ascend CPU offload with MemFabric SHARED
+
+Use one fixed group of inference workers per native store URL. All workers
+need Mooncake Master connectivity, torch_npu and a memfabric_hybrid build
+with Offload.join and entry_gather. Choose the NPU before joining. Each
+worker participates in setup and shutdown, including read-only workers.
+
+```python
+from mooncake.engram import EngramStore, EngramStoreConfig
+import torch
+
+# Three workers on one node. Worker 1 contributes no table storage.
+config = EngramStoreConfig(
+    backend="memfabric_gva", assignment="auto", group_size=1,
+    node_id=node_id, model_key=checkpoint_id, caller_id=worker_id,
+    num_callers=3, max_lookup_rows=4096,
+    backend_options={"store_url": "tcp://host:18500", "contribute": worker_id != 1},
+)
+specs = {"layer0": {"num_rows": 11, "row_bytes": 264}}
+with EngramStore(tables=specs, namespace="model-v1", config=config) as store:
+    lo, hi = store.local_row_range("layer0")
+    local = {"layer0": read_cpu_uint8_rows(lo, hi)} if lo < hi else {}
+    views = store.populate_and_sync(local, table_owners=None)
+    ids = torch.tensor([[5], [6]], dtype=torch.int64, device="npu")
+    out = torch.empty((2, 1, 264), dtype=torch.uint8, device="npu")
+    store.lookup(["layer0"], ids, out, stream=torch.npu.current_stream().npu_stream)
+    torch.npu.current_stream().synchronize()
+```
+
+The launcher supplies the identities, worker index and checkpoint reader.
+Use a reachable TCP endpoint on a participating host. The first range
+query joins the pool collectively. The SDK returns an ordered contributor
+list independent of Mooncake shard IDs. Here the first contributor holds
+rows 0 through 5 and the second holds rows 6 through 10. Every worker can
+lookup both rows. At least one worker must contribute.
+
+For each table supply only the local half-open range as contiguous CPU
+uint8 rows. Omit empty ranges and pass an empty dictionary on readers.
+Each contributor allocates a GiB-rounded Host slot for all its shards,
+including a reserved mask row. The SDK may allocate additional transport
+buffers. The registered NPU workspace holds at most 65,536 rows. Keep table
+widths equal and at most 65,536 bytes. All slots together must fit uint32 IDs.
+
+Standard lookup uses the current NPU stream and preserves output for ID -1.
+Warm each name/offset combination before graph capture. On supported A3
+systems, `views.get(name)` exposes a borrowed device tensor of
+contributor bases, rows_per_owner, num_rows and row_bytes. A model kernel
+can fuse gathering and dequantization. After masking and checking bounds,
+use `owner, local = divmod(id - offset, view.rows_per_owner)` and read
+`view.bases[owner] + local * view.row_bytes`. If the view is None, use
+standard lookup and decode the selected rows in the model. Finish device
+work and destroy graphs before collectively closing the Store.
+
+The backend validates `store_url` and `contribute` before joining Master.
+Use `table_owners=None` for backend-assigned ranges. The returned mapping
+is read-only and may be empty. Standard lookup does not require a mapping.
+The static table spec remains global and never initiates a collective.
+
+Run `scripts/test_engram_host.py` with pytest for CPU contracts. For the
+hardware test, set MOONCAKE_MASTER and MOONCAKE_HOST_URL and run the test
+in each worker with RANK, WORLD_SIZE and LOCAL_RANK set. Use three workers
+for two contributors and one reader. Set MOONCAKE_HOST_GRAPH=1 for replay.
