@@ -67,16 +67,7 @@ Status ShmTransport::uninstall() {
     if (installed_) {
         RWSpinlock::WriteGuard guard(relocate_lock_);
         metadata_.reset();
-        for (auto &relocate_map : relocate_map_) {
-            for (auto &entry : relocate_map.second) {
-                munmap(entry.second.shm_addr, entry.second.length);
-            }
-        }
         relocate_map_.clear();
-        for (auto &mapping : outgrown_mappings_) {
-            munmap(mapping.shm_addr, mapping.length);
-        }
-        outgrown_mappings_.clear();
         installed_ = false;
     }
     return Status::OK();
@@ -115,11 +106,14 @@ Status ShmTransport::submitTransferTasks(
     // execute them twice.
     std::vector<uint64_t> target_addrs;
     target_addrs.reserve(request_list.size());
-    for (auto &request : request_list) {
+    std::vector<std::shared_ptr<void>> mappings_in_use(request_list.size());
+    for (size_t i = 0; i < request_list.size(); ++i) {
+        const auto &request = request_list[i];
         uint64_t target_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
             auto status = relocateSharedMemoryAddress(
-                target_addr, request.length, request.target_id);
+                target_addr, request.length, request.target_id,
+                mappings_in_use[i]);
             if (!status.ok()) return status;
         }
         target_addrs.push_back(target_addr);
@@ -355,52 +349,88 @@ void *ShmTransport::createSharedMemory(const std::string &path, size_t size) {
     return mapped_addr;
 }
 
-bool ShmTransport::tryResolve(const RelocateMap &relocate_map,
-                              uint64_t &dest_addr, uint64_t length) {
-    for (const auto &entry : relocate_map) {
-        if (entry.first <= dest_addr &&
-            dest_addr + length <= entry.first + entry.second.length) {
-            dest_addr = dest_addr - entry.first +
-                        reinterpret_cast<uint64_t>(entry.second.shm_addr);
-            return true;
-        }
-    }
-    return false;
+std::shared_ptr<void> ShmTransport::findReusableMapping(
+    SegmentID target_id, const BufferDesc &buffer) {
+    auto target = relocate_map_.find(target_id);
+    if (target == relocate_map_.end()) return nullptr;
+    auto cached = target->second.find(buffer.addr);
+    if (cached == target->second.end()) return nullptr;
+    const auto &entry = cached->second;
+    if (entry.shm_path != buffer.shm_path || entry.length < buffer.length)
+        return nullptr;
+    return entry.mapping;
 }
 
-Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
-                                                 uint64_t length,
-                                                 uint64_t target_id) {
+Status ShmTransport::mapSharedMemory(const BufferDesc &buffer,
+                                     std::shared_ptr<void> &mapping) {
+    LocationParser location(buffer.location);
+    if (location.type() == "cuda") {
+        return Status::NotImplemented(
+            "CUDA supported not enabled in this package " LOC_MARK);
+    }
+    int shm_fd = -1;
+    // Consumer path must never create: a missing object means the peer
+    // has not published (or has already unlinked) the shared memory.
+    // Creating here would yield a 0-byte file and SIGBUS on access.
+    if (cxl_mount_path_.empty())
+        shm_fd = shm_open(buffer.shm_path.c_str(), O_RDWR, 0644);
+    else {
+        auto full_path = joinPath(cxl_mount_path_, buffer.shm_path);
+        shm_fd = open(full_path.c_str(), O_RDWR, 0644);
+    }
+    if (shm_fd < 0) {
+        return Status::InternalError(
+            std::string("Failed to open shared memory file ") +
+            buffer.shm_path + LOC_MARK);
+    }
+    // mmap can succeed even when the backing object is shorter than
+    // buffer.length; accessing past EOF then SIGBUS. Reject early.
+    struct stat st;
+    if (fstat(shm_fd, &st) != 0) {
+        close(shm_fd);
+        return Status::InternalError(
+            std::string("Failed to fstat shared memory file ") +
+            buffer.shm_path + LOC_MARK);
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < buffer.length) {
+        close(shm_fd);
+        return Status::InternalError(
+            std::string("Shared memory file shorter than registered "
+                        "buffer length: ") +
+            buffer.shm_path + LOC_MARK);
+    }
+    void *shm_addr = mmap(nullptr, buffer.length, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, shm_fd, 0);
+    close(shm_fd);
+    if (shm_addr == MAP_FAILED)
+        return Status::InternalError("Failed to map shared memory " LOC_MARK);
+    mapping = std::shared_ptr<void>(
+        shm_addr,
+        [length = buffer.length](void *addr) { munmap(addr, length); });
+    LOG(INFO) << "Original shared memory: " << (void *)buffer.addr << "--"
+              << (void *)(buffer.addr + buffer.length);
+    LOG(INFO) << "Remapped shared memory: " << shm_addr << "--"
+              << (void *)((uintptr_t)shm_addr + buffer.length);
+    return Status::OK();
+}
+
+Status ShmTransport::relocateSharedMemoryAddress(
+    uint64_t &dest_addr, uint64_t length, uint64_t target_id,
+    std::shared_ptr<void> &mapping) {
+    std::shared_ptr<ControlService> metadata;
     {
         RWSpinlock::ReadGuard guard(relocate_lock_);
-        auto target = relocate_map_.find(target_id);
-        if (target != relocate_map_.end() &&
-            tryResolve(target->second, dest_addr, length))
-            return Status::OK();
+        metadata = metadata_;
     }
-
-    RWSpinlock::WriteGuard guard(relocate_lock_);
-    if (!metadata_) {
+    if (!metadata) {
         return Status::InvalidArgument(
             "SHM transport is not installed" LOC_MARK);
     }
-    // Another thread may have published this mapping while the writer lock was
-    // pending. Recheck before opening and mapping the same shared-memory file.
-    auto target = relocate_map_.find(target_id);
-    if (target != relocate_map_.end() &&
-        tryResolve(target->second, dest_addr, length))
-        return Status::OK();
 
     BufferDesc *buffer;
     // Owning reference: `buffer` is used after the lambda returns.
     SegmentDescRef pin;
-    auto &segment_manager = metadata_->segmentManager();
-    // Do not munmap relocate_map_ entries on NeedsRefreshCache: memcpy runs
-    // after this lock is released, and there is no transfer-level refcount /
-    // quiesce that proves no reader still holds a resolved address. POSIX
-    // shm_unlink already keeps the object alive for existing mappings; keep
-    // those mappings until uninstall().
-    CHECK_STATUS(segment_manager.withCachedSegment(
+    CHECK_STATUS(metadata->segmentManager().withCachedSegment(
         target_id, pin, [&](SegmentDesc *segment) {
             buffer = segment->findBuffer(dest_addr, length);
             if (!buffer || buffer->shm_path.empty())
@@ -409,80 +439,28 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
             return Status::OK();
         }));
 
-    void *shm_addr = nullptr;
-    bool mapping_found = false;
-    if (target != relocate_map_.end()) {
-        auto mapping = target->second.find(buffer->addr);
-        if (mapping != target->second.end() &&
-            mapping->second.length >= buffer->length) {
-            shm_addr = mapping->second.shm_addr;
-            mapping_found = true;
+    {
+        RWSpinlock::ReadGuard guard(relocate_lock_);
+        mapping = findReusableMapping(target_id, *buffer);
+    }
+    if (!mapping) {
+        RWSpinlock::WriteGuard guard(relocate_lock_);
+        if (!metadata_) {
+            return Status::InvalidArgument(
+                "SHM transport is not installed" LOC_MARK);
+        }
+        // Another thread may have published this mapping while the writer lock
+        // was pending. Recheck before mapping the same shared-memory file.
+        mapping = findReusableMapping(target_id, *buffer);
+        if (!mapping) {
+            CHECK_STATUS(mapSharedMemory(*buffer, mapping));
+            relocate_map_[target_id][buffer->addr] =
+                OpenedShmEntry{mapping, buffer->length, buffer->shm_path};
         }
     }
 
-    if (!mapping_found) {
-        LocationParser location(buffer->location);
-        if (location.type() == "cuda") {
-            return Status::NotImplemented(
-                "CUDA supported not enabled in this package " LOC_MARK);
-        } else {
-            int shm_fd = -1;
-            // Consumer path must never create: a missing object means the peer
-            // has not published (or has already unlinked) the shared memory.
-            // Creating here would yield a 0-byte file and SIGBUS on access.
-            if (cxl_mount_path_.empty())
-                shm_fd = shm_open(buffer->shm_path.c_str(), O_RDWR, 0644);
-            else {
-                auto full_path = joinPath(cxl_mount_path_, buffer->shm_path);
-                shm_fd = open(full_path.c_str(), O_RDWR, 0644);
-            }
-            if (shm_fd < 0) {
-                return Status::InternalError(
-                    std::string("Failed to open shared memory file ") +
-                    buffer->shm_path + LOC_MARK);
-            }
-            // mmap can succeed even when the backing object is shorter than
-            // buffer->length; accessing past EOF then SIGBUS. Reject early.
-            struct stat st;
-            if (fstat(shm_fd, &st) != 0) {
-                close(shm_fd);
-                return Status::InternalError(
-                    std::string("Failed to fstat shared memory file ") +
-                    buffer->shm_path + LOC_MARK);
-            }
-            if (st.st_size < 0 ||
-                static_cast<uint64_t>(st.st_size) < buffer->length) {
-                close(shm_fd);
-                return Status::InternalError(
-                    std::string("Shared memory file shorter than registered "
-                                "buffer length: ") +
-                    buffer->shm_path + LOC_MARK);
-            }
-            shm_addr = mmap(nullptr, buffer->length, PROT_READ | PROT_WRITE,
-                            MAP_SHARED, shm_fd, 0);
-            if (shm_addr == MAP_FAILED) {
-                close(shm_fd);
-                return Status::InternalError(
-                    "Failed to map shared memory " LOC_MARK);
-            }
-            close(shm_fd);
-            LOG(INFO) << "Original shared memory: " << (void *)buffer->addr
-                      << "--" << (void *)(buffer->addr + buffer->length);
-            LOG(INFO) << "Remapped shared memory: " << (void *)shm_addr << "--"
-                      << (void *)((uintptr_t)shm_addr + buffer->length);
-            OpenedShmEntry shm_entry;
-            shm_entry.shm_addr = shm_addr;
-            shm_entry.length = buffer->length;
-            auto [cached, inserted] =
-                relocate_map_[target_id].try_emplace(buffer->addr, shm_entry);
-            if (!inserted) {
-                outgrown_mappings_.push_back(cached->second);
-                cached->second = shm_entry;
-            }
-        }
-    }
-
-    dest_addr = dest_addr - buffer->addr + reinterpret_cast<uint64_t>(shm_addr);
+    dest_addr =
+        dest_addr - buffer->addr + reinterpret_cast<uint64_t>(mapping.get());
     return Status::OK();
 }
 

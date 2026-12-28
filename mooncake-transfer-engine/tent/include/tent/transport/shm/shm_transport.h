@@ -97,7 +97,14 @@ class ShmTransport : public Transport {
                           std::string &path);
 
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id);
+                                       uint64_t target_id,
+                                       std::shared_ptr<void> &mapping);
+
+    std::shared_ptr<void> findReusableMapping(SegmentID target_id,
+                                              const BufferDesc &buffer);
+
+    Status mapSharedMemory(const BufferDesc &buffer,
+                           std::shared_ptr<void> &mapping);
 
    private:
     bool installed_;
@@ -106,19 +113,16 @@ class ShmTransport : public Transport {
     std::shared_ptr<ControlService> metadata_;
 
     struct OpenedShmEntry {
-        void *shm_addr;
+        std::shared_ptr<void> mapping;
         uint64_t length;
+        std::string shm_path;
     };
 
     using RelocateMap = std::unordered_map<uint64_t, OpenedShmEntry>;
     using HashMap = std::unordered_map<SegmentID, RelocateMap>;
 
-    static bool tryResolve(const RelocateMap &relocate_map, uint64_t &dest_addr,
-                           uint64_t length);
-
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;
-    std::vector<OpenedShmEntry> outgrown_mappings_;
     std::shared_ptr<Config> conf_;
 
     std::string machine_id_;

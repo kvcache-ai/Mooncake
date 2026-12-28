@@ -42,8 +42,15 @@ class ShmTransportTestPeer {
    public:
     static Status relocate(ShmTransport& transport, uint64_t& address,
                            uint64_t length, SegmentID target_id) {
-        return transport.relocateSharedMemoryAddress(address, length,
-                                                     target_id);
+        std::shared_ptr<void> mapping;
+        return relocate(transport, address, length, target_id, mapping);
+    }
+
+    static Status relocate(ShmTransport& transport, uint64_t& address,
+                           uint64_t length, SegmentID target_id,
+                           std::shared_ptr<void>& mapping) {
+        return transport.relocateSharedMemoryAddress(address, length, target_id,
+                                                     mapping);
     }
 
     static size_t mappingCount(ShmTransport& transport, SegmentID target_id) {
@@ -316,7 +323,7 @@ TEST(ShmTransportTest, CreateSharedMemoryDoesNotTruncateExisting) {
 
 // NeedsRefreshCache must not munmap cached mappings: memcpy may still be
 // in flight on a previously resolved address after the relocate lock is
-// released (no transfer-level refcount/quiesce yet).
+// released.
 TEST(ShmTransportTest, NeedsRefreshCacheKeepsExistingMappings) {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     constexpr uint64_t kRemoteAddress = 0x30000000;
@@ -527,8 +534,10 @@ TEST_F(ShmAllocationTest, PeerRemapsPrefixThatGrows) {
                                            page_size_)
                     .ok());
     uint64_t prefix_address = base;
+    std::shared_ptr<void> mapping_in_use;
     ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, prefix_address,
-                                               page_size_, LOCAL_SEGMENT_ID)
+                                               page_size_, LOCAL_SEGMENT_ID,
+                                               mapping_in_use)
                     .ok());
 
     ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, options_.shm_path, base,
@@ -550,8 +559,37 @@ TEST_F(ShmAllocationTest, PeerRemapsPrefixThatGrows) {
     prefix_mapping[0] = 0xCD;
     EXPECT_EQ(bytes_[0], 0xCD);
 
-    ASSERT_TRUE(transport_.uninstall().ok());
+    mapping_in_use.reset();
     EXPECT_EQ(mincore(prefix_mapping, page_size_, &residency), -1);
+}
+
+TEST_F(ShmAllocationTest, PeerRemapsAddressReusedByAnotherAllocation) {
+    MemoryOptions reused_options;
+    reused_options.location = "cpu:0";
+    void* reused = nullptr;
+    ASSERT_TRUE(
+        transport_.allocateLocalMemory(&reused, 2 * page_size_, reused_options)
+            .ok());
+    auto* reused_bytes = static_cast<unsigned char*>(reused);
+    const auto address = reinterpret_cast<uint64_t>(base_);
+
+    for (const auto& [path, bytes] :
+         {std::pair{options_.shm_path, bytes_},
+          std::pair{reused_options.shm_path, reused_bytes}}) {
+        ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, path, address,
+                                               2 * page_size_)
+                        .ok());
+        uint64_t relocated = address;
+        ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, relocated,
+                                                   page_size_, LOCAL_SEGMENT_ID)
+                        .ok());
+        std::memset(reinterpret_cast<void*>(relocated), 0xAB, 16);
+        EXPECT_EQ(bytes[0], 0xAB);
+        bytes[0] = 0;
+    }
+    EXPECT_EQ(bytes_[0], 0);
+
+    ASSERT_TRUE(transport_.freeLocalMemory(reused, 2 * page_size_).ok());
 }
 
 TEST_F(ShmAllocationTest, AcceptsSharedMemoryCreatedOutsideTheTransport) {
