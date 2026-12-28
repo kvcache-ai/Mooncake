@@ -2,11 +2,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mooncake_store_client::{migration_task_owner, MigrationControlClient};
+use mooncake_store_client::migration_task_owner;
 use mooncake_store_core::{ClientStableId, MetadataBackend, StoreError, DEFAULT_TENANT};
 
 use super::{
-    AdminResult, RouteMigrationMode, RouteMigrationTaskListResponse,
+    AdminResult, ControlPlaneAdminRpc, RouteMigrationMode, RouteMigrationTaskListResponse,
     RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
 };
 
@@ -22,6 +22,7 @@ pub(super) trait MigrationGateway: Send + Sync {
 
 pub(super) struct StoreGateway {
     pub(super) metadata: Arc<dyn MetadataBackend>,
+    pub(super) rpc: Arc<ControlPlaneAdminRpc>,
 }
 
 impl StoreGateway {
@@ -51,7 +52,7 @@ impl MigrationGateway for StoreGateway {
                 super::resolve_live_lease_from_backend(backend.as_ref(), &request.task_executor)?
             }
         };
-        let reply = MigrationControlClient::new()?.submit_route_migration(
+        let reply = self.rpc.client()?.submit_route_migration(
             &coordinator,
             request.into_rpc(backend.route_namespace(), mode),
         )?;
@@ -75,7 +76,9 @@ impl MigrationGateway for StoreGateway {
         let lease = backend.get_client_lease(&owner)?.ok_or_else(|| {
             StoreError::NotFound(format!("migration coordinator {owner} is no longer live"))
         })?;
-        let response: RouteMigrationTaskStatusResponse = MigrationControlClient::new()?
+        let response: RouteMigrationTaskStatusResponse = self
+            .rpc
+            .client()?
             .get_route_migration(&lease, task_id)?
             .try_into()?;
         if response.tenant != tenant || response.namespace != backend.route_namespace() {
@@ -126,9 +129,8 @@ impl MigrationGateway for StoreGateway {
             }
         }
         let mut tasks = Vec::new();
-        let rpc = MigrationControlClient::new()?;
         for ((namespace, _), lease) in nodes {
-            for item in rpc.list_route_migrations(&lease)? {
+            for item in self.rpc.client()?.list_route_migrations(&lease)? {
                 let task: RouteMigrationTaskStatusResponse = item.try_into()?;
                 if task.namespace == namespace && tenant.is_none_or(|t| t == task.tenant) {
                     tasks.push(task);

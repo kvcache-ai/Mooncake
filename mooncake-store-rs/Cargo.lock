@@ -1448,6 +1448,7 @@ dependencies = [
  "mooncake-store-client",
  "mooncake-store-core",
  "mooncake-store-rs-metadata",
+ "once_cell",
  "parking_lot",
  "redis",
  "serde",

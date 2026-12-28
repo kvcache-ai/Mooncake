@@ -27,6 +27,7 @@ use mooncake_store_rs_metadata::{
     build_store_backends, ClientLeaseLiveness, EtcdMetadataBackend, EtcdMetadataConfig,
     MetadataKeyspace, RedisMetadataBackend, RedisMetadataCleanupReport, RedisMetadataConfig,
 };
+use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use tracing::{info, warn};
 use url::Url;
@@ -130,7 +131,16 @@ pub(crate) trait AdminPeerRpc: Send + Sync {
     ) -> AdminResult<control_plane_pb::ProbeColdTierDeviceReply>;
 }
 
-struct ControlPlaneAdminRpc;
+#[derive(Default)]
+struct ControlPlaneAdminRpc {
+    client: OnceCell<MigrationControlClient>,
+}
+
+impl ControlPlaneAdminRpc {
+    fn client(&self) -> AdminResult<&MigrationControlClient> {
+        self.client.get_or_try_init(MigrationControlClient::new)
+    }
+}
 
 impl AdminPeerRpc for ControlPlaneAdminRpc {
     #[cfg(test)]
@@ -139,7 +149,7 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         lease: &ClientLease,
         request: control_plane_pb::SubmitMigrationTaskRequest,
     ) -> AdminResult<String> {
-        MigrationControlClient::new()?.submit_migration_task(lease, request)
+        self.client()?.submit_migration_task(lease, request)
     }
 
     #[cfg(test)]
@@ -148,8 +158,9 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         lease: &ClientLease,
         request: control_plane_pb::GetMigrationExecutionStatusRequest,
     ) -> AdminResult<MigrationExecutionProbe> {
-        let reply =
-            MigrationControlClient::new()?.get_migration_execution_status_detail(lease, request)?;
+        let reply = self
+            .client()?
+            .get_migration_execution_status_detail(lease, request)?;
         let state =
             control_plane_pb::MigrationExecutionState::try_from(reply.state).map_err(|_| {
                 StoreError::Transport(format!(
@@ -172,11 +183,11 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         authority: &ClientStableId,
         key: &ObjectKey,
     ) -> AdminResult<Option<ObjectRoute>> {
-        MigrationControlClient::new()?.get_route(lease, namespace, authority, key)
+        self.client()?.get_route(lease, namespace, authority, key)
     }
 
     fn trigger_cold_tier_offload(&self, lease: &ClientLease, max_tasks: u64) -> AdminResult<u64> {
-        MigrationControlClient::new()?.trigger_cold_tier_offload(lease, max_tasks)
+        self.client()?.trigger_cold_tier_offload(lease, max_tasks)
     }
 
     fn manual_cold_tier_gc(
@@ -185,7 +196,8 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         device_id: &str,
         max_backings: u64,
     ) -> AdminResult<u64> {
-        MigrationControlClient::new()?.manual_cold_tier_gc(lease, device_id, max_backings)
+        self.client()?
+            .manual_cold_tier_gc(lease, device_id, max_backings)
     }
 
     fn manual_cold_tier_free(
@@ -194,7 +206,8 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         device_id: &str,
         max_victims: u64,
     ) -> AdminResult<control_plane_pb::ManualColdTierFreeReply> {
-        MigrationControlClient::new()?.manual_cold_tier_free(lease, device_id, max_victims)
+        self.client()?
+            .manual_cold_tier_free(lease, device_id, max_victims)
     }
 
     fn probe_cold_tier_device(
@@ -202,7 +215,7 @@ impl AdminPeerRpc for ControlPlaneAdminRpc {
         lease: &ClientLease,
         device_id: &str,
     ) -> AdminResult<control_plane_pb::ProbeColdTierDeviceReply> {
-        MigrationControlClient::new()?.probe_cold_tier_device(lease, device_id)
+        self.client()?.probe_cold_tier_device(lease, device_id)
     }
 }
 
@@ -596,16 +609,12 @@ impl AdminService {
         keyspace: MetadataKeyspace,
     ) -> Self {
         let backend = backend.into();
+        let rpc = Arc::new(ControlPlaneAdminRpc::default());
         let migrations = Arc::new(StoreGateway {
             metadata: backend.metadata.clone(),
+            rpc: rpc.clone(),
         });
-        Self::with_services(
-            backend,
-            metadata_url,
-            keyspace,
-            migrations,
-            Arc::new(ControlPlaneAdminRpc),
-        )
+        Self::with_services(backend, metadata_url, keyspace, migrations, rpc)
     }
 
     #[cfg(test)]
@@ -2470,6 +2479,45 @@ mod tests {
                 .count,
             0
         );
+    }
+
+    #[test]
+    fn migration_gateway_reuses_control_plane_client() {
+        let backend = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+        let request = sample_move_request();
+        let _coordinator = mooncake_store_client::StoreClientBuilder::new(
+            backend.clone(),
+            request.authority.clone(),
+        )
+        .tenant(request.tenant.clone())
+        .state(ClientLifecycleState::Active)
+        .build(now_ms() + 60_000)
+        .unwrap();
+        let gateway = StoreGateway {
+            metadata: backend,
+            rpc: Arc::new(ControlPlaneAdminRpc::default()),
+        };
+
+        let empty = gateway.list(Some("tenant-empty")).unwrap();
+        assert_eq!(empty.count, 0);
+        assert!(gateway.rpc.client.get().is_none());
+
+        let submitted = gateway
+            .submit(RouteMigrationMode::Move, request.clone())
+            .unwrap();
+        let cached = gateway
+            .rpc
+            .client
+            .get()
+            .expect("submit initializes the client");
+
+        let fetched = gateway.get(&submitted.task_id).unwrap();
+        assert_eq!(fetched.task_id, submitted.task_id);
+
+        let listed = gateway.list(Some(&request.tenant)).unwrap();
+        assert_eq!(listed.count, 1);
+        assert_eq!(listed.tasks[0].task_id, submitted.task_id);
+        assert!(std::ptr::eq(cached, gateway.rpc.client().unwrap()));
     }
 
     fn sample_move_request() -> RouteMigrationTaskSubmitRequest {

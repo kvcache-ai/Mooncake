@@ -230,6 +230,11 @@ this crate provides the Store-RS native module consumed by that facade.
 This crate owns the admin HTTP/service layer and the fixed-backend
 `mooncake-store-rs-admin` operator command.
 
+Each `AdminService` creates its RPC client on the first request that needs a
+Store node. Migration and cold-tier operations share the client's Tokio runtime
+and gRPC channels. If initialization fails, the next request can retry.
+The migration gateway resolves the tenant and live node lease for each request.
+
 ### `mooncake-store-rs-cli`
 
 This crate provides the fixed-backend `mooncake-store-rs-client` command and
