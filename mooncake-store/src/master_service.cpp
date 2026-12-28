@@ -1169,9 +1169,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     kv_track_tenant_epochs_ = kv_events_enabled_;
 
     if (ErrorCode err = ha_journal_.Initialize(); err != ErrorCode::OK) {
-        throw std::runtime_error(
-            fmt::format("failed to create HA batch-record OpLog writer: {}",
-                        toString(err)));
+        throw HaJournalInitError(err);
     }
 
     replica_cleanup_timer_ = replica_cleanup_scheduler_.CreateTimer([this]() {

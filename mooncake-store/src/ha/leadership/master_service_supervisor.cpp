@@ -737,9 +737,21 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Keep the gate alive until after the service is destroyed because the
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
-        auto wrapped_master_service = std::make_shared<WrappedMasterService>(
-            wrapped_config, config.http_metadata_server,
-            config.http_metadata_remote_url);
+        std::shared_ptr<WrappedMasterService> wrapped_master_service;
+        try {
+            wrapped_master_service = std::make_shared<WrappedMasterService>(
+                wrapped_config, config.http_metadata_server,
+                config.http_metadata_remote_url);
+        } catch (const HaJournalInitError& error) {
+            return_to_standby(leadership_session->view);
+            if (HandleLeadershipPhaseError("OpLog initialization failure",
+                                           "construct master service",
+                                           release_term("service_construction"),
+                                           error.code(), spec.type)) {
+                return -1;
+            }
+            continue;
+        }
         // Ephemeral per-term sibling RPC services; declared before worker_pool
         // so queued handlers drain before sibling_services is destroyed.
         SiblingRpcServices sibling_services;
