@@ -1,13 +1,11 @@
 # Route Migration Guide
 
-Last updated: 2026-04-23
-
 This guide is for operators and control-plane callers that need to submit
-explicit key-level route migration tasks in `mooncake-store-rs`.
+key-level migrations and asynchronous cold-device drains in `mooncake-store-rs`.
 
 ## 1. Capability Summary
 
-The current implementation exposes two explicit route-migration task types.
+The coordinator supports two object operations and one device operation.
 
 - `copy`
   - requires an explicit `source_segment`
@@ -20,7 +18,11 @@ The current implementation exposes two explicit route-migration task types.
   - removes the source replica from the authoritative route after the target
     replica is committed
 
-Shared constraints:
+- `drain`
+  - runs on the device owner and consumes one task slot for the entire device
+  - pauses on backpressure and verifies remaining references before completion
+
+Object operation constraints
 
 - the migration granularity is `tenant/domain/object_set/key`
 - the object route determines which replicas are visible
@@ -52,6 +54,7 @@ Current commands:
 - `mooncake-store-rs-admin ... migrate move`
 - `mooncake-store-rs-admin ... migrate task list`
 - `mooncake-store-rs-admin ... migrate task get`
+- `mooncake-store-rs-admin ... migrate task cancel` (device drains)
 
 Implementation entry point:
 
@@ -85,6 +88,31 @@ Key constraints:
 Restarting Admin leaves accepted tasks running. Restarting the coordinator
 loses its in-memory queue. Check the route before submitting again if a reply
 is lost. See [queue settings](configuration.md#store-migration-queue).
+
+### Draining a cold device
+
+Submit the request once. Keep the task ID from the HTTP 202 response.
+
+```bash
+curl -X POST 'http://127.0.0.1:18080/v1/cold-tier/devices/ssd-0/drain?tenant=tenant-a' \
+  -H 'Content-Type: application/json' \
+  -d '{"migration_target_segments":["segment-b"],"migration_task_executor":"store-b"}'
+```
+
+The owner stops scheduling new offloads to the device. It reads bounded
+index pages, moves cold-only objects and reclaims redundant backings. The
+coordinator checks the device again before reporting success. If a task
+fails, inspect `last_error` and outstanding references before resubmitting.
+A device that is only a secondary backing requires the primary owner to
+resolve that reference first. A missing device index fails the task. For
+persistent deployments, ensure all writers maintain the device index before
+draining. Existing devices need a complete index before they can be drained.
+
+For large deployments, query by ID or specify a tenant. Use `migrate task
+list --tenant tenant-a --limit 64`, then pass the returned token as
+`--cursor "$NEXT_CURSOR"` with the same tenant. Use `migrate task cancel
+--task-id "$TASK_ID"` to request cancellation. See the
+{ref}`device drain API <store-rs-device-drain>`.
 
 ## 4. What `task_executor` Means
 

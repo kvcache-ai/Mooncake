@@ -114,6 +114,17 @@ pub trait MetadataBackend: Send + Sync {
         ))
     }
 
+    /// Read one index page. An empty page may still have a continuation.
+    fn list_live_clients_page(
+        &self,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        Err(crate::StoreError::Unsupported(
+            "list_live_clients_page is not available".into(),
+        ))
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()>;
 
     fn unpublish_segment(&self, owner: &ClientRuntimeId, segment: &SegmentName) -> Result<()>;
@@ -226,6 +237,17 @@ pub trait MetadataBackend: Send + Sync {
     fn list_tenants(&self) -> Result<Vec<String>> {
         Err(StoreError::Unsupported(
             "metadata backend does not support list_tenants".to_string(),
+        ))
+    }
+
+    /// Read one index page. An empty page may still have a continuation.
+    fn list_tenants_page(
+        &self,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        Err(crate::StoreError::Unsupported(
+            "list_tenants_page is not available".into(),
         ))
     }
 

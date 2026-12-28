@@ -29,9 +29,9 @@ use crate::mesh::registry::{
     authority_get_allocation_route_reference_keys, authority_get_allocation_route_references,
     authority_get_delete_marker, authority_get_delete_markers, authority_get_presence_many,
     authority_get_records, authority_is_local, authority_list_reuse_candidates,
-    authority_list_routes, authority_list_routes_by_replica_owner_page,
-    authority_list_routes_in_scope, local_authority_service, register_local_authority,
-    unregister_local_authority,
+    authority_list_routes, authority_list_routes_by_cold_backing_page,
+    authority_list_routes_by_replica_owner_page, authority_list_routes_in_scope,
+    local_authority_service, register_local_authority, unregister_local_authority,
 };
 use crate::mesh::selection::{
     authority_candidates, merge_authority_candidates, owner_scan_authority_candidates,
@@ -41,7 +41,7 @@ use crate::mesh::selection::{
 use crate::metrics::record_cas_outcome;
 use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
-    RouteMembershipProvider,
+    RouteColdBackingPageQuery, RouteMembershipProvider,
 };
 use crate::util::{route_read_source, sampled_per_key_debug_log};
 use crate::DEFAULT_ROUTE_OWNER_PAGE_SIZE;
@@ -1867,6 +1867,92 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 StoreError::Unsupported("cold backing queries require a route store".into())
             })?
             .list_cold_routes(filter)
+    }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        observer: &ClientLease,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        let mut authorities = self.owner_scan_authority_candidates(observer)?;
+        authorities.sort_by(|left, right| left.runtime.cmp(&right.runtime));
+        let (index, inner_cursor) = match cursor {
+            None => (0, None),
+            Some(value) => {
+                let (owner, inner) = value
+                    .split_once('\0')
+                    .ok_or_else(|| StoreError::InvalidState("invalid drain cursor".into()))?;
+                let index = authorities
+                    .iter()
+                    .position(|lease| lease.runtime.to_string() == owner)
+                    .ok_or_else(|| {
+                        StoreError::StaleEpoch("route authority changed during drain".into())
+                    })?;
+                (index, (!inner.is_empty()).then_some(inner))
+            }
+        };
+        let authority = authorities
+            .get(index)
+            .ok_or_else(|| StoreError::NotFound("no live route authority for drain".into()))?;
+        let page = if self.authority_is_local(authority) {
+            if let Some(service) = self.local_authority_service(&authority.runtime.stable_id) {
+                service.list_routes_by_cold_backing_page(
+                    &self.namespace,
+                    &authority.runtime.stable_id,
+                    device_id,
+                    inner_cursor,
+                    limit,
+                )?
+            } else {
+                authority_list_routes_by_cold_backing_page(
+                    &self.namespace,
+                    &authority.runtime.stable_id,
+                    device_id,
+                    inner_cursor,
+                    limit,
+                )?
+            }
+        } else {
+            self.authority_client.list_routes_by_cold_backing_page(
+                authority,
+                &self.namespace,
+                &authority.runtime.stable_id,
+                &RouteColdBackingPageQuery {
+                    cold_tier_id: device_id.to_owned(),
+                    cursor: inner_cursor.map(ToOwned::to_owned),
+                    limit,
+                },
+            )?
+        };
+        let next = page
+            .next_cursor
+            .map(|inner| format!("{}\0{}", authority.runtime, inner))
+            .or_else(|| {
+                authorities
+                    .get(index + 1)
+                    .map(|next| format!("{}\0", next.runtime))
+            });
+        // A mirror may still index a backing removed by the primary. Always
+        // resolve the live version before handing a key to the drain worker.
+        let keys: Vec<_> = page.routes.into_iter().map(|route| route.key).collect();
+        let live = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.get_object_routes(observer, &keys)?
+        };
+        let routes = live
+            .into_iter()
+            .flatten()
+            .filter(|route| {
+                route
+                    .cold_backing
+                    .as_ref()
+                    .is_some_and(|backing| backing.contains_cold_tier_id(device_id))
+            })
+            .collect();
+        Ok((routes, next))
     }
 
     fn metadata(&self) -> &dyn MetadataBackend {

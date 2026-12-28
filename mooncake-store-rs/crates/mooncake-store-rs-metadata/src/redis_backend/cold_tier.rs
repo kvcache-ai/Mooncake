@@ -51,6 +51,7 @@ impl RedisMetadataBackend {
             connection
                 .sadd::<_, _, ()>(self.keyspace.cold_tier_device_index(), key)
                 .map_err(|error| metadata_error("redis sadd cold tier device index", error))?;
+            self.mark_cold_device_replica_index_current(&device.device_id)?;
             return Ok(ColdTierPutDeviceResult::Created(device.clone()));
         }
         let payload: String = connection

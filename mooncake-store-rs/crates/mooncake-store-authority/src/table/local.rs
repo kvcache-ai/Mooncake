@@ -121,6 +121,7 @@ pub(crate) struct LocalRouteTable {
     routes: HashMap<Arc<str>, StoredRoute>,
     intern: Interner,
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
+    cold_index: HashMap<String, BTreeSet<Arc<str>>>,
     allocation_start_index: HashMap<AllocKey, AllocSlot>,
     owner_epochs: HashMap<OwnerKey, u64>,
     // Snapshot tokens are taken from this clock. Dropping an owner that no
@@ -302,6 +303,46 @@ impl RouteTable for LocalRouteTable {
             routes,
             next_cursor: None,
             snapshot_epoch: Some(snapshot_epoch),
+        })
+    }
+
+    fn list_by_cold_backing_page(
+        &self,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        let Some(keys) = self.cold_index.get(cold_tier_id) else {
+            return Ok(RouteOwnerPage {
+                routes: Vec::new(),
+                next_cursor: None,
+                snapshot_epoch: None,
+            });
+        };
+        let limit = if limit == 0 {
+            RouteOwnerPage::DEFAULT_PAGE_SIZE
+        } else {
+            limit.clamp(1, RouteOwnerPage::DEFAULT_PAGE_SIZE)
+        };
+        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut routes = Vec::with_capacity(limit);
+        for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+            let Some(route) = self.routes.get(key.as_ref()) else {
+                continue;
+            };
+            routes.push(self.materialize(key, route));
+            if routes.len() == limit {
+                return Ok(RouteOwnerPage {
+                    next_cursor: routes.last().map(|route| route.key.0.clone()),
+                    routes,
+                    snapshot_epoch: None,
+                });
+            }
+        }
+        Ok(RouteOwnerPage {
+            routes,
+            next_cursor: None,
+            snapshot_epoch: None,
         })
     }
 
@@ -804,6 +845,12 @@ impl LocalRouteTable {
                 .or_default()
                 .insert(key.clone());
         }
+        for device_id in route.cold_devices() {
+            self.cold_index
+                .entry(device_id.to_owned())
+                .or_default()
+                .insert(key.clone());
+        }
         if let Some(fingerprint) = route.reuse_fingerprint() {
             insert_unique_slot(&mut self.reuse_index, fingerprint, key);
         }
@@ -826,6 +873,14 @@ impl LocalRouteTable {
         }
         if let Some(scope) = scope {
             remove_index_key(&mut self.scope_index, &scope, key);
+        }
+        for device_id in route.cold_devices() {
+            if let Some(keys) = self.cold_index.get_mut(device_id) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.cold_index.remove(device_id);
+                }
+            }
         }
         if let Some(fingerprint) = fingerprint {
             remove_unique_slot(&mut self.reuse_index, &fingerprint, key);
@@ -1089,6 +1144,34 @@ mod tests {
             }],
         });
         route
+    }
+
+    #[test]
+    fn cold_device_pages_follow_replacement_and_removal() {
+        let mut table = LocalRouteTable::with_suspect_budget(1 << 20);
+        let a = ObjectKey::new("device-a");
+        let b = ObjectKey::new("device-b");
+        for key in [&a, &b] {
+            let mut route = cold_route(key);
+            route.replicas.clear();
+            table.replace(key, Some(&route));
+        }
+        let first = table.list_by_cold_backing_page("disk", None, 1).unwrap();
+        assert_eq!(first.routes[0].key, a);
+        table.replace(&a, None);
+        let second = table
+            .list_by_cold_backing_page("disk", first.next_cursor.as_deref(), 1)
+            .unwrap();
+        assert_eq!(second.routes[0].key, b);
+        assert_eq!(
+            table
+                .list_by_cold_backing_page("replica-disk", None, 10)
+                .unwrap()
+                .routes,
+            second.routes
+        );
+        table.replace(&b, Some(&test_route(&b, 2)));
+        assert!(table.cold_index.is_empty());
     }
 
     #[test]

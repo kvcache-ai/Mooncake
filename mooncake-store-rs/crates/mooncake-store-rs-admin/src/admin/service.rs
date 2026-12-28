@@ -45,11 +45,11 @@ use super::models::{
     DeleteTenantPolicyResponse, GetColdTierObjectResponse, GetTenantObjectAccountingResponse,
     GetTenantPolicyResponse, GetTenantQuotaStateResponse, ListColdTierDevicesResponse,
     ListColdTierOffloadTasksResponse, ListTenantQuotaReservationsResponse, PolicyPatchInput,
-    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskStatusResponse,
-    RouteMigrationTaskSubmitRequest, RoutePolicyResponse, TenantQuotaAbortResponse,
-    TenantQuotaReconcileAction, TenantQuotaReconcileReport, TracingAction, TracingClusterResponse,
-    TracingNodeResponse, TracingUpdateRequest, TriggerColdTierOffloadRequest,
-    TriggerColdTierOffloadResponse,
+    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskPage,
+    RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest, RoutePolicyResponse,
+    TenantQuotaAbortResponse, TenantQuotaReconcileAction, TenantQuotaReconcileReport,
+    TracingAction, TracingClusterResponse, TracingNodeResponse, TracingUpdateRequest,
+    TriggerColdTierOffloadRequest, TriggerColdTierOffloadResponse,
 };
 
 pub type AdminResult<T> = mooncake_store_core::Result<T>;
@@ -774,6 +774,13 @@ impl AdminService {
         self.migrations.get(task_id)
     }
 
+    pub fn cancel_device_drain(
+        &self,
+        task_id: &str,
+    ) -> AdminResult<RouteMigrationTaskStatusResponse> {
+        self.migrations.cancel(task_id)
+    }
+
     pub fn list_route_migration_tasks(&self) -> AdminResult<RouteMigrationTaskListResponse> {
         self.migrations.list(None)
     }
@@ -783,6 +790,15 @@ impl AdminService {
         tenant: &str,
     ) -> AdminResult<RouteMigrationTaskListResponse> {
         self.migrations.list(Some(tenant))
+    }
+
+    pub fn list_route_migration_tasks_page(
+        &self,
+        tenant: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> AdminResult<RouteMigrationTaskPage> {
+        self.migrations.list_page(tenant, cursor, limit)
     }
 
     pub fn list_debug_routes(&self, tenant: Option<&str>) -> AdminResult<DebugRouteListResponse> {
@@ -2431,8 +2447,9 @@ mod tests {
             }
             assert!(
                 now_ms().saturating_sub(started) < 5_000,
-                "task {task_id} should reach {expected:?}, current={:?}",
-                response.state
+                "task {task_id} should reach {expected:?}, current={:?}, error={}",
+                response.state,
+                response.last_error
             );
             sleep(Duration::from_millis(10));
         }
@@ -2581,6 +2598,7 @@ mod tests {
         target_segments: &[&str],
     ) -> RouteMigrationTaskStatusResponse {
         RouteMigrationTaskStatusResponse {
+            drain: None,
             task_id: "route-migration-test".to_string(),
             namespace: "mooncake/routes".to_string(),
             authority: "authority-a".to_string(),

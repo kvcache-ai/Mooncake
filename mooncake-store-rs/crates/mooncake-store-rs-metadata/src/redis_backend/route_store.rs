@@ -116,6 +116,45 @@ impl RouteStore for RedisMetadataBackend {
         self.redis_list_object_routes_by_cold_backing(filter)
     }
 
+    fn list_object_routes_by_cold_backing_page(
+        &self,
+        device_id: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        if !self.cold_device_replica_index_current(device_id)? {
+            return Err(StoreError::Unsupported(
+                "cold device route index is not initialized".to_string(),
+            ));
+        }
+        let index = self.keyspace.object_cold_tier_device_index(device_id);
+        let (keys, next) = self.index_page(&index, after_key, limit)?;
+        if keys.is_empty() {
+            return Ok((Vec::new(), next));
+        }
+        let mut pipe = redis::pipe();
+        for key in &keys {
+            pipe.hget(key, "payload");
+        }
+        let values: Vec<Option<String>> =
+            self.query_readonly("page cold routes", |connection| pipe.query(connection))?;
+        let mut routes = Vec::new();
+        for payload in values.into_iter().flatten() {
+            let route: ObjectRoute = serde_json::from_str(&payload).map_err(json_error)?;
+            if route
+                .cold_backing
+                .as_ref()
+                .is_some_and(|cold| cold.contains_cold_tier_id(device_id))
+            {
+                routes.push(route);
+            }
+        }
+        Ok((routes, next))
+    }
+
     fn list_object_routes_by_nof_backing(
         &self,
         filter: &NofBackingRouteFilter,
@@ -317,7 +356,7 @@ impl RedisMetadataBackend {
         Ok(value.as_deref() == Some(COLD_DEVICE_REPLICA_INDEX_EPOCH))
     }
 
-    fn mark_cold_device_replica_index_current(&self, device_id: &str) -> Result<()> {
+    pub(super) fn mark_cold_device_replica_index_current(&self, device_id: &str) -> Result<()> {
         let key = self
             .keyspace
             .object_cold_tier_device_replica_epoch(device_id);

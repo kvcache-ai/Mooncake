@@ -174,6 +174,18 @@ impl RouteStore for ObservedBackend<dyn RouteStore> {
         self.observe("list_object_routes", || self.inner.list_object_routes())
     }
 
+    fn list_object_routes_by_cold_backing_page(
+        &self,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        self.observe("list_object_routes_by_cold_backing_page", || {
+            self.inner
+                .list_object_routes_by_cold_backing_page(device_id, cursor, limit)
+        })
+    }
+
     fn list_object_routes_by_cold_backing(
         &self,
         filter: &ColdBackingRouteFilter,
@@ -268,6 +280,16 @@ impl<B: MetadataBackend + ?Sized> MetadataBackend for ObservedBackend<B> {
 
     fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
         self.observe("list_live_clients", || self.inner.list_live_clients())
+    }
+
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        self.observe("list_live_clients_page", || {
+            self.inner.list_live_clients_page(cursor, limit)
+        })
     }
 
     fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
@@ -395,6 +417,16 @@ impl<B: MetadataBackend + ?Sized> MetadataBackend for ObservedBackend<B> {
     ) -> Result<Vec<Option<TenantPolicy>>> {
         self.observe("get_tenant_policies", || {
             self.inner.get_tenant_policies(scopes)
+        })
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        self.observe("list_tenants_page", || {
+            self.inner.list_tenants_page(cursor, limit)
         })
     }
 

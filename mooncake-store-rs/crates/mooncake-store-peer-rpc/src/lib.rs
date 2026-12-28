@@ -260,6 +260,22 @@ pub trait MigrationService: Send + Sync {
             "route migration task management is not wired yet".to_string(),
         ))
     }
+
+    fn cancel_route_migration(&self, _task_id: &str) -> Result<pb::RouteMigrationTask> {
+        Err(StoreError::Unsupported(
+            "route migration cancellation is not wired yet".to_string(),
+        ))
+    }
+
+    fn list_route_migrations_page(
+        &self,
+        _after_id: &str,
+        _limit: u32,
+    ) -> Result<(Vec<pb::RouteMigrationTask>, Option<String>)> {
+        Err(StoreError::Unsupported(
+            "route migration pagination is not wired yet".to_string(),
+        ))
+    }
 }
 
 struct UnsupportedMigrationService;
@@ -356,6 +372,24 @@ impl MigrationControlClient {
         lease: &ClientLease,
     ) -> Result<Vec<pb::RouteMigrationTask>> {
         self.inner.list_route_migrations(lease)
+    }
+
+    pub fn cancel_route_migration(
+        &self,
+        lease: &ClientLease,
+        task_id: &str,
+    ) -> Result<pb::RouteMigrationTask> {
+        self.inner.cancel_route_migration(lease, task_id)
+    }
+
+    pub fn list_route_migrations_page(
+        &self,
+        lease: &ClientLease,
+        after_id: &str,
+        limit: u32,
+    ) -> Result<(Vec<pb::RouteMigrationTask>, Option<String>)> {
+        self.inner
+            .list_route_migrations_page(lease, after_id, limit)
     }
 
     pub fn get_route(

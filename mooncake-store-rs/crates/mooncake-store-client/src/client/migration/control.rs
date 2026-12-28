@@ -21,9 +21,9 @@ const DEFAULT_REMOTE_COLD_RESTORE_RECHECK_DELAY: Duration = Duration::from_milli
 use crate::client::remote::RemoteAccess;
 use crate::control_plane::{pb, MigrationExecutionStatus, MigrationService};
 use crate::migration::{
-    MigrationDriver, MigrationExecutionProbe, MigrationQueueConfig, MigrationTaskManager,
-    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskState,
-    RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
+    DrainDevice, DrainPhase, DrainProgress, MigrationDriver, MigrationExecutionProbe,
+    MigrationQueueConfig, MigrationTaskManager, RouteMigrationMode, RouteMigrationTaskListResponse,
+    RouteMigrationTaskState, RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
 };
 
 /// A task address must survive an Admin restart and distinguish coordinator incarnations.
@@ -87,6 +87,7 @@ impl RouteMigrationTaskSubmitRequest {
             domain: self.domain.unwrap_or_default(),
             object_set: self.object_set.unwrap_or_default(),
             mode: match mode {
+                RouteMigrationMode::Drain => pb::MigrationMode::Drain as i32,
                 RouteMigrationMode::Copy => pb::MigrationMode::Copy as i32,
                 RouteMigrationMode::Move => pb::MigrationMode::Move as i32,
             },
@@ -99,6 +100,7 @@ impl RouteMigrationTaskSubmitRequest {
 
     fn from_rpc(request: pb::SubmitMigrationTaskRequest) -> Result<(RouteMigrationMode, Self)> {
         let mode = match pb::MigrationMode::try_from(request.mode) {
+            Ok(pb::MigrationMode::Drain) => RouteMigrationMode::Drain,
             Ok(pb::MigrationMode::Copy) => RouteMigrationMode::Copy,
             Ok(pb::MigrationMode::Move) => RouteMigrationMode::Move,
             _ => return Err(StoreError::InvalidState("invalid migration mode".into())),
@@ -155,6 +157,20 @@ impl From<RouteMigrationTaskStatusResponse> for pb::RouteMigrationTask {
         };
         Self {
             task_id: status.task_id,
+            drain: status.drain.map(|p| pb::DrainProgress {
+                phase: match p.phase {
+                    DrainPhase::Preparing => "preparing",
+                    DrainPhase::Scanning => "scanning",
+                    DrainPhase::Migrating => "migrating",
+                    DrainPhase::Reclaiming => "reclaiming",
+                    DrainPhase::Verifying => "verifying",
+                }
+                .into(),
+                scanned: p.scanned,
+                migrated: p.migrated,
+                reclaimed: p.reclaimed,
+                in_flight: p.in_flight,
+            }),
             request: Some(request),
             state: state as i32,
             attempts: status.attempts,
@@ -188,7 +204,31 @@ impl TryFrom<pb::RouteMigrationTask> for RouteMigrationTaskStatusResponse {
             Ok(Wire::Cancelled) => State::Cancelled,
             _ => return Err(StoreError::Transport("invalid migration task state".into())),
         };
+        let drain = match (mode, status.drain) {
+            (RouteMigrationMode::Drain, Some(p)) => Some(DrainProgress {
+                device_id: request.key.clone(),
+                phase: match p.phase.as_str() {
+                    "preparing" => DrainPhase::Preparing,
+                    "scanning" => DrainPhase::Scanning,
+                    "migrating" => DrainPhase::Migrating,
+                    "reclaiming" => DrainPhase::Reclaiming,
+                    "verifying" => DrainPhase::Verifying,
+                    _ => return Err(StoreError::Transport("invalid device drain phase".into())),
+                },
+                scanned: p.scanned,
+                migrated: p.migrated,
+                reclaimed: p.reclaimed,
+                in_flight: p.in_flight,
+            }),
+            (RouteMigrationMode::Drain, None) | (_, Some(_)) => {
+                return Err(StoreError::Transport(
+                    "inconsistent device drain status".into(),
+                ))
+            }
+            (_, None) => None,
+        };
         Ok(Self {
+            drain,
             task_id: status.task_id,
             namespace,
             mode,
@@ -215,13 +255,38 @@ impl TryFrom<pb::RouteMigrationTask> for RouteMigrationTaskStatusResponse {
 }
 
 struct NodeDriver {
+    storage: Arc<crate::client::StorageOwnerState>,
     executor: LocalMigrationAdapter,
     nodes: NodeRegistry,
     routes: RouteOperations,
     remote: RemoteAccess,
 }
 
+impl DrainDevice for NodeDriver {
+    fn begin(&self, device_id: &str) -> Result<()> {
+        self.storage.begin_device_drain(device_id)
+    }
+    fn page(
+        &self,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        self.routes.drain_routes_page(device_id, cursor, limit)
+    }
+    fn inflight(&self, device_id: &str) -> Result<bool> {
+        self.storage.device_drain_inflight(device_id)
+    }
+    fn reclaim(&self, device_id: &str, route: &ObjectRoute) -> Result<bool> {
+        self.storage.reclaim_drain_backing(device_id, route)
+    }
+}
+
 impl MigrationDriver for NodeDriver {
+    fn drain_device(&self) -> Result<&dyn DrainDevice> {
+        Ok(self)
+    }
+
     fn submit(&self, request: pb::SubmitMigrationTaskRequest) -> Result<String> {
         if request.task_executor == self.executor.executor_stable_id.0 {
             return self.executor.submit_task(&request);
@@ -516,6 +581,7 @@ impl NodeMigrations {
 
     pub(in crate::client) fn new(
         executor: LocalMigrationAdapter,
+        storage: Arc<crate::client::StorageOwnerState>,
         nodes: NodeRegistry,
         routes: RouteOperations,
         remote: RemoteAccess,
@@ -524,6 +590,7 @@ impl NodeMigrations {
     ) -> Self {
         Self {
             driver: Arc::new(NodeDriver {
+                storage,
                 executor,
                 nodes,
                 routes,
@@ -544,6 +611,13 @@ impl NodeMigrations {
         if request.tenant != self.tenant {
             return Err(StoreError::InvalidState(
                 "migration tenant does not match the coordinating node".into(),
+            ));
+        }
+        if mode == RouteMigrationMode::Drain
+            && request.authority != self.driver.routes.observer().runtime.stable_id.0
+        {
+            return Err(StoreError::InvalidState(
+                "drain must be coordinated by the device owner".into(),
             ));
         }
         crate::migration::validate_route_migration_request(mode, &request)?;
@@ -609,6 +683,31 @@ impl MigrationService for NodeMigrations {
 
     fn get_route_migration(&self, id: &str) -> Result<pb::RouteMigrationTask> {
         self.get(id).map(Into::into)
+    }
+
+    fn cancel_route_migration(&self, id: &str) -> Result<pb::RouteMigrationTask> {
+        let manager = self
+            .manager
+            .get()
+            .ok_or_else(|| StoreError::NotFound(format!("unknown task {id}")))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        manager.cancel_drain(id).map(Into::into)
+    }
+
+    fn list_route_migrations_page(
+        &self,
+        after_id: &str,
+        limit: u32,
+    ) -> Result<(Vec<pb::RouteMigrationTask>, Option<String>)> {
+        let Some(manager) = self.manager.get() else {
+            return Ok((Vec::new(), None));
+        };
+        let (tasks, cursor) = manager
+            .as_ref()
+            .map_err(Clone::clone)?
+            .page(after_id, limit)?;
+        Ok((tasks.into_iter().map(Into::into).collect(), cursor))
     }
 
     fn list_route_migrations(&self) -> Result<Vec<pb::RouteMigrationTask>> {

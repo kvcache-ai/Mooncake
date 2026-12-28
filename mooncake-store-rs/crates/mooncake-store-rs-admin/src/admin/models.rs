@@ -203,6 +203,13 @@ pub use mooncake_store_client::migration::{
     RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
 };
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteMigrationTaskPage {
+    pub count: usize,
+    pub tasks: Vec<RouteMigrationTaskStatusResponse>,
+    pub next_cursor: Option<String>,
+}
+
 pub use mooncake_store_core::{ColdTierDeviceState, ColdTierTargetSpec};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -373,17 +380,19 @@ pub struct ColdTierBlockersResponse {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ColdTierDrainResponse {
-    pub device_id: String,
-    pub state: ColdTierDeviceState,
-    pub schedulable: bool,
-    pub dry_run: bool,
-    pub blocked_objects: u64,
-    pub reclaimable_objects: u64,
-    pub marked_pending_delete: u64,
-    pub collected_pending_delete: u64,
-    pub migration_tasks_submitted: u64,
-    pub message: String,
+#[serde(untagged)]
+pub enum ColdTierDrainResponse {
+    Preview {
+        dry_run: bool,
+        #[serde(flatten)]
+        summary: ColdTierBlockersResponse,
+    },
+    Accepted {
+        device_id: String,
+        dry_run: bool,
+        task_id: String,
+        task_state: RouteMigrationTaskState,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

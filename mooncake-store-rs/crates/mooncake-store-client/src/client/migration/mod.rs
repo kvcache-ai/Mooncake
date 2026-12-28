@@ -1,6 +1,9 @@
 //! Node-local migration queue and executor.
 mod control;
+mod drain;
 mod executor;
+use drain::Drain;
+pub use drain::{DrainDevice, DrainPhase, DrainProgress};
 
 pub use control::migration_task_owner;
 pub(in crate::client) use control::NodeMigrations;
@@ -73,6 +76,10 @@ pub struct MigrationExecutionProbe {
 }
 
 pub trait MigrationDriver: Send + Sync {
+    fn drain_device(&self) -> Result<&dyn DrainDevice> {
+        Err(StoreError::Unsupported("device drain unavailable".into()))
+    }
+
     fn submit(&self, request: control_plane_pb::SubmitMigrationTaskRequest) -> Result<String>;
     fn status(
         &self,
@@ -89,6 +96,7 @@ pub trait MigrationDriver: Send + Sync {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteMigrationMode {
+    Drain,
     Copy,
     Move,
 }
@@ -142,6 +150,43 @@ pub struct RouteMigrationTaskStatusResponse {
     pub last_error: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainProgress>,
+}
+
+impl RouteMigrationTaskStatusResponse {
+    fn new(
+        task_id: String,
+        namespace: String,
+        mode: RouteMigrationMode,
+        request: RouteMigrationTaskSubmitRequest,
+        default_retries: u32,
+        now: u64,
+    ) -> Self {
+        Self {
+            task_id,
+            namespace,
+            authority: request.authority,
+            tenant: request.tenant,
+            domain: request.domain,
+            object_set: request.object_set,
+            key: request.key.clone(),
+            mode,
+            source_segment: request.source_segment,
+            target_segments: request.target_segments,
+            task_executor: request.task_executor,
+            state: RouteMigrationTaskState::Pending,
+            attempts: 0,
+            max_retries: request.max_retries.unwrap_or(default_retries).max(1),
+            execution_id: None,
+            next_retry_at_ms: None,
+            last_error: String::new(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            drain: (mode == RouteMigrationMode::Drain)
+                .then(|| DrainProgress::new(request.key.clone())),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -161,6 +206,7 @@ pub enum RouteCompletionCheck {
 struct Record {
     response: RouteMigrationTaskStatusResponse,
     status_failures: u32,
+    drain: Option<Box<Drain>>,
 }
 
 #[derive(Default)]
@@ -168,6 +214,8 @@ struct Tasks {
     records: BTreeMap<String, Record>,
     due: BTreeSet<(u64, String)>,
     finished: VecDeque<String>,
+    // The same lock guards admission and release of a device's active drain.
+    draining: BTreeMap<(String, String), String>,
 }
 
 #[derive(Clone)]
@@ -204,31 +252,29 @@ impl MigrationTaskManager {
     ) -> Result<RouteMigrationTaskStatusResponse> {
         validate_route_migration_request(mode, &request)?;
         let now = now_ms();
-        let response = RouteMigrationTaskStatusResponse {
-            task_id: task_id.clone(),
+        let response = RouteMigrationTaskStatusResponse::new(
+            task_id.clone(),
             namespace,
-            authority: request.authority,
-            tenant: request.tenant,
-            domain: request.domain,
-            object_set: request.object_set,
-            key: request.key,
             mode,
-            source_segment: request.source_segment,
-            target_segments: request.target_segments,
-            task_executor: request.task_executor,
-            state: RouteMigrationTaskState::Pending,
-            attempts: 0,
-            max_retries: request
-                .max_retries
-                .unwrap_or(self.config.default_max_retries)
-                .max(1),
-            execution_id: None,
-            next_retry_at_ms: None,
-            last_error: String::new(),
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+            request,
+            self.config.default_max_retries,
+            now,
+        );
         let mut tasks = self.tasks.lock();
+        let device = (mode == RouteMigrationMode::Drain)
+            .then(|| (response.tenant.clone(), response.key.clone()));
+        if let Some(id) = device.as_ref().and_then(|key| tasks.draining.get(key)) {
+            let current = &tasks.records[id].response;
+            if current.task_executor == response.task_executor
+                && current.target_segments == response.target_segments
+                && current.max_retries == response.max_retries
+            {
+                return Ok(current.clone());
+            }
+            return Err(StoreError::Conflict(
+                "a different drain is already active for this device".into(),
+            ));
+        }
         if tasks.records.contains_key(&task_id) {
             return Err(StoreError::Conflict(format!(
                 "duplicate migration task {task_id}"
@@ -247,12 +293,16 @@ impl MigrationTaskManager {
                 "migration coordinator has stopped".into(),
             ));
         }
+        if let Some(key) = device {
+            tasks.draining.insert(key, task_id.clone());
+        }
         tasks.due.insert((now, task_id.clone()));
         tasks.records.insert(
             task_id,
             Record {
                 response: response.clone(),
                 status_failures: 0,
+                drain: (mode == RouteMigrationMode::Drain).then(Box::default),
             },
         );
         Ok(response)
@@ -265,6 +315,58 @@ impl MigrationTaskManager {
             .get(id)
             .map(|record| record.response.clone())
             .ok_or_else(|| StoreError::NotFound(format!("route migration task {id} was not found")))
+    }
+
+    pub fn cancel_drain(&self, id: &str) -> Result<RouteMigrationTaskStatusResponse> {
+        let mut tasks = self.tasks.lock();
+        let record = tasks
+            .records
+            .get(id)
+            .ok_or_else(|| StoreError::NotFound(format!("unknown task {id}")))?;
+        if record.response.mode != RouteMigrationMode::Drain {
+            return Err(StoreError::Unsupported(
+                "only device drains support cancellation".into(),
+            ));
+        }
+        let reply = record.response.clone();
+        if let Some(drain) = &record.drain {
+            drain.cancel();
+            if let Some(due) = reply.next_retry_at_ms {
+                if tasks.due.remove(&(due, id.to_owned())) {
+                    tasks.due.insert((now_ms(), id.to_owned()));
+                    if let Err(mpsc::TrySendError::Disconnected(())) = self.wake.try_send(()) {
+                        return Err(StoreError::Transport(
+                            "coordinator stopped during cancellation".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(reply)
+    }
+
+    fn page(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<(Vec<RouteMigrationTaskStatusResponse>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        if !(1..=256).contains(&limit) {
+            return Err(StoreError::InvalidState(
+                "task page limit must be in 1..=256".into(),
+            ));
+        }
+        let tasks = self.tasks.lock();
+        let mut iter = tasks.records.range::<str, _>((Excluded(after), Unbounded));
+        let page: Vec<_> = iter
+            .by_ref()
+            .take(limit as usize)
+            .map(|(_, record)| record.response.clone())
+            .collect();
+        let cursor = iter
+            .next()
+            .and_then(|_| page.last().map(|task| task.task_id.clone()));
+        Ok((page, cursor))
     }
 
     pub fn list(&self) -> RouteMigrationTaskListResponse {
@@ -338,7 +440,14 @@ fn run_queue(
                 match status.state {
                     RouteMigrationTaskState::Succeeded
                     | RouteMigrationTaskState::Failed
-                    | RouteMigrationTaskState::Cancelled => queue.finished.push_back(id.clone()),
+                    | RouteMigrationTaskState::Cancelled => {
+                        if record.drain.take().is_some() {
+                            queue
+                                .draining
+                                .remove(&(status.tenant.clone(), status.key.clone()));
+                        }
+                        queue.finished.push_back(id.clone());
+                    }
                     _ => {
                         let next = status.next_retry_at_ms.unwrap_or_else(|| {
                             status
@@ -356,6 +465,19 @@ fn run_queue(
 
 impl Record {
     fn advance(&mut self, driver: &dyn MigrationDriver, config: &MigrationQueueConfig) {
+        if let Some(drain) = self.drain.as_mut() {
+            drain.advance(&mut self.response, driver, config);
+            return;
+        }
+        self.advance_object(driver, config, None);
+    }
+
+    fn advance_object(
+        &mut self,
+        driver: &dyn MigrationDriver,
+        config: &MigrationQueueConfig,
+        drain_device: Option<&str>,
+    ) {
         use control_plane_pb::MigrationExecutionState as Execution;
         use RouteMigrationTaskState as State;
         let task = &mut self.response;
@@ -392,7 +514,12 @@ impl Record {
             }
         } else {
             task.attempts = task.attempts.saturating_add(1);
-            match driver.submit(task.execution_request()) {
+            let mut request = task.execution_request();
+            if let Some(device) = drain_device {
+                request.mode = control_plane_pb::MigrationMode::DrainMove as i32;
+                request.source_segment = device.to_owned();
+            }
+            match driver.submit(request) {
                 Ok(id) => {
                     task.execution_id = Some(id);
                     task.state = State::Dispatching;
@@ -485,6 +612,19 @@ pub fn validate_route_migration_request(
         ));
     }
     match mode {
+        RouteMigrationMode::Drain
+            if request.source_segment
+                != mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT
+                || request.target_segments.len() > 1
+                || request
+                    .target_segments
+                    .iter()
+                    .any(|segment| segment.trim().is_empty()) =>
+        {
+            Err(StoreError::InvalidState(
+                "device drain requires a cold source and at most one target".into(),
+            ))
+        }
         RouteMigrationMode::Copy if request.target_segments.is_empty() => {
             Err(StoreError::InvalidState(
                 "route migration copy tasks require at least one target_segment".to_string(),
@@ -506,10 +646,15 @@ pub fn evaluate_route_completion(
     let Some(route) = route else {
         return RouteCompletionCheck::Pending;
     };
-    let has_source = route
-        .replicas
-        .iter()
-        .any(|replica| replica.segment_name.0 == record.source_segment);
+    let has_source =
+        if record.source_segment == mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT {
+            route.cold_backing.is_some()
+        } else {
+            route
+                .replicas
+                .iter()
+                .any(|replica| replica.segment_name.0 == record.source_segment)
+        };
     let target_matches = record
         .target_segments
         .iter()
@@ -521,6 +666,7 @@ pub fn evaluate_route_completion(
         })
         .collect::<Vec<_>>();
     match record.mode {
+        RouteMigrationMode::Drain => RouteCompletionCheck::Pending,
         RouteMigrationMode::Copy => {
             if has_source && target_matches.iter().all(|present| *present) {
                 RouteCompletionCheck::Completed
@@ -535,7 +681,11 @@ pub fn evaluate_route_completion(
         }
         RouteMigrationMode::Move => {
             let has_target = target_matches.first().copied().unwrap_or(false);
-            if has_target && !has_source {
+            if has_target
+                && (!has_source
+                    || record.source_segment
+                        == mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT)
+            {
                 RouteCompletionCheck::Completed
             } else if has_target && has_source {
                 RouteCompletionCheck::Conflict(

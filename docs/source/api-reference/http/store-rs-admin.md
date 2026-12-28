@@ -15,6 +15,7 @@ The long-lived `mooncake-store-rs-admin server` exposes:
 - `POST /v1/route-migrations/move`
 - `GET /v1/route-migrations` or `GET /v1/route-migrations?tenant=<tenant>`
 - `GET /v1/route-migrations/<task_id>`
+- `POST /v1/route-migrations/<task_id>/cancel` for a device drain
 
 Implementation entry points:
 
@@ -59,12 +60,23 @@ default attempt limit is five. Restarting the HTTP server leaves accepted tasks
 running. The coordinator retains up to 1,024 tasks and evicts the oldest
 finished record first. Its queue is lost when the coordinator exits.
 
-Use the tenant query parameter to discover tasks in a specific tenant,
-including tenants with no policy entry. An unscoped list uses the default
-tenant and indexed tenants. A lookup by ID targets the original coordinator
-and epoch directly. A list request checks at most 1,024 tenant scopes and
-1,024 lease records per scope. It queries at most 1,024 coordinators. It returns
-an error if any limit is exceeded or a peer request fails.
+### Listing and looking up tasks
+
+Use `GET /v1/route-migrations/<task_id>` to query the original Store node and
+epoch directly. For discovery at scale, use
+`GET /v1/route-migrations?tenant=tenant-a&limit=64`. Omitting the tenant
+discovers the default tenant and tenants in the policy index. Supply the
+tenant explicitly for tenants without a policy entry.
+
+- `limit` accepts 1 through 256 and defaults to 256. `count` is the page size.
+- Pass `next_cursor` as a URL-encoded `cursor` on the next request. Keep the
+  same tenant scope. Continue until the cursor is absent or null, including
+  after an empty page.
+- Each page contacts at most eight coordinators concurrently. Peer errors
+  fail the page. Retry with the same cursor. Discovery uses live leases and
+  task IDs. It does not freeze a snapshot across membership changes.
+- A coordinator retains tasks in memory. For long-running operations, save
+  each task ID and query it directly.
 
 Callers can observe these task states.
 
@@ -74,9 +86,6 @@ Callers can observe these task states.
 - `retry_wait`
 - `succeeded`
 - `failed`
-
-Reserved but not currently exposed in P1:
-
 - `cancelled`
 
 ## Cold-Tier Device Administration
@@ -100,3 +109,31 @@ Device identity fields:
 Implemented device operations include create, list, get, register, unregister, disable, enable, drain, blockers query, manual GC, manual free, object cold backing query, pending offload trigger, offload task status/listing, and quarantine reporting.
 
 `register` and `unregister` are Mooncake registry operations. `unregister` without force must not strand cold-only objects on the removed device. Safe forced unregister is allowed only when materialized objects still have hot replicas and can be marked `PendingDelete`.
+
+
+(store-rs-device-drain)=
+### Device drain
+
+`POST /v1/cold-tier/devices/<device_id>/drain?tenant=<tenant>` submits one
+task to the Store node that owns the device. A successful submission returns
+HTTP 202 with `device_id`, `dry_run`, `task_id` and `task_state`. Acceptance does
+not imply that the device has entered `draining` or that its objects have moved.
+
+| Request field | Meaning |
+| --- | --- |
+| `dry_run` | Set to true for a synchronous, read-only blockers preview (HTTP 200). Default is false. |
+| `migration_target_segments` | Supply one destination segment if the device has cold-only objects. An empty list permits reclamation of redundant copies only. |
+| `migration_task_executor` | Store runtime that executes individual moves. Defaults to the device owner. |
+| `migration_max_retries` | Positive attempt budget. Defaults to the coordinating Store's queue setting. |
+
+Query the returned task ID through the migration API. Its `drain` object
+reports `device_id`, `phase`, `scanned`, `migrated`, `reclaimed` and `in_flight`.
+Phases are `preparing`, `scanning`, `migrating`, `reclaiming` and `verifying`.
+Counts reflect work observed by the coordinator, including rescans. Use the
+task state to determine completion. An identical submission while the task
+is active returns the existing ID. Conflicting parameters are rejected.
+
+Cancellation stops new moves and waits for already dispatched attempts.
+Completed moves are retained. Once the device enters `draining`, neither
+failure nor cancellation makes it schedulable again. A successful drain
+leaves the device in `draining` for a separate unregister operation.

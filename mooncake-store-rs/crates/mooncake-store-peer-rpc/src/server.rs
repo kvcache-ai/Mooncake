@@ -505,7 +505,7 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         request: Request<pb::SubmitMigrationTaskRequest>,
     ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
         let request = request.into_inner();
-        let reply = match validate_submit_migration_task_request(&request) {
+        let reply = match validate_submit_route_migration_request(&request) {
             Ok(()) => self.migration.submit_route_migration(&request),
             Err(error) => Err(error),
         };
@@ -540,16 +540,74 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
         }))
     }
 
+    async fn cancel_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        let request = request.into_inner();
+        let reply = if request.task_id.trim().is_empty() {
+            Err(StoreError::InvalidState(
+                "cancel_route_migration task_id must not be empty".into(),
+            ))
+        } else {
+            self.migration.cancel_route_migration(&request.task_id)
+        };
+        Ok(Response::new(match reply {
+            Ok(task) => task,
+            Err(error) => pb::RouteMigrationTask {
+                task_id: request.task_id,
+                error: Some(pb_error(error)),
+                ..Default::default()
+            },
+        }))
+    }
+
     async fn list_route_migrations(
         &self,
-        _request: Request<pb::ListRouteMigrationsRequest>,
+        request: Request<pb::ListRouteMigrationsRequest>,
     ) -> std::result::Result<Response<pb::ListRouteMigrationsReply>, Status> {
+        let request = request.into_inner();
+        if (!request.after_id.is_empty() && request.limit == 0)
+            || (request.limit != 0 && !(1..=256).contains(&request.limit))
+        {
+            return Ok(Response::new(pb::ListRouteMigrationsReply {
+                tasks: Vec::new(),
+                error: Some(pb_error(StoreError::InvalidState(
+                    "route migration page limit must be between 1 and 256".into(),
+                ))),
+                next_cursor: String::new(),
+            }));
+        }
+        if !request.after_id.is_empty() || request.limit != 0 {
+            return Ok(Response::new(
+                match self
+                    .migration
+                    .list_route_migrations_page(&request.after_id, request.limit)
+                {
+                    Ok((tasks, next_cursor)) => pb::ListRouteMigrationsReply {
+                        tasks,
+                        error: None,
+                        next_cursor: next_cursor.unwrap_or_default(),
+                    },
+                    Err(error) => pb::ListRouteMigrationsReply {
+                        tasks: Vec::new(),
+                        error: Some(pb_error(error)),
+                        next_cursor: String::new(),
+                    },
+                },
+            ));
+        }
         Ok(Response::new(
             match self.migration.list_route_migrations() {
-                Ok(tasks) => pb::ListRouteMigrationsReply { tasks, error: None },
+                Ok(tasks) => pb::ListRouteMigrationsReply {
+                    tasks,
+                    error: None,
+                    next_cursor: String::new(),
+                },
                 Err(error) => pb::ListRouteMigrationsReply {
                     tasks: Vec::new(),
                     error: Some(pb_error(error)),
+                    next_cursor: String::new(),
                 },
             },
         ))
@@ -926,6 +984,35 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
             },
         };
         Ok(Response::new(reply))
+    }
+
+    async fn list_routes_by_cold_backing(
+        &self,
+        request: Request<pb::ListRoutesByColdBackingRequest>,
+    ) -> std::result::Result<Response<pb::ListRoutesByReplicaOwnerReply>, Status> {
+        let request = request.into_inner();
+        let authority = self.authority.as_deref().ok_or_else(|| {
+            Status::failed_precondition("MetadataOnly does not serve embedded route RPCs")
+        })?;
+        let limit = if request.limit == 0 {
+            DEFAULT_ROUTE_OWNER_PAGE_SIZE
+        } else {
+            usize::try_from(request.limit)
+                .unwrap_or(DEFAULT_ROUTE_OWNER_PAGE_SIZE)
+                .clamp(1, DEFAULT_ROUTE_OWNER_PAGE_SIZE)
+        };
+        let page = authority
+            .list_routes_by_cold_backing_page(
+                &request.namespace,
+                &ClientStableId::new(request.authority),
+                &request.cold_tier_id,
+                request.cursor.as_deref(),
+                limit,
+            )
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok(Response::new(
+            pb_route_owner_page(page).map_err(|error| Status::internal(error.to_string()))?,
+        ))
     }
 
     async fn get_allocation_route_references(
@@ -1694,13 +1781,18 @@ fn validate_submit_migration_task_request(
                 ));
             }
         }
-        Ok(pb::MigrationMode::Move) => {
+        Ok(pb::MigrationMode::Move | pb::MigrationMode::DrainMove) => {
             if request.target_segments.len() != 1 {
                 return Err(StoreError::InvalidState(
                     "control plane submit_migration_task move requests require exactly one target_segment"
                         .to_string(),
                 ));
             }
+        }
+        Ok(pb::MigrationMode::Drain) => {
+            return Err(StoreError::Unsupported(
+                "drain tasks must use SubmitRouteMigration".into(),
+            ));
         }
         Ok(pb::MigrationMode::Unspecified) => {
             return Err(StoreError::InvalidState(
@@ -1715,6 +1807,39 @@ fn validate_submit_migration_task_request(
         }
     }
     Ok(())
+}
+
+fn validate_submit_route_migration_request(
+    request: &pb::SubmitMigrationTaskRequest,
+) -> mooncake_store_core::Result<()> {
+    if pb::MigrationMode::try_from(request.mode) == Ok(pb::MigrationMode::Drain) {
+        require_non_empty_control_field("submit_route_migration", "namespace", &request.namespace)?;
+        require_non_empty_control_field("submit_route_migration", "authority", &request.authority)?;
+        require_non_empty_control_field("submit_route_migration", "tenant", &request.tenant)?;
+        require_non_empty_control_field("submit_route_migration", "key", &request.key)?;
+        require_non_empty_control_field(
+            "submit_route_migration",
+            "source_segment",
+            &request.source_segment,
+        )?;
+        if request.source_segment != mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT {
+            return Err(StoreError::InvalidState(
+                "drain migration must use the cold-tier source segment".into(),
+            ));
+        }
+        require_non_empty_control_field(
+            "submit_route_migration",
+            "task_executor",
+            &request.task_executor,
+        )?;
+        if request.target_segments.len() > 1 {
+            return Err(StoreError::InvalidState(
+                "drain migration accepts at most one target segment".into(),
+            ));
+        }
+        return Ok(());
+    }
+    validate_submit_migration_task_request(request)
 }
 
 fn validate_get_migration_execution_status_request(

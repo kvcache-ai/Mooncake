@@ -274,6 +274,18 @@ pub trait RouteDirectory: Send + Sync {
         ))
     }
 
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _observer: &ClientLease,
+        _device_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        Err(StoreError::Unsupported(
+            "cold device index pagination is unavailable".into(),
+        ))
+    }
+
     fn list_routes_in_scope(
         &self,
         _observer: &ClientLease,

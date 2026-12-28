@@ -471,6 +471,34 @@ impl MetadataBackend for InMemoryMetadataBackend {
         Ok(leases)
     }
 
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let prefix = self
+            .tenant_storage_prefix()
+            .map(|s| format!("{s}/"))
+            .unwrap_or_default();
+        let state = self.state.read();
+        let start = cursor.map_or(Included(prefix.as_str()), Excluded);
+        let mut entries = state
+            .clients
+            .range::<str, _>((start, Unbounded))
+            .take_while(|(k, _)| k.starts_with(&prefix));
+        let mut last = None;
+        let now = now_ms();
+        let mut page = Vec::new();
+        for (key, lease) in entries.by_ref().take(limit) {
+            last = Some(key);
+            if lease.expires_at_ms >= now {
+                page.push(self.unscope_lease(lease.clone()));
+            }
+        }
+        Ok((page, entries.next().and(last.cloned())))
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         let key = self.segment_key(&segment.owner, &segment.segment_name);
         let mut segment = segment.clone();
@@ -644,6 +672,21 @@ impl MetadataBackend for InMemoryMetadataBackend {
 
     fn list_tenants(&self) -> Result<Vec<String>> {
         Ok(self.state.read().tenant_index.iter().cloned().collect())
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state.read();
+        let mut entries = state
+            .tenant_index
+            .range::<str, _>((cursor.map_or(Unbounded, Excluded), Unbounded));
+        let page = entries.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next = entries.next().and_then(|_| page.last().cloned());
+        Ok((page, next))
     }
 
     fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {

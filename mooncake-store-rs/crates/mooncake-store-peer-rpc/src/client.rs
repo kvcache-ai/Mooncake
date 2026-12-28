@@ -8,6 +8,25 @@ use mooncake_store_route::{
 const LOG_TARGET: &str = "mooncake_store_client::control_plane::client";
 
 impl RouteControlTransport for ControlPlaneClient {
+    fn send_route_cold_backing_page(
+        &self,
+        lease: &ClientLease,
+        namespace: &str,
+        authority: &ClientStableId,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<mooncake_store_route::RouteOwnerPage> {
+        self.list_routes_by_cold_backing_page(
+            lease,
+            namespace,
+            authority,
+            cold_tier_id,
+            cursor,
+            limit,
+        )
+    }
+
     fn send_route_control_batch(
         &self,
         requests: Vec<(ClientLease, RouteControlRequest)>,
@@ -1099,6 +1118,38 @@ impl ControlPlaneClient {
         result
     }
 
+    pub fn cancel_route_migration(
+        &self,
+        lease: &ClientLease,
+        task_id: &str,
+    ) -> Result<pb::RouteMigrationTask> {
+        if task_id.trim().is_empty() {
+            return Err(StoreError::InvalidState(
+                "cancel_route_migration task_id must not be empty".into(),
+            ));
+        }
+        let expected_task_id = task_id.to_string();
+        let request_task_id = expected_task_id.clone();
+        let result = (|| {
+            let mut reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client
+                    .cancel_route_migration(Request::new(pb::GetRouteMigrationRequest {
+                        task_id: request_task_id,
+                    }))
+                    .await
+            })?;
+            decode_error(reply.error.take())?;
+            if reply.task_id != expected_task_id {
+                return Err(StoreError::Transport(format!(
+                    "control plane cancel_route_migration task_id mismatch: expected={} actual={}",
+                    expected_task_id, reply.task_id
+                )));
+            }
+            Ok(reply)
+        })();
+        result
+    }
+
     pub fn list_route_migrations(
         &self,
         lease: &ClientLease,
@@ -1107,11 +1158,71 @@ impl ControlPlaneClient {
         let result = (|| {
             let reply = self.rpc_for_lease(lease, move |mut client| async move {
                 client
-                    .list_route_migrations(Request::new(pb::ListRouteMigrationsRequest {}))
+                    .list_route_migrations(Request::new(pb::ListRouteMigrationsRequest::default()))
                     .await
             })?;
             decode_error(reply.error)?;
             Ok(reply.tasks)
+        })();
+        tracker.finish(&result, 0);
+        result
+    }
+
+    pub fn list_route_migrations_page(
+        &self,
+        lease: &ClientLease,
+        after_id: &str,
+        limit: u32,
+    ) -> Result<(Vec<pb::RouteMigrationTask>, Option<String>)> {
+        if !(1..=256).contains(&limit) {
+            return Err(StoreError::InvalidState(
+                "route migration page limit must be between 1 and 256".into(),
+            ));
+        }
+        let after_id = after_id.to_string();
+        let request_after_id = after_id.clone();
+        let tracker = OperationTracker::new("control_route_migration_list_page");
+        let result = (|| {
+            let reply = self.rpc_for_lease(lease, move |mut client| async move {
+                client
+                    .list_route_migrations(Request::new(pb::ListRouteMigrationsRequest {
+                        after_id: request_after_id,
+                        limit,
+                    }))
+                    .await
+            })?;
+            decode_error(reply.error)?;
+            if reply.tasks.len() > limit as usize {
+                return Err(StoreError::Transport(
+                    "route migration page exceeds requested limit".into(),
+                ));
+            }
+            if reply
+                .tasks
+                .windows(2)
+                .any(|pair| pair[0].task_id >= pair[1].task_id)
+            {
+                return Err(StoreError::Transport(
+                    "route migration page is not sorted by task_id".into(),
+                ));
+            }
+            if reply
+                .tasks
+                .first()
+                .is_some_and(|task| task.task_id <= after_id)
+            {
+                return Err(StoreError::Transport(
+                    "route migration page violates exclusive cursor".into(),
+                ));
+            }
+            let cursor = (!reply.next_cursor.is_empty()).then_some(reply.next_cursor);
+            if cursor
+                .as_ref()
+                .is_some_and(|id| reply.tasks.last().is_none_or(|last| &last.task_id != id))
+            {
+                return Err(StoreError::Transport("invalid task continuation".into()));
+            }
+            Ok((reply.tasks, cursor))
         })();
         tracker.finish(&result, 0);
         result
@@ -2007,5 +2118,41 @@ impl mooncake_store_lifecycle::PeerConnector for ControlPlaneClient {
                 Ok(Ok(_))
             )
         }))
+    }
+}
+
+impl ControlPlaneClient {
+    pub(crate) fn list_routes_by_cold_backing_page(
+        &self,
+        lease: &ClientLease,
+        namespace: &str,
+        authority: &ClientStableId,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<mooncake_store_route::RouteOwnerPage> {
+        if !(1..=mooncake_store_route::DEFAULT_ROUTE_OWNER_PAGE_SIZE).contains(&limit) {
+            return Err(StoreError::InvalidState(
+                "cold-backing page limit is outside the supported range".into(),
+            ));
+        }
+        let request = pb::ListRoutesByColdBackingRequest {
+            namespace: namespace.to_owned(),
+            authority: authority.0.clone(),
+            cold_tier_id: cold_tier_id.to_owned(),
+            cursor: cursor.map(ToOwned::to_owned),
+            limit: limit as u32,
+        };
+        let reply = self.rpc_for_lease(lease, move |mut client| async move {
+            client
+                .list_routes_by_cold_backing(Request::new(request))
+                .await
+        })?;
+        let RouteControlResponse::ListByReplicaOwner(page) =
+            decode_route_list_by_replica_owner_reply(reply)?
+        else {
+            return Err(StoreError::Transport("invalid cold route page".into()));
+        };
+        Ok(page)
     }
 }

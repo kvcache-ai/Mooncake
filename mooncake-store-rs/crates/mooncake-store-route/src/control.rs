@@ -8,7 +8,7 @@ use mooncake_store_core::{
 
 use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
-    RouteOwnerPage, RouteOwnerPageQuery,
+    RouteColdBackingPageQuery, RouteOwnerPage, RouteOwnerPageQuery,
 };
 
 #[derive(Clone, Debug)]
@@ -158,6 +158,20 @@ pub trait RouteControlTransport: Send + Sync {
         lease: &ClientLease,
         request: RouteControlRequest,
     ) -> Result<RouteControlResponse>;
+
+    fn send_route_cold_backing_page(
+        &self,
+        _lease: &ClientLease,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _cold_tier_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "route authority does not support cold-backing pagination".into(),
+        ))
+    }
 }
 
 pub fn serve_route_control_request(
@@ -579,6 +593,23 @@ impl RouteAuthorityClient for RouteControlAuthorityClient {
             return unexpected_response("list_routes_by_replica_owner");
         };
         Ok(page)
+    }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        lease: &ClientLease,
+        namespace: &str,
+        authority: &ClientStableId,
+        query: &RouteColdBackingPageQuery,
+    ) -> Result<RouteOwnerPage> {
+        self.transport.send_route_cold_backing_page(
+            lease,
+            namespace,
+            authority,
+            &query.cold_tier_id,
+            query.cursor.as_deref(),
+            query.limit,
+        )
     }
 }
 

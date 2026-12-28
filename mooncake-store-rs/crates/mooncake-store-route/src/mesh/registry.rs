@@ -247,6 +247,25 @@ pub(crate) fn authority_list_routes_by_replica_owner_page(
         .list_by_replica_owner_page_at_epoch(owner, cursor, limit, snapshot_epoch)
 }
 
+pub(crate) fn authority_list_routes_by_cold_backing_page(
+    namespace: &str,
+    authority: &ClientStableId,
+    cold_tier_id: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<RouteOwnerPage> {
+    let mesh = route_mesh(namespace);
+    let slot = mesh
+        .authorities
+        .get(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    slot.table
+        .list_by_cold_backing_page(cold_tier_id, cursor, limit)
+}
+
 pub(crate) fn authority_list_routes(
     namespace: &str,
     authority: &ClientStableId,

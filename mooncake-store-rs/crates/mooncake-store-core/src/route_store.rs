@@ -97,6 +97,19 @@ pub trait RouteStore: Send + Sync {
         Ok(routes)
     }
 
+    /// Read a bounded page of routes indexed by device. Continue until the
+    /// opaque cursor is absent, including after an empty page.
+    fn list_object_routes_by_cold_backing_page(
+        &self,
+        _device_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        Err(crate::StoreError::Unsupported(
+            "cold device index pagination is unavailable".into(),
+        ))
+    }
+
     /// Lists routes containing Mooncake-managed NoF backing for one target.
     ///
     /// The default implementation is intentionally simple; indexed metadata backends can

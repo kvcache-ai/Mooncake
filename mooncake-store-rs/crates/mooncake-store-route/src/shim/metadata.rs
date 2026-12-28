@@ -38,6 +38,17 @@ impl RouteDirectory for MetadataRouteDirectory {
         self.routes.list_object_routes_by_cold_backing(filter)
     }
 
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _observer: &ClientLease,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        self.routes
+            .list_object_routes_by_cold_backing_page(device_id, cursor, limit)
+    }
+
     fn get_object_route(
         &self,
         _observer: &ClientLease,

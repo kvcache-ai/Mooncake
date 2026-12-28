@@ -823,81 +823,38 @@ impl AdminService {
         request: ColdTierDrainRequest,
     ) -> AdminResult<ColdTierDrainResponse> {
         let backend = self.backend_for_tenant(tenant)?;
-        let routes = self.routes_for_tenant(tenant)?;
         let device = require_device(backend.as_ref(), device_id)?;
-        let blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
         if request.dry_run {
-            return Ok(ColdTierDrainResponse {
-                device_id: device.device_id.clone(),
-                state: device.state,
-                schedulable: device.schedulable(),
+            let summary = self.get_cold_tier_blockers(tenant, device_id)?;
+            return Ok(ColdTierDrainResponse::Preview {
                 dry_run: true,
-                blocked_objects: blockers.blocked_objects,
-                reclaimable_objects: blockers.reclaimable_objects,
-                marked_pending_delete: 0,
-                collected_pending_delete: 0,
-                migration_tasks_submitted: 0,
-                message: "cold tier drain dry run succeeded".to_string(),
+                summary,
             });
         }
-        let migration_tasks =
-            self.submit_cold_tier_drain_migrations(routes.as_ref(), device_id, &request)?;
-        let blockers_after_migration = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-        let marked = if blockers_after_migration.blocked_objects == 0 {
-            0
-        } else if blockers_after_migration.reclaimable_objects
-            == blockers_after_migration.blocked_objects
-        {
-            Self::mark_cold_tier_backings_pending_delete(routes.as_ref(), device_id)?
-        } else if migration_tasks > 0 {
-            0
-        } else {
-            return Err(StoreError::Conflict(format!(
-                "cold tier device {device_id} has {} blocked objects; only {} are reclaimable",
-                blockers_after_migration.blocked_objects,
-                blockers_after_migration.reclaimable_objects
-            )));
-        };
-        let collected_pending_delete =
-            if blockers_after_migration.pending_delete_objects > 0 || marked > 0 {
-                self.manual_gc_cold_tier_device(tenant, device_id)?
-                    .collected_objects
-            } else {
-                0
-            };
-        let final_blockers = Self::cold_tier_blocker_summary(routes.as_ref(), device_id)?;
-        // Re-fetch device to get fresh updated_at_ms after intervening mutations.
-        let device = require_device(backend.as_ref(), device_id)?;
-        let mut update = ColdTierDeviceUpdate::new(now_ms());
-        update.expected_updated_at_ms = Some(device.updated_at_ms);
-        update.state = Some(ColdTierDeviceState::Draining);
-        let next = backend.update_cold_tier_device(device_id, update)?;
-        let message = if final_blockers.blocked_objects > 0 && migration_tasks > 0 {
-            format!(
-            "cold tier device drain requested; submitted {migration_tasks} cold-only migration tasks and waiting for route migration before reclaim"
-        )
-        } else if marked > 0 {
-            format!(
-            "cold tier device drain requested; marked {marked} reclaimable cold backing objects pending delete"
-        )
-        } else if migration_tasks > 0 {
-            format!(
-            "cold tier device drain requested; submitted {migration_tasks} cold-only migration tasks"
-        )
-        } else {
-            "cold tier device drain requested".to_string()
-        };
-        Ok(ColdTierDrainResponse {
-            device_id: next.device_id.clone(),
-            state: next.state,
-            schedulable: next.schedulable(),
+        let tenant = tenant
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| backend.bound_tenant())
+            .unwrap_or(mooncake_store_core::DEFAULT_TENANT);
+        let task = self.submit_route_migration_task(
+            RouteMigrationMode::Drain,
+            RouteMigrationTaskSubmitRequest {
+                tenant: tenant.to_owned(),
+                authority: device.stable_id.clone(),
+                domain: None,
+                object_set: None,
+                key: device_id.to_owned(),
+                source_segment: mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.to_owned(),
+                target_segments: request.migration_target_segments,
+                task_executor: request.migration_task_executor.unwrap_or(device.stable_id),
+                max_retries: request.migration_max_retries,
+            },
+        )?;
+        Ok(ColdTierDrainResponse::Accepted {
+            device_id: device_id.to_owned(),
             dry_run: false,
-            blocked_objects: final_blockers.blocked_objects,
-            reclaimable_objects: final_blockers.reclaimable_objects,
-            marked_pending_delete: marked,
-            collected_pending_delete,
-            migration_tasks_submitted: migration_tasks,
-            message,
+            task_id: task.task_id,
+            task_state: task.state,
         })
     }
 
@@ -1090,62 +1047,6 @@ impl AdminService {
         device_id: &str,
     ) -> AdminResult<u64> {
         Ok(Self::cold_tier_blocker_summary(backend, device_id)?.pending_delete_objects)
-    }
-
-    fn submit_cold_tier_drain_migrations(
-        &self,
-        backend: &dyn RouteStore,
-        device_id: &str,
-        request: &ColdTierDrainRequest,
-    ) -> AdminResult<u64> {
-        let Some(task_executor) = request.migration_task_executor.as_ref() else {
-            return Ok(0);
-        };
-        if task_executor.trim().is_empty() || request.migration_target_segments.is_empty() {
-            return Ok(0);
-        }
-        let mut submitted = 0u64;
-        for route in backend.list_object_routes_by_cold_backing(
-            &mooncake_store_core::ColdBackingRouteFilter {
-                device_id: Some(device_id.to_string()),
-                ..mooncake_store_core::ColdBackingRouteFilter::default()
-            },
-        )? {
-            let Some(backing) = route.cold_backing.as_ref() else {
-                continue;
-            };
-            if backing.cold_tier_id != device_id
-                || backing.state != ColdBackingState::Materialized
-                || !route.replicas.is_empty()
-            {
-                continue;
-            }
-            let source_segment =
-                mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.to_string();
-            let namespace = route.namespace.clone().unwrap_or_default();
-            self.submit_route_migration_task(
-                RouteMigrationMode::Move,
-                RouteMigrationTaskSubmitRequest {
-                    authority: route
-                        .sharing_scope
-                        .clone()
-                        .unwrap_or_else(|| namespace.tenant.clone()),
-                    tenant: namespace.tenant,
-                    domain: Some(namespace.domain),
-                    object_set: Some(namespace.object_set),
-                    key: route
-                        .logical_key
-                        .clone()
-                        .unwrap_or_else(|| route.key.0.clone()),
-                    source_segment,
-                    target_segments: request.migration_target_segments.clone(),
-                    task_executor: task_executor.clone(),
-                    max_retries: request.migration_max_retries,
-                },
-            )?;
-            submitted = submitted.saturating_add(1);
-        }
-        Ok(submitted)
     }
 
     fn mark_cold_tier_backings_pending_delete(

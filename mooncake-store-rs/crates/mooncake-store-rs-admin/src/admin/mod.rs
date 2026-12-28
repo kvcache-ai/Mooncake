@@ -16,11 +16,11 @@ pub use models::{
     ListColdTierDevicesResponse, ListColdTierOffloadTasksResponse,
     ListTenantQuotaReservationsResponse, PolicyPatchInput, PutTenantPolicyRequest,
     ReservationFilterInput, RouteMigrationMode, RouteMigrationTaskListResponse,
-    RouteMigrationTaskState, RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
-    RoutePolicyResponse, TenantQuotaAbortRequest, TenantQuotaAbortResponse,
-    TenantQuotaReconcileAction, TenantQuotaReconcileReport, TenantQuotaReconcileRequest,
-    TracingAction, TracingClusterResponse, TracingNodeResponse, TracingUpdateRequest,
-    TriggerColdTierOffloadRequest, TriggerColdTierOffloadResponse,
+    RouteMigrationTaskPage, RouteMigrationTaskState, RouteMigrationTaskStatusResponse,
+    RouteMigrationTaskSubmitRequest, RoutePolicyResponse, TenantQuotaAbortRequest,
+    TenantQuotaAbortResponse, TenantQuotaReconcileAction, TenantQuotaReconcileReport,
+    TenantQuotaReconcileRequest, TracingAction, TracingClusterResponse, TracingNodeResponse,
+    TracingUpdateRequest, TriggerColdTierOffloadRequest, TriggerColdTierOffloadResponse,
 };
 pub use service::{
     default_domain_name, default_namespace, default_object_set_name, format_policy_scope,

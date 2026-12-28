@@ -332,9 +332,18 @@ fn cold_tier_drain_and_blockers_are_explicit_operations() {
             },
         )
         .expect("drain should mark reclaimable backing pending delete");
-    assert_eq!(drained.state, ColdTierDeviceState::Draining);
-    assert_eq!(drained.marked_pending_delete, 1);
-    assert_eq!(drained.collected_pending_delete, 1);
+    let ColdTierDrainResponse::Accepted { task_id, .. } = drained else {
+        panic!("expected task")
+    };
+    let done = wait_for_task_state(&service, &task_id, RouteMigrationTaskState::Succeeded);
+    assert_eq!(done.drain.unwrap().reclaimed, 1);
+    assert_eq!(
+        service
+            .get_cold_tier_blockers(None, "ssd-explicit-drain")
+            .unwrap()
+            .state,
+        ColdTierDeviceState::Draining
+    );
     assert_eq!(
         rpc.manual_gc_calls.lock().as_slice(),
         &[("storage-a".to_string(), "ssd-explicit-drain".to_string(), 1)]
@@ -344,7 +353,14 @@ fn cold_tier_drain_and_blockers_are_explicit_operations() {
         .get_cold_tier_blockers(None, "ssd-explicit-drain")
         .expect("blockers should reload");
     assert_eq!(after.blocked_objects, 0);
-    assert_eq!(after.pending_delete_objects, 1);
+    assert_eq!(after.pending_delete_objects, 0);
+    assert!(service
+        .route_store()
+        .get_object_route(&route.key)
+        .unwrap()
+        .unwrap()
+        .cold_backing
+        .is_none());
 }
 
 #[test]
@@ -373,7 +389,7 @@ fn cold_tier_drain_with_migration_tasks_stays_async() {
 
     let drained = service
         .drain_cold_tier_device(
-            None,
+            Some("tenant-a"),
             "ssd-drain-migrate",
             ColdTierDrainRequest {
                 dry_run: false,
@@ -383,13 +399,28 @@ fn cold_tier_drain_with_migration_tasks_stays_async() {
             },
         )
         .expect("drain should accept async migration-backed progress");
-    assert_eq!(drained.state, ColdTierDeviceState::Draining);
-    assert_eq!(drained.blocked_objects, 1);
-    assert_eq!(drained.reclaimable_objects, 0);
-    assert_eq!(drained.marked_pending_delete, 0);
-    assert_eq!(drained.collected_pending_delete, 0);
-    assert_eq!(drained.migration_tasks_submitted, 1);
-    assert!(drained.message.contains("waiting for route migration"));
+    let ColdTierDrainResponse::Accepted { task_id, .. } = drained else {
+        panic!("expected task")
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let status = service.get_route_migration_task(&task_id).unwrap();
+        assert_eq!(status.mode, RouteMigrationMode::Drain);
+        let progress = status.drain.unwrap();
+        if progress.scanned == 1 {
+            assert_eq!(progress.reclaimed, 0);
+            assert_eq!(progress.in_flight, 1);
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    let blockers = service
+        .get_cold_tier_blockers(None, "ssd-drain-migrate")
+        .unwrap();
+    assert_eq!(blockers.blocked_objects, 1);
+    assert_eq!(blockers.reclaimable_objects, 0);
+    assert_eq!(blockers.pending_delete_objects, 0);
 
     let stored = service
         .backend()
@@ -1030,4 +1061,154 @@ fn cold_tier_list_devices_filters_by_state_and_stable_id() {
         .iter()
         .all(|d| d.state == ColdTierDeviceState::DisabledByAdmin));
     assert!(by_state.devices.iter().any(|d| d.device_id == "ssd-list-b"));
+}
+
+#[test]
+fn device_drain_is_coordinated_by_the_owner_and_paged_after_admin_restart() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let tenant = "tenant-a";
+    let backend = metadata.for_tenant(tenant).unwrap();
+    let build = |id: &str| {
+        mooncake_store_client::StoreClientBuilder::new(metadata.clone(), id)
+            .tenant(tenant)
+            .route_control(mooncake_store_core::RouteControlMode::MetadataOnly)
+            .state(ClientLifecycleState::Active)
+            .build(now_ms() + 60_000)
+            .unwrap()
+    };
+    let first = build("owner-a");
+    let second = build("owner-b");
+    let new_admin = || AdminService::new(metadata.clone(), "memory", MetadataKeyspace::default());
+    let admin = new_admin();
+    let mut ids = std::collections::BTreeSet::new();
+    for (disk, node) in [("disk-a", &first), ("disk-b", &first), ("disk-c", &second)] {
+        let mut record = sample_cold_tier_device(disk);
+        record.stable_id = node.runtime_id().stable_id.0.clone();
+        record.epoch = Some(node.runtime_id().epoch.0);
+        record.used_bytes = 0;
+        backend.put_cold_tier_device_if_absent(&record).unwrap();
+        let accepted = admin
+            .drain_cold_tier_device(Some(tenant), disk, ColdTierDrainRequest::default())
+            .unwrap();
+        let ColdTierDrainResponse::Accepted { task_id, .. } = accepted else {
+            panic!("no drain ID")
+        };
+        assert_eq!(
+            mooncake_store_client::migration_task_owner(&task_id)
+                .unwrap()
+                .1,
+            *node.runtime_id()
+        );
+        assert!(ids.insert(task_id));
+    }
+    drop(admin);
+    let admin = new_admin();
+    for id in &ids {
+        let status = wait_for_task_state(&admin, id, RouteMigrationTaskState::Succeeded);
+        assert_eq!(status.mode, RouteMigrationMode::Drain);
+        let progress = status.drain.unwrap();
+        assert_eq!(progress.in_flight, 0);
+        assert_eq!(
+            backend
+                .get_cold_tier_device(&progress.device_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ColdTierDeviceState::Draining
+        );
+    }
+    let mut cursor = None;
+    let mut found = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let page = admin
+            .list_route_migration_tasks_page(Some(tenant), cursor.as_deref(), 1)
+            .unwrap();
+        assert!(page.count <= 1);
+        for item in page.tasks {
+            assert!(found.insert(item.task_id));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+        assert!(admin
+            .list_route_migration_tasks_page(Some("tenant-b"), cursor.as_deref(), 1)
+            .is_err());
+    }
+    assert!(cursor.is_none());
+    assert_eq!(found, ids);
+    assert_eq!(
+        admin
+            .list_route_migration_tasks_page(Some("tenant-b"), None, 1)
+            .unwrap()
+            .count,
+        0
+    );
+}
+
+#[test]
+fn cancel_rpc_stops_a_drain_but_keeps_the_device_unschedulable() {
+    let backend = Arc::new(InMemoryMetadataBackend::new());
+    let owner = mooncake_store_client::StoreClientBuilder::new(backend.clone(), "storage-a")
+        .route_control(mooncake_store_core::RouteControlMode::MetadataOnly)
+        .state(ClientLifecycleState::Active)
+        .build(now_ms() + 60_000)
+        .unwrap();
+    let mut device = sample_cold_tier_device("reserved");
+    device.epoch = Some(owner.runtime_id().epoch.0);
+    device.reserved_bytes = 7;
+    backend.put_cold_tier_device_if_absent(&device).unwrap();
+    let admin = AdminService::new(backend.clone(), "memory", MetadataKeyspace::default());
+    let start = || {
+        let response = admin
+            .drain_cold_tier_device(None, "reserved", ColdTierDrainRequest::default())
+            .unwrap();
+        let ColdTierDrainResponse::Accepted { task_id, .. } = response else {
+            panic!("expected task")
+        };
+        task_id
+    };
+    let id = start();
+    wait_for_task_state(&admin, &id, RouteMigrationTaskState::RetryWait);
+    assert_eq!(id, start());
+    admin.cancel_device_drain(&id).unwrap();
+    wait_for_task_state(&admin, &id, RouteMigrationTaskState::Cancelled);
+    assert!(!backend
+        .get_cold_tier_device("reserved")
+        .unwrap()
+        .unwrap()
+        .schedulable());
+}
+
+#[test]
+fn migration_discovery_resumes_across_empty_lease_pages() {
+    let backend = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+    let tenant = "paged";
+    let view = backend.for_tenant(tenant).unwrap();
+    for index in 0..1050 {
+        view.upsert_client_lease(&live_lease(&format!("node-{index:04}"), 1))
+            .unwrap();
+    }
+    let service = AdminService::new(backend, "memory", MetadataKeyspace::default());
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = service
+            .list_route_migration_tasks_page(Some(tenant), cursor.as_deref(), 10)
+            .unwrap();
+        assert_eq!(page.count, 0);
+        pages += 1;
+        assert!(pages < 140, "discovery failed to advance");
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 1050_usize.div_ceil(8));
+    assert!(service
+        .list_route_migration_tasks_page(Some(tenant), Some("not a cursor"), 1)
+        .is_err());
+    assert!(service
+        .list_route_migration_tasks_page(Some(tenant), None, 257)
+        .is_err());
 }

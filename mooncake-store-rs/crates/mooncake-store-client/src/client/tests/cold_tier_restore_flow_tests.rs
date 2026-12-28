@@ -1539,3 +1539,91 @@ fn cold_only_data_visible_and_readable_with_active_readable_filter() {
     mooncake_store_route::update_readable_filter(&namespace, None);
     let _ = std::fs::remove_dir_all(cold_root);
 }
+
+#[test]
+fn device_drain_moves_cold_only_payload_to_another_store() {
+    use crate::migration::{
+        RouteMigrationMode, RouteMigrationTaskState, RouteMigrationTaskSubmitRequest,
+    };
+    let _enabled = enable_cold_tier_for_test();
+    let backend = Arc::new(InMemoryMetadataBackend::new());
+    let root = cold_tier_test_root("device-drain-move");
+    let origin = Arc::new(TestTransport::new("drain-source-segment"));
+    let owner = StoreClientBuilder::new(backend.clone(), "drain-source")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(origin.clone())
+        .transport_factory(origin.factory())
+        .local_memory(storage_config())
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "device-drain-move",
+            root.clone(),
+        ))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    owner.register_local_memory().unwrap();
+    let key = "drain-cold-only";
+    let payload = b"drain-device-payload";
+    owner.put(key, payload).unwrap();
+    let cold = wait_for_materialized_cold_backing(&owner, key);
+    force_cold_only_route(&owner, key);
+    let target = StoreClientBuilder::new(backend.clone(), "drain-destination")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(origin.peer("drain-destination-segment")))
+        .transport_factory(origin.factory())
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap();
+    target.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &target]);
+    let request = RouteMigrationTaskSubmitRequest {
+        tenant: "default".into(),
+        domain: None,
+        object_set: None,
+        authority: owner.runtime_id().stable_id.0.clone(),
+        task_executor: target.runtime_id().stable_id.0.clone(),
+        key: cold.cold_tier_id.clone(),
+        source_segment: mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.into(),
+        target_segments: vec![target.segment_name().unwrap().0],
+        max_retries: Some(2),
+    };
+    let task = owner
+        .submit_route_migration_task(RouteMigrationMode::Drain, request)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let current = owner.get_route_migration_task(&task.task_id).unwrap();
+        if current.state == RouteMigrationTaskState::Succeeded {
+            let progress = current.drain.unwrap();
+            assert_eq!(progress.migrated, 1);
+            assert_eq!(progress.reclaimed, 1);
+            break;
+        }
+        assert!(
+            current.state != RouteMigrationTaskState::Failed && Instant::now() < deadline,
+            "{current:?}"
+        );
+        std::thread::yield_now();
+    }
+    let route = owner.query_route(key).unwrap().unwrap();
+    assert!(route.cold_backing.is_none());
+    assert!(route
+        .replicas
+        .iter()
+        .any(|r| r.owner == *target.runtime_id()));
+    assert_eq!(target.get(key).unwrap(), payload);
+    assert_eq!(
+        backend
+            .get_cold_tier_device(&cold.cold_tier_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        mooncake_store_core::ColdTierDeviceState::Draining
+    );
+    drop(target);
+    drop(owner);
+    let _ = std::fs::remove_dir_all(root);
+}

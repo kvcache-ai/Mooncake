@@ -664,6 +664,16 @@ impl StoreClient {
                         segment_name.0, current.key.0
                     ))
                 }),
+            ReplicaReadSelector::DrainDevice(device) => {
+                if !cold_tier::materialized_cold_backing(current)
+                    .is_some_and(|backing| backing.cold_tier_id == *device)
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "cold source changed during drain of {device}"
+                    )));
+                }
+                Ok(None)
+            }
             ReplicaReadSelector::ColdBacking => {
                 if cold_tier::cold_tier_disabled() {
                     return Err(StoreError::Unsupported("cold tier is disabled".to_string()));
@@ -889,7 +899,56 @@ impl StoreClient {
                 "cold backing explicit migration currently only supports move".to_string(),
             ));
         }
-        let payload = self.read_payload_from_explicit_source(object_id, &current, source)?;
+        let draining = matches!(plan.source, ReplicaReadSelector::DrainDevice(_));
+        let payload = if draining && current.replicas.is_empty() {
+            let backing = current
+                .cold_backing
+                .as_ref()
+                .expect("validated drain backing");
+            // The executor may not share the device owner's filesystem.
+            let mut resolved = ResolvedObject {
+                tenant: object_id.scope.tenant.clone(),
+                key: object_id.logical_key.clone(),
+                route: current.clone(),
+                replica: cold_backing_placeholder(backing),
+                fallback_replicas: VecDeque::new(),
+                transient_nof_read: None,
+            };
+            let mut bytes = vec![0; backing.length as usize];
+            self.execute_batch_get_into(std::slice::from_mut(&mut resolved), &mut [&mut bytes])?;
+            validate_cold_restore_payload(&resolved, &bytes)?;
+            bytes
+        } else if draining {
+            self.read_payload_from_explicit_source(object_id, &current, current.replicas.first())?
+        } else {
+            self.read_payload_from_explicit_source(object_id, &current, source)?
+        };
+        // A staged read can promote the source while its ACK is in flight.
+        // Publish against the new version only if it still names the same payload.
+        let refreshed;
+        let current = if draining {
+            refreshed = self
+                .route_ops()
+                .load_route(&current.key)?
+                .ok_or_else(|| StoreError::Conflict("drain source disappeared".into()))?;
+            if refreshed.state != RouteState::Active
+                || refreshed.cold_backing != current.cold_backing
+            {
+                return Err(StoreError::Conflict(
+                    "drain source changed while reading".into(),
+                ));
+            }
+            if refreshed
+                .replicas
+                .iter()
+                .any(|r| plan.target_segments.contains(&r.segment_name))
+            {
+                return Ok(refreshed);
+            }
+            &refreshed
+        } else {
+            &current
+        };
         let object_ref =
             Self::explicit_migration_object_ref(object_id, current.qos_tier.as_deref());
         let (targets, reservations) =
@@ -933,7 +992,7 @@ impl StoreClient {
                         "cold backing explicit migration currently only supports move".to_string(),
                     )
                 })?;
-                Self::build_explicit_copy_route_delta(&current, source_segment, explicit_targets)?
+                Self::build_explicit_copy_route_delta(current, source_segment, explicit_targets)?
             }
             ExplicitMigrationMode::Move => {
                 let target = explicit_targets.into_iter().next().ok_or_else(|| {
@@ -943,13 +1002,18 @@ impl StoreClient {
                 })?;
                 match source_segment.as_ref() {
                     Some(source_segment) => {
-                        Self::build_explicit_move_route_delta(&current, source_segment, target)?
+                        Self::build_explicit_move_route_delta(current, source_segment, target)?
                     }
                     None => {
                         let mut next = current.clone();
                         next.version = current.version.next();
-                        next.replicas = vec![target];
-                        next.cold_backing = None;
+                        // Preserve concurrent promotions until the owner verifies the move.
+                        if draining {
+                            next.replicas.push(target);
+                        } else {
+                            next.replicas = vec![target];
+                            next.cold_backing = None;
+                        }
                         Self::normalize_route_replica_priorities(&mut next.replicas);
                         next
                     }
@@ -988,7 +1052,7 @@ impl StoreClient {
         self.storage_owner.track_route(&next_route);
         self.track_remote_storage_owners_best_effort(std::slice::from_ref(&next_route));
 
-        if matches!(plan.mode, ExplicitMigrationMode::Move) {
+        if !draining && matches!(plan.mode, ExplicitMigrationMode::Move) {
             let mut removed_source = current.clone();
             removed_source.replicas = source.into_iter().cloned().collect();
             if source.is_none() {

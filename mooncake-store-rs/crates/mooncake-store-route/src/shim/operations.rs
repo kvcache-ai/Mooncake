@@ -305,6 +305,16 @@ impl RouteOperations {
             .list_routes_by_cold_backing(&self.observer, filter)
     }
 
+    pub fn drain_routes_page(
+        &self,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        self.directory
+            .list_routes_by_cold_backing_page(&self.observer, device_id, cursor, limit)
+    }
+
     pub fn next_route_versions(
         &self,
         current: &[Option<ObjectRoute>],

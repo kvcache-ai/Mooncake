@@ -155,6 +155,20 @@ pub(crate) fn authority_list_routes_by_replica_owner_page(
     )
 }
 
+pub(crate) fn authority_list_routes_by_cold_backing_page(
+    namespace: &str,
+    authority: &ClientStableId,
+    cold_tier_id: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<RouteOwnerPage> {
+    LocalRouteAuthority::new(namespace, authority.clone()).list_routes_by_cold_backing_page(
+        cold_tier_id,
+        cursor,
+        limit,
+    )
+}
+
 pub(crate) fn authority_compare_and_swap(
     namespace: &str,
     authority: &ClientStableId,

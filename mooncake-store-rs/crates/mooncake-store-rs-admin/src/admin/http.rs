@@ -212,11 +212,23 @@ fn route_request(
             update_tracing_request(service, &request.body, TracingAction::Flush)
         }
         ("GET", "/v1/route-migrations") => {
-            let result = match query_param(&request.path, "tenant") {
-                Some(tenant) => service.list_tenant_route_migrations(&tenant),
-                None => service.list_route_migration_tasks(),
+            let limit = match query_param(&request.path, "limit") {
+                None => 256,
+                Some(value) => match value.parse::<usize>() {
+                    Ok(limit) if (1..=256).contains(&limit) => limit,
+                    _ => {
+                        return http_error_response(
+                            "400 Bad Request",
+                            "limit must be an integer between 1 and 256",
+                        )
+                    }
+                },
             };
-            match result {
+            match service.list_route_migration_tasks_page(
+                query_param(&request.path, "tenant").as_deref(),
+                query_param(&request.path, "cursor").as_deref(),
+                limit,
+            ) {
                 Ok(response) => http_json_response("200 OK", &response),
                 Err(error) => http_store_error(error),
             }
@@ -357,6 +369,15 @@ fn route_migration_request(
     let Some(task_id) = path_only.strip_prefix("/v1/route-migrations/") else {
         return http_error_response("404 Not Found", "not found");
     };
+    if let Some(id) = task_id.strip_suffix("/cancel") {
+        if request.method != "POST" {
+            return http_error_response("405 Method Not Allowed", "method not allowed");
+        }
+        return match service.cancel_device_drain(id) {
+            Ok(task) => http_json_response("202 Accepted", &task),
+            Err(error) => http_store_error(error),
+        };
+    }
     if request.method != "GET" {
         return http_error_response("405 Method Not Allowed", "method not allowed");
     }
@@ -1913,6 +1934,14 @@ mod tests {
     #[test]
     fn admin_http_server_keeps_async_cold_tier_drain_in_draining_state() {
         let rpc = Arc::new(FakeMigrationRpc::default());
+        // Keep the execution pending until the controller observes it.
+        rpc.status_results.lock().extend((0..256).map(|_| {
+            Ok(MigrationExecutionProbe {
+                state: control_plane_pb::MigrationExecutionState::Running,
+                attempts: 1,
+                last_error: String::new(),
+            })
+        }));
         let service = test_migration_service(rpc);
         service
             .backend()
@@ -1966,13 +1995,16 @@ mod tests {
                 body
             ),
         );
-        assert!(drain.contains("HTTP/1.1 200 OK"));
-        assert!(drain.contains("\"state\":\"draining\""));
-        assert!(drain.contains("\"blocked_objects\":1"));
-        assert!(drain.contains("\"reclaimable_objects\":0"));
-        assert!(drain.contains("\"marked_pending_delete\":0"));
-        assert!(drain.contains("\"collected_pending_delete\":0"));
-        assert!(drain.contains("\"migration_tasks_submitted\":1"));
+        assert!(drain.contains("HTTP/1.1 202 Accepted"));
+        let reply: serde_json::Value =
+            serde_json::from_str(drain.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let id = reply["task_id"].as_str().unwrap();
+        let progress = wait_for_http_task_state(&address, id, "\"scanned\":1");
+        assert!(progress.contains("\"mode\":\"drain\""));
+        assert!(progress.contains("\"reclaimed\":0"));
+        // The executor acknowledgement alone cannot complete a drain while
+        // the device still has this materialized backing.
+        assert!(!progress.contains("\"state\":\"succeeded\""));
 
         let device = http_request(
             &address,
@@ -2001,6 +2033,15 @@ mod tests {
         );
         assert!(tasks.contains("HTTP/1.1 200 OK"));
         assert!(tasks.contains("\"count\":1"));
+
+        let cancel=http_request(&address,&format!(
+            "POST /v1/route-migrations/{id}/cancel HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(cancel.contains("HTTP/1.1 202 Accepted"), "{cancel}");
+        let invalid=http_request(&address,&format!(
+            "GET /v1/route-migrations?limit=257 HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(invalid.contains("HTTP/1.1 400 Bad Request"));
 
         server.shutdown().expect("server shutdown");
     }

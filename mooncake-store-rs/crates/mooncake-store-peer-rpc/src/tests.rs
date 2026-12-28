@@ -510,6 +510,13 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         self.inner.compare_and_swap_route(request).await
     }
 
+    async fn list_routes_by_cold_backing(
+        &self,
+        request: Request<pb::ListRoutesByColdBackingRequest>,
+    ) -> std::result::Result<Response<pb::ListRoutesByReplicaOwnerReply>, Status> {
+        self.inner.list_routes_by_cold_backing(request).await
+    }
+
     async fn list_routes_by_replica_owner(
         &self,
         request: Request<pb::ListRoutesByReplicaOwnerRequest>,
@@ -714,6 +721,13 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         self.inner.get_route_migration(request).await
     }
 
+    async fn cancel_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.cancel_route_migration(request).await
+    }
+
     async fn list_route_migrations(
         &self,
         request: Request<pb::ListRouteMigrationsRequest>,
@@ -874,6 +888,13 @@ impl pb::control_plane_service_server::ControlPlaneService for DelayedUnaryServi
         request: Request<pb::CompareAndSwapRouteRequest>,
     ) -> std::result::Result<Response<pb::CompareAndSwapRouteReply>, Status> {
         self.inner.compare_and_swap_route(request).await
+    }
+
+    async fn list_routes_by_cold_backing(
+        &self,
+        request: Request<pb::ListRoutesByColdBackingRequest>,
+    ) -> std::result::Result<Response<pb::ListRoutesByReplicaOwnerReply>, Status> {
+        self.inner.list_routes_by_cold_backing(request).await
     }
 
     async fn list_routes_by_replica_owner(
@@ -1072,6 +1093,13 @@ impl pb::control_plane_service_server::ControlPlaneService for DelayedUnaryServi
         self.inner.get_route_migration(request).await
     }
 
+    async fn cancel_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        self.inner.cancel_route_migration(request).await
+    }
+
     async fn list_route_migrations(
         &self,
         request: Request<pb::ListRouteMigrationsRequest>,
@@ -1213,6 +1241,13 @@ impl pb::control_plane_service_server::ControlPlaneService for InvalidMigrationS
         request: Request<pb::CompareAndSwapRouteRequest>,
     ) -> std::result::Result<Response<pb::CompareAndSwapRouteReply>, Status> {
         self.inner.compare_and_swap_route(request).await
+    }
+
+    async fn list_routes_by_cold_backing(
+        &self,
+        request: Request<pb::ListRoutesByColdBackingRequest>,
+    ) -> std::result::Result<Response<pb::ListRoutesByReplicaOwnerReply>, Status> {
+        self.inner.list_routes_by_cold_backing(request).await
     }
 
     async fn list_routes_by_replica_owner(
@@ -1415,6 +1450,17 @@ impl pb::control_plane_service_server::ControlPlaneService for InvalidMigrationS
     }
 
     async fn get_route_migration(
+        &self,
+        request: Request<pb::GetRouteMigrationRequest>,
+    ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {
+        Ok(Response::new(pb::RouteMigrationTask {
+            task_id: request.into_inner().task_id,
+            state: self.invalid_state,
+            ..Default::default()
+        }))
+    }
+
+    async fn cancel_route_migration(
         &self,
         request: Request<pb::GetRouteMigrationRequest>,
     ) -> std::result::Result<Response<pb::RouteMigrationTask>, Status> {

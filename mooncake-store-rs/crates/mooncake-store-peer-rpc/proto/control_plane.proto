@@ -17,6 +17,7 @@ service ControlPlaneService {
   rpc Release(ReleaseRequest) returns (ReleaseReply);
   rpc BatchRelease(BatchReleaseRequest) returns (BatchReleaseReply);
   rpc ListRoutesByReplicaOwner(ListRoutesByReplicaOwnerRequest) returns (ListRoutesByReplicaOwnerReply);
+  rpc ListRoutesByColdBacking(ListRoutesByColdBackingRequest) returns (ListRoutesByReplicaOwnerReply);
   rpc GetAllocationRouteReferences(GetAllocationRouteReferencesRequest) returns (GetAllocationRouteReferencesReply);
   rpc BatchReportRouteHits(BatchReportRouteHitsRequest) returns (BatchReportRouteHitsReply);
   rpc BatchTrackReplicaRoutes(BatchTrackReplicaRoutesRequest) returns (BatchTrackReplicaRoutesReply);
@@ -25,6 +26,7 @@ service ControlPlaneService {
   rpc GetMigrationExecutionStatus(GetMigrationExecutionStatusRequest) returns (GetMigrationExecutionStatusReply);
   rpc SubmitRouteMigration(SubmitMigrationTaskRequest) returns (RouteMigrationTask);
   rpc GetRouteMigration(GetRouteMigrationRequest) returns (RouteMigrationTask);
+  rpc CancelRouteMigration(GetRouteMigrationRequest) returns (RouteMigrationTask);
   rpc ListRouteMigrations(ListRouteMigrationsRequest) returns (ListRouteMigrationsReply);
   rpc TriggerColdTierOffload(TriggerColdTierOffloadRequest) returns (TriggerColdTierOffloadReply);
   rpc ManualColdTierGc(ManualColdTierGcRequest) returns (ManualColdTierGcReply);
@@ -90,6 +92,9 @@ enum MigrationMode {
   MIGRATION_MODE_UNSPECIFIED = 0;
   MIGRATION_MODE_COPY = 1;
   MIGRATION_MODE_MOVE = 2;
+  MIGRATION_MODE_DRAIN = 3;
+  // Executor-only move. source_segment identifies the device being drained.
+  MIGRATION_MODE_DRAIN_MOVE = 4;
 }
 
 enum MigrationExecutionState {
@@ -387,6 +392,14 @@ message ListRoutesByReplicaOwnerRequest {
   optional uint64 snapshot_epoch = 6;
 }
 
+message ListRoutesByColdBackingRequest {
+  string namespace = 1;
+  string authority = 2;
+  string cold_tier_id = 3;
+  optional string cursor = 4;
+  uint32 limit = 5;
+}
+
 message ListRoutesByReplicaOwnerReply {
   repeated ObjectRoute routes = 1;
   ErrorDetail error = 2;
@@ -500,7 +513,18 @@ message GetRouteMigrationRequest {
   string task_id = 1;
 }
 
-message ListRouteMigrationsRequest {}
+message ListRouteMigrationsRequest {
+  string after_id = 1;
+  uint32 limit = 2;
+}
+
+message DrainProgress {
+  string phase = 1;
+  uint64 scanned = 2;
+  uint64 migrated = 3;
+  uint64 reclaimed = 4;
+  uint64 in_flight = 5;
+}
 
 message RouteMigrationTask {
   string task_id = 1;
@@ -513,11 +537,13 @@ message RouteMigrationTask {
   uint64 created_at_ms = 8;
   uint64 updated_at_ms = 9;
   ErrorDetail error = 10;
+  DrainProgress drain = 11;
 }
 
 message ListRouteMigrationsReply {
   repeated RouteMigrationTask tasks = 1;
   ErrorDetail error = 2;
+  string next_cursor = 3;
 }
 
 message SegmentTargetChunk {

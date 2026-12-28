@@ -108,6 +108,23 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         )
     }
 
+    fn list_routes_by_cold_backing_page(
+        &self,
+        namespace: &str,
+        authority: &ClientStableId,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<mooncake_store_route::RouteOwnerPage> {
+        crate::route_directory::authority_list_routes_by_cold_backing_page(
+            namespace,
+            authority,
+            cold_tier_id,
+            cursor,
+            limit,
+        )
+    }
+
     fn compare_and_swap_route(
         &self,
         namespace: &str,

@@ -169,6 +169,7 @@ pub(super) enum ReplicaReadSelector {
     /// Select the cold tier backing replica for a cold read (SSD restore).
     #[allow(dead_code)] // cold restore read path
     ColdBacking,
+    DrainDevice(String),
     /// Explicit owner+segment selection; current production path uses segment-only.
     #[allow(dead_code)] // explicit replica migration
     OwnerAndSegment {

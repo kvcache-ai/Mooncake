@@ -126,8 +126,10 @@ impl LocalMigrationExecutionContext {
     ) -> Result<(LogicalObjectId, ExplicitMigrationPlan)> {
         let mode = match pb::MigrationMode::try_from(request.mode) {
             Ok(pb::MigrationMode::Copy) => ExplicitMigrationMode::Copy,
-            Ok(pb::MigrationMode::Move) => ExplicitMigrationMode::Move,
-            Ok(pb::MigrationMode::Unspecified) => {
+            Ok(pb::MigrationMode::Move | pb::MigrationMode::DrainMove) => {
+                ExplicitMigrationMode::Move
+            }
+            Ok(pb::MigrationMode::Drain | pb::MigrationMode::Unspecified) => {
                 return Err(StoreError::InvalidState(
                     "migration task is missing mode".to_string(),
                 ));
@@ -149,7 +151,11 @@ impl LocalMigrationExecutionContext {
         );
         let plan = ExplicitMigrationPlan {
             mode,
-            source: ReplicaReadSelector::Segment(SegmentName::new(request.source_segment.clone())),
+            source: if request.mode == pb::MigrationMode::DrainMove as i32 {
+                ReplicaReadSelector::DrainDevice(request.source_segment.clone())
+            } else {
+                ReplicaReadSelector::Segment(SegmentName::new(request.source_segment.clone()))
+            },
             target_segments: request
                 .target_segments
                 .iter()
@@ -209,6 +215,7 @@ impl LocalMigrationAdapter {
         if let Err(error) = std::thread::Builder::new()
             .name(worker_name)
             .spawn(move || {
+                let mut completed = std::collections::VecDeque::new();
                 while let Ok(work_item) = task_receiver.recv() {
                     worker_context.update_execution(
                         &work_item.execution_id,
@@ -230,6 +237,13 @@ impl LocalMigrationAdapter {
                                 panic_payload_message(payload)
                             ),
                         );
+                    }
+                    // Device drains can stream more moves than the task history retains.
+                    completed.push_back(execution_id);
+                    if completed.len() > super::MAX_TASKS {
+                        if let Some(id) = completed.pop_front() {
+                            worker_context.executions.lock().remove(&id);
+                        }
                     }
                 }
             })
@@ -261,7 +275,13 @@ impl MigrationService for LocalMigrationAdapter {
 
         let sequence = self.next_execution_id.fetch_add(1, Ordering::SeqCst);
         let execution_id = format!("{}-{sequence}", self.executor_stable_id.0);
-        self.executions.lock().insert(
+        let mut executions = self.executions.lock();
+        if executions.len() >= 2 * super::MAX_TASKS {
+            return Err(StoreError::Backpressure(
+                "migration executor queue is full".into(),
+            ));
+        }
+        executions.insert(
             execution_id.clone(),
             MigrationExecutionRecord {
                 state: pb::MigrationExecutionState::Pending,
@@ -269,6 +289,7 @@ impl MigrationService for LocalMigrationAdapter {
                 last_error: String::new(),
             },
         );
+        drop(executions);
         let send_result = self
             .task_sender
             .send(MigrationWorkItem {

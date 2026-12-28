@@ -157,6 +157,10 @@ Cold storage owns the staging buffers and their timeout policy.
 
 - `mooncake-store-client/src/client/migration/mod.rs` owns the task queue, retry budget,
   status polling and route completion checks.
+- `src/client/migration/drain.rs` advances one parent task per device, schedules
+  up to 16 object moves at a time and verifies that the device has no remaining
+  route references or outstanding I/O. The cold-tier module owns the device
+  state transition, conditional backing removal and usage accounting.
 - `src/client/migration/control.rs` connects the coordinator to the local
   executor, peer RPCs and the active route directory.
 - `src/client/migration/executor.rs` runs individual attempts. The migration kernel

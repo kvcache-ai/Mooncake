@@ -184,6 +184,10 @@ Each setting accepts an unsigned 32-bit integer. Zero is raised to one.
 Each coordinator retains at most 1,024 tasks in memory. At capacity, a new
 submission evicts the oldest finished task. If all slots are active, submission
 returns a backpressure error. Restarting the Store coordinator clears its queue.
+One device drain uses one coordinator slot and a window of at most 16 object
+moves, independent of the number of objects on the device. The executor retains
+the most recent 1,024 completed attempts. It rejects new work when active
+attempts and retained results together occupy 2,048 slots.
 
 ## `StoreClientBuilder`
 

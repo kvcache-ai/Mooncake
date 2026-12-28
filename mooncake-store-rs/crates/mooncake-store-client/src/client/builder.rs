@@ -714,6 +714,7 @@ impl StoreClientBuilder {
         });
         let migrations = Arc::new(NodeMigrations::new(
             executor,
+            storage_owner.clone(),
             nodes.clone(),
             RouteOperations::new(route_directory.clone(), provisional_lease.clone()),
             remote.clone(),

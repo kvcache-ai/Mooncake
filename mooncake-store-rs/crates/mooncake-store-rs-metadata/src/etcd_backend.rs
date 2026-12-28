@@ -498,6 +498,53 @@ impl EtcdMetadataBackend {
     }
 }
 
+impl EtcdMetadataBackend {
+    async fn index_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<etcd_client::KeyValue>, Option<String>)> {
+        if limit == 0 || limit > 1024 {
+            return Err(StoreError::InvalidState("invalid index page size".into()));
+        }
+        let start = match cursor {
+            Some(key) if key.starts_with(prefix) => format!("{key}\0"),
+            Some(_) => return Err(StoreError::InvalidState("invalid index cursor".into())),
+            None => prefix.to_string(),
+        };
+        let mut end = prefix.as_bytes().to_vec();
+        let last = end
+            .last_mut()
+            .ok_or_else(|| StoreError::InvalidState("empty index prefix".into()))?;
+        *last = last
+            .checked_add(1)
+            .ok_or_else(|| StoreError::InvalidState("invalid index prefix".into()))?;
+        let mut client = self.client().await?;
+        let mut response = client
+            .get(
+                start,
+                Some(GetOptions::new().with_range(end).with_limit(limit as i64)),
+            )
+            .await
+            .map_err(etcd_error("page metadata index"))?;
+        let next = if response.more() {
+            let key = response
+                .kvs()
+                .last()
+                .ok_or_else(|| StoreError::Metadata("missing page continuation".into()))?;
+            Some(
+                key.key_str()
+                    .map_err(|e| StoreError::Metadata(e.to_string()))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Ok((response.take_kvs(), next))
+    }
+}
+
 impl MetadataBackend for EtcdMetadataBackend {
     fn route_namespace(&self) -> String {
         format!(
@@ -955,6 +1002,31 @@ impl MetadataBackend for EtcdMetadataBackend {
         })
     }
 
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        self.block_on(async {
+            let (entries, next) = self
+                .index_page(
+                    self.config.keyspace.client_pattern().trim_end_matches('*'),
+                    cursor,
+                    limit,
+                )
+                .await?;
+            let now = now_ms();
+            let mut leases = Vec::new();
+            for kv in entries {
+                let lease: ClientLease = serde_json::from_slice(kv.value()).map_err(json_error)?;
+                if lease.expires_at_ms >= now {
+                    leases.push(lease);
+                }
+            }
+            Ok((leases, next))
+        })
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         let key = self
             .config
@@ -1338,6 +1410,29 @@ impl MetadataBackend for EtcdMetadataBackend {
             tenants.sort();
             tenants.dedup();
             Ok(tenants)
+        })
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        self.block_on(async {
+            let (entries, next) = self
+                .index_page(
+                    &self.tenant_index_keyspace.tenant_index_prefix(),
+                    cursor,
+                    limit,
+                )
+                .await?;
+            let tenants = entries
+                .iter()
+                .filter_map(|kv| {
+                    parse_tenant_index_entry(&self.tenant_index_keyspace, kv.key_str().ok()?)
+                })
+                .collect();
+            Ok((tenants, next))
         })
     }
 
@@ -2934,6 +3029,23 @@ mod tests {
             .list_live_clients()
             .expect("live client listing should succeed");
         assert_eq!(live, vec![draining]);
+    }
+
+    #[test]
+    fn etcd_device_and_lease_pages_resume_without_gaps() {
+        let Some(server) = EtcdTestServer::start() else {
+            return;
+        };
+        let backend = EtcdMetadataBackend::from_config(
+            EtcdMetadataConfig::new([server.endpoint()])
+                .keyspace(MetadataKeyspace::new("test/etcd-drain-pages")),
+        )
+        .expect("etcd backend should initialize");
+        crate::verify_drain_pages(
+            &backend,
+            sample_lease(ClientLifecycleState::Active),
+            sample_route(1),
+        );
     }
 
     #[test]

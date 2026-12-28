@@ -11,8 +11,9 @@ use super::registry::{
     authority_get, authority_get_allocation_route_reference_keys,
     authority_get_allocation_route_references, authority_get_many, authority_get_presence_many,
     authority_get_record, authority_get_records, authority_list_routes,
-    authority_list_routes_by_replica_owner, authority_list_routes_by_replica_owner_page,
-    authority_replace, authority_replace_many, bind_local_authority_service,
+    authority_list_routes_by_cold_backing_page, authority_list_routes_by_replica_owner,
+    authority_list_routes_by_replica_owner_page, authority_replace, authority_replace_many,
+    bind_local_authority_service,
 };
 use crate::shim::RouteAuthorityService;
 use crate::{RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage};
@@ -100,6 +101,21 @@ impl LocalRouteAuthority {
             owner,
             cursor,
             snapshot_epoch,
+            limit,
+        )
+    }
+
+    pub fn list_routes_by_cold_backing_page(
+        &self,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        authority_list_routes_by_cold_backing_page(
+            &self.namespace,
+            &self.authority,
+            cold_tier_id,
+            cursor,
             limit,
         )
     }

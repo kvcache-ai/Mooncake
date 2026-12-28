@@ -115,6 +115,50 @@ fn applied_and_conflicting_writes_report_the_observed_route() {
 }
 
 #[test]
+fn drain_routes_page_is_bounded_and_device_scoped() {
+    let directory = build_metadata_route_directory(
+        Arc::new(InMemoryMetadataBackend::new()),
+        Arc::new(InMemoryMetadataBackend::new()),
+    );
+    let ops = RouteOperations::new(directory, test_lease("owner"));
+    for index in 0..2050 {
+        let key = ObjectKey::new(format!("drain-{index:04}"));
+        let mut route = test_route(&key, 1);
+        route.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+            cold_tier_id: if index % 2 == 0 {
+                "device-a"
+            } else {
+                "device-b"
+            }
+            .into(),
+            object_locator: format!("drain-{index:04}"),
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            owner: test_lease("owner").runtime,
+            length: 1,
+            checksum: None,
+            replicas: Vec::new(),
+        });
+        assert!(ops.publish_route(&key, None, &route).unwrap().applied);
+    }
+
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let (page, next) = ops
+            .drain_routes_page("device-a", cursor.as_deref(), 128)
+            .unwrap();
+        assert!(page.len() <= 128);
+        seen.extend(page.into_iter().map(|route| route.key));
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 1025);
+    assert!(seen.windows(2).all(|window| window[0] < window[1]));
+}
+
+#[test]
 fn propagates_atomic_storage_errors() {
     let (store, ops) = setup();
     let key = ObjectKey::new("atomic-error");

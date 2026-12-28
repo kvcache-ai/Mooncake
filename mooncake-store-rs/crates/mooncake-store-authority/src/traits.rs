@@ -63,6 +63,12 @@ pub trait RouteTable: Send + Sync {
         limit: usize,
         snapshot_epoch: Option<u64>,
     ) -> Result<RouteOwnerPage>;
+    fn list_by_cold_backing_page(
+        &self,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RouteOwnerPage>;
     fn list_in_scope(&self, scope: &NamespaceScope) -> Vec<ObjectRoute>;
     fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute>;
     fn compare_and_swap(

@@ -21,6 +21,13 @@ pub struct RouteOwnerPageQuery {
     pub limit: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteColdBackingPageQuery {
+    pub cold_tier_id: String,
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
 pub(crate) trait RouteAuthorityClient: Send + Sync {
     fn batch_get_routes_many(
         &self,
@@ -113,6 +120,18 @@ pub(crate) trait RouteAuthorityClient: Send + Sync {
         query: &RouteOwnerPageQuery,
     ) -> Result<RouteOwnerPage>;
 
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _lease: &ClientLease,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _query: &RouteColdBackingPageQuery,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "cold device index pagination is unavailable".into(),
+        ))
+    }
+
     fn get_allocation_route_references(
         &self,
         _lease: &ClientLease,
@@ -193,6 +212,19 @@ pub trait RouteAuthorityService: Send + Sync {
         let _ = (namespace, authority, owner, cursor, snapshot_epoch, limit);
         Err(StoreError::Unsupported(
             "route authority does not implement bounded owner-route pagination".to_string(),
+        ))
+    }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _cold_tier_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "route authority does not implement cold-backing pagination".into(),
         ))
     }
 

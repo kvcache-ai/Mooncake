@@ -17,6 +17,123 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 impl StorageOwnerState {
+    /// Put a locally-owned device into drain mode. This is idempotent and uses
+    /// the metadata timestamp as the compare-and-swap fence, so a stale owner
+    /// cannot take over a device after a runtime epoch change.
+    pub(in crate::client) fn begin_device_drain(&self, device_id: &str) -> Result<()> {
+        let Some(device) = self.ensure_cold_tier_device_loaded(device_id)? else {
+            return Err(StoreError::NotFound(format!(
+                "cold tier device {device_id} not found"
+            )));
+        };
+        if device.state == ColdTierDeviceState::Draining {
+            return Ok(());
+        }
+        if !matches!(
+            device.state,
+            ColdTierDeviceState::Healthy
+                | ColdTierDeviceState::Full
+                | ColdTierDeviceState::DisabledByAdmin
+        ) {
+            return Err(StoreError::InvalidState(format!(
+                "cold tier device {device_id} is not drainable in state {:?}",
+                device.state
+            )));
+        }
+        let mut update = ColdTierDeviceUpdate::new(current_time_ms());
+        update.expected_updated_at_ms = Some(device.updated_at_ms);
+        update.state = Some(ColdTierDeviceState::Draining);
+        let updated = self.cold_tier_devices.update_device(device_id, update)?;
+        self.cold_tier_devices.upsert(updated);
+        Ok(())
+    }
+
+    /// Fence the device epoch on every page and before declaring it empty.
+    pub(in crate::client) fn device_drain_inflight(&self, device_id: &str) -> Result<bool> {
+        let Some(device) = self.ensure_cold_tier_device_loaded(device_id)? else {
+            return Err(StoreError::NotFound(format!(
+                "cold tier device {device_id} not found"
+            )));
+        };
+        if device.state != ColdTierDeviceState::Draining {
+            return Err(StoreError::InvalidState(format!(
+                "cold tier device {device_id} is not draining"
+            )));
+        }
+        Ok(device.reserved_bytes != 0
+            || self
+                .cold_tier_devices
+                .admission()
+                .device_restore_in_flight(device_id)
+                != 0)
+    }
+
+    /// Reclaim one backing after migration has published a readable hot route.
+    /// The route CAS first marks the exact backing pending-delete. Payload
+    /// removal then reuses the existing fail-closed cleanup path.
+    pub(in crate::client) fn reclaim_drain_backing(
+        &self,
+        device_id: &str,
+        route: &ObjectRoute,
+    ) -> Result<bool> {
+        let Some(backing) = route.cold_backing.as_ref() else {
+            return Ok(true);
+        };
+        if cold_tier_device_id(backing) != device_id || backing.owner != self.runtime {
+            return Ok(false);
+        }
+        let Some(current) = self.route_ops.load_route(&route.key)? else {
+            return Ok(true);
+        };
+        if current.version != route.version
+            || current
+                .cold_backing
+                .as_ref()
+                .is_none_or(|candidate| !same_cold_payload(candidate, backing))
+        {
+            self.sync_route(&current);
+            return Ok(false);
+        }
+        let pending = if backing.state == mooncake_store_core::ColdBackingState::PendingDelete
+            || current.state == RouteState::Deleting
+        {
+            current
+        } else {
+            let mut readable = false;
+            for replica in &current.replicas {
+                if self
+                    .nodes
+                    .get_client_lease(&replica.owner)?
+                    .is_some_and(|lease| {
+                        lease.state == mooncake_store_core::ClientLifecycleState::Active
+                    })
+                {
+                    readable = true;
+                    break;
+                }
+            }
+            if !readable {
+                return Ok(false);
+            }
+            let Some(pending) =
+                self.mark_materialized_cold_backing_pending_delete(&current, backing, true)?
+            else {
+                return Ok(false);
+            };
+            pending
+        };
+        let pending_backing = pending
+            .cold_backing
+            .as_ref()
+            .expect("pending drain route retains cold backing")
+            .clone();
+        let mut result = PendingDeleteGcResult::default();
+        Ok(matches!(
+            self.reclaim_pending_delete_cold_route(&pending, &pending_backing, &mut result)?,
+            ColdReclaimDisposition::Reclaimed | ColdReclaimDisposition::Gone
+        ))
+    }
+
     pub(in crate::client) fn accept_nof_owner_snapshot(
         &self,
         target_id: String,

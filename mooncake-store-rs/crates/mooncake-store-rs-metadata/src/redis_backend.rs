@@ -1433,6 +1433,46 @@ impl RedisMetadataBackend {
     }
 }
 
+impl RedisMetadataBackend {
+    // SSCAN COUNT is a hint. Resume within the same reply when Redis returns
+    // more than the caller's budget, including compact sets returned at once.
+    fn index_page(
+        &self,
+        index: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        let invalid = || StoreError::InvalidState("invalid index cursor".into());
+        let (scan, skip) = cursor
+            .unwrap_or("0:0")
+            .split_once(':')
+            .ok_or_else(invalid)?;
+        let scan: u64 = scan.parse().map_err(|_| invalid())?;
+        let skip: usize = skip.parse().map_err(|_| invalid())?;
+        let (next, keys): (u64, Vec<String>) =
+            self.query_readonly("page metadata index", |connection| {
+                redis::cmd("SSCAN")
+                    .arg(index)
+                    .arg(scan)
+                    .arg("COUNT")
+                    .arg(limit)
+                    .query(connection)
+            })?;
+        let end = skip.saturating_add(limit);
+        let continuation = if end < keys.len() {
+            Some(format!("{scan}:{end}"))
+        } else if next != 0 {
+            Some(format!("{next}:0"))
+        } else {
+            None
+        };
+        Ok((
+            keys.into_iter().skip(skip).take(limit).collect(),
+            continuation,
+        ))
+    }
+}
+
 impl MetadataBackend for RedisMetadataBackend {
     fn route_namespace(&self) -> String {
         self.route_namespace.clone()
@@ -1706,6 +1746,32 @@ impl MetadataBackend for RedisMetadataBackend {
 
     fn list_live_clients(&self) -> Result<Vec<ClientLease>> {
         self.list_live_clients_bounded(MAX_REDIS_LIST_ITEMS)
+    }
+
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        let (keys, next) = self.index_page(&self.keyspace.client_index(), cursor, limit)?;
+        if keys.is_empty() {
+            return Ok((Vec::new(), next));
+        }
+        let mut pipe = redis::pipe();
+        for key in &keys {
+            pipe.hget(key, self.keyspace.client_lease_field());
+        }
+        let values: Vec<Option<String>> =
+            self.query_readonly("page live leases", |connection| pipe.query(connection))?;
+        let now = now_ms();
+        let mut leases = Vec::new();
+        for payload in values.into_iter().flatten() {
+            let lease: ClientLease = serde_json::from_str(&payload).map_err(json_error)?;
+            if lease.expires_at_ms >= now {
+                leases.push(lease);
+            }
+        }
+        Ok((leases, next))
     }
 
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
@@ -1990,6 +2056,14 @@ impl MetadataBackend for RedisMetadataBackend {
         tenants.sort();
         tenants.dedup();
         Ok(tenants)
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        self.index_page(&self.tenant_index_keyspace.tenant_index(), cursor, limit)
     }
 
     fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {
@@ -3159,6 +3233,20 @@ mod tests {
                     .is_empty());
             }
         }
+    }
+
+    #[test]
+    fn redis_device_and_lease_pages_resume_without_gaps() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url()))
+            .expect("redis backend");
+        crate::verify_drain_pages(
+            &backend,
+            sample_lease(ClientLifecycleState::Active),
+            sample_route(1),
+        );
     }
 
     #[test]
