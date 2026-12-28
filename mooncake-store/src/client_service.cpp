@@ -3912,27 +3912,36 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
              replica_type == ReplicaType::MEMORY)) {
             auto responses =
                 master_client_.BatchPutEndWithLease(object_metas, replica_type);
-            if (responses.size() != group.keys.size()) {
-                for (size_t idx : group.indices) {
-                    finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
-                    complete_finalize_action(idx);
+            const bool rpc_unsupported =
+                !responses.empty() && !responses[0].has_value() &&
+                (responses[0].error() == ErrorCode::RPC_NOT_SUPPORTED ||
+                 responses[0].error() == ErrorCode::RPC_INCOMPATIBLE);
+            if (!rpc_unsupported) {
+                if (responses.size() != group.keys.size()) {
+                    for (size_t idx : group.indices) {
+                        finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                        complete_finalize_action(idx);
+                    }
+                    return;
+                }
+                for (size_t i = 0; i < responses.size(); ++i) {
+                    const size_t op_idx = group.indices[i];
+                    if (!responses[i]) {
+                        finalize_rpc_errors[op_idx] = responses[i].error();
+                        LOG(ERROR) << "Failed to BatchPutEndWithLease key "
+                                   << group.keys[i] << ": "
+                                   << toString(responses[i].error());
+                        complete_finalize_action(op_idx);
+                        continue;
+                    }
+                    (*out_granted_lease_ms)[op_idx] = responses[i].value();
+                    complete_finalize_action(op_idx);
                 }
                 return;
             }
-            for (size_t i = 0; i < responses.size(); ++i) {
-                const size_t op_idx = group.indices[i];
-                if (!responses[i]) {
-                    finalize_rpc_errors[op_idx] = responses[i].error();
-                    LOG(ERROR) << "Failed to BatchPutEndWithLease key "
-                               << group.keys[i] << ": "
-                               << toString(responses[i].error());
-                    complete_finalize_action(op_idx);
-                    continue;
-                }
-                (*out_granted_lease_ms)[op_idx] = responses[i].value();
-                complete_finalize_action(op_idx);
-            }
-            return;
+            // Rolling-upgrade fallback: older Master lacks
+            // BatchPutEndWithLease; commit via BatchPutEnd and leave granted
+            // lease = 0 (empty handle).
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {

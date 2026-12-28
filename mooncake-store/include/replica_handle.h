@@ -105,11 +105,13 @@ inline uint64_t ComputeScopedKeyHash(std::string_view tenant_id,
 }
 
 // Conservative clock-skew margin subtracted from a Master-granted lease TTL.
+// Returns 0 (forcing Master fallback) when the granted TTL is too short to
+// absorb cross-host clock skew safely.
 inline int64_t EffectiveLeaseTtlMs(int64_t master_granted_ttl_ms) {
     if (master_granted_ttl_ms <= 0) return 0;
     const int64_t clamped = std::min(master_granted_ttl_ms, kMaxLeaseTtlMs);
-    const int64_t margin = std::min<int64_t>(clamped / 10, 5000);
-    return clamped - margin;
+    const int64_t margin = std::clamp<int64_t>(clamped / 10, 1000, 5000);
+    return clamped > margin ? (clamped - margin) : 0;
 }
 
 // Wire layout (explicit little-endian, forward-compatible via header_size):

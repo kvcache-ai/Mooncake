@@ -6386,11 +6386,9 @@ std::vector<int64_t> RealClient::batch_get_into_by_handles(
                         // may still complete into it.
                         out[idx] = to_py_ret(fast_res[j]);
                     } else {
-                        // Scrub any torn/unverified bytes before Master
-                        // fallback.
-                        if (buffers[idx] != nullptr && sizes[idx] > 0) {
-                            std::memset(buffers[idx], 0, sizes[idx]);
-                        }
+                        // Buffer contents are undefined on error (may be GPU
+                        // memory; never host-memset). Master fallback
+                        // overwrites buffers[idx] on success.
                         fb_idx.push_back(idx);
                     }
                 }

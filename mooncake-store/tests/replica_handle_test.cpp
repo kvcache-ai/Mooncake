@@ -114,7 +114,8 @@ TEST(ReplicaHandleTest, RejectsKeyAndTenantBoundaryMismatch) {
 TEST(ReplicaHandleTest, EffectiveLeaseTtlAppliesClockSkewMargin) {
     EXPECT_EQ(EffectiveLeaseTtlMs(0), 0);
     EXPECT_EQ(EffectiveLeaseTtlMs(-100), 0);
-    EXPECT_EQ(EffectiveLeaseTtlMs(1000), 900);
+    EXPECT_EQ(EffectiveLeaseTtlMs(1000), 0);
+    EXPECT_EQ(EffectiveLeaseTtlMs(5000), 4000);
     EXPECT_EQ(EffectiveLeaseTtlMs(300000), 295000);
 }
 
