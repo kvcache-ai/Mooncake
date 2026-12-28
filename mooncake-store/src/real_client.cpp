@@ -5703,6 +5703,228 @@ RealClient::get_into_ranges_internal(
             memory_transfers.push_back(std::move(transfer));
             transfer_leases.push_back(&lease);
         };
+    struct ColdReadWindow {
+        size_t buffer_idx;
+        size_t key_idx;
+        size_t range_idx;
+        const std::string *key;
+        const RangedReadMetadata *metadata;
+        void *dst;
+        size_t src_offset;
+        size_t size;
+    };
+    std::vector<ColdReadWindow> pending_dfs_disk;
+    struct LocalDiskWave {
+        std::vector<ColdReadWindow> windows;
+        std::unordered_set<std::string> keys;
+    };
+    std::unordered_map<std::string, LocalDiskWave> pending_local_full;
+
+    auto ranges_overlap = [](const void *a_ptr, size_t a_size,
+                             const void *b_ptr, size_t b_size) {
+        if (a_size == 0 || b_size == 0) return false;
+        const auto a_start = reinterpret_cast<uintptr_t>(a_ptr);
+        const auto b_start = reinterpret_cast<uintptr_t>(b_ptr);
+        return a_start < b_start ? (b_start - a_start) < a_size
+                                 : (a_start - b_start) < b_size;
+    };
+    auto overlaps_pending_cold = [&](const void *dst, size_t size) {
+        for (const auto &w : pending_dfs_disk) {
+            if (ranges_overlap(w.dst, w.size, dst, size)) return true;
+        }
+        for (const auto &[endpoint, wave] : pending_local_full) {
+            (void)endpoint;
+            for (const auto &w : wave.windows) {
+                if (ranges_overlap(w.dst, w.size, dst, size)) return true;
+            }
+        }
+        return false;
+    };
+    auto flush_dfs_disk_wave = [&]() {
+        if (pending_dfs_disk.empty()) return;
+        auto wave = std::move(pending_dfs_disk);
+        pending_dfs_disk.clear();
+
+        std::vector<const ColdReadWindow *> dispatched;
+        std::vector<std::string> batch_keys;
+        std::vector<Replica::Descriptor> batch_replicas;
+        std::vector<Slice> batch_slices;
+        std::vector<uint64_t> batch_offsets;
+        std::vector<std::optional<BufferHandle>> staging_handles;
+        dispatched.reserve(wave.size());
+        batch_keys.reserve(wave.size());
+        batch_replicas.reserve(wave.size());
+        batch_slices.reserve(wave.size());
+        batch_offsets.reserve(wave.size());
+        staging_handles.reserve(wave.size());
+
+        auto dispatch_subwave = [&]() {
+            if (dispatched.empty()) return;
+            auto read_results = client_->BatchReadFileReplicaRanges(
+                batch_keys, batch_replicas, batch_slices, batch_offsets);
+            if (read_results.size() != dispatched.size()) {
+                LOG(ERROR) << "Cold range read response size mismatch: "
+                           << "expected " << dispatched.size() << ", got "
+                           << read_results.size();
+                for (const auto *w : dispatched) {
+                    results[w->buffer_idx][w->key_idx][w->range_idx] =
+                        tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                }
+            } else {
+                for (size_t idx = 0; idx < dispatched.size(); ++idx) {
+                    const auto &w = *dispatched[idx];
+                    auto &out = results[w.buffer_idx][w.key_idx][w.range_idx];
+                    if (!read_results[idx]) {
+                        out = tl::unexpected(read_results[idx].error());
+                        continue;
+                    }
+                    if (staging_handles[idx].has_value()) {
+                        if (auto copy = scatter_host_to_maybe_device(
+                                w.dst, staging_handles[idx]->ptr(), w.size,
+                                "ranged file-backed read, key: " + *w.key);
+                            !copy) {
+                            out = tl::unexpected(copy.error());
+                            continue;
+                        }
+                    }
+                    if (w.metadata->query_result.IsLeaseExpired()) {
+                        LOG(WARNING)
+                            << "lease_expired_before_data_transfer_completed "
+                            << "key=" << *w.key;
+                        out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    out = static_cast<int64_t>(w.size);
+                }
+            }
+            dispatched.clear();
+            batch_keys.clear();
+            batch_replicas.clear();
+            batch_slices.clear();
+            batch_offsets.clear();
+            staging_handles.clear();
+        };
+
+        for (const auto &w : wave) {
+            auto &out = results[w.buffer_idx][w.key_idx][w.range_idx];
+            if (w.metadata->query_result.IsLeaseExpired()) {
+                out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            const bool direct =
+                w.size == 0 ||
+                (w.metadata->replica.is_dfs_replica() &&
+                 can_use_direct_dfs_read(w.metadata->replica, {w.dst}));
+            if (direct) {
+                staging_handles.emplace_back(std::nullopt);
+                batch_slices.push_back(Slice{w.dst, w.size});
+            } else {
+                if (!client_buffer_allocator_) {
+                    out = tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    continue;
+                }
+                auto alloc_result = client_buffer_allocator_->allocate(w.size);
+                if (!alloc_result && !dispatched.empty()) {
+                    dispatch_subwave();
+                    if (w.metadata->query_result.IsLeaseExpired()) {
+                        out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    alloc_result = client_buffer_allocator_->allocate(w.size);
+                }
+                if (!alloc_result) {
+                    LOG(ERROR)
+                        << "Failed to allocate temp buffer for cold ranged "
+                        << "read, key: " << *w.key << ", size: " << w.size;
+                    out = tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    continue;
+                }
+                staging_handles.emplace_back(
+                    BufferHandle(std::move(*alloc_result)));
+                batch_slices.push_back(
+                    Slice{staging_handles.back()->ptr(), w.size});
+            }
+            dispatched.push_back(&w);
+            batch_keys.push_back(*w.key);
+            batch_replicas.push_back(w.metadata->replica);
+            batch_offsets.push_back(w.src_offset);
+        }
+        dispatch_subwave();
+    };
+    auto flush_local_disk_endpoint = [&](const std::string &endpoint) {
+        auto it = pending_local_full.find(endpoint);
+        if (it == pending_local_full.end() || it->second.windows.empty()) {
+            return;
+        }
+        auto wave = std::move(it->second.windows);
+        it->second.windows.clear();
+        it->second.keys.clear();
+
+        std::vector<const ColdReadWindow *> active;
+        std::unordered_map<std::string, std::vector<Slice>> objects;
+        active.reserve(wave.size());
+        objects.reserve(wave.size());
+        for (const auto &w : wave) {
+            if (!allow_query_refresh &&
+                w.metadata->query_result.IsLeaseExpired()) {
+                results[w.buffer_idx][w.key_idx][w.range_idx] =
+                    tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            active.push_back(&w);
+            objects.emplace(*w.key, std::vector<Slice>{{w.dst, w.size}});
+        }
+        if (active.empty()) return;
+
+        auto batch_res =
+            batch_get_into_offload_object_internal(endpoint, objects);
+        if (batch_res) {
+            for (const auto *w : active) {
+                auto &out = results[w->buffer_idx][w->key_idx][w->range_idx];
+                if (!allow_query_refresh &&
+                    w->metadata->query_result.IsLeaseExpired()) {
+                    out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                } else {
+                    out = static_cast<int64_t>(w->size);
+                }
+            }
+            return;
+        }
+        if (active.size() == 1) {
+            const auto *w = active[0];
+            results[w->buffer_idx][w->key_idx][w->range_idx] =
+                tl::unexpected(batch_res.error());
+            return;
+        }
+        for (const auto *w : active) {
+            auto &out = results[w->buffer_idx][w->key_idx][w->range_idx];
+            if (!allow_query_refresh &&
+                w->metadata->query_result.IsLeaseExpired()) {
+                out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            std::unordered_map<std::string, std::vector<Slice>> single{
+                {*w->key, std::vector<Slice>{{w->dst, w->size}}}};
+            auto single_res =
+                batch_get_into_offload_object_internal(endpoint, single);
+            if (!single_res) {
+                out = tl::unexpected(single_res.error());
+            } else if (!allow_query_refresh &&
+                       w->metadata->query_result.IsLeaseExpired()) {
+                out = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            } else {
+                out = static_cast<int64_t>(w->size);
+            }
+        }
+    };
+    auto flush_all_cold_waves = [&]() {
+        flush_dfs_disk_wave();
+        for (const auto &[endpoint, wave] : pending_local_full) {
+            if (!wave.windows.empty()) {
+                flush_local_disk_endpoint(endpoint);
+            }
+        }
+    };
     for (size_t i = 0; i < buffer_count; ++i) {
         if (!buffers[i] || (!buffer_capacities && capacities[i] == 0)) {
             continue;
@@ -5748,6 +5970,17 @@ RealClient::get_into_ranges_internal(
                 if (!direct_only &&
                     client_->CanUseLocalMemcpy(metadata.replica) &&
                     runtime_accelerator.FindDeviceForPointer(buffers[i])) {
+                    for (size_t k = 0; k < range_results.size(); ++k) {
+                        if (dst_offsets[k] <= capacities[i] &&
+                            sizes[k] <= capacities[i] - dst_offsets[k] &&
+                            overlaps_pending_cold(
+                                static_cast<char *>(buffers[i]) +
+                                    dst_offsets[k],
+                                sizes[k])) {
+                            flush_all_cold_waves();
+                            break;
+                        }
+                    }
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
                             if (dst_offsets[k] > capacities[i] ||
@@ -5918,14 +6151,105 @@ RealClient::get_into_ranges_internal(
 
             for (size_t k = 0; k < range_results.size(); ++k) {
                 const size_t dst_offset = dst_offsets[k];
+                const size_t src_offset = src_offsets[k];
+                const size_t size = sizes[k];
                 if (dst_offset > capacities[i] ||
-                    sizes[k] > capacities[i] - dst_offset) {
+                    size > capacities[i] - dst_offset ||
+                    is_object_range_overflow(
+                        src_offset, size,
+                        static_cast<size_t>(metadata.total_size))) {
                     continue;
                 }
 
+                void *dst = static_cast<char *>(buffers[i]) + dst_offset;
+                if (metadata.replica.is_disk_replica() ||
+                    metadata.replica.is_dfs_replica()) {
+                    if (overlaps_pending_cold(dst, size)) {
+                        flush_all_cold_waves();
+                    }
+                    pending_dfs_disk.push_back(ColdReadWindow{
+                        i, j, k, &keys[j], &metadata, dst, src_offset, size});
+                    continue;
+                }
+
+                if (metadata.replica.is_local_disk_replica()) {
+                    const auto &endpoint =
+                        metadata.replica.get_local_disk_descriptor()
+                            .transport_endpoint;
+                    if (src_offset == 0 && size == metadata.total_size) {
+                        if (overlaps_pending_cold(dst, size)) {
+                            flush_all_cold_waves();
+                        } else if (auto it = pending_local_full.find(endpoint);
+                                   it != pending_local_full.end() &&
+                                   it->second.keys.contains(keys[j])) {
+                            flush_local_disk_endpoint(endpoint);
+                        }
+                        auto &wave = pending_local_full[endpoint];
+                        wave.keys.insert(keys[j]);
+                        wave.windows.push_back(
+                            ColdReadWindow{i, j, k, &keys[j], &metadata, dst,
+                                           src_offset, size});
+                        continue;
+                    }
+                    if (overlaps_pending_cold(dst, size)) {
+                        flush_all_cold_waves();
+                    }
+                    if (!allow_query_refresh &&
+                        metadata.query_result.IsLeaseExpired()) {
+                        range_results[k] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    if (metadata.total_size >
+                        uint64_t(std::numeric_limits<int64_t>::max())) {
+                        continue;
+                    }
+                    const OffloadReadRange read_range{
+                        src_offset, static_cast<int64_t>(metadata.total_size)};
+                    std::unordered_map<std::string, std::vector<Slice>> objects{
+                        {keys[j], {{dst, size}}}};
+                    tl::expected<void, ErrorCode> read_res;
+                    if (can_use_pinned_restore_arena(endpoint, objects)) {
+                        read_res = batch_get_into_offload_object_internal(
+                            endpoint, objects, &read_range);
+                    } else if (!client_buffer_allocator_) {
+                        read_res =
+                            tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    } else if (auto alloc_result =
+                                   client_buffer_allocator_->allocate(size);
+                               !alloc_result) {
+                        read_res =
+                            tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    } else {
+                        BufferHandle tmp_handle(std::move(*alloc_result));
+                        std::unordered_map<std::string, std::vector<Slice>>
+                            tmp_objects{{keys[j], {{tmp_handle.ptr(), size}}}};
+                        read_res = batch_get_into_offload_object_internal(
+                            endpoint, tmp_objects, &read_range);
+                        if (read_res) {
+                            read_res = scatter_host_to_maybe_device(
+                                dst, tmp_handle.ptr(), size,
+                                "ranged file-backed read, key: " + keys[j]);
+                        }
+                    }
+                    if (!read_res) {
+                        range_results[k] = tl::unexpected(read_res.error());
+                    } else if (!allow_query_refresh &&
+                               metadata.query_result.IsLeaseExpired()) {
+                        range_results[k] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    } else {
+                        range_results[k] = static_cast<int64_t>(size);
+                    }
+                    continue;
+                }
+
+                if (overlaps_pending_cold(dst, size)) {
+                    flush_all_cold_waves();
+                }
                 range_results[k] = execute_ranged_read(
-                    keys[j], buffers[i], dst_offset, src_offsets[k], sizes[k],
-                    metadata, false, false);
+                    keys[j], buffers[i], dst_offset, src_offset, size, metadata,
+                    false, false);
                 if (!allow_query_refresh && range_results[k] &&
                     metadata.query_result.IsLeaseExpired()) {
                     range_results[k] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
@@ -5933,6 +6257,8 @@ RealClient::get_into_ranges_internal(
             }
         }
     }
+
+    flush_all_cold_waves();
 
     auto next_refresh_delay = [&]() {
         const auto now = std::chrono::steady_clock::now();
