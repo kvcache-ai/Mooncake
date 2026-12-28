@@ -2042,6 +2042,12 @@ Status RdmaTransport::buildTransferTasks(
     }
 #endif
     std::vector<std::vector<Slice *>> slices_by_device(context_list_.size());
+    struct PreparedRegion {
+        Slice::mr_key_t lkey;
+        std::shared_ptr<RdmaRegistrationLease> lease;
+    };
+    std::vector<std::vector<PreparedRegion>> regions_by_device;
+    if constexpr (prepare_only) regions_by_device.resize(context_list_.size());
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -2376,8 +2382,13 @@ Status RdmaTransport::buildTransferTasks(
                 const auto &local_buffer =
                     local_segment_desc->buffers[buffer_id];
                 slice->rdma.source_lkey = local_buffer.lkey[device_id];
-                if (!acquireSliceRegistrationLease(
-                        slice, local_buffer.rdma_lease.ptr.get())) {
+                if constexpr (prepare_only) {
+                    // Keep the registration identity, not an in-flight claim.
+                    // An idle handle must not block unregisterLocalMemory().
+                    regions_by_device[device_id].push_back(
+                        {slice->rdma.source_lkey, local_buffer.rdma_lease.ptr});
+                } else if (!acquireSliceRegistrationLease(
+                               slice, local_buffer.rdma_lease.ptr.get())) {
                     fail_task_and_cleanup(task, slice, current_task_index);
                     LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
                                   "submit for buffer still draining addr="
@@ -2435,21 +2446,19 @@ Status RdmaTransport::buildTransferTasks(
         struct Route {
             std::shared_ptr<RdmaContext> context;
             std::vector<Slice *> slices;
-            std::vector<Slice::mr_key_t> local_keys;
+            std::vector<PreparedRegion> regions;
         };
         std::vector<Route> routes;
         for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
             auto &slices = slices_by_device[dev];
             if (slices.empty()) continue;
-            auto &context = context_list_[dev];
-            auto &route =
-                routes.emplace_back(Route{context, std::move(slices), {}});
-            route.local_keys.reserve(route.slices.size());
-            for (auto *slice : route.slices)
-                route.local_keys.push_back(slice->rdma.source_lkey);
+            routes.push_back({context_list_[dev], std::move(slices),
+                              std::move(regions_by_device[dev])});
         }
         *post = [routes = std::move(routes)] {
-            Status result = Status::OK();
+            // Validate every local key before publishing any slice. A drained
+            // registration stays closed even if the address is reused.
+            bool registered = true;
             for (const auto &route : routes) {
                 for (size_t i = 0; i < route.slices.size(); ++i) {
                     auto *slice = route.slices[i];
@@ -2460,13 +2469,28 @@ Status RdmaTransport::buildTransferTasks(
                     const auto dest_addr = slice->rdma.dest_addr;
                     slice->rdma = {};
                     slice->rdma.dest_addr = dest_addr;
-                    slice->rdma.source_lkey = route.local_keys[i];
+                    const auto &region = route.regions[i];
+                    slice->rdma.source_lkey = region.lkey;
+                    if (!acquireSliceRegistrationLease(slice,
+                                                       region.lease.get()))
+                        registered = false;
                     slice->rdma.retry_cnt =
                         slice->task->request->advise_retry_cnt;
                     slice->rdma.max_retry_cnt = globalConfig().retry_cnt;
                     slice->status = Slice::PENDING;
                     slice->ts = 0;
                 }
+            }
+            if (!registered) {
+                // Terminal callbacks also release claims acquired earlier.
+                for (const auto &route : routes)
+                    for (auto *slice : route.slices) slice->markFailed();
+                return Status::BatchBusy(
+                    "Prepared local RDMA registration is draining");
+            }
+
+            Status result = Status::OK();
+            for (const auto &route : routes) {
                 if (!route.context->active() ||
                     route.context->submitPostSend(route.slices) != 0) {
                     for (auto *slice : route.slices) slice->markFailed();

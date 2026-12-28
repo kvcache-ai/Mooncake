@@ -36,6 +36,7 @@
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_registration_lease.h"
 #include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
@@ -484,6 +485,53 @@ TEST_F(SubmitTransferTaskTest, TopologyMissIsNotReportedAsInactiveRnic) {
               std::string::npos)
         << message;
     EXPECT_EQ(message.find("RNIC"), std::string::npos) << message;
+}
+
+TEST_F(SubmitTransferTaskTest, PreparedPostsHoldLeaseOnlyWhileInFlight) {
+    auto &context = *transport_->getContextList()[local_device_id_];
+    RdmaContextTestPeer::setTransferWorkerCount(context, 1);
+    RdmaContextTestPeer::bindEndpointStore(
+        context, std::make_shared<SIEVEEndpointStore>(8));
+    auto pool = std::make_shared<WorkerPool>(context);
+    WorkerPoolTestPeer::stopWorkers(*pool);
+    RdmaContextTestPeer::bindWorkerPool(context, pool);
+
+    auto desc = std::make_shared<SegmentDesc>(
+        *metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID));
+    for (const auto &hca : desc->topology.getHcaList()) {
+        desc->devices.emplace_back();
+        desc->devices.back().name = hca;
+    }
+    auto lease = RdmaRegistrationLease::create();
+    desc->buffers[0].rdma_lease.ptr = lease;
+    desc->rebuildBufferRangeIndex();
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, desc->name, std::move(desc));
+
+    Transport::TransferRequest request{};
+    request.opcode = Transport::TransferRequest::WRITE;
+    request.source = reinterpret_cast<void *>(kBufferAddr);
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = kBufferAddr;
+    request.length = 64;
+    Transport::TransferTask active, stale;
+    active.request = stale.request = &request;
+    Transport::PreparedPost first, second;
+    ASSERT_TRUE(transport_->prepareTransferTasks({&active}, first).ok());
+    ASSERT_TRUE(transport_->prepareTransferTasks({&stale}, second).ok());
+    EXPECT_EQ(lease->inflight(), 0u);
+    ASSERT_TRUE(first().ok());
+    auto queued = WorkerPoolTestPeer::takeQueuedSlices(*pool);
+    ASSERT_EQ(queued.size(), 1u);
+    EXPECT_EQ(lease->inflight(), 1u);
+    queued.front()->markSuccess();
+    EXPECT_EQ(lease->inflight(), 0u);
+
+    // A plan built before an unregister must never post its cached lkey.
+    ASSERT_EQ(lease->drain(0), 0);
+    EXPECT_FALSE(second().ok());
+    EXPECT_TRUE(WorkerPoolTestPeer::takeQueuedSlices(*pool).empty());
+    EXPECT_EQ(stale.failed_slice_count, 1u);
+    EXPECT_EQ(lease->inflight(), 0u);
 }
 
 TEST_F(SubmitTransferTaskTest,
