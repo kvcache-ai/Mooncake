@@ -37,7 +37,17 @@ use mooncake_store_route::placement::ResolvedReplicationPolicy;
 use mooncake_store_rs_transport::{
     Opcode, SegmentInfo, TransferBatchHints, TransferPacingMode, TransferRequest,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+pub(super) struct PendingRangeReadFragment {
+    pub(super) buf_idx: usize,
+    pub(super) key_idx: usize,
+    pub(super) frag_idx: usize,
+    pub(super) resolved_idx: usize,
+    pub(super) dst_ptr: *mut u8,
+    pub(super) src_offset: usize,
+    pub(super) size: usize,
+}
 use std::ffi::c_void;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -4547,7 +4557,7 @@ impl StoreClient {
         Ok(target_offset)
     }
 
-    fn replica_storage_target_offset(
+    pub(super) fn replica_storage_target_offset(
         info: &SegmentInfo,
         target_chunks: &[SegmentTargetChunk],
         replica: &ReplicaRoute,
@@ -4596,7 +4606,7 @@ impl StoreClient {
         resolved
     }
 
-    fn replica_target_chunks(&self, replica: &ReplicaRoute) -> Result<Vec<SegmentTargetChunk>> {
+    pub(super) fn replica_target_chunks(&self, replica: &ReplicaRoute) -> Result<Vec<SegmentTargetChunk>> {
         {
             let state = self.state.lock();
             if let Some(target_chunks) =
@@ -5421,7 +5431,7 @@ impl StoreClient {
     /// `memcpy` lock-free. Remote fragments share per-segment metadata lookups and submit
     /// bounded RDMA/TCP transfer batches, falling back per fragment if a batch fails so
     /// healthy fragments preserve partial-success semantics.
-    fn execute_range_reads_batched(
+    pub(super) fn execute_range_reads_batched(
         &self,
         resolved: &[ResolvedObject],
         fragments: &[PendingRangeReadFragment],
@@ -5639,6 +5649,8 @@ impl StoreClient {
                 entry.replica.owner.clone(),
                 entry.replica.segment_name.clone(),
             );
+            // Cache failed segment opens as `None` for the duration of this call so an
+            // unreachable peer is not retried for every fragment targeting it.
             let segment_meta = remote_segments.entry(seg_key).or_insert_with(|| {
                 let target_chunks = self.replica_target_chunks(&entry.replica).ok()?;
                 let open_segment_name =
@@ -5729,9 +5741,15 @@ impl StoreClient {
                         request_deadline,
                     )
                     .map_err(StoreError::from);
-                let free_result = transport.free_batch(batch_id);
-                wait_result?;
-                free_result
+                if let Err(error) = transport.free_batch(batch_id) {
+                    warn!(
+                        runtime = %self.lease.runtime,
+                        batch_id,
+                        error = %error,
+                        "failed to free remote range read transfer batch"
+                    );
+                }
+                wait_result
             })();
 
             match batch_result {

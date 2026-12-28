@@ -3,7 +3,7 @@ use super::health::{ClientLeasePublisher, HealthChannel, HealthUpdate, Heartbeat
 use super::helpers::{scatter_into_buffers, ResolvedObject};
 use super::membership_sync::flush_async_delete_pending;
 use super::remote::{ColdDeleteTarget, DeletePendingEntry};
-use super::runtime_io::ReadableRuntimeRefresh;
+use super::runtime_io::{PendingRangeReadFragment, ReadableRuntimeRefresh};
 use super::runtime_write::{BatchCreatePlan, BatchPutItem};
 use super::state_core::WriteMode;
 use super::types::{
@@ -2276,16 +2276,6 @@ impl MooncakeCompatibilityFacade for StoreClient {
             query_cache,
         )
     }
-}
-
-struct PendingRangeReadFragment {
-    buf_idx: usize,
-    key_idx: usize,
-    frag_idx: usize,
-    resolved_idx: usize,
-    dst_ptr: *mut u8,
-    src_offset: usize,
-    size: usize,
 }
 
 impl StoreClient {

@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
 use mooncake_store_core::{ClientLifecycleState, Result, StoreError};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
-use mooncake_store_rs_transport::{SegmentInfo, TransferProgress, TransferRequest};
+use mooncake_store_rs_transport::{
+    SegmentInfo, TransferProgress, TransferRequest, TransferStatus,
+};
 use mooncake_store_test_utils::transport::TestTransport;
 use parking_lot::Mutex;
 
@@ -16,12 +19,56 @@ use crate::{
 
 use super::{storage_config_with_bytes, test_future_expiry_ms};
 
+struct AllocatePauseGate {
+    state: StdMutex<(bool, bool)>,
+    cvar: Condvar,
+}
+
+impl AllocatePauseGate {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new((false, false)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn pause_and_wait(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.cvar.notify_all();
+        while !guard.1 {
+            guard = self.cvar.wait(guard).unwrap();
+        }
+    }
+
+    fn wait_until_paused(&self) {
+        let mut guard = self.state.lock().unwrap();
+        while !guard.0 {
+            guard = self.cvar.wait(guard).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
 struct CountingTransport {
     inner: TestTransport,
     allocate_calls: AtomicUsize,
     submit_calls: AtomicUsize,
     submitted_requests: AtomicUsize,
     fail_if_remote_offset_in: Mutex<Option<(u64, u64)>>,
+    fail_open_segment_name: Mutex<Option<String>>,
+    opened_segments: Mutex<Vec<String>>,
+    skip_next_submit_copy: AtomicBool,
+    fail_next_overall_status: AtomicBool,
+    fail_free_batch: AtomicBool,
+    validate_registered_source: AtomicBool,
+    registered_ranges: Mutex<BTreeMap<usize, usize>>,
+    pause_next_allocate: Mutex<Option<Arc<AllocatePauseGate>>>,
 }
 
 impl CountingTransport {
@@ -32,6 +79,14 @@ impl CountingTransport {
             submit_calls: AtomicUsize::new(0),
             submitted_requests: AtomicUsize::new(0),
             fail_if_remote_offset_in: Mutex::new(None),
+            fail_open_segment_name: Mutex::new(None),
+            opened_segments: Mutex::new(Vec::new()),
+            skip_next_submit_copy: AtomicBool::new(false),
+            fail_next_overall_status: AtomicBool::new(false),
+            fail_free_batch: AtomicBool::new(false),
+            validate_registered_source: AtomicBool::new(false),
+            registered_ranges: Mutex::new(BTreeMap::new()),
+            pause_next_allocate: Mutex::new(None),
         }
     }
 
@@ -43,6 +98,7 @@ impl CountingTransport {
         self.allocate_calls.store(0, Ordering::SeqCst);
         self.submit_calls.store(0, Ordering::SeqCst);
         self.submitted_requests.store(0, Ordering::SeqCst);
+        self.opened_segments.lock().clear();
     }
 }
 
@@ -56,6 +112,17 @@ impl StoreTransport for CountingTransport {
     }
 
     fn open_segment(&self, name: &str) -> Result<u64> {
+        self.opened_segments.lock().push(name.to_string());
+        if self
+            .fail_open_segment_name
+            .lock()
+            .as_deref()
+            .is_some_and(|blocked| blocked == name)
+        {
+            return Err(StoreError::Transport(format!(
+                "injected open_segment failure for {name}"
+            )));
+        }
         self.inner.open_segment(name)
     }
 
@@ -80,26 +147,56 @@ impl StoreTransport for CountingTransport {
     }
 
     fn register_memory(&self, addr: *mut c_void, size: usize) -> Result<()> {
-        self.inner.register_memory(addr, size)
+        self.inner.register_memory(addr, size)?;
+        self.registered_ranges.lock().insert(addr as usize, size);
+        Ok(())
     }
 
     fn unregister_memory(&self, addr: *mut c_void, size: usize) -> Result<()> {
-        self.inner.unregister_memory(addr, size)
+        self.inner.unregister_memory(addr, size)?;
+        self.registered_ranges.lock().remove(&(addr as usize));
+        Ok(())
     }
 
     fn allocate_batch(&self, size: usize) -> Result<u64> {
         self.allocate_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.pause_next_allocate.lock().take();
+        if let Some(gate) = gate {
+            gate.pause_and_wait();
+        }
         self.inner.allocate_batch(size)
     }
 
     fn free_batch(&self, batch: u64) -> Result<()> {
-        self.inner.free_batch(batch)
+        let result = self.inner.free_batch(batch);
+        if self.fail_free_batch.load(Ordering::SeqCst) {
+            return Err(StoreError::Transport(
+                "injected free_batch failure".to_string(),
+            ));
+        }
+        result
     }
 
     fn submit(&self, batch: u64, requests: &[TransferRequest]) -> Result<()> {
         self.submit_calls.fetch_add(1, Ordering::SeqCst);
         self.submitted_requests
             .fetch_add(requests.len(), Ordering::SeqCst);
+        if self.validate_registered_source.load(Ordering::SeqCst) {
+            let ranges = self.registered_ranges.lock();
+            for req in requests {
+                let start = req.source as usize;
+                let end = start.saturating_add(req.length as usize);
+                let covered = ranges
+                    .iter()
+                    .any(|(&base, &len)| start >= base && end <= base.saturating_add(len));
+                if !covered {
+                    return Err(StoreError::Transport(format!(
+                        "destination buffer {:p} (len={}) is not registered",
+                        req.source, req.length
+                    )));
+                }
+            }
+        }
         if let Some((fail_start, fail_end)) = *self.fail_if_remote_offset_in.lock() {
             if requests
                 .iter()
@@ -110,6 +207,9 @@ impl StoreTransport for CountingTransport {
                 ));
             }
         }
+        if self.skip_next_submit_copy.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
         self.inner.submit(batch, requests)
     }
 
@@ -118,6 +218,12 @@ impl StoreTransport for CountingTransport {
     }
 
     fn overall_status(&self, batch: u64) -> Result<TransferProgress> {
+        if self.fail_next_overall_status.swap(false, Ordering::SeqCst) {
+            return Ok(TransferProgress {
+                status: TransferStatus::Failed,
+                transferred_bytes: 0,
+            });
+        }
         self.inner.overall_status(batch)
     }
 }
@@ -521,4 +627,383 @@ fn get_into_ranges_local_multi_fragment_copies_exact_slices_across_buffers() {
         }
         assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn get_into_ranges_does_not_reread_chunk_when_free_batch_fails_after_wait() {
+    let (owner, reader, transport) = build_remote_pair(None);
+    let keys = ["kv/free-0", "kv/free-1", "kv/free-2", "kv/free-3"];
+    let payloads = (0..4)
+        .map(|i| vec![0x20u8 + i as u8; 64])
+        .collect::<Vec<_>>();
+    for (key, payload) in keys.iter().zip(payloads.iter()) {
+        owner.put(key, payload).expect("owner put should succeed");
+    }
+
+    let mut dst = vec![0u8; 4 * 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+    let dst_offsets_owned: Vec<[usize; 1]> = (0..4).map(|i| [i * 64]).collect();
+    let dst_offsets: Vec<&[usize]> = dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
+    let src_zero = [0usize];
+    let size_one = [64usize];
+    let src_offsets = vec![src_zero.as_slice(); 4];
+    let sizes = vec![size_one.as_slice(); 4];
+
+    transport.reset_counts();
+    transport.fail_free_batch.store(true, Ordering::SeqCst);
+    let result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[dst_offsets.as_slice()],
+            &[src_offsets.as_slice()],
+            &[sizes.as_slice()],
+        )
+    };
+    transport.fail_free_batch.store(false, Ordering::SeqCst);
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(result, vec![vec![vec![64]; 4]]);
+    for i in 0..4 {
+        assert_eq!(&dst[i * 64..(i + 1) * 64], payloads[i].as_slice());
+    }
+    // Completed wait must not trigger per-fragment fallback re-reads when free_batch fails.
+    assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.submitted_requests.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn get_into_ranges_falls_back_per_fragment_on_wait_phase_failure() {
+    let (owner, reader, transport) = build_remote_pair(None);
+    let keys = ["kv/wait-0", "kv/wait-1", "kv/wait-2", "kv/wait-3"];
+    let payloads = (0..4)
+        .map(|i| vec![0x40u8 + i as u8; 64])
+        .collect::<Vec<_>>();
+    for (key, payload) in keys.iter().zip(payloads.iter()) {
+        owner.put(key, payload).expect("owner put should succeed");
+    }
+
+    let mut dst = vec![0u8; 4 * 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+    let dst_offsets_owned: Vec<[usize; 1]> = (0..4).map(|i| [i * 64]).collect();
+    let dst_offsets: Vec<&[usize]> = dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
+    let src_zero = [0usize];
+    let size_one = [64usize];
+    let src_offsets = vec![src_zero.as_slice(); 4];
+    let sizes = vec![size_one.as_slice(); 4];
+
+    transport.reset_counts();
+    transport.skip_next_submit_copy.store(true, Ordering::SeqCst);
+    transport
+        .fail_next_overall_status
+        .store(true, Ordering::SeqCst);
+    let result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[dst_offsets.as_slice()],
+            &[src_offsets.as_slice()],
+            &[sizes.as_slice()],
+        )
+    };
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(result, vec![vec![vec![64]; 4]]);
+    for i in 0..4 {
+        assert_eq!(&dst[i * 64..(i + 1) * 64], payloads[i].as_slice());
+    }
+    // 1 initial batch whose wait fails + 4 per-fragment fallback submits.
+    assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(transport.submitted_requests.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn get_into_ranges_splits_fragment_exceeding_max_registration_bytes() {
+    let (owner, reader, transport) = build_remote_pair(None);
+    let keys = ["kv/split-0", "kv/split-1"];
+    let payloads = (0..2)
+        .map(|i| {
+            (0..64)
+                .map(|b| (i as u8).wrapping_mul(67).wrapping_add(b as u8))
+                .collect::<Vec<u8>>()
+        })
+        .collect::<Vec<_>>();
+    for (key, payload) in keys.iter().zip(payloads.iter()) {
+        owner.put(key, payload).expect("owner put should succeed");
+    }
+
+    let mut dst = vec![0u8; 2 * 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+    // Limit each transfer request to 16 bytes after buffer registration so each
+    // 64-byte fragment splits into 4 TransferRequests inside one batch.
+    transport.inner.set_max_registration_bytes(Some(16));
+
+    let dst_offsets_owned: Vec<[usize; 1]> = (0..2).map(|i| [i * 64]).collect();
+    let dst_offsets: Vec<&[usize]> = dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
+    let src_zero = [0usize];
+    let size_one = [64usize];
+    let src_offsets = vec![src_zero.as_slice(); 2];
+    let sizes = vec![size_one.as_slice(); 2];
+
+    transport.reset_counts();
+    let result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[dst_offsets.as_slice()],
+            &[src_offsets.as_slice()],
+            &[sizes.as_slice()],
+        )
+    };
+    transport.inner.set_max_registration_bytes(None);
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(result, vec![vec![vec![64], vec![64]]]);
+    assert_eq!(&dst[0..64], payloads[0].as_slice());
+    assert_eq!(&dst[64..128], payloads[1].as_slice());
+    assert_eq!(transport.allocate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.submitted_requests.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn get_into_ranges_isolates_remote_segment_open_failure() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let ok_transport = TestTransport::new("range-open-ok-seg");
+    let bad_transport = ok_transport.peer("range-open-bad-seg");
+    let reader_transport = Arc::new(CountingTransport::from_inner(
+        ok_transport.peer("range-open-reader-seg"),
+    ));
+
+    let owner_ok = StoreClientBuilder::new(metadata.clone(), "range-open-owner-ok")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .label("role", "ok")
+        .segment_name("range-open-ok-seg")
+        .transport(Arc::new(ok_transport))
+        .local_memory(storage_config_with_bytes(32 * 1024))
+        .routed_writes(
+            PlacementPlanner::new(metadata.clone()).require_label("role", "ok"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("owner_ok should build");
+    owner_ok
+        .register_local_memory()
+        .expect("owner_ok register");
+
+    let owner_bad = StoreClientBuilder::new(metadata.clone(), "range-open-owner-bad")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .label("role", "bad")
+        .segment_name("range-open-bad-seg")
+        .transport(Arc::new(bad_transport))
+        .local_memory(storage_config_with_bytes(32 * 1024))
+        .routed_writes(
+            PlacementPlanner::new(metadata.clone()).require_label("role", "bad"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("owner_bad should build");
+    owner_bad
+        .register_local_memory()
+        .expect("owner_bad register");
+
+    let reader = StoreClientBuilder::new(metadata, "range-open-reader")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "false")
+        .segment_name("range-open-reader-seg")
+        .transport(reader_transport.clone())
+        .local_memory(storage_config_with_bytes(16 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("reader should build");
+    reader.register_local_memory().expect("reader register");
+
+    let ok_payload_0 = vec![0x51u8; 64];
+    let ok_payload_1 = vec![0x52u8; 64];
+    let bad_payload_0 = vec![0x61u8; 64];
+    let bad_payload_1 = vec![0x62u8; 64];
+    let ok_route_0 = owner_ok.put("kv/ok-0", &ok_payload_0).expect("put ok-0");
+    let ok_route_1 = owner_ok.put("kv/ok-1", &ok_payload_1).expect("put ok-1");
+    let bad_route_0 = owner_bad.put("kv/bad-0", &bad_payload_0).expect("put bad-0");
+    let bad_route_1 = owner_bad.put("kv/bad-1", &bad_payload_1).expect("put bad-1");
+    assert_eq!(ok_route_0.replicas[0].owner, *owner_ok.runtime_id());
+    assert_eq!(ok_route_1.replicas[0].owner, *owner_ok.runtime_id());
+    assert_eq!(bad_route_0.replicas[0].owner, *owner_bad.runtime_id());
+    assert_eq!(bad_route_1.replicas[0].owner, *owner_bad.runtime_id());
+
+    let bad_open_name = reader
+        .replica_transport_open_segment_name(&bad_route_0.replicas[0])
+        .expect("bad open segment name");
+    *reader_transport.fail_open_segment_name.lock() = Some(bad_open_name.clone());
+
+    let keys = ["kv/ok-0", "kv/bad-0", "kv/ok-1", "kv/bad-1"];
+    let mut dst = vec![0u8; 4 * 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+    let dst_offsets_owned: Vec<[usize; 2]> = (0..4).map(|i| [i * 64, i * 64 + 32]).collect();
+    let dst_offsets: Vec<&[usize]> = dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
+    let src_two = [0usize, 32];
+    let size_two = [32usize, 32];
+    let src_offsets = vec![src_two.as_slice(); 4];
+    let sizes = vec![size_two.as_slice(); 4];
+
+    reader_transport.reset_counts();
+    let result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[dst_offsets.as_slice()],
+            &[src_offsets.as_slice()],
+            &[sizes.as_slice()],
+        )
+    };
+
+    assert_eq!(
+        result,
+        vec![vec![
+            vec![32, 32],
+            vec![-1, -1],
+            vec![32, 32],
+            vec![-1, -1],
+        ]]
+    );
+    assert_eq!(&dst[0..64], ok_payload_0.as_slice());
+    assert_eq!(&dst[64..128], &[0u8; 64]);
+    assert_eq!(&dst[128..192], ok_payload_1.as_slice());
+    assert_eq!(&dst[192..256], &[0u8; 64]);
+    assert_eq!(reader_transport.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_transport.submitted_requests.load(Ordering::SeqCst), 4);
+    let bad_open_attempts = reader_transport
+        .opened_segments
+        .lock()
+        .iter()
+        .filter(|name| name.as_str() == bad_open_name)
+        .count();
+    assert_eq!(
+        bad_open_attempts, 1,
+        "failed segment open should be cached for the current call across all 4 fragments"
+    );
+
+    // Clearing the injected failure must allow the next call to open and read normally.
+    *reader_transport.fail_open_segment_name.lock() = None;
+    reader_transport.reset_counts();
+    let retry_result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[dst_offsets.as_slice()],
+            &[src_offsets.as_slice()],
+            &[sizes.as_slice()],
+        )
+    };
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(retry_result, vec![vec![vec![32, 32]; 4]]);
+    assert_eq!(&dst[64..128], bad_payload_0.as_slice());
+    assert_eq!(&dst[192..256], bad_payload_1.as_slice());
+    assert_eq!(reader_transport.submit_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reader_transport.submitted_requests.load(Ordering::SeqCst), 8);
+}
+
+#[test]
+fn get_into_ranges_handles_concurrent_unregister_buffer() {
+    let (owner, reader, transport) = build_remote_pair(None);
+    let payload_unreg = vec![0x81u8; 64];
+    let payload_keep = vec![0x92u8; 64];
+    owner
+        .put("kv/conc-unreg", &payload_unreg)
+        .expect("put conc-unreg");
+    owner
+        .put("kv/conc-keep", &payload_keep)
+        .expect("put conc-keep");
+
+    let mut buf_unreg = vec![0u8; 64];
+    let mut buf_keep = vec![0u8; 64];
+    reader
+        .register_buffer(buf_unreg.as_mut_ptr().cast(), buf_unreg.len())
+        .expect("buf_unreg register");
+    reader
+        .register_buffer(buf_keep.as_mut_ptr().cast(), buf_keep.len())
+        .expect("buf_keep register");
+
+    transport
+        .validate_registered_source
+        .store(true, Ordering::SeqCst);
+    let gate = Arc::new(AllocatePauseGate::new());
+    *transport.pause_next_allocate.lock() = Some(gate.clone());
+    transport.reset_counts();
+
+    let keys_unreg = ["kv/conc-unreg"];
+    let keys_keep = ["kv/conc-keep"];
+    let zero_off = [0usize];
+    let size_one = [64usize];
+    let dst_one = [zero_off.as_slice()];
+    let src_one = [zero_off.as_slice()];
+    let sizes_one = [size_one.as_slice()];
+    let unreg_addr = buf_unreg.as_mut_ptr() as usize;
+    let unreg_len = buf_unreg.len();
+
+    let result = std::thread::scope(|scope| {
+        let unreg_gate = gate.clone();
+        let reader_ref = &reader;
+        let handle = scope.spawn(move || {
+            unreg_gate.wait_until_paused();
+            reader_ref
+                .unregister_buffer(unreg_addr as *mut c_void, unreg_len)
+                .expect("concurrent unregister_buffer should succeed");
+            unreg_gate.release();
+        });
+
+        let read_result = unsafe {
+            reader.get_into_ranges(
+                "default",
+                &[buf_unreg.as_mut_ptr(), buf_keep.as_mut_ptr()],
+                &[buf_unreg.len(), buf_keep.len()],
+                &[&keys_unreg, &keys_keep],
+                &[&dst_one, &dst_one],
+                &[&src_one, &src_one],
+                &[&sizes_one, &sizes_one],
+            )
+        };
+        handle.join().expect("unregister thread should not panic");
+        read_result
+    });
+
+    reader
+        .unregister_buffer(buf_keep.as_mut_ptr().cast(), buf_keep.len())
+        .expect("buf_keep unregister");
+
+    assert_eq!(result, vec![vec![vec![-1]], vec![vec![64]]]);
+    assert_eq!(buf_unreg, vec![0u8; 64]);
+    assert_eq!(buf_keep, payload_keep);
+    // Initial batch fails transport registration check (2 requests), then per-fragment fallback
+    // rejects buf_unreg via buffer_is_registered and submits only buf_keep (1 request).
+    assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(transport.submitted_requests.load(Ordering::SeqCst), 3);
 }
