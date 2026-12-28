@@ -42,6 +42,13 @@ target_link_libraries(timer_scheduler_test PUBLIC mooncake_common gtest
                                                   gtest_main pthread)
 add_test(NAME timer_scheduler_test COMMAND timer_scheduler_test)
 
+if(TARGET mooncake_metrics)
+  add_executable(metrics_test metrics_test.cpp)
+  target_link_libraries(metrics_test PRIVATE mooncake::metrics gtest gtest_main
+                                             pthread)
+  add_test(NAME metrics_test COMMAND metrics_test)
+endif()
+
 if(USE_CUDA)
   add_subdirectory(cuda_driver)
 endif()
