@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,7 +38,11 @@ class RecordingBackend {
    public:
     ErrorCode Write(const OpLogBatchRecord& batch,
                     const DurablePrefix& expected_prefix) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!cv_.wait_for(lock, std::chrono::seconds(5),
+                          [&] { return !held_; })) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
         if (error_ != ErrorCode::OK) {
             return error_;
         }
@@ -69,12 +74,19 @@ class RecordingBackend {
                             [&] { return records_.size() >= count; });
     }
 
+    void HoldWrites(bool held) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        held_ = held;
+        cv_.notify_all();
+    }
+
     void FailWith(ErrorCode error) {
         std::lock_guard<std::mutex> lock(mutex_);
         error_ = error;
     }
 
    private:
+    bool held_ = false;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<Record> records_;
@@ -128,9 +140,9 @@ class OpLogRouteHookTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        writer_->Stop();
         ns_.reset();
         hook_.reset();
-        writer_->Stop();
     }
 
     RecordingBackend* backend() { return backend_.get(); }
@@ -276,15 +288,35 @@ TEST_F(OpLogRouteHookTest,
     ASSERT_NE(PublishRecorded(ns(), "k"), 0u);
     ASSERT_TRUE(backend()->WaitForRecords(1));
 
+    auto done = std::make_shared<std::promise<uint64_t>>();
+    auto sequence = done->get_future();
     {
         auto removed = ns().objects.Write("k", WriteChange::kKeyRemoved);
         ASSERT_TRUE(removed.has_value() && removed->has_value());
-        // Committed as a removal, but the replicas stay until the durable
-        // finalize tears them down: the object is still here at release.
-        removed->value().Commit();
+        auto& guard = removed->value();
+        auto finalize = [this, ref = guard.ref(),
+                         done](const OpLogEntry& entry) {
+            EXPECT_EQ(entry.op_type, OpType::REMOVE);
+            EXPECT_EQ(entry.object_key, ref.key);
+            {
+                auto current = ns().objects.Write(ref);
+                if (current) current->TearDown();
+            }
+            done->set_value(entry.sequence_id);
+        };
+        ASSERT_TRUE(hook_->AttachDurableCallback(guard, finalize));
+        EXPECT_FALSE(hook_->AttachDurableCallback(guard, finalize));
+        backend()->HoldWrites(true);
+        guard.Commit();
     }
     EXPECT_TRUE(ns().objects.Contains("k"));
-    EXPECT_TRUE(backend()->WaitForRecords(2));
+    EXPECT_EQ(sequence.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+    backend()->HoldWrites(false);
+    ASSERT_EQ(sequence.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_GT(sequence.get(), 0u);
+    EXPECT_FALSE(ns().objects.Contains("k"));
     EXPECT_EQ(Count(backend()->Records(), OpType::REMOVE, "k"), 1u);
     EXPECT_EQ(Count(backend()->Records(), OpType::PUT_END, "k"), 1u);
 }

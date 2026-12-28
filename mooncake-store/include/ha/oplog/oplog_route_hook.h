@@ -68,9 +68,25 @@ class OpLogRouteHook : public metadata::WriteHook {
         if (!reserved) {
             return tl::make_unexpected(reserved.error());
         }
-        reservation =
-            std::make_unique<Reservation>(writer_, std::move(*reserved));
+        reservation = std::make_unique<Reservation>(this, std::move(*reserved));
         return {};
+    }
+
+    // Attach once before mutation. The callback runs on the writer's
+    // callback thread after durability. Capture an ObjectRef by value,
+    // never the guard, and keep the namespace alive until the writer stops.
+    [[nodiscard]] bool AttachDurableCallback(
+        const metadata::WriteGuard& guard,
+        OrderedOpLogWriter::DurableCallback callback) const {
+        if (!callback) return false;
+        for (const auto& slot : guard.reservations()) {
+            auto* held = dynamic_cast<Reservation*>(slot.get());
+            if (!held || held->owner_ != this) continue;
+            if (held->on_durable_) return false;
+            held->on_durable_ = std::move(callback);
+            return true;
+        }
+        return false;
     }
 
     // Records what the write left, into the slot its begin reserved. Only a
@@ -81,7 +97,7 @@ class OpLogRouteHook : public metadata::WriteHook {
         const metadata::WriteGuard& guard, metadata::WriteChange change,
         std::unique_ptr<metadata::WriteReservation>& reservation) override {
         auto* held = static_cast<Reservation*>(reservation.get());
-        if (held == nullptr || held->writer_ != writer_) {
+        if (held == nullptr || held->owner_ != this) {
             return;
         }
         // Explicit deletion may retain replicas until durability. Other
@@ -95,8 +111,9 @@ class OpLogRouteHook : public metadata::WriteHook {
         entry.tenant_id = tenant_id_;
         entry.object_key = guard.key();
         entry.payload = std::move(payload).value_or(std::string{});
-        auto committed = writer_->Commit(std::move(held->reservation_),
-                                         std::move(entry), nullptr);
+        auto committed =
+            writer_->Commit(std::move(held->reservation_), std::move(entry),
+                            std::move(held->on_durable_));
         if (!committed) {
             LOG(ERROR) << "OpLog hook: commit failed for key=" << guard.key()
                        << ", err=" << static_cast<int>(committed.error());
@@ -108,12 +125,13 @@ class OpLogRouteHook : public metadata::WriteHook {
     // The reservation the guard carries for this hook. Given back unused when
     // the guard dies without a commit, which aborts the slot.
     struct Reservation final : metadata::WriteReservation {
-        Reservation(OrderedOpLogWriter* writer,
+        Reservation(const OpLogRouteHook* owner,
                     OrderedOpLogWriter::Reservation&& reservation)
-            : writer_(writer), reservation_(std::move(reservation)) {}
+            : owner_(owner), reservation_(std::move(reservation)) {}
         ~Reservation() override = default;
 
-        OrderedOpLogWriter* writer_;
+        const OpLogRouteHook* owner_;
+        OrderedOpLogWriter::DurableCallback on_durable_;
         OrderedOpLogWriter::Reservation reservation_;
     };
 
