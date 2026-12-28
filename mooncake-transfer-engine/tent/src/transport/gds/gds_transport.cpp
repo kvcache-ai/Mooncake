@@ -478,15 +478,26 @@ Status GdsTransport::submitTransferTasks(
     if (!gds_batch)
         return Status::InvalidArgument("Invalid GDS sub-batch" LOC_MARK);
     size_t num_params = 0;
-    size_t first_param_index = gds_batch->io_params.size();
+    const size_t first_param_index = gds_batch->io_params.size();
+    const size_t first_event_index = gds_batch->cached_events.size();
+    const size_t first_range_index = gds_batch->io_param_ranges.size();
+    const size_t first_context_index = gds_batch->file_contexts.size();
     for (auto& request : request_list)
         num_params += (request.length + kMaxSliceSize - 1) / kMaxSliceSize;
     if (first_param_index + num_params > io_batch_depth_)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+    std::vector<std::shared_ptr<GdsFileContext>> contexts;
+    contexts.reserve(request_list.size());
     for (auto& request : request_list) {
         auto context = findFileContext(request.target_id);
         if (!context || !context->ready())
             return Status::InvalidArgument("Invalid remote segment" LOC_MARK);
+        contexts.push_back(std::move(context));
+    }
+    for (size_t request_index = 0; request_index < request_list.size();
+         ++request_index) {
+        auto& request = request_list[request_index];
+        auto& context = contexts[request_index];
         gds_batch->file_contexts.push_back(context);
         IOParamRange range;
         range.base = gds_batch->io_params.size();
@@ -520,10 +531,15 @@ Status GdsTransport::submitTransferTasks(
     auto result =
         cuFileBatchIOSubmit(gds_batch->batch_handle->handle, num_params,
                             &gds_batch->io_params[first_param_index], 0);
-    if (result.err != CU_FILE_SUCCESS)
+    if (result.err != CU_FILE_SUCCESS) {
+        gds_batch->io_params.resize(first_param_index);
+        gds_batch->cached_events.resize(first_event_index);
+        gds_batch->io_param_ranges.resize(first_range_index);
+        gds_batch->file_contexts.resize(first_context_index);
         return Status::InternalError(
             std::string("Failed to submit GDS batch IO: Code ") +
             std::to_string(result.err) + LOC_MARK);
+    }
     return Status::OK();
 }
 
