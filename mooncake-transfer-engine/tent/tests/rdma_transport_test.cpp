@@ -3751,8 +3751,8 @@ TEST(RdmaContextHugeTlbRangeTest, SkipsAlreadyAlignedWholePage) {
     std::istringstream smaps(
         "7f0000000000-7f0000200000 rw-s 00000000 00:01 123 /dev/hugepages/x\n"
         "KernelPageSize:     2048 kB\n");
-    EXPECT_FALSE(RdmaContextTestPeer::enclosingHugeTlbRange(
-                     smaps, kBase, kBase + 0x200000)
+    EXPECT_FALSE(RdmaContextTestPeer::enclosingHugeTlbRange(smaps, kBase,
+                                                            kBase + 0x200000)
                      .has_value());
 }
 

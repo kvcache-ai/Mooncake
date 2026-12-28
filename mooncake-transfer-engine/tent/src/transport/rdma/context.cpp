@@ -580,9 +580,8 @@ std::optional<RdmaContext::HugeTlbRange> RdmaContext::enclosingHugeTlbRange(
     return findEnclosingHugeTlbRange(smaps, begin, end);
 }
 
-std::optional<RdmaContext::HugeTlbRange>
-RdmaContext::findEnclosingHugeTlbRange(std::istream& smaps, uintptr_t begin,
-                                       uintptr_t end) {
+std::optional<RdmaContext::HugeTlbRange> RdmaContext::findEnclosingHugeTlbRange(
+    std::istream& smaps, uintptr_t begin, uintptr_t end) {
     const long base_page_raw = sysconf(_SC_PAGESIZE);
     if (base_page_raw <= 0 || begin >= end) return std::nullopt;
     const size_t base_page = static_cast<size_t>(base_page_raw);
@@ -602,8 +601,7 @@ RdmaContext::findEnclosingHugeTlbRange(std::istream& smaps, uintptr_t begin,
                 2)
                 break;
             unsigned long kb = 0;
-            if (std::sscanf(line.c_str(), "KernelPageSize: %lu kB", &kb) ==
-                    1 &&
+            if (std::sscanf(line.c_str(), "KernelPageSize: %lu kB", &kb) == 1 &&
                 kb > 0) {
                 page_size = static_cast<size_t>(kb) * 1024;
                 break;
