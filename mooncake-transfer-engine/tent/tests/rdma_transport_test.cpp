@@ -29,9 +29,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -7025,6 +7027,220 @@ TEST_F(RdmaWorkersSharedQpTest, TwoPostersOnOneQueuePairKeepPostingOrder) {
     EXPECT_TRUE(RdmaEndPointTestPeer::queueEmpty(endpoint_, 0));
     EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(endpoint_, 0), 0);
     EXPECT_EQ(RdmaEndPointTestPeer::inflightSlices(endpoint_), 0);
+}
+
+// Stops one verb until the test lets it go, to look at the endpoint store
+// while an endpoint is being built or retired. Verbs are plain function
+// pointers, hence the static state.
+class EndpointStoreGateTest : public RdmaWorkersSharedQpTest,
+                              public ::testing::WithParamInterface<bool> {
+   protected:
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool closed = false;
+        int waiting = 0;
+
+        void pass() {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!closed) return;
+            ++waiting;
+            changed.notify_all();
+            changed.wait(lock, [this] { return !closed; });
+        }
+        void close() {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = true;
+            waiting = 0;
+        }
+        void open() {
+            std::lock_guard<std::mutex> lock(mutex);
+            closed = false;
+            changed.notify_all();
+        }
+        bool reached() {
+            std::unique_lock<std::mutex> lock(mutex);
+            return changed.wait_for(lock, kPatience,
+                                    [this] { return waiting > 0; });
+        }
+    };
+    static constexpr auto kPatience = std::chrono::seconds(10);
+    static Gate create_gate, retire_gate;
+    static std::atomic<int> qps_created;
+
+    static ibv_qp* gatedCreateQp(ibv_pd*, ibv_qp_init_attr*) {
+        create_gate.pass();
+        return &fake.qp[qps_created++ % 8];
+    }
+    static int gatedModifyQp(ibv_qp*, ibv_qp_attr* attr, int) {
+        if (attr->qp_state == IBV_QPS_ERR) retire_gate.pass();
+        return 0;
+    }
+
+    void SetUp() override {
+        RdmaWorkersSharedQpTest::SetUp();
+        auto& verbs = RdmaContextTestPeer::verbs(*context_);
+        verbs.ibv_create_qp = gatedCreateQp;
+        verbs.ibv_modify_qp = gatedModifyQp;
+        qps_created = 0;
+        store_ = makeStore(/*capacity=*/64);
+    }
+    void TearDown() override {
+        create_gate.open();
+        retire_gate.open();
+        if (store_) EXPECT_EQ(store_->clear(), 0);
+        store_.reset();
+        RdmaWorkersSharedQpTest::TearDown();
+    }
+
+    std::shared_ptr<EndpointStore> makeStore(size_t capacity) {
+        if (GetParam())
+            return std::make_shared<SIEVEEndpointStore>(*context_, capacity);
+        return std::make_shared<FIFOEndpointStore>(*context_, capacity);
+    }
+    std::shared_ptr<RdmaEndPoint> addReady(const std::string& peer) {
+        auto endpoint = store_->getOrInsert(peer);
+        if (endpoint) RdmaEndPointTestPeer::markReady(endpoint);
+        return endpoint;
+    }
+    std::future<std::shared_ptr<RdmaEndPoint>> getAsync(
+        const std::string& peer) {
+        return std::async(std::launch::async,
+                          [this, peer] { return store_->getOrInsert(peer); });
+    }
+    template <typename T>
+    static bool done(const std::future<T>& result) {
+        return result.wait_for(kPatience) == std::future_status::ready;
+    }
+
+    std::shared_ptr<EndpointStore> store_;
+};
+
+EndpointStoreGateTest::Gate EndpointStoreGateTest::create_gate;
+EndpointStoreGateTest::Gate EndpointStoreGateTest::retire_gate;
+std::atomic<int> EndpointStoreGateTest::qps_created{0};
+
+INSTANTIATE_TEST_SUITE_P(FifoAndSieve, EndpointStoreGateTest,
+                         ::testing::Bool());
+
+TEST_P(EndpointStoreGateTest, BuildingAnEndpointDoesNotHoldUpOtherPeers) {
+    auto known = addReady("known:0");
+    ASSERT_NE(known, nullptr);
+
+    create_gate.close();
+    auto building = getAsync("new:0");
+    ASSERT_TRUE(create_gate.reached());
+    auto lookup = getAsync("known:0");
+    EXPECT_TRUE(done(lookup));
+    auto removal = std::async(std::launch::async,
+                              [&] { return store_->remove(known.get()); });
+    EXPECT_TRUE(done(removal));
+
+    create_gate.open();
+    EXPECT_EQ(lookup.get(), known);
+    EXPECT_EQ(removal.get(), 0);
+    auto built = building.get();
+    ASSERT_NE(built, nullptr);
+    EXPECT_EQ(store_->get("new:0"), built);
+}
+
+TEST_P(EndpointStoreGateTest, ThreadsThatNeedOnePeerShareItsEndpoint) {
+    ASSERT_NE(addReady("known:0"), nullptr);
+    const int qps_per_endpoint = qps_created;
+
+    create_gate.close();
+    std::vector<std::future<std::shared_ptr<RdmaEndPoint>>> requests;
+    for (int i = 0; i < 8; ++i) requests.push_back(getAsync("new:0"));
+    ASSERT_TRUE(create_gate.reached());
+    create_gate.open();
+
+    auto endpoint = requests.front().get();
+    ASSERT_NE(endpoint, nullptr);
+    for (size_t i = 1; i < requests.size(); ++i)
+        EXPECT_EQ(requests[i].get(), endpoint);
+    EXPECT_EQ(qps_created, 2 * qps_per_endpoint);
+    EXPECT_EQ(store_->size(), 2u);
+}
+
+TEST_P(EndpointStoreGateTest, RetiringAnEndpointDoesNotHoldUpOtherPeers) {
+    auto retired = addReady("retired:0");
+    auto known = addReady("known:0");
+    ASSERT_NE(retired, nullptr);
+    ASSERT_NE(known, nullptr);
+
+    auto remove = [&] { return store_->remove(retired.get()); };
+    retire_gate.close();
+    auto removal = std::async(std::launch::async, remove);
+    ASSERT_TRUE(retire_gate.reached());
+    auto lookup = getAsync("known:0");
+    EXPECT_TRUE(done(lookup));
+    auto replacement = getAsync("retired:0");
+    EXPECT_TRUE(done(replacement));
+
+    // Neither does removing it a second time, and it is retired by then.
+    auto second_removal = std::async(std::launch::async, remove);
+    EXPECT_TRUE(done(second_removal));
+    EXPECT_EQ(retired->status(), RdmaEndPoint::EP_DESTROYING);
+
+    retire_gate.open();
+    EXPECT_EQ(removal.get(), 0);
+    EXPECT_EQ(second_removal.get(), 0);
+    EXPECT_EQ(lookup.get(), known);
+    auto fresh = replacement.get();
+    ASSERT_NE(fresh, nullptr);
+    EXPECT_NE(fresh, retired);
+    EXPECT_EQ(store_->get("retired:0"), fresh);
+
+    store_->reclaim();
+    EXPECT_EQ(retired->status(), RdmaEndPoint::EP_DESTROYED);
+}
+
+// Eviction follows a change of the local address, which an endpoint that is
+// being built has already read.
+TEST_P(EndpointStoreGateTest, EvictAllCoversEndpointsBeingBuilt) {
+    auto known = addReady("known:0");
+    ASSERT_NE(known, nullptr);
+
+    create_gate.close();
+    auto building = getAsync("new:0");
+    ASSERT_TRUE(create_gate.reached());
+    auto eviction = std::async(std::launch::async, [&] { store_->evictAll(); });
+    EXPECT_EQ(eviction.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+    create_gate.open();
+
+    auto built = building.get();
+    eviction.get();
+    ASSERT_NE(built, nullptr);
+    EXPECT_EQ(built->status(), RdmaEndPoint::EP_DESTROYING);
+    EXPECT_EQ(known->status(), RdmaEndPoint::EP_DESTROYING);
+    EXPECT_EQ(store_->size(), 0u);
+}
+
+TEST_P(EndpointStoreGateTest, FullStoreRetiresTheEndpointItEvicts) {
+    ASSERT_EQ(store_->clear(), 0);
+    store_ = makeStore(/*capacity=*/2);
+    auto oldest = addReady("a:0");
+    auto newer = addReady("b:0");
+    ASSERT_NE(oldest, nullptr);
+    ASSERT_NE(newer, nullptr);
+
+    retire_gate.close();
+    auto added = getAsync("c:0");
+    ASSERT_TRUE(retire_gate.reached());
+    // The new endpoint is in place while the old one is being retired.
+    auto lookup = getAsync("c:0");
+    EXPECT_TRUE(done(lookup));
+    retire_gate.open();
+
+    auto endpoint = added.get();
+    ASSERT_NE(endpoint, nullptr);
+    EXPECT_EQ(lookup.get(), endpoint);
+    EXPECT_EQ(store_->size(), 2u);
+    EXPECT_EQ(oldest->status(), RdmaEndPoint::EP_DESTROYING);
+    EXPECT_EQ(newer->status(), RdmaEndPoint::EP_READY);
+    store_->reclaim();
+    EXPECT_EQ(oldest->status(), RdmaEndPoint::EP_DESTROYED);
 }
 
 // The orphan list is about slice storage outliving a work request; it has
