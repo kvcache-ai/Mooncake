@@ -270,11 +270,17 @@ function(mooncake_provide_protobuf)
     endif()
   endforeach()
 
+  # Bind directly to the FetchContent targets (`libprotobuf` and `protoc`)
+  # rather than `protobuf::*`: an earlier FindProtobuf probe for < 3.15 system
+  # Protobuf may already have defined `protobuf::libprotobuf` and
+  # `protobuf::protoc` pointing at the rejected system installation.
   add_library(Mooncake::protobuf INTERFACE IMPORTED)
-  set_target_properties(Mooncake::protobuf PROPERTIES INTERFACE_LINK_LIBRARIES
-                                                      protobuf::libprotobuf)
+  set_target_properties(
+    Mooncake::protobuf
+    PROPERTIES INTERFACE_LINK_LIBRARIES libprotobuf
+               INTERFACE_INCLUDE_DIRECTORIES "${protobuf_SOURCE_DIR}/src")
   set(MOONCAKE_PROTOC_EXECUTABLE
-      protobuf::protoc
+      protoc
       CACHE INTERNAL "Protobuf compiler command or CMake target")
   message(
     STATUS
