@@ -1032,11 +1032,6 @@ class RealClient : public PyClient {
      */
     bool release_offload_buffer(uint64_t batch_id);
 
-    // Read-only, one active bit per key. Empty on RPC failure.
-    std::vector<uint8_t> batch_query_prefetch_jobs(
-        const std::vector<std::string> &keys,
-        const std::string &tenant_id);
-
     /**
      * @brief RPC handler: a remote requester asks this node (the LOCAL_DISK
      * holder) to prefetch-promote the given keys into DRAM. Best-effort and

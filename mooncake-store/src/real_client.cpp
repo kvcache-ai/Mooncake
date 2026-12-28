@@ -1694,8 +1694,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this);
         offload_rpc_server_
             ->register_handler<&RealClient::prefetch_offload_object>(this);
-        offload_rpc_server_
-            ->register_handler<&RealClient::batch_query_prefetch_jobs>(this);
         offload_rpc_server_->async_start();
         auto err = offload_rpc_server_->get_errc();
         if (err) {
@@ -10108,55 +10106,27 @@ std::string RealClient::BatchPrefetchStatus(
     for (size_t i = 0; i < keys.size(); i += batch_size) {
         std::vector<std::string> chunk(
             keys.begin() + i, keys.begin() + std::min(keys.size(), i + batch_size));
-        // A holder may finish between the master snapshot and the queue
-        // probe. Refresh negative answers once, without resubmitting work.
-        for (bool recheck : {false, true}) {
-            std::unordered_map<std::string, std::vector<std::string>> groups;
-            auto results = client_->PrefetchStatus(chunk);
-            if (results.size() != chunk.size()) return "BYPASS";
-            for (size_t j = 0; j < results.size(); ++j) {
-                const auto &result = results[j];
-                if (!result) {
-                    if (result.error() == ErrorCode::OBJECT_NOT_FOUND) return "STALE";
-                    bypass = true;
-                    continue;
-                }
-                const auto &replicas = result->replicas;
-                if (std::any_of(replicas.begin(), replicas.end(),
-                                [](const auto &r) { return r.is_memory_replica(); })) {
-                    continue;
-                }
-                if (result->promotion_in_progress.value_or(false) ||
-                    (prefetcher_ && prefetcher_->Queued(chunk[j]))) {
-                    pending = true;
-                    continue;
-                }
-                if (!recheck && prefetcher_ && client_requester_) {
-                    auto holder = prefetcher_->RemoteHolder(replicas);
-                    if (!holder.empty()) {
-                        groups[holder].push_back(chunk[j]);
-                        continue;
-                    }
+        auto results = client_->PrefetchStatus(chunk);
+        if (results.size() != chunk.size()) return "BYPASS";
+        for (const auto &result : results) {
+            if (!result) {
+                if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    return "STALE";
                 }
                 bypass = true;
+                continue;
             }
-            if (groups.empty()) break;
-            chunk.clear();
-            for (const auto &[holder, group] : groups) {
-                auto active = client_requester_->batch_query_prefetch_jobs(
-                    holder, group, client_->tenant_id());
-                if (active.size() != group.size()) return "BYPASS";
-                for (size_t j = 0; j < group.size(); ++j) {
-                    if (active[j] == 1) {
-                        pending = true;
-                    } else if (active[j] == 0) {
-                        chunk.push_back(group[j]);
-                    } else {
-                        return "BYPASS";
-                    }
-                }
+            const auto &replicas = result->replicas;
+            if (std::any_of(replicas.begin(), replicas.end(),
+                            [](const auto &r) { return r.is_memory_replica(); })) {
+                continue;
             }
-            if (chunk.empty()) break;
+            // Jobs queued on a client are invisible until master registration.
+            if (result->promotion_in_progress.value_or(false)) {
+                pending = true;
+            } else {
+                bypass = true;
+            }
         }
     }
     return bypass ? "BYPASS" : (pending ? "PENDING" : "READY");
@@ -11153,13 +11123,6 @@ bool RealClient::release_offload_buffer(uint64_t batch_id) {
     return file_storage_->ReleaseBuffer(batch_id);
 }
 
-std::vector<uint8_t> RealClient::batch_query_prefetch_jobs(
-    const std::vector<std::string> &keys, const std::string &tenant_id) {
-    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
-    if (!inflight.ok() || !enable_ssd_prefetch_ || !prefetcher_) return {};
-    return prefetcher_->QueryJobs(keys, tenant_id);
-}
-
 bool RealClient::prefetch_offload_object(const std::vector<std::string> &keys,
                                          const std::vector<int64_t> &sizes,
                                          const std::string &tenant_id) {
@@ -11665,15 +11628,6 @@ void ClientRequester::release_offload_buffer(const std::string &client_addr,
         VLOG(1) << "Successfully released buffer for batch_id=" << batch_id
                 << " at " << client_addr;
     }
-}
-
-std::vector<uint8_t> ClientRequester::batch_query_prefetch_jobs(
-    const std::string &client_addr, const std::vector<std::string> &keys,
-    const std::string &tenant_id) {
-    auto result = invoke_rpc<&RealClient::batch_query_prefetch_jobs,
-                             std::vector<uint8_t>>(client_addr, keys, tenant_id);
-    if (!result) return {};
-    return std::move(result.value());
 }
 
 void ClientRequester::prefetch_offload_object(
