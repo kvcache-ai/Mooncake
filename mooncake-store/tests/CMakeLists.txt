@@ -731,6 +731,19 @@ target_include_directories(shutdown_request_test
 target_link_libraries(shutdown_request_test PRIVATE glog::glog gtest gtest_main
                                                     pthread)
 add_test(NAME shutdown_request_test COMMAND shutdown_request_test)
+
+# Standalone test binary linking only mooncake_persistence + types.cpp so
+# header/link isolation from MasterService and protobuf is enforced at build
+# time as well.
+add_executable(
+  persistence_unit_test
+  ha/persistence/record_envelope_test.cpp
+  ha/persistence/metadata_persistence_store_test.cpp ../src/types.cpp)
+target_include_directories(persistence_unit_test
+                           PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
+target_link_libraries(persistence_unit_test PRIVATE mooncake_persistence gtest
+                                                    gtest_main pthread)
+add_test(NAME persistence_unit_test COMMAND persistence_unit_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
 
 foreach(

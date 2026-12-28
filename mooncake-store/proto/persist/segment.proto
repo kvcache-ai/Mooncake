@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package mooncake.store.persist;
+
+import "persist/common.proto";
+
+// Table: ctrl/seg  |  Key: segment_id
+message SegmentRecord {
+  Uuid segment_id = 1;
+  string name = 2;
+  uint64 base = 3;
+  uint64 size = 4;
+  string te_endpoint = 5;
+  string protocol = 6;
+  string host_id = 7;
+  Uuid owner_client = 8;
+  uint64 mounted_epoch = 9;
+  uint64 mounted_at_ms = 10;
+}

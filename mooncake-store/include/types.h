@@ -441,6 +441,10 @@ enum class ErrorCode : int32_t {
     UNAVAILABLE_IN_CURRENT_MODE =
         -1011,              ///< Request cannot be done in current mode.
     NOT_SUPPORTED = -1012,  ///< Operation is not supported in current mode.
+    STALE_EPOCH = -1013,    ///< Leader epoch was fenced by a newer leader.
+    SCHEMA_INCOMPATIBLE =
+        -1014,  ///< Persisted metadata schema version is incompatible.
+    CORRUPTED_DATA = -1015,  ///< Persisted record envelope or payload invalid.
 
     // FILE errors (Range: -1100 to -1199)
     FILE_NOT_FOUND = -1100,       ///< File not found.
