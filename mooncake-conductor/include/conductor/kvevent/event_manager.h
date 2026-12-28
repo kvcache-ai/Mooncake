@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "conductor/common/types.h"
+#include "conductor/kvevent/engine_version.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 #include "conductor/prefixindex/cache_layout.h"
 #include "conductor/zmq/event_type.h"
@@ -196,7 +197,13 @@ class EventManager {
     // Subscribes to all statically configured services concurrently.
     // Individual failures are logged, not returned; Start
     // never fails as a whole.
-    void Start();
+    void Start(const EngineVersionSnapshot& versions = {});
+
+    // Internal metadata, intentionally excluded from the HTTP/RPC service
+    // descriptors. Dynamic registrations without a probe use the defaults.
+    std::optional<EngineVersionInfo> GetEngineVersion(
+        const std::string& instance_id, const std::string& tenant_id,
+        int dp_rank);
 
     // Stops all ZMQ clients and shuts down the HTTP server. Idempotent.
     void Stop();
@@ -233,7 +240,8 @@ class EventManager {
     // Requires mu_ held (exclusive). Returns {is_new, error}: is_new is
     // false for duplicates (idempotent registration).
     std::pair<bool, std::string> SubscribeToService(
-        const common::ServiceConfig& svc);
+        const common::ServiceConfig& svc,
+        const EngineVersionInfo* version = nullptr);
 
     // Must be called WITHOUT mu_ held; stops the ZMQ client outside the
     // manager lock (see deadlock note in the implementation).
@@ -254,6 +262,7 @@ class EventManager {
     std::unordered_map<std::string, std::shared_ptr<KVEventHandler>> handlers_;
     std::unordered_map<std::string, std::string> active_endpoints_;
     std::map<std::string, common::ServiceConfig> active_configs_;
+    std::map<std::string, EngineVersionInfo> engine_versions_;
     std::set<std::string> unregistering_;
     std::set<std::string> cleanup_quarantined_;
 

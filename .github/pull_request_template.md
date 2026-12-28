@@ -18,6 +18,7 @@
 
 - [ ] Transfer Engine (`mooncake-transfer-engine`)
 - [ ] Mooncake Store (`mooncake-store`)
+- [ ] Mooncake Store Rust (`mooncake-store-rs`)
 - [ ] Mooncake Conductor (`mooncake-conductor`)
 - [ ] Reshard (`mooncake-reshard`)
 - [ ] Mooncake EP (`mooncake-ep`)

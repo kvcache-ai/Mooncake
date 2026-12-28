@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 dashmap.workspace = true
-hashlink.workspace = true
+mooncake-store-authority = { path = "../mooncake-store-authority" }
 mooncake-store-core = { path = "../mooncake-store-core" }
 parking_lot.workspace = true
 tracing.workspace = true

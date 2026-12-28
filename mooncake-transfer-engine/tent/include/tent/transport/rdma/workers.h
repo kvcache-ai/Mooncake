@@ -28,6 +28,7 @@
 #include <numeric>
 
 #include "context.h"
+#include "quota.h"
 #include "rail_monitor.h"
 #include "tent/common/utils/os.h"
 #include "tent/common/concurrent/bounded_mpsc_queue.h"
@@ -77,6 +78,8 @@ class Workers {
     Status submit(RdmaSlice* slice);
 
     Status submit(RdmaSliceList& slice_list, int worker_id = -1);
+
+    int64_t inflightSlices(int worker_id) const;
 
     Status cancel(RdmaTask* task);
 
@@ -174,6 +177,14 @@ class Workers {
     // it like a sweep would (retireSweptSlice), so the caller can simply
     // skip it.
     bool dropUnpostableSlice(WorkerContext& worker, RdmaSlice* slice);
+    void pruneUnpostableSlices(WorkerContext& worker,
+                               std::vector<RdmaSlice*>& slices);
+    uint64_t unpostableEpoch() const {
+        return unpostable_epoch_.load(std::memory_order_acquire);
+    }
+    void noteUnpostableEvent() {
+        unpostable_epoch_.fetch_add(1, std::memory_order_release);
+    }
 
     // Hand back everything the selector accounts for this slice: its
     // allocation charge and, if it reached the hardware, its share of the
@@ -185,6 +196,13 @@ class Workers {
     void releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
                            double latency = 0.0);
 
+    // releaseSliceQuota() for a completion polled in the pass `worker` is
+    // running: the slice gives up its devices at once, and its bytes join
+    // the pass's release, settled per device by settleReleases().
+    void releaseSliceQuotaInPass(WorkerContext& worker, RdmaSlice* slice,
+                                 uint64_t now_ns, double latency);
+    void settleReleases(WorkerContext& worker);
+
     // Record that `slice` has reached its source device's hardware. Its
     // submit_ts opens the device's busy stretch when nothing else was
     // posted to it.
@@ -195,6 +213,10 @@ class Workers {
     // set entry. Runs inside submitSlices, before ibv_post_send, so a
     // completion polled on a shared queue pair finds all three in place.
     void markPosted(WorkerContext& worker, RdmaSlice* slice, uint64_t post_ts);
+
+    // Charge the bytes markPosted() gathered for one submitSlices() call to
+    // their device's posted backlog in one step, before the post.
+    void flushPostCharge(WorkerContext& worker);
 
     void monitorThread();
 
@@ -375,7 +397,149 @@ class Workers {
         // lane are handed over here and erased on this lane's next pass.
         // Empty unless queue pairs are shared (qp_pools), so the mutex is
         // cold.
-        std::unordered_set<RdmaSlice*> inflight_slice_set;
+        // Flat open-addressed pointer set with backward-shift deletion:
+        // avoids per-slice node malloc/free while keeping std::unordered_set
+        // API compatibility (separate per-lane sets allow stale retry entries
+        // across lanes; callers must not call insert() during iteration).
+        class InflightSliceSet {
+           public:
+            InflightSliceSet() = default;
+
+            bool empty() const noexcept { return size_ == 0; }
+            size_t size() const noexcept { return size_; }
+
+            size_t count(RdmaSlice* key) const noexcept {
+                if (!key || slots_.empty()) return 0;
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (RdmaSlice* cur = slots_[idx]) {
+                    if (cur == key) return 1;
+                    idx = (idx + 1) & mask;
+                }
+                return 0;
+            }
+
+            void insert(RdmaSlice* key) {
+                if (!key) return;
+                if (slots_.empty()) {
+                    slots_.assign(kInitialCapacity, nullptr);
+                } else {
+                    const size_t mask = slots_.size() - 1;
+                    size_t idx = hashPtr(key) & mask;
+                    while (RdmaSlice* cur = slots_[idx]) {
+                        if (cur == key) return;
+                        idx = (idx + 1) & mask;
+                    }
+                    if ((size_ + 1) * 10 < slots_.size() * 7) {
+                        slots_[idx] = key;
+                        ++size_;
+                        return;
+                    }
+                    rehash(slots_.size() * 2);
+                }
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (slots_[idx] != nullptr) idx = (idx + 1) & mask;
+                slots_[idx] = key;
+                ++size_;
+            }
+
+            size_t erase(RdmaSlice* key) noexcept {
+                if (!key || slots_.empty()) return 0;
+                const size_t mask = slots_.size() - 1;
+                size_t idx = hashPtr(key) & mask;
+                while (RdmaSlice* cur = slots_[idx]) {
+                    if (cur == key) {
+                        // Knuth backward-shift deletion: zero tombstones.
+                        size_t hole = idx;
+                        size_t scan = (hole + 1) & mask;
+                        while (RdmaSlice* moved = slots_[scan]) {
+                            const size_t home = hashPtr(moved) & mask;
+                            const bool wraps =
+                                (hole < scan) ? (home <= hole || home > scan)
+                                              : (home <= hole && home > scan);
+                            if (wraps) {
+                                slots_[hole] = moved;
+                                hole = scan;
+                            }
+                            scan = (scan + 1) & mask;
+                        }
+                        slots_[hole] = nullptr;
+                        --size_;
+                        return 1;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                return 0;
+            }
+
+            void clear() noexcept {
+                std::fill(slots_.begin(), slots_.end(), nullptr);
+                size_ = 0;
+            }
+
+            class Iterator {
+               public:
+                Iterator(const std::vector<RdmaSlice*>* slots, size_t idx)
+                    : slots_(slots), idx_(idx) {
+                    advanceToOccupied();
+                }
+                RdmaSlice* const& operator*() const noexcept {
+                    return (*slots_)[idx_];
+                }
+                Iterator& operator++() noexcept {
+                    ++idx_;
+                    advanceToOccupied();
+                    return *this;
+                }
+                bool operator!=(const Iterator& other) const noexcept {
+                    return idx_ != other.idx_;
+                }
+                bool operator==(const Iterator& other) const noexcept {
+                    return idx_ == other.idx_;
+                }
+
+               private:
+                void advanceToOccupied() noexcept {
+                    if (!slots_) return;
+                    const size_t n = slots_->size();
+                    while (idx_ < n && (*slots_)[idx_] == nullptr) ++idx_;
+                }
+                const std::vector<RdmaSlice*>* slots_;
+                size_t idx_;
+            };
+
+            Iterator begin() const noexcept { return Iterator(&slots_, 0); }
+            Iterator end() const noexcept {
+                return Iterator(&slots_, slots_.size());
+            }
+
+           private:
+            static constexpr size_t kInitialCapacity = 1024;
+            static size_t hashPtr(RdmaSlice* p) noexcept {
+                uint64_t x = reinterpret_cast<uintptr_t>(p);
+                x ^= x >> 33;
+                x *= 0xff51afd7ed558ccdULL;
+                x ^= x >> 33;
+                return static_cast<size_t>(x);
+            }
+            void rehash(size_t new_cap) {
+                std::vector<RdmaSlice*> next(new_cap, nullptr);
+                const size_t mask = new_cap - 1;
+                for (RdmaSlice* cur : slots_) {
+                    if (!cur) continue;
+                    size_t idx = hashPtr(cur) & mask;
+                    while (next[idx] != nullptr) idx = (idx + 1) & mask;
+                    next[idx] = cur;
+                }
+                slots_.swap(next);
+            }
+
+            std::vector<RdmaSlice*> slots_;
+            size_t size_ = 0;
+        };
+
+        InflightSliceSet inflight_slice_set;
         std::mutex reclaim_mutex;
         std::vector<RdmaSlice*> reclaimed;
         std::atomic<int64_t> inflight_slices = 0;
@@ -386,6 +550,12 @@ class Workers {
 
         // Next time to check for priority promotions (nanoseconds)
         uint64_t next_promotion_check_ns = 0;
+        // Last unpostable_epoch_ observed clean for worker.requests.
+        uint64_t clean_unpostable_epoch = 0;
+        // True while worker.requests may hold a retried slice (retry_count > 0)
+        // that another lane's timeout sweep could resolve without waiting for
+        // unpostable_epoch_ to advance.
+        bool has_retried_requests = false;
 
         // Tick-internal re-enqueues that found their target queue full
         // (target priority, entry). Parked items stay counted in
@@ -399,6 +569,55 @@ class Workers {
         // by an endpoint through delayed teardown.
         std::unordered_map<std::string, std::shared_ptr<RailMonitor>> rails;
         PerfMetricSummary perf;
+        // Route hints of the last slice resolved in this posting round,
+        // reused for later slices of the round whose source and target lie
+        // inside the same two buffers (see generatePostPath). Active only
+        // while asyncPostSend resolves a round of more than one slice.
+        struct RouteMemo {
+            bool active = false;
+            bool valid = false;
+            SegmentID target_id = 0;
+            uint64_t source_begin = 0;
+            uint64_t source_end = 0;
+            uint64_t target_begin = 0;
+            uint64_t target_end = 0;
+            int source_gpu_ordinal = -1;
+            int target_gpu_ordinal = -1;
+            RouteHint source;
+            RouteHint target;
+            void clear() {
+                valid = false;
+                source = RouteHint{};
+                target = RouteHint{};
+            }
+        } route_memo;
+        // The device selector's per-slice bookkeeping, done for a run of
+        // slices at a time so a lane writes the counters every lane shares
+        // once per device instead of once per slice:
+        // - the devices of the slices one asyncPostSend() round resolves
+        //   (DeviceSelector::SliceRound);
+        DeviceSelector::SliceRound sel_round;
+        // - the bytes one submitSlices() call posts to its device: gathered
+        //   by markPosted() and charged by flushPostCharge(), before the
+        //   post;
+        struct PostCharge {
+            bool active = false;
+            int dev = -1;
+            uint64_t bytes = 0;
+            uint64_t ts = 0;
+        } post_charge;
+        // - the releases of one completion pass (asyncPollCq() over one
+        //   completion queue), settled per device by settleReleases().
+        struct ReleaseRun {
+            bool active = false;
+            uint64_t now_ns = 0;
+            int ended_dev = -1;
+            uint64_t ended_bytes = 0;
+            int released_dev = -1;
+            uint64_t released_bytes = 0;
+            uint32_t samples = 0;
+            double sum_observed_bps = 0.0;
+        } release_run;
         uint64_t padding[15];
     };
 
@@ -436,6 +655,10 @@ class Workers {
     // Opt-in deadline-aware bandwidth arbitration within a priority tier
     // (RFC #2792). Default false = original FIFO order (equal bandwidth split).
     bool deadline_bw_arbitration_ = false;
+    // Monotonic epoch incremented whenever a task is cancelled or a timeout
+    // sweep resolves a slice, so workers prune queued requests at most once
+    // per invalidation event instead of scanning every posting tick.
+    std::atomic<uint64_t> unpostable_epoch_{0};
 };
 }  // namespace tent
 }  // namespace mooncake

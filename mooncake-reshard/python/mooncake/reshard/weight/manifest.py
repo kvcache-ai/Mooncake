@@ -6,6 +6,7 @@ from .placement import WeightPlacementManifest
 from .runtime import WeightRuntimeBindingManifest
 from .topology import ParallelTopology, TopologyParticipant
 from .types import (
+    FlatSplitAxis,
     OwnershipAxis,
     ParallelRank,
     PlacementFragment,
@@ -17,6 +18,7 @@ from .types import (
 
 
 __all__ = [
+    "FlatSplitAxis",
     "ParallelRank",
     "ParallelTopology",
     "PlacementFragment",

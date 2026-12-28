@@ -6,7 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
-import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -35,6 +35,7 @@ def load_script(name, path):
 
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci_xpu.yml").read_text())
 E2E_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/e2e-ci.yml").read_text())
+E2E_REUSABLE = yaml.safe_load((ROOT / ".github/workflows/_e2e.yml").read_text())
 INTEGRATION = yaml.safe_load(
     (ROOT / ".github/workflows/integration-test-xpu.yml").read_text()
 )
@@ -264,44 +265,49 @@ class WheelVariantTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_external_revisions_do_not_receive_shared_cache_credentials(self):
+    def test_sccache_is_read_only_outside_trusted_builds_without_local_actions(self):
         job = WORKFLOW["jobs"]["build-wheel-xpu"]
-        cache_step = next(
-            step for step in job["steps"] if step.get("name") == "Set up compiler cache"
-        )
-        trusted = (
-            "inputs.checkout_ref == '' && "
-            "(github.event_name == 'push' || github.event_name == 'schedule')"
-        )
-        self.assertEqual(cache_step["if"], trusted)
-        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "${{ " + trusted + " }}")
+        self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "true")
         self.assertEqual(
-            job["env"]["ENABLE_SCCACHE"],
-            "${{ " + trusted + " && 'ON' || 'OFF' }}",
+            job["env"]["SCCACHE_GHA_RW_MODE"],
+            "${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}",
         )
         self.assertIn(
-            '-DENABLE_SCCACHE="$ENABLE_SCCACHE"',
+            "-DENABLE_SCCACHE=ON",
             workflow_step("Configure and build project"),
         )
+        cache_step = next(
+            step for step in job["steps"] if step.get("name") == "Run sccache-cache"
+        )
+        self.assertTrue(
+            cache_step["uses"].startswith("mozilla-actions/sccache-action@")
+        )
+        configure_step = next(
+            step for step in job["steps"] if step.get("name") == "Configure sccache"
+        )
+        self.assertIn("ACTIONS_RESULTS_URL", configure_step["with"]["script"])
+        self.assertIn("ACTIONS_RUNTIME_TOKEN", configure_step["with"]["script"])
         self.assertEqual(
             [
                 step["uses"]
                 for step in job["steps"]
                 if step.get("uses", "").startswith("./")
             ],
-            [cache_step["uses"]],
+            [],
         )
 
     def test_xpu_selection_and_strict_gate_are_wired(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/_ci-heavy.yml").read_text()
+        )
         jobs = workflow["jobs"]
         self.assertEqual(jobs["build-wheel-xpu"]["if"], jobs["build-wheel"]["if"])
-        self.assertIn("outputs.src == 'true'", jobs["build-wheel-xpu"]["if"])
+        self.assertIn("inputs.src", jobs["build-wheel-xpu"]["if"])
         gate = jobs["ci-gate"]
         self.assertIn("build-wheel-xpu", gate["needs"])
         step = next(s for s in gate["steps"] if s["name"] == "Check source jobs")
         self.assertIn("needs.build-wheel-xpu.result", step["env"]["RESULTS"])
-        self.assertIn("outputs.src == 'true'", step["env"]["EXPECTED"])
+        self.assertIn("inputs.src", step["env"]["EXPECTED"])
         for selected, result, passes in (
             (True, "success", True),
             (False, "skipped", True),
@@ -377,17 +383,21 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_unified_trigger_and_matching_artifact_handoff(self):
-        jobs = E2E_WORKFLOW["jobs"]
-        event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
-        self.assertEqual(set(event), {"workflow_dispatch"})
+        entry_event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
+        self.assertEqual(set(entry_event), {"schedule", "workflow_dispatch"})
+        self.assertFalse(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertEqual(E2E_WORKFLOW["jobs"]["e2e"]["needs"], "prepare")
+        self.assertNotIn("permissions", E2E_WORKFLOW["jobs"]["e2e-gate"])
+        self.assertIn("always()", E2E_WORKFLOW["jobs"]["e2e-gate"]["if"])
+
+        jobs = E2E_REUSABLE["jobs"]
         self.assertNotIn("xpu-authorize", jobs)
-        self.assertIn("workflow_dispatch", jobs["build-wheel-xpu"]["if"])
-        self.assertTrue(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertIn("inputs.xpu", jobs["build-wheel-xpu"]["if"])
         self.assertFalse((ROOT / ".github/workflows/xpu-core.yml").exists())
         self.assertNotIn("needs", jobs["build-wheel-xpu"])
         self.assertEqual(
             jobs["build-wheel-xpu"]["with"]["checkout_ref"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["needs"],
@@ -395,7 +405,11 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["with"]["checkout_sha"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
+        )
+        self.assertEqual(
+            jobs["xpu-integration-test"]["with"]["run_model_tests"],
+            "${{ inputs.xpu_model }}",
         )
         for name in (
             "artifact_id",
@@ -437,6 +451,8 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
             set(jobs["e2e-gate"]["needs"]),
             {
                 "ascend-test",
+                "hygon-test",
+                "build-wheel-cu13",
                 "build-wheel-rocm",
                 "integration-test",
                 "rocm-integration-test",
@@ -467,16 +483,29 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_shared_gate_still_checks_other_platforms(self):
-        steps = E2E_WORKFLOW["jobs"]["e2e-gate"]["steps"]
+        steps = E2E_REUSABLE["jobs"]["e2e-gate"]["steps"]
         self.assertEqual(len(steps), 1)
         step = next(step for step in steps if step["name"] == "Check E2E results")
-        script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
+        script = step["run"]
+        base_env = {
+            **os.environ,
+            "CHECKOUT_SHA": "a" * 40,
+            "PR_NUMBER": "",
+            "RUN_CUDA_CLASSIC": "false",
+            "RUN_CUDA_TENT": "false",
+            "RUN_STORE_RS": "false",
+            "RUN_ROCM": "true",
+            "RUN_ASCEND": "false",
+            "RUN_XPU": "true",
+            "RUN_XPU_MODEL": "false",
+            "RUN_HYGON": "false",
+        }
         for status in ("success", "failure", "cancelled", "skipped"):
             with self.subTest(status=status):
                 result = subprocess.run(
                     ["bash", "-ec", script],
                     env={
-                        **os.environ,
+                        **base_env,
                         "NEEDS_JSON": json.dumps(
                             {
                                 "rocm-integration-test": {"result": status},
@@ -956,15 +985,44 @@ class ReportTest(unittest.TestCase):
                 for identity in sorted(identities)
             )
 
-        for store_report, ep_complete, valid in (
-            (True, True, True),
-            (False, True, False),
-            (True, False, False),
+        fixture_inventories = {
+            "tent_xpu_platform_test": {
+                "XpuPlatformTest.DeviceAllocCopyFreeRoundTrip",
+                "XpuPlatformTest.NewlyAddedPlatformCase",
+            },
+            "tent_xpu_transport_test": {"XpuTransportTest.CopiesDeviceToDevice"},
+            "tent_xpu_engine_test": {
+                "NetworkAndDispatchModes/XpuEngineTest.DefaultRegistrationSelectsLocalXpuCopy/0",
+                "NetworkAndDispatchModes/XpuEngineTest.NewlyAddedEngineCase/0",
+                "NetworkAndDispatchModes/XpuEngineTest.RetryKeepsHostTransportBehindStaging/0",
+                "SelectionModes/XpuDirectRdmaTest.DeviceToDeviceReadAndWrite/0",
+            },
+            "tent_xpu_ipc_process_test": {
+                "SelectionModes/XpuIpcProcessTest.DeviceToPeerDeviceReadAndWrite/0"
+            },
+            "pybind_client_test": {
+                "RealClientTest.HostOnlyPutGet",
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+            },
+        }
+        expected_selected = {
+            name: VERIFY.select_suite_cases(name, cases)[0]
+            for name, cases in fixture_inventories.items()
+        }
+
+        for store_report, runtime_drift, valid in (
+            (True, False, True),
+            (False, False, False),
+            (True, True, False),
         ):
-            with self.subTest(store_report=store_report, ep_complete=ep_complete):
+            with self.subTest(
+                store_report=store_report,
+                runtime_drift=runtime_drift,
+                valid=valid,
+            ):
                 with tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
-                    for name, (inventory, _) in VERIFY.SUITES.items():
+                    for name, inventory in fixture_inventories.items():
                         (root / f"{name}.list").write_text(inventory_text(inventory))
 
                     def run_command(args, log, timeout=600):
@@ -972,28 +1030,23 @@ class ReportTest(unittest.TestCase):
                             self.assertEqual(args, [sys.executable, VERIFY.__file__])
                             self.assertTrue(Path(args[1]).is_file())
                         if "--gtest_list_tests" in args:
-                            return inventory_text(VERIFY.SUITES[Path(args[0]).name][0])
+                            suite_name = Path(args[0]).name
+                            listed = set(fixture_inventories[suite_name])
+                            if runtime_drift and suite_name == "tent_xpu_engine_test":
+                                listed.add("XpuEngineTest.UnexpectedRuntimeCase")
+                            return inventory_text(listed)
                         for argument in args:
                             if argument.startswith("--gtest_output=xml:"):
                                 write_report(
                                     Path(argument.split("xml:", 1)[1]),
-                                    VERIFY.SUITES[Path(args[0]).name][1],
+                                    expected_selected[Path(args[0]).name],
                                 )
                         if len(args) > 2 and args[2] == "store" and store_report:
                             write_report(
                                 Path(args[4]), {"StorePython.test_xpu_local_copy_paths"}
                             )
                         if "test_mooncake_ep_xpu.py" in args[1]:
-                            if not ep_complete:
-                                return ""
-                            return "".join(
-                                f"round {i}: tokens=0 ok\n" for i in range(8)
-                            ) + (
-                                "PASSED: 8 rounds + 2 empty-rank rounds + 4 two-batch rounds"
-                                " + duplicate experts + reused src_info + rejected handle"
-                                " + cross-stream + fallback agreement"
-                                " on 2 ranks (hidden=1024, experts=8, topk=2)\n"
-                            )
+                            return ""
                         return ""
 
                     with (
@@ -1017,12 +1070,29 @@ class ReportTest(unittest.TestCase):
                             for call in validate.call_args_list:
                                 self.assertTrue(call.kwargs["require_gtest_status"])
                                 self.assertTrue(call.args[1])
+                            selection = json.loads(
+                                (root / "selection.json").read_text()
+                            )
+                            self.assertEqual(
+                                selection["required"],
+                                {
+                                    name: sorted(selected)
+                                    for name, selected in expected_selected.items()
+                                },
+                            )
+                            self.assertEqual(
+                                selection["excluded"],
+                                {
+                                    "NetworkAndDispatchModes/XpuEngineTest.RetryKeepsHostTransportBehindStaging/0": "TCP recovers inside the device stage",
+                                    "SelectionModes/XpuDirectRdmaTest.DeviceToDeviceReadAndWrite/0": "No RDMA hardware",
+                                },
+                            )
                             result = json.loads((root / "result.json").read_text())
                             self.assertEqual(
                                 result["cpp_cases"],
                                 sum(
                                     len(selected)
-                                    for _, selected in VERIFY.SUITES.values()
+                                    for selected in expected_selected.values()
                                 ),
                             )
                             self.assertEqual(result["ep_rounds"], 8)
@@ -1042,46 +1112,72 @@ class ReportTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(RuntimeError):
                 VERIFY.parse_inventory(text)
 
-    def test_required_inventory_matches_cpp_sources(self):
-        tent = ROOT / "mooncake-transfer-engine/tent/tests/xpu"
-        for filename, names in (
-            ("xpu_platform_test.cpp", VERIFY.PLATFORM),
-            ("xpu_transport_test.cpp", VERIFY.TRANSPORT),
-            ("xpu_engine_test.cpp", VERIFY.ENGINE | VERIFY.RDMA),
-            ("xpu_ipc_process_test.cpp", VERIFY.IPC),
+    def test_adaptive_suite_selection(self):
+        for name in (
+            "tent_xpu_platform_test",
+            "tent_xpu_transport_test",
+            "tent_xpu_ipc_process_test",
         ):
-            source = (tent / filename).read_text()
-            instances = {}
-            for prefix, suite, generator in re.findall(
-                r"INSTANTIATE_TEST_SUITE_P\(\s*(\w+),\s*(\w+),\s*" r"(.*?)\);",
-                source,
-                re.DOTALL,
-            ):
-                booleans = len(re.findall(r"::testing::Bool\(\)", generator))
-                self.assertGreater(booleans, 0, generator)
-                instances.setdefault(suite, []).append((prefix, 2**booleans))
-            declared = set()
-            for kind, suite, name in re.findall(
-                r"TEST_([FP])\(\s*(\w+),\s*(\w+)\s*\)", source
-            ):
-                if kind == "P":
-                    self.assertIn(suite, instances, filename)
-                    for prefix, count in instances[suite]:
-                        declared.update(
-                            VERIFY.case_names(f"{prefix}/{suite}", name, count)
-                        )
-                else:
-                    declared.add(f"{suite}.{name}")
-            self.assertEqual(names, declared, filename)
-        self.assertEqual(len(VERIFY.ENGINE), 124)
-        self.assertEqual(len(VERIFY.IPC), 10)
-        self.assertEqual(len(VERIFY.INAPPLICABLE), 10)
-        self.assertEqual(
-            sum(len(selected) for _, selected in VERIFY.SUITES.values()), 155
+            cases = {"Suite.ExistingCase", "Modes/Suite.NewlyAddedCase/0"}
+            selected, excluded = VERIFY.select_suite_cases(name, cases)
+            self.assertEqual(selected, cases)
+            self.assertEqual(excluded, {})
+
+        engine_cases = {
+            "NetworkAndDispatchModes/XpuEngineTest.NewCaseWithoutScriptEdit/0",
+            "XpuStandaloneSuite.UnparameterizedCase",
+            "SelectionModes/XpuDirectRdmaTest.AnyRdmaCase/0",
+            "XpuDirectRdmaTest.UnparameterizedRdmaCase",
+            "DispatchModes/XpuIpcEngineTest.PolicyWithoutXpuStaysStaged/2",
+        }
+        selected_engine, excluded_engine = VERIFY.select_suite_cases(
+            "tent_xpu_engine_test", engine_cases
         )
-        selected_engine = VERIFY.SUITES["tent_xpu_engine_test"][1]
-        self.assertFalse(selected_engine & VERIFY.RDMA)
-        self.assertFalse(selected_engine & VERIFY.INAPPLICABLE.keys())
+        self.assertEqual(
+            selected_engine,
+            {
+                "NetworkAndDispatchModes/XpuEngineTest.NewCaseWithoutScriptEdit/0",
+                "XpuStandaloneSuite.UnparameterizedCase",
+            },
+        )
+        self.assertEqual(
+            excluded_engine,
+            {
+                "DispatchModes/XpuIpcEngineTest.PolicyWithoutXpuStaysStaged/2": "Policies apply to selector mode only",
+                "SelectionModes/XpuDirectRdmaTest.AnyRdmaCase/0": "No RDMA hardware",
+                "XpuDirectRdmaTest.UnparameterizedRdmaCase": "No RDMA hardware",
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "No runnable tests selected"):
+            VERIFY.select_suite_cases(
+                "tent_xpu_engine_test",
+                {"SelectionModes/XpuDirectRdmaTest.OnlyExcludedCase/0"},
+            )
+
+        selected_store, excluded_store = VERIFY.select_suite_cases(
+            "pybind_client_test",
+            {
+                "RealClientTest.HostOnlyCase",
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+                "RealClientTest.FutureXpuBatchCase",
+            },
+        )
+        self.assertEqual(
+            selected_store,
+            {
+                "RealClientTest.XpuDeviceBufferPutGetRoundTrips",
+                "RealClientTest.FutureXpuBatchCase",
+            },
+        )
+        self.assertEqual(excluded_store, {})
+        with self.assertRaisesRegex(RuntimeError, "Missing required Store XPU tests"):
+            VERIFY.select_suite_cases(
+                "pybind_client_test", {"RealClientTest.HostOnlyCase"}
+            )
+        with self.assertRaisesRegex(RuntimeError, "Empty test inventory"):
+            VERIFY.select_suite_cases("tent_xpu_platform_test", set())
+        with self.assertRaisesRegex(RuntimeError, "Unknown XPU test suite"):
+            VERIFY.select_suite_cases("unknown_test", {"Suite.Case"})
 
     def test_command_exit_and_timeout_propagate(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1116,60 +1212,137 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(len(lines), 41)
             self.assertEqual(lines[1:], [str(i) for i in range(61, 101)])
 
-    def test_device_preflight_rejects_missing_wrong_and_unexecuted_devices(self):
-        from types import SimpleNamespace
 
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            for count, name, total, valid in (
-                (0, "Intel Arc Pro B60", 2080, False),
-                (1, "Intel Arc Pro B60", 2080, False),
-                (2, "CPU fallback", 2080, False),
-                (2, "Intel Arc Pro B60", 0, False),
-                (2, "Intel Arc Pro B60", 2080, True),
-            ):
-                tensor = unittest.mock.MagicMock()
-                tensor.__add__.return_value.sum.return_value.cpu.return_value = total
-                torch = SimpleNamespace(
-                    __version__="2.13.0+xpu",
-                    xpu=SimpleNamespace(
-                        is_available=lambda: count > 0,
-                        device_count=lambda: count,
-                        get_device_properties=lambda index: SimpleNamespace(
-                            name=name, total_memory=24 << 30
-                        ),
-                        synchronize=lambda index: None,
-                    ),
-                    arange=lambda *args, **kwargs: tensor,
-                )
-                read_text = Path.read_text
+class PDProcessLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        base = SimpleNamespace(
+            torch=SimpleNamespace(xpu=SimpleNamespace(device_count=lambda: 2))
+        )
+        with (
+            patch.dict(sys.modules, {"vllm_store_smoke": base}),
+            patch.object(sys, "path", list(sys.path)),
+        ):
+            self.module = load_script(
+                "vllm_store_pd_smoke", "scripts/xpu/vllm_store_pd_smoke.py"
+            )
+        with patch.object(sys, "argv", ["pd", "--model", "test"]):
+            self.args = self.module.parse_args()
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.workdir = patch.object(
+            self.module.tempfile, "mkdtemp", return_value=self.temporary.name
+        )
+        self.workdir.start()
+        self.addCleanup(self.workdir.stop)
 
-                def runtime_text(path, *args, **kwargs):
-                    if str(path) == "/proc/self/status":
-                        return "CapEff:\t00000000\n"
-                    if str(path) == "/proc/sys/kernel/yama/ptrace_scope":
-                        return "1"
-                    return read_text(path, *args, **kwargs)
+    def test_second_spawn_failure_cleans_prefill_and_logs(self):
+        prefill = unittest.mock.MagicMock(pid=12345)
+        logs = []
+
+        def spawn(*args, **kwargs):
+            logs.append(kwargs["stdout"])
+            if len(logs) == 2:
+                raise OSError("decode spawn failed")
+            return prefill
+
+        with (
+            patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+            patch.object(self.module.os, "killpg") as killpg,
+        ):
+            try:
+                with self.assertRaisesRegex(OSError, "decode spawn failed"):
+                    self.module.run_local(self.args)
+                killpg.assert_called_once()
+                self.assertEqual(killpg.call_args.args[0], prefill.pid)
+                prefill.wait.assert_called_once()
+                self.assertTrue(all(log.closed for log in logs))
+            finally:
+                for log in logs:
+                    log.close()
+
+    def test_first_spawn_failure_closes_log_without_signalling(self):
+        logs = []
+
+        def spawn(*args, **kwargs):
+            logs.append(kwargs["stdout"])
+            raise OSError("prefill spawn failed")
+
+        with (
+            patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+            patch.object(self.module.os, "killpg") as killpg,
+        ):
+            with self.assertRaisesRegex(OSError, "prefill spawn failed"):
+                self.module.run_local(self.args)
+            killpg.assert_not_called()
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].closed)
+
+    def test_wait_timeouts_clean_both_process_groups_and_preserve_logs(self):
+        for role in ("prefill", "decode"):
+            with self.subTest(role=role):
+                prefill = unittest.mock.MagicMock(pid=12345)
+                decode = unittest.mock.MagicMock(pid=12346)
+                prefill.wait.return_value = decode.wait.return_value = 0
+                failed = prefill if role == "prefill" else decode
+                timeout = subprocess.TimeoutExpired(role, 1)
+                failed.wait.side_effect = [timeout, 0]
+                logs = []
+
+                def spawn(*args, **kwargs):
+                    log = kwargs["stdout"]
+                    log.write("full diagnostic\n")
+                    logs.append(log)
+                    self.assertTrue(kwargs["start_new_session"])
+                    return prefill if len(logs) == 1 else decode
 
                 with (
-                    self.subTest(count=count, name=name, total=total),
-                    patch.dict("sys.modules", {"torch": torch}),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "ONEAPI_DEVICE_SELECTOR": "level_zero:gpu",
-                            "ZE_AFFINITY_MASK": "0,1",
-                            "XPU_IMAGE": "image",
-                            "XPU_SOURCE_SHA": "a" * 40,
-                        },
-                    ),
-                    patch.object(Path, "read_text", runtime_text),
+                    patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+                    patch.object(self.module.os, "killpg") as killpg,
                 ):
-                    if valid:
-                        VERIFY.preflight(output)
-                    else:
-                        with self.assertRaises(RuntimeError):
-                            VERIFY.preflight(output)
+                    with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                        self.module.run_local(self.args)
+                    self.assertIs(raised.exception, timeout)
+                    self.assertEqual(
+                        killpg.call_args_list,
+                        [
+                            unittest.mock.call(decode.pid, signal.SIGKILL),
+                            unittest.mock.call(prefill.pid, signal.SIGKILL),
+                        ],
+                    )
+                self.assertGreaterEqual(prefill.wait.call_count, 1)
+                self.assertGreaterEqual(decode.wait.call_count, 1)
+                for log in logs:
+                    self.assertTrue(log.closed)
+                    self.assertEqual(Path(log.name).read_text(), "full diagnostic\n")
+
+    def test_exit_codes_and_already_exited_process_groups(self):
+        for prefill_status, decode_status, expected in (
+            (0, 0, 0),
+            (0, 7, 7),
+            (7, 0, 1),
+        ):
+            with self.subTest(prefill=prefill_status, decode=decode_status):
+                prefill = unittest.mock.MagicMock(pid=12345)
+                decode = unittest.mock.MagicMock(pid=12346)
+                prefill.wait.return_value = prefill_status
+                decode.wait.return_value = decode_status
+                with (
+                    patch.object(
+                        self.module.subprocess, "Popen", side_effect=[prefill, decode]
+                    ) as spawn,
+                    patch.object(
+                        self.module.os, "killpg", side_effect=ProcessLookupError
+                    ) as killpg,
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(self.module.run_local(self.args), expected)
+                self.assertEqual(killpg.call_count, 2)
+                self.assertEqual(prefill.wait.call_count, 2)
+                self.assertEqual(decode.wait.call_count, 2)
+                self.assertTrue(
+                    all(call.kwargs["stdout"].closed for call in spawn.call_args_list)
+                )
 
 
 class ShellLifecycleTest(unittest.TestCase):
@@ -1196,13 +1369,38 @@ class ShellLifecycleTest(unittest.TestCase):
             hardware_step("Download exact build artifact"),
         )
         for name, command in (
-            ("Execute isolated two-B60 core", "run"),
+            ("Execute isolated two-XPU core", "run"),
             ("Recheck current-run container cleanup", "cleanup"),
         ):
             self.assertEqual(
                 hardware_step(name).strip(),
                 f"bash xpu-control/scripts/xpu/run_core.sh {command}",
             )
+        core_step = next(
+            step
+            for step in INTEGRATION["jobs"]["core"]["steps"]
+            if step.get("name") == "Execute isolated two-XPU core"
+        )
+        self.assertEqual(
+            core_step["env"]["RUN_MODEL_TESTS"], "${{ inputs.run_model_tests }}"
+        )
+        self.assertNotIn(
+            "Run XPU Store pytest on device",
+            {step.get("name") for step in INTEGRATION["jobs"]["core"]["steps"]},
+        )
+        core_script = CORE_SCRIPT.read_text()
+        self.assertIn("run_model_tests()", core_script)
+        self.assertIn("vllm_store_smoke.py", core_script)
+        self.assertIn("vllm_store_pd_smoke.py", core_script)
+        self.assertIn("--network bridge", core_script)
+        self.assertIn("dst=/cache", core_script)
+        self.assertIn("dst=/control,readonly", core_script)
+        self.assertNotIn("/source/scripts/xpu", core_script)
+        self.assertIn("revision=7ae557604adf67be50417f59c2c2f167def9a775", core_script)
+        self.assertNotIn("HF_HUB_OFFLINE=1", core_script)
+        build_workflow = (ROOT / ".github/workflows/ci_xpu.yml").read_text()
+        self.assertNotIn("include_application_model", build_workflow)
+        self.assertNotIn("model-provenance.json", build_workflow)
         cleanup_step = next(
             step
             for step in INTEGRATION["jobs"]["core"]["steps"]
@@ -1234,6 +1432,7 @@ class ShellLifecycleTest(unittest.TestCase):
             "timeout() {\n"
             '  printf "%s\\n" "$@" > "$RUN_DIRECTORY/timeout.arguments"\n'
             '  if [[ -n "${SUITE_SIGNAL:-}" ]]; then kill -s "$SUITE_SIGNAL" "$BASHPID"; fi\n'
+            '  if [[ "${MOCK_MODEL_TIMEOUT:-false}" = true && "$5" = run ]]; then return 124; fi\n'
             "  shift 3\n"
             '  "$@"\n'
             "}\n"
@@ -1244,7 +1443,13 @@ class ShellLifecycleTest(unittest.TestCase):
             "set -eu\n"
             'echo "$*" >> "$RUN_DIRECTORY/docker.commands"\n'
             'case "$1" in\n'
-            "  pull|image|info|stop) exit 0 ;;\n"
+            "  pull|info|stop) exit 0 ;;\n"
+            "  image)\n"
+            '    [ "${MOCK_IMAGE_CACHE:-warm}" = warm ] ||\n'
+            '      grep -Fxq "pull $3" "$RUN_DIRECTORY/docker.commands" ;;\n'
+            "  run)\n"
+            '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.model.arguments"\n'
+            '    exit "${MODEL_STATUS:-0}" ;;\n'
             "  create)\n"
             '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.arguments"\n'
             "    echo owned-container ;;\n"
@@ -1343,6 +1548,99 @@ class ShellLifecycleTest(unittest.TestCase):
                 "python3 /control/e2e/python/verify_xpu_ci.py run /bundle /source /output",
                 "\n".join(args),
             )
+
+    def test_pinned_images_and_model_hub_cache(self):
+        for image_cache in ("warm", "cold"):
+            with (
+                self.subTest(image_cache=image_cache),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary).resolve()
+                environment = self.prepare_host(root)
+                home = root / "runner home"
+                default_hub = home / ".cache/huggingface/hub"
+                custom_hub = root / "custom hub"
+                hub = default_hub if image_cache == "warm" else custom_hub
+                environment.update(
+                    HOME=str(home),
+                    RUNNER_TOOL_CACHE=str(root / "tools"),
+                    RUN_MODEL_TESTS="true",
+                    MOCK_IMAGE_CACHE=image_cache,
+                    XPU_APP_IMAGE="model-image@sha256:" + "c" * 64,
+                    XPU_MODEL_CACHE_DIR="" if hub == default_hub else str(hub),
+                )
+                result = subprocess.run(
+                    ["bash", str(CORE_SCRIPT), "run"],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run_directory = Path(environment["RUN_DIRECTORY"])
+                commands = (run_directory / "docker.commands").read_text().splitlines()
+                images = [environment["XPU_IMAGE"], environment["XPU_APP_IMAGE"]]
+                pulls = [command for command in commands if command.startswith("pull ")]
+                self.assertEqual(
+                    pulls,
+                    [f"pull {image}" for image in images]
+                    if image_cache == "cold"
+                    else [],
+                )
+                for image in images:
+                    self.assertEqual(commands.count(f"image inspect {image}"), 2)
+                args = (
+                    (run_directory / "docker.model.arguments").read_text().splitlines()
+                )
+                self.assertTrue(hub.is_dir())
+                self.assertIn(f"type=bind,src={hub},dst=/cache/huggingface/hub", args)
+                self.assertIn("HF_HUB_CACHE=/cache/huggingface/hub", args)
+
+    def test_model_failures_and_timeouts_preserve_status_and_cleanup(self):
+        for model_status, timed_out, cleanup_failure, expected in (
+            (23, False, "no", 23),
+            (0, True, "no", 124),
+            (23, False, "yes", 1),
+            (0, True, "yes", 1),
+        ):
+            with (
+                self.subTest(
+                    status=model_status, timeout=timed_out, cleanup=cleanup_failure
+                ),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                environment = self.prepare_host(root)
+                environment.update(
+                    RUN_MODEL_TESTS="true",
+                    XPU_APP_IMAGE="model-image@sha256:" + "c" * 64,
+                    HOME=str(root / "home"),
+                    RUNNER_TOOL_CACHE=str(root / "tools"),
+                    MODEL_STATUS=str(model_status),
+                    MOCK_MODEL_TIMEOUT=str(timed_out).lower(),
+                    CLEANUP_FAILURE=cleanup_failure,
+                )
+                result = subprocess.run(
+                    ["bash", str(CORE_SCRIPT), "run"],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode, expected, result.stdout + result.stderr
+                )
+                run_directory = Path(environment["RUN_DIRECTORY"])
+                report = json.loads((run_directory / "output/cleanup.json").read_text())
+                self.assertEqual(
+                    report["suite_status"], 124 if timed_out else model_status
+                )
+                self.assertEqual(report["cleanup_status"], int(cleanup_failure != "no"))
+                commands = (run_directory / "docker.commands").read_text()
+                self.assertIn("stop --time 10 owned-container", commands)
+                self.assertIn("rm owned-container", commands)
 
     def test_pid_diagnostics_preserve_suite_status(self):
         for layout in ("v2", "v1", "missing"):

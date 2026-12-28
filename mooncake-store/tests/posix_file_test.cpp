@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -645,6 +646,95 @@ TEST_F(PosixFileTest, UringBatchReadReportsPerRequestResultsAcrossQueueDepth) {
         EXPECT_EQ(descs[i].bytes_read, kBlockSize);
         EXPECT_EQ(actual[i], expected[i]);
     }
+}
+
+// Sliding-window batch read across files: reads from two files are
+// interleaved and outnumber the 32-entry ring; every desc must get its data.
+TEST_F(PosixFileTest, UringBatchReadMultiAcrossFiles) {
+    constexpr size_t kBlock = 64;
+    constexpr int kPerFile = 100;  // 200 reads in total, well above 32
+    const std::string other = "test_file_b.txt";
+    int fd_b = open(other.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ASSERT_GE(fd_b, 0);
+    for (int i = 0; i < kPerFile; ++i) {
+        std::array<char, kBlock> a, b;
+        a.fill(static_cast<char>('A' + i % 26));
+        b.fill(static_cast<char>('a' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, a.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+        ASSERT_EQ(pwrite(fd_b, b.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    UringFile file_a(test_filename, dup(test_fd), 32, false);
+    UringFile file_b(other, dup(fd_b), 32, false);
+    std::vector<std::array<char, kBlock>> out(2 * kPerFile);
+    std::vector<UringFile::ReadDesc> descs(2 * kPerFile);
+    std::vector<UringFile::BatchReadItem> items(2 * kPerFile);
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>((i / 2) * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i % 2 ? &file_b : &file_a, &descs[i]};
+    }
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        char expect = static_cast<char>((i % 2 ? 'a' : 'A') + (i / 2) % 26);
+        EXPECT_TRUE(descs[i].completed);
+        EXPECT_EQ(descs[i].bytes_read, kBlock);
+        EXPECT_EQ(out[i][0], expect) << "desc " << i;
+        EXPECT_EQ(out[i][kBlock - 1], expect) << "desc " << i;
+    }
+    close(fd_b);
+    remove(other.c_str());
+}
+
+// After the first failed read the window is not refilled. The caller discards
+// the whole batch, so the reads that have not been submitted yet must stay
+// untouched instead of being issued to the device.
+TEST_F(PosixFileTest, UringBatchReadMultiStopsAfterFirstError) {
+    constexpr size_t kBlock = 64;
+    constexpr int kReads = 400;  // far more than the 32-entry window
+    for (int i = 0; i < kReads; ++i) {
+        std::array<char, kBlock> block;
+        block.fill(static_cast<char>('A' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, block.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    // Reads on a write-only descriptor fail with EBADF.
+    int write_only_fd = open(test_filename.c_str(), O_WRONLY);
+    ASSERT_GE(write_only_fd, 0);
+    int valid_fd = dup(test_fd);
+    ASSERT_GE(valid_fd, 0);
+    UringFile write_only(test_filename, write_only_fd, 32, false);
+    UringFile valid(test_filename, valid_fd, 32, false);
+
+    std::vector<std::array<char, kBlock>> out(kReads);
+    std::vector<UringFile::ReadDesc> descs(kReads);
+    std::vector<UringFile::BatchReadItem> items(kReads);
+    for (int i = 0; i < kReads; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>(i * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i == 0 ? &write_only : &valid, &descs[i]};
+    }
+
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(descs[0].error, ErrorCode::FILE_READ_FAIL);
+    // Only the file of the failed read keeps the errno.
+    EXPECT_EQ(write_only.sys_errno(), EBADF);
+    EXPECT_EQ(valid.sys_errno(), 0);
+
+    int completed = 0;
+    for (const auto& desc : descs) completed += desc.completed ? 1 : 0;
+    EXPECT_LT(completed, kReads);
+    EXPECT_FALSE(descs.back().completed);
 }
 
 // Whether this liburing and kernel can clone a registered buffer table onto
@@ -1462,7 +1552,196 @@ TEST_F(PosixFileTest, UringReadIsShortOnlyAtEof) {
     }
     munmap(mem, 2 * page);
 }
+
+TEST_F(PosixFileTest, UringDirectWriteRoundTrip) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path =
+        "uring_direct_policy_" + std::to_string(getpid()) + ".tmp";
+    int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0) {
+        GTEST_SKIP() << "O_DIRECT unsupported on test filesystem ("
+                     << strerror(errno) << ")";
+    }
+
+    struct stat st{};
+    ASSERT_EQ(::fstat(fd, &st), 0);
+    const size_t device_limit =
+        detail::read_device_single_sqe_write_max(st.st_dev);
+
+    constexpr size_t kAlign = 4096;
+    // On a local block device (device_limit > 0, capped at 2 MiB), pick a size
+    // strictly above device_limit so the first write exercises the extending
+    // single-SQE path and the follow-up overwrite at offset 0 exercises the
+    // split in-place path after advance_known_file_size() updates the size.
+    const size_t write_size =
+        device_limit > 0 ? device_limit + kAlign : 256 * 1024;
+    void* raw_write = nullptr;
+    void* raw_read = nullptr;
+    ASSERT_EQ(posix_memalign(&raw_write, kAlign, write_size), 0);
+    ASSERT_EQ(posix_memalign(&raw_read, kAlign, write_size), 0);
+    std::unique_ptr<void, void (*)(void*)> write_buf(raw_write, std::free);
+    std::unique_ptr<void, void (*)(void*)> read_buf(raw_read, std::free);
+
+    auto* wbytes = static_cast<unsigned char*>(write_buf.get());
+    for (size_t i = 0; i < write_size; ++i) {
+        wbytes[i] = static_cast<unsigned char>((i * 31 + 7) & 0xFF);
+    }
+
+    {
+        UringFile file(path, fd, 32, true);
+
+        // 1. Extending O_DIRECT write from offset 0 on a newly created file:
+        //    1 SQE on a local block device; split on non-block filesystems.
+        const unsigned sqes_before_ext = uring_testing::thread_ring_sqe_tail();
+        auto wres = file.write_aligned(write_buf.get(), write_size, 0);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, write_size);
+        const unsigned ext_sqes =
+            uring_testing::thread_ring_sqe_tail() - sqes_before_ext;
+        if (device_limit > 0) {
+            EXPECT_EQ(ext_sqes, 1u);
+        } else {
+            EXPECT_GT(ext_sqes, 1u);
+        }
+
+        // 2. Follow-up in-place O_DIRECT overwrite of the same range (> limit):
+        //    known_file_size_ must have advanced, so this takes the split path.
+        for (size_t i = 0; i < write_size; ++i) {
+            wbytes[i] = static_cast<unsigned char>((i * 17 + 3) & 0xFF);
+        }
+        const unsigned sqes_before_ow = uring_testing::thread_ring_sqe_tail();
+        auto wres2 = file.write_aligned(write_buf.get(), write_size, 0);
+        ASSERT_TRUE(wres2) << toString(wres2.error());
+        EXPECT_EQ(*wres2, write_size);
+        EXPECT_GT(uring_testing::thread_ring_sqe_tail() - sqes_before_ow, 1u);
+
+        // 3. Small in-place O_DIRECT overwrite (<= device_limit) -> 1 SQE.
+        if (device_limit > 0) {
+            const size_t small_size = std::min<size_t>(device_limit, 64 * 1024);
+            for (size_t i = 0; i < small_size; ++i) {
+                wbytes[i] = static_cast<unsigned char>((i * 13 + 5) & 0xFF);
+            }
+            const unsigned sqes_before_small =
+                uring_testing::thread_ring_sqe_tail();
+            auto wres3 = file.write_aligned(write_buf.get(), small_size, 0);
+            ASSERT_TRUE(wres3) << toString(wres3.error());
+            EXPECT_EQ(*wres3, small_size);
+            EXPECT_EQ(uring_testing::thread_ring_sqe_tail() - sqes_before_small,
+                      1u);
+        }
+
+        std::memset(read_buf.get(), 0, write_size);
+        auto rres = file.read_aligned(read_buf.get(), write_size, 0);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(*rres, write_size);
+        EXPECT_EQ(std::memcmp(read_buf.get(), write_buf.get(), write_size), 0);
+    }
+
+    unlink(path.c_str());
+}
 #endif
+
+TEST(UringWritePolicyTest, ExtendingDirectWriteOnLocalDeviceUsesOneSqe) {
+    constexpr size_t kDevLimit = 512 * 1024;  // e.g. md0 max_sectors_kb=256
+
+    // Fresh 0-byte bucket files: 4 MiB, 16 MiB, 64 MiB exceed kDevLimit yet
+    // still use one SQE because they extend the file.
+    for (size_t len : {size_t{4} << 20, size_t{16} << 20, size_t{64} << 20}) {
+        EXPECT_TRUE(detail::use_single_sqe_write(len, /*offset=*/0,
+                                                 /*known_file_size=*/0,
+                                                 kDevLimit));
+    }
+
+    // Appending past the current end of file also uses one SQE.
+    EXPECT_TRUE(detail::use_single_sqe_write(4ULL << 20, /*offset=*/4LL << 20,
+                                             /*known_file_size=*/4LL << 20,
+                                             kDevLimit));
+}
+
+TEST(UringWritePolicyTest, InPlaceDirectWriteRespectsDeviceLimit) {
+    constexpr int64_t kArenaSize = 16LL << 30;
+    constexpr size_t kDevLimit = 512 * 1024;
+
+    // Small/medium in-place writes <= device limit collapse to one SQE.
+    for (size_t len : {size_t{128} << 10, size_t{256} << 10, kDevLimit}) {
+        EXPECT_TRUE(detail::use_single_sqe_write(len, /*offset=*/4096,
+                                                 kArenaSize, kDevLimit));
+    }
+
+    // Larger in-place overwrites keep queue-depth splitting.
+    for (size_t len : {size_t{1} << 20, size_t{2} << 20, size_t{4} << 20}) {
+        EXPECT_FALSE(detail::use_single_sqe_write(len, /*offset=*/4096,
+                                                  kArenaSize, kDevLimit));
+    }
+}
+
+TEST(UringWritePolicyTest, NonBlockFilesystemsKeepSplit) {
+    // Non-block / distributed / unknown filesystems (device limit == 0) keep
+    // multi-SQE splitting even for extending O_DIRECT writes.
+    EXPECT_FALSE(detail::use_single_sqe_write(4ULL << 20, /*offset=*/0,
+                                              /*known_file_size=*/0,
+                                              /*device_single_sqe_max=*/0));
+}
+
+TEST(UringWritePolicyTest, ReadDeviceSingleSqeWriteMaxFromFakeSysfs) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() /
+                          ("mc_fake_sysfs_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    auto write_text = [](const fs::path& p, const std::string& content) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p);
+        ofs << content;
+    };
+
+    // 1. Direct block device (e.g. md0 with max_sectors_kb=256 -> 512 KiB).
+    write_text(root / "dev/block/9:0/queue/max_sectors_kb", "256\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(9, 0), root.c_str()),
+        512u * 1024u);
+
+    // 2. Large block device capped at 2 MiB (1280 KiB * 2 > 2 MiB).
+    write_text(root / "dev/block/259:0/queue/max_sectors_kb", "1280\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(259, 0), root.c_str()),
+        detail::kMaxInPlaceSingleSqeWrite);
+
+    // 3. Partition resolves parent whole-disk ../queue/max_sectors_kb.
+    write_text(root / "devices/block/vda/queue/max_sectors_kb", "512\n");
+    write_text(root / "devices/block/vda/vda2/partition", "2\n");
+    fs::create_directories(root / "dev/block");
+    fs::create_symlink("../../devices/block/vda/vda2",
+                       root / "dev/block/252:2");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(252, 2), root.c_str()),
+        1024u * 1024u);
+
+    // 4. Non-partition without its own queue/ must NOT traverse `..`.
+    fs::create_directories(root / "devices/block/vda/nonpart");
+    fs::create_symlink("../../devices/block/vda/nonpart",
+                       root / "dev/block/252:9");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(252, 9), root.c_str()),
+        0u);
+
+    // 5. Missing, zero, or malformed entries return 0.
+    write_text(root / "dev/block/8:0/queue/max_sectors_kb", "0\n");
+    write_text(root / "dev/block/8:1/queue/max_sectors_kb", "bad\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 0), root.c_str()),
+        0u);
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 1), root.c_str()),
+        0u);
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 99), root.c_str()),
+        0u);
+
+    fs::remove_all(root, ec);
+}
 
 }  // namespace mooncake
 

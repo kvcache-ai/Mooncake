@@ -17,9 +17,9 @@ use tonic::{Request, Response, Status};
 
 use crate::dispatcher::StoreDispatcher;
 use crate::shm::{
-    bind_shm_listener, dummy_ipc_socket_path, hot_cache_ipc_socket_path, map_registered_region,
-    recv_hot_cache_fd_request, recv_shm_register_request, send_hot_cache_fd_response,
-    send_shm_register_reply, DummyClientId, ShmRegisterRequest,
+    bind_shm_listener, dummy_ipc_socket_path, hot_cache_ipc_socket_path,
+    map_registered_region_with_options, recv_hot_cache_fd_request, recv_shm_register_request,
+    send_hot_cache_fd_response, send_shm_register_reply, DummyClientId, ShmRegisterRequest,
 };
 use crate::DEFAULT_COMPAT_WORKER_SCOPE;
 
@@ -397,7 +397,11 @@ struct DummyStoreContext {
 
 impl DummyStoreContext {
     fn register_region(&self, request: ShmRegisterRequest, fd: OwnedFd) -> Result<(), StoreError> {
-        let mapped = map_registered_region(fd, request.size as usize)?;
+        let mapped = map_registered_region_with_options(
+            fd,
+            request.size as usize,
+            request.transparent_hugepage(),
+        )?;
         self.client.register_buffer(mapped.base(), mapped.len())?;
         let client_id = request_client_id(request.client_id_hi, request.client_id_lo);
         if let Some(previous) = self

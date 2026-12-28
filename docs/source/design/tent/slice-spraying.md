@@ -235,6 +235,12 @@ Smart scheduling is temporarily disabled by default because of scheduling
 issues on some platforms. The default uses round-robin selection; set
 `transports/rdma/enable_smart_scheduling` to `true` to opt in.
 
+Check `mooncake.tent.transports.rdma.enable_smart_scheduling` in the
+[startup report](configuration.md#inspect-rdma-at-startup) for the mode the
+selector applied. The report also gives the base slice size under
+`workers.block_size`. Use per-NIC traffic counters to check how a workload
+actually used the devices.
+
 ```json
 {
   "transports": {

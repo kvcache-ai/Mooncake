@@ -94,10 +94,20 @@ a `hash_profile` that tells Conductor how the publisher hashes token blocks, and
 | `sglang` | `sha256_raw` | `first64_be` | Includes the final partial block |
 | `sglang_bigram` | `sha256_raw` | `first64_be` | Includes the final partial block; hashes adjacent token pairs |
 
-`vllm_v1` also requires `python_hash_seed` (decimal `0..4294967295`, or
-`"random"`), from which Conductor derives the chain root `root_digest`.
+`vllm_v1` also requires `python_hash_seed` (decimal `0..4294967295`,
+`"random"`, or vLLM's default `"vllm-none-hash"`), from which Conductor derives
+the chain root `root_digest`.
 SGLang strategies have no seed; their root depends only on the optional
 `cache_salt`.
+
+vLLM 0.31.0rc3 and later hashes `cache_salt` as a tagged tuple
+`("cache_salt", salt)`. Conductor uses that encoding for a `vllm_v1` context when
+the engine version detected at startup is 0.31.0rc3 or later (see
+[Configuration](#configuration)). A service without a detected version, such as
+one registered through `POST /register`, uses its context's encoding, or the
+older encoding in a new context. Services detected on both sides of 0.31.0rc3
+cannot share a context. LoRA contexts keep the older encoding, because vLLM
+0.31.0rc3 and later also hashes the adapter path.
 
 Engine block hashes are projected to the 64-bit index key with the profile's
 projection. For Mooncake Store events, the key is derived from the object key or
@@ -167,9 +177,14 @@ the last applied sequence.
 
 ## Configuration
 
-Static configuration lists services under `kvevent_instance`, using the same
-field names as `POST /register`. When `instance_id` is omitted, the entry key is
-used. Invalid entries are logged and skipped.
+Set `CONDUCTOR_CONFIG_PATH` to the configuration file. Files ending in
+`.yaml` or `.yml` use YAML. Other paths use the JSON parser, which also
+accepts JSONC comments. The default path is `$HOME/.mooncake/conductor_config.json`.
+
+Static configuration lists services under `kvevent_instance`. The subscription
+fields match `POST /register`; `engine_http_base_url` is a static configuration
+field only. When `instance_id` is omitted, the entry key is used. Entries with
+invalid subscription fields are logged and skipped.
 
 ```json
 {
@@ -181,6 +196,7 @@ used. Invalid entries are logged and skipped.
       "endpoint": "tcp://127.0.0.1:5557",
       "replay_endpoint": "tcp://127.0.0.1:5558",
       "type": "vLLM",
+      "engine_http_base_url": "http://127.0.0.1:8000",
       "modelname": "qwen2.5",
       "lora_name": "",
       "tenant_id": "default",
@@ -204,6 +220,32 @@ used. Invalid entries are logged and skipped.
 | `max_blocks_per_context` | `200000` | Prefix entries kept per context (tenant, model, LoRA, block size); the oldest are evicted beyond it. `0` disables the cap. |
 | `kvevent_instance` | none | Static services keyed by name. |
 
+`engine_http_base_url` is **required for new deployments** on every static
+vLLM, vLLM-Ascend, and SGLang entry. Set it to the engine's reachable
+`http://host:port` or `https://host:port` origin, without a path, query, or
+credentials. This is distinct from the ZMQ `endpoint`. vLLM-Ascend uses the
+same `type: "vLLM"` as vLLM. Do not set this field on Mooncake Store entries.
+The `mooncake-conductor/conf/` directory contains equivalent examples in
+`conductor_config.example.jsonc` and `conductor_config.example.yaml`.
+In YAML, write integer fields such as `block_size` as unquoted decimal
+numbers. Quote numeric `python_hash_seed` values to preserve the exact string.
+For example, `"00"` and `"0"` produce different root digests.
+
+At startup, Conductor reads the JSON `version` field from `GET /version` for
+vLLM and vLLM-Ascend and from `GET /server_info` for SGLang. For vLLM-Ascend,
+this is the vLLM server version, not the Ascend plugin package version. Ranks
+with the same engine HTTP origin and publisher type share one probe. No version
+requests are made on the query or KV event processing path.
+
+For upgrades with an old configuration file, omitting the field logs a warning
+and keeps the compatibility version (`0.29.0` for vLLM and vLLM-Ascend,
+`0.5.21` for SGLang). If a configured address is invalid, not ready, or times out,
+Conductor logs a probe failure and continues subscribing with the same
+compatibility version.
+Neither fallback is treated as a detected version. Discovery does not retry
+until the process restarts. A detected vLLM version selects the `cache_salt`
+encoding described in [Hash profiles](#hash-profiles).
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -213,7 +255,10 @@ used. Invalid entries are logged and skipped.
 
 ## Build and run
 
-Conductor is built as part of the Mooncake CMake project:
+Conductor is built as part of the Mooncake CMake project. Version discovery
+uses libcurl, whose development package is installed by `dependencies.sh`.
+If libcurl lacks asynchronous DNS support, Conductor skips the configured
+probes and uses compatibility versions so DNS resolution cannot stall startup.
 
 ```bash
 cmake -S . -B build -DWITH_CONDUCTOR=ON

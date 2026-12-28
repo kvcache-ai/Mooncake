@@ -16,13 +16,7 @@
 #ifndef ASCEND_SLICE_DISPATCHER_H
 #define ASCEND_SLICE_DISPATCHER_H
 
-#include <atomic>
-#include <condition_variable>
-#include <functional>
 #include <memory>
-#include <mutex>
-#include <queue>
-#include <thread>
 #include <vector>
 
 #include <acl/acl.h>
@@ -81,45 +75,6 @@ class DefaultSliceDispatcher : public ISliceDispatcher {
     std::vector<std::unique_ptr<AscendThreadPool>> device_thread_pools_;
     std::vector<std::unique_ptr<AscendThreadPool>> device_memcpy_pools_;
     std::vector<aclrtContext> local_engine_contexts_;
-};
-
-/**
- * RoCE dummy-real dispatcher: one thread per ADXL engine, groups by
- * (engine_idx, target_id), dispatches to engine's dedicated queue.
- * Device copies run on a separate pool of 6 threads. Each engine thread
- * pins to that NPU's affinity CPUs. The memcpy pool pins only when every
- * NPU shares one CPU set.
- * Selected only for a standalone holder with HCCL_INTRA_ROCE_ENABLE=1.
- * This path is being retired. roce:device and roce:host use
- * DefaultSliceDispatcher.
- */
-class RoceDummyRealSliceDispatcher : public ISliceDispatcher {
-   public:
-    RoceDummyRealSliceDispatcher(
-        TransferExecutorBase* transfer_executor,
-        const std::vector<aclrtContext>& local_engine_contexts,
-        const std::vector<int32_t>& logic_device_ids);
-    ~RoceDummyRealSliceDispatcher() override;
-    void enqueue(std::vector<Transport::Slice*> slice_list) override;
-    void stop() override;
-
-   private:
-    void engineWorker(size_t engine_idx);
-
-    struct SliceTask {
-        std::vector<Transport::Slice*> slices;
-    };
-    size_t num_engines_;
-    std::vector<aclrtContext> local_engine_contexts_;
-    TransferExecutorBase* transfer_executor_;
-    std::vector<std::thread> engine_threads_;
-    std::vector<std::queue<SliceTask>> engine_queues_;
-    std::vector<std::mutex> queue_mutexes_;
-    std::vector<std::condition_variable> queue_cvs_;
-    std::unique_ptr<AscendThreadPool> memcpy_thread_pool_;
-    // Aligned with engine index. Empty means that engine thread is not pinned.
-    std::vector<std::vector<int>> engine_affinity_cpus_;
-    std::atomic<bool> running_{true};
 };
 
 }  // namespace mooncake

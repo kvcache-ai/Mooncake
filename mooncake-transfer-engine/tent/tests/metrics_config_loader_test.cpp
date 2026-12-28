@@ -15,7 +15,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <limits>
 #include <string>
+#include <vector>
 
 #include "tent/metrics/config_loader.h"
 
@@ -120,6 +122,83 @@ TEST(MetricsConfigLoaderTest, LoadFromConfigWithEmptyConfig) {
     EXPECT_EQ(metrics_config.http_host, default_config.http_host);
 }
 
+TEST(MetricsConfigLoaderTest, FileHttpSettingsRejectOutOfRangeValues) {
+    EnvVarGuard port(config_keys::ENV_METRICS_HTTP_PORT, "9200");
+    EnvVarGuard threads(config_keys::ENV_METRICS_HTTP_SERVER_THREADS, "4");
+    const std::vector<json> values = {0,
+                                      -1,
+                                      65536,
+                                      65537,
+                                      4294976396ULL,
+                                      std::numeric_limits<int64_t>::min(),
+                                      std::numeric_limits<int64_t>::max(),
+                                      std::numeric_limits<uint64_t>::max()};
+    for (const auto* key : {config_keys::METRICS_HTTP_PORT,
+                            config_keys::METRICS_HTTP_SERVER_THREADS}) {
+        for (const auto& value : values) {
+            SCOPED_TRACE(std::string(key) + "=" + value.dump());
+            Config config;
+            ASSERT_TRUE(config.load(json{{key, value}}.dump()).ok());
+            EXPECT_FALSE(MetricsConfigLoader::validateConfig(
+                MetricsConfigLoader::loadFromConfig(config)));
+            // Invalid file values must not be masked by valid environment
+            // settings, or wrap into a different valid port/thread count.
+            EXPECT_FALSE(MetricsConfigLoader::validateConfig(
+                MetricsConfigLoader::loadWithDefaults(&config)));
+        }
+    }
+}
+
+TEST(MetricsConfigLoaderTest, FileHttpSettingsRejectNonIntegerValues) {
+    for (const auto* key : {config_keys::METRICS_HTTP_PORT,
+                            config_keys::METRICS_HTTP_SERVER_THREADS}) {
+        for (const auto& value : std::vector<json>{2.5, true, "8080"}) {
+            SCOPED_TRACE(std::string(key) + "=" + value.dump());
+            Config config;
+            config.set(key, value);
+            EXPECT_FALSE(MetricsConfigLoader::validateConfig(
+                MetricsConfigLoader::loadFromConfig(config)));
+            EXPECT_FALSE(MetricsConfigLoader::validateConfig(
+                MetricsConfigLoader::loadWithDefaults(&config)));
+        }
+    }
+}
+
+TEST(MetricsConfigLoaderTest, FileHttpSettingsAcceptRangeBoundaries) {
+    for (const int value : {1, 65535}) {
+        SCOPED_TRACE(value);
+        Config config;
+        const json input = {
+            {"metrics",
+             {{"http_port", value}, {"http_server_threads", value}}}};
+        ASSERT_TRUE(config.load(input.dump()).ok());
+        for (const auto& loaded :
+             {MetricsConfigLoader::loadFromConfig(config),
+              MetricsConfigLoader::loadWithDefaults(&config)}) {
+            EXPECT_TRUE(MetricsConfigLoader::validateConfig(loaded));
+            EXPECT_EQ(loaded.http_port, value);
+            EXPECT_EQ(loaded.http_server_threads, value);
+        }
+    }
+}
+
+TEST(MetricsConfigLoaderTest, FileHttpSettingsPreserveUnsetFallbacks) {
+    EnvVarGuard port(config_keys::ENV_METRICS_HTTP_PORT, "9200");
+    EnvVarGuard threads(config_keys::ENV_METRICS_HTTP_SERVER_THREADS, "4");
+    for (const auto* input :
+         {"{}",
+          R"({"metrics":{"http_port":null,"http_server_threads":null}})"}) {
+        Config config;
+        ASSERT_TRUE(config.load(input).ok());
+        const auto defaults = MetricsConfigLoader::loadFromConfig(config);
+        EXPECT_EQ(defaults.http_port, 9100);
+        EXPECT_EQ(defaults.http_server_threads, 2);
+        const auto environment = MetricsConfigLoader::loadWithDefaults(&config);
+        EXPECT_EQ(environment.http_port, 9200);
+        EXPECT_EQ(environment.http_server_threads, 4);
+    }
+}
+
 //------------------------------------------------------------------------------
 // MetricsConfigLoader::loadFromEnvironment Tests
 //------------------------------------------------------------------------------
@@ -161,6 +240,30 @@ TEST(MetricsConfigLoaderTest, InvalidNumericEnvironmentValuesUseDefaults) {
     EXPECT_EQ(config.http_port, 9100);
     EXPECT_EQ(config.http_server_threads, 2);
     EXPECT_EQ(config.report_interval_seconds, 30);
+}
+
+TEST(MetricsConfigLoaderTest,
+     ReportDistinguishesInvalidEnvironmentFromExplicitDefaults) {
+    const auto* name = config_keys::ENV_METRICS_HTTP_PORT;
+    auto check = [name](const char* raw, const std::string& source) {
+        EnvVarGuard port(name, raw);
+        ConfigResolver resolver;
+        const auto config =
+            MetricsConfigLoader::loadWithDefaults(nullptr, resolver);
+        resolver.record(TentConfigKeys::all().metrics_http_port,
+                        config.http_port);
+        const auto report = json::parse(resolver.freezeReport());
+        const auto& entry =
+            report.at("settings").at("mooncake.tent.metrics.http_port");
+        EXPECT_EQ(entry.at("resolved"), 9100);
+        EXPECT_EQ(entry.at("source"), source);
+        const auto& history = entry.at("history");
+        ASSERT_EQ(history.size(), source == name ? 2u : 1u);
+        EXPECT_EQ(history.back().at("source"), name);
+        EXPECT_EQ(history.back().at("value"), raw);
+    };
+    check("9100", name);
+    check("bad", "native_default");
 }
 
 //------------------------------------------------------------------------------

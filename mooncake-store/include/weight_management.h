@@ -59,6 +59,19 @@ inline constexpr bool IsValidWeightResidencyState(WeightResidencyState state) {
            state == WeightResidencyState::MIXED ||
            state == WeightResidencyState::ABSENT;
 }
+enum class WeightUpsertMode : uint8_t {
+    PUT_FIRST = 0,
+    DELETE_FIRST = 1,
+};
+
+enum class WeightUpsertPhase : uint8_t {
+    PREPARING_TARGET = 0,
+    DELETING_BASE = 1,
+    TARGET_IMPORTING = 2,
+    RETIRING_BASE = 3,
+    COMPLETED = 4,
+    ABORTED = 5,
+};
 
 enum class WeightManagementError : uint8_t {
     INVALID_ARGUMENT = 1,
@@ -92,6 +105,33 @@ struct WeightRevisionIdentity {
 };
 YLT_REFL(WeightRevisionIdentity, tenant_id, name_space, resource_id, revision,
          weight_generation);
+
+struct WeightLineageIdentity {
+    std::string tenant_id{"default"};
+    std::string name_space;
+    std::string resource_id;
+    std::string revision;
+
+    friend bool operator==(const WeightLineageIdentity&,
+                           const WeightLineageIdentity&) = default;
+    friend bool operator<(const WeightLineageIdentity& lhs,
+                          const WeightLineageIdentity& rhs) {
+        return std::tie(lhs.tenant_id, lhs.name_space, lhs.resource_id,
+                        lhs.revision) < std::tie(rhs.tenant_id, rhs.name_space,
+                                                 rhs.resource_id, rhs.revision);
+    }
+};
+YLT_REFL(WeightLineageIdentity, tenant_id, name_space, resource_id, revision);
+
+inline WeightLineageIdentity ToWeightLineageIdentity(
+    const WeightRevisionIdentity& identity) {
+    return WeightLineageIdentity{
+        .tenant_id = identity.tenant_id,
+        .name_space = identity.name_space,
+        .resource_id = identity.resource_id,
+        .revision = identity.revision,
+    };
+}
 
 struct WeightManifestReference {
     std::string manifest_key;
@@ -140,6 +180,43 @@ struct WeightAffinitySummary {
 };
 YLT_REFL(WeightAffinitySummary, affinity_count, affinity_digest);
 
+inline bool IsValidWeightPayloadLayout(
+    const std::vector<WeightAffinityMappingEntry>& layout,
+    uint64_t payload_count, uint64_t logical_bytes,
+    const WeightAffinitySummary& summary) {
+    if (layout.empty()) return true;
+    uint64_t bytes = 0;
+    std::set<std::string> affinities;
+    for (const auto& entry : layout) {
+        if (entry.size > std::numeric_limits<uint64_t>::max() - bytes)
+            return false;
+        bytes += entry.size;
+        affinities.insert(entry.affinity_id);
+    }
+    return layout.size() == payload_count && bytes == logical_bytes &&
+           affinities.size() == summary.affinity_count &&
+           ComputeWeightAffinityMappingSha256(layout) ==
+               summary.affinity_digest;
+}
+
+// Durable proof of a committed managed disk replica, independent of its
+// process-local route. The original reservation remains stable across reattach.
+struct WeightColdReplicaToken {
+    std::string key;
+    uint64_t size{0};
+    std::pair<uint64_t, uint64_t> writer;
+    std::pair<uint64_t, uint64_t> original_owner;
+    uint64_t reservation{0};
+    std::optional<uint64_t> checksum;
+    std::string affinity_id;
+    std::pair<uint64_t, uint64_t> current_owner;
+
+    friend bool operator==(const WeightColdReplicaToken&,
+                           const WeightColdReplicaToken&) = default;
+};
+YLT_REFL(WeightColdReplicaToken, key, size, writer, original_owner, reservation,
+         checksum, affinity_id, current_owner);
+
 struct WeightRevisionMetadata {
     WeightRevisionIdentity identity;
     WeightManifestReference manifest;
@@ -153,9 +230,11 @@ struct WeightRevisionMetadata {
     uint64_t metadata_generation{1};
     uint64_t created_at_ms{0};
     uint64_t updated_at_ms{0};
+    uint64_t last_accessed_at_ms{0};
 
     // The declared physical layout is retained only until import commits.
     std::vector<WeightAffinityMappingEntry> import_layout;
+    std::vector<WeightColdReplicaToken> committed_cold_replicas;
 
     friend bool operator==(const WeightRevisionMetadata&,
                            const WeightRevisionMetadata&) = default;
@@ -163,7 +242,7 @@ struct WeightRevisionMetadata {
 YLT_REFL(WeightRevisionMetadata, identity, manifest, policy, availability,
          residency, operation_id, affinity_count, affinity_digest,
          observed_hot_ratio, metadata_generation, created_at_ms, updated_at_ms,
-         import_layout);
+         last_accessed_at_ms, import_layout, committed_cold_replicas);
 
 struct WeightRevisionLease {
     uint64_t lease_id{0};
@@ -232,6 +311,81 @@ struct BeginWeightImportRequest {
 YLT_REFL(BeginWeightImportRequest, identity, payload_group_id,
          expected_payload_count, expected_logical_bytes, policy,
          affinity_summary, payload_layout);
+
+struct WeightUpsertImportSummary {
+    std::string payload_group_id;
+    uint64_t expected_payload_count{0};
+    uint64_t expected_logical_bytes{0};
+    std::optional<WeightStoragePolicy> policy;
+    WeightAffinitySummary affinity_summary;
+    std::vector<WeightAffinityMappingEntry> payload_layout;
+
+    friend bool operator==(const WeightUpsertImportSummary&,
+                           const WeightUpsertImportSummary&) = default;
+};
+YLT_REFL(WeightUpsertImportSummary, payload_group_id, expected_payload_count,
+         expected_logical_bytes, policy, affinity_summary, payload_layout);
+
+struct WeightUpsertClaim {
+    std::string request_id;
+    WeightRevisionIdentity base_identity;
+    WeightRevisionIdentity target_identity;
+    WeightUpsertMode mode{WeightUpsertMode::PUT_FIRST};
+    WeightUpsertPhase phase{WeightUpsertPhase::PREPARING_TARGET};
+    uint64_t expected_base_metadata_generation{0};
+    WeightUpsertImportSummary import;
+    uint64_t created_at_ms{0};
+    uint64_t updated_at_ms{0};
+    std::string error;
+
+    friend bool operator==(const WeightUpsertClaim&,
+                           const WeightUpsertClaim&) = default;
+};
+YLT_REFL(WeightUpsertClaim, request_id, base_identity, target_identity, mode,
+         phase, expected_base_metadata_generation, import, created_at_ms,
+         updated_at_ms, error);
+
+struct WeightLineageMetadata {
+    WeightLineageIdentity identity;
+    uint64_t lineage_metadata_generation{1};
+    uint64_t committed_weight_generation{0};
+    std::optional<WeightUpsertClaim> latest_claim;
+
+    friend bool operator==(const WeightLineageMetadata&,
+                           const WeightLineageMetadata&) = default;
+};
+YLT_REFL(WeightLineageMetadata, identity, lineage_metadata_generation,
+         committed_weight_generation, latest_claim);
+
+struct BeginWeightUpsertRequest {
+    std::string request_id;
+    WeightUpsertMode mode{WeightUpsertMode::PUT_FIRST};
+    WeightRevisionIdentity base_identity;
+    uint64_t expected_base_metadata_generation{0};
+    WeightRevisionIdentity target_identity;
+    BeginWeightImportRequest import;
+};
+YLT_REFL(BeginWeightUpsertRequest, request_id, mode, base_identity,
+         expected_base_metadata_generation, target_identity, import);
+
+struct CommitWeightUpsertRequest {
+    std::string request_id;
+    WeightRevisionIdentity base_identity;
+    WeightRevisionIdentity target_identity;
+};
+YLT_REFL(CommitWeightUpsertRequest, request_id, base_identity, target_identity);
+
+struct AbortWeightUpsertRequest {
+    std::string request_id;
+    WeightRevisionIdentity base_identity;
+    WeightRevisionIdentity target_identity;
+};
+YLT_REFL(AbortWeightUpsertRequest, request_id, base_identity, target_identity);
+
+struct GetWeightLineageRequest {
+    WeightLineageIdentity identity;
+};
+YLT_REFL(GetWeightLineageRequest, identity);
 
 struct CommitWeightImportRequest {
     WeightRevisionIdentity identity;
@@ -329,6 +483,7 @@ std::string ComputeWeightPayloadKeysSha256(
 std::string MakeWeightPayloadGroupId(const WeightRevisionIdentity& identity);
 std::string MakeWeightRevisionMetadataKey(
     const WeightRevisionIdentity& identity);
+std::string MakeWeightLineageMetadataKey(const WeightLineageIdentity& identity);
 std::string MakeWeightLeaseMetadataKey(uint64_t lease_id);
 
 class WeightValidationResult {
@@ -421,6 +576,22 @@ inline WeightValidationResult ValidateWeightRevisionIdentity(
     return WeightValidationResult::Success();
 }
 
+inline WeightValidationResult ValidateWeightLineageIdentity(
+    const WeightLineageIdentity& identity) {
+    return ValidateWeightRevisionIdentity(WeightRevisionIdentity{
+        .tenant_id = identity.tenant_id,
+        .name_space = identity.name_space,
+        .resource_id = identity.resource_id,
+        .revision = identity.revision,
+        .weight_generation = 1,
+    });
+}
+
+inline bool IsTerminalWeightUpsertPhase(WeightUpsertPhase phase) {
+    return phase == WeightUpsertPhase::COMPLETED ||
+           phase == WeightUpsertPhase::ABORTED;
+}
+
 inline WeightValidationResult ValidateWeightManifestReference(
     const WeightManifestReference& manifest) {
     if (!IsValidWeightComponent(manifest.manifest_key)) {
@@ -497,6 +668,91 @@ inline WeightValidationResult ValidateWeightAffinitySummary(
     return WeightValidationResult::Success();
 }
 
+inline bool IsValidWeightUpsertMode(WeightUpsertMode mode) {
+    return mode == WeightUpsertMode::PUT_FIRST ||
+           mode == WeightUpsertMode::DELETE_FIRST;
+}
+
+inline bool IsValidWeightUpsertPhase(WeightUpsertPhase phase) {
+    return phase == WeightUpsertPhase::PREPARING_TARGET ||
+           phase == WeightUpsertPhase::DELETING_BASE ||
+           phase == WeightUpsertPhase::TARGET_IMPORTING ||
+           phase == WeightUpsertPhase::RETIRING_BASE ||
+           phase == WeightUpsertPhase::COMPLETED ||
+           phase == WeightUpsertPhase::ABORTED;
+}
+
+inline bool IsWeightUpsertPhaseAllowedForMode(WeightUpsertMode mode,
+                                              WeightUpsertPhase phase) {
+    if (mode == WeightUpsertMode::PUT_FIRST) {
+        return phase == WeightUpsertPhase::PREPARING_TARGET ||
+               phase == WeightUpsertPhase::RETIRING_BASE ||
+               phase == WeightUpsertPhase::COMPLETED ||
+               phase == WeightUpsertPhase::ABORTED;
+    }
+    if (mode == WeightUpsertMode::DELETE_FIRST) {
+        return phase == WeightUpsertPhase::DELETING_BASE ||
+               phase == WeightUpsertPhase::TARGET_IMPORTING ||
+               phase == WeightUpsertPhase::COMPLETED ||
+               phase == WeightUpsertPhase::ABORTED;
+    }
+    return false;
+}
+
+inline WeightValidationResult ValidateWeightLineageMetadata(
+    const WeightLineageMetadata& lineage) {
+    if (!ValidateWeightLineageIdentity(lineage.identity).ok() ||
+        lineage.lineage_metadata_generation == 0 ||
+        lineage.lineage_metadata_generation ==
+            std::numeric_limits<uint64_t>::max() ||
+        !lineage.latest_claim.has_value()) {
+        return WeightValidationResult::Failure("invalid lineage metadata");
+    }
+    const auto& claim = *lineage.latest_claim;
+    if (!IsValidWeightComponent(claim.request_id) ||
+        !ValidateWeightRevisionIdentity(claim.base_identity).ok() ||
+        !ValidateWeightRevisionIdentity(claim.target_identity).ok() ||
+        ToWeightLineageIdentity(claim.base_identity) != lineage.identity ||
+        ToWeightLineageIdentity(claim.target_identity) != lineage.identity ||
+        claim.target_identity.weight_generation <=
+            claim.base_identity.weight_generation ||
+        !IsValidWeightUpsertMode(claim.mode) ||
+        !IsValidWeightUpsertPhase(claim.phase) ||
+        !IsWeightUpsertPhaseAllowedForMode(claim.mode, claim.phase) ||
+        claim.expected_base_metadata_generation == 0 ||
+        claim.expected_base_metadata_generation ==
+            std::numeric_limits<uint64_t>::max() ||
+        claim.created_at_ms == 0 || claim.updated_at_ms < claim.created_at_ms ||
+        (!claim.error.empty() && !IsValidWeightComponent(claim.error))) {
+        return WeightValidationResult::Failure("invalid lineage claim");
+    }
+    const auto& import = claim.import;
+    if (!IsValidWeightComponent(import.payload_group_id) ||
+        import.expected_payload_count == 0 ||
+        import.expected_logical_bytes == 0 ||
+        (import.policy.has_value() &&
+         !ValidateWeightStoragePolicy(*import.policy).ok()) ||
+        !ValidateWeightAffinitySummary(import.affinity_summary).ok() ||
+        !IsValidWeightPayloadLayout(
+            import.payload_layout, import.expected_payload_count,
+            import.expected_logical_bytes, import.affinity_summary) ||
+        (import.policy.value_or(WeightStoragePolicy{}).preferred_residency ==
+             WeightResidencyState::MIXED &&
+         import.affinity_summary.affinity_count < 2)) {
+        return WeightValidationResult::Failure("invalid lineage import");
+    }
+    const bool target_committed =
+        claim.phase == WeightUpsertPhase::RETIRING_BASE ||
+        claim.phase == WeightUpsertPhase::COMPLETED;
+    const uint64_t expected_watermark =
+        target_committed ? claim.target_identity.weight_generation
+                         : claim.base_identity.weight_generation;
+    if (lineage.committed_weight_generation != expected_watermark) {
+        return WeightValidationResult::Failure("invalid lineage watermark");
+    }
+    return WeightValidationResult::Success();
+}
+
 inline bool IsValidWeightAvailabilityTransition(WeightAvailabilityState from,
                                                 WeightAvailabilityState to) {
     switch (from) {
@@ -537,7 +793,8 @@ inline WeightValidationResult ValidateWeightRevisionMetadata(
         metadata.metadata_generation == std::numeric_limits<uint64_t>::max()) {
         return WeightValidationResult::Failure("invalid metadata_generation");
     }
-    if (metadata.updated_at_ms < metadata.created_at_ms) {
+    if (metadata.updated_at_ms < metadata.created_at_ms ||
+        metadata.last_accessed_at_ms < metadata.created_at_ms) {
         return WeightValidationResult::Failure("timestamps are not monotonic");
     }
     auto policy_result = ValidateWeightStoragePolicy(metadata.policy);
@@ -550,6 +807,29 @@ inline WeightValidationResult ValidateWeightRevisionMetadata(
     });
     if (!affinity_result.ok()) {
         return affinity_result;
+    }
+    std::set<std::string> cold_keys;
+    std::set<uint64_t> cold_reservations;
+    uint64_t cold_bytes = 0;
+    for (const auto& token : metadata.committed_cold_replicas) {
+        if (!IsValidWeightComponent(token.key) || token.size == 0 ||
+            token.reservation == 0 ||
+            !IsValidWeightComponent(token.affinity_id) ||
+            token.writer == std::pair<uint64_t, uint64_t>{} ||
+            token.original_owner == std::pair<uint64_t, uint64_t>{} ||
+            token.current_owner == std::pair<uint64_t, uint64_t>{} ||
+            !cold_keys.insert(token.key).second ||
+            !cold_reservations.insert(token.reservation).second ||
+            token.size > metadata.manifest.logical_bytes - cold_bytes ||
+            metadata.availability == WeightAvailabilityState::IMPORTING ||
+            metadata.availability == WeightAvailabilityState::DELETED) {
+            return WeightValidationResult::Failure(
+                "invalid cold recovery token");
+        }
+        cold_bytes += token.size;
+    }
+    if (cold_keys.size() > metadata.manifest.payload_count) {
+        return WeightValidationResult::Failure("invalid cold recovery count");
     }
     if (!metadata.import_layout.empty()) {
         uint64_t bytes = 0;

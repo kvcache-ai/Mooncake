@@ -230,7 +230,7 @@ combinations are:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |------------|-------------|--------------------|--------------------|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Publisher's seed as decimal text in `0..4294967295`, or `"random"`. |
+| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Publisher's seed as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"`. |
 | `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional; normalized to `"0"`. |
 
 The recipe must match the publisher. Conductor derives `root_digest` on the

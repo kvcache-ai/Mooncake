@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from ..topology import ParallelTopology
+from ..validation import _replica_coordinates
+
 from ...contracts import TensorId
 from ...geometry import boxes_exactly_cover
 from ..manifest import OwnershipAxis, PlacementFragment, TensorDescriptor
@@ -93,98 +96,60 @@ def complete_dp_owned_source_owners(
     return owners
 
 
-def _validate_target_coverage(
-    target_tensors: dict[TensorId, TensorDescriptor],
-    target_fragments: Sequence[LogicalTargetFragment],
-) -> None:
-    if not target_fragments:
-        raise ValueError("target manifests have no fragments")
-    fragments_by_dp_and_tensor: dict[
-        int, dict[TensorId, list[LogicalTargetFragment]]
-    ] = {}
-    for fragment in target_fragments:
-        fragments_by_dp_and_tensor.setdefault(fragment.rank.dp, {}).setdefault(
-            fragment.tensor_id, []
-        ).append(fragment)
-    for tensor in target_tensors.values():
-        if has_dp_ownership(tensor):
-            fragments_by_owner: dict[
-                RuntimeTensorOwner, list[LogicalTargetFragment]
-            ] = {}
-            for by_tensor in fragments_by_dp_and_tensor.values():
-                for fragment in by_tensor.get(tensor.tensor_id, ()):
-                    fragments_by_owner.setdefault(
-                        parallel_tensor_owner(tensor, fragment), []
-                    ).append(fragment)
-            if not fragments_by_owner or any(
-                not _fragments_fully_cover_tensor(tensor, fragments)
-                for fragments in fragments_by_owner.values()
-            ):
-                raise ValueError(
-                    f"target tensor is not fully covered by its DP owner: "
-                    f"{tensor.tensor_id}"
-                )
-            continue
-        for dp_rank in sorted(fragments_by_dp_and_tensor):
-            fragments_by_owner: dict[
-                RuntimeTensorOwner, list[LogicalTargetFragment]
-            ] = {}
-            for fragment in fragments_by_dp_and_tensor[dp_rank].get(
-                tensor.tensor_id, ()
-            ):
-                fragments_by_owner.setdefault(
-                    parallel_tensor_owner(tensor, fragment), []
-                ).append(fragment)
-            if not fragments_by_owner or any(
-                not _fragments_fully_cover_tensor(tensor, fragments)
-                for fragments in fragments_by_owner.values()
-            ):
-                raise ValueError(
-                    f"target tensor is not fully covered: {tensor.tensor_id}: "
-                    f"dp={dp_rank}"
-                )
-
-
 def complete_parallel_source_replicas(
     source_tensors: dict[TensorId, TensorDescriptor],
     source_fragments: Sequence[PlacementFragment],
-) -> dict[int, dict[TensorId, RuntimeTensorOwner]]:
-    replicas: dict[int, dict[TensorId, RuntimeTensorOwner]] = {}
-    fragments_by_dp_and_tensor: dict[int, dict[TensorId, list[PlacementFragment]]] = {}
-    for fragment in source_fragments:
-        dp_rank = fragment.rank.dp
-        fragments_by_dp_and_tensor.setdefault(dp_rank, {}).setdefault(
-            fragment.tensor_id, []
-        ).append(fragment)
-    replica_tensors = tuple(
-        tensor for tensor in source_tensors.values() if not has_dp_ownership(tensor)
+    *,
+    topology: ParallelTopology,
+) -> dict[tuple[RuntimeTensorOwner, ...], frozenset[str]]:
+    """Return fragment IDs for complete replicas, without mixing partial ones."""
+    tensors = tuple(
+        sorted(
+            (t for t in source_tensors.values() if not has_dp_ownership(t)),
+            key=lambda t: t.tensor_id,
+        )
     )
-    if not replica_tensors:
+    if not tensors:
         return {}
-    for dp_rank in sorted(fragments_by_dp_and_tensor):
-        owner_by_tensor: dict[TensorId, RuntimeTensorOwner] = {}
-        complete = True
-        for tensor in replica_tensors:
-            fragments_by_owner: dict[RuntimeTensorOwner, list[PlacementFragment]] = {}
-            for fragment in fragments_by_dp_and_tensor[dp_rank].get(
-                tensor.tensor_id, ()
-            ):
-                fragments_by_owner.setdefault(
-                    parallel_tensor_owner(tensor, fragment), []
-                ).append(fragment)
-            complete_owners = [
+    by_tensor: dict[
+        TensorId,
+        dict[RuntimeTensorOwner, dict[RuntimeTensorOwner, list[PlacementFragment]]],
+    ] = {}
+    for fragment in source_fragments:
+        tensor = source_tensors[fragment.tensor_id]
+        replica = _replica_coordinates(tensor, fragment.rank, topology)
+        owner = parallel_tensor_owner(tensor, fragment)
+        by_tensor.setdefault(fragment.tensor_id, {}).setdefault(replica, {}).setdefault(
+            owner, []
+        ).append(fragment)
+    complete_units: dict[TensorId, dict[RuntimeTensorOwner, frozenset[str]]] = {}
+    for tensor in tensors:
+        for replica, owners in by_tensor.get(tensor.tensor_id, {}).items():
+            complete = sorted(
                 owner
-                for owner, fragments in fragments_by_owner.items()
+                for owner, fragments in owners.items()
                 if _fragments_fully_cover_tensor(tensor, fragments)
-            ]
-            if not fragments_by_owner or len(complete_owners) != len(
-                fragments_by_owner
-            ):
-                complete = False
+            )
+            if owners and len(complete) == len(owners):
+                complete_units.setdefault(tensor.tensor_id, {})[replica] = frozenset(
+                    f.fragment_id for f in owners[complete[0]]
+                )
+    candidates = sorted(
+        {
+            tuple(_replica_coordinates(t, p.rank, topology) for t in tensors)
+            for p in topology.participants
+        }
+    )
+    replicas: dict[tuple[RuntimeTensorOwner, ...], frozenset[str]] = {}
+    for candidate in candidates:
+        selected: set[str] = set()
+        for tensor, replica in zip(tensors, candidate):
+            unit = complete_units.get(tensor.tensor_id, {}).get(replica)
+            if unit is None:
                 break
-            owner_by_tensor[tensor.tensor_id] = min(complete_owners)
-        if complete:
-            replicas[dp_rank] = owner_by_tensor
+            selected.update(unit)
+        else:
+            replicas[candidate] = frozenset(selected)
     if not replicas:
         raise ValueError(
             "source manifests have no complete DP replica; tensors are not fully covered"

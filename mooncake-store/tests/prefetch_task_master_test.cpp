@@ -12,9 +12,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -99,8 +101,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        return accessor.Exists() &&
-               accessor.GetState().promotion_task.has_value();
+        return accessor.Exists() && accessor.GetState().promotion_task();
     }
 
     static bool IsLeaseAliveForTesting(MasterService* service,
@@ -122,11 +123,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_candidate.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_candidate()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_candidate->execution_failures;
+        return accessor.GetState().promotion_candidate()->execution_failures;
     }
 
     // The in-flight task's execution-failure count if a task exists.
@@ -136,11 +136,10 @@ class PrefetchTaskMasterTest : public ::testing::Test {
         MasterService::MetadataAccessorRO accessor(
             service, MasterService::ObjectIdentity{.tenant_id = tenant_id,
                                                    .user_key = key});
-        if (!accessor.Exists() ||
-            !accessor.GetState().promotion_task.has_value()) {
+        if (!accessor.Exists() || !accessor.GetState().promotion_task()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task->execution_failures;
+        return accessor.GetState().promotion_task()->execution_failures;
     }
 
     // Seed an on-hit candidate carrying a prior execution-failure history,
@@ -164,7 +163,7 @@ class PrefetchTaskMasterTest : public ::testing::Test {
 
 TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 2000;
     auto service = std::make_unique<MasterService>(config);
 
@@ -197,7 +196,7 @@ TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
 
 TEST_F(PrefetchTaskMasterTest, MissingKeyNotFound) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_2");
@@ -211,7 +210,7 @@ TEST_F(PrefetchTaskMasterTest, MissingKeyNotFound) {
 
 TEST_F(PrefetchTaskMasterTest, NonHolderRejected) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_3");
@@ -230,7 +229,7 @@ TEST_F(PrefetchTaskMasterTest, NonHolderRejected) {
 
 TEST_F(PrefetchTaskMasterTest, MemoryReplicaPresentSkips) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_4");
@@ -246,7 +245,7 @@ TEST_F(PrefetchTaskMasterTest, MemoryReplicaPresentSkips) {
 
 TEST_F(PrefetchTaskMasterTest, NotifyPromotionSuccessGrantsLeaseForPrefetch) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 2000;  // ms
     auto service = std::make_unique<MasterService>(config);
 
@@ -287,9 +286,45 @@ TEST_F(PrefetchTaskMasterTest, NotifyPromotionSuccessGrantsLeaseForPrefetch) {
     service->RemoveAll();
 }
 
+TEST_F(PrefetchTaskMasterTest, PrefetchPinDefersEntireLocalDiskBucket) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    const auto holder = PrepareHolderClient(service, "prefetch_bucket");
+    const auto tenant = TenantId::Default();
+    const std::vector<std::string> keys{"cold", "source"};
+    for (const auto& key : keys) {
+        ASSERT_TRUE(InjectLocalDiskOnlyKey(service, holder, key, 1024,
+                                           "prefetch_bucket"));
+    }
+
+    ASSERT_TRUE(service.RegisterPrefetchTask(holder, "source", tenant));
+    ASSERT_FALSE(IsLeaseAliveForTesting(&service, tenant, "source"));
+    const auto expect_deferred = [&] {
+        auto result = service.BatchEvictLocalDiskBuckets(holder, keys, {2});
+        ASSERT_EQ(result.size(), 1u);
+        ASSERT_FALSE(result[0]);
+        EXPECT_EQ(result[0].error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    };
+    expect_deferred();
+    // The PROCESSING allocation cannot replace the pinned SSD source.
+    ASSERT_TRUE(
+        service.PromotionAllocStart(holder, "source", tenant, 1024, {}));
+    expect_deferred();
+
+    ASSERT_TRUE(service.NotifyPromotionFailure(holder, "source", tenant));
+    for (const auto& key : keys) {
+        EXPECT_TRUE(service.ProbeKey(key, tenant).value_or(false)) << key;
+    }
+    ASSERT_TRUE(service.BatchEvictLocalDiskBuckets(holder, keys, {2})[0]);
+    for (const auto& key : keys) {
+        EXPECT_FALSE(service.ProbeKey(key, tenant).value_or(true)) << key;
+    }
+}
+
 TEST_F(PrefetchTaskMasterTest, PrefetchFailureDoesNotRecordCandidate) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_leak");
@@ -314,7 +349,7 @@ TEST_F(PrefetchTaskMasterTest, PrefetchFailureDoesNotRecordCandidate) {
 
 TEST_F(PrefetchTaskMasterTest, RegisterPropagatesCandidateFailureCount) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     auto service = std::make_unique<MasterService>(config);
 
     UUID holder = PrepareHolderClient(*service, "prefetch_seg_prop");
@@ -347,4 +382,150 @@ TEST_F(PrefetchTaskMasterTest, RegisterPropagatesCandidateFailureCount) {
     service->RemoveAll();
 }
 
+namespace {
+
+std::unique_ptr<MasterService> MakeOffloadService(double hwm, double evict) {
+    MasterServiceConfig cfg;
+    cfg.offload_config.enable_offload = true;
+    cfg.default_kv_lease_ttl = 500;
+    cfg.eviction_high_watermark_ratio = hwm;
+    cfg.eviction_ratio = evict;
+    cfg.memory_allocator = BufferAllocatorType::OFFSET;
+    return std::make_unique<MasterService>(cfg);
+}
+
+bool HasCompleteMemory(MasterService& service, const std::string& key) {
+    auto list = service.GetReplicaListForAdmin(key, TenantId::Default());
+    if (!list) return false;
+    for (const auto& r : list->replicas) {
+        if (r.is_memory_replica() && r.status == ReplicaStatus::COMPLETE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+tl::expected<void, ErrorCode> TryPromoteKey(MasterService& service,
+                                            const UUID& holder,
+                                            const std::string& key,
+                                            size_t size) {
+    auto alloc =
+        service.PromotionAllocStart(holder, key, TenantId::Default(), size, {});
+    if (!alloc) {
+        EXPECT_TRUE(
+            service.NotifyPromotionFailure(holder, key, TenantId::Default())
+                .has_value());
+        return tl::make_unexpected(alloc.error());
+    }
+    EXPECT_TRUE(service.NotifyPromotionSuccess(holder, key, TenantId::Default())
+                    .has_value());
+    return {};
+}
+
+}  // namespace
+
+TEST_F(PrefetchTaskMasterTest,
+       PromotionAllocFailureRequestsBelowWatermarkEviction) {
+    constexpr size_t kWarm = kDefaultSegmentSize / 4;
+    constexpr size_t kCold = kDefaultSegmentSize / 2;
+    auto service = MakeOffloadService(/*hwm=*/0.90, /*evict=*/0.50);
+    UUID holder = PrepareHolderClient(*service, "seg_af");
+
+    for (int i = 0; i < 3; ++i) {
+        const std::string k = "warm_" + std::to_string(i);
+        PutObject(*service, holder, k, kWarm);
+        ASSERT_TRUE(
+            InjectLocalDiskOnlyKey(*service, holder, k, kWarm, "seg_af"));
+        ASSERT_FALSE(
+            IsLeaseAliveForTesting(service.get(), TenantId::Default(), k));
+    }
+    ASSERT_TRUE(
+        InjectLocalDiskOnlyKey(*service, holder, "big_cold", kCold, "seg_af"));
+    ASSERT_TRUE(
+        service->RegisterPrefetchTask(holder, "big_cold", TenantId::Default())
+            .has_value());
+    auto first = TryPromoteKey(*service, holder, "big_cold", kCold);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    bool promoted = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(
+            service
+                ->RegisterPrefetchTask(holder, "big_cold", TenantId::Default())
+                .has_value());
+        if (TryPromoteKey(*service, holder, "big_cold", kCold).has_value()) {
+            promoted = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(promoted);
+    EXPECT_TRUE(
+        IsLeaseAliveForTesting(service.get(), TenantId::Default(), "big_cold"));
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest,
+       PromotionCrossingHighWatermarkWakesEvictionAndKeepsLeasedKey) {
+    constexpr size_t kUnit = kDefaultSegmentSize / 32;
+    auto service = MakeOffloadService(/*hwm=*/0.75, /*evict=*/0.15);
+    UUID holder = PrepareHolderClient(*service, "seg_hwm");
+
+    std::vector<std::string> warm_keys, promoted_keys;
+    size_t seq = 0;
+    std::chrono::nanoseconds wakeup_ns{0};
+
+    auto run_wave = [&](const std::string& prefix, bool timed) {
+        while (promoted_keys.size() + warm_keys.size() < 24) {
+            const std::string k = prefix + "_w_" + std::to_string(seq++);
+            PutObject(*service, holder, k, kUnit);
+            ASSERT_TRUE(
+                InjectLocalDiskOnlyKey(*service, holder, k, kUnit, "seg_hwm"));
+            ASSERT_FALSE(
+                IsLeaseAliveForTesting(service.get(), TenantId::Default(), k));
+            warm_keys.push_back(k);
+        }
+        const std::string pk = prefix + "_p";
+        ASSERT_TRUE(
+            InjectLocalDiskOnlyKey(*service, holder, pk, kUnit, "seg_hwm"));
+        ASSERT_TRUE(
+            service->RegisterPrefetchTask(holder, pk, TenantId::Default())
+                .has_value());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(TryPromoteKey(*service, holder, pk, kUnit).has_value());
+        promoted_keys.push_back(pk);
+
+        bool settled = false;
+        while (std::chrono::steady_clock::now() - t0 <
+               std::chrono::milliseconds(500)) {
+            std::erase_if(warm_keys, [&](const std::string& k) {
+                return !HasCompleteMemory(*service, k);
+            });
+            if (promoted_keys.size() + warm_keys.size() <= 20) {
+                settled = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        if (timed) wakeup_ns += std::chrono::steady_clock::now() - t0;
+        ASSERT_TRUE(settled) << prefix;
+    };
+
+    run_wave("init", false);
+    for (int w = 0; w < 8; ++w) run_wave("w" + std::to_string(w), true);
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(wakeup_ns)
+                  .count(),
+              50);
+    for (const std::string& pk : promoted_keys) {
+        EXPECT_TRUE(HasCompleteMemory(*service, pk)) << pk;
+        EXPECT_TRUE(
+            IsLeaseAliveForTesting(service.get(), TenantId::Default(), pk))
+            << pk;
+    }
+    service->RemoveAll();
+}
 }  // namespace mooncake::test

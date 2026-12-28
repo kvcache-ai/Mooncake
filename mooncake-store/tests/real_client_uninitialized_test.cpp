@@ -10,6 +10,7 @@
 // dereferenced the null client_ and crashed the host process. Each call below
 // must instead return per-key errors without crashing.
 
+#include "dummy_client.h"
 #include "real_client.h"
 
 #include <gtest/gtest.h>
@@ -29,6 +30,17 @@ class RealClientUninitializedTest : public ::testing::Test {
         sizes_.assign(keys_.size(), sizeof(data_));
         multi_buffers_.assign(keys_.size(), std::vector<void *>{data_});
         multi_sizes_.assign(keys_.size(), std::vector<size_t>{sizeof(data_)});
+        put_items_.clear();
+        put_items_.reserve(keys_.size());
+        for (const auto &key : keys_) {
+            put_items_.push_back(Client::PutItem{
+                .key = key,
+                .buffer = {Slice{data_, sizeof(data_)}},
+                .target = PieceTarget{.offset = 0,
+                                      .total_size = sizeof(data_),
+                                      .write_id = "w1"},
+            });
+        }
     }
 
     std::shared_ptr<RealClient> client_;
@@ -38,6 +50,7 @@ class RealClientUninitializedTest : public ::testing::Test {
     std::vector<size_t> sizes_;
     std::vector<std::vector<void *>> multi_buffers_;
     std::vector<std::vector<size_t>> multi_sizes_;
+    std::vector<Client::PutItem> put_items_;
 };
 
 template <typename T>
@@ -99,6 +112,18 @@ TEST_F(RealClientUninitializedTest, GetIntoRangesDoesNotCrash) {
     auto results = client_->get_into_ranges(range_buffers, all_keys, offsets,
                                             offsets, range_sizes);
     ASSERT_EQ(results.size(), 1u);
+}
+
+TEST_F(RealClientUninitializedTest, PieceBatchPutReturnsErrorsWithoutCrash) {
+    ExpectAllFailed(client_->batch_put(put_items_), put_items_.size());
+    EXPECT_TRUE(client_->batch_put({}).empty());
+}
+
+TEST_F(RealClientUninitializedTest,
+       DummyClientPieceBatchPutUninitializedReturnsErrorsWithoutCrash) {
+    auto dummy = std::make_shared<DummyClient>();
+    ExpectAllFailed(dummy->batch_put(put_items_), put_items_.size());
+    EXPECT_TRUE(dummy->batch_put({}).empty());
 }
 
 }  // namespace testing

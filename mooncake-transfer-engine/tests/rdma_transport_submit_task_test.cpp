@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -35,6 +36,7 @@
 #include "transfer_metadata.h"
 #include "transport/rdma_transport/endpoint_store.h"
 #include "transport/rdma_transport/rdma_context.h"
+#include "transport/rdma_transport/rdma_slice_pool.h"
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_transport/worker_pool.h"
 
@@ -775,6 +777,165 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(global_device_id_));
     EXPECT_EQ(tasks[0].slice_list[1]->rdma.source_lkey,
               lkeyForDevice(local_device_id_));
+}
+
+// With round-robin, the default, every equally ranked HCA carries the same
+// number of slices on both sides, however many flushes a submission takes.
+TEST_F(SubmitTransferTaskTest, RoundRobinSpreadsSlicesEvenlyOnBothSides) {
+    struct RestoreConfig {
+        size_t max_wr = globalConfig().max_wr;
+        size_t num_qp = globalConfig().num_qp_per_ep;
+        ~RestoreConfig() {
+            globalConfig().max_wr = max_wr;
+            globalConfig().num_qp_per_ep = num_qp;
+        }
+    } restore_config;
+    globalConfig().max_wr = 2;
+    globalConfig().num_qp_per_ep = 2;  // A flush every 4 slices.
+    constexpr size_t kMaxSlices = 10;
+
+    const auto original = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    auto local = std::make_shared<SegmentDesc>(*original);
+    ASSERT_EQ(local->topology.parse(
+                  R"({"cpu:0": [["mlx5_local", "mlx5_global"], []]})"),
+              0);
+    ASSERT_EQ(local->topology.getHcaList(), original->topology.getHcaList());
+    local->buffers[0].length = kMaxSlices * block_size_;
+    local->rebuildBufferRangeIndex();
+
+    constexpr SegmentID kPeerId = 4242;
+    constexpr uint64_t kPeerAddr = 0x4000000;
+    auto peer = std::make_shared<SegmentDesc>(*local);
+    peer->name = "peer:1";
+    for (const auto &hca : peer->topology.getHcaList()) {
+        peer->devices.emplace_back();
+        peer->devices.back().name = hca;
+    }
+    peer->buffers[0].addr = kPeerAddr;
+    peer->rebuildBufferRangeIndex();
+    metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local->name, std::move(local));
+    metadata_->addLocalSegment(kPeerId, peer->name, std::move(peer));
+
+    std::vector<std::shared_ptr<WorkerPool>> pools;
+    for (auto &context : transport_->getContextList()) {
+        RdmaContextTestPeer::setTransferWorkerCount(*context, 1);
+        RdmaContextTestPeer::bindEndpointStore(
+            *context, std::make_shared<SIEVEEndpointStore>(8));
+        auto pool = std::make_shared<WorkerPool>(*context);
+        WorkerPoolTestPeer::stopWorkers(*pool);
+        RdmaContextTestPeer::bindWorkerPool(*context, pool);
+        pools.push_back(pool);
+    }
+
+    for (size_t flushes : {1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message() << flushes << " flushes");
+        const size_t slices = 4 * flushes - 2;  // The last flush is smaller.
+        std::map<uint32_t, size_t> local_slices, peer_slices;
+        for (int submission = 0; submission < 4; ++submission) {
+            Transport::TransferRequest request;
+            request.opcode = Transport::TransferRequest::WRITE;
+            request.source = reinterpret_cast<void *>(kBufferAddr);
+            request.length = slices * block_size_;
+            request.target_id = kPeerId;
+            request.target_offset = kPeerAddr;
+            const auto batch_id = transport_->allocateBatchID(1);
+            ASSERT_EQ(transport_->submitTransfer(batch_id, {request}),
+                      Status::OK());
+            for (auto &pool : pools) {
+                for (auto *slice :
+                     WorkerPoolTestPeer::takeQueuedSlices(*pool)) {
+                    ++local_slices[slice->rdma.source_lkey];
+                    ++peer_slices[slice->rdma.dest_rkey];
+                    slice->markSuccess();
+                }
+            }
+            Transport::TransferStatus status;
+            EXPECT_EQ(transport_->getTransferStatus(batch_id, 0, status),
+                      Status::OK());
+            EXPECT_EQ(status.s, Transport::COMPLETED);
+            EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
+        }
+        const std::map<uint32_t, size_t> even{{lkeyForDevice(0), 2 * slices},
+                                              {lkeyForDevice(1), 2 * slices}};
+        EXPECT_EQ(local_slices, even);
+        EXPECT_EQ(peer_slices, even);
+    }
+}
+
+TEST(RdmaSlicePoolTest, GrowsFifoBeyondInitialCapacity) {
+    RdmaSlicePool cache;
+    // Advance tail_ > 0 first so growth exercises the ring wrap-around path.
+    constexpr size_t kPrime = 1000;
+    std::vector<Transport::Slice *> primed;
+    primed.reserve(kPrime);
+    for (size_t i = 0; i < kPrime; ++i) primed.push_back(cache.allocate());
+    for (auto *s : primed) cache.deallocate(s);
+    for (size_t i = 0; i < kPrime; ++i) {
+        auto *s = cache.allocate();
+        ASSERT_EQ(s, primed[i]);
+    }
+    for (auto *s : primed) cache.deallocate(s);
+
+    constexpr size_t kExtra = RdmaSlicePool::kInitialCapacity + 512;
+    std::vector<Transport::Slice *> extra;
+    extra.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) extra.push_back(cache.allocate());
+    // Ring now has kPrime drained and kExtra allocated; deallocate all to grow.
+    for (auto *s : extra) cache.deallocate(s);
+
+    // Strict FIFO reuse across the wrapped growth boundary.
+    std::vector<Transport::Slice *> reused;
+    reused.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) {
+        auto *s = cache.allocate();
+        EXPECT_TRUE(s->from_cache);
+        EXPECT_EQ(s, extra[i]);
+        reused.push_back(s);
+    }
+    for (auto *s : reused) cache.deallocate(s);
+
+    // Slice-list vector buffer recycling preserves backing storage for small
+    // capacities and drops oversized vectors instead of hoarding memory.
+    std::vector<Transport::Slice *> small_vec;
+    small_vec.push_back(nullptr);
+    auto *small_buf = small_vec.data();
+    cache.recycleSliceList(small_vec);
+    EXPECT_TRUE(small_vec.empty());
+    EXPECT_EQ(small_vec.capacity(), 0u);
+
+    std::vector<Transport::Slice *> reused_vec;
+    cache.acquireSliceList(reused_vec);
+    EXPECT_TRUE(reused_vec.empty());
+    EXPECT_GE(reused_vec.capacity(), 1u);
+    EXPECT_EQ(reused_vec.data(), small_buf);
+
+    std::vector<Transport::Slice *> big_vec;
+    big_vec.reserve(RdmaSlicePool::kMaxCachedVecCapacity + 8);
+    cache.recycleSliceList(big_vec);
+    std::vector<Transport::Slice *> probe_vec;
+    cache.acquireSliceList(probe_vec);
+    EXPECT_EQ(probe_vec.capacity(), 0u);
+}
+
+TEST_F(SubmitTransferTaskTest, ZeroLengthTaskSealsAndPublishesCompletion) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto request = makeRequest(Transport::TransferRequest::WRITE, kBufferAddr,
+                               0, kBufferAddr);
+    auto &task = batch.task_list[0];
+    task.batch_id = batch.id;
+    task.request = &request;
+
+    auto status = transport_->submitTransferTask({&task});
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(task.slice_count, 0u);
+    EXPECT_NE(__atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) &
+                  Transport::Slice::kCompletionSealBit,
+              0u);
+    EXPECT_TRUE(__atomic_load_n(&task.completion_published, __ATOMIC_ACQUIRE));
+    EXPECT_EQ(batch.finished_task_count.load(std::memory_order_acquire), 1u);
 }
 
 }  // namespace

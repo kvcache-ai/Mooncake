@@ -1,4 +1,5 @@
 use mooncake_store_core::{Result, StoreError};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const EXTENT_STORE_LOCATOR_PREFIX: &str = "extent-store-v1";
 pub(super) const EXTENT_STORE_MAGIC: u32 = 0x4d45_5354; // MEST
@@ -98,6 +99,38 @@ impl ExtentStoreLocator {
     }
 }
 
+/// Payload blocks on one extent store device that live routes still reference.
+///
+/// A block is `(segment_id, offset, record_len)`. A route pins the block with
+/// the `value_offset` of the record it points at: one offset for a single
+/// record, one per referenced entry for a packed block. The orphan sweep only
+/// reclaims a block entry when no route pins it.
+#[derive(Debug, Default)]
+pub(crate) struct ExtentStoreLiveIndex {
+    blocks: BTreeMap<u64, BTreeMap<(u64, u64), BTreeSet<u64>>>,
+}
+
+impl ExtentStoreLiveIndex {
+    /// Records one route locator. Returns `false` for locators that do not
+    /// belong to an extent store, which callers use to ignore other backends.
+    pub(crate) fn insert_locator(&mut self, locator: &str) -> bool {
+        let Ok(locator) = ExtentStoreLocator::decode(locator) else {
+            return false;
+        };
+        self.blocks
+            .entry(locator.segment_id)
+            .or_default()
+            .entry((locator.offset, locator.record_len))
+            .or_default()
+            .insert(locator.value_offset);
+        true
+    }
+
+    pub(super) fn block(&self, segment_id: u64, block: (u64, u64)) -> Option<&BTreeSet<u64>> {
+        self.blocks.get(&segment_id)?.get(&block)
+    }
+}
+
 pub(super) fn parse_locator_hex(value: Option<&str>, field: &str) -> Result<u64> {
     let value = value
         .ok_or_else(|| StoreError::InvalidState(format!("extent store locator missing {field}")))?;
@@ -151,8 +184,18 @@ pub(super) fn scan_extent_store_headers(
         let record_end = offset.checked_add(header.record_len).ok_or_else(|| {
             StoreError::InvalidState("extent store record offset overflow".to_string())
         })?;
+        // Sector-granular writes leave the slot tail as a file hole: the
+        // record's data is durable once the file reaches its end, even though
+        // the padding up to record_len was never written.
+        let data_end = offset
+            .checked_add(header.value_offset)
+            .and_then(|end| end.checked_add(header.value_len))
+            .ok_or_else(|| {
+                StoreError::InvalidState("extent store record data overflow".to_string())
+            })?;
+        let unwritten_tail = record_end > end_offset && data_end <= end_offset;
         if header.record_len == 0
-            || record_end > end_offset
+            || (record_end > end_offset && !unwritten_tail)
             || hole_alignment.is_some_and(|alignment| !header.record_len.is_multiple_of(alignment))
         {
             if let Some(alignment) = hole_alignment {
@@ -177,7 +220,27 @@ impl ExtentStoreRecordHeader {
         checksum: u64,
         alignment: u64,
     ) -> Result<Self> {
-        if alignment == 0 || !alignment.is_power_of_two() {
+        Self::single_with_alignments(key_len, value_len, checksum, alignment, alignment)
+    }
+
+    /// Single-record layout with independent value and record alignments.
+    ///
+    /// `value_alignment` only needs to satisfy the device sector size: readers
+    /// locate the payload through `value_offset` stored in the header.
+    /// `record_alignment` keeps the allocated slot aligned for direct I/O and
+    /// extent reuse.
+    pub(super) fn single_with_alignments(
+        key_len: usize,
+        value_len: u64,
+        checksum: u64,
+        value_alignment: u64,
+        record_alignment: u64,
+    ) -> Result<Self> {
+        if value_alignment == 0
+            || !value_alignment.is_power_of_two()
+            || record_alignment == 0
+            || !record_alignment.is_power_of_two()
+        {
             return Err(StoreError::InvalidState(
                 "extent store alignment must be a non-zero power of two".to_string(),
             ));
@@ -188,12 +251,12 @@ impl ExtentStoreRecordHeader {
         let minimum_value_offset = (EXTENT_STORE_HEADER_LEN as u64)
             .checked_add(key_len)
             .ok_or_else(|| StoreError::InvalidState("extent store record overflow".to_string()))?;
-        let value_offset = align_up_checked(minimum_value_offset, alignment)?;
+        let value_offset = align_up_checked(minimum_value_offset, value_alignment)?;
         let record_len = align_up_checked(
             value_offset.checked_add(value_len).ok_or_else(|| {
                 StoreError::InvalidState("extent store record overflow".to_string())
             })?,
-            alignment,
+            record_alignment,
         )?;
         Ok(Self {
             record_kind: EXTENT_STORE_RECORD_KIND_SINGLE,

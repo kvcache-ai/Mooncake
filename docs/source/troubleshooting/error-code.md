@@ -10,7 +10,7 @@ TransferEngine may generate various types of errors during execution. For most A
 | Error Args | ERR_INVALID_ARGUMENT        | Input parameters are incorrect (and cannot be detailed into other items in this group)                  |
 |            | ERR_TOO_MANY_REQUESTS       | The number of requests passed by the user when calling the `SubmitTransfer` interface exceeds the maximum value specified by the allocated `BatchID` |
 |            | ERR_ADDRESS_NOT_REGISTERED  | The source address and/or target address in the request initiated by the user are not registered (including the situation where it has been registered locally but not uploaded to the metadata server) |
-|            | ERR_BATCH_BUSY              | Reclaim a `BatchID` that is currently executing a request                                    |
+|            | ERR_BATCH_BUSY              | Reclaim a `BatchID` with in-flight requests, or unregister/submit an RDMA local memory region that is still in flight or draining |
 |            | ERR_DEVICE_NOT_FOUND        | No available RDMA device to execute the user's request                                                    |
 |            | ERR_ADDRESS_OVERLAPPED      | Registering overlapping memory areas multiple times                                                        |
 | Handshake  | ERR_DNS                     | Local server name is not a valid DNS hostname or IP address, preventing other nodes from handshaking with this node |
@@ -51,6 +51,9 @@ Mooncake Store may generate various types of errors during execution. For most A
 | Transfer                 | TRANSFER_FAIL (-800)           | Transfer operation failed                                                                                 |
 | Checksum                 | CHECKSUM_MISMATCH (-801)       | Retrieved object data does not match its stored checksum                                                  |
 | RPC                      | RPC_FAIL (-900)                | RPC operation failed                                                                                      |
+|                          | RPC_TIMEOUT (-901)             | RPC call timed out (client-side deadline hit)                                                             |
+|                          | RPC_NOT_SUPPORTED (-902)       | RPC method is not registered on the peer (e.g. older server)                                              |
+|                          | RPC_INCOMPATIBLE (-903)        | RPC argument or result layout is incompatible with the peer (e.g. client/server schema mismatch)          |
 | High Availability        | ETCD_OPERATION_ERROR (-1000)   | etcd operation failed                                                                                     |
 |                          | ETCD_KEY_NOT_EXIST (-1001)     | Key not found in etcd                                                                                    |
 |                          | ETCD_TRANSACTION_FAIL (-1002)  | etcd transaction failed                                                                                   |

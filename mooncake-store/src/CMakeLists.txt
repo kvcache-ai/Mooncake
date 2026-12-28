@@ -23,7 +23,6 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
-    allocation_strategy.cpp
     allocator.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
@@ -32,19 +31,19 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/metrics_bootstrap_config_loader.cpp
     config/redis_connection_config.cpp
     config/s3_client_config.cpp
-    segment_allocator_registration.cpp
     client_offboarding.cpp
     client_session_registry.cpp
-    client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
+    eviction/coordinator.cpp
     eviction/evictor.cpp
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
-    master_service.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
+    weight_residency_planner.cpp
+    shared_nvme_kv_id_allocator.cpp
     master_metric_manager.cpp
     segment/region_driver.cpp
     placement/index.cpp
@@ -54,17 +53,17 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     segment/pool_mount.cpp
     segment/pool_write_access.cpp
     segment/pool_read_access.cpp
-    segment.cpp
     tenant/quota.cpp
     tenant/quota_manager.cpp
     tenant/quota_policy.cpp
     tenant/quota_policy_store.cpp
     weight_metadata_store.cpp
-    rpc_service.cpp
     master_admin_service.cpp
     offset_allocator.cpp
     http_metadata_server.cpp
     embedded_master.cpp
+    storage/dfs_manager.cpp
+    storage/kvcs_manager.cpp
     storage/distributed/shard_allocator.cpp
     storage/distributed/immutable_bucket_allocator.cpp
     storage/distributed/kvcs/kvcs_capacity_provider.cpp
@@ -100,6 +99,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_batch_standby_reader.cpp
     ha/oplog/oplog_batch_types.cpp
     ha/oplog/ordered_oplog_writer.cpp
+    ha/oplog/ha_journal.cpp
     ha/oplog/oplog_test_failpoint.cpp
     ha/oplog/oplog_applier.cpp
     hot_standby_service.cpp
@@ -107,17 +107,21 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     standby_state_machine.cpp
     ha_metric_manager.cpp)
 
+# Memory-heavy master TUs (large files and coro_rpc handlers) are compiled in a
+# separate object target so Ninja can throttle them via heavy_compile_pool on
+# CMake 3.x without serializing the smaller sources above.
+set(MOONCAKE_STORE_MASTER_HEAVY_SOURCES master_service.cpp rpc_service.cpp)
+
 set(MOONCAKE_STORE_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
     config/mmap_arena_config.cpp
     common/mmap_buffer.cpp
-    client_service.cpp
+    client_master_address.cpp
     gather_read.cpp
+    shared_nvme_kv_backend.cpp
     client_metric.cpp
-    master_client.cpp
-    storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
@@ -132,19 +136,20 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     nvme_kv/key_conflict_policy.cpp
     nvme_kv/object_layout.cpp
     nvme_kv/object_store.cpp
+    config/shared_nvme_kv_config.cpp
     transfer_task.cpp
     config/nof_debug_config.cpp
     config/fileread_worker_pool_config.cpp
+    config/offload_read_chunk_config.cpp
     config/nof_worker_pool_config.cpp
     posix_file.cpp
     client_buffer.cpp
     aligned_client_buffer.cpp
-    real_client.cpp
     config/registered_pinned_memory_config.cpp
     registered_pinned_memory.cpp
-    dummy_client.cpp
     shm_helper.cpp
     config/shm_spdk_registration_config.cpp
+    cold_write_journal.cpp
     file_storage.cpp
     config/client_host_identity_config.cpp
     ssd_prefetcher.cpp
@@ -174,8 +179,15 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     device/xpu_accelerator_device.cpp
     local_hot_cache.cpp
     store_c.cpp
+    # The native ABI is also used by external Rust builds without WITH_STORE_RUST.
+    ../rust/native/master_rpc.cpp
     memory_alloc.cpp
     ssd_register_client.cpp)
+
+# Memory-heavy client TUs compiled in heavy_compile_pool.
+set(MOONCAKE_STORE_CLIENT_HEAVY_SOURCES
+    client_service.cpp master_client.cpp storage_backend.cpp real_client.cpp
+    dummy_client.cpp)
 
 if(BUILD_UNIT_TESTS)
   list(APPEND MOONCAKE_STORE_CLIENT_SOURCES nvme_kv/executor_stub.cpp)
@@ -645,7 +657,37 @@ if(STORE_USE_K8S_LEASE)
   add_dependencies(mooncake_store_master_objects build_k8s_lease_wrapper)
 endif()
 
+add_library(mooncake_store_master_heavy_objects OBJECT
+            ${MOONCAKE_STORE_MASTER_HEAVY_SOURCES})
+set_target_properties(mooncake_store_master_heavy_objects
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(
+  mooncake_store_master_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_master_objects,INCLUDE_DIRECTORIES>)
+target_compile_definitions(
+  mooncake_store_master_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_master_objects,COMPILE_DEFINITIONS>)
+target_compile_options(
+  mooncake_store_master_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_master_objects,COMPILE_OPTIONS>)
+get_target_property(_master_obj_links mooncake_store_master_objects
+                    LINK_LIBRARIES)
+if(_master_obj_links)
+  target_link_libraries(mooncake_store_master_heavy_objects
+                        PRIVATE ${_master_obj_links})
+endif()
+if(STORE_USE_ETCD)
+  add_dependencies(mooncake_store_master_heavy_objects build_etcd_wrapper)
+endif()
+if(STORE_USE_K8S_LEASE)
+  add_dependencies(mooncake_store_master_heavy_objects build_k8s_lease_wrapper)
+endif()
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(mooncake_store_master_heavy_objects)
+endif()
+
 # Sources used only by Store clients and the complete mooncake_store library.
+add_subdirectory(compression)
 add_library(mooncake_store_client_objects OBJECT
             ${MOONCAKE_STORE_CLIENT_SOURCES})
 set_target_properties(mooncake_store_client_objects
@@ -709,10 +751,38 @@ if(USE_TENT)
   target_link_libraries(mooncake_store_client_objects PRIVATE tent)
 endif()
 
+add_library(mooncake_store_client_heavy_objects OBJECT
+            ${MOONCAKE_STORE_CLIENT_HEAVY_SOURCES})
+set_target_properties(mooncake_store_client_heavy_objects
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(
+  mooncake_store_client_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_client_objects,INCLUDE_DIRECTORIES>)
+target_compile_definitions(
+  mooncake_store_client_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_client_objects,COMPILE_DEFINITIONS>)
+target_compile_options(
+  mooncake_store_client_heavy_objects
+  PRIVATE $<TARGET_PROPERTY:mooncake_store_client_objects,COMPILE_OPTIONS>)
+get_target_property(_client_obj_links mooncake_store_client_objects
+                    LINK_LIBRARIES)
+if(_client_obj_links)
+  target_link_libraries(mooncake_store_client_heavy_objects
+                        PRIVATE ${_client_obj_links})
+endif()
+if(STORE_USE_ETCD)
+  add_dependencies(mooncake_store_client_heavy_objects build_etcd_wrapper)
+endif()
+if(COMMAND mooncake_set_heavy_compile_target)
+  mooncake_set_heavy_compile_target(mooncake_store_client_heavy_objects)
+endif()
+
 # Reduced Store library linked by mooncake_master.
 add_library(
-  mooncake_store_master STATIC $<TARGET_OBJECTS:mooncake_store_shared_objects>
-                               $<TARGET_OBJECTS:mooncake_store_master_objects>)
+  mooncake_store_master STATIC
+  $<TARGET_OBJECTS:mooncake_store_shared_objects>
+  $<TARGET_OBJECTS:mooncake_store_master_objects>
+  $<TARGET_OBJECTS:mooncake_store_master_heavy_objects>)
 target_include_directories(mooncake_store_master
                            PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
 target_link_libraries(
@@ -757,7 +827,9 @@ add_library(
   mooncake_store
   $<TARGET_OBJECTS:mooncake_store_shared_objects>
   $<TARGET_OBJECTS:mooncake_store_master_objects>
-  $<TARGET_OBJECTS:mooncake_store_client_objects>)
+  $<TARGET_OBJECTS:mooncake_store_master_heavy_objects>
+  $<TARGET_OBJECTS:mooncake_store_client_objects>
+  $<TARGET_OBJECTS:mooncake_store_client_heavy_objects>)
 target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
 target_link_libraries(
   mooncake_store
@@ -817,7 +889,9 @@ if(BUILD_UNIT_TESTS AND USE_MLU)
     mooncake_store_mlu_test STATIC
     $<TARGET_OBJECTS:mooncake_store_shared_objects>
     $<TARGET_OBJECTS:mooncake_store_master_objects>
-    $<TARGET_OBJECTS:mooncake_store_client_objects>)
+    $<TARGET_OBJECTS:mooncake_store_master_heavy_objects>
+    $<TARGET_OBJECTS:mooncake_store_client_objects>
+    $<TARGET_OBJECTS:mooncake_store_client_heavy_objects>)
   target_include_directories(
     mooncake_store_mlu_test
     PUBLIC $<TARGET_PROPERTY:mooncake_store,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -904,7 +978,7 @@ endif()
 install(TARGETS mooncake_client DESTINATION bin)
 
 # ---------------------------------------------------------------------------
-# Optional: a self-contained libmooncake_store.so exporting only the store_c.h C
+# Optional: a self-contained libmooncake_store.so exporting only the Store C
 # ABI, for consumers that dlopen the store (e.g. the Rust crate's `dlopen`
 # feature). Whole-archives the static mooncake_store + asio_static (objects are
 # -fPIC, see mooncake-common/common.cmake) and localizes everything else via the
