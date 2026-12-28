@@ -305,6 +305,9 @@ if(BUILD_UNIT_TESTS)
   if(USE_TENT)
     target_link_libraries(tebench_bench_config_test PRIVATE tent_common)
   endif()
+  if(USE_SUNRISE)
+    target_link_libraries(tebench_bench_config_test PRIVATE tangrt_shared)
+  endif()
   target_include_directories(
     tebench_bench_config_test
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
