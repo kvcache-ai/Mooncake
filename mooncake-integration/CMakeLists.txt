@@ -123,30 +123,48 @@ if(WITH_TE)
     endif()
   endif()
 
-  if(BUILD_UNIT_TESTS AND USE_TCP)
-    set(_prepared_test_libs
-        "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:asio_shared>")
+  if(BUILD_UNIT_TESTS)
+    set(_mc_py_test_ld_dirs "$<TARGET_FILE_DIR:transfer_engine>")
     if(USE_TENT)
-      string(APPEND _prepared_test_libs ":$<TARGET_FILE_DIR:tent_metrics>")
+      list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:tent_metrics>")
     endif()
-    set(_prepared_test_env
-        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 MC_FORCE_TCP=1
-        PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=${_prepared_test_libs}:$ENV{LD_LIBRARY_PATH})
+    list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:asio_shared>")
+    if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+      list(APPEND _mc_py_test_ld_dirs
+           "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    list(JOIN _mc_py_test_ld_dirs ":" _mc_py_test_ld_path)
+    set(_mc_py_test_ld_path "${_mc_py_test_ld_path}:$ENV{LD_LIBRARY_PATH}")
     add_test(
-      NAME classic_python_prepared_batch_test
+      NAME classic_python_batch_status_timeout_test
       COMMAND
-        ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=0
-        ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepared_batch.py)
-    if(USE_TENT)
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_FORCE_TCP=1
+        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
+    set_tests_properties(classic_python_batch_status_timeout_test
+                         PROPERTIES TIMEOUT 60)
+
+    if(USE_TCP)
+      set(_prepared_test_env
+          MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 MC_FORCE_TCP=1
+          PYTHONPATH=$<TARGET_FILE_DIR:engine>
+          LD_LIBRARY_PATH=${_mc_py_test_ld_path})
       add_test(
-        NAME tent_python_prepared_batch_test
+        NAME classic_python_prepared_batch_test
         COMMAND
-          ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=1
-          "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"shm\":{\"enable\":false}}}"
+          ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=0
           ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepared_batch.py)
+      if(USE_TENT)
+        add_test(
+          NAME tent_python_prepared_batch_test
+          COMMAND
+            ${CMAKE_COMMAND} -E env ${_prepared_test_env} MC_USE_TENT=1
+            "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"shm\":{\"enable\":false}}}"
+            ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepared_batch.py)
+      endif()
     endif()
   endif()
 

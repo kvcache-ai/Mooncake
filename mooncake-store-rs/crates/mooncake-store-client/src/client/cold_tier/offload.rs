@@ -901,6 +901,17 @@ pub(in super::super) fn materialize_prepared_pending_offload_batch(
             cas_tracker.finish_with_result("ok", results.len() as u64);
             results
         }
+        Err(error @ StoreError::RouteCasUnknown(_)) => {
+            cas_tracker.finish_with_result("error", 0);
+            for item in &ready {
+                storage_owner
+                    .pending_offloads
+                    .complete(&pending[item.index].entry.key);
+            }
+            // Settle only failed writes. Every ready payload may now be referenced.
+            settle_pending_offload_batch(storage_owner, pending, 0, reserved_release_bytes)?;
+            return Err(error);
+        }
         Err(error) => {
             cas_tracker.finish_with_result("error", 0);
             let reserved_release_bytes = rollback_ready_pending_offloads(
@@ -1376,6 +1387,17 @@ fn apply_pending_offload_cas_result(
     reserved_release_bytes: i64,
 ) -> Result<i64> {
     let pending = &context.pending[ready.index];
+    if let Err(error @ StoreError::RouteCasUnknown(_)) = cas_result {
+        // A replay could reserve capacity twice or overwrite a published payload.
+        storage_owner.pending_offloads.complete(&pending.entry.key);
+        registry::record_cold_tier_operation(
+            "offload",
+            "error",
+            registry::cold_tier_error_kind(&error),
+        );
+        context.first_error.get_or_insert(error);
+        return Ok(reserved_release_bytes);
+    }
     let length_bytes = pending_offload_payload_len_i64(pending)?;
     let reserved_release_bytes = checked_add_cold_tier_bytes(
         reserved_release_bytes,

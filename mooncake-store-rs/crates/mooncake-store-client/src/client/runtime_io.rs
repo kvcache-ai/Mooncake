@@ -669,11 +669,9 @@ impl StoreClient {
             let mut cas = match cas_result {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &reservations,
-                        "put_stage_route_compare_and_swap_outcome_unknown",
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
                         quota_reservation.as_ref(),
                         "put_stage_route_compare_and_swap_outcome_unknown",
                     );
@@ -707,11 +705,9 @@ impl StoreClient {
                     cas = match retry_result {
                         Ok(cas) => cas,
                         Err(error) => {
-                            self.release_only_legacy_reservations_after_unknown_route_publish(
+                            self.handle_route_publish_error(
+                                &error,
                                 &reservations,
-                                "put_stage_route_floor_retry_outcome_unknown",
-                            );
-                            let _ = self.abort_tenant_quota_reservation(
                                 quota_reservation.as_ref(),
                                 "put_stage_route_floor_retry_outcome_unknown",
                             );
@@ -1321,8 +1317,10 @@ impl StoreClient {
             {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &reservations,
+                        None,
                         "explicit_migration_route_cas_outcome_unknown",
                     );
                     return Err(error);
@@ -3055,6 +3053,7 @@ impl StoreClient {
         let local_segments = self.local_storage_segments();
         let mut copy_instructions: Vec<(PreparedCopy, *mut u8, Option<Vec<u8>>)> = Vec::new();
         let mut remote_requests: Vec<TransferRequest> = Vec::new();
+        let mut owners_by_target = BTreeMap::new();
         let mut bytes_out: u64 = 0;
         let mut tenant = resolved[0].tenant.clone();
 
@@ -3136,6 +3135,7 @@ impl StoreClient {
                     let mut state = self.state.lock();
                     let (segment, mut info) =
                         state.open_segment_with_info(transport, &open_segment_name)?;
+                    owners_by_target.insert(segment, &entry.replica.owner);
                     state.augment_segment_info_from_target_metadata(
                         &mut info,
                         &entry.replica.owner,
@@ -3196,10 +3196,10 @@ impl StoreClient {
                 bytes_out,
                 TransferPacingMode::ThroughputOptimized,
             );
-            let mut batches: Vec<u64> = Vec::with_capacity(requests_by_target.len());
+            let mut batches = Vec::with_capacity(requests_by_target.len());
             let mut submit_error: Option<StoreError> = None;
             let submit_started = std::time::Instant::now();
-            for requests in requests_by_target.values() {
+            for (target, requests) in &requests_by_target {
                 let batch_id = match transport.allocate_batch(requests.len()) {
                     Ok(batch_id) => batch_id,
                     Err(error) => {
@@ -3212,17 +3212,17 @@ impl StoreClient {
                     submit_error = Some(error);
                     break;
                 }
-                batches.push(batch_id);
+                batches.push((batch_id, owners_by_target.get(target).copied()));
             }
             let submit_elapsed = submit_started.elapsed();
             let wait_started = std::time::Instant::now();
             let mut wait_error: Option<StoreError> = submit_error;
-            for batch_id in &batches {
-                let wait_result = wait_for_batch_completion_detailed(
+            for (batch_id, owner) in &batches {
+                let wait_result = self.wait_for_peer_batch(
                     transport,
                     *batch_id,
-                    self.transfer_stall_timeout,
-                    request_deadline.instant(),
+                    owner.iter().copied(),
+                    request_deadline,
                 );
                 let free_result = transport.free_batch(*batch_id);
                 if wait_error.is_none() {
@@ -4313,6 +4313,17 @@ impl StoreClient {
         })?;
         let checksum_ms = checksum_start.elapsed().as_millis() as u64;
 
+        // The SSD owner does not share this reader's suspect runtime cache.
+        for &index in &remote_cold_indices {
+            if !resolved[index].route.replicas.is_empty() {
+                cold_tier::enqueue_restore_promotion(
+                    self,
+                    &resolved[index],
+                    RestorePromotionPayload::Borrowed(&buffers[index][..lengths[index]]),
+                );
+            }
+        }
+
         let retry_ms = if backpressured_cold_indices_count > 0 {
             retry_start.elapsed().as_millis() as u64
         } else {
@@ -4469,7 +4480,7 @@ impl StoreClient {
                 }
                 let planning_window = &fairness_slice[cursor..capped_end];
                 match self
-                    .plan_remote_get_chunk(planning_window, lengths, 0)
+                    .plan_remote_get_chunk(planning_window, lengths, request_deadline)
                     .map_err(|e| {
                         warn!(
                             runtime = %self.lease.runtime,
@@ -4859,32 +4870,33 @@ impl StoreClient {
         &self,
         remote_indices: &[usize],
         lengths: &[usize],
-        start: usize,
+        deadline: RequestDeadline,
     ) -> Result<Option<(usize, ScratchReservation)>> {
-        if start >= remote_indices.len() {
+        let Some(&first) = remote_indices.first() else {
             return Ok(None);
-        }
-        let planned = {
+        };
+        let scratch = loop {
+            if deadline.has_expired() {
+                return Err(StoreError::Transport(
+                    "request deadline exceeded waiting for read scratch".to_string(),
+                ));
+            }
             let state = self.state.lock();
-            state.memory_ref()?.plan_scratch_prefix(
-                remote_indices[start..]
-                    .iter()
-                    .map(|&index| lengths[index]),
-            )?
+            let memory = state.memory_ref()?;
+            if let Some(prefix) =
+                memory.plan_scratch_prefix(remote_indices.iter().map(|&index| lengths[index]))?
+            {
+                break prefix;
+            }
+            let Some(waiter) = memory.scratch_waiter(lengths[first]) else {
+                return Ok(None);
+            };
+            drop(state);
+            waiter.wait_until(deadline.instant());
         };
-        let Some(scratch) = planned else {
-            debug!(
-                runtime = %self.lease.runtime,
-                remote_index = remote_indices[start],
-                requested_bytes = lengths[remote_indices[start]],
-                "remote get request exceeds scratch window; falling back to direct path"
-            );
-            return Ok(None);
-        };
-        let end = start + scratch.len();
+        let end = scratch.len();
         debug!(
             runtime = %self.lease.runtime,
-            start,
             end,
             items = scratch.len(),
             "planned remote batch get scratch window"
@@ -5399,11 +5411,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                remote_indices.iter().map(|&i| &resolved[i].replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -5574,11 +5586,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                remote_indices.iter().map(|&i| &resolved[i].replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -5739,11 +5751,11 @@ impl StoreClient {
                     Self::remote_read_failure_marks_runtime_suspect(&error),
                 ));
             }
-            let wait_result = wait_for_batch_completion_detailed(
+            let wait_result = self.wait_for_peer_batch(
                 transport,
                 batch_id,
-                self.transfer_stall_timeout,
-                request_deadline.instant(),
+                std::iter::once(&resolved.replica.owner),
+                request_deadline,
             )
             .map_err(|error| {
                 (
@@ -6026,11 +6038,11 @@ impl StoreClient {
             return Err(error);
         }
         let request_deadline = self.request_deadline_for_transfer(size as u64, 1);
-        let wait_result = wait_for_batch_completion_detailed(
+        let wait_result = self.wait_for_peer_batch(
             transport,
             batch_id,
-            self.transfer_stall_timeout,
-            request_deadline.instant(),
+            std::iter::once(&resolved.replica.owner),
+            request_deadline,
         )
         .map_err(StoreError::from);
         let _ = transport.free_batch(batch_id);
