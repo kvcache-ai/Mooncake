@@ -1057,6 +1057,13 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         }
         inserted_registration = registration_result.inserted;
         created_context = registration_result.created_context;
+        // PropagateDeployment only reaches engines subscribed when the layout
+        // is declared, so a later one attaches here. It also needs mu_, so a
+        // concurrent declaration cannot miss this engine.
+        prefixindex::SourceLayout deployment;
+        if (indexer_.GetDeployment(registration.context, &deployment)) {
+            handler->AttachDeployment(deployment);
+        }
     } else {
         if (layout.layout) {
             if (auto error = indexer_.BindLayout(

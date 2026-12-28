@@ -1219,5 +1219,73 @@ TEST(SpecialKVDeployment,
     EXPECT_EQ(hits.at("p2").cpu_share, 0);
 }
 
+// An engine subscribed after its context's deployment was activated must attach
+// to it without a declaration of its own. Otherwise its events stay queued
+// until the startup buffer overflows.
+TEST(SpecialKVDeployment, LateEngineAttachesToActiveDeployment) {
+    EventManager manager({}, 0);
+    auto p0 = Service();
+    p0.model_name = "GLM-5.3-Flash";
+    auto p1 = p0;
+    p1.instance_id = "p1";
+    p1.endpoint = "tcp://127.0.0.1:49001";
+    const ContextKey context{"default", p0.model_name, "", 16};
+    const auto subscribe = [&](const common::ServiceConfig& service) {
+        const auto [inserted, error] =
+            kvevent::EventManagerTestPeer::Subscribe(manager, service);
+        EXPECT_TRUE(inserted) << error;
+        return kvevent::EventManagerTestPeer::HandlerFor(
+            manager,
+            kvevent::MakeServiceKey(service.instance_id, service.tenant_id,
+                                    service.dp_rank));
+    };
+
+    const auto first = subscribe(p0);
+    ASSERT_NE(first, nullptr);
+    zmq::VllmStoredEvent declaration;
+    declaration.block_size = 16;
+    declaration.medium = "cpu";
+    declaration.kv_cache_layout = AscendDeployment().toStyledString();
+    ASSERT_EQ(first->HandleBatch(Batch(declaration), Metadata(p0)), "");
+
+    // One shared copy of every required object at the first joint boundary.
+    PrefixCacheTable* index = manager.GetIndexer();
+    const auto store_shared = [&](size_t group, size_t part, size_t endpoint) {
+        auto shared =
+            Shared(group, endpoint, part,
+                   "object-" + std::to_string(group) + "-" +
+                       std::to_string(part) + "-" + std::to_string(endpoint));
+        shared.context = context;
+        shared.storage_domain = "ascend://master:1";
+        ASSERT_EQ(index->StoreGrouped(shared), "");
+    };
+    for (size_t endpoint : {16, 32, 48, 64}) store_shared(0, 0, endpoint);
+    store_shared(1, 0, 64);
+    store_shared(1, 1, 64);
+
+    const auto late = subscribe(p1);
+    ASSERT_NE(late, nullptr);
+    // Shared copies are readable before the engine publishes anything.
+    auto hit = index->Query(context, Tokens()).at("p1");
+    EXPECT_EQ(hit.device, 0);
+    EXPECT_EQ(hit.cpu_share, 64);
+
+    const auto hashes = Hashes();
+    zmq::VllmStoredEvent stored;
+    stored.block_size = 16;
+    stored.medium = "GPU";
+    stored.group_idx = 0;
+    stored.kv_cache_spec_kind = "mla_attention";
+    for (size_t i = 0; i < 4; ++i)
+        stored.block_hashes.push_back(hashes.at(i).projected.value);
+    ASSERT_EQ(late->HandleBatch(Batch(stored), Metadata(p1)), "");
+    stored.group_idx = 1;
+    stored.kv_cache_spec_kind = "mamba";
+    stored.block_hashes = {hashes.at(3).projected.value};
+    ASSERT_EQ(late->HandleBatch(Batch(stored), Metadata(p1)), "");
+    hit = index->Query(context, Tokens()).at("p1");
+    EXPECT_EQ(hit.device, 64);
+}
+
 }  // namespace
 }  // namespace mooncake::conductor
