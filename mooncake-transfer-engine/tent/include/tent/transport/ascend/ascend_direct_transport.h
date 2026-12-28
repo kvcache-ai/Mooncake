@@ -93,7 +93,11 @@ struct HixlSubBatch : public Transport::SubBatch {
     std::vector<HixlTask> task_list;
     // Each ACL submission owns one event per participating stream. Keep
     // them until freeSubBatch even after polling releases the copy request.
-    std::vector<std::vector<aclrtEvent>> completion_groups;
+    struct CompletionGroup {
+        size_t engine_idx;
+        std::vector<aclrtEvent> events;
+    };
+    std::vector<CompletionGroup> completion_groups;
     // Interned remote HIXL engine names referenced by HixlTask::remote_hixl_idx
     // (index 0 is always empty string).
     std::vector<std::string> remote_names;

@@ -17,6 +17,7 @@
 
 #include <acl/acl.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -61,13 +62,17 @@ class LocalCopyEngine {
 
     // Pass an empty vector. ACL copies record one event per participating
     // stream. The caller owns all non-null events, even on submit failure.
+    // A partial copy that could not be stopped returns a tracked request.
+    // Poll it to a terminal status before reusing either buffer.
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
                   std::vector<void*>& failed_handles,
                   std::vector<aclrtEvent>& completion_events,
                   bool uniform_kind = false, bool native_stream_wait = false);
 
     TransferStatusEnum poll(void* req);
-    void release(void* req);
+    bool release(void* req);
+    void destroyEvents(std::vector<aclrtEvent>& events);
+    bool aclWaitAllowed() const { return !acl_disabled_.load(); }
     std::vector<void*> failAndRecreate(void* failed_req);
 
    private:
@@ -108,6 +113,7 @@ class LocalCopyEngine {
     // True only when the streams are safe to reuse. A timeout with
     // outstanding records disables further ACL submissions.
     bool drainStreamsLocked();
+    bool recoveryPendingLocked();
     std::vector<void*> failAndRecreateLocked(void* failed_req, bool use_ubdma);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
@@ -115,8 +121,11 @@ class LocalCopyEngine {
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     std::vector<aclrtStream> streams_;
-    bool acl_disabled_{false};
+    std::atomic<bool> acl_disabled_{false};
     std::vector<void*> deferred_flags_;
+    std::vector<aclrtEvent> deferred_events_;
+    // Under mutex_, entries before this index wait for finalize().
+    size_t retried_events_{0};
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};
     void* device_one_{nullptr};

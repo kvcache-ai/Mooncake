@@ -54,6 +54,22 @@ LocalCopyScratch& GetLocalCopyScratch() {
     thread_local LocalCopyScratch scratch;
     return scratch;
 }
+
+bool DestroyEventInContext(aclrtEvent event) {
+    auto ret = aclrtDestroyEvent(event);
+    if (ret == ACL_ERROR_NONE) return true;
+    LOG(ERROR) << "aclrtDestroyEvent failed, ret=" << ret;
+    return false;
+}
+
+// Keep only failed handles for retry under the same ACL context.
+void DestroyEventsInContext(std::vector<aclrtEvent>& events) {
+    size_t remaining = 0;
+    for (auto event : events) {
+        if (event && !DestroyEventInContext(event)) events[remaining++] = event;
+    }
+    events.resize(remaining);
+}
 }  // namespace
 
 LocalCopyEngine::ContextGuard::ContextGuard(aclrtContext target) {
@@ -83,6 +99,16 @@ LocalCopyEngine::ContextGuard::~ContextGuard() {
 }
 
 LocalCopyEngine::~LocalCopyEngine() { finalize(); }
+
+void LocalCopyEngine::destroyEvents(std::vector<aclrtEvent>& events) {
+    ContextGuard guard(context_);
+    if (guard.ok()) DestroyEventsInContext(events);
+    if (events.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    deferred_events_.insert(deferred_events_.end(), events.begin(),
+                            events.end());
+    events.clear();
+}
 
 void LocalCopyEngine::destroyStreamsLocked() {
     size_t remaining = 0;
@@ -157,7 +183,7 @@ Status LocalCopyEngine::initialize(aclrtContext context, int32_t device_id,
                                    size_t local_engine_count,
                                    int32_t transfer_timeout_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (device_one_ || !streams_.empty())
+    if (device_one_ || !streams_.empty() || !deferred_events_.empty())
         return Status::InternalError("Local copy engine busy" LOC_MARK);
     acl_disabled_ = false;
     context_ = context;
@@ -224,6 +250,8 @@ void LocalCopyEngine::finalize() {
     initialized_ = false;
     // Keep both ends of outstanding flag writes until teardown succeeds.
     if (!streams_.empty()) return;
+    if (guard.ok()) DestroyEventsInContext(deferred_events_);
+    retried_events_ = 0;
     for (auto* flags : deferred_flags_) (void)aclrtFreeHost(flags);
     deferred_flags_.clear();
     for (auto& [handle, group] : groups_) {
@@ -340,6 +368,20 @@ bool LocalCopyEngine::drainStreamsLocked() {
     return synced == count;
 }
 
+// Failed teardown retains streams that may still write user buffers.
+bool LocalCopyEngine::recoveryPendingLocked() {
+    if (!acl_disabled_ || streams_.empty()) return false;
+    ContextGuard guard(context_);
+    if (!guard.ok()) return true;
+    for (auto stream : streams_) {
+        aclrtStreamStatus status{};
+        if (aclrtStreamQuery(stream, &status) != ACL_ERROR_NONE ||
+            status != ACL_STREAM_STATUS_COMPLETE)
+            return true;
+    }
+    return false;
+}
+
 std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req,
                                                           bool use_ubdma) {
     if (use_ubdma) {
@@ -358,6 +400,7 @@ std::vector<void*> LocalCopyEngine::failAndRecreateLocked(void* failed_req,
         group->failed = true;
         handles.push_back(handle);
     }
+    if (!use_ubdma && !handles.empty() && recoveryPendingLocked()) return {};
     return handles;
 }
 
@@ -366,7 +409,10 @@ std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
     auto it = groups_.find(failed_req);
     if (it == groups_.end()) return {};
     // A previous reset already failed this group. Leave newer requests alone.
-    if (it->second->failed) return {failed_req};
+    if (it->second->failed) {
+        if (!it->second->use_ubdma && recoveryPendingLocked()) return {};
+        return {failed_req};
+    }
     // A completed copy can time out without draining newer submissions.
     if (!it->second->use_ubdma && flagsReady(*it->second)) {
         it->second->failed = true;
@@ -473,6 +519,18 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     if (acl_disabled_) {
         return Status::InternalError("ACL copy streams unavailable" LOC_MARK);
     }
+    // Retry each handle once, at most one stream set per ACL submission.
+    for (size_t i = 0;
+         i < kCopyStreamCount && retried_events_ < deferred_events_.size();
+         ++i) {
+        auto& event = deferred_events_[retried_events_];
+        if (DestroyEventInContext(event)) {
+            event = deferred_events_.back();
+            deferred_events_.pop_back();
+        } else {
+            ++retried_events_;
+        }
+    }
     // Create streams on first use or after an unsuccessful drain.
     if (streams_.empty()) {
         CHECK_STATUS(createStreamsLocked());
@@ -531,9 +589,13 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     if (!issueGroupLocked(stream_count, issue_stream)) {
         // Drain queued writes before releasing this unpublished group's flags.
         failed_handles = failAndRecreateLocked(nullptr, /*use_ubdma=*/false);
-        freeHostFlags(*group);
-        recycleGroupLocked(std::move(group));
-        return Status::InternalError("ACL copy submission failed" LOC_MARK);
+        if (!acl_disabled_ || streams_.empty()) {
+            DestroyEventsInContext(completion_events);
+            freeHostFlags(*group);
+            recycleGroupLocked(std::move(group));
+            return Status::InternalError("ACL copy submission failed" LOC_MARK);
+        }
+        group->failed = true;
     }
 
     // Monotonic opaque token so a released group handle is never reused by a
@@ -602,6 +664,8 @@ TransferStatusEnum LocalCopyEngine::poll(void* req) {
         return TransferStatusEnum::FAILED;
     }
     if (it->second->failed) {
+        if (!it->second->use_ubdma && recoveryPendingLocked())
+            return TransferStatusEnum::PENDING;
         return TransferStatusEnum::FAILED;
     }
     const auto& group = *it->second;
@@ -632,17 +696,18 @@ bool LocalCopyEngine::flagsReady(const Group& group) {
     return true;
 }
 
-void LocalCopyEngine::release(void* req) {
+bool LocalCopyEngine::release(void* req) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = groups_.find(req);
     if (it == groups_.end()) {
-        return;
+        return false;
     }
     if (it->second) {
         freeHostFlags(*it->second);
         recycleGroupLocked(std::move(it->second));
     }
     groups_.erase(it);
+    return true;
 }
 
 }  // namespace tent

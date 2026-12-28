@@ -88,6 +88,8 @@ std::map<aclrtStream, CopyQueue> g_copies;
 aclmdlRICaptureStatus g_capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
 std::atomic<int> g_event_waits{0};
 std::atomic<int> g_live_events{0};
+thread_local aclrtContext g_destroy_context = nullptr;
+thread_local bool g_fail_next_destroy = false;
 // Track aborts relative to host flag release.
 int g_acl_event_seq = 0;
 int g_last_stream_abort_seq = 0;
@@ -133,6 +135,8 @@ void ResetAcl() {
     g_capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     g_event_waits = 0;
     g_live_events = 0;
+    g_destroy_context = nullptr;
+    g_fail_next_destroy = false;
     g_acl_event_seq = 0;
     g_last_stream_abort_seq = 0;
     g_host_allocs.clear();
@@ -179,6 +183,8 @@ aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
 }
 
 aclError aclrtDestroyEvent(aclrtEvent event) {
+    g_destroy_context = g_context;
+    if (std::exchange(g_fail_next_destroy, false)) return 1;
     delete static_cast<MockEvent*>(event);
     --g_live_events;
     return ACL_ERROR_NONE;
@@ -310,6 +316,12 @@ aclError aclrtDestroyStream(aclrtStream stream) {
     (void)stream;
     if (g_stuck_streams) return 1;
     g_stream_destroys++;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtStreamQuery(aclrtStream stream, aclrtStreamStatus* status) {
+    *status = g_copies[stream].empty() ? ACL_STREAM_STATUS_COMPLETE
+                                       : ACL_STREAM_STATUS_NOT_READY;
     return ACL_ERROR_NONE;
 }
 
@@ -941,7 +953,12 @@ TEST_F(AscendDirectTransportTest, MultiEngineDefersLocalCopyStreams) {
     EXPECT_EQ(other_status.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(other_status.transferred_bytes, 32u);
     EXPECT_EQ(state_->transfer_async_calls, 0);
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    g_fail_next_destroy = true;
     EXPECT_TRUE(transport_->freeSubBatch(other_batch).ok());
+    EXPECT_EQ(g_destroy_context, ContextForDevice(1));
+    EXPECT_EQ(g_context, ContextForDevice(0));
+    EXPECT_EQ(g_live_events.load(), 2);  // Engine 1 retries at teardown.
 }
 
 TEST_F(AscendDirectTransportTest, LocalCopyFailureFailsAllStreamTasks) {
@@ -1031,6 +1048,7 @@ TEST_F(AscendDirectTransportTest, LocalCopyPublishFailureAbortsBeforeRelease) {
     EXPECT_EQ(failed.s, TransferStatusEnum::FAILED);
     EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
     EXPECT_EQ(state_->transfer_async_calls, 0);
+    EXPECT_EQ(g_live_events.load(), 1);  // Only the sibling owns an event.
     EXPECT_TRUE(transport_->freeSubBatch(failed_batch).ok());
 }
 
@@ -1055,7 +1073,12 @@ TEST_F(AscendDirectTransportTest,
     g_device_id = 0;
 
     auto* sub = static_cast<HixlSubBatch*>(batch_);
-    auto& events = sub->completion_groups.at(0);
+    auto& group = sub->completion_groups.at(0);
+    ++group.engine_idx;
+    EXPECT_TRUE(ValidateWait(consumer_).IsInternalError());
+    EXPECT_TRUE(WaitOnConsumer().IsInternalError());
+    --group.engine_idx;
+    auto& events = group.events;
     events.push_back(nullptr);
     EXPECT_TRUE(
         enqueueStreamWaitOnEvents(consumer_, events.data(), events.size())
@@ -1127,9 +1150,9 @@ TEST_F(AscendDirectTransportTest,
     auto* sub = static_cast<HixlSubBatch*>(batch_);
     const auto& groups = sub->completion_groups;
     ASSERT_EQ(groups.size(), 2u);
-    ASSERT_EQ(groups[0].size(), 1u);
-    ASSERT_EQ(groups[1].size(), 2u);
-    for (auto event : groups[1]) EXPECT_NE(event, groups[0][0]);
+    ASSERT_EQ(groups[0].events.size(), 1u);
+    ASSERT_EQ(groups[1].events.size(), 2u);
+    for (auto event : groups[1].events) EXPECT_NE(event, groups[0].events[0]);
     ASSERT_EQ(sub->task_list.size(), 4u);
     EXPECT_EQ(sub->task_list[0].completion_group, 0u);
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -1187,6 +1210,7 @@ TEST_P(AscendCopyDrainTest, FailedRecordPreservesEarlierStreamWait) {
     g_sync_failures = sync_failures;
     auto ops = CopyOps(src, &other, 1);
     EXPECT_FALSE(engine.submit(true, ops, second, failed, other_events).ok());
+    EXPECT_TRUE(other_events.empty());
     g_record_fail = false;
     EXPECT_EQ(g_sync_calls.load(), stream_count);
     EXPECT_EQ(g_stream_destroys, sync_failures ? stream_count : 0);
@@ -1236,6 +1260,8 @@ TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
     g_defer_copies = true;
     g_record_fail = true;
     EXPECT_FALSE(engine.submit(true, ops, req, failed, events).ok());
+    EXPECT_TRUE(events.empty());
+    EXPECT_EQ(g_live_events.load(), 0);
     g_record_fail = false;
     EXPECT_EQ(dst, 1);
     EXPECT_EQ(g_sync_calls.load(), streams);
@@ -1253,6 +1279,77 @@ TEST_F(AscendDirectTransportTest, FailedFirstSubmitDrainsAndReusesStreams) {
     DestroyEvents(events);
 }
 
+TEST_F(AscendDirectTransportTest, BoundedEventRetryOnAclSubmit) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    std::vector<aclrtEvent> events;
+    for (int i = 0; i < 7; ++i) {
+        events.resize(1);
+        ASSERT_EQ(aclrtCreateEventWithFlag(&events[0], ACL_EVENT_SYNC),
+                  ACL_ERROR_NONE);
+        g_fail_next_destroy = true;
+        engine.destroyEvents(events);
+    }
+    ASSERT_EQ(g_live_events.load(), 7);
+    // Six retries at most. One fails again and must wait for finalize().
+    g_fail_next_destroy = true;
+    for (int remaining : {2, 1, 1}) {
+        void* req = nullptr;
+        std::vector<void*> failed;
+        ASSERT_TRUE(engine.submit(true, {}, req, failed, events).ok());
+        ASSERT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
+        engine.release(req);
+        engine.destroyEvents(events);
+        EXPECT_EQ(g_live_events.load(), remaining);
+    }
+    engine.finalize();
+    EXPECT_EQ(g_live_events.load(), 0);
+}
+
+void CompleteDeferredCopies() {
+    g_stuck_streams = false;
+    for (const auto& [stream, queue] : g_copies)
+        ASSERT_EQ(aclrtSynchronizeStreamWithTimeout(stream, 1), ACL_ERROR_NONE);
+}
+
+class AscendCopyRecoveryTest : public AscendDirectTransportTest,
+                               public ::testing::WithParamInterface<bool> {};
+
+TEST_P(AscendCopyRecoveryTest, FailedCopyBlocksReuseUntilDmaStops) {
+    ASSERT_TRUE(Install().ok());
+    const bool fail_publish = GetParam();
+    if (fail_publish)
+        AscendDirectTransportTestPeer::failNextLocalCopyPublish(*transport_);
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    uint8_t src = 0xa5, dst = 0;
+    g_defer_copies = g_stuck_streams = g_record_fail = true;
+    auto write = MakeWrite(&src, reinterpret_cast<uintptr_t>(&dst), 1);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {write}).ok());
+    EXPECT_FALSE(ValidateWait(consumer_).ok());
+    EXPECT_FALSE(WaitOnConsumer().ok());
+    EXPECT_EQ(g_event_waits.load(), 0);
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 1);
+    EXPECT_EQ(dst, 0);
+    EXPECT_EQ(g_live_events.load(), 1);  // DMA has not stopped yet.
+    auto& task = static_cast<HixlSubBatch*>(batch_)->task_list[0];
+    task.start_time_ns = 1;
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::PENDING);
+    CompleteDeferredCopies();
+    EXPECT_EQ(dst, src);
+    g_record_fail = false;
+    WaitUntilTerminal(*transport_, batch_, 0);
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, fail_publish ? TransferStatusEnum::FAILED
+                                     : TransferStatusEnum::TIMEOUT);
+    EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Publication, AscendCopyRecoveryTest, testing::Bool());
+
 TEST_F(AscendDirectTransportTest, PartialSubmitRetainsFlagsUntilStreamsStop) {
     LocalCopyEngine engine;
     ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
@@ -1266,8 +1363,9 @@ TEST_F(AscendDirectTransportTest, PartialSubmitRetainsFlagsUntilStreamsStop) {
         g_record_fail = true;  // Fail after the first flag is queued.
     });
     g_stuck_streams = true;
-    EXPECT_FALSE(
+    ASSERT_TRUE(
         engine.submit(true, CopyOps(src, dst, 2), req, failed, events).ok());
+    EXPECT_EQ(engine.poll(req), TransferStatusEnum::PENDING);
     ASSERT_FALSE(g_host_allocs.empty());
     auto* flags = g_host_allocs.back();
     EXPECT_EQ(g_host_free_seq.count(flags), 0u);
@@ -1292,10 +1390,12 @@ TEST_F(AscendDirectTransportTest, AclDrainTimeoutStillAllowsUbDmaProbe) {
     g_defer_copies = true;
     ASSERT_TRUE(engine.submit(true, {}, req, failed, events).ok());
     g_stuck_streams = true;
-    EXPECT_EQ(engine.failAndRecreate(req), std::vector<void*>{req});
-    engine.release(req);
+    EXPECT_TRUE(engine.failAndRecreate(req).empty());
+    EXPECT_EQ(engine.poll(req), TransferStatusEnum::PENDING);
     EXPECT_EQ(g_host_free_seq.count(g_host_allocs.back()), 0u);
-    g_stuck_streams = false;
+    CompleteDeferredCopies();
+    EXPECT_EQ(engine.poll(req), TransferStatusEnum::FAILED);
+    engine.release(req);
     DestroyEvents(events);
     EXPECT_FALSE(engine.submit(true, {}, req, failed, events).ok());
     (void)engine.submit(true, CopyOps(host, device, sizeof(host)), req, failed,
