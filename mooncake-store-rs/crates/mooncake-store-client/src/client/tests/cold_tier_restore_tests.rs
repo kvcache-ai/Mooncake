@@ -2970,7 +2970,9 @@ fn cold_overwrite_during_settlement_enqueues_new_backing() {
     let original = wait_for_materialized_cold_backing(&client, key);
 
     let updated = b"replacement payload";
-    client.put(key, updated).unwrap();
+    client
+        .put_object_with_mode(&ObjectRef::new(key), updated, None, false)
+        .unwrap();
     let route = client.query_route(key).unwrap().unwrap();
     let queue = client
         .storage_owner
@@ -3230,6 +3232,116 @@ fn cold_restore_unknown_cas_preserves_modern_remote_owner_allocation() {
     );
     drop(reader);
     drop(owner);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Staged activation restart must recover cold routes without quarantining them.
+///
+/// Python `setup(initial_state="active")` uses staged activation: the metadata lease is
+/// published Active before the cold-tier replay runs. If the in-process state is still
+/// `Standby` when the replay publishes recovered routes, the route WRH selects this runtime
+/// (its metadata lease is Active) and `LocalAuthorityAdapter` rejects the CAS, so the valid
+/// cold payload is moved into `__orphan_quarantine__/` and the key becomes unreadable even
+/// though `setup()` returned success.
+#[test]
+fn staged_active_restart_recovers_cold_routes_without_quarantine() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let root = cold_tier_test_root("staged-active-restart-recovery");
+    let device_id = "staged-active-restart";
+    let payload = b"staged-active-restart-payload";
+
+    let cold_backing = {
+        let transport = Arc::new(TestTransport::new("staged-active-restart-segment-v1"));
+        let client = StoreClientBuilder::new(metadata.clone(), "staged-active-restart")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .route_control(RouteControlMode::EmbeddedWrh)
+            .transport(transport)
+            .local_memory(storage_config_with_bytes(512))
+            .cold_tier_target(ColdTierTargetConfig::directory(
+                device_id,
+                ColdTierKind::Ssd,
+                root.clone(),
+            ))
+            .build(test_future_expiry_ms())
+            .expect("first incarnation build should succeed");
+        client
+            .register_local_memory()
+            .expect("first incarnation local memory should register");
+        client
+            .put("staged-restart-key", payload)
+            .expect("put should succeed");
+        let backing = wait_for_materialized_cold_backing(&client, "staged-restart-key");
+        force_cold_only_route(&client, "staged-restart-key");
+        backing
+    };
+
+    let backend = LocalDirPersistentStorageBackend::new_with_root(root.clone());
+    let object_path = backend.object_path(&cold_backing);
+    assert!(
+        object_path.exists(),
+        "cold payload should survive the first incarnation"
+    );
+
+    {
+        let transport = Arc::new(TestTransport::new("staged-active-restart-segment-v2"));
+        let client = StoreClientBuilder::new(metadata.clone(), "staged-active-restart")
+            .state(ClientLifecycleState::Active)
+            .activate_on_local_memory_registration()
+            .label("storage", "true")
+            .route_control(RouteControlMode::EmbeddedWrh)
+            .transport(transport)
+            .local_memory(storage_config_with_bytes(512))
+            .cold_tier_target(ColdTierTargetConfig::directory(
+                device_id,
+                ColdTierKind::Ssd,
+                root.clone(),
+            ))
+            .build(test_future_expiry_ms())
+            .expect("staged second incarnation build should succeed");
+
+        client
+            .register_local_memory()
+            .expect("staged registration should activate and replay cold routes");
+
+        let recovered = client
+            .query_route("staged-restart-key")
+            .expect("post-restart route query should succeed")
+            .expect("staged activation must restore the cold-only route from the manifest");
+        assert_eq!(
+            recovered
+                .cold_backing
+                .as_ref()
+                .expect("recovered route should keep cold backing")
+                .state,
+            mooncake_store_core::ColdBackingState::Materialized,
+            "recovered cold backing should be Materialized"
+        );
+        assert_eq!(
+            client
+                .get("staged-restart-key")
+                .expect("payload should read back after staged activation"),
+            payload,
+            "payload content mismatch after staged activation recovery"
+        );
+
+        let device_dir = object_path
+            .parent()
+            .expect("cold object path should have a device directory");
+        let quarantined = std::fs::read_dir(device_dir.join("__orphan_quarantine__"))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(
+            quarantined, 0,
+            "valid cold payload must not be quarantined during staged activation"
+        );
+        assert!(
+            object_path.exists(),
+            "cold payload should stay in place after staged activation recovery"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -185,7 +185,7 @@ TEST_P(EndpointStoreTest, ClearDeconstructsExternallyOwnedWaitingEndpoint) {
 
 // A peer that has left is never looked up again, so capacity eviction - which
 // only runs when a new endpoint is inserted - never reaches its endpoints, and
-// each one keeps its QPs and its 32 MiB of pinned notification buffers for the
+// each one keeps its QPs and its pinned notification buffers for the
 // lifetime of the process. Idle eviction is what gives them back, and it must
 // leave an endpoint that is still carrying traffic alone.
 TEST_P(EndpointStoreTest, EvictIdleRetiresUnusedEndpointsAndKeepsFreshOnes) {

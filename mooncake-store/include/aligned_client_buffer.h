@@ -22,13 +22,16 @@ class AlignedClientBufferAllocator : public ClientBufferAllocator {
     /**
      * Create an AlignedClientBufferAllocator with aligned memory
      * @param size Total size of the buffer to allocate
-     * @param protocol Optional protocol string (unused, for compatibility)
-     * @param use_hugepage Whether to use huge pages for allocation
+     * @param protocol Optional protocol string
+     * @param use_hugepage Whether to use HugeTLB pages for allocation
+     * @param prefer_host_mmap When true and protocol is Ascend (non-fabric,
+     *        non-HugeTLB), request OS-pinnable private mmap + THP memory
+     *        instead of aclrtMallocHost so O_DIRECT / io_uring can pin pages
      * @return Shared pointer to the allocator, or nullptr on failure
      */
     static std::shared_ptr<AlignedClientBufferAllocator> create(
         size_t size, const std::string& protocol = "",
-        bool use_hugepage = false);
+        bool use_hugepage = false, bool prefer_host_mmap = false);
 
     /**
      * Get the base pointer of the aligned buffer
@@ -43,8 +46,9 @@ class AlignedClientBufferAllocator : public ClientBufferAllocator {
     [[nodiscard]] size_t get_total_size() const { return size(); }
 
     /**
-     * Whether create() takes memory for this protocol from the protocol's own
-     * allocator (ascend, ubshmem, sunrise_link), which ignores use_hugepage.
+     * Whether create() must take memory for this protocol from the protocol's
+     * own allocator and therefore ignores use_hugepage (ubshmem, sunrise_link,
+     * and ascend when fabric memory is enabled).
      */
     [[nodiscard]] static bool uses_protocol_allocator(
         const std::string& protocol);

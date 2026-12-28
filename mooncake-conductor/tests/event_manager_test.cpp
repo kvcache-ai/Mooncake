@@ -494,6 +494,24 @@ TEST(SubscribeToService, InvalidRegistrationCreatesNoState) {
     EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
 }
 
+// A registration whose ZMQ client fails to start must not leave its context
+// behind, or a corrected retry with another hash profile is rejected (#6140).
+TEST(SubscribeToService, FailedClientStartCreatesNoState) {
+    EventManager manager({}, 0);
+    auto unreachable = VllmService();
+    unreachable.endpoint = "x";
+    const auto failed = EventManagerTestPeer::Subscribe(manager, unreachable);
+    ASSERT_FALSE(failed.first);
+    EXPECT_NE(failed.second.find("ZMQ client"), std::string::npos);
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(manager), 0u);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = VllmService();
+    retry.hash_profile = TestProfile("1");
+    EXPECT_TRUE(EventManagerTestPeer::Subscribe(manager, retry).first);
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+}
+
 TEST(SubscribeToService, ForgedResolvedProfileCreatesNoState) {
     EventManager manager({}, 0);
     auto service = VllmService();
@@ -551,6 +569,26 @@ TEST(RegistrationLifecycle, PartialUnregisterPreservesRemainingRank) {
     ASSERT_TRUE(removed_one.first) << removed_one.second;
     EXPECT_TRUE(manager.GetIndexer()->Query(ContextFor(rank_zero), {}).empty());
     EXPECT_EQ(EventManagerTestPeer::ServicesLen(manager), 0u);
+}
+
+TEST(RegistrationLifecycle,
+     LastUnsubscribeDiscardsContextAndAllowsProfileChange) {
+    EventManager manager({}, 0);
+    const auto service = VllmService("instance-1", "default", 0);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, service).first);
+    ASSERT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
+
+    const auto removed = EventManagerTestPeer::Unsubscribe(
+        manager, service.instance_id, service.tenant_id, service.dp_rank);
+    ASSERT_TRUE(removed.first) << removed.second;
+    ASSERT_TRUE(removed.second.empty());
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
+
+    auto retry = VllmService("instance-1", "default", 0);
+    retry.hash_profile = TestProfile("1");
+    const auto registered = EventManagerTestPeer::Register(manager, retry);
+    ASSERT_TRUE(registered.first) << registered.second;
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 1);
 }
 
 TEST(EventManager, StopIsIdempotent) {
@@ -2407,6 +2445,37 @@ TEST(KVEventHandlerTest, VllmClearPreservesOtherEngineAndSharedOwners) {
     EXPECT_TRUE(presence.disk_owners.empty());
 }
 
+TEST(KVEventHandlerTest, MooncakeAscendRawKeyTracksSharedPrefix) {
+    EventManager manager({}, 0);
+    const auto engine = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
+    const auto pool = MooncakeService(engine);
+    KVEventHandler handler(&manager, pool);
+    const auto context = ContextFor(engine);
+    const auto tokens = Sequence(1, 4);
+    const auto prefix =
+        ProjectedFor(context, engine.hash_profile, tokens).at(0);
+    auto stored =
+        MooncakeStored(engine, prefix.value,
+                       engine.model_name +
+                           "@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@"
+                           "cache_role:kv@cache_family:default@" +
+                           ConnectorHashFor(prefix.value));
+    // The Store master forwards only the raw object key for block identity.
+    stored.object.group_id.reset();
+    stored.object.connector_block_hash.reset();
+    stored.object.seq_hashes.clear();
+    ASSERT_TRUE(DispatchMooncake(handler, pool, {stored}).empty());
+    const auto hit = manager.GetIndexer()->Query(context, tokens).at("engine");
+    EXPECT_EQ(hit.device, 0);
+    EXPECT_EQ(hit.cpu_share, 4);
+    ASSERT_TRUE(
+        DispatchMooncake(handler, pool, {MooncakeRemoved(stored)}).empty());
+    EXPECT_EQ(
+        manager.GetIndexer()->Query(context, tokens).at("engine").cpu_share, 0);
+}
+
 TEST(KVEventHandlerTest, MooncakeExactBindingsSurviveLow64Collision) {
     EventManager manager({}, 0);
     const auto engine = VllmService("engine", "default", 0, 4);
@@ -2899,6 +2968,45 @@ TEST(RegistrationLifecycle, MooncakeUnregisterCleansEndpointBindings) {
                      {MooncakeStored(engine_a, prefix_a.value, "late-object")})
                      .empty());
     EXPECT_TRUE(EventManagerTestPeer::Register(manager, pool).first);
+}
+
+TEST(RegistrationLifecycle,
+     DrainedSharedPublisherDoesNotBlockNewContextProfile) {
+    EventManager manager({}, 0);
+    const auto engine_a = VllmService("engine-a", "default", 0, 4);
+    auto engine_b = VllmService("engine-b", "tenant-b", 0, 4);
+    engine_b.model_name = engine_a.model_name;
+    const auto pool = MooncakeService(engine_a);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, engine_a).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, engine_b).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, pool).first);
+    auto pool_handler = EventManagerTestPeer::HandlerFor(
+        manager,
+        MakeServiceKey(pool.instance_id, pool.tenant_id, pool.dp_rank));
+    ASSERT_NE(pool_handler, nullptr);
+    const auto tokens = Sequence(1, 4);
+    const auto prefix_b =
+        ProjectedFor(ContextFor(engine_b), TestProfile(), tokens).front();
+    ASSERT_TRUE(
+        DispatchMooncake(*pool_handler, pool,
+                         {MooncakeStored(engine_b, prefix_b.value, "pool-b")})
+            .empty());
+
+    const auto removed_engine = EventManagerTestPeer::Unsubscribe(
+        manager, engine_b.instance_id, engine_b.tenant_id, engine_b.dp_rank);
+    ASSERT_TRUE(removed_engine.first) << removed_engine.second;
+    ASSERT_TRUE(removed_engine.second.empty());
+    const auto removed_pool = EventManagerTestPeer::Unsubscribe(
+        manager, pool.instance_id, pool.tenant_id, pool.dp_rank);
+    ASSERT_TRUE(removed_pool.first) << removed_pool.second;
+    ASSERT_TRUE(removed_pool.second.empty());
+
+    auto retry = engine_b;
+    retry.hash_profile = TestProfile("1");
+    const auto registered = EventManagerTestPeer::Register(manager, retry);
+    ASSERT_TRUE(registered.first) << registered.second;
+    EXPECT_TRUE(registered.second.empty());
+    EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 2);
 }
 
 TEST(RegistrationLifecycle,

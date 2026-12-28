@@ -1,8 +1,63 @@
 use super::*;
 
+fn assert_stale_readable_snapshot_preserves_written_object(batch: bool) {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let store = StoreClientBuilder::new(metadata.clone(), "stale-readable-owner")
+        .label("route_ephemeral", "false")
+        .state(ClientLifecycleState::Active)
+        .live_client_sync_interval(Duration::ZERO)
+        .transport(Arc::new(TestTransport::new("stale-readable-segment")))
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("store build should succeed");
+    store.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&store]);
+
+    let key = "stale-readable-key";
+    let payload = b"successfully-written-before-stale-probe";
+    let route = store.put(key, payload).expect("put should succeed");
+    assert_eq!(store.get(key).unwrap(), payload);
+    assert!(store.is_exist(key).unwrap());
+
+    let namespace = metadata.route_namespace();
+    // Freeze the background snapshot before it has observed the live owner.
+    mooncake_store_route::update_readable_filter(&namespace, Some(BTreeSet::new()));
+    for _ in 0..3 {
+        if batch {
+            assert_eq!(
+                store.batch_is_exist(&[ObjectRef::new(key)]).unwrap(),
+                vec![false]
+            );
+        } else {
+            assert!(!store.is_exist(key).unwrap());
+        }
+    }
+
+    mooncake_store_route::update_readable_filter(
+        &namespace,
+        Some(BTreeSet::from([store.runtime_id().clone()])),
+    );
+    assert!(
+        store.is_exist(key).unwrap(),
+        "a stale readable snapshot must not delete a successfully written object's route"
+    );
+    assert_eq!(store.query_route(key).unwrap().unwrap(), route);
+    assert_eq!(store.get(key).unwrap(), payload);
+    mooncake_store_route::update_readable_filter(&namespace, None);
+}
+
 #[test]
-#[ignore = "shared baseline: authority-local filter eviction does not fence a delayed first mirror"]
-fn readable_filter_eviction_fences_a_delayed_first_mirror() {
+fn is_exist_with_stale_readable_snapshot_preserves_written_object() {
+    assert_stale_readable_snapshot_preserves_written_object(false);
+}
+
+#[test]
+fn batch_is_exist_with_stale_readable_snapshot_preserves_written_object() {
+    assert_stale_readable_snapshot_preserves_written_object(true);
+}
+
+#[test]
+fn readable_filter_suspect_recovers_with_a_delayed_first_mirror() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("is-exist-filter-dead-segment"));
     let reader_transport = Arc::new(dead_transport.peer("is-exist-filter-reader-seg"));
@@ -77,9 +132,10 @@ fn readable_filter_eviction_fences_a_delayed_first_mirror() {
     }
 
     assert!(
-        !reader
+        reader
             .is_exist("is-exist-filter-key")
             .expect("is_exist should succeed"),
-        "route should remain absent after eviction even when readable filter is deactivated"
+        "retained suspect routes must remain visible after a delayed first mirror"
     );
+    assert_eq!(reader.get("is-exist-filter-key").unwrap(), data);
 }

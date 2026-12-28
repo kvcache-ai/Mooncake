@@ -17,6 +17,7 @@
 
 #include <infiniband/verbs.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -55,7 +56,7 @@ struct EndPointParams {
     int endpoint_store_cap = 65536;
     // Retire an endpoint that has carried no traffic for this long, so a peer
     // that left (or restarted under a new ip:port) stops holding its QPs and
-    // its 32 MiB of pinned notification buffers for the lifetime of the
+    // its pinned notification buffers for the lifetime of the
     // process. endpoint_store_cap only evicts when a new endpoint is
     // inserted, which never happens again for a peer that is gone. The peer
     // rebuilds the connection on its next transfer through the same
@@ -67,7 +68,11 @@ struct EndPointParams {
     // Generate a CQE for every Nth data WR and for the tail of
     // each post chain. One preserves the historical per-WR signaling.
     int signal_interval = 1;
+    int effectiveSignalInterval() const {
+        return std::min(signal_interval, std::max(1, max_qp_wr / 2));
+    }
     int max_inline_bytes = 64;
+    bool enable_notifications = true;
     ibv_mtu path_mtu = IBV_MTU_4096;
 
     // Named QP pools. Empty (default) = today's behavior: a single homogeneous
@@ -204,6 +209,7 @@ struct WorkerParams {
     uint64_t grace_period_ns = 5000000;  // 5ms
     std::string rail_topo_path;
     bool show_latency_info = false;
+    bool enable_smart_scheduling = false;
 };
 
 struct RdmaParams {

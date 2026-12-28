@@ -10,7 +10,7 @@
 :maxdepth: 1
 :hidden:
 
-transfer-engine
-tent
-mooncake-store
+Transfer Engine <transfer-engine>
+TENT <tent>
+Mooncake Store <mooncake-store>
 :::

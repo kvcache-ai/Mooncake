@@ -998,14 +998,10 @@ int Topology::selectDeviceByLocalHca(
                     hints_it->second, device_filter, kept_candidates);
                 if (candidates.empty()) return ERR_ADDRESS_NOT_REGISTERED;
                 if (retry_count == 0) {
-                    int rand_value;
-                    if (use_round_robin_) {
-                        thread_local int tl_counter = 0;
-                        rand_value = tl_counter;
-                        tl_counter = (tl_counter + 1) % 10000;
-                    } else {
-                        rand_value = SimpleRandom::Get().next();
-                    }
+                    if (use_round_robin_)
+                        return candidates[round_robin_counter_.next(
+                            candidates.size())];
+                    const int rand_value = SimpleRandom::Get().next();
                     return candidates[rand_value % candidates.size()];
                 }
                 return candidates[(retry_count - 1) % candidates.size()];
@@ -1034,13 +1030,9 @@ int Topology::selectDevice(const std::string storage_type, int retry_count,
                 ? preferred_hca
                 : filterDevices(entry.avail_hca, device_filter, kept_avail_hca);
         if (candidates.empty()) return ERR_ADDRESS_NOT_REGISTERED;
-        int rand_value;
-        if (use_round_robin_) {
-            thread_local int tl_counter = 0;
-            rand_value = tl_counter;
-            tl_counter = (tl_counter + 1) % 10000;
-        } else
-            rand_value = SimpleRandom::Get().next();
+        if (use_round_robin_)
+            return candidates[round_robin_counter_.next(candidates.size())];
+        const int rand_value = SimpleRandom::Get().next();
         return candidates[rand_value % candidates.size()];
     } else {
         const auto &avail_hca =
