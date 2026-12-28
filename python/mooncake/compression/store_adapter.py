@@ -232,7 +232,7 @@ def _admitted(fn):
     @wraps(fn)
     def call(self, *args, **kwargs):
         with self._idle:
-            if self._closing:
+            if self._state != "open":
                 raise RuntimeError("Compression adapter is closing or closed")
             self._active += 1
         try:
@@ -275,7 +275,7 @@ class StoreCompressionAdapter:
         self._io_exec: ThreadPoolExecutor | None = None
         self._idle = threading.Condition()
         self._active = 0
-        self._closing = self._closed = False
+        self._state = "open"
         self._lock = threading.RLock()
         if self.is_self_framed and self.capabilities.memory_domain != "host":
             raise UnsupportedCapabilityError("self_framed requires host provider")
@@ -952,16 +952,25 @@ class StoreCompressionAdapter:
 
     def close(self, *, drain_timeout: float = 30.0) -> None:
         with self._idle:
-            self._closing = True
-            if not self._idle.wait_for(lambda: not self._active, timeout=drain_timeout):
+            if self._state == "open":
+                self._state = "draining"
+            if not self._idle.wait_for(
+                lambda: not self._active and self._state != "closing",
+                timeout=drain_timeout,
+            ):
                 raise TimeoutError("Timed out waiting for Store operations to finish")
-            if self._closed:
+            if self._state == "closed":
                 return
-            self._closed = True
-        if self._io_exec is not None:
-            self._io_exec.shutdown(wait=True)
-        if self._slot_pool is not None:
-            self._slot_pool.begin_close(drain_timeout=drain_timeout)
-        self.unregister_header_buffers()
-        if hasattr(self.provider, "shutdown"):
-            self.provider.shutdown()
+            self._state = "closing"
+        try:
+            if self._io_exec is not None:
+                self._io_exec.shutdown(wait=True)
+            if self._slot_pool is not None:
+                self._slot_pool.begin_close(drain_timeout=drain_timeout)
+            self.unregister_header_buffers()
+            if hasattr(self.provider, "shutdown"):
+                self.provider.shutdown()
+        finally:
+            with self._idle:
+                self._state = "closed"
+                self._idle.notify_all()

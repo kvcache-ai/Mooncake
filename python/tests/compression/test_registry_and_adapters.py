@@ -287,7 +287,14 @@ def test_host_close_waits_for_decode():
         return b"ok"
 
     provider.decode = decode
-    provider.shutdown = shutdown.set
+    closing, finish = Event(), Event()
+
+    def stop():
+        closing.set()
+        assert finish.wait(5)
+        shutdown.set()
+
+    provider.shutdown = stop
     store = types.SimpleNamespace(
         put_batch=lambda *args: 0, batch_get_buffer=lambda keys: [b"x"]
     )
@@ -304,6 +311,14 @@ def test_host_close_waits_for_decode():
         finally:
             resume.set()
         assert task.result()[0].value == b"ok"
+        teardown = pool.submit(adapter.close)
+        try:
+            assert closing.wait(2)
+            with pytest.raises(TimeoutError):
+                adapter.close(drain_timeout=0)
+        finally:
+            finish.set()
+        teardown.result()
     adapter.close()
     assert shutdown.is_set()
     with pytest.raises(RuntimeError):
