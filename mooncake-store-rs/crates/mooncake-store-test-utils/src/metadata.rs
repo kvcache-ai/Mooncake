@@ -32,6 +32,9 @@ pub struct OperationCounts {
     pub get_object_route: AtomicU64,
     pub list_object_routes: AtomicU64,
     pub compare_and_swap_object_route: AtomicU64,
+    pub get_cold_tier_device: AtomicU64,
+    pub list_cold_tier_devices: AtomicU64,
+    pub apply_cold_tier_usage_delta: AtomicU64,
     pub get_route_policy: AtomicU64,
     pub put_route_policy_if_absent: AtomicU64,
     pub put_route_policy: AtomicU64,
@@ -198,6 +201,9 @@ impl MetadataBackend for CountingMetadataBackend {
     }
 
     fn get_cold_tier_device(&self, device_id: &str) -> Result<Option<ColdTierDeviceRecord>> {
+        self.counts
+            .get_cold_tier_device
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.get_cold_tier_device(device_id)
     }
 
@@ -205,6 +211,9 @@ impl MetadataBackend for CountingMetadataBackend {
         &self,
         filter: &ColdTierDeviceFilter,
     ) -> Result<Vec<ColdTierDeviceRecord>> {
+        self.counts
+            .list_cold_tier_devices
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.list_cold_tier_devices(filter)
     }
 
@@ -222,6 +231,9 @@ impl MetadataBackend for CountingMetadataBackend {
         delta: ColdTierUsageDelta,
         updated_at_ms: u64,
     ) -> Result<ColdTierDeviceRecord> {
+        self.counts
+            .apply_cold_tier_usage_delta
+            .fetch_add(1, Ordering::Relaxed);
         self.inner
             .apply_cold_tier_usage_delta(device_id, delta, updated_at_ms)
     }

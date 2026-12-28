@@ -179,6 +179,30 @@ impl ColdTierDeviceRecord {
             capacity.saturating_sub(self.used_bytes.saturating_add(self.reserved_bytes))
         })
     }
+
+    pub fn apply_usage_delta(
+        &mut self,
+        delta: &ColdTierUsageDelta,
+        updated_at_ms: u64,
+    ) -> crate::error::Result<()> {
+        self.used_bytes = apply_nonnegative_i64_delta(self.used_bytes, delta.used_bytes)?;
+        self.reserved_bytes =
+            apply_nonnegative_i64_delta(self.reserved_bytes, delta.reserved_bytes)?;
+        self.updated_at_ms = updated_at_ms;
+        Ok(())
+    }
+}
+
+fn apply_nonnegative_i64_delta(current: u64, delta: i64) -> crate::error::Result<u64> {
+    if delta >= 0 {
+        Ok(current.saturating_add(delta as u64))
+    } else {
+        current.checked_sub(delta.unsigned_abs()).ok_or_else(|| {
+            crate::error::StoreError::InvalidState(
+                "cold tier usage delta would go negative".to_string(),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -283,4 +307,17 @@ pub struct ColdTierDeviceFilter {
 pub struct ColdTierUsageDelta {
     pub used_bytes: i64,
     pub reserved_bytes: i64,
+}
+
+impl ColdTierUsageDelta {
+    pub fn is_zero(&self) -> bool {
+        self.used_bytes == 0 && self.reserved_bytes == 0
+    }
+
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            used_bytes: self.used_bytes.checked_add(other.used_bytes)?,
+            reserved_bytes: self.reserved_bytes.checked_add(other.reserved_bytes)?,
+        })
+    }
 }

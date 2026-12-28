@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mooncake_store_core::{
     ClientLease, ClientLifecycleState, ClientRuntimeId, ColdTierDeviceRecord, ColdTierDeviceState,
-    ColdTierDeviceUpdate, ColdTierPutDeviceResult, ColdTierTargetSpec, MetadataBackend,
+    ColdTierDeviceUpdate, ColdTierPutDeviceResult, ColdTierTargetSpec, MetadataBackend, ObjectKey,
     ObjectRoute, Result, StoreError,
 };
 
@@ -195,6 +195,7 @@ pub(super) struct NofOwnerState {
     owner_keys: parking_lot::RwLock<BTreeMap<String, String>>,
     handoff_snapshots: parking_lot::Mutex<BTreeMap<String, NofHandoffSnapshot>>,
     handoff_dirty_targets: parking_lot::Mutex<BTreeSet<String>>,
+    pending_mirrors: parking_lot::Mutex<BTreeMap<(String, ObjectKey), ObjectRoute>>,
     remote_unhealthy_targets: parking_lot::RwLock<BTreeSet<String>>,
     published_unhealthy_targets: parking_lot::Mutex<Option<BTreeSet<String>>>,
     pub(super) management_gate: parking_lot::RwLock<()>,
@@ -226,6 +227,7 @@ impl NofOwnerState {
             owner_keys: parking_lot::RwLock::new(BTreeMap::new()),
             handoff_snapshots: parking_lot::Mutex::new(BTreeMap::new()),
             handoff_dirty_targets: parking_lot::Mutex::new(BTreeSet::new()),
+            pending_mirrors: parking_lot::Mutex::new(BTreeMap::new()),
             remote_unhealthy_targets: parking_lot::RwLock::new(BTreeSet::new()),
             published_unhealthy_targets: parking_lot::Mutex::new(None),
             management_gate: parking_lot::RwLock::new(()),
@@ -238,6 +240,7 @@ impl NofOwnerState {
     }
 
     pub(super) fn refresh_ownership(&self) {
+        self.flush_pending_managed_route_mirrors();
         if self.released.load(Ordering::Acquire) {
             return;
         }
@@ -299,6 +302,18 @@ impl NofOwnerState {
         *self.remote_unhealthy_targets.write() = remote_unhealthy;
     }
 
+    fn remember_managed_owner_record(&self, record: &ColdTierDeviceRecord) {
+        if record.kind != NOF_DEVICE_KIND {
+            return;
+        }
+        // Ownership refresh already read or wrote this record. Publish it into
+        // the membership cache so the request fence sees the new owner without
+        // another metadata read.
+        crate::client::shared_cold_tier_device_cache(&self.metadata.route_namespace())
+            .lock()
+            .upsert(record.clone());
+    }
+
     fn rebalance_managed_ownership(&self, preferred: &BTreeMap<String, ClientRuntimeId>) {
         for (target_id, next_owner) in preferred {
             if next_owner == &self.local_runtime
@@ -309,6 +324,12 @@ impl NofOwnerState {
             let Some(_management) = self.management_gate.try_write() else {
                 continue;
             };
+            self.flush_pending_managed_route_mirrors();
+            if self.handoff_dirty_targets.lock().contains(target_id)
+                || self.mirror_pending(target_id)
+            {
+                continue;
+            }
             let Ok(Some(current)) = self.metadata.get_cold_tier_device(target_id) else {
                 continue;
             };
@@ -332,11 +353,11 @@ impl NofOwnerState {
             update.expected_updated_at_ms = Some(current.updated_at_ms);
             update.stable_id = Some(next_owner.stable_id.0.clone());
             update.epoch = Some(Some(next_owner.epoch.0));
-            if self
-                .metadata
-                .update_cold_tier_device(target_id, update)
-                .is_ok()
-            {
+            if let Ok(record) = self.metadata.update_cold_tier_device(target_id, update) {
+                self.remember_managed_owner_record(&record);
+                self.owners
+                    .write()
+                    .insert(target_id.clone(), next_owner.clone());
                 tracing::info!(
                     target_id,
                     from = %self.local_runtime,
@@ -386,6 +407,7 @@ impl NofOwnerState {
             if record.state != ColdTierDeviceState::Unregistered {
                 if let Some(owner) = nof_record_owner(record) {
                     if self.managed_owner_lease_is_active(&owner)? {
+                        self.remember_managed_owner_record(record);
                         return Ok(Some(owner));
                     }
                 }
@@ -409,11 +431,11 @@ impl NofOwnerState {
                 match self.metadata.update_cold_tier_device(target_id, update) {
                     Ok(record) => record,
                     Err(StoreError::Conflict(_)) => {
-                        return Ok(self
-                            .metadata
-                            .get_cold_tier_device(target_id)?
-                            .as_ref()
-                            .and_then(nof_record_owner));
+                        let current = self.metadata.get_cold_tier_device(target_id)?;
+                        if let Some(record) = current.as_ref() {
+                            self.remember_managed_owner_record(record);
+                        }
+                        return Ok(current.as_ref().and_then(nof_record_owner));
                     }
                     Err(error) => return Err(error),
                 }
@@ -450,6 +472,7 @@ impl NofOwnerState {
                 record.kind
             )));
         }
+        self.remember_managed_owner_record(&record);
         Ok(nof_record_owner(&record))
     }
 
@@ -464,21 +487,49 @@ impl NofOwnerState {
     }
 
     pub(super) fn ensure_local_managed_owner(&self, target_id: &str) -> Result<()> {
-        let record = self
-            .metadata
-            .get_cold_tier_device(target_id)?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!("NoF target {target_id} is not registered"))
-            })?;
-        if nof_record_owner(&record).as_ref() == Some(&self.local_runtime)
-            && self.managed_owner_lease_is_active(&self.local_runtime)?
-        {
-            return Ok(());
+        if !self.targets.contains_key(target_id) {
+            return Err(StoreError::NotFound(format!(
+                "NoF target {target_id} is not registered"
+            )));
         }
-        Err(StoreError::Conflict(format!(
-            "managed NoF target {target_id} is not owned by {}",
-            self.local_runtime
-        )))
+        if self.owner_for(target_id).as_ref() != Some(&self.local_runtime) {
+            return Err(StoreError::Conflict(format!(
+                "managed NoF target {target_id} is not owned by {}",
+                self.local_runtime
+            )));
+        }
+        let device_cache =
+            crate::client::shared_cold_tier_device_cache(&self.metadata.route_namespace());
+        if let Some(record) = device_cache.lock().device(target_id) {
+            // A cleared shutdown record is not a competing owner. A live record
+            // with a different stable id or epoch is.
+            if record.kind == NOF_DEVICE_KIND
+                && record.state != ColdTierDeviceState::Unregistered
+                && (record.stable_id != self.local_runtime.stable_id.0
+                    || record
+                        .epoch
+                        .is_some_and(|epoch| epoch != self.local_runtime.epoch.0))
+            {
+                return Err(StoreError::Conflict(format!(
+                    "managed NoF target {target_id} owner changed in the membership cache"
+                )));
+            }
+        }
+        // The membership cache is the lease snapshot. When it is loaded and the
+        // local lease is gone, fail closed without reading metadata.
+        if let Some(leases) = self.live_clients.lock().snapshot() {
+            let now_ms = crate::client::current_time_ms();
+            let active = leases.iter().any(|lease| {
+                lease.runtime == self.local_runtime
+                    && lease_can_manage_target_set(lease, &self.target_set_fingerprint, now_ms)
+            });
+            if !active {
+                return Err(StoreError::Conflict(format!(
+                    "managed NoF target {target_id} owner lease is not active"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn heartbeat_owned_targets(&self) {
@@ -529,6 +580,12 @@ impl NofOwnerState {
         &self,
         target_id: &str,
     ) -> Result<Vec<mooncake_store_core::ObjectRoute>> {
+        self.flush_pending_managed_route_mirrors();
+        if self.mirror_pending(target_id) {
+            return Err(StoreError::Conflict(format!(
+                "managed NoF metadata index for {target_id} is incomplete"
+            )));
+        }
         self.metadata.list_object_routes_by_nof_backing(
             &mooncake_store_core::NofBackingRouteFilter {
                 target_id: Some(target_id.to_string()),
@@ -543,18 +600,46 @@ impl NofOwnerState {
         route: &ObjectRoute,
         touched_target_id: &str,
     ) -> Result<()> {
-        let result = super::nof::mirror_managed_route_index(self.metadata.as_ref(), route);
-        if result.is_err() {
-            self.handoff_dirty_targets
-                .lock()
-                .insert(touched_target_id.to_string());
-            if self.owner_for(touched_target_id).as_ref() == Some(&self.local_runtime) {
-                if let Some(target) = self.targets.get(touched_target_id) {
-                    target.require_recovery();
+        self.pending_mirrors.lock().insert(
+            (touched_target_id.to_string(), route.key.clone()),
+            route.clone(),
+        );
+        Ok(())
+    }
+
+    pub(super) fn flush_pending_managed_route_mirrors(&self) {
+        let batch = {
+            let mut pending = self.pending_mirrors.lock();
+            std::mem::take(&mut *pending)
+        };
+        let mut failed = BTreeMap::new();
+        for (key, route) in batch {
+            match super::nof::mirror_managed_route_index(self.metadata.as_ref(), &route) {
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target_id = %key.0,
+                        route = %route.key.0,
+                        error = %error,
+                        "managed NoF metadata mirror failed"
+                    );
+                    failed.insert(key, route);
                 }
             }
         }
-        result
+        let mut pending = self.pending_mirrors.lock();
+        for (key, route) in failed {
+            pending.entry(key).or_insert(route);
+        }
+        let pending_targets = pending
+            .keys()
+            .map(|(target_id, _)| target_id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut dirty = self.handoff_dirty_targets.lock();
+        for target_id in &pending_targets {
+            dirty.insert(target_id.clone());
+        }
+        dirty.retain(|target_id| pending_targets.contains(target_id));
     }
 
     pub(super) fn accept_handoff(
@@ -605,6 +690,47 @@ impl NofOwnerState {
         self.handoff_dirty_targets.lock().remove(target_id);
     }
 
+    fn mirror_pending(&self, target_id: &str) -> bool {
+        self.pending_mirrors
+            .lock()
+            .keys()
+            .any(|(pending_target, _)| pending_target == target_id)
+    }
+
+    fn routes_for_owner_handoff(
+        &self,
+        target_id: &str,
+    ) -> Result<Vec<mooncake_store_core::ObjectRoute>> {
+        // Caller holds management_gate for writing. Taking it again deadlocks.
+        self.flush_pending_managed_route_mirrors();
+        if !self.mirror_pending(target_id) {
+            return self.list_managed_routes(target_id);
+        }
+        // The index flush did not land. Merge the queued routes into the index
+        // listing so graceful exit still transfers allocator state.
+        let mut routes = self.metadata.list_object_routes_by_nof_backing(
+            &mooncake_store_core::NofBackingRouteFilter {
+                target_id: Some(target_id.to_string()),
+                state: None,
+                limit: None,
+            },
+        )?;
+        let pending = self.pending_mirrors.lock();
+        for ((pending_target, _), route) in pending.iter() {
+            if pending_target != target_id {
+                continue;
+            }
+            if let Some(existing) = routes.iter_mut().find(|current| current.key == route.key) {
+                if route.version >= existing.version {
+                    *existing = route.clone();
+                }
+            } else {
+                routes.push(route.clone());
+            }
+        }
+        Ok(routes)
+    }
+
     pub(super) fn handoff_owned_targets(&self, control_client: &ControlPlaneClient) {
         self.refresh_ownership();
         if self.released.load(Ordering::Acquire) {
@@ -628,14 +754,7 @@ impl NofOwnerState {
             ) else {
                 continue;
             };
-            if self.handoff_dirty_targets.lock().contains(&target_id) {
-                tracing::warn!(
-                    target_id,
-                    "NoF owner snapshot skipped because its metadata index is incomplete"
-                );
-                continue;
-            }
-            let routes = match self.list_managed_routes(&target_id) {
+            let routes = match self.routes_for_owner_handoff(&target_id) {
                 Ok(routes) => routes,
                 Err(error) => {
                     tracing::warn!(
@@ -1317,6 +1436,106 @@ mod tests {
         state_b.refresh_ownership();
         assert!(state_a.ensure_local_managed_owner(&target_id).is_err());
         assert!(state_b.ensure_local_managed_owner(&target_id).is_ok());
+    }
+
+    #[test]
+    fn managed_owner_check_and_route_mirror_do_not_touch_metadata_until_flush() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        use mooncake_store_core::{ColdBackingState, NofBackingRoute};
+        use mooncake_store_test_utils::metadata::CountingMetadataBackend;
+
+        let local = owner_lease("client-a", 1, "same-target-set");
+        let (backend, counts) =
+            CountingMetadataBackend::wrap(Arc::new(InMemoryMetadataBackend::new()));
+        let metadata: Arc<dyn mooncake_store_core::MetadataBackend> = backend;
+        metadata.upsert_client_lease(&local).unwrap();
+        let live_clients = Arc::new(parking_lot::Mutex::new(LiveClientCache::default()));
+        live_clients.lock().store(vec![local.clone()]);
+        let target_id = "nof-hot-path".to_string();
+        let state = NofOwnerState::new(
+            local.runtime.clone(),
+            metadata,
+            live_clients,
+            "same-target-set".to_string(),
+            true,
+            BTreeMap::from([(
+                target_id.clone(),
+                Arc::new(runtime_target(Arc::new(CountingHealthBackend::new(false)))),
+            )]),
+        );
+        state.refresh_ownership();
+        assert!(state.ensure_local_managed_owner(&target_id).is_ok());
+
+        let route_reads = counts.get_object_route.load(AtomicOrdering::Relaxed);
+        let route_writes = counts
+            .compare_and_swap_object_route
+            .load(AtomicOrdering::Relaxed);
+        let device_reads = counts.get_cold_tier_device.load(AtomicOrdering::Relaxed);
+
+        for _ in 0..32 {
+            state.ensure_local_managed_owner(&target_id).unwrap();
+        }
+        let mut route = ObjectRoute {
+            key: ObjectKey::new("managed-hot-key"),
+            namespace: None,
+            logical_key: None,
+            canonical_key: None,
+            sharing_scope: None,
+            qos_tier: None,
+            version: RouteVersion(1),
+            state: RouteState::Active,
+            compatibility: CompatibilityDescriptor::default(),
+            replicas: Vec::new(),
+            cold_backing: None,
+            storage_policy: None,
+            nof_backing: Some(NofBackingRoute {
+                target_id: target_id.clone(),
+                owner: local.runtime.clone(),
+                object_locator: "locator".to_string(),
+                length: 4,
+                checksum: Some(9),
+                state: ColdBackingState::Materialized,
+                replicas: Vec::new(),
+            }),
+        };
+        state.mirror_managed_route(&route, &target_id).unwrap();
+        route.version = RouteVersion(2);
+        state.mirror_managed_route(&route, &target_id).unwrap();
+
+        assert_eq!(
+            counts.get_object_route.load(AtomicOrdering::Relaxed),
+            route_reads
+        );
+        assert_eq!(
+            counts
+                .compare_and_swap_object_route
+                .load(AtomicOrdering::Relaxed),
+            route_writes
+        );
+        assert_eq!(
+            counts.get_cold_tier_device.load(AtomicOrdering::Relaxed),
+            device_reads
+        );
+
+        state.flush_pending_managed_route_mirrors();
+        assert_eq!(
+            counts.get_object_route.load(AtomicOrdering::Relaxed),
+            route_reads + 1
+        );
+        assert_eq!(
+            counts
+                .compare_and_swap_object_route
+                .load(AtomicOrdering::Relaxed),
+            route_writes + 1
+        );
+        let listed = state.list_managed_routes(&target_id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version, RouteVersion(2));
+        assert_eq!(
+            counts.get_object_route.load(AtomicOrdering::Relaxed),
+            route_reads + 1
+        );
     }
 
     #[test]

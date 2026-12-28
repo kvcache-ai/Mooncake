@@ -23,6 +23,7 @@ pub(crate) type SharedColdTierDeviceCache = Arc<Mutex<ColdTierDeviceCache>>;
 pub(crate) struct ColdTierDeviceCache {
     refreshed_at: Option<Instant>,
     devices: Vec<ColdTierDeviceRecord>,
+    pending_usage: BTreeMap<String, mooncake_store_core::ColdTierUsageDelta>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -95,15 +96,16 @@ impl ColdTierDeviceCache {
                     Some(existing) if existing.updated_at_ms > incoming.updated_at_ms => {
                         existing.clone()
                     }
-                    _ => incoming,
+                    _ => self.overlay_pending(incoming),
                 }
             })
             .collect();
         self.devices = merged;
     }
 
-    pub(crate) fn upsert(&mut self, device: ColdTierDeviceRecord) {
+    pub(crate) fn upsert(&mut self, mut device: ColdTierDeviceRecord) {
         self.refreshed_at = Some(Instant::now());
+        device = self.overlay_pending(device);
         match self
             .devices
             .iter_mut()
@@ -112,6 +114,106 @@ impl ColdTierDeviceCache {
             Some(current) => *current = device,
             None => self.devices.push(device),
         }
+    }
+
+    pub(crate) fn device(&self, device_id: &str) -> Option<ColdTierDeviceRecord> {
+        self.devices
+            .iter()
+            .find(|device| device.device_id == device_id || device.cold_tier_id == device_id)
+            .cloned()
+    }
+
+    pub(crate) fn apply_local_usage_delta(
+        &mut self,
+        device_id: &str,
+        delta: mooncake_store_core::ColdTierUsageDelta,
+    ) -> Result<()> {
+        if delta.is_zero() {
+            return Ok(());
+        }
+        let index = self
+            .devices
+            .iter()
+            .position(|device| device.device_id == device_id || device.cold_tier_id == device_id)
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("cold tier device {device_id} is not loaded"))
+            })?;
+        let persisted_id = self.devices[index].device_id.clone();
+        let combined = match self.pending_usage.get(&persisted_id) {
+            Some(existing) => existing.checked_add(&delta).ok_or_else(|| {
+                StoreError::InvalidState("cold tier usage delta overflow".to_string())
+            })?,
+            None => delta.clone(),
+        };
+        let stamp = current_time_ms().max(self.devices[index].updated_at_ms);
+        self.devices[index].apply_usage_delta(&delta, stamp)?;
+        if combined.is_zero() {
+            self.pending_usage.remove(&persisted_id);
+        } else {
+            self.pending_usage.insert(persisted_id, combined);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_usage_flushed(&mut self, persisted: &ColdTierDeviceRecord) {
+        if let Some(local) = self
+            .devices
+            .iter_mut()
+            .find(|device| device.device_id == persisted.device_id)
+        {
+            if persisted.updated_at_ms > local.updated_at_ms {
+                local.updated_at_ms = persisted.updated_at_ms;
+            }
+        }
+    }
+
+    pub(crate) fn take_pending_usage(
+        &mut self,
+    ) -> BTreeMap<String, mooncake_store_core::ColdTierUsageDelta> {
+        std::mem::take(&mut self.pending_usage)
+    }
+
+    pub(crate) fn restore_pending_usage(
+        &mut self,
+        device_id: String,
+        delta: mooncake_store_core::ColdTierUsageDelta,
+    ) {
+        if delta.is_zero() {
+            return;
+        }
+        match self.pending_usage.get(&device_id).cloned() {
+            Some(existing) => match existing.checked_add(&delta) {
+                Some(sum) if sum.is_zero() => {
+                    self.pending_usage.remove(&device_id);
+                }
+                Some(sum) => {
+                    self.pending_usage.insert(device_id, sum);
+                }
+                None => {
+                    tracing::warn!(
+                        device_id = %device_id,
+                        "cold tier usage delta could not be restored after a failed flush"
+                    );
+                }
+            },
+            None => {
+                self.pending_usage.insert(device_id, delta);
+            }
+        }
+    }
+
+    fn overlay_pending(&self, mut device: ColdTierDeviceRecord) -> ColdTierDeviceRecord {
+        if let Some(delta) = self.pending_usage.get(&device.device_id) {
+            let stamp = device.updated_at_ms;
+            if let Err(error) = device.apply_usage_delta(delta, stamp) {
+                tracing::warn!(
+                    device_id = %device.device_id,
+                    error = %error,
+                    "pending cold tier usage did not overlay onto metadata snapshot"
+                );
+            }
+        }
+        device
     }
 }
 

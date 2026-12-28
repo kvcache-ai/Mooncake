@@ -13583,6 +13583,141 @@ fn clean_eviction_victim_lookup_uses_bounded_route_read() {
 }
 
 #[test]
+fn local_disk_put_reclaim_and_watermark_keep_metadata_off_the_request_path() {
+    use mooncake_store_test_utils::metadata::CountingMetadataBackend;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    let _env = enable_cold_tier_for_test();
+    let (metadata, counts) =
+        CountingMetadataBackend::wrap(Arc::new(InMemoryMetadataBackend::new()));
+    let metadata = metadata as Arc<dyn MetadataBackend>;
+    let transport = Arc::new(TestTransport::new("cold-usage-owner"));
+    let client = StoreClientBuilder::new(metadata.clone(), "cold-usage-owner")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .routed_writes(PlacementPlanner::new(metadata.clone()), 1)
+        .transport(transport)
+        .local_memory(storage_config_with_bytes(64))
+        .cold_tier_target(cold_tier_test_config("cold-usage-disk"))
+        .cold_tier_watermarks(
+            ColdTierWatermarkConfig::default()
+                .high_bytes(1)
+                .low_bytes(1),
+        )
+        .cold_tier_offload_mode(ColdTierOffloadMode::Passthrough)
+        .build(test_future_expiry_ms())
+        .expect("cold usage client should build");
+    client
+        .register_local_memory()
+        .expect("local memory should register");
+
+    let device_reads = counts.get_cold_tier_device.load(AtomicOrdering::Relaxed);
+    let device_lists = counts.list_cold_tier_devices.load(AtomicOrdering::Relaxed);
+    let usage_writes = counts
+        .apply_cold_tier_usage_delta
+        .load(AtomicOrdering::Relaxed);
+    client
+        .put("usage-key", b"payload")
+        .expect("put should succeed");
+    assert_eq!(
+        client.get("usage-key").expect("get should succeed"),
+        b"payload"
+    );
+    assert_eq!(
+        counts.get_cold_tier_device.load(AtomicOrdering::Relaxed),
+        device_reads,
+        "local-disk put and get read a device record"
+    );
+    assert_eq!(
+        counts.list_cold_tier_devices.load(AtomicOrdering::Relaxed),
+        device_lists,
+        "local-disk put and get listed device records"
+    );
+    assert_eq!(
+        counts
+            .apply_cold_tier_usage_delta
+            .load(AtomicOrdering::Relaxed),
+        usage_writes,
+        "local-disk put wrote usage before flush"
+    );
+    client
+        .storage_owner
+        .materialize_pending_offloads()
+        .expect("offload materialization should succeed");
+    assert_eq!(
+        counts
+            .apply_cold_tier_usage_delta
+            .load(AtomicOrdering::Relaxed),
+        usage_writes + 2,
+        "offload reserve and settle must publish usage for other clients"
+    );
+    let persisted = client
+        .metadata
+        .get_cold_tier_device("cold-usage-disk")
+        .expect("device lookup should succeed")
+        .expect("device should exist");
+    assert_eq!(persisted.used_bytes, 7);
+    assert_eq!(persisted.reserved_bytes, 0);
+
+    let device_reads = counts.get_cold_tier_device.load(AtomicOrdering::Relaxed);
+    let device_lists = counts.list_cold_tier_devices.load(AtomicOrdering::Relaxed);
+    let usage_writes = counts
+        .apply_cold_tier_usage_delta
+        .load(AtomicOrdering::Relaxed);
+    client
+        .remove("usage-key", false)
+        .expect("remove should succeed");
+    client
+        .flush_due_reclaims()
+        .expect("reclaim flush should succeed");
+    client
+        .storage_owner
+        .process_cold_pending_deletes(64)
+        .expect("pending delete processing should succeed");
+    assert_eq!(
+        counts.get_cold_tier_device.load(AtomicOrdering::Relaxed),
+        device_reads,
+        "local-disk reclaim read a device record"
+    );
+    assert_eq!(
+        counts.list_cold_tier_devices.load(AtomicOrdering::Relaxed),
+        device_lists,
+        "local-disk reclaim listed device records"
+    );
+    assert_eq!(
+        counts
+            .apply_cold_tier_usage_delta
+            .load(AtomicOrdering::Relaxed),
+        usage_writes,
+        "local-disk reclaim wrote usage before flush"
+    );
+    client
+        .storage_owner
+        .free_cold_tier_until_low_watermark_bounded(4, 4)
+        .expect("watermark cleanup should succeed");
+    assert_eq!(
+        counts.get_cold_tier_device.load(AtomicOrdering::Relaxed),
+        device_reads,
+        "watermark cleanup read a device record"
+    );
+    assert_eq!(
+        counts.list_cold_tier_devices.load(AtomicOrdering::Relaxed),
+        device_lists,
+        "watermark cleanup listed device records"
+    );
+
+    client.storage_owner.flush_pending_cold_tier_usage();
+    let persisted = client
+        .metadata
+        .get_cold_tier_device("cold-usage-disk")
+        .expect("device lookup should succeed")
+        .expect("device should exist");
+    assert_eq!(persisted.used_bytes, 0);
+    assert_eq!(persisted.reserved_bytes, 0);
+}
+
+#[test]
 fn eviction_materializes_missing_replica_checksum_from_owner_hot_payload() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
