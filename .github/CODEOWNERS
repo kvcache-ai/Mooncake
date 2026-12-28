@@ -15,7 +15,7 @@
 /mooncake-pg @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
 /mooncake-reshard @ShangmingCai @stmatengss @Bo-Vincent @zxpdemonio
 /mooncake-store @ykwd @stmatengss @XucSh @YiXR @Aionw
-/mooncake-store-p2p/ @wanyue-wy @zhaoyongke
+/mooncake-store-p2p/ @wanyue-wy @zhaoyongke @huangtingwei9988
 /mooncake-store-rs/ @llfl @Bo-Vincent @zxpdemonio
 /mooncake-store/*/ha/ @Libotry @YiXR @00fish0 @Icedcoco @Aionw
 /python/mooncake @ykwd @stmatengss @zxpdemonio @UNIDY2002 @caozhanhao @ShangmingCai @alogfans
@@ -44,11 +44,11 @@
 /mooncake-transfer-engine/include/memfabric_allocator.h @alogfans @staryxchen @memfabric-king
 /mooncake-transfer-engine/tent/tests/memfabric_* @alogfans @staryxchen @memfabric-king
 /mooncake-wheel @ShangmingCai @stmatengss @zxpdemonio
-/scripts/build_store_p2p_wheel.sh @wanyue-wy @zhaoyongke
-/scripts/ci/check_p2p_naming.py @wanyue-wy @zhaoyongke
-/scripts/ci/run_store_p2p_nightly.sh @wanyue-wy @zhaoyongke
-/scripts/ci/run_store_p2p_smoke.sh @wanyue-wy @zhaoyongke
-/scripts/ci/tests/test_p2p_naming.py @wanyue-wy @zhaoyongke
+/scripts/build_store_p2p_wheel.sh @wanyue-wy @zhaoyongke @huangtingwei9988
+/scripts/ci/check_p2p_naming.py @wanyue-wy @zhaoyongke @huangtingwei9988
+/scripts/ci/run_store_p2p_nightly.sh @wanyue-wy @zhaoyongke @huangtingwei9988
+/scripts/ci/run_store_p2p_smoke.sh @wanyue-wy @zhaoyongke @huangtingwei9988
+/scripts/ci/tests/test_p2p_naming.py @wanyue-wy @zhaoyongke @huangtingwei9988
 /scripts/tone_tests @luketong777
 /scripts/rocm_tests @andyluo7
 /scripts/e2e @luketong777 @andyluo7 @Aionw
