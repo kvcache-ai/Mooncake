@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <functional>
 #include <future>
 #include <utility>
 
@@ -64,12 +63,12 @@ class HighPerformanceTcpServer::Session
         body_offset_ = 0;
         header_offset_ = 0;
         ++request_epoch_;
-        cancelTimer();
+        progress_active_ = false;
         // A newly accepted peer must send its first byte within the progress
         // deadline so an empty connection cannot hold a bounded session slot.
         // Once a request has completed, waiting for the next request is
         // connection-pool idle time rather than stalled I/O.
-        if (request_epoch_ == 1) armProgressTimer(request_epoch_);
+        if (request_epoch_ == 1) armProgressTimer();
         readHeaderChunk();
     }
 
@@ -95,7 +94,7 @@ class HighPerformanceTcpServer::Session
                     if (self->header_offset_ == self->request_bytes_.size()) {
                         self->handleHeader();
                     } else {
-                        self->armProgressTimer(self->request_epoch_);
+                        self->armProgressTimer();
                         self->readHeaderChunk();
                     }
                 });
@@ -136,19 +135,51 @@ class HighPerformanceTcpServer::Session
             return;
         }
 
-        armProgressTimer(request_epoch_);
+        armProgressTimer();
         if (request_.opcode == HighPerformanceTcpOpcode::kRead) {
             // The response says the entire requested range is valid. The
             // client still completes only after all payload bytes arrive.
-            sendResponse(HighPerformanceTcpStatus::kOk, request_.length, false,
-                         [self = shared_from_this()] {
-                             self->body_offset_ = 0;
-                             self->writeReadBodyChunk();
-                         });
+            writeReadResponse();
         } else {
             body_offset_ = 0;
             readWriteBodyChunk();
         }
+    }
+
+    void writeReadResponse() {
+        response_bytes_ = EncodeHighPerformanceTcpResponse(
+            {HighPerformanceTcpStatus::kOk, request_.request_id,
+             request_.length});
+        const size_t first_chunk = static_cast<size_t>(
+            std::min<uint64_t>(config_.chunk_size, request_.length));
+        const size_t expected = kHighPerformanceTcpResponseSize + first_chunk;
+        std::array<asio::const_buffer, 2> buffers = {
+            asio::buffer(response_bytes_),
+            asio::buffer(remoteDataAt(0), first_chunk)};
+        auto self = shared_from_this();
+        asio::async_write(
+            *socket_, buffers,
+            [self, first_chunk, expected](const std::error_code& error,
+                                          size_t bytes) {
+                self->runHandler([&] {
+                    if (self->forced_close_) {
+                        self->finishClosed();
+                        return;
+                    }
+                    if (error || bytes != expected) {
+                        self->finishClosed();
+                        return;
+                    }
+                    self->body_offset_ = first_chunk;
+                    if (self->body_offset_ == self->request_.length) {
+                        self->lease_.reset();
+                        self->readHeader();
+                    } else {
+                        self->armProgressTimer();
+                        self->writeReadBodyChunk();
+                    }
+                });
+            });
     }
 
     void discardRejectedWriteBody(HighPerformanceTcpStatus status) {
@@ -158,7 +189,7 @@ class HighPerformanceTcpServer::Session
         }
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
             discard_bytes_.size(), request_.length - body_offset_));
-        armProgressTimer(request_epoch_);
+        armProgressTimer();
         auto self = shared_from_this();
         asio::async_read(
             *socket_, asio::buffer(discard_bytes_.data(), chunk),
@@ -205,7 +236,7 @@ class HighPerformanceTcpServer::Session
                         return;
                     }
                     self->body_offset_ += bytes;
-                    self->armProgressTimer(self->request_epoch_);
+                    self->armProgressTimer();
                     self->writeReadBodyChunk();
                 });
             });
@@ -216,9 +247,7 @@ class HighPerformanceTcpServer::Session
             // The final async_read callback has returned: every byte is now in
             // destination DRAM and no socket callback can touch the range.
             lease_.reset();
-            armProgressTimer(request_epoch_);
-            sendResponse(HighPerformanceTcpStatus::kOk, request_.length, false,
-                         [self = shared_from_this()] { self->readHeader(); });
+            sendResponse(HighPerformanceTcpStatus::kOk, request_.length, false);
             return;
         }
         const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
@@ -237,25 +266,23 @@ class HighPerformanceTcpServer::Session
                         return;
                     }
                     self->body_offset_ += bytes;
-                    self->armProgressTimer(self->request_epoch_);
+                    self->armProgressTimer();
                     self->readWriteBodyChunk();
                 });
             });
     }
 
     void sendResponse(HighPerformanceTcpStatus status, uint64_t committed,
-                      bool close_after,
-                      std::function<void()> continuation = {}) {
+                      bool close_after) {
         response_bytes_ = EncodeHighPerformanceTcpResponse(
             {status, request_.request_id, committed});
         // Error responses are I/O too: arm a deadline even when request
         // validation failed before a lease was acquired.
-        armProgressTimer(request_epoch_);
+        armProgressTimer();
         auto self = shared_from_this();
         asio::async_write(
             *socket_, asio::buffer(response_bytes_),
-            [self, close_after, continuation = std::move(continuation)](
-                const std::error_code& error, size_t bytes) mutable {
+            [self, close_after](const std::error_code& error, size_t bytes) {
                 self->runHandler([&] {
                     if (self->forced_close_) {
                         self->finishClosed();
@@ -269,39 +296,53 @@ class HighPerformanceTcpServer::Session
                         self->finishClosed();
                         return;
                     }
-                    self->armProgressTimer(self->request_epoch_);
-                    if (continuation) {
-                        continuation();
-                    } else {
-                        self->readHeader();
-                    }
+                    self->readHeader();
                 });
             });
     }
 
-    void armProgressTimer(uint64_t epoch) {
+    void scheduleProgressTimer(std::chrono::steady_clock::time_point target) {
+        if (timer_armed_ && target >= armed_deadline_) return;
         const uint64_t generation = ++timer_generation_;
-        timer_.expires_after(
-            std::chrono::milliseconds(config_.progress_timeout_ms));
+        timer_armed_ = true;
+        armed_deadline_ = target;
+        timer_.expires_at(target);
         auto self = shared_from_this();
-        timer_.async_wait(
-            [self, epoch, generation](const std::error_code& error) {
-                if (error == asio::error::operation_aborted) return;
-                if (error || epoch != self->request_epoch_ ||
-                    generation != self->timer_generation_) {
-                    return;
-                }
-                self->forced_close_ = true;
-                std::error_code ignored;
-                self->socket_->cancel(ignored);
-                self->socket_->shutdown(asio::ip::tcp::socket::shutdown_both,
-                                        ignored);
-                self->socket_->close(ignored);
-                // Finalization waits for the canceled body/response callback.
-            });
+        timer_.async_wait([self, generation](const std::error_code& error) {
+            if (error == asio::error::operation_aborted) return;
+            if (error || generation != self->timer_generation_) return;
+            self->timer_armed_ = false;
+            if (!self->progress_active_ || self->forced_close_ ||
+                self->closed_) {
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now < self->progress_deadline_) {
+                self->scheduleProgressTimer(self->progress_deadline_);
+                return;
+            }
+            self->forced_close_ = true;
+            std::error_code ignored;
+            self->socket_->cancel(ignored);
+            self->socket_->shutdown(asio::ip::tcp::socket::shutdown_both,
+                                    ignored);
+            self->socket_->close(ignored);
+            // Finalization waits for the canceled body/response callback.
+        });
+    }
+
+    void armProgressTimer() {
+        progress_active_ = true;
+        progress_deadline_ =
+            std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(config_.progress_timeout_ms);
+        scheduleProgressTimer(progress_deadline_);
     }
 
     void cancelTimer() {
+        progress_active_ = false;
+        if (!timer_armed_) return;
+        timer_armed_ = false;
         ++timer_generation_;
         try {
             timer_.cancel();
@@ -337,6 +378,10 @@ class HighPerformanceTcpServer::Session
     uint64_t body_offset_{0};
     uint64_t request_epoch_{0};
     uint64_t timer_generation_{0};
+    bool timer_armed_{false};
+    bool progress_active_{false};
+    std::chrono::steady_clock::time_point armed_deadline_{};
+    std::chrono::steady_clock::time_point progress_deadline_{};
     bool forced_close_{false};
     bool closed_{false};
 };
@@ -507,8 +552,8 @@ void HighPerformanceTcpServer::installAcceptedSocket(
     }
     std::shared_ptr<Session> session;
     try {
-        // READ response headers and payloads are separate writes. Do not wait
-        // for a delayed ACK before sending a short payload on a reused socket.
+        // Disable Nagle's algorithm so small replies and multi-chunk
+        // continuations are not delayed on a reused socket.
         socket->set_option(asio::ip::tcp::no_delay(true));
         session = std::make_shared<Session>(this, worker_id, socket, config_,
                                             registry_);

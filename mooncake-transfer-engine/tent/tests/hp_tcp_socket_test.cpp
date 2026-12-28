@@ -650,5 +650,187 @@ TEST(HighPerformanceTcpSocketTest, ClosedSessionsAreReaped) {
     }
 }
 
+TEST(HighPerformanceTcpSocketTest, CoalescedSingleAndMultiChunkWriteRead) {
+    constexpr size_t kMaxLen = 400;
+    std::array<uint8_t, kMaxLen> remote{};
+    std::array<uint8_t, kMaxLen> source{};
+    std::array<uint8_t, kMaxLen> destination{};
+    Runtime runtime(/*max_connections=*/4, /*timeout_ms=*/500);
+    runtime.start();
+    uint64_t registration = 0;
+    ASSERT_TRUE(runtime.registry
+                    .add(reinterpret_cast<uint64_t>(remote.data()),
+                         remote.size(), kGlobalReadWrite, &registration)
+                    .ok());
+
+    // Runtime uses chunk_size = 128, so these cover below-chunk (single
+    // gathered write), exact-chunk, and multi-chunk continuation paths on one
+    // persistent connection.
+    uint64_t request_id = 100;
+    for (const size_t length : {size_t{64}, size_t{128}, size_t{400}}) {
+        for (size_t i = 0; i < length; ++i) {
+            source[i] = static_cast<uint8_t>((i * 31 + length) & 0xffU);
+        }
+        destination.fill(0);
+
+        Completion write;
+        ASSERT_TRUE(
+            runtime
+                .submit(Operation(source.data(), length,
+                                  reinterpret_cast<uint64_t>(remote.data()),
+                                  registration, request_id++,
+                                  HighPerformanceTcpOpcode::kWrite, &write,
+                                  runtime.port))
+                .ok());
+        ASSERT_TRUE(write.wait());
+        ASSERT_EQ(write.status, COMPLETED);
+        EXPECT_EQ(write.bytes, length);
+
+        Completion read;
+        ASSERT_TRUE(
+            runtime
+                .submit(Operation(destination.data(), length,
+                                  reinterpret_cast<uint64_t>(remote.data()),
+                                  registration, request_id++,
+                                  HighPerformanceTcpOpcode::kRead, &read,
+                                  runtime.port))
+                .ok());
+        ASSERT_TRUE(read.wait());
+        ASSERT_EQ(read.status, COMPLETED);
+        EXPECT_EQ(read.bytes, length);
+        for (size_t i = 0; i < length; ++i) {
+            ASSERT_EQ(destination[i], source[i])
+                << "mismatch at offset " << i << " for length " << length;
+        }
+    }
+    EXPECT_EQ(runtime.client.connectionsCreatedForTest(), 1u);
+}
+
+TEST(HighPerformanceTcpSocketTest,
+     ReusedConnectionProgressTimeoutFiresOnClient) {
+    constexpr size_t kPayloadSize = 64;
+    std::array<uint8_t, kPayloadSize> local{};
+    local.fill(0x3c);
+    HighPerformanceTcpWorkers workers({.worker_count = 1});
+    ASSERT_TRUE(workers.start().ok());
+    HighPerformanceTcpClient client({.max_transfer_bytes = 4096,
+                                     .chunk_size = 128,
+                                     .connect_timeout_ms = 500,
+                                     .progress_timeout_ms = 150,
+                                     .connections_per_peer = 1,
+                                     .idle_connection_timeout_ms = 60000},
+                                    &workers);
+
+    asio::io_context peer_io;
+    asio::ip::tcp::acceptor acceptor(peer_io, {asio::ip::tcp::v4(), 0});
+    std::promise<void> release_peer;
+    auto peer_done = release_peer.get_future();
+    std::thread peer([&] {
+        asio::ip::tcp::socket socket(peer_io);
+        acceptor.accept(socket);
+        // Request 1: read full request+body and reply immediately.
+        std::array<uint8_t, kHighPerformanceTcpRequestSize> req1{};
+        std::array<uint8_t, kPayloadSize> body1{};
+        asio::read(socket, asio::buffer(req1));
+        asio::read(socket, asio::buffer(body1));
+        const auto resp1 = EncodeHighPerformanceTcpResponse(
+            {HighPerformanceTcpStatus::kOk, 61, kPayloadSize});
+        asio::write(socket, asio::buffer(resp1));
+
+        // Request 2: consume the request+body, then stall without an ACK.
+        std::array<uint8_t, kHighPerformanceTcpRequestSize> req2{};
+        std::array<uint8_t, kPayloadSize> body2{};
+        std::error_code ec;
+        asio::read(socket, asio::buffer(req2), ec);
+        asio::read(socket, asio::buffer(body2), ec);
+        peer_done.wait_for(2s);
+    });
+
+    Completion first;
+    auto op1 = Operation(local.data(), local.size(), 0x1000, 1, 61,
+                         HighPerformanceTcpOpcode::kWrite, &first,
+                         acceptor.local_endpoint().port());
+    asio::post(workers.ioContext(0), [&client, op1 = std::move(op1)]() mutable {
+        client.enqueueOnOwner(0, std::move(op1));
+    });
+    const bool first_completed = first.wait();
+
+    // Pause before request 2 so the timer armed for request 1 expires while
+    // request 2 is waiting for its ACK and must be re-armed to request 2's
+    // deadline.
+    bool second_completed = false;
+    int64_t elapsed_ms = 0;
+    Completion second;
+    if (first_completed && first.status == COMPLETED) {
+        std::this_thread::sleep_for(60ms);
+        const auto start_second = std::chrono::steady_clock::now();
+        auto op2 = Operation(local.data(), local.size(), 0x1000, 1, 62,
+                             HighPerformanceTcpOpcode::kWrite, &second,
+                             acceptor.local_endpoint().port());
+        asio::post(workers.ioContext(0),
+                   [&client, op2 = std::move(op2)]() mutable {
+                       client.enqueueOnOwner(0, std::move(op2));
+                   });
+        second_completed = second.wait();
+        elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start_second)
+                         .count();
+    }
+    release_peer.set_value();
+    EXPECT_TRUE(client.cancelAll().ok());
+    EXPECT_TRUE(workers.stop().ok());
+    peer.join();
+
+    ASSERT_TRUE(first_completed);
+    ASSERT_EQ(first.status, COMPLETED);
+    ASSERT_TRUE(second_completed);
+    EXPECT_EQ(second.status, TIMEOUT);
+    EXPECT_GE(elapsed_ms, 120);
+    EXPECT_EQ(client.connectionsCreatedForTest(), 1u);
+}
+
+TEST(HighPerformanceTcpSocketTest,
+     ReusedServerSessionPartialHeaderTimesOutAfterIdlePeriod) {
+    std::array<uint8_t, 16> remote{};
+    std::array<uint8_t, 16> payload{};
+    payload.fill(0x7e);
+    Runtime runtime(/*max_connections=*/1, /*timeout_ms=*/150);
+    runtime.start();
+    uint64_t registration = 0;
+    ASSERT_TRUE(runtime.registry
+                    .add(reinterpret_cast<uint64_t>(remote.data()),
+                         remote.size(), kGlobalReadWrite, &registration)
+                    .ok());
+
+    asio::io_context io;
+    asio::ip::tcp::socket socket(io);
+    socket.connect({asio::ip::make_address("127.0.0.1"), runtime.port});
+    const auto req = EncodeHighPerformanceTcpRequest(
+        {HighPerformanceTcpOpcode::kWrite, 71, registration,
+         reinterpret_cast<uint64_t>(remote.data()), payload.size()});
+    asio::write(socket, asio::buffer(req));
+    asio::write(socket, asio::buffer(payload));
+
+    std::array<uint8_t, kHighPerformanceTcpResponseSize> resp_bytes{};
+    ASSERT_EQ(asio::read(socket, asio::buffer(resp_bytes)), resp_bytes.size());
+    HighPerformanceTcpResponseFrame resp;
+    ASSERT_TRUE(DecodeHighPerformanceTcpResponse(resp_bytes.data(),
+                                                 resp_bytes.size(), &resp)
+                    .ok());
+    ASSERT_EQ(resp.status, HighPerformanceTcpStatus::kOk);
+
+    // Let the timer from request 1 expire while the session is idle; the idle
+    // session must stay open.
+    std::this_thread::sleep_for(250ms);
+    ASSERT_EQ(runtime.server.activeSessionsForTest(), 1u);
+
+    // A partial second header must re-arm the progress timeout and close the
+    // stalled session.
+    const uint8_t partial_byte = 0x01;
+    asio::write(socket, asio::buffer(&partial_byte, 1));
+    EXPECT_TRUE(
+        WaitUntil([&] { return runtime.server.activeSessionsForTest() == 0; }));
+}
+
 }  // namespace
 }  // namespace mooncake::tent

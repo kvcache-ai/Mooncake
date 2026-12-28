@@ -18,8 +18,11 @@ never moves between workers, and operations on a lane are FIFO. ASIO provides
 the event queue; process-wide task and byte admission limits bound all accepted
 work, including callbacks waiting in that queue.
 
-Both ends disable Nagle's algorithm: headers and payloads use separate writes,
-so a delayed ACK must not hold up a short payload on a persistent socket.
+Both ends disable Nagle's algorithm so small control replies and multi-chunk
+continuations are never held up by a delayed ACK on a persistent socket. WRITE
+requests and READ responses gather the frame header with the first payload chunk
+into a single `async_write` call to save a syscall and a TCP segment per
+operation.
 
 The server uses the same worker pool. Accepted sockets are assigned to workers
 and stored in worker-owned session sets. A global connection limit bounds live
