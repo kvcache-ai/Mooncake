@@ -269,7 +269,8 @@ class Client {
         const std::string& tenant_id);
 
     auto PrefetchStatus(const std::vector<std::string>& keys) {
-        return master_client_.BatchPrefetchStatus(keys, tenant_id());
+        // Preserve the optional promotion flag omitted by QueryResult.
+        return master_client_.BatchGetReplicaListReadOnly(keys, tenant_id());
     }
 
     /**

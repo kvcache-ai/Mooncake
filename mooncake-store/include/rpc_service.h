@@ -101,10 +101,6 @@ class WrappedMasterService {
 
     // Read-only admin variants: no lease grants, no promotion, no metric
     // updates.
-    std::vector<tl::expected<int32_t, ErrorCode>>
-    BatchPrefetchStatus(const std::vector<std::string>& keys,
-                        const std::string& tenant_id = "default");
-
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const std::string& tenant_id = "default");

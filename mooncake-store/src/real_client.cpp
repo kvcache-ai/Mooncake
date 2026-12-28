@@ -10097,25 +10097,33 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     }
 }
 
-std::string RealClient::BatchPrefetchStatus(const std::vector<std::string>& keys) {
+std::string RealClient::BatchPrefetchStatus(
+    const std::vector<std::string> &keys) {
     if (!client_) return "BYPASS";
     bool pending = false;
     bool bypass = false;
     constexpr size_t batch_size = 200;
     for (size_t i = 0; i < keys.size(); i += batch_size) {
-        std::vector<std::string> chunk(keys.begin() + i,
-            keys.begin() + std::min(keys.size(), i + batch_size));
-        auto states = client_->PrefetchStatus(chunk);
-        if (states.size() != chunk.size()) return "BYPASS";
-        for (size_t j = 0; j < states.size(); ++j) {
-            if (!states[j]) {
+        std::vector<std::string> chunk(
+            keys.begin() + i, keys.begin() + std::min(keys.size(), i + batch_size));
+        auto results = client_->PrefetchStatus(chunk);
+        if (results.size() != chunk.size()) return "BYPASS";
+        for (size_t j = 0; j < results.size(); ++j) {
+            const auto &result = results[j];
+            if (!result) {
+                if (result.error() == ErrorCode::OBJECT_NOT_FOUND) return "STALE";
                 bypass = true;
                 continue;
             }
-            const auto code = states[j].value();
-            if (code == 3) return "STALE";
-            if (code == 0) continue;
-            if (code == 1 || (code == 2 && prefetcher_ && prefetcher_->Queued(chunk[j]))) {
+            const auto &replicas = result->replicas;
+            if (std::any_of(replicas.begin(), replicas.end(),
+                            [](const auto &r) { return r.is_memory_replica(); })) {
+                continue;
+            }
+            // An older master cannot confirm an active promotion. Only wait
+            // for a reported task or work still tracked by this client.
+            if (result->promotion_in_progress.value_or(false) ||
+                (prefetcher_ && prefetcher_->Queued(chunk[j]))) {
                 pending = true;
             } else {
                 bypass = true;

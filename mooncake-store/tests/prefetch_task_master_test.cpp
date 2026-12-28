@@ -11,6 +11,7 @@
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <ylt/struct_pack.hpp>
 
 #include <chrono>
 #include <memory>
@@ -161,6 +162,50 @@ class PrefetchTaskMasterTest : public ::testing::Test {
     }
 };
 
+// Mirror the previous wire layout, including the first compatible field.
+struct LegacyReplicaListResponse {
+    std::vector<Replica::Descriptor> replicas;
+    uint64_t lease_ttl_ms = 0;
+    std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+};
+YLT_REFL(LegacyReplicaListResponse, replicas, lease_ttl_ms, object_checksum,
+         resolved_tenant_id);
+
+TEST(PrefetchStatusTest, BatchResponseIsWireCompatible) {
+    using Legacy = std::vector<tl::expected<LegacyReplicaListResponse, ErrorCode>>;
+    using Current = std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
+    Legacy old(3);
+    old[0]->resolved_tenant_id = std::string("tenant");
+    old[1] = tl::unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    old[2]->lease_ttl_ms = 42;
+    auto decoded = struct_pack::deserialize<Current>(struct_pack::serialize(old));
+    ASSERT_TRUE(decoded);
+    ASSERT_EQ(decoded->size(), 3u);
+    ASSERT_TRUE((*decoded)[0]);
+    ASSERT_TRUE((*decoded)[2]);
+    EXPECT_FALSE((*decoded)[0]->promotion_in_progress.has_value());
+    (*decoded)[0]->promotion_in_progress = true;
+    (*decoded)[2]->promotion_in_progress = false;
+    auto bytes = struct_pack::serialize(*decoded);
+    auto legacy = struct_pack::deserialize<Legacy>(bytes);
+    ASSERT_TRUE(legacy);
+    ASSERT_EQ(legacy->size(), 3u);
+    ASSERT_TRUE((*legacy)[0]);
+    EXPECT_EQ((*legacy)[0]->resolved_tenant_id.value_or(""), "tenant");
+    ASSERT_FALSE((*legacy)[1]);
+    EXPECT_EQ((*legacy)[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE((*legacy)[2]);
+    EXPECT_EQ((*legacy)[2]->lease_ttl_ms, 42u);
+    auto current = struct_pack::deserialize<Current>(bytes);
+    ASSERT_TRUE(current);
+    ASSERT_EQ(current->size(), 3u);
+    ASSERT_TRUE((*current)[0]);
+    ASSERT_TRUE((*current)[2]);
+    EXPECT_TRUE((*current)[0]->promotion_in_progress.value_or(false));
+    EXPECT_FALSE((*current)[2]->promotion_in_progress.value_or(true));
+}
+
 TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
@@ -171,11 +216,24 @@ TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk1", 1024,
                                        "prefetch_seg_1"));
 
+    auto check_status = [&](bool expected) {
+        auto result = service->BatchGetReplicaListForAdmin(
+            {"pk1", "missing"}, TenantId::Default());
+        ASSERT_EQ(result.size(), 2u);
+        ASSERT_TRUE(result[0]);
+        EXPECT_EQ(result[0]->promotion_in_progress.value_or(!expected), expected);
+        ASSERT_FALSE(result[1]);
+        EXPECT_EQ(result[1].error(), ErrorCode::OBJECT_NOT_FOUND);
+    };
+    check_status(false);
+
     auto res =
         service->RegisterPrefetchTask(holder, "pk1", TenantId::Default());
     ASSERT_TRUE(res.has_value());
     EXPECT_TRUE(
         HasPromotionTaskForTesting(service.get(), TenantId::Default(), "pk1"));
+
+    check_status(true);
 
     // Duplicate registration is a normal best-effort outcome, reported
     // distinctly so the caller skips silently.
@@ -191,6 +249,7 @@ TEST_F(PrefetchTaskMasterTest, RegisterSuccessThenDuplicateSkips) {
     EXPECT_FALSE(
         HasPromotionTaskForTesting(service.get(), TenantId::Default(), "pk1"));
 
+    check_status(false);
     service->RemoveAll();
 }
 

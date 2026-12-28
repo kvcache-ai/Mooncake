@@ -71,10 +71,6 @@ class MasterRpcContract {
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const std::string& tenant_id = "default");
 
-    std::vector<tl::expected<int32_t, ErrorCode>>
-    BatchPrefetchStatus(const std::vector<std::string>& keys,
-                        const std::string& tenant_id = "default");
-
     std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const std::string& tenant_id = "default");
@@ -435,7 +431,6 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchReplicaClear);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListByRegex);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaList);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaList);
-MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPrefetchStatus);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchGetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetReplicaListForAdmin);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPiecePutStart);

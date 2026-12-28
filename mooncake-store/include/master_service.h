@@ -434,10 +434,6 @@ class MasterService {
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const TenantId& tenant_id);
 
-    std::vector<tl::expected<int32_t, ErrorCode>>
-    BatchPrefetchStatus(const std::vector<std::string>& keys,
-                        const TenantId& tenant_id);
-
     /**
      * @brief Read-only batch replica list query for admin use.
      * Unlike BatchGetReplicaList, this does not grant leases, trigger

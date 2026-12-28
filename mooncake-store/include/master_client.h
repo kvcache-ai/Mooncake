@@ -284,10 +284,6 @@ class MasterClient {
     [[nodiscard]] tl::expected<GetReplicaListResponse, ErrorCode>
     GetReplicaListReadOnly(const std::string& object_key,
                            const std::string& tenant_id);
-    std::vector<tl::expected<int32_t, ErrorCode>>
-    BatchPrefetchStatus(const std::vector<std::string>& keys,
-                        const std::string& tenant_id);
-
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
     BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys);
     [[nodiscard]] std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>

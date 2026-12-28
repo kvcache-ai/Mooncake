@@ -507,18 +507,6 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     return results;
 }
 
-std::vector<tl::expected<int32_t, ErrorCode>>
-WrappedMasterService::BatchPrefetchStatus(
-    const std::vector<std::string>& keys, const std::string& tenant_id) {
-    return WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        keys.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchPrefetchStatus(
-                keys, resolved_tenant_id);
-        });
-}
-
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaListForAdmin(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
@@ -2641,7 +2629,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     // pool: read-only replica queries (no lease, no promotion-on-hit, no
     // metrics) and the prefetch task RPC. Purely additive for old peers.
     MOONCAKE_REGISTER_INLINE_RPC(GetReplicaListForAdmin);
-    MOONCAKE_REGISTER_INLINE_RPC(BatchPrefetchStatus);
     MOONCAKE_REGISTER_INLINE_RPC(BatchGetReplicaListForAdmin);
     MOONCAKE_REGISTER_INLINE_RPC(RegisterPrefetchTask);
 

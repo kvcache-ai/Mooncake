@@ -5352,27 +5352,6 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     return results;
 }
 
-// 0 ready, 1 active, 2 fallback, 3 missing. No leases or promotion.
-std::vector<tl::expected<int32_t, ErrorCode>>
-MasterService::BatchPrefetchStatus(const std::vector<std::string>& keys,
-                                   const TenantId& tenant) {
-    std::vector<tl::expected<int32_t, ErrorCode>> out;
-    out.reserve(keys.size());
-    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
-    for (const auto& key : keys) {
-        MetadataAccessorRO accessor(this, tenant, key);
-        if (!accessor.Exists()) {
-            out.emplace_back(3);
-            continue;
-        }
-        const auto replicas = GetReadableReplicaDescriptors(accessor.Get());
-        const bool ready = std::any_of(replicas.begin(), replicas.end(),
-            [](const auto& r) { return r.is_memory_replica(); });
-        out.emplace_back(ready ? 0 : (accessor.GetState().promotion_task() ? 1 : 2));
-    }
-    return out;
-}
-
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                            const TenantId& tenant_id) {
@@ -5391,6 +5370,10 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
         MetadataAccessorRO accessor(this, tenant_id, keys[i]);
         if (accessor.Exists()) {
             results[i] = ReadReplicaListForAdmin(accessor.Get());
+            if (results[i]) {
+                results[i]->promotion_in_progress =
+                    accessor.GetState().promotion_task() != nullptr;
+            }
         }
     }
     return results;
