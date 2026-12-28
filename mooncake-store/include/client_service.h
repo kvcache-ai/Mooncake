@@ -335,8 +335,7 @@ class Client {
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
         const std::vector<store::GatherReadRange>& ranges, void* destination,
-        size_t capacity, bool direct = false);
-
+        size_t capacity);
     std::optional<store::GatherReadBatchOperation> SubmitGatherReadBatch(
         const std::string& endpoint,
         const std::vector<store::GatherReadTarget>& targets);
@@ -1384,15 +1383,14 @@ class Client {
     std::mutex gather_endpoint_mutex_;
     std::string gather_endpoint_;
     std::mutex gather_clients_mutex_;
-    struct GatherPeer {
-        ~GatherPeer() {
-            {
-                std::lock_guard lock(mutex);
-                stopping = true;
-            }
-            cv.notify_all();
-        }
+    struct GatherReadClientPool
+        : std::enable_shared_from_this<GatherReadClientPool> {
+        std::shared_ptr<store::GatherReadClient> Reserve(
+            const std::string& owner, std::shared_ptr<TransferEngine> engine,
+            MasterClient& master);
         std::mutex mutex;
+        uint64_t generation = 0;
+        bool refreshing = false;
         std::condition_variable cv;
         std::string endpoint;
         std::chrono::steady_clock::time_point refresh_at{};
@@ -1402,7 +1400,7 @@ class Client {
         bool prewarming = false;
         bool stopping = false;
     };
-    std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
+    std::unordered_map<std::string, std::shared_ptr<GatherReadClientPool>>
         gather_clients_;
     MasterClient master_client_;
     ColdWriteHandler cold_write_handler_;

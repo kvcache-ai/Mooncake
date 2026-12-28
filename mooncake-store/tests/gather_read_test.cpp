@@ -668,6 +668,61 @@ class ControlledOperationState : public mooncake::OperationState {
 };
 }  // namespace
 
+TEST_F(GatherReadTest, BatchRejectionFallsBackToTcpRead) {
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "0");
+    ScopedGatherEnv transport("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
+    ScopedGatherEnv memcpy_disabled("MC_STORE_MEMCPY", "0");
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(*reader, backend, reader->getLocalIpAndPort());
+    int attempts = 0;
+    submitter.setWriteReadBatchSubmitter(
+        [&](const auto&, const auto&, const auto& fallback) {
+            ++attempts;
+            auto rejected = client->submitGatherReadBatch({}, destination);
+            return MakeWriteReadBatchFuture(std::move(rejected), fallback);
+        });
+    Replica::Descriptor replica{};
+    replica.status = ReplicaStatus::COMPLETE;
+    auto& handle = replica.get_memory_descriptor().buffer_descriptor;
+    handle.buffer_address_ = reinterpret_cast<uint64_t>(source.get());
+    handle.size_ = 128;
+    handle.protocol_ = "tcp";
+    handle.transport_endpoint_ = owner->getLocalIpAndPort();
+    std::vector<std::vector<Slice>> slices{{{destination.get(), 128}}};
+    auto future =
+        submitter.submit_batch({replica}, slices, TransferRequest::READ);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->get(), ErrorCode::OK);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(std::memcmp(destination.get(), source.get(), 128), 0);
+}
+
+TEST_F(GatherReadTest, StagedReadPublishesOnceToBorrowedMemory) {
+    ScopedGatherEnv protocol_override("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
+    std::vector<char> output(128, 0);
+    const auto address = reinterpret_cast<uint64_t>(output.data());
+    ASSERT_TRUE(client->tryReserve());
+    auto operation = client->submitReservedStagedBatch(
+        {{address, 64, addresses({{32, 64}}), 1},
+         {address + 64, 64, addresses({{0, 64}}), 1}});
+    auto result = operation.wait();
+    ASSERT_TRUE(result.ok()) << result.error;
+    EXPECT_EQ(
+        std::memcmp(output.data(), static_cast<char*>(source.get()) + 32, 64),
+        0);
+    EXPECT_EQ(std::memcmp(output.data() + 64, source.get(), 64), 0);
+    output[0] = 42;
+    EXPECT_TRUE(operation.wait().ok());
+    EXPECT_EQ(output[0], 42);
+    ASSERT_TRUE(client->tryReserve());
+    auto rejected = client->submitReservedStagedBatch(
+        {{address, 64, addresses({{0, 65}}), 1}});
+    EXPECT_TRUE(rejected.wait().rejected());
+    EXPECT_EQ(output[0], 42);
+    EXPECT_TRUE(client->available());
+}
+
 TEST_F(GatherReadTest, SharedFallbackRunsOnlyOnce) {
     auto operation = client->submitGatherRead(
         addresses({{0, 64}}), destination.get(), 1, destination);
@@ -856,6 +911,38 @@ TEST(GatherReadPlannerTest, RespectsDestinationOrdering) {
     ASSERT_EQ(plans.size(), 1);
     EXPECT_EQ(plans[0].ranges.front().offset,
               t.remote_base_offset + t.remote_offsets.back());
+}
+
+TEST(StoreGatherPoolTest, ConcurrentStrictReadsShareOneTcpSession) {
+    ScopedGatherEnv transport("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherEnv memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedGatherEnv clients("MC_STORE_OWNER_PUSH_CLIENTS", "1");
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto owner = RealClient::create(), reader = RealClient::create();
+    ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
+                                "tcp", "", master.master_address()),
+              0);
+    ASSERT_EQ(reader->setup_real("127.0.0.2:0", P2PHANDSHAKE, 0, 8 << 20, "tcp",
+                                 "", master.master_address()),
+              0);
+    std::vector<char> value(4096, 'p');
+    ASSERT_EQ(owner->put("pool-key", value), 0);
+    std::vector<char> outputs(4 * value.size());
+    ASSERT_EQ(reader->register_buffer(outputs.data(), outputs.size()), 0);
+    std::vector<std::thread> workers;
+    for (size_t i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            char* output = outputs.data() + i * value.size();
+            EXPECT_EQ(reader->get_into("pool-key", output, value.size()),
+                      static_cast<int64_t>(value.size()));
+            EXPECT_EQ(std::memcmp(output, value.data(), value.size()), 0);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    EXPECT_EQ(reader->unregister_buffer(outputs.data()), 0);
 }
 
 class StoreGatherReadTest : public ::testing::TestWithParam<std::string> {};

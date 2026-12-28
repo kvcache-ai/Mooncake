@@ -13,6 +13,8 @@
 #include "types.h"
 
 namespace mooncake::store {
+inline constexpr size_t kOwnerPushTargetsPerRpc = 1024;
+
 struct GatherReadRange {
     uint64_t offset;  // Absolute address in a mounted CPU Store segment.
     uint64_t length;
@@ -61,10 +63,8 @@ inline bool ForceReadViaWriteNoFallback() {
     return ForceReadViaWrite() && ForceReadViaWriteStrict();
 }
 
-// Upper bound on one owner-push execution wait (queueing + DMA). On expiry the
-// request fails with Unknown instead of blocking the caller indefinitely and
-// instead of falling back to a reader-issued READ while owner writes may still
-// land. Override with MC_STORE_OWNER_PUSH_EXEC_MS.
+// Data RPC timeout (MC_STORE_OWNER_PUSH_EXEC_MS). Recovery fences the
+// session before exposing a terminal result.
 std::chrono::milliseconds OwnerPushExecTimeout();
 
 // Clears the process-wide cached gather-read environment. Production resolves
@@ -178,8 +178,10 @@ class GatherReadService {
     friend class GatherReadClient;
 };
 
+class GatherReadBatchOperation;
 class GatherReadOperation {
    public:
+    explicit GatherReadOperation(GatherReadBatchOperation single_target);
     GatherReadResult wait() const;
     // Pending means no cancellation: the destination must remain live.
     GatherReadResult waitFor(std::chrono::milliseconds timeout) const;
@@ -251,6 +253,10 @@ class GatherReadClient {
     GatherReadBatchOperation submitReservedGatherReadBatch(
         const std::vector<GatherReadTarget>& targets,
         std::shared_ptr<void> destination_lifetime);
+    // Store callers borrow arbitrary output buffers. Only expose registered
+    // staging memory to the peer and copy drained data on the waiting thread.
+    GatherReadBatchOperation submitReservedStagedBatch(
+        const std::vector<GatherReadTarget>& targets);
     void release();
 
     // Called after an in-flight operation releases the connection (success,
@@ -259,6 +265,9 @@ class GatherReadClient {
     void setOnRelease(std::function<void()> on_release);
 
    private:
+    GatherReadBatchOperation submitBatch(
+        const std::vector<GatherReadTarget>& targets,
+        std::shared_ptr<void> lifetime, bool staged);
     class Impl;
     std::shared_ptr<Impl> impl_;
 };

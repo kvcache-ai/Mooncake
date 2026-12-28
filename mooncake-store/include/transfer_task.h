@@ -107,6 +107,12 @@ class OperationState {
      */
     virtual bool is_completed() = 0;
 
+    // Inspect an immediate rejection without polling or triggering fallback.
+    bool has_error() const {
+        std::lock_guard lock(mutex_);
+        return result_ && *result_ != ErrorCode::OK;
+    }
+
     /**
      * @brief Get the operation result. Make sure to call is_completed() first.
      */
@@ -362,6 +368,7 @@ class TransferFuture {
      * wait on it independently.
      */
     TransferFuture share() const { return TransferFuture(state_); }
+    bool hasError() const { return state_->has_error(); }
 
    private:
     std::shared_ptr<OperationState> state_;
@@ -672,12 +679,7 @@ class TransferSubmitter {
         uint64_t source_offset = 0;
         uint64_t length = 0;
         void* destination = nullptr;
-        size_t capacity = 0;
-        bool direct = true;
     };
-    using WriteReadSubmitter = std::function<std::optional<TransferFuture>(
-        const std::string& endpoint, uint64_t source_offset, uint64_t length,
-        void* destination, size_t capacity, const WriteReadFallback& fallback)>;
     using WriteReadBatchSubmitter = std::function<std::optional<TransferFuture>(
         const std::string& endpoint,
         const std::vector<WriteReadBatchTarget>& targets,
@@ -685,9 +687,6 @@ class TransferSubmitter {
 
     // Experimental Store-wide GET-via-WRITE hook. A nullopt result means the
     // caller should use the ordinary READ path.
-    void setWriteReadSubmitter(WriteReadSubmitter submitter) {
-        write_read_submitter_ = std::move(submitter);
-    }
     void setWriteReadBatchSubmitter(WriteReadBatchSubmitter submitter) {
         write_read_batch_submitter_ = std::move(submitter);
     }
@@ -774,7 +773,6 @@ class TransferSubmitter {
     bool memcpy_enabled_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
-    WriteReadSubmitter write_read_submitter_;
     WriteReadBatchSubmitter write_read_batch_submitter_;
 
     /**
@@ -831,7 +829,6 @@ class TransferSubmitter {
 
     // Convert an eligible memory READ into an owner-initiated RDMA WRITE.
     std::optional<TransferFuture> trySubmitWriteRead(
-        const Replica::Descriptor& replica,
         const AllocatedBuffer::Descriptor& handle,
         const std::vector<Slice>& slices, uint64_t src_offset,
         TransferIntent intent);

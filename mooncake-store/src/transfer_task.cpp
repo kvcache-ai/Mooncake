@@ -1176,7 +1176,7 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         }
 
         if (op_code == TransferRequest::READ) {
-            future = trySubmitWriteRead(replica, handle, slices, 0, intent);
+            future = trySubmitWriteRead(handle, slices, 0, intent);
             if (!future)
                 future = submitMemoryReadOperation(handle, slices, 0, intent);
         } else {
@@ -1205,12 +1205,46 @@ std::optional<TransferFuture> TransferSubmitter::submit(
     }
 
     // Update metrics on successful submission
-    if (future.has_value()) {
+    if (future &&
+        (!store::ForceReadViaWriteNoFallback() || !future->hasError())) {
         updateTransferMetrics(slices, op_code);
     }
 
     return future;
 }
+
+namespace {
+// Always drain every chunk, including those following a failed submission.
+class WriteReadChunks final : public OperationState {
+   public:
+    explicit WriteReadChunks(std::vector<TransferFuture> chunks)
+        : chunks_(std::move(chunks)) {}
+
+    bool is_completed() override {
+        for (auto& chunk : chunks_)
+            if (!chunk.isReady()) return false;
+        wait_for_completion();
+        return true;
+    }
+
+    void wait_for_completion() override {
+        auto status = ErrorCode::OK;
+        for (auto& chunk : chunks_) {
+            auto code = chunk.get();
+            if (code != ErrorCode::OK) status = code;
+        }
+        std::lock_guard lock(mutex_);
+        result_ = status;
+    }
+
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::TRANSFER_ENGINE;
+    }
+
+   private:
+    std::vector<TransferFuture> chunks_;
+};
+}  // namespace
 
 std::optional<TransferFuture> TransferSubmitter::submit_batch(
     const std::vector<Replica::Descriptor>& replicas,
@@ -1240,10 +1274,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
 
     std::vector<TransferRequest> requests;
     std::vector<MemcpyOperation> memcpy_operations;
-    if (use_local_memcpy)
-        memcpy_operations.reserve(operation_count);
-    else
-        requests.reserve(operation_count);
+    if (use_local_memcpy) memcpy_operations.reserve(operation_count);
 
     if (op_code == TransferRequest::READ && !use_local_memcpy &&
         store::ForceReadViaWriteNoFallback() && !write_read_batch_submitter_)
@@ -1252,11 +1283,17 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
     if (op_code == TransferRequest::READ && !use_local_memcpy &&
         write_read_batch_submitter_ && !replicas.empty()) {
         std::vector<WriteReadBatchTarget> write_targets;
+        write_targets.reserve(operation_count);
         std::string endpoint;
         bool same_endpoint = true;
         for (size_t i = 0; i < replicas.size(); ++i) {
             const auto& handle =
                 replicas[i].get_memory_descriptor().buffer_descriptor;
+            if (!store::IsOwnerPushProtocol(handle.protocol_) ||
+                handle.transport_endpoint_.empty()) {
+                same_endpoint = false;
+                break;
+            }
             if (i == 0)
                 endpoint = handle.transport_endpoint_;
             else if (endpoint != handle.transport_endpoint_) {
@@ -1267,33 +1304,72 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
             for (const auto& slice : all_slices[i]) {
                 if (offset > UINT64_MAX - slice.size ||
                     handle.buffer_address_ >
-                        UINT64_MAX - (offset + slice.size)) {
-                    same_endpoint = false;
-                    break;
-                }
-                if (slice.ptr && slice.size)
+                        UINT64_MAX - (offset + slice.size) ||
+                    (!slice.ptr && slice.size))
+                    return std::nullopt;
+                if (slice.size)
                     write_targets.push_back({handle.buffer_address_ + offset,
-                                             slice.size, slice.ptr, slice.size,
-                                             true});
+                                             slice.size, slice.ptr});
                 offset += slice.size;
             }
-            if (!same_endpoint) break;
         }
         if (same_endpoint && !write_targets.empty()) {
-            auto future =
-                write_read_batch_submitter_(endpoint, write_targets, {});
-            if (future) {
-                for (auto& slices : all_slices)
-                    updateTransferMetrics(slices, op_code);
-                return future;
+            const bool strict = store::ForceReadViaWriteNoFallback();
+            std::vector<TransferFuture> chunks;
+            for (size_t i = 0; i < write_targets.size();
+                 i += store::kOwnerPushTargetsPerRpc) {
+                const auto end = std::min(write_targets.size(),
+                                          i + store::kOwnerPushTargetsPerRpc);
+                std::vector<WriteReadBatchTarget> part(
+                    write_targets.begin() + i, write_targets.begin() + end);
+                WriteReadFallback fallback;
+                if (!strict) {
+                    // A rejection applies only to this chunk. Never replay a
+                    // sibling that may already have written its destination.
+                    fallback = [this, endpoint, part,
+                                intent]() -> std::optional<TransferFuture> {
+                        auto segment = engine_.openSegment(endpoint);
+                        if (segment ==
+                            static_cast<uint64_t>(ERR_INVALID_ARGUMENT))
+                            return std::nullopt;
+                        std::vector<TransferRequest> reads;
+                        reads.reserve(part.size());
+                        for (const auto& target : part) {
+                            TransferRequest read{};
+                            read.opcode = TransferRequest::READ;
+                            read.source =
+                                static_cast<char*>(target.destination);
+                            read.target_id = segment;
+                            read.target_offset = target.source_offset;
+                            read.length = target.length;
+                            reads.push_back(read);
+                        }
+                        return submitTransfer(reads, intent);
+                    };
+                }
+                auto future =
+                    write_read_batch_submitter_(endpoint, part, fallback);
+                if (!future && fallback) future = fallback();
+                if (!future)
+                    future =
+                        store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+                chunks.push_back(std::move(*future));
             }
-            if (store::ForceReadViaWriteNoFallback())
-                return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
+            if (!strict || std::none_of(chunks.begin(), chunks.end(),
+                                        [](const auto& chunk) {
+                                            return chunk.hasError();
+                                        }))
+                for (const auto& slices : all_slices)
+                    updateTransferMetrics(slices, op_code);
+            if (chunks.size() == 1) return std::move(chunks.front());
+            return TransferFuture(
+                std::make_shared<WriteReadChunks>(std::move(chunks)));
         } else if (store::ForceReadViaWriteNoFallback()) {
             return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
         }
     }
 
+    if (!use_local_memcpy) requests.reserve(operation_count);
     for (size_t i = 0; i < replicas.size(); ++i) {
         auto& slices = all_slices[i];
         const auto& handle =
@@ -1726,9 +1802,6 @@ TransferSubmitter::submit_batch_get_offload_object(
     const std::vector<std::string>& keys, const std::vector<uint64_t>& pointers,
     const std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
     OffloadBufferAccess buffer_access, TransferIntent intent) {
-    if (store::ForceReadViaWriteNoFallback()) {
-        return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
-    }
     if (keys.size() != pointers.size()) {
         LOG(ERROR) << "Mismatched offload transfer argument counts";
         return std::nullopt;
@@ -1750,6 +1823,8 @@ TransferSubmitter::submit_batch_get_offload_object(
     constexpr uint64_t kMaxAddress = std::numeric_limits<uint64_t>::max();
     SegmentHandle seg = 0;
     if (!use_local_memcpy) {
+        if (store::ForceReadViaWriteNoFallback())
+            return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
         // Open once: all keys share the same transfer endpoint.
 #ifdef USE_TENT
         if (tent_engine_) {
@@ -1982,10 +2057,10 @@ std::optional<TransferFuture> TransferSubmitter::submitTransferEngineOperation(
 }
 
 std::optional<TransferFuture> TransferSubmitter::trySubmitWriteRead(
-    const Replica::Descriptor& /*replica*/,
     const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     uint64_t src_offset, TransferIntent intent) {
     const bool no_fallback = store::ForceReadViaWriteNoFallback();
+    if (!write_read_batch_submitter_ && !no_fallback) return std::nullopt;
     const auto unavailable = [&]() -> std::optional<TransferFuture> {
         return no_fallback
                    ? store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL)
@@ -1993,9 +2068,10 @@ std::optional<TransferFuture> TransferSubmitter::trySubmitWriteRead(
     };
     // Same-process replicas use memcpy; that is not a NIC read and needs no
     // owner-push conversion.
-    if (slices.empty() || canUseLocalMemcpy(handle.transport_endpoint_))
-        return std::nullopt;
-    if (!write_read_submitter_ || !store::IsOwnerPushProtocol(handle.protocol_))
+    if (canUseLocalMemcpy(handle.transport_endpoint_)) return std::nullopt;
+    if (slices.empty()) return unavailable();
+    if (!write_read_batch_submitter_ ||
+        !store::IsOwnerPushProtocol(handle.protocol_))
         return unavailable();
 
     // owner-push WRITE needs one contiguous destination run. Other layouts
@@ -2007,17 +2083,26 @@ std::optional<TransferFuture> TransferSubmitter::trySubmitWriteRead(
             static_cast<char*>(slices[i - 1].ptr) + slices[i - 1].size !=
                 static_cast<char*>(slices[i].ptr))
             return unavailable();
+        if (slices[i].size > UINT64_MAX - total) return unavailable();
         total += slices[i].size;
     }
     if (src_offset > handle.size_ || total > handle.size_ - src_offset)
         return unavailable();
 
-    auto fallback = [this, handle, slices, src_offset, intent]() {
-        return submitMemoryReadOperation(handle, slices, src_offset, intent);
-    };
-    return write_read_submitter_(
-        handle.transport_endpoint_, handle.buffer_address_ + src_offset, total,
-        slices.front().ptr, static_cast<size_t>(total), fallback);
+    if (handle.buffer_address_ > UINT64_MAX - src_offset - total)
+        return unavailable();
+    WriteReadFallback fallback;
+    if (!no_fallback)
+        fallback = [this, handle, slices, src_offset, intent]() {
+            return submitMemoryReadOperation(handle, slices, src_offset,
+                                             intent);
+        };
+    auto future = write_read_batch_submitter_(
+        handle.transport_endpoint_,
+        {{handle.buffer_address_ + src_offset, total, slices.front().ptr}},
+        fallback);
+    if (!future) return unavailable();
+    return future;
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemoryReadOperation(
@@ -2068,7 +2153,10 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
         auto& handle = mem_desc.buffer_descriptor;
 
         size_t slices_size = 0;
-        for (const auto& s : slices) slices_size += s.size;
+        for (const auto& s : slices) {
+            if (s.size > SIZE_MAX - slices_size) return std::nullopt;
+            slices_size += s.size;
+        }
         if (src_offset > std::numeric_limits<uint64_t>::max() - slices_size ||
             src_offset + slices_size > handle.size_) {
             LOG(ERROR) << "Range read overflow: src_offset=" << src_offset
@@ -2077,8 +2165,7 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
             return std::nullopt;
         }
 
-        future =
-            trySubmitWriteRead(replica, handle, slices, src_offset, intent);
+        future = trySubmitWriteRead(handle, slices, src_offset, intent);
         if (!future)
             future =
                 submitMemoryReadOperation(handle, slices, src_offset, intent);
@@ -2091,7 +2178,8 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeRead(
         return std::nullopt;
     }
 
-    if (future.has_value()) {
+    if (future &&
+        (!store::ForceReadViaWriteNoFallback() || !future->hasError())) {
         updateTransferMetrics(slices, TransferRequest::READ);
     }
 
@@ -2332,6 +2420,7 @@ bool TransferSubmitter::validateTransferParams(
     const std::vector<Slice>& slices) const {
     uint64_t all_slice_len = 0;
     for (auto slice : slices) {
+        if (slice.size > UINT64_MAX - all_slice_len) return false;
         all_slice_len += slice.size;
     }
     if (handle.size_ != all_slice_len) {

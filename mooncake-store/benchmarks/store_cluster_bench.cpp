@@ -15,22 +15,24 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "client_service.h"
 #include "replica.h"
-#include "test_server_helpers.h"
 
 DEFINE_string(master, "127.0.0.1:50051", "master address");
 DEFINE_string(role, "server", "server | bench");
 DEFINE_string(name, "", "unique client name, e.g. server0:17901");
-DEFINE_string(device, "mlx5_bond_0", "RDMA device");
+DEFINE_string(device, "", "RDMA device");
 DEFINE_uint64(segment_gb, 8, "mounted segment size, GiB");
 DEFINE_string(target, "", "server name that owns the key");
 DEFINE_int32(rounds, 3, "timed Get repetitions per size");
@@ -53,10 +55,23 @@ void* MapSegment(size_t size) {
     return p;
 }
 
+uint64_t Mix(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Position dependent pseudo-random payload: any duplicated, shifted or
+// truncated write shows up as a mismatch even if the shift is large.
 void Fill(void* base, size_t size, uint64_t seed) {
     auto* p = static_cast<uint8_t*>(base);
-    for (size_t i = 0; i < size; ++i)
-        p[i] = static_cast<uint8_t>(seed + i * 131);
+    size_t i = 0;
+    for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
+        const uint64_t word = Mix(seed + i);
+        std::memcpy(p + i, &word, sizeof(word));
+    }
+    for (; i < size; ++i) p[i] = static_cast<uint8_t>(Mix(seed + i));
 }
 
 std::vector<size_t> ParseSizes() {
@@ -114,6 +129,8 @@ int main(int argc, char** argv) {
     CHECK(client.has_value()) << "Client::Create failed";
     auto store = *client;
 
+    CHECK(FLAGS_segment_gb > 0 && FLAGS_segment_gb <= (SIZE_MAX >> 30));
+    CHECK(FLAGS_rounds > 0);
     const size_t segment = FLAGS_segment_gb * (1ULL << 30);
     void* buf = MapSegment(segment);
     auto mounted = store->MountSegment(buf, segment, "rdma");
@@ -129,7 +146,10 @@ int main(int argc, char** argv) {
 
     CHECK(!FLAGS_target.empty()) << "--target is required for bench";
     std::vector<size_t> sizes = ParseSizes();
-    const size_t max_size = sizes.back();
+    const size_t max_size = *std::max_element(sizes.begin(), sizes.end());
+    CHECK_LE(max_size, segment);
+    CHECK_GT(*std::min_element(sizes.begin(), sizes.end()), 0);
+    std::vector<std::vector<uint8_t>> expected;
     void* src = MapSegment(max_size);
     auto registered = store->RegisterLocalMemory(src, max_size, "rdma");
     CHECK(registered.has_value())
@@ -145,12 +165,18 @@ int main(int argc, char** argv) {
         const std::string key =
             "cluster_" + FLAGS_name + "_" + std::to_string(size);
         keys.push_back(key);
-        Fill(src, size, size);
+        Fill(src, size, Mix(size) ^ std::hash<std::string>{}(key));
+        if (FLAGS_verify) {
+            auto* bytes = static_cast<uint8_t*>(src);
+            expected.emplace_back(bytes, bytes + size);
+        }
         std::vector<Slice> put_slices{{src, size}};
         auto put = store->Put(key, put_slices, config);
-        if (!put.has_value())
+        if (!put.has_value()) {
             printf("RESULT %zu PUT_FAILED %s\n", size,
                    Label(put.error()).c_str());
+            return 1;
+        }
         fflush(stdout);
     }
 
@@ -174,14 +200,16 @@ int main(int argc, char** argv) {
                 const double us =
                     std::chrono::duration<double, std::micro>(end - begin)
                         .count();
-                if (FLAGS_verify && std::memcmp(src, buf, size) != 0) {
+                if (FLAGS_verify &&
+                    std::memcmp(expected[i].data(), buf, size) != 0) {
                     printf("RESULT %zu DATA_MISMATCH\n", size);
                     failed = true;
                     break;
                 }
                 if (best == 0 || us < best) best = us;
             }
-            if (!failed && best > 0)
+            if (failed) return 1;
+            if (best > 0)
                 printf("RESULT %zu %.3f %.1f OK\n", size, size / (best * 1e3),
                        best);
             fflush(stdout);
@@ -214,7 +242,8 @@ int main(int argc, char** argv) {
             if (s.err <= 5)
                 printf("RESULT %zu GET_FAILED %s\n", size,
                        Label(got.error()).c_str());
-        } else if (FLAGS_verify && std::memcmp(src, buf, size) != 0) {
+        } else if (FLAGS_verify &&
+                   std::memcmp(expected[i].data(), buf, size) != 0) {
             ++s.err;
             ++total_err;
             if (s.err <= 5) printf("RESULT %zu DATA_MISMATCH\n", size);
@@ -252,11 +281,12 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < sizes.size(); ++i)
         PrintSizeStats(sizes[i], stats[i]);
     printf(
-        "SUMMARY name=%s seconds=%.1f ok=%llu err=%llu bytes=%.0f gbs=%.3f\n",
+        "SUMMARY name=%s seconds=%.1f ok=%llu err=%llu bytes=%.0f "
+        "wall_gbs=%.3f\n",
         FLAGS_name.c_str(), elapsed, static_cast<unsigned long long>(total_ok),
         static_cast<unsigned long long>(total_err), bytes,
         bytes / (elapsed * 1e9));
     fflush(stdout);
     printf("BENCH_DONE %s\n", FLAGS_name.c_str());
-    return 0;
+    return total_err || !total_ok ? 1 : 0;
 }

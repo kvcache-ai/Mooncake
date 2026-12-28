@@ -25,9 +25,9 @@
 #include "gather_read.h"
 #include "master_config.h"
 #include "replica.h"
-#include "test_server_helpers.h"
+#include "embedded_master.h"
 
-DEFINE_string(device, "mlx5_bond_0", "RDMA device used by both clients");
+DEFINE_string(device, "", "RDMA device used by both clients");
 DEFINE_uint64(segment_gb, 8, "mounted segment size per client, GiB");
 DEFINE_string(master, "", "external master address; empty starts in-process");
 DEFINE_int32(repeat, 3, "verified iterations per buffer size");
@@ -36,8 +36,7 @@ DEFINE_int64(dest_offset, 0,
              "byte offset of the Get destination inside the reader buffer");
 DEFINE_bool(split, false, "submit each Get as two contiguous slices");
 DEFINE_bool(reader_local_only, false,
-            "register the reader buffer without remote access to force the "
-            "owner write to fail and the READ fallback to run");
+            "register the final reader output without remote access");
 DEFINE_string(size_list, "",
               "comma separated buffer sizes; default is 1 KiB to 1 GiB powers "
               "of two");
@@ -132,13 +131,15 @@ int main(int argc, char** argv) {
     google::InitGoogleLogging(argv[0]);
     FLAGS_logtostderr = true;
 
+    CHECK(FLAGS_segment_gb > 0 && FLAGS_segment_gb <= (SIZE_MAX >> 30));
+    CHECK(FLAGS_repeat > 0);
     const size_t segment = FLAGS_segment_gb * (1ULL << 30);
     CHECK(FLAGS_dest_offset >= 0);
     CHECK(static_cast<size_t>(FLAGS_dest_offset) < segment);
     const size_t destination_room =
         segment - static_cast<size_t>(FLAGS_dest_offset);
 
-    mooncake::testing::InProcMaster master;
+    mooncake::EmbeddedMaster master;
     std::string master_address = FLAGS_master;
     if (master_address.empty()) {
         CHECK(master.Start(InProcMasterConfigBuilder().build()))
@@ -146,16 +147,19 @@ int main(int argc, char** argv) {
         master_address = master.master_address();
     }
 
-    auto owner = MakeClient("localhost:17901", master_address);
-    auto reader = MakeClient("localhost:17902", master_address);
+    auto owner = MakeClient("127.0.0.1:0", master_address);
+    auto reader = MakeClient("127.0.0.2:0", master_address);
 
     void* owner_buf = MapSegment(segment);
     void* reader_buf = MapSegment(segment);
     // Keep the Put source outside the mounted segments: a replica allocated
     // next to the source inside one segment would make the local memcpy
     // overlap and corrupt the payload.
-    void* src_buf = MapSegment(1ULL << 30);
-    auto registered = owner->RegisterLocalMemory(src_buf, 1ULL << 30, "rdma");
+    const auto sizes = ParseSizes();
+    const size_t largest = *std::max_element(sizes.begin(), sizes.end());
+    CHECK_LE(largest, destination_room);
+    void* src_buf = MapSegment(largest);
+    auto registered = owner->RegisterLocalMemory(src_buf, largest, "rdma");
     CHECK(registered.has_value())
         << "failed to register the Put source: " << Label(registered.error());
     auto mounted = owner->MountSegment(owner_buf, segment, "rdma");
@@ -163,9 +167,6 @@ int main(int argc, char** argv) {
         << "owner mount failed: " << Label(mounted.error());
     bool reader_mounted = false;
     if (FLAGS_reader_local_only) {
-        // Remote-inaccessible buffer: the owner cannot build a WRITE and the
-        // non-strict client falls back to a reader-issued READ. Data integrity
-        // must still hold for every size.
         auto local = reader->RegisterLocalMemory(reader_buf, segment, "rdma",
                                                  /*remote_accessible=*/false);
         CHECK(local.has_value())
@@ -192,16 +193,11 @@ int main(int argc, char** argv) {
 
     ReplicateConfig config;
     config.replica_num = 1;
-    config.preferred_segments = {"localhost:17901"};
+    config.preferred_segments = {owner->GetSegmentEndpoint()};
 
     unsigned failures = 0;
     auto* destination = static_cast<char*>(reader_buf) + FLAGS_dest_offset;
-    for (size_t size : ParseSizes()) {
-        if (size > destination_room) {
-            printf("%12zu %14s %14s %8s\n", size, "SKIP_OVERSIZE", "-", "-");
-            ++failures;
-            continue;
-        }
+    for (size_t size : sizes) {
         const std::string key = "owner_push_bench_" + std::to_string(size);
         Fill(src_buf, size, size);
         std::vector<Slice> put_slices{{src_buf, size}};

@@ -7,6 +7,7 @@
 #include <glog/logging.h>
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -19,9 +20,9 @@
 #include "master_config.h"
 #include "real_client.h"
 #include "replica.h"
-#include "test_server_helpers.h"
+#include "embedded_master.h"
 
-DEFINE_string(device, "mlx5_2", "RDMA device used by both clients");
+DEFINE_string(device, "", "RDMA device used by both clients");
 DEFINE_uint64(segment_gb, 2, "mounted segment size per client, GiB");
 DEFINE_int32(keys, 32, "number of keys read by one get_into_ranges call");
 DEFINE_int64(size, 65536, "bytes per key");
@@ -78,19 +79,23 @@ int main(int argc, char** argv) {
     google::InitGoogleLogging(argv[0]);
     FLAGS_logtostderr = true;
 
+    CHECK(FLAGS_segment_gb > 0 && FLAGS_segment_gb <= (SIZE_MAX >> 30));
+    CHECK(FLAGS_repeat > 0);
     const size_t segment = FLAGS_segment_gb * (1ULL << 30);
+    CHECK_GT(FLAGS_size, 0);
     const size_t size = static_cast<size_t>(FLAGS_size);
     const int keys = FLAGS_keys;
     CHECK(keys > 0 && size > 0);
+    CHECK_LE(size, (SIZE_MAX - 4096) / keys);
     const size_t payload = size * keys;
     CHECK(payload <= segment) << "payload does not fit the segment";
 
-    mooncake::testing::InProcMaster master;
+    mooncake::EmbeddedMaster master;
     CHECK(master.Start(InProcMasterConfigBuilder().build()))
         << "in-process master failed to start";
     const std::string master_address = master.master_address();
 
-    auto owner = Client::Create("localhost:17901", P2PHANDSHAKE, "rdma",
+    auto owner = Client::Create("127.0.0.1:0", P2PHANDSHAKE, "rdma",
                                 FLAGS_device, master_address);
     CHECK(owner.has_value()) << "failed to create owner client";
     void* owner_buf = MapMemory(segment);
@@ -104,7 +109,7 @@ int main(int argc, char** argv) {
     CHECK(registered.has_value()) << "failed to register the Put source";
     ReplicateConfig config;
     config.replica_num = 1;
-    config.preferred_segments = {"localhost:17901"};
+    config.preferred_segments = {(*owner)->GetSegmentEndpoint()};
     std::vector<std::string> object_keys;
     object_keys.reserve(keys);
     for (int i = 0; i < keys; ++i) {
@@ -120,7 +125,7 @@ int main(int argc, char** argv) {
 
     auto reader = RealClient::create();
     CHECK(reader) << "failed to create reader";
-    CHECK(reader->setup_real("localhost:17902", P2PHANDSHAKE, segment,
+    CHECK(reader->setup_real("127.0.0.2:0", P2PHANDSHAKE, segment,
                              /*local_buffer_size=*/64ULL << 20, "rdma",
                              FLAGS_device, master_address, nullptr, "") == 0)
         << "reader setup failed";
@@ -130,7 +135,7 @@ int main(int argc, char** argv) {
 
     printf("# keys=%d size=%ld repeat=%d\n", keys, static_cast<long>(size),
            FLAGS_repeat);
-    printf("%12s %10s %14s %8s\n", "keys", "rpc_model", "best_us", "verify");
+    printf("%12s %14s %8s\n", "keys", "best_us", "verify");
 
     unsigned failures = 0;
     double best_us = 0;
@@ -160,7 +165,6 @@ int main(int argc, char** argv) {
         auto end = std::chrono::steady_clock::now();
         const double us =
             std::chrono::duration<double, std::micro>(end - begin).count();
-        if (best_us == 0 || us < best_us) best_us = us;
 
         bool ok = results.size() == 1 &&
                   results[0].size() == static_cast<size_t>(keys);
@@ -189,12 +193,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (!ok) ++failures;
+        if (!ok)
+            ++failures;
+        else if (best_us == 0 || us < best_us)
+            best_us = us;
     }
 
     const double gbps = best_us > 0 ? (payload / (best_us * 1e3)) : 0;
-    printf("%12d %10s %14.1f %8s\n", keys, "batch", best_us,
-           failures ? "FAIL" : "OK");
+    printf("%12d %14.1f %8s\n", keys, best_us, failures ? "FAIL" : "OK");
     printf("# gbps=%.3f failures=%u\n", gbps, failures);
     reader->unregister_buffer(dst);
     (*owner)->UnmountSegment(owner_buf, segment);

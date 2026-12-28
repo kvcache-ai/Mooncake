@@ -6399,7 +6399,8 @@ RealClient::get_into_ranges_internal(
                 }
                 // Split large owner groups so one RPC never carries an
                 // unbounded target list; each part keeps request order.
-                constexpr size_t kTargetsPerRpc = 1024;
+                constexpr size_t kTargetsPerRpc =
+                    store::kOwnerPushTargetsPerRpc;
                 for (auto &chunk : chunks) {
                     for (size_t begin = 0; begin < chunk.size();
                          begin += kTargetsPerRpc) {
@@ -6456,26 +6457,11 @@ RealClient::get_into_ranges_internal(
                 mark_plan_failed(index, "owner-push batch unavailable");
         }
     }
-    const auto exec_deadline =
-        std::chrono::steady_clock::now() + store::OwnerPushExecTimeout();
     for (auto &batch : gathered) {
         store::GatherReadBatchResult result;
         for (;;) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= exec_deadline) {
-                // Owner writes may still be in flight: report failure without
-                // the caller-visible READ fallback racing the destination.
-                result.completion = store::GatherReadCompletion::Unknown;
-                result.error =
-                    "owner-push batch timed out; destinations retained until "
-                    "the owner is quiescent";
-                break;
-            }
-            auto wait =
-                std::min(std::chrono::duration_cast<std::chrono::milliseconds>(
-                             exec_deadline - now),
-                         std::chrono::milliseconds(100));
-            result = batch.operation.waitFor(wait);
+            // The data RPC owns its timeout. Keep leases live through fencing.
+            result = batch.operation.waitFor(std::chrono::milliseconds(100));
             if (result.completion != store::GatherReadCompletion::Pending)
                 break;
             if (allow_query_refresh) refresh_leases();

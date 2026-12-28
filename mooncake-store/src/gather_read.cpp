@@ -22,6 +22,7 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include "environ.h"
+#include "device/accelerator_registry.h"
 #include "environment_variables.h"
 #include "integer_parser.h"
 #include "rpc_worker_pool.h"
@@ -41,7 +42,8 @@ struct GatherReadRuntimeConfig {
     std::chrono::milliseconds queue_timeout{3000};
 };
 
-std::shared_ptr<const GatherReadRuntimeConfig> config_snapshot;
+std::optional<GatherReadRuntimeConfig> config_snapshot;
+std::atomic<uint64_t> config_generation{1};
 std::mutex config_mutex;
 
 std::chrono::milliseconds ParseOwnerPushTimeout(
@@ -84,20 +86,18 @@ GatherReadRuntimeConfig LoadGatherReadRuntimeConfig() {
     return config;
 }
 
-std::shared_ptr<const GatherReadRuntimeConfig> CurrentConfig() {
-    auto config =
-        std::atomic_load_explicit(&config_snapshot, std::memory_order_acquire);
-    if (config) return config;
-    std::lock_guard lock(config_mutex);
-    config =
-        std::atomic_load_explicit(&config_snapshot, std::memory_order_relaxed);
-    if (!config) {
-        config = std::make_shared<const GatherReadRuntimeConfig>(
-            LoadGatherReadRuntimeConfig());
-        std::atomic_store_explicit(&config_snapshot, config,
-                                   std::memory_order_release);
+const GatherReadRuntimeConfig* CurrentConfig() {
+    // Only tests invalidate the snapshot. Avoid a shared_ptr lock and
+    // reference count update on every key in the default READ path.
+    thread_local uint64_t generation = 0;
+    thread_local GatherReadRuntimeConfig snapshot;
+    if (generation != config_generation.load(std::memory_order_acquire)) {
+        std::lock_guard lock(config_mutex);
+        if (!config_snapshot) config_snapshot = LoadGatherReadRuntimeConfig();
+        snapshot = *config_snapshot;
+        generation = config_generation.load(std::memory_order_relaxed);
     }
-    return config;
+    return &snapshot;
 }
 
 }  // namespace
@@ -116,9 +116,9 @@ bool IsOwnerPushProtocol(const std::string& protocol) {
 bool ForceReadViaWriteStrict() { return CurrentConfig()->strict; }
 
 void ResetGatherReadConfigForTest() {
-    std::atomic_store_explicit(&config_snapshot,
-                               std::shared_ptr<const GatherReadRuntimeConfig>{},
-                               std::memory_order_release);
+    std::lock_guard lock(config_mutex);
+    config_snapshot.reset();
+    config_generation.fetch_add(1, std::memory_order_release);
 }
 
 namespace {
@@ -252,7 +252,7 @@ void QuarantineDestination(std::shared_ptr<void> lifetime) {
     if (!lifetime) return;
     // Intentionally immortal. A quarantined lifetime usually owns a
     // TransferEngine or an MR-unregistering deleter, and a detached fence
-    // thread may still be running while the process tears statics down.
+    // thread may still be running during static destruction.
     // Letting static destruction free them would race that ordering.
     static auto* mutex = new std::mutex();
     static auto* destinations = new std::vector<std::shared_ptr<void>>();
@@ -452,6 +452,9 @@ class GatherReadService::Impl {
                     return true;
             }
             std::unique_lock lock(mutex);
+            if (handle != static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT) &&
+                covers(destination, bytes))
+                return true;
             if (handle == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT)) {
                 handle = self->engine_->openSegment(name);
                 if (handle == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT))
@@ -492,7 +495,7 @@ class GatherReadService::Impl {
             ~Release() { self->releaseWorker(worker); }
         } release{this, worker};
 
-        // Hold sources_mutex_ for the entire transfer so removeSource() waits
+        // Hold sources_mutex_ during DMA so removeSource() waits
         // for the DMA to drain before releasing backing memory. Sources cannot
         // change underneath a validated request.
         std::shared_lock source_lock(sources_mutex_);
@@ -510,6 +513,9 @@ class GatherReadService::Impl {
             local_destination.name = destination_segment;
             destination = &local_destination;
         }
+        // Discovery may block on a remote metadata refresh. Revalidate
+        // mounted sources after reacquiring the lock before starting DMA.
+        source_lock.unlock();
         if (!destination->Ensure(target.destination, bytes))
             return rejected("destination is not remotely registered");
         const auto segment = destination->handle;
@@ -519,6 +525,11 @@ class GatherReadService::Impl {
             !engine_->getTransport(descriptor->protocol))
             return rejected(
                 "gather requires an owner-push destination and transport");
+
+        source_lock.lock();
+        if (auto error =
+                validateTarget(destination_segment, target, bytes, byte_budget))
+            return std::move(*error);
 
         // No allocations after the first write: all slots and request vectors
         // are persistent. Every exit drains all writes before reusing staging.
@@ -935,14 +946,31 @@ struct GatherReadOperation::State {
     std::shared_future<GatherReadResult> future = promise.get_future().share();
     std::shared_ptr<void> lifetime;
     GatherRequest request;
+    std::optional<GatherReadBatchOperation> batch;
 };
+GatherReadOperation::GatherReadOperation(GatherReadBatchOperation single_target)
+    : state_(std::make_shared<State>()) {
+    state_->batch.emplace(std::move(single_target));
+}
 GatherReadOperation::GatherReadOperation(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
 GatherReadResult GatherReadOperation::wait() const {
+    if (state_->batch) {
+        auto result = state_->batch->wait();
+        if (result.targets.size() == 1)
+            return std::move(result.targets.front());
+        return {result.completion, std::move(result.error), result.bytes};
+    }
     return state_->future.get();
 }
 GatherReadResult GatherReadOperation::waitFor(
     std::chrono::milliseconds timeout) const {
+    if (state_->batch) {
+        auto result = state_->batch->waitFor(timeout);
+        if (result.targets.size() == 1)
+            return std::move(result.targets.front());
+        return {result.completion, std::move(result.error), result.bytes};
+    }
     if (state_->future.wait_for(timeout) != std::future_status::ready)
         return {GatherReadCompletion::Pending, "gather read still pending", 0};
     return wait();
@@ -954,11 +982,56 @@ struct GatherReadBatchOperation::State {
         promise.get_future().share();
     std::shared_ptr<void> lifetime;
     GatherBatchRequest request;
+    std::vector<uint64_t> outputs;
+    std::once_flag publish;
+    GatherReadBatchResult published;
 };
 GatherReadBatchOperation::GatherReadBatchOperation(std::shared_ptr<State> state)
     : state_(std::move(state)) {}
 GatherReadBatchResult GatherReadBatchOperation::wait() const {
-    return state_->future.get();
+    auto& state = *state_;
+    if (state.outputs.empty()) return state.future.get();
+    std::call_once(state.publish, [&] {
+        auto& result = state.published;
+        result = state.future.get();
+        if (!result.drained() || result.rejected()) return;
+        if (result.targets.size() != state.outputs.size()) {
+            result = {GatherReadCompletion::FailedDrained,
+                      "missing staged target results"};
+            return;
+        }
+        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (size_t i = 0; i < state.outputs.size(); ++i) {
+            const auto& target = state.request.targets[i];
+            auto& status = result.targets[i];
+            auto copy = [&](uint64_t offset, uint64_t bytes) {
+                return offset <= target.capacity &&
+                       bytes <= target.capacity - offset &&
+                       (!bytes ||
+                        runtime.CopyFromHost(
+                            reinterpret_cast<void*>(state.outputs[i] + offset),
+                            reinterpret_cast<void*>(target.destination +
+                                                    offset),
+                            bytes));
+            };
+            if (status.ok() && status.bytes == target.capacity &&
+                copy(0, status.bytes))
+                continue;
+            result.completion = GatherReadCompletion::FailedDrained;
+            if (status.rejected()) continue;
+            if (status.completion == GatherReadCompletion::FailedDrained &&
+                status.completed_ranges &&
+                std::all_of((*status.completed_ranges).begin(),
+                            (*status.completed_ranges).end(),
+                            [&](const auto& span) {
+                                return copy(span.offset, span.length);
+                            }))
+                continue;
+            status = {GatherReadCompletion::FailedDrained,
+                      "staged destination copy failed", 0};
+        }
+    });
+    return state.published;
 }
 GatherReadBatchResult GatherReadBatchOperation::waitFor(
     std::chrono::milliseconds timeout) const {
@@ -1078,7 +1151,10 @@ class GatherReadClient::Impl {
     }
 
     void release() {
-        if (!busy.exchange(false)) return;
+        if (busy.exchange(false)) notifyPool();
+    }
+
+    void notifyPool() {
         std::function<void()> callback;
         {
             std::lock_guard lock(on_release_mutex_);
@@ -1091,6 +1167,10 @@ class GatherReadClient::Impl {
     std::shared_ptr<TransferEngine> engine;
     std::shared_ptr<coro_rpc::coro_rpc_client> client;
     std::chrono::milliseconds timeout;
+    // Only the reserved caller may replace the cache. Operations retain
+    // their own reference through publication or permanent quarantine.
+    std::shared_ptr<void> staging;
+    size_t staging_capacity = 0;
     std::atomic<bool> busy{false}, poisoned{false};
     std::mutex on_release_mutex_;
     std::function<void()> on_release;
@@ -1113,9 +1193,7 @@ GatherReadClient::~GatherReadClient() {
 bool GatherReadClient::available() const {
     return !impl_->busy.load() && !impl_->poisoned.load();
 }
-bool GatherReadClient::retired() const {
-    return !impl_->busy.load() && impl_->poisoned.load();
-}
+bool GatherReadClient::retired() const { return impl_->poisoned.load(); }
 void GatherReadClient::setOnRelease(std::function<void()> on_release) {
     std::lock_guard lock(impl_->on_release_mutex_);
     impl_->on_release = std::move(on_release);
@@ -1200,6 +1278,9 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
                 impl->poisoned.store(true);
             if (!result.drained()) {
                 impl->poisoned.store(true);
+                // A poisoned slot cannot be reserved again. Let the pool
+                // replace it while recovery retains the session and staging.
+                impl->notifyPool();
                 impl->start_recovery(
                     impl, state->request.session, state->request.sequence,
                     state->lifetime,
@@ -1243,6 +1324,17 @@ GatherReadBatchOperation GatherReadClient::submitGatherReadBatch(
 GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
     const std::vector<GatherReadTarget>& targets,
     std::shared_ptr<void> lifetime) {
+    return submitBatch(targets, std::move(lifetime), false);
+}
+
+GatherReadBatchOperation GatherReadClient::submitReservedStagedBatch(
+    const std::vector<GatherReadTarget>& targets) {
+    return submitBatch(targets, {}, true);
+}
+
+GatherReadBatchOperation GatherReadClient::submitBatch(
+    const std::vector<GatherReadTarget>& targets,
+    std::shared_ptr<void> lifetime, bool staged) {
     auto state = std::make_shared<GatherReadBatchOperation::State>();
     GatherReadBatchOperation operation(state);
     const auto reject_batch = [&](std::string error) {
@@ -1270,9 +1362,33 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
             (target_bytes && !target.destination) ||
             target.destination > UINT64_MAX - target_bytes)
             return reject_batch("invalid gather target or request size");
+        if (staged && target_bytes != target.capacity)
+            return reject_batch("staged target must have exact capacity");
         total_bytes += target_bytes;
     }
 
+    if (staged && total_bytes) {
+        if (impl_->staging.use_count() != 1 ||
+            impl_->staging_capacity < total_bytes) {
+            void* memory = nullptr;
+            if (posix_memalign(&memory, 4096, total_bytes) != 0)
+                return reject_batch("cannot allocate reader staging");
+            auto engine = impl_->engine;
+            if (engine->registerLocalMemory(memory, total_bytes,
+                                            kWildcardLocation, true) != 0) {
+                std::free(memory);
+                return reject_batch("cannot register reader staging");
+            }
+            impl_->staging = std::shared_ptr<void>(memory, [engine](void* p) {
+                if (engine->unregisterLocalMemory(p) == 0)
+                    std::free(p);
+                else
+                    LOG(ERROR) << "Retaining registered reader staging";
+            });
+            impl_->staging_capacity = total_bytes;
+        }
+        lifetime = impl_->staging;
+    }
     if (total_bytes && !lifetime)
         return reject_batch("gather batch requires a destination lifetime");
 
@@ -1287,6 +1403,14 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
     state->request.sequence = ++impl->sequence;
     state->request.destination_segment = local->name;
     state->request.targets = targets;
+    if (staged && total_bytes) {
+        auto address = reinterpret_cast<uint64_t>(state->lifetime.get());
+        for (auto& target : state->request.targets) {
+            state->outputs.push_back(target.destination);
+            target.destination = address;
+            address += target.capacity;
+        }
+    }
 
     impl->client
         ->call_for<&GatherReadService::Impl::read_batch>(impl->timeout,
@@ -1305,6 +1429,9 @@ GatherReadBatchOperation GatherReadClient::submitReservedGatherReadBatch(
                 impl->poisoned.store(true);
             if (!result.drained()) {
                 impl->poisoned.store(true);
+                // A poisoned slot cannot be reserved again. Let the pool
+                // replace it while recovery retains the session and staging.
+                impl->notifyPool();
                 impl->start_recovery(
                     impl, state->request.session, state->request.sequence,
                     state->lifetime,
@@ -1379,10 +1506,7 @@ class WriteReadOperationState : public mooncake::OperationState {
             fallback = fallback_future_;
         }
         if (!fallback) {
-            auto result = operation_.waitFor(OwnerPushExecTimeout());
-            if (result.completion == GatherReadCompletion::Pending)
-                result = MakeOwnerPushTimeoutResult();
-            StartFallback(result);
+            StartFallback(operation_.wait());
             std::unique_lock lock(mutex_);
             cv_.wait(lock, [&] { return result_ || fallback_future_; });
             if (result_) return;
@@ -1398,21 +1522,6 @@ class WriteReadOperationState : public mooncake::OperationState {
     }
 
    private:
-    static Result MakeOwnerPushTimeoutResult() {
-        Result result;
-        result.completion = GatherReadCompletion::Unknown;
-        if constexpr (std::is_same_v<Result, GatherReadResult>) {
-            result.error =
-                "owner-push execution timed out; destination retained until "
-                "the owner is quiescent";
-        } else {
-            result.error =
-                "owner-push batch timed out; destinations retained until the "
-                "owner is quiescent";
-        }
-        return result;
-    }
-
     enum class FallbackState {
         // result_ is set: the operation is finished, nothing left to wait for.
         Terminal,

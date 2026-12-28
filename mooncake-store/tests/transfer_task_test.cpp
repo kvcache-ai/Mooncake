@@ -755,6 +755,108 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
     EXPECT_EQ(engine.freeEngine(), 0);
 }
 
+TEST_F(TransferTaskTest, WriteReadHookRoutesOffsetsAndBoundsBatches) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    for (bool strict : {false, true}) {
+        ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", strict ? "1" : "0");
+        ScopedGatherConfigReset reset;
+        TransferSubmitter submitter(engine, backend,
+                                    engine.getLocalIpAndPort());
+        std::vector<size_t> counts;
+        std::vector<uint64_t> offsets;
+        submitter.setWriteReadBatchSubmitter([&](const auto& endpoint,
+                                                 const auto& targets,
+                                                 const auto& fallback) {
+            EXPECT_EQ(endpoint, "owner");
+            EXPECT_EQ(static_cast<bool>(fallback), !strict);
+            counts.push_back(targets.size());
+            offsets.push_back(targets.front().source_offset);
+            return store::MakeFailedReadFuture(
+                counts.size() == 3 ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK);
+        });
+
+        Replica::Descriptor replica;
+        replica.status = ReplicaStatus::COMPLETE;
+        auto& handle = replica.get_memory_descriptor().buffer_descriptor;
+        handle.transport_endpoint_ = "owner";
+        handle.protocol_ = "rdma";
+        handle.buffer_address_ = 4096;
+        handle.size_ = store::kOwnerPushTargetsPerRpc + 1;
+        std::vector<char> buffer(handle.size_);
+        std::vector<Slice> slices{{buffer.data(), 1},
+                                  {buffer.data() + 1, buffer.size() - 1}};
+        auto single = submitter.submit(replica, slices, TransferRequest::READ);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(single->get(), ErrorCode::OK);
+        slices.resize(1);
+        auto range = submitter.submitRangeRead(replica, slices, 7);
+        ASSERT_TRUE(range);
+        EXPECT_EQ(range->get(), ErrorCode::OK);
+
+        std::vector<std::vector<Slice>> batch(1);
+        for (auto& byte : buffer) batch[0].push_back({&byte, 1});
+        auto future =
+            submitter.submit_batch({replica}, batch, TransferRequest::READ);
+        ASSERT_TRUE(future);
+        EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024, 1}));
+        EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096, 5120}));
+        if (!strict) continue;
+
+        std::vector<Slice> fragmented{{buffer.data(), 1},
+                                      {buffer.data() + 2, 1}};
+        auto invalid = submitter.submitRangeRead(replica, fragmented, 0);
+        ASSERT_TRUE(invalid);
+        EXPECT_EQ(invalid->get(), ErrorCode::TRANSFER_FAIL);
+        std::vector<Slice> zero{{buffer.data(), 0}};
+        auto empty = submitter.submitRangeRead(replica, zero, 0);
+        ASSERT_TRUE(empty);
+        EXPECT_EQ(empty->get(), ErrorCode::TRANSFER_FAIL);
+        auto other = replica;
+        other.get_memory_descriptor().buffer_descriptor.transport_endpoint_ =
+            "other";
+        auto mixed = batch;
+        mixed.push_back(batch.front());
+        auto multi = submitter.submit_batch({replica, other}, mixed,
+                                            TransferRequest::READ);
+        ASSERT_TRUE(multi);
+        EXPECT_EQ(multi->get(), ErrorCode::TRANSFER_FAIL);
+        handle.protocol_ = "unsupported";
+        auto unsupported =
+            submitter.submit_batch({replica}, batch, TransferRequest::READ);
+        ASSERT_TRUE(unsupported);
+        EXPECT_EQ(unsupported->get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(counts.size(), 4);
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, StrictRangeValidationPrecedesRouting) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset;
+    OffloadRangeGuardTestClient client;
+    Replica::Descriptor memory{}, disk{};
+    disk.descriptor_variant = DiskDescriptor{};
+    char out = 0;
+    auto results = client.BatchTransferReadRanges(
+        {memory, disk}, {{{&out, 1}}, {{&out, 1}}}, {{}, {0}});
+    ASSERT_EQ(results.size(), 2);
+    for (auto& result : results) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+    auto offload =
+        client.BatchTransferReadOffloadRanges("owner", {1}, {}, {}, {});
+    ASSERT_EQ(offload.size(), 1);
+    ASSERT_FALSE(offload[0]);
+    EXPECT_EQ(offload[0].error(), ErrorCode::INVALID_PARAMS);
+}
+
 TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
     ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
     ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
@@ -762,9 +864,7 @@ TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
     ScopedGatherConfigReset reset_config;
 
     TransferEngine engine(false);
-    ASSERT_EQ(
-        engine.init("P2PHANDSHAKE", "127.0.0.1:30997", "127.0.0.1", 30997), 0);
-    ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
 
     std::vector<char> destination(512, 0);
     MemoryDescriptor memory;
@@ -779,7 +879,8 @@ TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
 
     std::shared_ptr<StorageBackend> storage_backend;
     {
-        TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:30997");
+        TransferSubmitter submitter(engine, storage_backend,
+                                    engine.getLocalIpAndPort());
         std::vector<Slice> slices{{destination.data(), destination.size()}};
 
         auto single = submitter.submit(replica, slices, TransferRequest::READ,
