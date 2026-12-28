@@ -1632,6 +1632,7 @@ Do not run binaries from before and after checksum support was introduced in the
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MC_STORE_MEMCPY` | auto | Prefer local memcpy when source/destination are on the same client. When unset, auto-detected by transport: **enabled** in a TCP-only environment, **disabled** when an RDMA/other transport is available. Accepts `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off` to override |
+| `MC_STORE_BATCH_CHUNK_SLICES` | `4096` | Maximum number of slices grouped into one submitted batch/scatter chunk in `Client` multi-buffer batch I/O and `CompleteScatterRanges` (including `PiecePut` and `BatchTransfer*Ranges`). Set to `0` to disable chunking and submit the entire group at once; skipped automatically for all-local memcpy transfers. Separate from `RealClient::get_into_ranges` request-level splitting |
 | `MC_STORE_CLIENT_SETUP_RETRIES` | `20` | Number of times to retry client registration on failure |
 | `MC_CXL_DEV_SIZE` | unset | CXL device size in raw bytes for client-side allocation. **Required when `protocol="cxl"`** — the client aborts at startup if it is missing |
 

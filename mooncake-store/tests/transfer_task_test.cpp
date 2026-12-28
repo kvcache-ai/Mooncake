@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -783,6 +784,178 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     }
     EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
     EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
+}
+
+TEST_F(TransferTaskTest, NativeScatterLocalMemcpyReadWriteAndMixedRemote) {
+    ScopedEnvVar memcpy_enabled("MC_STORE_MEMCPY", "1");
+    ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+
+    constexpr size_t kSize = 4096;
+    std::vector<char> local_dst(kSize, 0), local_src(kSize, 0);
+    std::vector<char> remote_dst(kSize, 0), remote_src(kSize, 0);
+    for (size_t i = 0; i < kSize; ++i) {
+        local_src[i] = static_cast<char>((i * 17 + 3) & 0xFF);
+        remote_src[i] = static_cast<char>((i * 29 + 11) & 0xFF);
+    }
+
+    TransferEngine client(false), server(false);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(server.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!client.isUsingTent()) {
+        ASSERT_NE(client.installTransport("tcp", nullptr), nullptr);
+        ASSERT_NE(server.installTransport("tcp", nullptr), nullptr);
+    }
+    ASSERT_EQ(client.registerLocalMemory(remote_dst.data(), kSize, "cpu:0"), 0);
+    ASSERT_EQ(server.registerLocalMemory(remote_src.data(), kSize, "cpu:0"), 0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+    ASSERT_TRUE(submitter.canUseLocalMemcpy(client.getLocalIpAndPort()));
+    ASSERT_FALSE(submitter.canUseLocalMemcpy(server.getLocalIpAndPort()));
+
+    // Mixed local (same-process memcpy, unregistered) + remote (TCP) READ.
+    const std::vector<size_t> local_offsets{0, 1024, 3072};
+    const std::vector<size_t> remote_offsets{512, 1536, 3072};
+    const std::vector<size_t> lengths{256, 0, 512};
+    std::vector<size_t> local_cb_counts(3, 0);
+    std::vector<size_t> remote_cb_counts(3, 0);
+
+    auto op = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = client.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(local_src.data()),
+          .remote_size = kSize,
+          .local_buffer = local_dst.data(),
+          .local_capacity = kSize,
+          .local_offsets = local_offsets,
+          .remote_offsets = remote_offsets,
+          .lengths = lengths,
+          .on_fragment_complete =
+              [&](size_t idx, const Status& s) {
+                  EXPECT_TRUE(s.ok());
+                  ++local_cb_counts[idx];
+              }},
+         {.opcode = TransferRequest::READ,
+          .remote_segment = server.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(remote_src.data()),
+          .remote_size = kSize,
+          .local_buffer = remote_dst.data(),
+          .local_capacity = kSize,
+          .local_offsets = local_offsets,
+          .remote_offsets = remote_offsets,
+          .lengths = lengths,
+          .on_fragment_complete =
+              [&](size_t idx, const Status& s) {
+                  EXPECT_TRUE(s.ok());
+                  ++remote_cb_counts[idx];
+              }}},
+        TransferIntent::kForegroundGet);
+    ASSERT_TRUE(op.waitFor(std::chrono::seconds(5)).ok());
+    EXPECT_EQ(local_cb_counts, (std::vector<size_t>{1, 1, 1}));
+    EXPECT_EQ(remote_cb_counts, (std::vector<size_t>{1, 1, 1}));
+    for (size_t i : {0u, 2u}) {
+        EXPECT_EQ(memcmp(local_dst.data() + local_offsets[i],
+                         local_src.data() + remote_offsets[i], lengths[i]),
+                  0);
+        EXPECT_EQ(memcmp(remote_dst.data() + local_offsets[i],
+                         remote_src.data() + remote_offsets[i], lengths[i]),
+                  0);
+    }
+
+    // Local WRITE via submitNativeScatter.
+    std::vector<char> write_target(kSize, 0);
+    std::vector<size_t> write_cb_counts(3, 0);
+    auto write_op = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::WRITE,
+          .remote_segment = client.getLocalIpAndPort(),
+          .remote_base_offset =
+              reinterpret_cast<uintptr_t>(write_target.data()),
+          .remote_size = kSize,
+          .local_buffer = local_src.data(),
+          .local_capacity = kSize,
+          .local_offsets = local_offsets,
+          .remote_offsets = remote_offsets,
+          .lengths = lengths,
+          .on_fragment_complete =
+              [&](size_t idx, const Status& s) {
+                  EXPECT_TRUE(s.ok());
+                  ++write_cb_counts[idx];
+              }}},
+        TransferIntent::kUnspecified);
+    ASSERT_TRUE(write_op.wait().ok());
+    EXPECT_EQ(write_cb_counts, (std::vector<size_t>{1, 1, 1}));
+    for (size_t i : {0u, 2u}) {
+        EXPECT_EQ(memcmp(write_target.data() + remote_offsets[i],
+                         local_src.data() + local_offsets[i], lengths[i]),
+                  0);
+    }
+
+    // Invalid intent on local path must fail without copying.
+    std::vector<char> untouched(64, 0);
+    const std::vector<size_t> one_off{0}, one_len{64};
+    auto bad_intent_op = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = client.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(local_src.data()),
+          .remote_size = 64,
+          .local_buffer = untouched.data(),
+          .local_capacity = 64,
+          .local_offsets = one_off,
+          .remote_offsets = one_off,
+          .lengths = one_len,
+          .on_fragment_complete = {},
+          .intent_type = 4}},
+        TransferIntent::kForegroundGet);
+    EXPECT_TRUE(bad_intent_op.wait().IsInvalidArgument());
+    EXPECT_EQ(untouched, std::vector<char>(64, 0));
+
+    EXPECT_EQ(client.unregisterLocalMemory(remote_dst.data()), 0);
+    EXPECT_EQ(server.unregisterLocalMemory(remote_src.data()), 0);
+}
+
+TEST_F(TransferTaskTest, SubmitBatchRejectsEmptyTransportEndpoint) {
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+
+    TransferEngine client(false);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!client.isUsingTent()) {
+        ASSERT_NE(client.installTransport("tcp", nullptr), nullptr);
+    }
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+
+    std::array<char, 64> buf{};
+    MemoryDescriptor mem;
+    mem.buffer_descriptor.buffer_address_ =
+        reinterpret_cast<uintptr_t>(buf.data());
+    mem.buffer_descriptor.size_ = buf.size();
+    mem.buffer_descriptor.transport_endpoint_ = "";
+    mem.buffer_descriptor.protocol_ = "tcp";
+    Replica::Descriptor replica;
+    replica.descriptor_variant = mem;
+    replica.status = ReplicaStatus::COMPLETE;
+    std::vector<std::vector<Slice>> slices{{{buf.data(), buf.size()}}};
+    EXPECT_FALSE(
+        submitter.submit_batch({replica}, slices, TransferRequest::READ)
+            .has_value());
+}
+
+TEST_F(TransferTaskTest, OperationStateWaitForCompletionRespectsDeadline) {
+    MemcpyOperationState state;
+    const auto short_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    EXPECT_FALSE(state.wait_for_completion(short_deadline));
+    EXPECT_FALSE(state.is_completed());
+
+    state.set_completed(ErrorCode::OK);
+    EXPECT_TRUE(state.wait_for_completion(short_deadline));
+    EXPECT_TRUE(state.wait_for_completion());
+    EXPECT_EQ(state.get_result(), ErrorCode::OK);
+
+    EmptyOperationState empty;
+    EXPECT_TRUE(empty.wait_for_completion(short_deadline));
 }
 
 // Test TransferStrategy enum and stream operator

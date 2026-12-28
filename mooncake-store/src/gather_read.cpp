@@ -21,6 +21,7 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
+#include "completion_waiter.h"
 #include "environ.h"
 #include "environment_variables.h"
 #include "integer_parser.h"
@@ -1371,26 +1372,59 @@ class WriteReadOperationState : public mooncake::OperationState {
         return true;
     }
 
-    void wait_for_completion() override {
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt) override {
+        if (deadline &&
+            *deadline == std::chrono::steady_clock::time_point::max()) {
+            deadline.reset();
+        }
         std::shared_ptr<mooncake::TransferFuture> fallback;
         {
             std::lock_guard lock(mutex_);
-            if (result_) return;
+            if (result_) return true;
             fallback = fallback_future_;
         }
         if (!fallback) {
-            auto result = operation_.waitFor(OwnerPushExecTimeout());
-            if (result.completion == GatherReadCompletion::Pending)
+            auto exec_timeout = OwnerPushExecTimeout();
+            bool caller_limited = false;
+            if (deadline) {
+                const auto now = std::chrono::steady_clock::now();
+                const auto remaining = *deadline > now
+                                           ? *deadline - now
+                                           : std::chrono::nanoseconds::zero();
+                if (remaining < exec_timeout) {
+                    exec_timeout =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            remaining);
+                    caller_limited = true;
+                }
+            }
+            auto result = operation_.waitFor(exec_timeout);
+            if (result.completion == GatherReadCompletion::Pending) {
+                if (caller_limited) return false;
                 result = MakeOwnerPushTimeoutResult();
+            }
             StartFallback(result);
             std::unique_lock lock(mutex_);
-            cv_.wait(lock, [&] { return result_ || fallback_future_; });
-            if (result_) return;
+            auto ready = [&] { return result_ || fallback_future_; };
+            if (!deadline) {
+                cv_.wait(lock, ready);
+            } else if (!cv_.wait_until(lock, *deadline, ready)) {
+                return false;
+            }
+            if (result_) return true;
             fallback = fallback_future_;
+        }
+        if (deadline &&
+            !mooncake::WaitForCompletion(
+                deadline, [&] { return fallback->isReady(); }, [] {})) {
+            return false;
         }
         const auto code = fallback->get();
         std::lock_guard lock(mutex_);
         if (!result_) result_ = code;
+        return true;
     }
 
     mooncake::TransferStrategy get_strategy() const override {
@@ -1504,7 +1538,11 @@ class ErrorOperationState : public mooncake::OperationState {
    public:
     explicit ErrorOperationState(mooncake::ErrorCode code) { result_ = code; }
     bool is_completed() override { return true; }
-    void wait_for_completion() override {}
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> =
+            std::nullopt) override {
+        return true;
+    }
     mooncake::TransferStrategy get_strategy() const override {
         return mooncake::TransferStrategy::TRANSFER_ENGINE;
     }

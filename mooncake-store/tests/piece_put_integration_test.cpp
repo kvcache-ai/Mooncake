@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <latch>
 #include <memory>
@@ -30,6 +31,35 @@ using mooncake::testing::InProcMaster;
 
 constexpr size_t kMiB = 1024 * 1024;
 constexpr uint64_t kSeed = 20261124;
+
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* cur = std::getenv(name)) {
+            previous_ = cur;
+        }
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (previous_) {
+            setenv(name_, previous_->c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+   private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
 
 class ScopedDummyClientStack {
    public:
@@ -521,6 +551,151 @@ TEST_F(PiecePutIntegrationTest,
     EXPECT_EQ(*res[0], static_cast<int64_t>(kLen));
     EXPECT_FALSE(res[1].has_value());
     ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(healthy_key, payload));
+}
+
+TEST_F(PiecePutIntegrationTest,
+       BoundedChunkPiecePutAndRangeReadPreserveExactBytes) {
+    // Force chunking every 3 slices so both BatchPut(PiecePut) and
+    // BatchTransferReadRanges split across multiple chunks.
+    ScopedEnvVar chunk_guard("MC_STORE_BATCH_CHUNK_SLICES", "3");
+    constexpr size_t kKeys = 6;
+    constexpr size_t kKeyLen = 3072;
+    std::vector<char> src(kKeys * kKeyLen);
+    std::vector<char> dst(kKeys * kKeyLen, 0);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<char>(1 + (i * 19 + 5) % 251);
+    }
+
+    auto chunked_writer = NewClient();
+    auto chunked_reader = NewClient();
+    ASSERT_NE(chunked_writer, nullptr);
+    ASSERT_NE(chunked_reader, nullptr);
+    ASSERT_TRUE(chunked_writer->RegisterLocalMemory(src.data(), src.size(),
+                                                    "cpu:0", false, false));
+    ASSERT_TRUE(chunked_reader->RegisterLocalMemory(dst.data(), dst.size(),
+                                                    "cpu:0", false, false));
+
+    std::vector<std::string> keys;
+    std::vector<Client::PutItem> items;
+    keys.reserve(kKeys);
+    items.reserve(kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("piece/chunked_key_" + std::to_string(i));
+        char* base = src.data() + i * kKeyLen;
+        // 3 slices per key -> 18 slices total -> 6 chunks of 3 slices.
+        items.push_back({keys.back(),
+                         {Slice{base, 1024}, Slice{base + 1024, 1024},
+                          Slice{base + 2048, 1024}},
+                         {0, kKeyLen, "chunked-w"}});
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectAllOk(chunked_writer->BatchPut(items), kKeys));
+
+    auto queries = chunked_reader->BatchQuery(keys);
+    ASSERT_EQ(queries.size(), kKeys);
+    std::vector<Replica::Descriptor> replicas;
+    std::vector<std::vector<Slice>> read_slices;
+    std::vector<std::vector<uint64_t>> read_offsets;
+    for (size_t i = 0; i < kKeys; ++i) {
+        ASSERT_TRUE(queries[i].has_value() && !queries[i]->replicas.empty());
+        replicas.push_back(queries[i]->replicas.front());
+        char* base = dst.data() + i * kKeyLen;
+        read_slices.push_back({Slice{base, 1024}, Slice{base + 1024, 1024},
+                               Slice{base + 2048, 1024}});
+        read_offsets.push_back({0, 1024, 2048});
+    }
+    auto read_res = chunked_reader->BatchTransferReadRanges(
+        replicas, read_slices, read_offsets);
+    ASSERT_EQ(read_res.size(), kKeys);
+    for (size_t i = 0; i < kKeys; ++i) {
+        ASSERT_TRUE(read_res[i].has_value());
+        EXPECT_EQ(*read_res[i], static_cast<int64_t>(kKeyLen));
+    }
+    EXPECT_EQ(dst, src);
+}
+
+TEST_F(PiecePutIntegrationTest, PiecePutWorksWithLocalMemcpyEnabled) {
+    ScopedEnvVar memcpy_guard("MC_STORE_MEMCPY", "1");
+    std::unique_ptr<void, decltype(&std::free)> seg_mem(
+        allocate_buffer_allocator_memory(16 * kMiB), &std::free);
+    ASSERT_NE(seg_mem.get(), nullptr);
+
+    constexpr size_t kLen = 4096;
+    std::vector<char> payload(kLen);
+    for (size_t i = 0; i < kLen; ++i) {
+        payload[i] = static_cast<char>((i * 41 + 13) & 0xFF);
+    }
+
+    const std::string local_endpoint =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto local_client_res =
+        Client::Create(local_endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                       master_.master_address());
+    ASSERT_TRUE(local_client_res.has_value());
+    auto local_client = *local_client_res;
+    ASSERT_TRUE(local_client->MountSegment(seg_mem.get(), 16 * kMiB, "tcp"));
+    ASSERT_TRUE(local_client->RegisterLocalMemory(payload.data(), kLen, "cpu:0",
+                                                  false, false));
+
+    ReplicateConfig cfg;
+    cfg.preferred_segment = local_endpoint;
+    const std::string key = "piece/local_memcpy_same_process";
+    auto res = local_client->BatchPut(
+        std::array{Client::PutItem{
+            key,
+            {Slice{payload.data(), 1024}, Slice{payload.data() + 1024, 3072}},
+            {0, kLen, "local-w"}}},
+        cfg);
+    ASSERT_NO_FATAL_FAILURE(ExpectAllOk(res, 1u));
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(key, payload));
+}
+
+TEST_F(PiecePutIntegrationTest,
+       ChunkedScatterFailureIsolatesHealthyLaterChunks) {
+    // Force 1 fragment per scatter chunk so entry 0 (bad) is in chunk 0 and
+    // entry 1 (healthy) is in chunk 1. A failure in chunk 0 must NOT clobber
+    // entry 1 before chunk 1 is awaited.
+    ScopedEnvVar chunk_guard("MC_STORE_BATCH_CHUNK_SLICES", "1");
+    constexpr size_t kLen = 4096;
+    std::vector<char> src(kLen);
+    for (size_t i = 0; i < kLen; ++i) {
+        src[i] = static_cast<char>((i * 53 + 17) & 0xFF);
+    }
+
+    auto chunked_writer = NewClient();
+    ASSERT_NE(chunked_writer, nullptr);
+    ASSERT_TRUE(chunked_writer->RegisterLocalMemory(src.data(), kLen, "cpu:0",
+                                                    false, false));
+
+    const std::string healthy_key = "piece/chunked_isolation_later_chunk";
+    ASSERT_NO_FATAL_FAILURE(ExpectAllOk(
+        chunked_writer->BatchPut(std::array{Client::PutItem{
+            healthy_key, {Slice{src.data(), kLen}}, {0, kLen, "seed-c"}}}),
+        1u));
+
+    auto qr = reader_->Query(healthy_key);
+    ASSERT_TRUE(qr && !qr->replicas.empty());
+    Replica::Descriptor good_rep = qr->replicas.front();
+    Replica::Descriptor bad_rep = good_rep;
+    bad_rep.get_memory_descriptor().buffer_descriptor.transport_endpoint_ =
+        "127.0.0.1:1";
+
+    std::vector<char> updated(kLen);
+    for (size_t i = 0; i < kLen; ++i) {
+        updated[i] = static_cast<char>((i * 61 + 3) & 0xFF);
+    }
+    std::memcpy(src.data(), updated.data(), kLen);
+
+    // Put bad_rep in chunk 0 and good_rep in chunk 1.
+    auto res = chunked_writer->BatchTransferWriteRanges(
+        {{bad_rep}, {good_rep}}, {{{src.data(), kLen}}, {{src.data(), kLen}}},
+        {{0}, {0}});
+    ASSERT_EQ(res.size(), 2u);
+    EXPECT_FALSE(res[0].has_value());
+    ASSERT_TRUE(res[1].has_value())
+        << "Healthy later chunk was clobbered: " << toString(res[1].error());
+    EXPECT_EQ(*res[1], static_cast<int64_t>(kLen));
+    ASSERT_NO_FATAL_FAILURE(ExpectKeyBytes(healthy_key, updated));
 }
 
 }  // namespace

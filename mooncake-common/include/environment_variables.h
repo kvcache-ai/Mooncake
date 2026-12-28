@@ -276,6 +276,8 @@ struct TransferSubmitterEnvironmentVariables {
     // Keep the raw string to preserve the legacy token set, whitespace,
     // invalid-value fallback, and warning behavior.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY);
+    // Max slices per submitted batch chunk (0 disables chunking).
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_BATCH_CHUNK_SLICES);
 };
 
 struct FilereadWorkerPoolEnvironmentVariables {

@@ -124,9 +124,21 @@ class OperationState {
 
     /**
      * @brief Wait for the operation to complete (strategy-specific
-     * implementation)
+     * implementation). Returns true if the operation reached a terminal state,
+     * or false if an optional caller deadline expired first.
      */
-    virtual void wait_for_completion() = 0;
+    virtual bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto pred = [this] { return result_.has_value(); };
+        if (!deadline.has_value() ||
+            *deadline == std::chrono::steady_clock::time_point::max()) {
+            cv_.wait(lock, pred);
+            return true;
+        }
+        return cv_.wait_until(lock, *deadline, pred);
+    }
 
    protected:
     std::optional<ErrorCode> result_ = std::nullopt;
@@ -141,7 +153,11 @@ class EmptyOperationState : public OperationState {
    public:
     bool is_completed() override { return true; }
 
-    void wait_for_completion() override {}
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> =
+            std::nullopt) override {
+        return true;
+    }
 
     TransferStrategy get_strategy() const override {
         return TransferStrategy::EMPTY;
@@ -165,11 +181,6 @@ class MemcpyOperationState : public OperationState {
             result_.emplace(error_code);
         }
         cv_.notify_all();
-    }
-
-    void wait_for_completion() override {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return result_.has_value(); });
     }
 
     TransferStrategy get_strategy() const override {
@@ -229,11 +240,6 @@ class NofOperationState : public OperationState {
         return error_detail_;
     }
 
-    void wait_for_completion() override {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return result_.has_value(); });
-    }
-
     TransferStrategy get_strategy() const override {
         return TransferStrategy::SPDK_NVMF;
     }
@@ -261,11 +267,6 @@ class FilereadOperationState : public OperationState {
         cv_.notify_all();
     }
 
-    void wait_for_completion() override {
-        std::unique_lock<std::mutex> lock(mutex_);
-        cv_.wait(lock, [this] { return result_.has_value(); });
-    }
-
     TransferStrategy get_strategy() const override {
         return TransferStrategy::FILE_READ;
     }
@@ -288,7 +289,9 @@ class TransferEngineOperationState : public OperationState {
 
     bool is_completed() override;
 
-    void wait_for_completion() override;
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt) override;
 
     TransferStrategy get_strategy() const override {
         return TransferStrategy::TRANSFER_ENGINE;
@@ -721,6 +724,10 @@ class TransferSubmitter {
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
+    [[nodiscard]] size_t batchChunkSlices() const {
+        return batch_chunk_slices_;
+    }
+
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are
      * non-empty and identical. Exposed for unit testing of the locality
@@ -746,6 +753,7 @@ class TransferSubmitter {
     std::unique_ptr<NofWorkerPool> nof_pool_;
     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
     bool memcpy_enabled_;
+    size_t batch_chunk_slices_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
 
