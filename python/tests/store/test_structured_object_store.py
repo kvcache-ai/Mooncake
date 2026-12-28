@@ -5961,6 +5961,32 @@ def test_dataproto_helper_jagged_nested_batch_tensor_roundtrip() -> None:
         assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("selection", [slice(1, 2), [2, 0, 2], [1, 0], [], slice(2, 2)])
+def test_dataproto_selects_rows_with_nonleading_jagged_dimension(selection) -> None:
+    torch = pytest.importorskip("torch")
+    _store, transfer = make_transfer()
+    rows = [
+        torch.arange(6).reshape(2, 3),
+        torch.arange(10).reshape(2, 5),
+        torch.arange(12, 18).reshape(2, 3),
+    ]
+    nested = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+    ref = transfer.put_dataproto(SimpleDataProto(batch={"position_ids": nested}))
+
+    result = transfer.get_dataproto(ref, rows=selection)["batch"]["position_ids"]
+    expected = (
+        rows[selection]
+        if isinstance(selection, slice)
+        else [rows[i] for i in selection]
+    )
+    assert result._ragged_idx == 2
+    assert result.size(1) == 2
+    assert result.values().shape == (2, sum(row.size(1) for row in expected))
+    assert len(result) == len(expected)
+    for actual, row in zip(result.unbind(), expected):
+        assert torch.equal(actual, row)
+
+
 def test_dataproto_helper_refreshes_stale_jagged_sequence_cache(monkeypatch) -> None:
     torch = pytest.importorskip("torch")
     monkeypatch.setattr(sos, "_has_tensor_codec_helpers", lambda: False)
