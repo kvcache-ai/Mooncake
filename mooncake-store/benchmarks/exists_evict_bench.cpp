@@ -196,6 +196,7 @@ bool Run() {
             .build();
     config.eviction_worker_threads = FLAGS_eviction_worker_threads;
     mooncake::MasterService service(config);
+    if (service.Start() != mooncake::ErrorCode::OK) return false;
     const auto client_id = mooncake::generate_uuid();
     mooncake::Segment segment;
     segment.id = mooncake::generate_uuid();

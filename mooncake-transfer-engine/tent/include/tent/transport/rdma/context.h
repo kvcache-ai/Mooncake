@@ -230,6 +230,10 @@ class RdmaContext {
     // Notification CQ (dedicated for notification QPs)
     RdmaCQ *notifyCq() { return notify_cq_; }
 
+    int notifyEventFd() const;
+    bool armNotifyCq();
+    void consumeNotifyEvents();
+
    private:
     static uint8_t clampRdAtomicRequest(uint8_t requested, int device_max) {
         if (requested == 0) return 0;
@@ -313,6 +317,7 @@ class RdmaContext {
 
     // Dedicated CQ for notification QPs (one per device)
     RdmaCQ *notify_cq_ = nullptr;
+    ibv_comp_channel *notify_comp_channel_ = nullptr;
 
     // PCIe Relaxed Ordering support
     bool relaxed_ordering_enabled_ = false;

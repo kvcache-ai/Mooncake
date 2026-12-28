@@ -999,6 +999,13 @@ impl StoreTransport for HttpStoreTransport {
 }
 
 impl StoreTransport for ClassicTeTransport {
+    fn uses_auto_gid(&self) -> bool {
+        matches!(
+            self.config.transport_protocol(),
+            mooncake_store_rs_transport::ClassicTransportProtocol::Rdma
+        ) && self.config.gid_index_value().is_none()
+    }
+
     fn segment_name(&self) -> Result<String> {
         Ok(self.segment_name.clone())
     }
@@ -1996,7 +2003,7 @@ pub(crate) fn wait_for_batch_completion_detailed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::ffi::c_void;
     use std::io::{Read, Write};
@@ -2021,12 +2028,12 @@ mod tests {
         HttpTransportServerHandle, StoreTransport,
     };
 
-    struct ScriptedTransport {
+    pub(crate) struct ScriptedTransport {
         statuses: Arc<Mutex<VecDeque<TransferProgress>>>,
     }
 
     impl ScriptedTransport {
-        fn new(statuses: impl IntoIterator<Item = TransferProgress>) -> Self {
+        pub(crate) fn new(statuses: impl IntoIterator<Item = TransferProgress>) -> Self {
             Self {
                 statuses: Arc::new(Mutex::new(statuses.into_iter().collect())),
             }
@@ -2034,6 +2041,10 @@ mod tests {
     }
 
     impl StoreTransport for ScriptedTransport {
+        fn uses_auto_gid(&self) -> bool {
+            true
+        }
+
         fn segment_name(&self) -> Result<String> {
             Err(StoreError::Unsupported("unused in test".to_string()))
         }

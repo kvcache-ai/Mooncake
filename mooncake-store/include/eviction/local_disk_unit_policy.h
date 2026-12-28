@@ -25,8 +25,10 @@ class LocalDiskUnitPolicy final : public EvictionPolicy {
         : owner_(owner), checks_(std::move(checks)) {}
 
     bool Targets(const Replica& replica) const {
-        // A previous eviction owns cleanup of a removed replica.
-        return replica.status() != ReplicaStatus::REMOVED &&
+        // Only completed replicas belong to a physical bucket; a removed
+        // replica is owned by a previous eviction, and a processing replica
+        // is an uncommitted direct-SSD reservation.
+        return replica.is_completed() &&
                replica.get_local_disk_client_id() == owner_;
     }
 

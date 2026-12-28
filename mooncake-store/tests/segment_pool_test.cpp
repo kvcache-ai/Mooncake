@@ -1568,4 +1568,27 @@ TEST(SegmentPoolTest, IsFabricEligibleRecognizesSharedCxlAllocatorName) {
     EXPECT_FALSE(read.IsFabricEligible("unknown-segment", "fabric-a"));
 }
 
+TEST(SegmentPoolTest, AllocatableMemoryBytesSumsOnlyMemoryRegions) {
+    SegmentPool pool(Drivers(/*enable_cxl=*/false, /*enable_nof=*/true));
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), 0U);
+
+    const UUID client = generate_uuid();
+    const auto mem1 = MakeSegment(0, "mem-cap-1");
+    const auto mem2 = MakeSegment(1, "mem-cap-2");
+    const auto nof = MakeNoFSegment(0, "nof-cap-1");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(mem1, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountSegment(mem2, SessionFor(client)), ErrorCode::OK);
+        ASSERT_EQ(access.MountNoFSegment(nof, client), ErrorCode::OK);
+    }
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), mem1.size + mem2.size);
+
+    CommitUnmount(pool, mem1, client);
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), mem2.size);
+
+    CommitUnmount(pool, mem2, client);
+    EXPECT_EQ(pool.AllocatableMemoryBytes(), 0U);
+}
+
 }  // namespace mooncake::test

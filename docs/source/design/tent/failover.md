@@ -6,10 +6,12 @@ This document describes how the recovery works, which knobs control it, and how 
 
 The design has two layers:
 
-1. **Cross-transport failover** in `TransferEngineImpl`. When a transport fails a task at the completion stage, the engine moves that task to the next available transport (for example RDMA → TCP). Submit-stage failures are not retried today; see Known Gaps.
+1. **Cross-transport failover** in `TransferEngineImpl`. When a transport fails a task at either the submit stage (synchronous non-OK from `submitTransferTasks`) or the completion stage, the engine moves that task to the next available transport (for example RDMA → TCP).
 2. **Intra-RDMA rail recovery** in `RailMonitor`. When a specific (local NIC, remote NIC) rail keeps failing, the monitor pauses it with exponential cooldown; a successful transfer, or a probe / Half-Open trial on the paused rail, brings it back early.
 
-Application code submits a batch and polls `getTransferStatus`. It never sees a `FAILED` task as long as any healthy path remains and the failover budget is not exhausted.
+Application code submits a batch and polls `getTransferStatus`. When failover is enabled, the engine can retry a failed task on another healthy path within the failover budget.
+
+`waitBatchOnStream` checks the batch and all active sub-batches for stream-wait eligibility before sealing the batch. If these checks fail, the batch stays unchanged. Once TENT calls the first transport, it rejects further submissions and stream waits and disables failover for the batch. A transport can enqueue some event waits before returning an error. In that case, poll `getTransferStatus` until all tasks reach a terminal state before reusing the buffers.
 
 ## Fault Model
 
@@ -18,7 +20,7 @@ TENT focuses on three kinds of transient faults:
 | Fault | Surface | Recovery action |
 |-------|---------|-----------------|
 | Work request completion error (WC error) | RDMA worker sees a bad completion | Rail-level `markFailed` + task-level resubmit |
-| QP / endpoint failure | `submitTransferTasks` returns non-OK | *Not retried today*: task surfaces as `FAILED`. See Known Gaps. |
+| QP / endpoint failure | `submitTransferTasks` returns non-OK | `attemptSubmitStageFailover` + `resubmitTransferTask` |
 | Peer disconnect mid-transfer | `getTransferStatus` returns `FAILED` | Cross-transport failover |
 
 Permanent or application-visible errors (invalid arguments, out-of-memory, segment not found) are *not* retried; they are returned to the caller as-is.
@@ -71,9 +73,9 @@ It has two callers, one per recoverable failure surface:
 
 1. **Completion-stage failure.** `getTransferStatus(batch_id, task_id, status)` and the batch-form overload call `resubmitTransferTask` once per `FAILED` completion. On success the task is re-marked `PENDING` so the aggregated batch status does not latch to `FAILED` because of a task that is actually retrying.
 
-2. **Exhaustion.** When the budget is hit, `resubmitTransferTask` sets the returned status to `InvalidEntry("Failover limit exceeded, all transports exhausted")`. Callers leave `task.type` unchanged; the task then reports `FAILED` through the normal status flow.
+2. **Submit-stage failure.** `attemptSubmitStageFailover` calls `resubmitTransferTask` when `submitTransferTasks` returns a synchronous non-OK status, retrying owner tasks up to `max_failover_attempts`.
 
-Submit-stage failures (`submitTransferTasks` returning non-OK) are **not** retried today. They mark the task as `UNSPEC`, and `getTransferStatus` short-circuits to `FAILED`. See Known Gaps for why.
+When the budget is hit, `resubmitTransferTask` sets the returned status to `InvalidEntry("Failover limit exceeded, all transports exhausted")`. Callers leave `task.type` unchanged; the task then reports `FAILED` through the normal status flow.
 
 ### RDMA rail recovery
 
@@ -140,7 +142,7 @@ All knobs live in the top-level `transfer-engine.json`. Defaults are safe for pr
 | `transports/rdma/rail_error_threshold` | `3` | Number of failures inside `rail_error_window_secs` that trips a rail into the paused state. |
 | `transports/rdma/rail_error_window_secs` | `10` | Sliding window for counting rail errors. A failure older than the window resets `error_count` to 1. |
 | `transports/rdma/rail_cooldown_secs` | `30` | Initial cooldown after tripping. Escalates on a fresh pause across recovery cycles, capped at 300 s. |
-| `transports/rdma/rail_probe_interval_secs` | `1` | While a rail is paused, `admit` arms one exploratory probe / Half-Open trial every this many seconds; `0` disables probing. |
+| `transports/rdma/rail_probe_interval_secs` | `1` | While a rail is paused, `admit` arms one exploratory probe / Half-Open trial every this many seconds; `0` removes the interval throttle so a paused rail admits a probe immediately whenever no probe is already in flight. |
 
 The RDMA keys are read by `RailMonitor::load`. Example:
 
@@ -162,7 +164,7 @@ The RDMA keys are read by `RailMonitor::load`. Example:
 
 ### Metric
 
-`tent_transport_failover_total` is a counter incremented once per successful transport switch inside `resubmitTransferTask`. A non-zero rate means the engine is actively recovering; a sudden jump usually points at a single bad link or flaky peer.
+`tent_transport_failover_total` is a counter incremented inside `resubmitTransferTask` as soon as a different fallback transport is resolved (`type != prev_type`), before `submitTransferTasks` or `staging_proxy_->submit` runs. It therefore counts every resolved switch attempt even if the fallback transport synchronously rejects the submission. A non-zero rate means the engine is actively recovering; a sudden jump usually points at a single bad link or flaky peer.
 
 The counter is only built when TENT is compiled with `-DTENT_METRICS_ENABLED=ON` (see `metrics.md`). Without that flag the macro is a no-op.
 
@@ -170,12 +172,12 @@ The counter is only built when TENT is compiled with `-DTENT_METRICS_ENABLED=ON`
 
 | Keyword | Interpretation |
 |---------|----------------|
-| `Transport failover: X -> Y (attempt N/M)` | A task has successfully switched transports. |
+| `Transport failover: X -> Y (attempt N/M)` | A fallback transport was resolved and a switch attempt is about to be submitted (logged before `submitTransferTasks` / `staging_proxy_->submit`, so a synchronous fallback rejection may still follow). |
 | `Task failover limit reached (M), last transport=X` | Task exhausted its budget and will surface `FAILED`. |
 | `No more transports available after X failed` | `resolveTransport` returned `UNSPEC`; no further fallback exists for this request. |
-| `Rail recovered: local_nic=... remote_nic=... (cooldown expired)` | Cooldown elapsed; the next `admit` transitions the rail to Half-Open and arms one trial. |
-| `Rail recovered: ... (un-paused by successful transfer)` | Live success (or a successful probe/trial) brought a previously paused rail back early. |
 | `Rail half-open: local_nic=... remote_nic=... (cooldown=Ns retained, trial admitted)` | Cooldown expired and `admit` armed a single Half-Open trial; escalation occurs only if the trial fails. |
+| `Rail recovered: local_nic=... remote_nic=... (probe/trial succeeded)` | An exploratory probe or Half-Open trial succeeded; the rail returns to Healthy. |
+| `Rail recovered: ... (un-paused by successful transfer)` | Live success brought a previously paused rail back early. |
 
 (tent-failover-testing)=
 ## Testing

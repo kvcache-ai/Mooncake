@@ -78,6 +78,7 @@ struct TestAuthority {
     routes: Mutex<BTreeMap<String, ObjectRoute>>,
     delete_versions: Mutex<BTreeMap<String, RouteVersion>>,
     route_epoch: AtomicU64,
+    batch_reads: AtomicUsize,
     presence_gate: Option<Arc<PresenceGate>>,
     batch_gate: Option<Arc<BatchGate>>,
 }
@@ -170,6 +171,7 @@ impl mooncake_store_route::RouteAuthorityService for TestAuthority {
         authority: &ClientStableId,
         keys: &[ObjectKey],
     ) -> Vec<mooncake_store_core::Result<mooncake_store_route::RouteAuthorityRecord>> {
+        self.batch_reads.fetch_add(1, Ordering::SeqCst);
         keys.iter()
             .map(|key| self.get_route_record(namespace, authority, key))
             .collect()
@@ -459,8 +461,17 @@ impl EvictionService for TestEviction {
     }
 }
 
+enum CasFault {
+    DisableStream,
+    DropStreamReply(Option<Box<dyn FnOnce() + Send>>),
+    DropUnaryReply,
+    TruncateUnaryReply,
+    DropAllReplies,
+}
+
 struct ClosingStreamService {
     inner: GrpcControlPlaneService,
+    fault: Mutex<CasFault>,
 }
 
 #[tonic::async_trait]
@@ -478,7 +489,11 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         &self,
         request: Request<pb::BatchGetRoutesRequest>,
     ) -> std::result::Result<Response<pb::BatchGetRoutesReply>, Status> {
-        self.inner.batch_get_routes(request).await
+        let reply = self.inner.batch_get_routes(request).await?;
+        if matches!(*self.fault.lock(), CasFault::DropAllReplies) {
+            return Err(Status::unavailable("lost confirmation reply"));
+        }
+        Ok(reply)
     }
 
     async fn batch_contains_routes(
@@ -513,7 +528,15 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
         &self,
         request: Request<pb::BatchCompareAndSwapRoutesRequest>,
     ) -> std::result::Result<Response<pb::BatchCompareAndSwapRoutesReply>, Status> {
-        self.inner.batch_compare_and_swap_routes(request).await
+        let mut reply = self.inner.batch_compare_and_swap_routes(request).await?;
+        match *self.fault.lock() {
+            CasFault::DropUnaryReply => return Err(Status::unavailable("lost unary CAS reply")),
+            CasFault::TruncateUnaryReply => {
+                reply.get_mut().replies.pop();
+            }
+            _ => {}
+        }
+        Ok(reply)
     }
 
     async fn replace_route(
@@ -679,9 +702,27 @@ impl pb::control_plane_service_server::ControlPlaneService for ClosingStreamServ
 
     async fn control_stream(
         &self,
-        _request: Request<tonic::Streaming<pb::ControlStreamRequest>>,
+        request: Request<tonic::Streaming<pb::ControlStreamRequest>>,
     ) -> std::result::Result<Response<Self::ControlStreamStream>, Status> {
-        Err(Status::unavailable("stream disabled"))
+        use tokio_stream::StreamExt;
+
+        let before_drop = match &mut *self.fault.lock() {
+            CasFault::DropStreamReply(callback) => callback.take(),
+            CasFault::DropAllReplies => Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>),
+            _ => None,
+        };
+        let Some(before_drop) = before_drop else {
+            return Err(Status::unavailable("stream disabled"));
+        };
+        let mut replies = self.inner.control_stream(request).await?.into_inner();
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            if let Some(Ok(_)) = replies.next().await {
+                before_drop();
+            }
+            drop(tx);
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
     async fn batch_notify_delete_pending(
         &self,
@@ -702,6 +743,7 @@ impl ClosingStreamHandle {
         authority: Arc<dyn RouteAuthorityService>,
         allocator: Arc<dyn AllocatorService>,
         eviction: Arc<dyn EvictionService>,
+        fault: CasFault,
     ) -> mooncake_store_core::Result<Self> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
             StoreError::Transport(format!("closing stream bind failed: {error}"))
@@ -725,6 +767,7 @@ impl ClosingStreamHandle {
                     .expect("test runtime should start");
                 let service = ClosingStreamService {
                     inner: GrpcControlPlaneService::new(authority, allocator, eviction),
+                    fault: Mutex::new(fault),
                 };
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)
@@ -3266,6 +3309,164 @@ fn owner_route_rpc_defaults_and_clamps_page_limit() {
 }
 
 #[test]
+fn lost_stream_cas_reply_only_confirms_unchanged_publications() {
+    let authority = Arc::new(TestAuthority::default());
+    let owner = sample_owner();
+    let next = sample_route("alpha", 1, &owner);
+    let after_dispatch = authority.clone();
+    let handle = ClosingStreamHandle::spawn(
+        authority.clone(),
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+        CasFault::DropStreamReply(Some(Box::new(move || {
+            // Advance the published route without replacing its allocation.
+            let mut published = after_dispatch.routes.lock()["alpha"].clone();
+            published.version = RouteVersion(2);
+            after_dispatch.insert(published);
+            after_dispatch.insert(sample_route("beta", 1, &sample_owner()));
+        }))),
+    )
+    .unwrap();
+    let client = ControlPlaneClient::new().unwrap();
+    let results = client
+        .batch_compare_and_swap_routes(
+            &sample_lease(handle.address()),
+            "ns-a",
+            &ClientStableId::new("authority"),
+            &[
+                RouteCasRequest {
+                    key: next.key.clone(),
+                    expected: None,
+                    next: Some(next.clone()),
+                },
+                RouteCasRequest {
+                    key: ObjectKey::new("gamma"),
+                    expected: None,
+                    next: Some(sample_route("gamma", 1, &owner)),
+                },
+                RouteCasRequest {
+                    key: ObjectKey::new("beta"),
+                    expected: Some(RouteVersion(1)),
+                    next: Some(sample_route("beta", 2, &owner)),
+                },
+            ],
+        )
+        .unwrap();
+    let routes = authority.routes.lock();
+    assert_eq!(routes["alpha"].version, RouteVersion(2));
+    assert_eq!(routes["alpha"].replicas, next.replicas);
+    assert_eq!(routes["beta"].version, RouteVersion(1));
+    assert!(matches!(results[2], Err(StoreError::RouteCasUnknown(_))));
+    assert!(matches!(results[0], Err(StoreError::RouteCasUnknown(_))));
+    assert!(results[1].as_ref().unwrap().applied);
+}
+
+#[test]
+fn lost_unary_cas_reply_confirms_put_but_not_delete() {
+    let authority = Arc::new(TestAuthority::default());
+    let owner = sample_owner();
+    authority.insert(sample_route("old", 1, &owner));
+    let handle = ClosingStreamHandle::spawn(
+        authority.clone(),
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+        CasFault::DropUnaryReply,
+    )
+    .unwrap();
+    let results = ControlPlaneClient::new()
+        .unwrap()
+        .batch_compare_and_swap_routes(
+            &sample_lease(handle.address()),
+            "ns-a",
+            &ClientStableId::new("authority"),
+            &[
+                RouteCasRequest {
+                    key: ObjectKey::new("old"),
+                    expected: Some(RouteVersion(1)),
+                    next: None,
+                },
+                RouteCasRequest {
+                    key: ObjectKey::new("new"),
+                    expected: None,
+                    next: Some(sample_route("new", 1, &owner)),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(!authority.routes.lock().contains_key("old"));
+    assert!(matches!(results[0], Err(StoreError::RouteCasUnknown(_))));
+    assert!(results[1].as_ref().unwrap().applied);
+}
+
+fn publish_with_fault(
+    authority: Arc<TestAuthority>,
+    fault: CasFault,
+    keys: &[&str],
+) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
+    let handle = ClosingStreamHandle::spawn(
+        authority,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+        fault,
+    )
+    .unwrap();
+    let requests = keys
+        .iter()
+        .map(|key| RouteCasRequest {
+            key: ObjectKey::new(*key),
+            expected: None,
+            next: Some(sample_route(key, 2, &sample_owner())),
+        })
+        .collect::<Vec<_>>();
+    ControlPlaneClient::new()
+        .unwrap()
+        .batch_compare_and_swap_routes(
+            &sample_lease(handle.address()),
+            "ns-a",
+            &ClientStableId::new("authority"),
+            &requests,
+        )
+}
+
+#[test]
+fn route_cas_confirmation_respects_delete_marker_version() {
+    let authority = Arc::new(TestAuthority::default());
+    let keys = ["older", "equal", "newer"];
+    for (key, version) in keys.into_iter().zip(1..=3) {
+        authority
+            .delete_versions
+            .lock()
+            .insert(key.into(), RouteVersion(version));
+    }
+    let results = publish_with_fault(authority, CasFault::DropUnaryReply, &keys).unwrap();
+    assert!(results[0].as_ref().unwrap().applied);
+    assert!(matches!(results[1], Err(StoreError::RouteCasUnknown(_))));
+    assert!(matches!(results[2], Err(StoreError::RouteCasUnknown(_))));
+}
+
+#[test]
+fn route_cas_truncated_reply_confirms_applied_publications() {
+    let authority = Arc::new(TestAuthority::default());
+    let results =
+        publish_with_fault(authority.clone(), CasFault::TruncateUnaryReply, &["a", "b"]).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.as_ref().unwrap().applied));
+    assert_eq!(authority.batch_reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn route_cas_failed_confirmation_reads_only_once() {
+    let authority = Arc::new(TestAuthority::default());
+    let result = publish_with_fault(authority.clone(), CasFault::DropAllReplies, &["a"]);
+    assert!(authority.routes.lock().contains_key("a"));
+    assert_eq!(authority.batch_reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(result, Err(StoreError::RouteCasUnknown(cause))
+        if matches!(*cause, StoreError::Transport(_))));
+}
+
+#[test]
 fn control_plane_client_falls_back_to_unary_when_streaming_is_disabled() {
     let authority = Arc::new(TestAuthority::default());
     let allocator = Arc::new(TestAllocator::default());
@@ -3273,9 +3474,13 @@ fn control_plane_client_falls_back_to_unary_when_streaming_is_disabled() {
     let owner = sample_owner();
     authority.insert(sample_route("alpha", 1, &owner));
 
-    let mut handle =
-        ClosingStreamHandle::spawn(authority.clone(), allocator.clone(), eviction.clone())
-            .expect("closing stream server should start");
+    let mut handle = ClosingStreamHandle::spawn(
+        authority.clone(),
+        allocator.clone(),
+        eviction.clone(),
+        CasFault::DisableStream,
+    )
+    .expect("closing stream server should start");
     let lease = sample_lease(handle.address());
     let client = ControlPlaneClient::new().expect("control plane client should build");
     let authority_id = ClientStableId::new("authority");

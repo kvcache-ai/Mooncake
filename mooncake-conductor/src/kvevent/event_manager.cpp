@@ -1031,6 +1031,17 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         return {false, "invalid ZMQ config: " + err};
     }
 
+    // A context can outlive its last engine when a shared publisher in another
+    // context still held blocks; discard it now that it is empty.
+    const auto context = ContextFromService(svc);
+    const bool context_active = std::any_of(
+        active_configs_.begin(), active_configs_.end(), [&](const auto& entry) {
+            return ContextFromService(entry.second) == context;
+        });
+    if (!context_active) {
+        indexer_.DiscardUnusedContext(context);
+    }
+
     bool inserted_registration = false;
     bool created_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
@@ -1172,6 +1183,13 @@ std::pair<bool, std::string> EventManager::UnsubscribeFromService(
         }
         unregistering_.erase(svc_key);
         cleanup_quarantined_.erase(svc_key);
+        const auto context = ContextFromService(service);
+        const bool shared =
+            std::any_of(active_configs_.begin(), active_configs_.end(),
+                        [&](const auto& entry) {
+                            return ContextFromService(entry.second) == context;
+                        });
+        if (!shared) indexer_.DiscardUnusedContext(context);
     }
 
     LOG(INFO) << "Successfully unsubscribed from service service_key="
