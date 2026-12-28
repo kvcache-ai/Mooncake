@@ -154,6 +154,42 @@ struct RdmaTask {
 
 class RdmaEndPoint;
 
+// Slices keep a reference to their endpoint and to their rail. Taking and
+// dropping a reference both write to its count, and slices are posted by the
+// workers but freed by the threads that own the batches. With one count per
+// endpoint or rail, all of them contend for the same cache line, twice per
+// slice. So a worker gives this many slices one count of their own and then
+// moves on to a new one.
+constexpr int kSlicesPerSharedRef = 128;
+
+// Weak reference to the endpoint a slice was posted on. Copies share the
+// holder of the weak reference and leave the endpoint's own count alone.
+class SliceEndpointRef {
+   public:
+    SliceEndpointRef() = default;
+    SliceEndpointRef(const std::shared_ptr<RdmaEndPoint>& endpoint)
+        : holder_(
+              std::make_shared<const std::weak_ptr<RdmaEndPoint>>(endpoint)) {}
+
+    std::shared_ptr<RdmaEndPoint> lock() const {
+        return holder_ ? holder_->lock() : nullptr;
+    }
+    bool expired() const { return !holder_ || holder_->expired(); }
+    void reset() { holder_.reset(); }
+
+    // Compares control blocks, not addresses: a new endpoint can live at the
+    // address of a destroyed one.
+    bool refersTo(const std::shared_ptr<RdmaEndPoint>& endpoint) const {
+        return holder_ && !holder_->owner_before(endpoint) &&
+               !endpoint.owner_before(*holder_);
+    }
+    // Number of copies that share this holder, for tests.
+    long shareCount() const { return holder_.use_count(); }
+
+   private:
+    std::shared_ptr<const std::weak_ptr<RdmaEndPoint>> holder_;
+};
+
 struct RdmaSlice {
     void* source_addr = nullptr;
     uint64_t target_addr = 0;
@@ -176,7 +212,7 @@ struct RdmaSlice {
     std::string target_nic_name;
     std::string target_machine_id;
 
-    std::weak_ptr<RdmaEndPoint> ep_weak_ptr;
+    SliceEndpointRef ep_weak_ptr;
     // Whether this slice's posted WR generates a CQE during normal operation.
     // An unsignaled WR can still generate a CQE when its QP is flushed.
     bool completion_signaled = false;
