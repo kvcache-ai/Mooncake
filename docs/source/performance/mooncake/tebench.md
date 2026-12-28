@@ -181,7 +181,7 @@ Each output row corresponds to one benchmark configuration.
 | -------------- | --------------------------------------------------- |
 | `BlkSize (B)`  | Block size per request (bytes)                      |
 | `Batch`        | Number of requests per submission                   |
-| `BW (GB/S)`    | Throughput (total bytes / total time)               |
+| `BW (GB/s)`    | Throughput (total bytes / total time)               |
 | `Avg Inst GB/s` | Average per-transfer instantaneous bandwidth       |
 | `Avg Lat (us)` | Average wall-clock per-operation latency, including pacing or scheduling gaps (scaled by thread count) |
 | `Avg Tx (us)`  | Average per-transfer execution time, excluding gaps |
@@ -293,8 +293,9 @@ count. `deadline_us` is optional and controls TENT deadline tagging;
 computed from each class's actual transfer size.
 
 `--workload_classes_json` is mutually exclusive with `--qos_classes`,
-`--qos_classes_json`, and the global `--tent_intent_type`. Non-default
-per-class intents and deadlines require the TENT backend.
+`--qos_classes_json`, the global `--tent_intent_type`, `--deadline_us`, and
+`--deadline_tight_threads`. Non-default per-class intents and deadlines require
+the TENT backend.
 
 ### 4.3 Per-Target Metrics
 
@@ -396,9 +397,11 @@ resource usage, and backend selection.
 
 Controls the transfer pattern executed by the initiator:
 
-* `read`  — repeated READ transfers
-* `write` — repeated WRITE transfers
-* `mix`   — alternating WRITE followed by READ (both recorded)
+* `read`        — repeated READ transfers
+* `write`       — repeated WRITE transfers
+* `mix`         — alternating WRITE followed by READ (both recorded)
+* `write_seed`  — seed remote buffers with a deterministic pattern
+* `read_verify` — read back and verify the seeded pattern
 
 Example:
 
@@ -695,26 +698,50 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
 
 * `--backend` : `classic | tent` (default: `tent`)
 
-**Transport (TENT only)**
+**Transport and Scheduling**
 
-* `--xport_type` : selects the benchmark transport, such as `tcp`, `hp_tcp`,
-  `rdma`, `shm`, or `nvlink`, and disables the other selectable transports.
-  MLU VRAM runs also enable the local-copy transport needed for host staging.
-  Empty means no transport
-  is explicitly enabled or disabled by tebench — the engine reads the
-  transport enable list from the `MC_TENT_CONF` config file (see Section
-  5.8 for multi-transport scenarios).
-  Classic `--backend=classic --xport_type=shm` also uses this flag: DRAM
-  buffers come from POSIX shm and are `mbind`'d onto the same NUMA node as
-  `numa_alloc_onnode` before registering `cpu:<node>`.
+* `--xport_type` : selects the benchmark transport — `rdma`, `tcp`, `hp_tcp`,
+  `shm`, `mnnvl`, `nvlink`, `gds`, `iouring`, `ub`, `sunrise_link`, `mpcomm`,
+  `flagcx`, `efa`, or `fabric` — and disables the other selectable transports on
+  TENT. MLU VRAM runs also enable the local-copy transport needed for host
+  staging. Empty means no transport is explicitly enabled or disabled by tebench
+  — the engine reads the transport enable list from the `MC_TENT_CONF` config
+  file (see Section 5.8 for multi-transport scenarios).
+  On `--backend=classic`, `--xport_type` is used for `shm`, `flagcx`, `efa`, and
+  (with `--use_hugepage`) `rdma`. For Linux classic SHM, DRAM buffers come from
+  POSIX shm and are placed via `CpuAffinityGuard`, best-effort
+  `numa_tonode_memory()`, and `firstTouchPages()` before registering
+  `cpu:<node>`.
+* `--tent_transport_hint` : (TENT only) per-request `transport_hint` (`unspec`
+  by default; accepts `rdma`, `tcp`, `hp_tcp`, `shm`, `nvlink`, `gds`,
+  `io_uring`, `mnnvl`, `ascend`, `ub`, `sunrise_link`, `mpcomm`, `fabric`).
 * `--tent_intent_type` : attach a standard transfer intent to every request,
   such as `foreground_get`, `background_prefetch`, or `checkpoint`. This is
   useful for validating intent-specific transport and QoS policy selection.
+* `--deadline_us` : (TENT only) relative per-transfer deadline in microseconds
+  for tight worker threads (`0` disables deadline tagging). Mutually exclusive
+  with `--workload_classes_json`.
+* `--deadline_tight_threads` : (TENT only) workers `[0, N)` that carry
+  `--deadline_us`; remaining workers have no deadline. Mutually exclusive with
+  `--workload_classes_json`.
+* `--deadline_bw_arbitration` : (TENT only) enable deadline-aware RDMA
+  bandwidth arbitration (`transports/rdma/deadline_bw_arbitration`).
+* `--local_numa_id` : (TENT only) NUMA node for local DRAM buffers (`-1`
+  allocates on all configured nodes; non-negative allocates one buffer on that
+  node).
+* `--use_hugepage` : (classic DRAM) SHM allocates on hugetlbfs; RDMA allocates
+  with `MAP_HUGETLB` (no 4K fallback). Length must be a multiple of
+  `--hugepage_size`.
+* `--hugepage_size` : hugepage size (`2MB`, `512MB`, `1GB`, or byte count; `0`
+  defaults to `2MB` when `--use_hugepage` is set).
+* `--hugetlbfs_path` : classic SHM hugepage mount path (empty uses size-specific
+  default such as `/dev/hugepages`).
 
 **Metadata service**
 
 * `--metadata_type` : `p2p | etcd | redis | http` (default: `p2p`)
 * `--metadata_url_list` : comma-separated URLs (ignored in `p2p` mode)
+* `--rpc_server_port` : RPC server port used for `p2p` metadata service (`0` = auto-select)
 
 ### 5.7 QoS Reporting
 
