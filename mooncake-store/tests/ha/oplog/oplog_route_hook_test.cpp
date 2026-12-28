@@ -101,10 +101,13 @@ std::unique_ptr<OrderedOpLogWriter> MakeWriter(RecordingBackend& backend) {
         });
 }
 
-// A missing object records a REMOVE.
-std::optional<std::string> SerializeKey(const metadata::WriteGuard& guard) {
+OpLogRouteHook::Record SerializeKey(const metadata::WriteGuard& guard) {
     if (!guard.has_object()) {
-        return std::nullopt;
+        return OpLogRouteHook::Remove{};
+    }
+    const auto& meta = guard.metadata();
+    if (meta.CountReplicas() && meta.AllReplicas(Replica::fn_is_processing)) {
+        return OpLogRouteHook::Skip{};
     }
     return guard.key();
 }
@@ -158,6 +161,40 @@ class OpLogRouteHookTest : public ::testing::Test {
     std::unique_ptr<OpLogRouteHook> hook_;
     std::unique_ptr<Namespace> ns_;
 };
+
+TEST_F(OpLogRouteHookTest, ProcessingOnlyPublishWaitsForPutEnd) {
+    {
+        auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(created.has_value());
+        std::vector<Replica> replicas;
+        replicas.emplace_back("file", 128, ReplicaStatus::PROCESSING);
+        (void)created->Publish(UUID{1, 2}, std::chrono::system_clock::now(),
+                               128, std::move(replicas), std::nullopt, false,
+                               ObjectDataType::UNKNOWN, "");
+    }
+    ASSERT_TRUE(ns().objects.Contains("k"));
+    auto done = std::make_shared<std::promise<void>>();
+    auto durable = done->get_future();
+    {
+        auto result = ns().objects.Write("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(result.has_value() && result->has_value());
+        auto& guard = result->value();
+        ASSERT_TRUE(hook_->AttachDurableCallback(
+            guard, [done](const OpLogEntry&) { done->set_value(); }));
+        ASSERT_EQ(guard.metadata().VisitReplicas(
+                      Replica::fn_is_processing,
+                      [](Replica& replica) { replica.mark_complete(); }),
+                  1u);
+        guard.Commit();
+    }
+    ASSERT_EQ(durable.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    const auto records = backend()->Records();
+    EXPECT_EQ(Count(records, OpType::REMOVE, "k"), 0u);
+    EXPECT_EQ(Count(records, OpType::PUT_END, "k"), 1u);
+    EXPECT_EQ(records.size(), 1u);
+    EXPECT_TRUE(failures_.empty());
+}
 
 TEST_F(OpLogRouteHookTest, ACommittedWriteRecordsWhatTheWriteLeft) {
     {

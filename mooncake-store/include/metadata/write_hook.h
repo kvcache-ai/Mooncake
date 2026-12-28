@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // WriteHook: what a component hanging on a namespace hears about a write, and
 // when. A write lock on a key is reported twice:

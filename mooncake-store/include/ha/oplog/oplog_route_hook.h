@@ -15,8 +15,8 @@
 
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
+#include <variant>
 
 #include <glog/logging.h>
 
@@ -28,11 +28,12 @@ namespace mooncake {
 
 class OpLogRouteHook : public metadata::WriteHook {
    public:
-    // Serializes the state a committed write left, under the key's lock.
-    // Returning nullopt records a REMOVE: the key is left with nothing worth
-    // reading. A string records a PUT_END carrying it.
-    using Serializer =
-        std::function<std::optional<std::string>(const metadata::WriteGuard&)>;
+    // Skip leaves this hook's reservation unused (e.g. PutStart). Remove
+    // records a deletion. A string, including an empty one, records PUT_END.
+    struct Skip {};
+    struct Remove {};
+    using Record = std::variant<Skip, Remove, std::string>;
+    using Serializer = std::function<Record(const metadata::WriteGuard&)>;
 
     // Called synchronously under the key lock. Signal the HA owner to fence
     // the primary without blocking, throwing or re-entering the route.
@@ -100,17 +101,20 @@ class OpLogRouteHook : public metadata::WriteHook {
         if (held == nullptr || held->owner_ != this) {
             return;
         }
-        // Explicit deletion may retain replicas until durability. Other
-        // writes also remove the key if no readable state remains.
-        std::optional<std::string> payload;
+        Record record = Remove{};
         if (change != metadata::WriteChange::kKeyRemoved) {
-            payload = serializer_(guard);
+            record = serializer_(guard);
+            if (std::holds_alternative<Skip>(record)) return;
         }
         OpLogEntry entry;
-        entry.op_type = payload.has_value() ? OpType::PUT_END : OpType::REMOVE;
         entry.tenant_id = tenant_id_;
         entry.object_key = guard.key();
-        entry.payload = std::move(payload).value_or(std::string{});
+        if (auto* payload = std::get_if<std::string>(&record)) {
+            entry.op_type = OpType::PUT_END;
+            entry.payload = std::move(*payload);
+        } else {
+            entry.op_type = OpType::REMOVE;
+        }
         auto committed =
             writer_->Commit(std::move(held->reservation_), std::move(entry),
                             std::move(held->on_durable_));
