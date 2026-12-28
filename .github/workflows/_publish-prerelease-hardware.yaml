@@ -1,0 +1,143 @@
+name: _publish-prerelease-hardware
+
+# Best-effort publication tail for hardware pre-release wheels.
+# Appends whichever wheels were produced to the tag's GitHub Pre-release
+# (creating it as a non-latest prerelease if this variant finishes first),
+# and optionally publishes them to TestPyPI. Never uploads to production PyPI.
+
+on:
+  workflow_call:
+    inputs:
+      tag-name:
+        description: 'Pre-release git tag name (e.g. v0.3.15-rc1)'
+        type: string
+        required: true
+      label:
+        description: 'Human-readable hardware label for logs and job names'
+        type: string
+        required: true
+      artifact-pattern:
+        description: 'Artifact name glob matching this variant only'
+        type: string
+        required: true
+      expected-count:
+        description: 'Expected number of wheels in a full matrix build'
+        type: number
+        required: true
+      publish-testpypi:
+        description: 'Whether to also upload the wheels to TestPyPI'
+        type: boolean
+        default: false
+
+jobs:
+  upload-github-release:
+    name: Upload ${{ inputs.label }} wheels to GitHub Pre-release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      has-wheels: ${{ steps.collect.outputs.has-wheels }}
+    steps:
+      - name: Download ${{ inputs.label }} wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: mooncake-wheel/dist-hw
+          pattern: ${{ inputs.artifact-pattern }}
+          merge-multiple: true
+
+      - name: Collect ${{ inputs.label }} wheels and check coverage
+        id: collect
+        env:
+          VARIANT_LABEL: ${{ inputs.label }}
+          EXPECTED_COUNT: ${{ inputs.expected-count }}
+        run: |
+          set -euo pipefail
+          mkdir -p mooncake-wheel/dist-hw mooncake-wheel/dist-release
+          find mooncake-wheel/dist-hw -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
+          count=$(find mooncake-wheel/dist-release -maxdepth 1 -name "*.whl" | wc -l)
+          echo "Collected ${count} ${VARIANT_LABEL} wheel(s):"
+          find mooncake-wheel/dist-release -maxdepth 1 -name "*.whl" -exec ls -la {} \;
+          if [ "${count}" -eq 0 ]; then
+            echo "::warning::No ${VARIANT_LABEL} wheels were produced; skipping ${VARIANT_LABEL} publication."
+            echo "has-wheels=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has-wheels=true" >> "$GITHUB_OUTPUT"
+          if [ "${count}" -lt "${EXPECTED_COUNT}" ]; then
+            echo "::warning::Partial ${VARIANT_LABEL} wheel set (${count}/${EXPECTED_COUNT} expected); publishing what exists."
+          fi
+
+      - name: Set up Python
+        if: steps.collect.outputs.has-wheels == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate ${{ inputs.label }} wheels with twine
+        if: steps.collect.outputs.has-wheels == 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install twine
+          twine check mooncake-wheel/dist-release/*.whl
+
+      - name: Upload ${{ inputs.label }} wheels to GitHub Pre-release
+        if: steps.collect.outputs.has-wheels == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag-name }}
+          prerelease: true
+          make_latest: false
+          files: mooncake-wheel/dist-release/*.whl
+          fail_on_unmatched_files: true
+
+  upload-testpypi:
+    name: Publish ${{ inputs.label }} wheels to TestPyPI
+    needs: upload-github-release
+    if: >-
+      ${{ inputs.publish-testpypi &&
+          needs.upload-github-release.outputs.has-wheels == 'true' &&
+          github.repository == 'kvcache-ai/Mooncake' }}
+    runs-on: ubuntu-22.04
+    environment: nightly
+    permissions:
+      contents: read
+    steps:
+      - name: Download ${{ inputs.label }} wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: mooncake-wheel/dist-hw
+          pattern: ${{ inputs.artifact-pattern }}
+          merge-multiple: true
+
+      - name: Collect ${{ inputs.label }} wheels
+        run: |
+          set -euo pipefail
+          mkdir -p mooncake-wheel/dist-hw mooncake-wheel/dist-release
+          find mooncake-wheel/dist-hw -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
+          ls -la mooncake-wheel/dist-release/
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Require TestPyPI credentials
+        env:
+          TESTPYPI_API_TOKEN: ${{ secrets.TESTPYPI_API_TOKEN }}
+        run: |
+          if [ -z "$TESTPYPI_API_TOKEN" ]; then
+            echo "TESTPYPI_API_TOKEN is required"
+            exit 1
+          fi
+
+      - name: Validate and publish ${{ inputs.label }} wheels to TestPyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.TESTPYPI_API_TOKEN }}
+          TWINE_NON_INTERACTIVE: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install twine
+          twine check mooncake-wheel/dist-release/*.whl
+          twine upload --repository testpypi --skip-existing --disable-progress-bar \
+            mooncake-wheel/dist-release/*.whl
