@@ -973,6 +973,50 @@ def test_close_reconciles_publish_after_two_decode_failures(after_commit: bool) 
     assert set(catalog.resolve("train", ["a"])["handles"]) == {"manifest/put-2"}
 
 
+def test_remove_flushes_pending_publish_before_deleting_key() -> None:
+    catalog, transfer = DataProtoCatalog(), FakeTransfer()
+    missing_responses = 0
+    published = []
+    acknowledged = []
+
+    def call(method, *args, **kwargs):
+        nonlocal missing_responses
+        if method == "publish":
+            published.append(args[0])
+            if missing_responses:
+                missing_responses -= 1
+                raise ValueError("response decode failed")
+        elif method == "ack_publication":
+            acknowledged.append(args[0])
+        return getattr(catalog, method)(*args, **kwargs)
+
+    client = DataProtoCatalogTransfer(transfer, call)
+    data = type("FakeData", (list,), {"fields": ("value",)})([None])
+    client.put(data, partition="train", keys=["a"])
+    published.clear()
+    acknowledged.clear()
+    missing_responses = 2
+
+    with pytest.raises(ValueError, match="response decode failed"):
+        client.put(data, partition="train", keys=["a"])
+    operation_id = published[0]
+    assert published == [operation_id, operation_id]
+    assert len(client._pending_publications) == 1
+
+    client.remove("train", ["a"])
+    assert client._pending_publications == []
+    assert catalog.list("train") == {}
+    assert acknowledged == [operation_id]
+    assert transfer.cleaned == ["manifest/put-1", "manifest/put-2"]
+
+    client.close()
+    assert catalog.list("train") == {}
+    assert catalog._publications == {}
+    assert published == [operation_id, operation_id, operation_id]
+    assert acknowledged == [operation_id]
+    assert transfer.cleaned == ["manifest/put-1", "manifest/put-2"]
+
+
 def test_failed_read_pin_release_is_retried_on_close() -> None:
     catalog = DataProtoCatalog()
     failures = {"release_read": 1}

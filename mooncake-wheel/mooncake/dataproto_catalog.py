@@ -764,6 +764,7 @@ class DataProtoCatalogTransfer:
         return self._catalog_call("list", partition)
 
     def remove(self, partition: str, keys: Sequence[str]) -> None:
+        self._retry_publications(strict=True)
         self._cleanup_retired(self._catalog_call("remove", partition, keys))
 
     def drain(self) -> None:
