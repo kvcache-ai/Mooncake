@@ -2284,6 +2284,16 @@ class ElasticBuffer:
     ) -> int:
         return _ceil_div(num_max_tokens_per_rank, self._hybrid_num_channels(num_sms))
 
+    def _resolve_handle_num_sms(self, handle: EPHandle, num_sms: Optional[int]) -> int:
+        if num_sms is None:
+            return handle.num_sms
+        # Hybrid dispatch partitions the handle's routing metadata by channel.
+        if self.num_scaleout_ranks != 1 and num_sms != handle.num_sms:
+            raise ValueError(
+                f"Hybrid EPHandle requires num_sms={handle.num_sms}, got {num_sms}"
+            )
+        return num_sms
+
     def barrier(
         self, use_comm_stream: bool = True, with_cpu_sync: bool = False
     ) -> None:
@@ -2378,7 +2388,7 @@ class ElasticBuffer:
                 if expert_alignment is None
                 else expert_alignment
             )
-            num_sms = handle.num_sms if num_sms is None else num_sms
+            num_sms = self._resolve_handle_num_sms(handle, num_sms)
             do_cpu_sync = False
         else:
             if topk_idx is None:
@@ -2705,6 +2715,7 @@ class ElasticBuffer:
         self._validate_handle_generation(handle)
         if handle.native_handle is None:
             raise RuntimeError("Mooncake EPHandle does not contain a native handle")
+        num_sms = self._resolve_handle_num_sms(handle, num_sms)
         assert x.dim() == 2 and x.is_contiguous()
         assert x.dtype == torch.bfloat16
         active_ranks = self._active_ranks
@@ -2739,7 +2750,7 @@ class ElasticBuffer:
             handle.num_experts,
             handle.num_max_tokens_per_rank,
             handle.do_expand,
-            num_sms if num_sms is not None else handle.num_sms,
+            num_sms,
             async_with_compute_stream,
             _native_current_stream_ptr(),
             combined_x.data_ptr(),
