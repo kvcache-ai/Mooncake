@@ -37,6 +37,9 @@
 #include "transport/transport.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #include "transport/shm_transport/shm_transport.h"
+#ifdef USE_TCP
+#include "transport/tcp_transport/tcp_transport.h"
+#endif
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
 #include "transport/rdma_transport/rdma_transport.h"
 #endif
@@ -1234,7 +1237,8 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
 
         std::unique_lock<std::shared_mutex> lock(mutex_);
         for (const auto& buffer : buffer_list) {
-            if (protocol == "rdma") clearSkipRegistrationLocked(buffer.addr);
+            if (protocol == "rdma" || protocol == "tcp")
+                clearSkipRegistrationLocked(buffer.addr);
             eraseMemoryRegionLocked(buffer.addr);
         }
     }
@@ -1441,6 +1445,11 @@ void TransferEngineImpl::clearSkipRegistrationLocked(void* addr) {
     auto* rdma =
         dynamic_cast<RdmaTransport*>(multi_transports_->getTransport("rdma"));
     if (rdma) rdma->clearSkipRegistration(addr);
+#endif
+#ifdef USE_TCP
+    auto* tcp =
+        dynamic_cast<TcpTransport*>(multi_transports_->getTransport("tcp"));
+    if (tcp) tcp->clearSkipRegistration(addr);
 #endif
 }
 

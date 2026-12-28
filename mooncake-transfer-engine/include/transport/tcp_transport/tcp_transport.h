@@ -32,6 +32,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -177,6 +178,8 @@ class TcpTransport : public Transport {
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
+    friend class TransferEngineImpl;
+
     int install(std::string &local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
                 std::shared_ptr<Topology> topo);
@@ -190,6 +193,10 @@ class TcpTransport : public Transport {
                             bool update_metadata);
 
     int unregisterLocalMemory(void *addr, bool update_metadata = false);
+
+    // Called by the engine after all transports finish unregistering or a
+    // registration is rolled back.
+    void clearSkipRegistration(void *addr);
 
     int registerLocalMemoryBatch(
         const std::vector<Transport::BufferEntry> &buffer_list,
@@ -420,6 +427,12 @@ class TcpTransport : public Transport {
 
     std::shared_ptr<ConnectionLaneRuntime> lane_runtime_;
     std::shared_ptr<ConnectionLaneState> lane_state_;
+
+    // Buffers accepted as local-only are left out of the published segment;
+    // track them so their unregister calls still succeed. Protected by
+    // local_only_memory_mutex_.
+    std::mutex local_only_memory_mutex_;
+    std::unordered_set<uint64_t> local_only_memory_addrs_;
 
     // TODO(#2930): The byte bound is opt-in. Select a workload-informed
     // default after sustained slow/stalled-peer measurements.
