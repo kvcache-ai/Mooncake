@@ -1041,7 +1041,7 @@ void TransferEngineOperationState::wait_for_completion() {
         }
         ErrorCode error_code =
             completed ? (failed ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK)
-                      : ErrorCode::TRANSFER_FAIL;
+                      : ErrorCode::TRANSFER_TIMEOUT;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             set_result_internal(error_code);
@@ -1073,7 +1073,7 @@ void TransferEngineOperationState::wait_for_completion() {
                 // too, or a late completion racing the timeout is a data
                 // race on result_.
                 std::lock_guard<std::mutex> lock(mutex_);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                set_result_internal(ErrorCode::TRANSFER_TIMEOUT);
             }
             return;
         }

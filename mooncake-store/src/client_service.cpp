@@ -3792,7 +3792,9 @@ std::vector<uint64_t> CollectSharedKvAllocationIds(
 
 }  // namespace
 
-void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
+void Client::FinalizeBatchPut(std::vector<PutOperation>& ops,
+                              int64_t requested_lease_ttl_ms,
+                              std::vector<int64_t>* out_granted_lease_ms) {
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
         std::vector<size_t> indices;
@@ -3895,9 +3897,42 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         std::vector<ObjectMeta> object_metas;
         object_metas.reserve(group.indices.size());
         for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(
-                ObjectMeta{group.keys[i], ops[group.indices[i]].object_checksum,
-                           ops[group.indices[i]].shared_kv_allocation_id});
+            ObjectMeta meta{group.keys[i],
+                            ops[group.indices[i]].object_checksum,
+                            ops[group.indices[i]].shared_kv_allocation_id};
+            if (requested_lease_ttl_ms > 0 &&
+                (replica_type == ReplicaType::ALL ||
+                 replica_type == ReplicaType::MEMORY)) {
+                meta.read_lease_ttl_ms = requested_lease_ttl_ms;
+            }
+            object_metas.emplace_back(std::move(meta));
+        }
+        if (requested_lease_ttl_ms > 0 && out_granted_lease_ms != nullptr &&
+            (replica_type == ReplicaType::ALL ||
+             replica_type == ReplicaType::MEMORY)) {
+            auto responses =
+                master_client_.BatchPutEndWithLease(object_metas, replica_type);
+            if (responses.size() != group.keys.size()) {
+                for (size_t idx : group.indices) {
+                    finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
+                    complete_finalize_action(idx);
+                }
+                return;
+            }
+            for (size_t i = 0; i < responses.size(); ++i) {
+                const size_t op_idx = group.indices[i];
+                if (!responses[i]) {
+                    finalize_rpc_errors[op_idx] = responses[i].error();
+                    LOG(ERROR) << "Failed to BatchPutEndWithLease key "
+                               << group.keys[i] << ": "
+                               << toString(responses[i].error());
+                    complete_finalize_action(op_idx);
+                    continue;
+                }
+                (*out_granted_lease_ms)[op_idx] = responses[i].value();
+                complete_finalize_action(op_idx);
+            }
+            return;
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
@@ -4214,7 +4249,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithReplicas(
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target,
     std::vector<std::vector<Replica::Descriptor>>* out_replicas,
-    std::vector<std::optional<uint64_t>>* out_checksums) {
+    std::vector<std::optional<uint64_t>>* out_checksums,
+    int64_t requested_lease_ttl_ms,
+    std::vector<int64_t>* out_granted_lease_ms) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4301,19 +4338,20 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithReplicas(
         op.replicas.clear();
     }
 
-    FinalizeBatchPut(ops);
+    if (out_granted_lease_ms != nullptr) {
+        out_granted_lease_ms->assign(ops.size(), 0);
+    }
+    FinalizeBatchPut(ops, requested_lease_ttl_ms, out_granted_lease_ms);
     auto results = CollectResults(ops);
     if (out_replicas != nullptr) {
         out_replicas->assign(ops.size(), {});
         for (size_t i = 0; i < ops.size(); ++i) {
             if (!results[i]) continue;
-            // In FLEXIBLE_DUAL_REPLICA, FinalizeBatchPut revokes memory
-            // replicas when successful_memory_transfers == 0.
+            // Emit only committed memory replicas (skips revoked memory or
+            // revoked secondary descriptors in FLEXIBLE_DUAL_REPLICA).
             if (ops[i].transfer_summary.successful_memory_transfers > 0) {
-                (*out_replicas)[i] = ops[i].replicas;
-            } else {
                 for (const auto& rep : ops[i].replicas) {
-                    if (!rep.is_memory_replica()) {
+                    if (rep.is_memory_replica()) {
                         (*out_replicas)[i].push_back(rep);
                     }
                 }

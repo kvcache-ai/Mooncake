@@ -19,8 +19,10 @@ struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
     uint64_t shared_kv_allocation_id = 0;
+    struct_pack::compatible<int64_t, 1> read_lease_ttl_ms;
 };
-YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id);
+YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id,
+         read_lease_ttl_ms);
 
 struct SharedKvObjectRef {
     std::string key;

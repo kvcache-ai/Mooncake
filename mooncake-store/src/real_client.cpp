@@ -6279,21 +6279,28 @@ RealClient::batch_put_from_with_handles(const std::vector<std::string> &keys,
     }
     std::vector<std::vector<Replica::Descriptor>> out_replicas;
     std::vector<std::optional<uint64_t>> out_checksums;
+    std::vector<int64_t> out_granted_lease_ms;
     auto timed = execute_timed_operation<
         std::pair<std::vector<int>, std::vector<std::string>>>(
         [&]() {
+            const int64_t put_start_ms = replica_handle::NowEpochMs();
             auto res = client_->BatchPutWithReplicas(
                 keys, ordered_batched_slices, config, {},
-                /*group_by_target=*/true, &out_replicas, &out_checksums);
+                /*group_by_target=*/false, &out_replicas, &out_checksums,
+                lease_ttl_ms, &out_granted_lease_ms);
             for (size_t i = 0; i < n; ++i) {
                 py_results[i] = to_py_ret(res[i]);
-                if (res[i] && i < out_replicas.size()) {
+                if (res[i] && i < out_replicas.size() &&
+                    i < out_granted_lease_ms.size()) {
+                    const int64_t eff_ttl_ms =
+                        replica_handle::EffectiveLeaseTtlMs(
+                            out_granted_lease_ms[i]);
                     const auto checksum = i < out_checksums.size()
                                               ? out_checksums[i]
                                               : std::nullopt;
                     handles[i] = replica_handle::EncodeReplicaHandle(
-                        keys[i], out_replicas[i], lease_ttl_ms,
-                        client_->tenant_id(), checksum);
+                        keys[i], out_replicas[i], eff_ttl_ms,
+                        client_->tenant_id(), checksum, put_start_ms);
                 }
             }
             return std::make_pair(std::move(py_results), std::move(handles));
@@ -6341,7 +6348,18 @@ std::vector<int64_t> RealClient::batch_get_into_by_handles(
             for (size_t i = 0; i < n; ++i) {
                 auto decoded = replica_handle::DecodeReplicaHandle(
                     keys[i], handles[i], tenant);
-                if (decoded.has_value() &&
+                bool local_addr_valid = true;
+                if (decoded.has_value() && !decoded->replicas.empty() &&
+                    decoded->replicas[0].is_memory_replica()) {
+                    const auto &bd = decoded->replicas[0]
+                                         .get_memory_descriptor()
+                                         .buffer_descriptor;
+                    if (client_->IsLocalEndpoint(bd.transport_endpoint_)) {
+                        local_addr_valid = client_->IsAddressInMountedSegments(
+                            bd.buffer_address_, bd.size_);
+                    }
+                }
+                if (decoded.has_value() && local_addr_valid &&
                     (!need_checksum || decoded->object_checksum.has_value())) {
                     fast_idx.push_back(i);
                     fast_keys.push_back(keys[i]);
@@ -6356,13 +6374,24 @@ std::vector<int64_t> RealClient::batch_get_into_by_handles(
             if (!fast_idx.empty()) {
                 auto fast_res = batch_get_into_internal(
                     fast_keys, fast_bufs, fast_sizes, fast_qrs,
-                    LocalDiskOffloadReader{}, /*group_by_target=*/true);
+                    LocalDiskOffloadReader{}, /*group_by_target=*/false);
                 for (size_t j = 0; j < fast_idx.size(); ++j) {
+                    const size_t idx = fast_idx[j];
                     if (fast_res[j].has_value() && *fast_res[j] >= 0) {
-                        out[fast_idx[j]] = *fast_res[j];
+                        out[idx] = *fast_res[j];
+                    } else if (!fast_res[j].has_value() &&
+                               fast_res[j].error() ==
+                                   ErrorCode::TRANSFER_TIMEOUT) {
+                        // Do not reuse buffers[idx] while an in-flight READ
+                        // may still complete into it.
+                        out[idx] = to_py_ret(fast_res[j]);
                     } else {
-                        // Fall back to Master on RDMA/checksum/eviction error.
-                        fb_idx.push_back(fast_idx[j]);
+                        // Scrub any torn/unverified bytes before Master
+                        // fallback.
+                        if (buffers[idx] != nullptr && sizes[idx] > 0) {
+                            std::memset(buffers[idx], 0, sizes[idx]);
+                        }
+                        fb_idx.push_back(idx);
                     }
                 }
             }

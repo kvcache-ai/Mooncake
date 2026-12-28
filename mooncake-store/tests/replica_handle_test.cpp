@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "master_service.h"
+
 namespace mooncake::replica_handle {
 namespace {
 
@@ -58,6 +60,32 @@ TEST(ReplicaHandleTest, EncodeDecodeRoundTrip) {
     EXPECT_EQ(bd.protocol_, "rdma");
 }
 
+TEST(ReplicaHandleTest, ForwardCompatLargerHeaderSize) {
+    const std::string key = "k_fwd";
+    const auto rep =
+        MakeMemoryReplica(11, 0x100000ULL, 4096, "10.0.0.1:21100", "rdma");
+    const std::string raw =
+        EncodeReplicaHandle(key, {rep}, 60000, "t", std::nullopt, 1000);
+    ASSERT_GT(raw.size(), kHeaderV1Size + sizeof(uint32_t));
+
+    // Simulate a future writer that appends 8 extra header bytes.
+    const uint16_t ext_header_size = kHeaderV1Size + 8;
+    std::string ext;
+    ext.append(raw.data(), kHeaderV1Size);
+    ext.append(8, '\x5a');
+    ext.append(raw.data() + kHeaderV1Size,
+               raw.size() - kHeaderV1Size - sizeof(uint32_t));
+    detail::WriteLE16(ext.data() + 6, ext_header_size);
+    const uint32_t crc = Crc32cValue(ext.data(), ext.size());
+    char crc_buf[4];
+    detail::WriteLE32(crc_buf, crc);
+    ext.append(crc_buf, 4);
+
+    const auto decoded = DecodeReplicaHandle(key, ext, "t", 1001);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->replicas[0].id, 11u);
+}
+
 TEST(ReplicaHandleTest, RejectsCrc32cBitFlip) {
     const std::string key = "k_crc";
     const auto rep =
@@ -70,19 +98,24 @@ TEST(ReplicaHandleTest, RejectsCrc32cBitFlip) {
     EXPECT_FALSE(DecodeReplicaHandle(key, raw, "", 1001).has_value());
 }
 
-TEST(ReplicaHandleTest, RejectsKeyAndTenantMismatch) {
+TEST(ReplicaHandleTest, RejectsKeyAndTenantBoundaryMismatch) {
     const auto rep =
         MakeMemoryReplica(2, 0x20000ULL, 65536, "10.0.0.2:21101", "rdma");
-    const std::string raw = EncodeReplicaHandle("key_a", {rep}, 60000,
-                                                "tenant_a", std::nullopt, 1000);
+    const std::string raw =
+        EncodeReplicaHandle("c", {rep}, 60000, "ab", std::nullopt, 1000);
     ASSERT_FALSE(raw.empty());
 
-    EXPECT_TRUE(
-        DecodeReplicaHandle("key_a", raw, "tenant_a", 1001).has_value());
-    EXPECT_FALSE(
-        DecodeReplicaHandle("key_b", raw, "tenant_a", 1001).has_value());
-    EXPECT_FALSE(
-        DecodeReplicaHandle("key_a", raw, "tenant_b", 1001).has_value());
+    EXPECT_TRUE(DecodeReplicaHandle("c", raw, "ab", 1001).has_value());
+    EXPECT_FALSE(DecodeReplicaHandle("bc", raw, "a", 1001).has_value());
+    EXPECT_FALSE(DecodeReplicaHandle("d", raw, "ab", 1001).has_value());
+    EXPECT_FALSE(DecodeReplicaHandle("c", raw, "ba", 1001).has_value());
+}
+
+TEST(ReplicaHandleTest, EffectiveLeaseTtlAppliesClockSkewMargin) {
+    EXPECT_EQ(EffectiveLeaseTtlMs(0), 0);
+    EXPECT_EQ(EffectiveLeaseTtlMs(-100), 0);
+    EXPECT_EQ(EffectiveLeaseTtlMs(1000), 900);
+    EXPECT_EQ(EffectiveLeaseTtlMs(300000), 295000);
 }
 
 TEST(ReplicaHandleTest, RejectsExpiredLeaseAndOverflow) {
@@ -101,13 +134,11 @@ TEST(ReplicaHandleTest, RejectsExpiredLeaseAndOverflow) {
     EXPECT_FALSE(DecodeReplicaHandle(key, raw, "", 1010).has_value());
 
     // Forge INT64_MIN deadline with valid CRC to verify no signed overflow UB.
-    HeaderV1 hdr{};
-    std::memcpy(&hdr, raw.data(), sizeof(HeaderV1));
-    hdr.lease_deadline_epoch_ms = std::numeric_limits<int64_t>::min();
-    std::memcpy(raw.data(), &hdr, sizeof(HeaderV1));
+    detail::WriteLE64(
+        raw.data() + 40,
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::min()));
     const uint32_t crc = Crc32cValue(raw.data(), raw.size() - sizeof(uint32_t));
-    std::memcpy(raw.data() + raw.size() - sizeof(uint32_t), &crc,
-                sizeof(uint32_t));
+    detail::WriteLE32(raw.data() + raw.size() - sizeof(uint32_t), crc);
     EXPECT_FALSE(DecodeReplicaHandle(key, raw, "", 1000).has_value());
 }
 
@@ -133,6 +164,61 @@ TEST(ReplicaHandleTest, RejectsInvalidAddressFlagsCxlAndNonMemoryReplica) {
     disk_rep.descriptor_variant = DiskDescriptor{"/tmp/f", 4096};
     disk_rep.status = ReplicaStatus::COMPLETE;
     EXPECT_TRUE(EncodeReplicaHandle("k_disk", {disk_rep}, 60000).empty());
+}
+
+TEST(ReplicaHandleTest, MasterBatchPutEndWithLeaseProtectsRemoveAndUpsert) {
+    MasterServiceConfig cfg;
+    cfg.default_kv_lease_ttl = 5000;
+    MasterService master(cfg);
+
+    const UUID client_id = generate_uuid();
+    Segment seg;
+    seg.id = generate_uuid();
+    seg.name = "10.0.0.1:21100";
+    seg.base = 0x10000000ULL;
+    seg.size = 16 * 1024 * 1024;
+    seg.te_endpoint = "10.0.0.1:21100";
+    seg.protocol = "rdma";
+    ASSERT_TRUE(master.MountSegment(seg, client_id).has_value());
+
+    const TenantId tenant = TenantId::Default();
+    ReplicateConfig rep_cfg;
+    rep_cfg.replica_num = 1;
+
+    // Put with authoritative Master read lease requested (capped at 5000 ms).
+    const std::string leased_key = "leased_obj";
+    auto start_res =
+        master.PutStart(client_id, leased_key, tenant, 4096, rep_cfg);
+    ASSERT_TRUE(start_res.has_value());
+
+    ObjectMeta meta;
+    meta.key = leased_key;
+    meta.read_lease_ttl_ms = 300000;
+    auto end_res = master.BatchPutEndWithLease(client_id, {meta}, tenant,
+                                               ReplicaType::ALL);
+    ASSERT_EQ(end_res.size(), 1u);
+    ASSERT_TRUE(end_res[0].has_value());
+    EXPECT_EQ(end_res[0].value(), 5000);
+
+    // During the Master-granted read lease, non-force Remove MUST be rejected.
+    auto rm_res = master.Remove(leased_key, tenant, /*force=*/false);
+    ASSERT_FALSE(rm_res.has_value());
+    EXPECT_EQ(rm_res.error(), ErrorCode::OBJECT_HAS_LEASE);
+
+    // Control: Put with read_lease_ttl_ms = 0 has no read lease and can be
+    // removed immediately.
+    const std::string unleased_key = "unleased_obj";
+    ASSERT_TRUE(master.PutStart(client_id, unleased_key, tenant, 4096, rep_cfg)
+                    .has_value());
+    ObjectMeta unleased_meta;
+    unleased_meta.key = unleased_key;
+    auto end_unleased = master.BatchPutEndWithLease(client_id, {unleased_meta},
+                                                    tenant, ReplicaType::ALL);
+    ASSERT_EQ(end_unleased.size(), 1u);
+    ASSERT_TRUE(end_unleased[0].has_value());
+    EXPECT_EQ(end_unleased[0].value(), 0);
+    EXPECT_TRUE(
+        master.Remove(unleased_key, tenant, /*force=*/false).has_value());
 }
 
 }  // namespace

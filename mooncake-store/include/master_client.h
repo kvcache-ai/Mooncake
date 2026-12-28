@@ -349,6 +349,10 @@ class MasterClient {
         const std::vector<ObjectMeta>& object_metas,
         ReplicaType replica_type = ReplicaType::ALL);
 
+    [[nodiscard]] std::vector<tl::expected<int64_t, ErrorCode>>
+    BatchPutEndWithLease(const std::vector<ObjectMeta>& object_metas,
+                         ReplicaType replica_type = ReplicaType::ALL);
+
     /**
      * @brief Revokes a put operation
      * @param key Object key
