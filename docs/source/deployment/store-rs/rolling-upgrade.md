@@ -198,7 +198,11 @@ kill -TERM <v2_pid>
 
 ## Important Notes
 
-1. **Upgrade order does not matter**: Nodes can be upgraded in any order; the cluster operates normally during the mixed-version period
+1. **Upgrade storage owners first**. New clients require
+   `batch-create-protection-v1` on remote owners for protected batch reservations.
+   An older owner cannot exclude the batch's keys from foreground eviction.
+   A new client cannot use that owner for a protected reservation. Older clients
+   omit the protected keys and retain their previous eviction behavior.
 2. **Upgrade one node at a time**: Avoid upgrading multiple nodes simultaneously; ensure each node's handoff completes before proceeding to the next
 3. **Confirm handoff completion**: After sending SIGTERM, wait for the predecessor log to show `upgraded` and the successor log to show `promoted` before moving on
 4. **Unique segment names**: Each successor must use a different `--local-segment-name` than its predecessor

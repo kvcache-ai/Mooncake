@@ -95,8 +95,7 @@ class PrefetchTaskMasterTest;
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
  * 1. the session registry mutex
- * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
- *    the tenant quota policy's policy lock)
+ * 2. the policy read lock held by TenantQuotaPolicy::AdmitWrite
  * 3. master_state_mutex_
  * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
  * 5. one key of a namespace (additional bucket keys by try-lock only)
@@ -188,7 +187,9 @@ class MasterService {
     }
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
-    // Whether requests name their tenant, which multi-tenancy turns on.
+    tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+    DeleteTenantQuotaPolicy(const TenantId& tenant_id);
+    // Multi-tenancy enables named tenants and their quota policies.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
     }
@@ -549,7 +550,8 @@ class MasterService {
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
                    const TenantId& tenant_id, ReplicaType replica_type,
-                   uint64_t expected_shared_allocation_id = 0)
+                   uint64_t expected_shared_allocation_id = 0,
+                   std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -569,6 +571,10 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit, const TenantId& tenant_id);
 
     /**
      * @brief Start an upsert operation. If the key does not exist, behaves
@@ -1207,10 +1213,14 @@ class MasterService {
                                 bool queue_offloads = true);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
-    using NamespaceEvictionResult = StoreControl::EvictionResult;
+    void RunTenantEviction();
+    struct NamespaceEvictionResult {
+        uint64_t freed_bytes{0};
+        uint64_t evicted_objects{0};
+    };
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
-    // eviction::Evictor); what a policy asks for through StoreControl.
+    // eviction::Evictor).
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes);
 
@@ -1250,29 +1260,9 @@ class MasterService {
         std::string user_key;
     };
 
-    // What the namespace policy may see and ask of this service.
-    class PolicyStoreAccess final : public StoreControl {
-       public:
-        explicit PolicyStoreAccess(MasterService& service)
-            : service_(service) {}
-        void VisitNamespaces(
-            const std::function<void(const TenantId&, route::ObjectRoute&)>& fn)
-            override;
-        size_t ObjectCount(const TenantId& tenant_id) const override;
-        uint64_t AllocatableMemoryBytes() const override;
-        EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                            uint64_t target_bytes) override;
-
-       private:
-        MasterService& service_;
-    };
-    PolicyStoreAccess policy_store_access_{*this};
-    // Multi-tenancy, when enabled; the namespace policy below points at it.
+    // Multi-tenancy, when enabled; declared before `namespaces_` so it
+    // outlives every namespace created under it.
     std::unique_ptr<TenantQuotaPolicy> tenant_quota_policy_;
-    // The policy every namespace is created under; null without one. Set in
-    // the constructor, before any namespace is created, and declared before
-    // the namespaces so that it outlives them.
-    NamespacePolicy* policy_ = nullptr;
 
     // Owns the KV event publisher, tenant clear epochs, and clear counters.
     // Declared before `namespaces_` so it outlives every namespace.
@@ -1286,9 +1276,10 @@ class MasterService {
     // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
-            tenant_id, policy_,
-            policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id),
+            tenant_id, tenant_quota_policy_.get(),
+            tenant_quota_policy_
+                ? tenant_quota_policy_->OnNamespaceCreated(tenant_id)
+                : nullptr,
             std::make_unique<metadata::LeaseEvictionIndex>(
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
@@ -1397,9 +1388,6 @@ class MasterService {
         kFull,
         kReplace,
     };
-    // The memory every segment mounted on this service adds up to,
-    // saturating at the 64-bit range; what tenant quotas are carved from.
-    uint64_t AllocatableMemoryBytes();
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
@@ -1433,6 +1421,7 @@ class MasterService {
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
         bool would_invalidate{false};
+        bool has_removed_complete{false};
     };
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
         const ObjectMetadata& metadata) const;
@@ -1497,6 +1486,7 @@ class MasterService {
     bool CleanupStaleHandles(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
+    static void ClearProcessingIfAllCompleted(MetadataAccessorRW& accessor);
 
     // True when client_id currently has a LOCAL_DISK registration.
     // Momentarily takes the LocalSsdManager registry lock, so callers must not
@@ -1544,6 +1534,24 @@ class MasterService {
                             committed_soft_pin_timeout = std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
+    // What PutStart and UpsertStart settle before they take the key.
+    struct WriteStartPlan {
+        struct LocalDiskAllocSpec {
+            LocalDiskCapacityPolicy capacity_policy{
+                LocalDiskCapacityPolicy::kAllowEviction};
+            LocalDiskOwnerScope owner_scope{LocalDiskOwnerScope::kWriterOnly};
+            bool fallback_to_memory{false};
+        };
+
+        ResolvedSoftPinRequest soft_pin_request;
+        // The writer's host, for same-node placement; empty when unused.
+        std::string writer_host_id;
+        std::string group_id;
+        std::string residency_affinity_id;
+        std::optional<LocalDiskAllocSpec> local_disk_alloc;
+        bool reject_unready_duplicate{false};
+    };
+
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
     // PutStart and UpsertStart.
@@ -1555,17 +1563,18 @@ class MasterService {
         const std::chrono::system_clock::time_point& now,
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
-            committed_soft_pin_timeout = std::nullopt)
+            committed_soft_pin_timeout = std::nullopt,
+        std::optional<WriteStartPlan::LocalDiskAllocSpec> local_disk_alloc =
+            std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
-    // What PutStart and UpsertStart settle before they take the key.
-    struct WriteStartPlan {
-        ResolvedSoftPinRequest soft_pin_request;
-        // The writer's host, for same-node placement; empty when unused.
-        std::string writer_host_id;
-        std::string group_id;
-        std::string residency_affinity_id;
-    };
+    tl::expected<void, ErrorCode> PopulateWriteSpecs(
+        const ReplicateConfig& config, WeightResidencyState member_tier,
+        WriteStartPlan& plan) const;
+    auto UpsertLocalDiskReplicaLocked(MetadataAccessorRW& accessor,
+                                      const UUID& client_id, Replica& replica,
+                                      bool persist_for_ha)
+        -> tl::expected<bool, ErrorCode>;
 
     // PiecePut write lifecycle helpers. Active assembly state lives in
     // ObjectState::piece_write under the key write guard while
@@ -1716,7 +1725,8 @@ class MasterService {
     // registers/unregisters a client across LocalSsdManager and
     // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
-                                const std::string& write_endpoint);
+                                const std::string& write_endpoint,
+                                ClientSessionSharedPtr owner_session);
     std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
         const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
@@ -1817,6 +1827,7 @@ class MasterService {
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
+    const std::chrono::milliseconds weight_reconciliation_interval_;
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
@@ -1829,6 +1840,15 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+    const double eviction_age_ms_per_prefix_token_;
+
+    uint32_t PrefixEvictionAgeMs(const ReplicateConfig& config) const {
+        // Clamp before conversion, including when the product overflows.
+        const double age_ms = static_cast<double>(config.PrefixPosition()) *
+                              eviction_age_ms_per_prefix_token_;
+        return static_cast<uint32_t>(
+            std::min<double>(age_ms, std::numeric_limits<uint32_t>::max()));
+    }
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
@@ -1968,6 +1988,11 @@ class MasterService {
 
         // Get metadata (only call when IsPublished() is true)
         ObjectMetadata& Get() { return guard_->metadata(); }
+
+        void SetEvictionAgeMs(uint32_t age_ms) {
+            assert(IsPublished());
+            guard_->owner_state().eviction_age_ms = age_ms;
+        }
 
         // The held key's guard and namespace, for eviction's index and
         // reclaimers (only call when IsPublished() is true).
@@ -2281,6 +2306,7 @@ class MasterService {
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
+    bool direct_ssd_mode_{false};
     SegmentPool segment_pool_;
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;

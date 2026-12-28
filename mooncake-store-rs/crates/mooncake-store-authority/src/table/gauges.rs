@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mooncake_store_core::{ClientRuntimeId, ObjectKey, ObjectRoute, ReplicaTier};
+use mooncake_store_core::{ClientRuntimeId, ObjectKey, ReplicaTier};
 
 /// Aggregate counts of locally retained authority entries, including mirrors.
 ///
@@ -15,11 +15,11 @@ pub struct RouteGaugeSnapshot {
 }
 
 impl RouteGaugeSnapshot {
-    pub(crate) fn update(
+    pub(crate) fn update_resolved(
         &mut self,
         key: &ObjectKey,
-        old: Option<&ObjectRoute>,
-        next: Option<&ObjectRoute>,
+        old: Option<&[(ClientRuntimeId, ReplicaTier)]>,
+        next: Option<&[(ClientRuntimeId, ReplicaTier)]>,
     ) {
         match (old.is_some(), next.is_some()) {
             (false, true) => {
@@ -46,23 +46,22 @@ impl RouteGaugeSnapshot {
 
         // Version, placement offsets and checksums do not affect these gauges.
         if old.zip(next).is_some_and(|(old, next)| {
-            old.replicas.len() == next.replicas.len()
+            old.len() == next.len()
                 && old
-                    .replicas
                     .iter()
-                    .zip(&next.replicas)
-                    .all(|(old, next)| old.owner == next.owner && old.tier == next.tier)
+                    .zip(next.iter())
+                    .all(|(old, next)| old.0 == next.0 && old.1 == next.1)
         }) {
             return;
         }
 
-        if let Some(route) = old {
-            for replica in &route.replicas {
+        if let Some(replicas) = old {
+            for (owner, tier) in replicas {
                 let tiers = self
                     .replicas_by_runtime
-                    .get_mut(&replica.owner)
+                    .get_mut(owner)
                     .expect("missing route runtime contribution");
-                let tier = replica_tier_label(replica.tier);
+                let tier = replica_tier_label(*tier);
                 let count = tiers
                     .get_mut(tier)
                     .expect("missing route tier contribution");
@@ -71,18 +70,18 @@ impl RouteGaugeSnapshot {
                     tiers.remove(tier);
                 }
                 if tiers.is_empty() {
-                    self.replicas_by_runtime.remove(&replica.owner);
+                    self.replicas_by_runtime.remove(owner);
                 }
             }
         }
-        if let Some(route) = next {
-            for replica in &route.replicas {
-                let tier = replica_tier_label(replica.tier);
-                match self.replicas_by_runtime.get_mut(&replica.owner) {
+        if let Some(replicas) = next {
+            for (owner, tier) in replicas {
+                let tier = replica_tier_label(*tier);
+                match self.replicas_by_runtime.get_mut(owner) {
                     Some(tiers) => *tiers.entry(tier).or_default() += 1,
                     None => {
                         self.replicas_by_runtime
-                            .insert(replica.owner.clone(), BTreeMap::from([(tier, 1)]));
+                            .insert(owner.clone(), BTreeMap::from([(tier, 1)]));
                     }
                 }
             }

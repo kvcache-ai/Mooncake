@@ -536,14 +536,6 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
 
     ReplicateConfig upsert_config;
     upsert_config.replica_num = 1;
-    ASSERT_TRUE(service
-                    ->UpsertStart(holder_id, "k_cold", TenantId::Default(),
-                                  1024, upsert_config)
-                    .has_value());
-    ASSERT_TRUE(service
-                    ->UpsertEnd(holder_id, "k_cold", TenantId::Default(),
-                                ReplicaType::LOCAL_DISK)
-                    .has_value());
 
     auto read = service->GetReplicaList("k_cold", TenantId::Default());
     ASSERT_TRUE(read.has_value());
@@ -551,7 +543,7 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
                                               TenantId::Default(), 1024, {});
     ASSERT_TRUE(alloc.has_value());
 
-    // Retrying the completed End is a no-op: it succeeds, and the promotion
+    // A completed-target End is a no-op: it succeeds, and the promotion
     // still owns its PROCESSING MEMORY replica and task.
     ASSERT_TRUE(service
                     ->UpsertEnd(holder_id, "k_cold", TenantId::Default(),
@@ -608,7 +600,7 @@ TEST_F(PromotionOnHitTest, PrimaryWriteBlocksPromotionAdmission) {
     EXPECT_EQ(GetPromotionInFlightForTesting(service.get()), 0u);
 
     auto end = service->UpsertEnd(holder.client_id, "k_cold",
-                                  TenantId::Default(), ReplicaType::LOCAL_DISK);
+                                  TenantId::Default(), ReplicaType::ALL);
     ASSERT_TRUE(end.has_value());
 
     service->RemoveAll();

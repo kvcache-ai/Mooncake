@@ -629,7 +629,7 @@ KvEventPublisher::KvMediaMasks KvEventPublisher::ComputeMediaMasks(
             }
         } else if (replica.is_local_disk_replica()) {
             masks.retained |= kMediumDisk;
-            if (complete && !replica.has_stale_local_disk_client()) {
+            if (complete && !replica.has_invalid_local_disk_handle()) {
                 masks.live |= kMediumDisk;
             }
         } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||

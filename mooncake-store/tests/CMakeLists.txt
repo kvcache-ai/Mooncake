@@ -531,6 +531,7 @@ add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
 add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
+add_store_test(incremental_node_map_test incremental_node_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
 if(TARGET Mooncake::liburing)
   target_compile_definitions(bucket_direct_write_test PRIVATE USE_URING)
@@ -595,6 +596,12 @@ add_test(
   NAME kv_cache_kind_cli_test
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
+add_test(
+  NAME prefix_eviction_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefix_eviction_cli_test.py
     $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 

@@ -35,12 +35,21 @@
 
 namespace mooncake::tent {
 
+std::atomic<bool> TentMetrics::runtime_enabled_{false};
+
 TentMetrics& TentMetrics::instance() {
     static TentMetrics instance;
     return instance;
 }
 
 TentMetrics::~TentMetrics() { shutdown(); }
+
+TentMetrics::Snapshot TentMetrics::snapshot() {
+    if (!isCompiledIn()) return {};
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return {isInitialized(), isEnabled(), http_start_failed_, httpPort(),
+            config_};
+}
 
 #if TENT_METRICS_ENABLED
 
@@ -157,11 +166,11 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
     // metrics rather than falsely reporting a listening endpoint.
     Status http_status = initHttpServer();
     const bool http_ok = http_status.ok();
+    http_start_failed_ = !http_ok;
     if (!http_ok) {
         http_start_failures_.fetch_add(1, std::memory_order_relaxed);
-        LOG(WARNING) << "TENT metrics HTTP endpoint unavailable on "
-                     << config_.http_host << ":" << config_.http_port << " ("
-                     << http_status.ToString()
+        LOG(WARNING) << "TENT metrics HTTP endpoint unavailable on port "
+                     << config_.http_port << " (" << http_status.ToString()
                      << "); continuing with log-only metrics";
     }
 
@@ -190,8 +199,7 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
 
     if (http_ok) {
         LOG(INFO) << "TENT metrics initialized successfully, HTTP server "
-                     "listening on "
-                  << config_.http_host << ":"
+                     "listening on port "
                   << bound_http_port_.load(std::memory_order_relaxed)
                   << ", runtime_enabled="
                   << (runtime_enabled_.load() ? "true" : "false");
@@ -287,11 +295,12 @@ void TentMetrics::registerHttpHandlers() {
 
 void TentMetrics::shutdown() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
-    if (!initialized_) return;
-
-    // Reject new accounting starts before teardown. Already-started pairs can
-    // still close through their TaskInfo token while initialized_ remains set.
+    // Reject new accounting starts and stop sampling before teardown.
+    // Already-started pairs can still close through their TaskInfo token while
+    // initialized_ remains set.
     accounting_ready_.store(false, std::memory_order_release);
+    runtime_enabled_.store(false, std::memory_order_relaxed);
+    if (!initialized_) return;
 
     // Stop metric reporting thread
     metric_report_running_ = false;
@@ -314,6 +323,7 @@ void TentMetrics::shutdown() {
     // Reset bound port so httpPort() returns 0 after shutdown, not a stale
     // port from a previous initialization. Without this, a re-initialize
     // that fails to bind would cause httpPort() to report the old port.
+    http_start_failed_ = false;
     bound_http_port_.store(0, std::memory_order_relaxed);
 
     initialized_ = false;
@@ -1157,6 +1167,7 @@ Status TentMetrics::initialize(const MetricsConfig& config) {
 
 void TentMetrics::shutdown() {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    runtime_enabled_.store(false, std::memory_order_relaxed);
     initialized_.store(false, std::memory_order_release);
 }
 

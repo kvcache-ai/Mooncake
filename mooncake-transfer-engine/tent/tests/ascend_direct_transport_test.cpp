@@ -45,6 +45,7 @@
 #include "tent/runtime/control_plane.h"
 #include "tent/transport/ascend/ascend_direct_transport.h"
 #include "tent/transport/ascend/hixl_engine.h"
+#include "tent/transport/ascend/local_copy_engine.h"
 #include "tent/transport/ascend/resource_config.h"
 
 namespace {
@@ -928,6 +929,59 @@ TEST_F(AscendDirectTransportTest, LocalCopyTimeoutRecreatesStream) {
     EXPECT_EQ(state_->transfer_async_calls, 0);
     // A local copy has no HIXL route to tear down.
     EXPECT_EQ(state_->disconnect_calls, 0);
+}
+
+TEST_F(AscendDirectTransportTest, LocalCopyEngineCustomTimeoutPropagation) {
+    // 1. Transport-level config propagation into AscendDirectOptions and local
+    // copy deadline checks: stays PENDING well before 40 ms and times out once
+    // 40 ms elapses.
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/transfer_timeout_ms", 40);
+    ASSERT_TRUE(Install(conf).ok());
+    EXPECT_EQ(
+        AscendDirectTransportTestPeer::options(*transport_).transfer_timeout_ms,
+        40);
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    char src[16]{};
+    g_skip_memcpy_copy = true;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {MakeWrite(src, 0x1000, 16)})
+            .ok());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    TransferStatus early_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, early_status).ok());
+    EXPECT_EQ(early_status.s, TransferStatusEnum::PENDING);
+
+    WaitUntilTerminal(*transport_, batch_, 0, 2000);
+    TransferStatus late_status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, late_status).ok());
+    EXPECT_EQ(late_status.s, TransferStatusEnum::TIMEOUT);
+
+    // 2. Direct tent::LocalCopyEngine::initialize(..., custom_timeout_ms) and
+    // fallback non-positive timeout (0 -> default 10000 ms) submit/poll/release
+    // lifecycle.
+    g_skip_memcpy_copy = false;
+    for (int32_t timeout_ms : {2500, 0}) {
+        LocalCopyEngine engine;
+        ASSERT_TRUE(
+            engine.initialize(ContextForDevice(0), 0, 1, timeout_ms).ok());
+        char dst[32]{};
+        std::memset(src, 0x5c, sizeof(src));
+        HixlOpDesc op{};
+        op.local_addr = reinterpret_cast<uintptr_t>(src);
+        op.remote_addr = reinterpret_cast<uintptr_t>(dst);
+        op.len = sizeof(src);
+        void* req = nullptr;
+        std::vector<void*> failed_handles;
+        ASSERT_TRUE(engine.submit(true, {op}, req, failed_handles, true).ok());
+        ASSERT_NE(req, nullptr);
+        EXPECT_TRUE(failed_handles.empty());
+        EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(std::memcmp(dst, src, sizeof(src)), 0);
+        engine.release(req);
+        engine.finalize();
+    }
 }
 
 // A group larger than the six copy streams is spread over all of them, and the
@@ -1894,8 +1948,9 @@ TEST_F(AscendDirectTransportTest, PairwiseRejectsBufferPool) {
 TEST_F(AscendDirectTransportTest, MultiEngineRoutesLikeClassic) {
     const uint64_t dest = 0x60000;
     const std::map<uint32_t, std::vector<uint32_t>> expected = {
-        {8, {7, 6, 5, 4, 3, 2, 1, 0}},
-        {4, {3, 2, 1, 0, 3, 2, 1, 0}},
+        {8, {1, 0, 3, 2, 5, 4, 7, 6}},
+        {4, {1, 0, 3, 2, 1, 0, 3, 2}},
+        {3, {1, 2, 0, 1, 2, 0, 1, 2}},
         {2, {1, 0, 1, 0, 1, 0, 1, 0}},
         {1, {0, 0, 0, 0, 0, 0, 0, 0}}};
     for (const auto& [servers, indices] : expected) {
@@ -2006,7 +2061,11 @@ TEST_F(AscendDirectTransportTest,
                                 return Status::OK();
                             })
                             .ok());
-            const uint32_t selected = servers - 1 - (phy % servers);
+            const uint32_t selected =
+                servers <= 1
+                    ? 0u
+                    : static_cast<uint32_t>(
+                          mooncake::PartnerEngineIndex(phy % servers, servers));
             ++hits[selected];
             ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
             char src[16]{};
@@ -2060,7 +2119,7 @@ TEST_F(AscendDirectTransportTest, MultiEngineUsesSparsePhysicalModulo) {
     TransferStatus status{};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
     ASSERT_EQ(status.s, TransferStatusEnum::COMPLETED);
-    // Physical 6 with 2 candidates selects 2 - 1 - (6 % 2) = 1.
+    // Physical 6 with 2 candidates uses partner of (6 % 2 = 0) -> 1.
     EXPECT_EQ(state_->last_remote, "phy-7");
 }
 

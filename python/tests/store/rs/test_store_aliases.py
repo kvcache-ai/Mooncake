@@ -8,6 +8,21 @@ import types
 import pytest
 
 
+@pytest.mark.parametrize("statuses, code", [([0, 0], 0), ([0, -1], -1)])
+def test_batch_put_from_status_comparisons(store_module, statuses, code):
+    store = object.__new__(store_module.MooncakeDistributedStore)
+    store._invoke = lambda *args, **kwargs: statuses
+
+    result = store.batch_put_from([("a", 10, 3), ("b", 20, 4)])
+
+    assert result == statuses
+    assert result != [1, 1]
+    assert result == code
+    assert not (result != code)
+    assert not (code != result)
+    assert (result != 0) == (code != 0)
+
+
 def test_snapshot_backend_keeps_strict_io_and_per_key_groups(store_module):
     from mooncake.store.rs.weight.backend import StoreBackend, _SnapshotWriteConfig
     from mooncake.reshard.weight.store import WeightStoreError
@@ -258,14 +273,14 @@ def test_put_batch_delegates_to_batch_put(store_module) -> None:
 
     def fake_invoke(name, *args, **kwargs):
         calls.append((name, args, kwargs))
-        return 0
+        return [0]
 
     store._invoke = fake_invoke  # type: ignore[attr-defined]
     store._track_keys = lambda keys, tenant=None: None  # type: ignore[attr-defined]
 
     result = store.put_batch(["alpha"], [b"one"], tenant="tenant-a")
 
-    assert result == 0
+    assert result == [0]
     assert len(calls) == 1
     assert calls[0][0] == "batch_put"
 
