@@ -54,7 +54,14 @@ class FileStorage {
     // until Client/TransferEngine teardown has completed.
     tl::expected<void, ErrorCode> Shutdown();
 
+    // May be called before Init() to register staging before DRAM publication.
+    tl::expected<void, ErrorCode> RegisterLocalMemory();
+
     tl::expected<void, ErrorCode> Init();
+    tl::expected<void, ErrorCode> Init(const std::string& local_rpc_addr) {
+        local_rpc_addr_ = local_rpc_addr;
+        return Init();
+    }
 
     void RemoveAll();
     tl::expected<std::shared_ptr<ColdWriteBuffer>, ErrorCode>
@@ -419,8 +426,6 @@ class FileStorage {
     tl::expected<void, ErrorCode> BatchQuerySegmentSlices(
         const std::vector<std::string>& keys, const std::string& tenant_id,
         std::unordered_map<std::string, std::vector<Slice>>& batched_slices);
-
-    tl::expected<void, ErrorCode> RegisterLocalMemory();
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> AllocateBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,

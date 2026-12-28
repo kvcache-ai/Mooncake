@@ -1331,6 +1331,44 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         enable_ssd_offload &&
         FileStorage::NeedsDirectIOMemory(FileStorageConfig::FromEnvironment());
 
+    auto make_file_storage = [&]() -> std::shared_ptr<FileStorage> {
+        const bool enable_kvcs =
+            DistributedStorageConfig::FromEnvironment().UsesKvcs();
+        if (!enable_ssd_offload && !enable_kvcs) return nullptr;
+        auto config = FileStorageConfig::FromEnvironment();
+        if (enable_kvcs) {
+            config.storage_backend_type = StorageBackendType::kDistributed;
+        }
+        if (!ssd_offload_path.empty()) {
+            config.storage_filepath = ssd_offload_path;
+        }
+        return std::make_shared<FileStorage>(
+            config, client_, this->local_rpc_addr, client_->GetSsdMetricPtr());
+    };
+
+    // The first PUT after MountSegment can establish a uRMA link that
+    // snapshots registered memory. Check the actual (possibly reused) engine.
+    struct SetupRollback {
+        RealClient *owner = nullptr;
+        ~SetupRollback() {
+            if (owner && !owner->tearDownAll_internal()) {
+                LOG(ERROR) << "Failed to roll back offload setup";
+            }
+        }
+    } rollback;
+    const auto &te = client_->transfer_engine_;
+    if (enable_ssd_offload && te && te->isUsingTentMemFabric()) {
+        rollback.owner = this;
+        try {
+            file_storage_ = make_file_storage();
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Failed to create file storage: " << e.what();
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        auto registered = file_storage_->RegisterLocalMemory();
+        if (!registered) return registered;
+    }
+
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
     // one segment.
@@ -1709,21 +1747,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
-    if (enable_ssd_offload || enable_kvcs) {
-        auto file_storage_config = FileStorageConfig::FromEnvironment();
-        if (enable_kvcs) {
-            file_storage_config.storage_backend_type =
-                StorageBackendType::kDistributed;
-        }
-        if (!ssd_offload_path.empty()) {
-            file_storage_config.storage_filepath = ssd_offload_path;
-        }
-        file_storage_ = std::make_shared<FileStorage>(
-            file_storage_config, client_, this->local_rpc_addr,
-            client_->GetSsdMetricPtr());
-        auto init_result = file_storage_->Init();
+    if (!file_storage_) file_storage_ = make_file_storage();
+    if (file_storage_) {
+        // The RPC port is assigned after early staging registration.
+        auto init_result = file_storage_->Init(this->local_rpc_addr);
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
@@ -1795,6 +1822,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         dummy_ping_client_ = client_;
     }
 
+    rollback.owner = nullptr;
     return {};
 }
 
