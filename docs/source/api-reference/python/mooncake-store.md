@@ -863,6 +863,9 @@ that API rejects `True` even when an allowlist is set. In the native C++
 This option does not change replica-count policy, migrate existing keys, pin
 objects against eviction, or disable a globally configured disk mirror.
 
+A full allowed segment does not trigger pool-wide eviction. The normal
+memory high watermark still applies.
+
 The field uses version 8 of the compatible RPC extensions.
 Use it with memory-only put requests. `batch_piece_put` returns
 `NOT_SUPPORTED` when `allowed_memory_segments` is set, including when

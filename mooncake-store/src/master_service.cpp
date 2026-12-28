@@ -5514,7 +5514,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
 
         PlacementDiagnostics diagnostics;
         auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+        // Exhausting a named subset does not imply pool-wide pressure.
+        // The global high watermark still drives eviction independently.
         should_request_memory_eviction =
+            !config.allowed_memory_segments &&
             diagnostics.has_sufficient_active_entry_count &&
             diagnostics.has_serving_capacity_for_size;
 

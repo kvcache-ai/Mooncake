@@ -3593,6 +3593,35 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
+TEST_F(MasterServiceTest, FullAllowedSegmentDoesNotRequestPoolWideEviction) {
+    MasterServiceConfig config;
+    config.memory_allocator = BufferAllocatorType::OFFSET;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    MasterServiceTestPeer::StopEvictionForTesting(service);
+    const auto home = PrepareSimpleSegment(service, "home");
+    PrepareSimpleSegment(service, "other",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, home.client_id, "home", kDefaultSegmentSize);
+    ASSERT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+
+    ReplicateConfig strict;
+    strict.allowed_memory_segments = std::vector<std::string>{"home"};
+    auto blocked = service.PutStart(home.client_id, "blocked",
+                                    TenantId::Default(), 1024, strict);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+
+    // An ordinary put can still use the other segment and signal real pressure.
+    PutObjectOnSegment(service, home.client_id, "other", kDefaultSegmentSize);
+    auto full =
+        service.PutStart(home.client_id, "full", TenantId::Default(), 1024, {});
+    ASSERT_FALSE(full);
+    EXPECT_EQ(full.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
+}
+
 TEST_F(MasterServiceTest, PutStartLargerThanAnySegmentDoesNotArmEviction) {
     MasterServiceConfig service_config;
     service_config.memory_allocator = BufferAllocatorType::OFFSET;
