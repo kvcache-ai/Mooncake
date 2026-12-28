@@ -155,6 +155,10 @@ class WrappedMasterService {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit = true, const std::string& tenant_id = "default");
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
