@@ -313,12 +313,7 @@ OffloadManager::OffloadManager(OwnerResolver resolve_owner,
       next_token_(
           randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max())) {}
 
-OffloadManager::~OffloadManager() {
-    for (auto& shard : shards_) {
-        shard.tasks.clear();
-        shard.detached_tasks.clear();
-    }
-}
+OffloadManager::~OffloadManager() = default;
 
 ErrorCode OffloadManager::RegisterClient(const UUID& client_id,
                                          bool enable_offloading) {
@@ -815,7 +810,28 @@ OffloadManager::StartResult OffloadManager::Start(
                 continue;
             }
             ClientAccess client(cand.client_id, std::move(cand.record));
-            if (client.record->unregistered.load(std::memory_order_acquire)) {
+            bool has_live_detached_mirror = false;
+            if (!shard.detached_tasks.empty()) {
+                for (const auto& dtask : shard.detached_tasks) {
+                    if (!dtask || dtask->tenant_id != tenant_id ||
+                        dtask->key != key) {
+                        continue;
+                    }
+                    for (const auto& mirror : dtask->mirrors) {
+                        if (mirror.client->client_id == client.client_id &&
+                            mirror.state.load(std::memory_order_acquire) !=
+                                MirrorState::kEnded) {
+                            has_live_detached_mirror = true;
+                            break;
+                        }
+                    }
+                    if (has_live_detached_mirror) {
+                        break;
+                    }
+                }
+            }
+            if (client.record->unregistered.load(std::memory_order_acquire) ||
+                has_live_detached_mirror) {
                 if (!options.best_effort_mirrors) {
                     rollback_all();
                     return pushed;

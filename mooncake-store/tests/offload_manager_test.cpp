@@ -990,5 +990,87 @@ TEST_F(OffloadManagerTest, AllFullRespectsZeroStallWindow) {
     EXPECT_FALSE(mgr.AllFull(/*max_inflight=*/4, std::chrono::milliseconds(0)));
 }
 
+TEST_F(OffloadManagerTest, StartRejectsSameClientWhileDetachedTaskIsInFlight) {
+    auto c1 = AddClient(UUID{42, 1}, "seg-det-dup-1", 0x630000000ULL);
+    auto c2 = AddClient(UUID{42, 2}, "seg-det-dup-2", 0x640000000ULL);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(60),
+                           /*queue_limit=*/16);
+    ASSERT_EQ(mgr.RegisterClient(c1.client_id, true), ErrorCode::OK);
+    ASSERT_EQ(mgr.RegisterClient(c2.client_id, true), ErrorCode::OK);
+
+    Replica r1_gen1 = MakeMemoryReplica(c1, 64);
+    Replica* p1_gen1 = &r1_gen1;
+    auto opts = TrackedOpts(/*max_inflight=*/4);
+    auto p1 =
+        mgr.Start(TenantId("t"), "k_det",
+                  std::span<Replica* const>(&p1_gen1, 1), opts, Clock::now());
+    ASSERT_EQ(p1.result, Pushed::Result::kQueued);
+    const uint64_t t1 = p1.token;
+    ASSERT_NE(t1, 0u);
+
+    // Deliver T1 to c1 so it becomes in-flight.
+    auto hb1 = mgr.HandleHeartbeat(c1.client_id, true);
+    ASSERT_TRUE(hb1.has_value());
+    ASSERT_EQ(hb1->tasks.size(), 1u);
+    ASSERT_EQ(hb1->tasks[0].token, std::optional<uint64_t>(t1));
+
+    // Detach T1 into shard.detached_tasks.
+    auto detached_holder = std::make_shared<int>(7);
+    const bool detached = mgr.DetachOrCancel(
+        TenantId("t"), "k_det", [](ReplicaID) { return true; },
+        [&](ReplicaID) -> OffloadManager::DetachedSource {
+            return detached_holder;
+        });
+    ASSERT_TRUE(detached);
+    EXPECT_EQ(r1_gen1.get_refcnt(), 0u);
+    EXPECT_EQ(detached_holder.use_count(), 2);
+
+    // Re-Start on the same client c1 while T1 is still in-flight detached must
+    // be rejected so c1 never holds two live tokens for the same key.
+    Replica r1_gen2 = MakeMemoryReplica(c1, 64);
+    Replica* p1_gen2 = &r1_gen2;
+    auto dup =
+        mgr.Start(TenantId("t"), "k_det",
+                  std::span<Replica* const>(&p1_gen2, 1), opts, Clock::now());
+    EXPECT_EQ(dup.result, Pushed::Result::kRejected);
+    EXPECT_EQ(r1_gen2.get_refcnt(), 0u);
+    EXPECT_TRUE(mgr.HandleHeartbeat(c1.client_id, true)->tasks.empty());
+
+    // In best_effort_mirrors mode across [c1, c2], c1 is skipped while c2 is
+    // still allowed to queue.
+    Replica r2_gen2 = MakeMemoryReplica(c2, 64);
+    Replica* both[2] = {&r1_gen2, &r2_gen2};
+    auto wt_opts = UntrackedOpts(/*pending_limit=*/16);
+    wt_opts.best_effort_mirrors = true;
+    auto wt =
+        mgr.Start(TenantId("t"), "k_det", std::span<Replica* const>(both, 2),
+                  wt_opts, Clock::now());
+    EXPECT_EQ(wt.result, Pushed::Result::kQueued);
+    EXPECT_EQ(r1_gen2.get_refcnt(), 0u);
+    EXPECT_EQ(r2_gen2.get_refcnt(), 1u);
+    EXPECT_TRUE(mgr.TryCancelPending(TenantId("t"), "k_det"));
+    EXPECT_EQ(r2_gen2.get_refcnt(), 0u);
+
+    // Once c1 reports completion of T1, the detached entry is removed (without
+    // matching any live object) and re-Start on c1 succeeds with a fresh token.
+    auto ack = mgr.CompleteCopy(c1.client_id, TenantId("t"), "k_det", t1,
+                                /*succeeded=*/true);
+    EXPECT_FALSE(ack.matched);
+    EXPECT_TRUE(ack.tracked_ended);
+    ack.released_detached.reset();
+    EXPECT_EQ(detached_holder.use_count(), 1);
+
+    auto p2 =
+        mgr.Start(TenantId("t"), "k_det",
+                  std::span<Replica* const>(&p1_gen2, 1), opts, Clock::now());
+    EXPECT_EQ(p2.result, Pushed::Result::kQueued);
+    EXPECT_NE(p2.token, 0u);
+    EXPECT_NE(p2.token, t1);
+    auto hb2 = mgr.HandleHeartbeat(c1.client_id, true);
+    ASSERT_TRUE(hb2.has_value());
+    ASSERT_EQ(hb2->tasks.size(), 1u);
+    EXPECT_EQ(hb2->tasks[0].token, std::optional<uint64_t>(p2.token));
+}
+
 }  // namespace
 }  // namespace mooncake

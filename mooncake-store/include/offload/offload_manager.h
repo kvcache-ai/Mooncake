@@ -525,11 +525,15 @@ class OffloadManager final {
         std::numeric_limits<uint32_t>::max()};
     std::atomic<uint32_t> earliest_retry_expiry_sec_{
         std::numeric_limits<uint32_t>::max()};
-    std::array<ObjectShard, kNumShards> shards_;
 
     mutable std::shared_mutex clients_mutex_;
     ClientMap clients_;
     std::atomic<uint64_t> next_token_;
+    // Declared after `clients_` so reverse member destruction tears down all
+    // tasks (which hold shared_ptr<ClientRecord>) before `clients_` is
+    // destroyed, without touching GUARDED_BY(mutex) subobject fields in
+    // ~OffloadManager().
+    std::array<ObjectShard, kNumShards> shards_;
 };
 
 }  // namespace mooncake
