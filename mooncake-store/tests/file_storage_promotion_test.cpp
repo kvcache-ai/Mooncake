@@ -438,6 +438,23 @@ TEST_F(FileStoragePromotionTest, PrefetchKeysStopsBatchOnDramPressure) {
     EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"pk1"}));
 }
 
+TEST_F(FileStoragePromotionTest, DelegatedJobsAreScopedAndRetireOnFailure) {
+    SsdPrefetcher prefetcher;
+    prefetcher.Init(fake, file_storage, {}, "localhost:9003");
+    auto gate = std::make_shared<SsdPrefetcher::JobGateForTest>();
+    prefetcher.SetJobGateForTest(gate);
+    const std::vector<std::string> keys{"missing_a", "missing_b"};
+    prefetcher.RunLocalPrefetch(keys, {1024, 1024}, "tenant-a");
+    EXPECT_EQ(prefetcher.QueryJobs(keys, "tenant-a"),
+              std::vector<uint8_t>({1, 1}));
+    EXPECT_EQ(prefetcher.QueryJobs(keys, "tenant-b"),
+              std::vector<uint8_t>({0, 0}));
+    gate->release.count_down();
+    prefetcher.Shutdown();
+    EXPECT_EQ(prefetcher.QueryJobs(keys, "tenant-a"),
+              std::vector<uint8_t>({0, 0}));
+}
+
 TEST_F(FileStoragePromotionTest,
        PrefetchFailureCountsPreExecutionAndUnexpectedAllocErrors) {
     const uint64_t before =

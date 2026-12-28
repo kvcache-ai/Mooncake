@@ -326,6 +326,25 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     });
 }
 
+std::string SsdPrefetcher::RemoteHolder(
+    const std::vector<Replica::Descriptor>& replicas) const {
+    auto route = ClassifySsdPrefetchRoute(replicas);
+    if (!route || route->holder_endpoint == local_rpc_addr_) return {};
+    return route->holder_endpoint;
+}
+
+std::vector<uint8_t> SsdPrefetcher::QueryJobs(
+    const std::vector<std::string>& keys, const std::string& tenant_id) const {
+    auto client = client_.lock();
+    if (!client) return {};
+    std::vector<uint8_t> active;
+    active.reserve(keys.size());
+    for (const auto& key : keys) {
+        active.push_back(Queued(ScopeTenantKey(client->tenant_id(), tenant_id, key)));
+    }
+    return active;
+}
+
 void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
                                      const std::vector<int64_t>& sizes,
                                      const std::string& tenant_id) {
@@ -367,7 +386,9 @@ void SsdPrefetcher::RunLocalPrefetch(const std::vector<std::string>& keys,
             raw_keys.push_back(keys[i]);
         }
     }
-    SubmitJob([client = std::move(client),
+    // Publish before acknowledging delegation, including time in the pool.
+    auto ticket = jobs_.Track(reserved);
+    SubmitJob([client = std::move(client), ticket,
                file_storage = std::move(file_storage), throttle, own_tenant,
                tenant_id, keys = std::move(raw_keys)]() {
         std::vector<std::string> local_keys;

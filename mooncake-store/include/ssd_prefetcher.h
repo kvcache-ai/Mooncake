@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "prefetch_throttle.h"
+#include "replica.h"
 #include "thread_pool.h"
 #include "types.h"
 
@@ -88,6 +89,10 @@ class SsdPrefetcher {
         job_gate_for_test_ = std::move(gate);
     }
 
+    std::string RemoteHolder(
+        const std::vector<Replica::Descriptor>& replicas) const;
+    std::vector<uint8_t> QueryJobs(const std::vector<std::string>& keys,
+                                   const std::string& tenant_id) const;
     bool Queued(const std::string& key) const { return jobs_.Active(key); }
 
    private:
