@@ -239,6 +239,8 @@ class WrappedMasterService {
     tl::expected<std::string, ErrorCode> ServiceReady();
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
+    [[nodiscard]] LocalSsdTaskDispatcher::OffloadQueueBacklog
+    GetOffloadQueueBacklog() const;
 
     tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>
     ListTenantQuotaSnapshots();

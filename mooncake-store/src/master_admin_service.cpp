@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string_view>
@@ -387,7 +388,9 @@ void MasterAdminServer::SetServiceDelegate(
         clear_storage_metrics = !service_available_;
     }
     if (clear_storage_metrics) {
-        MasterMetricManager::instance().project_storage_usage({});
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage({});
+        metrics.set_offload_queue_backlog(0, 0, 0);
     }
 }
 
@@ -400,7 +403,9 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
         service_available = service_available_;
     }
     if (!service_available) {
-        MasterMetricManager::instance().project_storage_usage({});
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage({});
+        metrics.set_offload_queue_backlog(0, 0, 0);
     }
 }
 
@@ -621,7 +626,20 @@ void MasterAdminServer::RefreshStorageMetrics() const {
     const auto service = AcquireActiveService();
     const auto storage = service ? service->GetStorageUsageSnapshot()
                                  : TieredStorageUsageSnapshot{};
-    MasterMetricManager::instance().project_storage_usage(storage);
+    const auto offload_backlog =
+        service ? service->GetOffloadQueueBacklog()
+                : LocalSsdTaskDispatcher::OffloadQueueBacklog{};
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(storage);
+    constexpr uint64_t kMaxInt64 =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    metrics.set_offload_queue_backlog(
+        static_cast<int64_t>(
+            std::min<uint64_t>(offload_backlog.queued_objects, kMaxInt64)),
+        static_cast<int64_t>(
+            std::min<uint64_t>(offload_backlog.queued_bytes, kMaxInt64)),
+        static_cast<int64_t>(std::min<uint64_t>(
+            offload_backlog.OldestPendingAgeMs(), kMaxInt64)));
 }
 
 template <typename Handler>

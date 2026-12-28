@@ -1755,6 +1755,56 @@ TEST_P(OffloadOnEvictAsyncStressTest, ConcurrentPutsLandingsRemovesUnmounts) {
     EXPECT_EQ(misfiled, 0u);
 }
 
+TEST_F(OffloadOnEvictAsyncTest,
+       OffloadQueueBacklogTracksAsyncEvictionLifecycle) {
+    auto service = Start();
+    const Owner owner = MountOwner(*service, "seg0", 0x10000000);
+    // Exceed 50% high watermark (32 MiB segment -> 20 MiB puts us above 50%).
+    PutAll(*service, owner, "k", 20);
+    EXPECT_EQ(service->GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(service->GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    MasterServiceTestPeer(*service).RunBatchEvictForTesting(0.25, 0.25);
+    const auto queued = service->GetOffloadQueueBacklog();
+    ASSERT_GE(queued.queued_objects, 2u);
+    EXPECT_EQ(queued.queued_bytes, queued.queued_objects * kObject);
+    ASSERT_TRUE(queued.oldest_enqueued_at.has_value());
+
+    // Early completion report (while k0 is still pending before heartbeat) and
+    // a duplicate completion report must decrement once and never underflow.
+    LandAs(*service, owner, "k0", /*token=*/0, /*ok=*/true);
+    LandAs(*service, owner, "k0", /*token=*/0, /*ok=*/true);
+    const auto after_early = service->GetOffloadQueueBacklog();
+    EXPECT_EQ(after_early.queued_objects, queued.queued_objects - 1);
+    EXPECT_EQ(after_early.queued_bytes, (queued.queued_objects - 1) * kObject);
+
+    // Heartbeat drain moves remaining pending tasks in flight -> pending
+    // backlog returns cleanly to zero, and duplicate post-drain completions do
+    // not underflow.
+    const auto taken = Take(*service, owner);
+    ASSERT_EQ(taken.size(), queued.queued_objects - 1);
+    const auto after_drain = service->GetOffloadQueueBacklog();
+    EXPECT_EQ(after_drain.queued_objects, 0u);
+    EXPECT_EQ(after_drain.queued_bytes, 0u);
+    EXPECT_FALSE(after_drain.oldest_enqueued_at.has_value());
+
+    Land(*service, owner, taken, /*ok=*/true);
+    Land(*service, owner, taken, /*ok=*/true);
+    EXPECT_EQ(service->GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(service->GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    // Queue another async round and verify client unmount clears pending
+    // backlog to zero.
+    PutAll(*service, owner, "m", 10);
+    MasterServiceTestPeer(*service).RunBatchEvictForTesting(0.25, 0.25);
+    ASSERT_GT(service->GetOffloadQueueBacklog().queued_objects, 0u);
+    ASSERT_TRUE(service->UnmountLocalDiskSegment(owner.client_id).has_value());
+    const auto after_unmount = service->GetOffloadQueueBacklog();
+    EXPECT_EQ(after_unmount.queued_objects, 0u);
+    EXPECT_EQ(after_unmount.queued_bytes, 0u);
+    EXPECT_FALSE(after_unmount.oldest_enqueued_at.has_value());
+}
+
 INSTANTIATE_TEST_SUITE_P(ForceEvict, OffloadOnEvictAsyncStressTest,
                          ::testing::Bool());
 

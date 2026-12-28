@@ -132,6 +132,16 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 
 > **Warning:** Do not combine `--offload_on_evict=true` with OpLog (`--enable_oplog=true`) if you rely on automatic `LOCAL_DISK` offload. `--offload_on_evict=true` disables `PutEnd` enqueueing, while OpLog takes precedence in memory eviction (`OpLogReclaimer` instead of `OffloadingReclaimer`), so neither normal offload enqueue path runs.
 
+### Master offload queue backlog metrics
+
+Across all offload modes (eager write-through, `--offload_on_evict`, and `--offload_on_evict_async`), the master admin HTTP server (`/metrics`, `/metrics/summary`, and periodic metric logs) exports pending offload queue backlog gauges refreshed from `LocalSsdTaskDispatcher` without scanning pending queue entries:
+
+- `master_offload_queue_queued_objects`: number of pending SSD offload tasks currently awaiting heartbeat dispatch across all registered clients.
+- `master_offload_queue_queued_bytes`: total bytes of pending SSD offload tasks awaiting heartbeat dispatch (counting positive task sizes).
+- `master_offload_queue_oldest_pending_age_ms`: age in milliseconds of the oldest pending SSD offload task awaiting heartbeat dispatch (`0` when all pending queues are empty).
+
+Pair these gauges with `master_offload_enqueued_total` and `master_offload_completed_total` to see whether SSD writeback is keeping up. They return to `0` once queues drain, when clients unmount, or when the master admin server stops or loses serving availability.
+
 (ssd-offload-async-offload-on-evict)=
 
 ### Asynchronous offload-on-evict (`--offload_on_evict_async`)

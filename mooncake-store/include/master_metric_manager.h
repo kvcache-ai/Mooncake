@@ -390,6 +390,18 @@ class MasterMetricManager {
     void inc_offload_cancelled(const std::string& client_id, int64_t val = 1);
     void inc_offload_enqueue_rejected(const std::string& client_id,
                                       int64_t val = 1);
+    // Observability projection of pending SSD offload queue backlog across all
+    // registered clients. Refreshed from LocalSsdTaskDispatcher without
+    // scanning pending entries by MasterAdminServer::RefreshStorageMetrics()
+    // before /metrics, /metrics/summary, and periodic admin metric logs, and
+    // reset to zero when the service becomes unavailable or the admin server
+    // stops. Direct callers without MasterAdminServer must project snapshots
+    // explicitly rather than reading these gauges directly.
+    void set_offload_queue_backlog(int64_t queued_objects, int64_t queued_bytes,
+                                   int64_t oldest_pending_age_ms);
+    int64_t get_offload_queue_queued_objects();
+    int64_t get_offload_queue_queued_bytes();
+    int64_t get_offload_queue_oldest_pending_age_ms();
     // Async offload-on-evict (--offload_on_evict_async); never touched with
     // it off.
     // Memory queued for offload by eviction whose copy has not ended yet.
@@ -867,6 +879,9 @@ class MasterMetricManager {
     ylt::metric::dynamic_counter_1t offload_failed_total_;
     ylt::metric::dynamic_counter_1t offload_cancelled_total_;
     ylt::metric::dynamic_counter_1t offload_enqueue_rejected_total_;
+    ylt::metric::gauge_t offload_queue_queued_objects_;
+    ylt::metric::gauge_t offload_queue_queued_bytes_;
+    ylt::metric::gauge_t offload_queue_oldest_pending_age_ms_;
     ylt::metric::gauge_t offload_evict_pending_bytes_;
     ylt::metric::gauge_t offload_evict_pending_objects_;
     ylt::metric::gauge_t offload_evict_stalled_bytes_;

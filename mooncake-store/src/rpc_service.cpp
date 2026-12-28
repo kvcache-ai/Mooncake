@@ -2003,6 +2003,11 @@ TieredStorageUsageSnapshot WrappedMasterService::GetStorageUsageSnapshot()
     return master_service_.GetStorageUsageSnapshot();
 }
 
+LocalSsdTaskDispatcher::OffloadQueueBacklog
+WrappedMasterService::GetOffloadQueueBacklog() const {
+    return master_service_.GetOffloadQueueBacklog();
+}
+
 tl::expected<std::vector<TenantQuotaSnapshot>, ErrorCode>
 WrappedMasterService::ListTenantQuotaSnapshots() {
     const TenantQuotaPolicy* quota = master_service_.tenant_quota_policy();
