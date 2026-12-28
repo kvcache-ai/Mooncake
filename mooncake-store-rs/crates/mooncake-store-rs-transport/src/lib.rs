@@ -9,6 +9,60 @@ use serde::{Deserialize, Serialize};
 pub use classic::{ClassicEngineConfig, ClassicTransferEngine, ClassicTransportProtocol};
 pub use tent::{SegmentBuffer, SegmentInfo, SegmentKind, TentEngine, TentEngineConfig};
 
+/// Memory type and CUDA device ordinal of a registered range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryKind {
+    Host,
+    Cuda(i32),
+    Ascend,
+}
+
+impl MemoryKind {
+    pub fn of(ptr: *mut c_void) -> Result<Self, String> {
+        if ascend_pointer_is_device(ptr) == Some(true) {
+            return Ok(Self::Ascend);
+        }
+        Ok(
+            match mooncake_store_rs_transport_sys::cuda_pointer_device(ptr as usize)? {
+                Some(device_id) => Self::Cuda(device_id),
+                None => Self::Host,
+            },
+        )
+    }
+
+    /// # Safety
+    /// The source must be ready and match this memory kind. Both ranges must
+    /// be live and non-overlapping for `len` bytes, with a writable host destination.
+    pub unsafe fn copy_to_host(
+        self,
+        dst: *mut u8,
+        src: *const c_void,
+        len: usize,
+    ) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Host => {
+                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst, len);
+                Ok(())
+            }
+            Self::Cuda(device_id) => mooncake_store_rs_transport_sys::cuda_copy_to_host(
+                device_id,
+                src as usize,
+                dst.cast(),
+                len,
+            ),
+            Self::Ascend => {
+                let mut host = vec![0u8; len];
+                ascend_copy_d2h(host.as_mut_ptr().cast(), src, len)?;
+                std::ptr::copy_nonoverlapping(host.as_ptr(), dst, len);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Ascend device-memory helpers used by the client when a put_from source or a
 /// get_into destination is NPU memory: the store copies through host memory on
 /// the CPU, so device ranges must be staged with ACL copies.

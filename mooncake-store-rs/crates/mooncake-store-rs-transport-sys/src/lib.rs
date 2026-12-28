@@ -188,6 +188,55 @@ fn current_module_path() -> Option<PathBuf> {
     }
 }
 
+// Both native shims export the same helpers. Pure Rust transports need neither library.
+struct CudaApi {
+    pointer_device: unsafe extern "C" fn(*const c_void, *mut c_int) -> c_int,
+    memcpy_d2h: unsafe extern "C" fn(c_int, *mut c_void, *const c_void, usize) -> c_int,
+}
+
+static CUDA: std::sync::OnceLock<CudaApi> = std::sync::OnceLock::new();
+
+fn bind_cuda(shim: DynamicLibrary) -> Option<()> {
+    let api = CudaApi {
+        pointer_device: load_symbol(shim, "mooncake_cuda_pointer_device")?,
+        memcpy_d2h: load_symbol(shim, "mooncake_cuda_device_memcpy_d2h")?,
+    };
+    CUDA.get_or_init(|| api);
+    Some(())
+}
+
+pub fn cuda_pointer_device(addr: usize) -> Result<Option<i32>, String> {
+    let Some(api) = CUDA.get() else {
+        return Ok(None);
+    };
+    let mut device_id = -1;
+    let rc = unsafe { (api.pointer_device)(addr as *const c_void, &mut device_id) };
+    if rc == -2 {
+        return Err(
+            "CUDA memory is unsupported in this CPU-only build. Rebuild Store-RS with USE_CUDA=ON"
+                .into(),
+        );
+    }
+    if rc != 0 {
+        return Err(format!("CUDA pointer query failed (rc={rc})"));
+    }
+    Ok((device_id >= 0).then_some(device_id))
+}
+
+pub unsafe fn cuda_copy_to_host(
+    device_id: i32,
+    source: usize,
+    dst: *mut c_void,
+    len: usize,
+) -> Result<(), String> {
+    let api = CUDA.get().ok_or("CUDA shim unavailable")?;
+    let rc = (api.memcpy_d2h)(device_id, dst, source as *const c_void, len);
+    if rc != 0 {
+        return Err(format!("CUDA D2H copy failed (rc={rc})"));
+    }
+    Ok(())
+}
+
 pub mod classic {
     #![allow(non_snake_case)]
 
@@ -324,6 +373,7 @@ pub mod classic {
     fn load_api() -> Option<ClassicApi> {
         let transfer_engine = load_library_from_spec(CLASSIC_TE_LIBRARY)?;
         let shim = load_library_from_spec(CLASSIC_SHIM_LIBRARY)?;
+        super::bind_cuda(shim)?;
         Some(ClassicApi {
             create_transfer_engine: load_symbol(shim, "mooncake_classic_create_engine")?,
             get_local_ip_and_port: load_symbol(transfer_engine, "getLocalIpAndPort")?,
@@ -730,6 +780,7 @@ pub mod tent {
     fn load_api() -> Option<TentApi> {
         let tent_shared = load_library_from_spec(TENT_SHARED_LIBRARY)?;
         let shim = load_library_from_spec(TENT_SHIM_LIBRARY)?;
+        super::bind_cuda(shim)?;
         Some(TentApi {
             load_config_from_file: load_symbol(tent_shared, "tent_load_config_from_file")?,
             set_config: load_symbol(tent_shared, "tent_set_config")?,

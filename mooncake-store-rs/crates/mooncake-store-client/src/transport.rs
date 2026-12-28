@@ -380,6 +380,10 @@ impl StoreTransportFactory for ClassicTeTransportFactory {
 }
 
 impl StoreTransport for TentStoreTransport {
+    fn supports_cuda_buffers(&self) -> bool {
+        true
+    }
+
     fn segment_name(&self) -> Result<String> {
         TentEngine::segment_name(&self.0)
     }
@@ -1004,6 +1008,10 @@ impl StoreTransport for ClassicTeTransport {
             self.config.transport_protocol(),
             mooncake_store_rs_transport::ClassicTransportProtocol::Rdma
         ) && self.config.gid_index_value().is_none()
+    }
+
+    fn supports_cuda_buffers(&self) -> bool {
+        true
     }
 
     fn segment_name(&self) -> Result<String> {

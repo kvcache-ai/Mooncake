@@ -59,10 +59,30 @@ The client filters repeated keys before splitting the batch. Each shard
 protects all original keys during allocation and tenant quota eviction.
 If one shard fails, the other shards keep their individual results.
 
-Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
-matching the upstream Mooncake Python API. CUDA buffers are transferred as
-registered sources and are not read by the CPU; writes therefore require remote
-registered-transfer placement and publish routes without a CPU payload checksum.
+In real mode, `put_from` and `batch_put_from` can write KV cache data from CUDA device
+memory. {ref}`Build Store-RS <build-with-store-rs>` with `-DUSE_CUDA=ON` and register
+the GPU buffer with `register_buffer(ptr, size)`. Each key uses one contiguous
+range within a registered buffer. CPU-only builds reject CUDA memory they can
+identify through an already loaded driver. Pass only host pointers to these builds.
+
+`register_buffer` registers the address range without waiting for CUDA writes.
+Before calling `put_from` or `batch_put_from`, wait for all streams writing the
+source ranges to finish those writes. For example, record a CUDA event after
+the last write on the producer stream and call `event.synchronize()` before PUT.
+Keep the source ranges registered, allocated, and unchanged until the copy completes.
+
+- **Local DRAM replica** — Store-RS copies the KV data directly from the GPU
+  into the replica's final location in host memory (D2H).
+- **Remote DRAM replica** — Store-RS passes the registered CUDA address to
+  Classic TE or TENT. The transport selects the transfer path, including any
+  internal staging. Successful registration does not guarantee GPUDirect RDMA
+  or a usable route to every peer. If the transport cannot reach the target,
+  the PUT fails without a Store-RS staging retry.
+
+If transport registration fails, `register_buffer` returns an error.
+
+Store-RS computes a checksum from a local DRAM replica and records it on
+every replica. With only remote replicas, Store-RS leaves the checksum unset.
 
 `setup(...)` accepts `eviction_high_watermark_percent=` and
 `eviction_low_watermark_percent=` for storage-role runtimes. The same values can come from
