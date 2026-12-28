@@ -78,6 +78,10 @@ void tcpTransportSetSessionProgressHookForTest(
     int (*hook)(int, bool) noexcept) noexcept;
 void tcpTransportSetStartTransferMetadataHookForTest(
     void (*hook)() noexcept) noexcept;
+void tcpTransportSetLaneIdlePeekFailureInjectionHookForTest(
+    bool (*hook)(size_t) noexcept) noexcept;
+void tcpTransportSetLaneHandoffPostFailureInjectionHookForTest(
+    bool (*hook)() noexcept) noexcept;
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
 }  // namespace mooncake
 #endif
@@ -111,6 +115,8 @@ enum LaneTestEvent {
     kLaneAdmissionTimerFired = 15,
     kLaneAdmissionTimerLate = 16,
     kLaneAdmissionHardRejected = 17,
+    kLanePumpRun = 18,
+    kLaneHandoff = 19,
 };
 
 enum WorkFailureReasonForTest {
@@ -171,6 +177,11 @@ std::atomic<int> admission_timer_armed_count{0};
 std::atomic<int> admission_timer_fired_count{0};
 std::atomic<int> admission_timer_late_count{0};
 std::atomic<int> admission_hard_rejection_count{0};
+std::atomic<int> lane_pump_run_count{0};
+std::atomic<int> lane_handoff_count{0};
+std::atomic<int> idle_peek_injection_call_count{0};
+std::atomic<int> busy_count_at_idle_peek_injection{-1};
+std::atomic<int> handoff_post_injection_call_count{0};
 std::atomic<int> queue_full_failure_count{0};
 std::atomic<int> queue_timeout_failure_count{0};
 std::atomic<int> connect_failure_count{0};
@@ -246,6 +257,11 @@ void resetLaneTestState() noexcept {
     admission_timer_fired_count.store(0, std::memory_order_release);
     admission_timer_late_count.store(0, std::memory_order_release);
     admission_hard_rejection_count.store(0, std::memory_order_release);
+    lane_pump_run_count.store(0, std::memory_order_release);
+    lane_handoff_count.store(0, std::memory_order_release);
+    idle_peek_injection_call_count.store(0, std::memory_order_release);
+    busy_count_at_idle_peek_injection.store(-1, std::memory_order_release);
+    handoff_post_injection_call_count.store(0, std::memory_order_release);
     queue_full_failure_count.store(0, std::memory_order_release);
     queue_timeout_failure_count.store(0, std::memory_order_release);
     connect_failure_count.store(0, std::memory_order_release);
@@ -276,6 +292,21 @@ bool failSecondLaneConnectAttemptOnce(size_t) noexcept {
 bool failLaneOneAndTwoConnectAttempt(size_t lane_id) noexcept {
     lane_connect_injection_call_count.fetch_add(1, std::memory_order_relaxed);
     return lane_id == 1 || lane_id == 2;
+}
+
+// The first idle peek is the pump's after connect; the second is the lane
+// taking the next item itself when its first request finishes.
+bool failSecondIdlePeekOnce(size_t) noexcept {
+    const int call = idle_peek_injection_call_count.fetch_add(1) + 1;
+    if (call != 2) return false;
+    busy_count_at_idle_peek_injection.store(
+        lane_busy_count.load(std::memory_order_acquire),
+        std::memory_order_release);
+    return true;
+}
+
+bool failFirstHandoffPostOnce() noexcept {
+    return handoff_post_injection_call_count.fetch_add(1) == 0;
 }
 
 void releaseLaneConnectHandler() noexcept {
@@ -375,6 +406,10 @@ void observeLaneState(int event, size_t queue_depth, uint64_t,
         admission_timer_late_count.fetch_add(1, std::memory_order_relaxed);
     if (event == kLaneAdmissionHardRejected)
         admission_hard_rejection_count.fetch_add(1, std::memory_order_relaxed);
+    if (event == kLanePumpRun)
+        lane_pump_run_count.fetch_add(1, std::memory_order_relaxed);
+    if (event == kLaneHandoff)
+        lane_handoff_count.fetch_add(1, std::memory_order_relaxed);
 }
 
 void observeWorkFailureReason(int reason) noexcept {
@@ -510,6 +545,8 @@ class ScopedLaneHooks {
         tcpTransportSetLaneAdmissionHandlerHookForTest(nullptr);
         tcpTransportSetLaneObserverHookForTest(nullptr);
         tcpTransportSetLaneFailureReasonHookForTest(nullptr);
+        tcpTransportSetLaneIdlePeekFailureInjectionHookForTest(nullptr);
+        tcpTransportSetLaneHandoffPostFailureInjectionHookForTest(nullptr);
         active_ = false;
     }
 
@@ -3129,6 +3166,193 @@ TEST(TcpWriteVisibilityTest,
 
 TEST(TcpWriteVisibilityTest, LaneTerminalTypesAreMoveOnly) {
     EXPECT_TRUE(tcpTransportLaneTypesAreMoveOnlyForTest());
+}
+
+namespace {
+constexpr int kHandoffRequestCount = 8;
+constexpr size_t kHandoffLength = 64 * 1024;
+
+// One lane; the peer holds the first ACK, so the other requests are queued
+// behind it when it finishes (submitTransfer queues synchronously).
+void submitBehindHeldFirstAck(EngineHandle& h, ReusingWriteServer& peer,
+                              Transport::BatchID* batch_id,
+                              std::vector<uint64_t>* addresses) {
+    std::vector<TransferRequest> requests;
+    for (int i = 0; i < kHandoffRequestCount; ++i) {
+        const uint64_t target = h.remote_base + i * kHandoffLength;
+        requests.push_back(makeWriteRequest(h, kHandoffLength, target));
+        addresses->push_back(target);
+    }
+    *batch_id = h.engine->allocateBatchID(kHandoffRequestCount);
+    ASSERT_TRUE(h.engine->submitTransfer(*batch_id, requests).ok());
+    ASSERT_TRUE(peer.waitForFirstRequest(std::chrono::seconds(5)));
+}
+
+std::vector<TransferStatusEnum> handoffTaskStatuses(
+    TransferEngine* engine, Transport::BatchID batch_id) {
+    std::vector<TransferStatusEnum> statuses;
+    for (int i = 0; i < kHandoffRequestCount; ++i) {
+        TransferStatus status;
+        status.s = TransferStatusEnum::WAITING;
+        EXPECT_TRUE(engine->getTransferStatus(batch_id, i, status).ok());
+        statuses.push_back(status.s);
+    }
+    return statuses;
+}
+
+bool waitForHandoffs(int count) {
+    return waitForPredicate(
+        [count] {
+            return lane_handoff_count.load(std::memory_order_acquire) >= count;
+        },
+        std::chrono::seconds(5));
+}
+}  // namespace
+
+TEST(TcpWriteVisibilityTest, FinishedLaneStartsNextQueuedRequestWithoutPump) {
+    ScopedEnvVar io_threads("MC_NUM_TCP_IO_THREADS", "4");
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar queue_capacity("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "16");
+    ScopedLaneHooks hooks;
+    const char* env = std::getenv("MC_METADATA_SERVER");
+    const std::string metadata_server = env ? env : "P2PHANDSHAKE";
+
+    ReusingWriteServer fake_peer(/*hold_first_ack=*/true);
+    ASSERT_TRUE(fake_peer.ok());
+
+    EngineHandle h;
+    h.init(metadata_server, "127.0.0.2:18171",
+           kHandoffRequestCount * kHandoffLength);
+    ASSERT_TRUE(h.ok);
+    pointTcpSegmentAt(h, fake_peer.port());
+
+    Transport::BatchID batch_id = 0;
+    std::vector<uint64_t> addresses;
+    ASSERT_NO_FATAL_FAILURE(
+        submitBehindHeldFirstAck(h, fake_peer, &batch_id, &addresses));
+
+    const int pump_runs_before =
+        lane_pump_run_count.load(std::memory_order_acquire);
+    fake_peer.releaseFirstAck();
+    ASSERT_TRUE(waitForBatchTerminal(h.engine.get(), batch_id,
+                                     kHandoffRequestCount,
+                                     std::chrono::seconds(10)));
+    ASSERT_TRUE(waitForHandoffs(kHandoffRequestCount - 1));
+
+    EXPECT_EQ(handoffTaskStatuses(h.engine.get(), batch_id),
+              std::vector<TransferStatusEnum>(kHandoffRequestCount,
+                                              TransferStatusEnum::COMPLETED));
+    EXPECT_EQ(fake_peer.acceptedCount(), 1);
+    EXPECT_EQ(fake_peer.requestAddresses(), addresses);
+    // Every later request is started by the lane that finished the one
+    // before it. The pump runs at most twice: one left over from submit and
+    // one when the queue empties. Before, it ran once per request.
+    EXPECT_EQ(lane_handoff_count.load(std::memory_order_acquire),
+              kHandoffRequestCount - 1);
+    EXPECT_LE(
+        lane_pump_run_count.load(std::memory_order_acquire) - pump_runs_before,
+        2);
+
+    hooks.reset();
+    (void)h.engine->freeBatchID(batch_id);
+}
+
+TEST(TcpWriteVisibilityTest, FinishedLaneFindingPeerClosedLeavesWorkToPump) {
+    ScopedEnvVar io_threads("MC_NUM_TCP_IO_THREADS", "4");
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar queue_capacity("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "16");
+    ScopedLaneHooks hooks;
+    tcpTransportSetLaneIdlePeekFailureInjectionHookForTest(
+        failSecondIdlePeekOnce);
+    const char* env = std::getenv("MC_METADATA_SERVER");
+    const std::string metadata_server = env ? env : "P2PHANDSHAKE";
+
+    ReusingWriteServer fake_peer(/*hold_first_ack=*/true);
+    ASSERT_TRUE(fake_peer.ok());
+
+    EngineHandle h;
+    h.init(metadata_server, "127.0.0.2:18172",
+           kHandoffRequestCount * kHandoffLength);
+    ASSERT_TRUE(h.ok);
+    pointTcpSegmentAt(h, fake_peer.port());
+
+    Transport::BatchID batch_id = 0;
+    std::vector<uint64_t> addresses;
+    ASSERT_NO_FATAL_FAILURE(
+        submitBehindHeldFirstAck(h, fake_peer, &batch_id, &addresses));
+
+    fake_peer.releaseFirstAck();
+    ASSERT_TRUE(waitForBatchTerminal(h.engine.get(), batch_id,
+                                     kHandoffRequestCount,
+                                     std::chrono::seconds(10)));
+    ASSERT_TRUE(waitForHandoffs(kHandoffRequestCount - 2));
+
+    // The peek failed when the first request finished, so the lane dropped
+    // its socket instead of taking the second request. The pump reconnected
+    // and sent the second request first on the new connection.
+    EXPECT_EQ(busy_count_at_idle_peek_injection.load(std::memory_order_acquire),
+              1);
+    EXPECT_EQ(handoffTaskStatuses(h.engine.get(), batch_id),
+              std::vector<TransferStatusEnum>(kHandoffRequestCount,
+                                              TransferStatusEnum::COMPLETED));
+    EXPECT_EQ(fake_peer.acceptedCount(), 2);
+    EXPECT_EQ(fake_peer.requestAddresses(), addresses);
+    EXPECT_EQ(session_failure_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(connect_failure_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(lane_handoff_count.load(std::memory_order_acquire),
+              kHandoffRequestCount - 2);
+
+    hooks.reset();
+    (void)h.engine->freeBatchID(batch_id);
+}
+
+TEST(TcpWriteVisibilityTest, FailedHandoffPostFailsOnlyThatRequest) {
+    ScopedEnvVar io_threads("MC_NUM_TCP_IO_THREADS", "4");
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar queue_capacity("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "16");
+    ScopedLaneHooks hooks;
+    tcpTransportSetLaneHandoffPostFailureInjectionHookForTest(
+        failFirstHandoffPostOnce);
+    const char* env = std::getenv("MC_METADATA_SERVER");
+    const std::string metadata_server = env ? env : "P2PHANDSHAKE";
+
+    ReusingWriteServer fake_peer(/*hold_first_ack=*/true);
+    ASSERT_TRUE(fake_peer.ok());
+
+    EngineHandle h;
+    h.init(metadata_server, "127.0.0.2:18173",
+           kHandoffRequestCount * kHandoffLength);
+    ASSERT_TRUE(h.ok);
+    pointTcpSegmentAt(h, fake_peer.port());
+
+    Transport::BatchID batch_id = 0;
+    std::vector<uint64_t> addresses;
+    ASSERT_NO_FATAL_FAILURE(
+        submitBehindHeldFirstAck(h, fake_peer, &batch_id, &addresses));
+
+    fake_peer.releaseFirstAck();
+    ASSERT_TRUE(waitForBatchTerminal(h.engine.get(), batch_id,
+                                     kHandoffRequestCount,
+                                     std::chrono::seconds(10)));
+    ASSERT_TRUE(waitForHandoffs(kHandoffRequestCount - 3));
+
+    // The second request fails without reaching the peer; the lane closes
+    // its socket, and the pump reconnects for the rest.
+    std::vector<TransferStatusEnum> expected(kHandoffRequestCount,
+                                             TransferStatusEnum::COMPLETED);
+    expected[1] = TransferStatusEnum::FAILED;
+    std::vector<uint64_t> expected_addresses = addresses;
+    expected_addresses.erase(expected_addresses.begin() + 1);
+    EXPECT_EQ(handoffTaskStatuses(h.engine.get(), batch_id), expected);
+    EXPECT_EQ(fake_peer.acceptedCount(), 2);
+    EXPECT_EQ(fake_peer.requestAddresses(), expected_addresses);
+    EXPECT_EQ(session_failure_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(connect_failure_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(lane_handoff_count.load(std::memory_order_acquire),
+              kHandoffRequestCount - 3);
+
+    hooks.reset();
+    (void)h.engine->freeBatchID(batch_id);
 }
 #endif
 
