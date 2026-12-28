@@ -17,6 +17,7 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle*, void*) {
 }
 
 extern "C" {
+int live_handles = 0;
 int fabric_calls = 0;
 int plain_calls = 0;
 CUresult fabric_result = CUDA_ERROR_NOT_PERMITTED;
@@ -40,13 +41,14 @@ CUresult cuMemGetAllocationGranularity(size_t* size, const CUmemAllocationProp*,
 
 CUresult cuMemCreate(CUmemGenericAllocationHandle* handle, size_t,
                      const CUmemAllocationProp* prop, unsigned long long) {
-    *handle = 1;
-    if (prop->requestedHandleTypes) {
-        ++fabric_calls;
-        return fabric_result;
+    const bool fabric = prop->requestedHandleTypes != 0;
+    ++(fabric ? fabric_calls : plain_calls);
+    const CUresult result = fabric ? fabric_result : plain_result;
+    if (result == CUDA_SUCCESS) {
+        *handle = 1;
+        ++live_handles;
     }
-    ++plain_calls;
-    return plain_result;
+    return result;
 }
 
 CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t, size_t, CUdeviceptr,
@@ -64,5 +66,8 @@ CUresult cuMemSetAccess(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) {
     return CUDA_SUCCESS;
 }
 
-CUresult cuMemRelease(CUmemGenericAllocationHandle) { return CUDA_SUCCESS; }
+CUresult cuMemRelease(CUmemGenericAllocationHandle) {
+    --live_handles;
+    return CUDA_SUCCESS;
+}
 }
