@@ -2419,8 +2419,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     }
 
     // Step 2: Group bucket plans by physical disk and run distinct disks in
-    // parallel. Each disk opens at most one bucket file at a time to bound
-    // open file descriptors under RLIMIT_NOFILE.
+    // parallel. Non-uring reads open one bucket file per disk at a time;
+    // io_uring reads open up to kMaxOpenBucketFiles per disk at a time (and
+    // flush/retry once on EMFILE) to bound open file descriptors under
+    // RLIMIT_NOFILE.
     using DiskBucketEntry = std::pair<int64_t, std::vector<ReadPlan>*>;
     std::map<int, std::vector<DiskBucketEntry>> per_disk_buckets;
     for (auto& [bucket_id, read_plans] : bucket_read_plans) {
@@ -2661,7 +2663,19 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
 
+#ifdef USE_URING
+            int open_errno = 0;
+            auto file_res =
+                OpenFile(filepath_res.value(), FileMode::Read, false,
+                         uring_buckets.empty() ? nullptr : &open_errno);
+            if (!file_res && open_errno == EMFILE) {
+                auto group_result = read_uring_group();
+                if (!group_result) return group_result;
+                file_res = OpenFile(filepath_res.value(), FileMode::Read);
+            }
+#else
             auto file_res = OpenFile(filepath_res.value(), FileMode::Read);
+#endif
             if (!file_res) {
                 LOG(ERROR) << "Failed to open bucket file: "
                            << filepath_res.value();
@@ -5372,7 +5386,7 @@ BucketStorageBackend::GetBucketMetadataPath(int64_t bucket_id,
 
 tl::expected<std::unique_ptr<StorageFile>, ErrorCode>
 BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
-                               bool direct_write) const {
+                               bool direct_write, int* open_errno) const {
     int flags = O_CLOEXEC;
     int access_mode = 0;
     switch (mode) {
@@ -5414,6 +5428,12 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
     int fd = open(path.c_str(), flags | access_mode, 0644);
     if (fd < 0) {
         const int err = errno;
+        if (open_errno) {
+            *open_errno = err;
+            if (err == EMFILE) {
+                return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+            }
+        }
         LOG(ERROR) << "Failed to open file: " << path << ", errno=" << err
                    << " (" << strerror(err) << ")";
         NotifyDiskError(err, "open");

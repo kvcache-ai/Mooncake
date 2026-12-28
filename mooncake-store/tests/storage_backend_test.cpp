@@ -7581,6 +7581,47 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringBoundsOpenFiles) {
                   values[i])
             << keys[i];
     }
+
+    // Even below kMaxOpenBucketFiles (32), hitting EMFILE flushes the current
+    // non-empty io_uring group and retries without reporting a disk error.
+    std::vector<std::pair<int, std::string>> reported;
+    storage_backend.SetDiskErrorObserver([&reported](int err, const char* op) {
+        reported.emplace_back(err, op);
+    });
+    const auto cur_open_fds = std::distance(
+        fs::directory_iterator("/proc/self/fd", ec), fs::directory_iterator{});
+    ASSERT_FALSE(ec);
+    limited.rlim_cur = static_cast<rlim_t>(cur_open_fds) + 8;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limited), 0);
+
+    for (auto& buf : read_buffers) std::memset(buf.get(), 0, kValueSize);
+    for (int i = 0; i < kBuckets; ++i) {
+        load_batch.at(keys[i]).ptr = read_buffers[i].get();
+    }
+    auto tight_load = storage_backend.BatchLoad(load_batch);
+    ASSERT_TRUE(tight_load.has_value()) << tight_load.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = load_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+    for (auto& [k, s] : staged_batch) s.ptr = nullptr;
+    auto tight_staged = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(tight_staged.has_value()) << tight_staged.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+    EXPECT_TRUE(reported.empty());
 }
 
 // A failed read reports its errno to the disk-error observer once per batch,
