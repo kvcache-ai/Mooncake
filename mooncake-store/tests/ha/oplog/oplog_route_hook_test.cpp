@@ -162,15 +162,84 @@ class OpLogRouteHookTest : public ::testing::Test {
     std::unique_ptr<Namespace> ns_;
 };
 
+void PublishProcessing(const metadata::WriteGuard& guard,
+                       bool with_complete = false) {
+    std::vector<Replica> replicas;
+    replicas.emplace_back("file", 128, ReplicaStatus::PROCESSING);
+    if (with_complete)
+        replicas.emplace_back("old", 128, ReplicaStatus::COMPLETE);
+    (void)guard.Publish(UUID{1, 2}, std::chrono::system_clock::now(), 128,
+                        std::move(replicas), std::nullopt, false,
+                        ObjectDataType::UNKNOWN, "");
+}
+
+TEST_F(OpLogRouteHookTest, ProcessingReplacementRemovesPreviousGeneration) {
+    const auto original = PublishRecorded(ns(), "k");
+    ASSERT_NE(original, 0u);
+    {
+        auto write = ns().objects.Write("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(write.has_value() && write->has_value());
+        auto& guard = write->value();
+        guard.TearDown();
+        PublishProcessing(guard);
+        EXPECT_NE(guard.generation(), original);
+    }
+    ASSERT_TRUE(ns().objects.Contains("k"));
+    ASSERT_TRUE(backend()->WaitForRecords(2));
+    const auto records = backend()->Records();
+    EXPECT_EQ(records[0].op_type, OpType::PUT_END);
+    EXPECT_EQ(records[1].op_type, OpType::REMOVE);
+    EXPECT_EQ(records[1].key, "k");
+}
+
+TEST_F(OpLogRouteHookTest, LastCompleteReplicaRemovalRunsDurableCallback) {
+    {
+        auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(created.has_value());
+        PublishProcessing(*created, true);
+    }
+    auto done = std::make_shared<std::promise<OpType>>();
+    auto durable = done->get_future();
+    {
+        auto write = ns().objects.Write("k", WriteChange::kReplicasRemoved);
+        ASSERT_TRUE(write.has_value() && write->has_value());
+        auto& guard = write->value();
+        ASSERT_TRUE(hook_->AttachDurableCallback(
+            guard,
+            [done](const OpLogEntry& e) { done->set_value(e.op_type); }));
+        ASSERT_EQ(guard.metadata().PopReplicas(Replica::fn_is_completed).size(),
+                  1u);
+        guard.Commit();
+    }
+    ASSERT_EQ(durable.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(durable.get(), OpType::REMOVE);
+    EXPECT_EQ(Count(backend()->Records(), OpType::REMOVE, "k"), 1u);
+    EXPECT_TRUE(failures_.empty());
+}
+
+TEST_F(OpLogRouteHookTest, SkippedPublishReportsUnsatisfiableCallback) {
+    {
+        auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(created.has_value());
+        ASSERT_TRUE(
+            hook_->AttachDurableCallback(*created, [](const OpLogEntry&) {
+                ADD_FAILURE() << "No record became durable";
+            }));
+        PublishProcessing(*created);
+    }
+    ASSERT_EQ(failures_.size(), 1u);
+    EXPECT_EQ(failures_[0].first, "k");
+    EXPECT_EQ(failures_[0].second, ErrorCode::INVALID_PARAMS);
+    writer_->Stop();
+    EXPECT_TRUE(backend()->Records().empty());
+}
+
 TEST_F(OpLogRouteHookTest, ProcessingOnlyPublishWaitsForPutEnd) {
     {
         auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);
         ASSERT_TRUE(created.has_value());
-        std::vector<Replica> replicas;
-        replicas.emplace_back("file", 128, ReplicaStatus::PROCESSING);
-        (void)created->Publish(UUID{1, 2}, std::chrono::system_clock::now(),
-                               128, std::move(replicas), std::nullopt, false,
-                               ObjectDataType::UNKNOWN, "");
+        PublishProcessing(*created);
     }
     ASSERT_TRUE(ns().objects.Contains("k"));
     auto done = std::make_shared<std::promise<void>>();

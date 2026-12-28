@@ -15,6 +15,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -28,8 +29,9 @@ namespace mooncake {
 
 class OpLogRouteHook : public metadata::WriteHook {
    public:
-    // Skip leaves this hook's reservation unused (e.g. PutStart). Remove
-    // records a deletion. A string, including an empty one, records PUT_END.
+    // Skip suppresses a new write only if no previous generation was lost.
+    // Replica removal or replacement with no readable payload needs REMOVE.
+    // A string, including an empty one, records PUT_END.
     struct Skip {};
     struct Remove {};
     using Record = std::variant<Skip, Remove, std::string>;
@@ -69,13 +71,15 @@ class OpLogRouteHook : public metadata::WriteHook {
         if (!reserved) {
             return tl::make_unexpected(reserved.error());
         }
-        reservation = std::make_unique<Reservation>(this, std::move(*reserved));
+        reservation =
+            std::make_unique<Reservation>(this, guard, std::move(*reserved));
         return {};
     }
 
     // Attach once before mutation. The callback runs on the writer's
     // callback thread after durability. Capture an ObjectRef by value,
     // never the guard, and keep the namespace alive until the writer stops.
+    // A skipped record cannot become durable and reports INVALID_PARAMS.
     [[nodiscard]] bool AttachDurableCallback(
         const metadata::WriteGuard& guard,
         OrderedOpLogWriter::DurableCallback callback) const {
@@ -104,7 +108,19 @@ class OpLogRouteHook : public metadata::WriteHook {
         Record record = Remove{};
         if (change != metadata::WriteChange::kKeyRemoved) {
             record = serializer_(guard);
-            if (std::holds_alternative<Skip>(record)) return;
+            if (std::holds_alternative<Skip>(record)) {
+                const bool lost_generation =
+                    held->original_ && (!guard.has_object() ||
+                                        guard.generation() != *held->original_);
+                if (change == metadata::WriteChange::kNewWrite &&
+                    !lost_generation) {
+                    if (held->on_durable_) {
+                        on_failure_(guard.key(), ErrorCode::INVALID_PARAMS);
+                    }
+                    return;
+                }
+                record = Remove{};
+            }
         }
         OpLogEntry entry;
         entry.tenant_id = tenant_id_;
@@ -130,11 +146,15 @@ class OpLogRouteHook : public metadata::WriteHook {
     // the guard dies without a commit, which aborts the slot.
     struct Reservation final : metadata::WriteReservation {
         Reservation(const OpLogRouteHook* owner,
+                    const metadata::WriteGuard& guard,
                     OrderedOpLogWriter::Reservation&& reservation)
-            : owner_(owner), reservation_(std::move(reservation)) {}
+            : owner_(owner), reservation_(std::move(reservation)) {
+            if (guard.has_object()) original_ = guard.generation();
+        }
         ~Reservation() override = default;
 
         const OpLogRouteHook* owner_;
+        std::optional<route::Generation> original_;
         OrderedOpLogWriter::DurableCallback on_durable_;
         OrderedOpLogWriter::Reservation reservation_;
     };
