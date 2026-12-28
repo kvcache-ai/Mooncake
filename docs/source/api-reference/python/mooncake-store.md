@@ -864,9 +864,11 @@ This option does not change replica-count policy, migrate existing keys, pin
 objects against eviction, or disable a globally configured disk mirror.
 
 The field uses version 8 of the compatible RPC extensions.
-Use it with memory-only put requests. Upserts, NoF, DFS, shared NVMe KV, and
-the dummy-client proxy do not support this option. A master without strict-placement RPC support returns an
-RPC error instead of silently placing the key elsewhere.
+Use it with memory-only put requests. `batch_piece_put` returns
+`NOT_SUPPORTED` when `allowed_memory_segments` is set, including when
+joining an existing write. Upserts, NoF, DFS, shared NVMe KV, and the
+dummy-client proxy do not support this option. A master without strict-placement
+RPC support returns an RPC error instead of silently placing the key elsewhere.
 
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`

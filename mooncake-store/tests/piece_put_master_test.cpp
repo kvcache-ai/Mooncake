@@ -738,6 +738,29 @@ TEST_F(PiecePutMasterTest, ColdHaViewEpochOplogRejectionAndOffboarding) {
               ErrorCode::NOT_SUPPORTED);
 }
 
+TEST_F(PiecePutMasterTest, StrictPlacementCannotStartOrJoinPieceWrite) {
+    MasterService service;
+    const auto writer = PrepareSimpleSegment(service, "home").client_id;
+    const auto joiner = generate_uuid();
+    const auto first = MakePieceItem("kv", 0, 4096, 8192);
+    const auto second = MakePieceItem("kv", 4096, 4096, 8192);
+    ReplicateConfig strict;
+    strict.allowed_memory_segments = std::vector<std::string>{"home"};
+    ExpectErr(StartOne(service, writer, MakePieceItem("strict", 0), strict),
+              ErrorCode::NOT_SUPPORTED);
+    EXPECT_FALSE(ReadObj(service, "strict"));
+
+    auto opened = StartOne(service, writer, first);
+    ASSERT_TRUE(opened);
+    strict.allowed_memory_segments = std::vector<std::string>{"other"};
+    ExpectErr(StartOne(service, joiner, second, strict),
+              ErrorCode::NOT_SUPPORTED);
+    auto joined = StartOne(service, joiner, second);
+    ASSERT_TRUE(joined);
+    ASSERT_TRUE(FinishOne(service, writer, {opened->token, true}));
+    ASSERT_TRUE(FinishOne(service, joiner, {joined->token, true}));
+}
+
 TEST_F(PiecePutMasterTest, FabricDomainMismatchOnJoinReturnsInvalidParams) {
     MasterServiceConfig sc;
     sc.memory_allocator = BufferAllocatorType::OFFSET;

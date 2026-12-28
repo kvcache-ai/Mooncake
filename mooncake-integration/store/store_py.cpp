@@ -2968,7 +2968,8 @@ void bind_piece_put_store_api(py::module_ &m,
         "exist/probe/get until committed pieces cover [0, total_size). "
         "At most 128 disjoint spans are allowed per write_id. Unsupported "
         "modes (HA OpLog, CXL, rpc_only, TENT, KVCS, TCP v1, object checksum, "
-        "or non-MEMORY/same-node replicas) fail with NOT_SUPPORTED. "
+        "allowed_memory_segments, or non-MEMORY/same-node replicas) fail "
+        "with NOT_SUPPORTED. "
         "Semantic validation failures are isolated per item.");
 }
 

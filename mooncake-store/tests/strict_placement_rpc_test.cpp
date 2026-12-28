@@ -246,6 +246,11 @@ TEST_F(StrictPlacementRpc, OldMethodSetRejectsStrictButServesBestEffort) {
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), ErrorCode::RPC_NOT_SUPPORTED);
     }
+    const auto pieces = client.BatchPiecePutStart(
+        {{"piece", kMiB, {0, kMiB, "write"}}}, config);
+    ASSERT_EQ(pieces.size(), 1u);
+    ASSERT_FALSE(pieces.front());
+    EXPECT_EQ(pieces.front().error(), ErrorCode::NOT_SUPPORTED);
     ExpectUsage("home", 0);
     ExpectUsage("other", 0);
     config.allowed_memory_segments.reset();

@@ -13,6 +13,7 @@
 #include "mutex.h"
 #include "gather_read_directory.h"
 #include "master_rpc_contract.h"
+#include "piece_put_validation.h"
 #include "rpc_helper.h"
 #include "types.h"
 #include "common/prefix_matcher.h"
@@ -906,6 +907,11 @@ MasterClient::BatchGetReplicaListReadOnly(
 std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
 MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
                                  const ReplicateConfig& config) {
+    // An older master can accept the ordinary piece RPC and ignore newer hints.
+    if (const auto validation = detail::ValidatePiecePutConfig(config);
+        !validation.ok()) {
+        return {items.size(), tl::make_unexpected(validation.error)};
+    }
     ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
     timer.LogRequest("items_count=", items.size());
 

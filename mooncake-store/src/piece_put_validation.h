@@ -55,6 +55,10 @@ struct PiecePutConfigValidation {
         return {ErrorCode::INVALID_PARAMS,
                 "replica_num must be greater than 0"};
     }
+    if (config.allowed_memory_segments) {
+        return {ErrorCode::NOT_SUPPORTED,
+                "allowed_memory_segments is not supported"};
+    }
     if (config.prefer_alloc_in_same_node) {
         return {ErrorCode::NOT_SUPPORTED,
                 "prefer_alloc_in_same_node is not supported"};
