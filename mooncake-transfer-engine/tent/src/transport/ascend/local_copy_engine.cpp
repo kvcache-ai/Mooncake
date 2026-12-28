@@ -419,6 +419,7 @@ std::vector<void*> LocalCopyEngine::failAndRecreate(void* failed_req) {
         return {failed_req};
     }
     ContextGuard guard(context_);
+    if (!guard.ok()) return {};
     return failAndRecreateLocked(failed_req, it->second->use_ubdma);
 }
 

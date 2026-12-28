@@ -1243,14 +1243,11 @@ Status collectAscendWaitEvents(
             return Status::InternalError("ACL copy recovery failed" LOC_MARK);
         if (engines[idx]->deviceId() != device)
             return Status::InvalidArgument("Different Ascend device" LOC_MARK);
-        for (auto event : events) {
-            if (!event) {
-                return Status::InternalError(
-                    "Null ACL completion event" LOC_MARK);
-            }
-        }
         if (out_events) {
             out_events->insert(out_events->end(), events.begin(), events.end());
+        } else if (std::find(events.begin(), events.end(), nullptr) !=
+                   events.end()) {
+            return Status::InternalError("Null ACL completion event" LOC_MARK);
         }
     }
     return Status::OK();
@@ -1826,7 +1823,6 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     group.counted = true;
     group.local_copy = true;
     group.owner_batch = batch;
-    bool tracked = false;
     bool publish_failed = false;
     {
         std::lock_guard<std::mutex> lock(req_mutex_);
@@ -1873,10 +1869,9 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             for (auto* task : inserted_it->second.tasks) {
                 __atomic_store_n(&task->req_handle, req, __ATOMIC_RELAXED);
             }
-            tracked = true;
         }
     }
-    if (publish_failed || !tracked) {
+    if (publish_failed) {
         // Drain or abort before releasing this untracked request.
         // aclrtFreeHost() does not wait for queued D2H flag writes.
         // Propagate failures only for siblings that could not be drained.
@@ -1901,12 +1896,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             batch->completion_groups.pop_back();
         }
         local_copies_[local_engine_idx]->release(req);
-        // On the normal failure path no GroupState holds this submission's
-        // reservation; in the defensive branch markGroupHandles() returned it
-        // together with the tracked group's handle.
-        if (publish_failed) {
-            releaseInflight();
-        }
+        releaseInflight();
         fail_all();
     }
 }

@@ -76,8 +76,6 @@ class LocalCopyEngine {
     std::vector<void*> failAndRecreate(void* failed_req);
 
    private:
-    friend class LocalCopyEngineTestPeer;
-
     struct Group {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
