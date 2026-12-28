@@ -244,6 +244,22 @@ def test_cpu_int4_accuracy_and_store_adapter_partial_isolation() -> None:
     results = adapter.get_batch(["fp32-0"] * 2, dsts=[memoryview(b"ro"), good])
     assert [r.ok for r in results] == [False, True]
     assert bytes(good) == provider.decode(store.objects[adapter.storage_key("fp32-0")])
+    specs = [TensorViewSpec("int8", count), TensorViewSpec("fp32", count)]
+    good[:] = bytes(len(good))
+    results = adapter.get_batch(
+        ["fp32-0"] * 2, dsts=[bytearray(count), good], tensor_specs=specs
+    )
+    assert [r.ok for r in results] == [False, True]
+    assert bytes(good) == provider.decode(store.objects[adapter.storage_key("fp32-0")])
+    with pytest.raises(PartialBatchError) as exc:
+        adapter.get_batch(
+            ["fp32-0"] * 2,
+            dsts=[bytearray(count), good],
+            tensor_specs=specs,
+            strict=True,
+        )
+    assert exc.value.failed_indices == (0,)
+
     limited = bytearray(len(good))
     assert not adapter.get_batch(["fp32-0"], dsts=[limited], max_output=1)[0].ok
     assert limited == bytes(len(good))

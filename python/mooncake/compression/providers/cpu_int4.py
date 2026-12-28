@@ -196,8 +196,17 @@ class CpuInt4HostProvider:
         selected = [None] * len(frames) if specs is None else specs
         try:
             dst_views = [writable_bytes_view(d) for d in dsts]
+            raw_results = self._codec.decode_into_batch(
+                list(frames),
+                dst_views,
+                validate_crc=self.validate_crc,
+                expected_dtypes=[spec.dtype if spec else "" for spec in selected],
+                expected_element_counts=[
+                    spec.element_count if spec else 0 for spec in selected
+                ],
+            )
         except (ValueError, TypeError, BufferError):
-            # No writes have started. Isolate invalid destinations on the slow path.
+            # Native input validation precedes all writes. Codec errors are per-item results.
             results = []
             for frame, dst, spec in zip(frames, dsts, selected, strict=True):
                 try:
@@ -205,15 +214,6 @@ class CpuInt4HostProvider:
                 except Exception as exc:
                     results.append((False, 0, exc.with_traceback(None)))
             return results
-        exp_dtypes = ["" if spec is None else spec.dtype for spec in selected]
-        exp_counts = [0 if spec is None else spec.element_count for spec in selected]
-        raw_results = self._codec.decode_into_batch(
-            list(frames),
-            dst_views,
-            validate_crc=self.validate_crc,
-            expected_dtypes=exp_dtypes,
-            expected_element_counts=exp_counts,
-        )
         out: list[tuple[bool, int, Exception | None]] = []
         for ok, written, kind, msg in raw_results:
             if ok:
