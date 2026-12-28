@@ -99,8 +99,9 @@ class KVEventHandler : public zmq::EventHandler {
         std::set<std::string> physical_components;
     };
 
-    std::string HandleVllmBatch(const zmq::VllmEventBatch& batch,
-                                const zmq::MessageMetadata& metadata);
+    std::string HandleVllmBatch(
+        const zmq::VllmEventBatch& batch, const zmq::MessageMetadata& metadata,
+        std::optional<prefixindex::SourceLayout>* activated_layout = nullptr);
     std::string HandleMooncakeBatch(const zmq::MooncakeEventBatch& batch,
                                     const zmq::MessageMetadata& metadata);
     std::string HandleSglangBatch(const zmq::SglangEventBatch& batch,
@@ -143,9 +144,12 @@ class KVEventHandler : public zmq::EventHandler {
 
     bool BeginDispatch();
     void EndDispatch();
+    bool IsAvailable();
     std::string QueuePending(const zmq::DecodedBatch& batch,
                              const zmq::MessageMetadata& metadata);
-    void DrainPending();
+    void DrainPending(
+        std::optional<prefixindex::SourceLayout>* activated_layout = nullptr);
+    void PublishActivatedDeployment(const prefixindex::SourceLayout& binding);
 
     class DispatchLease {
        public:
@@ -162,7 +166,7 @@ class KVEventHandler : public zmq::EventHandler {
     common::ServiceConfig service_;
     prefixindex::SourceLayout layout_;
     // A layout declaration can arrive after construction, so use the current
-    // layout to select the grouped event path.
+    // layout to select the grouped event path. Requires grouped_dispatch_mu_.
     bool grouped_context() const { return layout_.layout != nullptr; }
     // Reuse an active deployment from the index if this handler has no layout.
     bool EnsureDeployment();
@@ -175,6 +179,7 @@ class KVEventHandler : public zmq::EventHandler {
     std::condition_variable lifecycle_cv_;
     bool available_ = true;
     size_t in_flight_ = 0;
+    std::atomic<uint64_t> attach_activation_attempts_{0};
     std::mutex bindings_mu_;
     std::map<PoolObjectKey, PoolObjectBinding> pool_bindings_;
 };
@@ -230,7 +235,8 @@ class EventManager {
     void RefreshMooncakeDeployments(const prefixindex::ContextKey& context);
     // Share the active deployment with subscribed engines in this context.
     void PropagateDeployment(const prefixindex::ContextKey& context,
-                             const prefixindex::SourceLayout& binding);
+                             const prefixindex::SourceLayout& binding,
+                             const KVEventHandler* exclude = nullptr);
 
    private:
     friend class KVEventHandler;

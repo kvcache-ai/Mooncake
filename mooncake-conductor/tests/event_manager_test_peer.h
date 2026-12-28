@@ -106,6 +106,16 @@ class KVEventHandlerTestPeer {
         return handler.available_;
     }
 
+    static uint64_t AttachActivationAttempts(const KVEventHandler& handler) {
+        return handler.attach_activation_attempts_.load(
+            std::memory_order_acquire);
+    }
+
+    static bool GroupedContext(KVEventHandler& handler) {
+        std::lock_guard lock(handler.grouped_dispatch_mu_);
+        return handler.grouped_context();
+    }
+
     static bool BeginDispatch(KVEventHandler& handler) {
         return handler.BeginDispatch();
     }

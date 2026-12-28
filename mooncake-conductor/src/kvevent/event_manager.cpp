@@ -912,20 +912,26 @@ void EventManager::Stop() {
     stop_cv_.notify_all();
 }
 
-void EventManager::PropagateDeployment(
-    const prefixindex::ContextKey& context,
-    const prefixindex::SourceLayout& binding) {
+void EventManager::PropagateDeployment(const prefixindex::ContextKey& context,
+                                       const prefixindex::SourceLayout& binding,
+                                       const KVEventHandler* exclude) {
     std::vector<std::shared_ptr<KVEventHandler>> selected;
     {
         std::shared_lock lock(mu_);
         if (stopped_) return;
         for (const auto& [key, service] : active_configs_) {
+            if (unregistering_.contains(key) ||
+                cleanup_quarantined_.contains(key))
+                continue;
             // Mooncake publishers are not registered as readers. Their event
             // handlers load the active layout through the Store refresh path.
             if (service.publisher_kind == common::PublisherKind::kMooncake)
                 continue;
             if (ContextFromService(service) == context) {
-                selected.push_back(handlers_.at(key));
+                const auto& handler = handlers_.at(key);
+                if (handler.get() != exclude) {
+                    selected.push_back(handler);
+                }
             }
         }
     }
@@ -944,6 +950,9 @@ void EventManager::RefreshMooncakeDeployments(
         std::shared_lock lock(mu_);
         if (stopped_) return;
         for (const auto& [key, service] : active_configs_) {
+            if (unregistering_.contains(key) ||
+                cleanup_quarantined_.contains(key))
+                continue;
             if (service.publisher_kind == common::PublisherKind::kMooncake &&
                 ContextFromService(service) == context)
                 selected.push_back(handlers_.at(key));
