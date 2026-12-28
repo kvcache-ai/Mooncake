@@ -487,6 +487,7 @@ Status AscendDirectTransport::initEngines() {
         }
         engines_.push_back(std::move(engine));
         local_copies_.push_back(std::move(local_copy));
+        local_copy_mutexes_.emplace_back();
     }
     std::vector<int32_t> logic_device_ids;
     logic_device_ids.reserve(engines_.size());
@@ -605,6 +606,7 @@ void AscendDirectTransport::finalizeEngines() {
         }
     }
     local_copies_.clear();
+    local_copy_mutexes_.clear();
     for (auto& engine : engines_) {
         if (engine) {
             engine->finalize();
@@ -690,17 +692,17 @@ Status AscendDirectTransport::publishLocalEngines() {
         });
 }
 
-size_t AscendDirectTransport::currentEngineIndex() const {
+size_t AscendDirectTransport::currentEngineIndex(size_t fallback) const {
     if (engines_.size() <= 1) {
         return 0;
     }
     int32_t device_id = 0;
     if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE) {
-        return 0;
+        return fallback;
     }
     auto idx = static_cast<size_t>(device_id);
     if (idx >= engines_.size()) {
-        return 0;
+        return fallback;
     }
     return idx;
 }
@@ -1260,6 +1262,10 @@ Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
 
 Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
                                                    void* stream) {
+    const auto idx = currentEngineIndex(engines_.size());
+    if (idx >= engines_.size())
+        return Status::InvalidArgument("Invalid Ascend device" LOC_MARK);
+    std::lock_guard<std::mutex> wait(local_copy_mutexes_[idx]);
     std::vector<aclrtEvent> events;
     CHECK_STATUS(collectAscendWaitEvents(batch, engines_, &events));
     return enqueueStreamWaitOnEvents(static_cast<aclrtStream>(stream),
@@ -1600,6 +1606,7 @@ void AscendDirectTransport::failLocalCopyStream(size_t engine_idx, void* handle,
     if (engine_idx >= local_copies_.size() || !local_copies_[engine_idx]) {
         return;
     }
+    std::lock_guard<std::mutex> recovery(local_copy_mutexes_[engine_idx]);
     auto handles = local_copies_[engine_idx]->failAndRecreate(handle);
     markGroupHandles(engine_idx, handles, status);
 }
@@ -1785,6 +1792,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     std::vector<void*> failed_handles;
     size_t completion_group = batch->completion_groups.size();
     auto& events = batch->completion_groups.emplace_back();
+    // Publish the handle before another batch can retire it.
+    std::lock_guard<std::mutex> publish(local_copy_mutexes_[local_engine_idx]);
     auto status = local_copies_[local_engine_idx]->submit(
         write, op_descs, req, failed_handles, events, uniform_kind,
         options_.native_stream_wait);

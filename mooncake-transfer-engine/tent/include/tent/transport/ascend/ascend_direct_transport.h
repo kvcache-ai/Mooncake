@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -226,7 +227,7 @@ class AscendDirectTransport : public Transport {
     void startPools(const std::vector<std::vector<int>>& engine_cpus);
     void stopPools();
     Status publishLocalEngines();
-    size_t currentEngineIndex() const;
+    size_t currentEngineIndex(size_t fallback = 0) const;
     bool isLocalRoute(size_t engine_idx, const std::string& remote_hixl) const;
     bool isSameHostSegment(const SegmentDesc& desc,
                            const HixlNameResolver& resolver) const;
@@ -306,6 +307,9 @@ class AscendDirectTransport : public Transport {
     std::vector<std::unique_ptr<HixlEngine>> engines_;
     std::vector<int32_t> engine_physical_ids_;
     std::vector<std::unique_ptr<LocalCopyEngine>> local_copies_;
+    // Serialize publication, recovery and wait enqueue per device. Acquire
+    // before either the engine lock or req_mutex_.
+    std::deque<std::mutex> local_copy_mutexes_;
     // Indexed like engines_: workers that hand remote groups to HIXL, and the
     // workers a local copy spreads its streams over.
     std::vector<std::unique_ptr<AscendThreadPool>> transfer_pools_;

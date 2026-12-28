@@ -106,7 +106,7 @@ class LocalCopyEngine {
     void freeHostFlags(Group& group);
     static volatile uint32_t* flagAt(const Group& group, size_t index);
     // True only when the streams are safe to reuse. A timeout with
-    // outstanding records disables further submissions.
+    // outstanding records disables further ACL submissions.
     bool drainStreamsLocked();
     std::vector<void*> failAndRecreateLocked(void* failed_req, bool use_ubdma);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
@@ -115,6 +115,8 @@ class LocalCopyEngine {
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     std::vector<aclrtStream> streams_;
+    bool acl_disabled_{false};
+    std::vector<void*> deferred_flags_;
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};
     void* device_one_{nullptr};
