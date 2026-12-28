@@ -1,6 +1,9 @@
 #include "device/runtime_accelerator.h"
 
 #include <cstring>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -42,6 +45,14 @@ class FakeAcceleratorDevice final : public AcceleratorDevice {
         return copy_succeeds_;
     }
 
+    bool CopyBatch(std::span<const CopyRange> ranges,
+                   CopyDirection direction) const override {
+        batches.emplace_back(direction, ranges.size());
+        return AcceleratorDevice::CopyBatch(ranges, direction);
+    }
+
+    mutable std::vector<std::pair<CopyDirection, size_t>> batches;
+
     PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
         (void)size;
         return PinnedHostBuffer();
@@ -61,6 +72,31 @@ class FakeAcceleratorDevice final : public AcceleratorDevice {
     mutable bool copy_succeeds_ = true;
     mutable int query_count_ = 0;
 };
+
+TEST(RuntimeAcceleratorTest, CopyAutoBatchesConsecutiveRangesByDirection) {
+    char device_byte = 0;
+    FakeAcceleratorDevice device(AcceleratorVendor::kNvidia, &device_byte, 7);
+    RuntimeAccelerator runtime_accelerator({&device});
+
+    char first = 'a', second = 'b', last = 'c';
+    char read1 = 0, read2 = 0;
+    const std::vector<CopyRange> ranges = {{&device_byte, &first, 1},
+                                           {&device_byte, &second, 1},
+                                           {&read1, &device_byte, 1},
+                                           {&read2, &device_byte, 1},
+                                           {&device_byte, &last, 1}};
+    ASSERT_TRUE(runtime_accelerator.CopyAuto(ranges));
+
+    // The last write is a run of one and goes through Copy().
+    const std::vector<std::pair<CopyDirection, size_t>> expected = {
+        {CopyDirection::kHostToDevice, 2}, {CopyDirection::kDeviceToHost, 2}};
+    EXPECT_EQ(device.batches, expected);
+    EXPECT_EQ(device.last_direction(), CopyDirection::kHostToDevice);
+    EXPECT_EQ(device.current_device_id(), 7);
+    EXPECT_EQ(read1, 'b');
+    EXPECT_EQ(read2, 'b');
+    EXPECT_EQ(device_byte, 'c');
+}
 
 TEST(RuntimeAcceleratorTest, FindDeviceForPointerReturnsMatchingDevice) {
     char device_byte = 'd';

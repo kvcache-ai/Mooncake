@@ -29,9 +29,11 @@
 #include <thread>
 #include <vector>
 
+#include "aligned_client_buffer.h"
 #include "allocator.h"
 #include "client_metric.h"
 #include "common/network.h"
+#include "config.h"
 #include "file_storage.h"
 #include "storage_backend.h"
 #include "tenant_id.h"
@@ -197,6 +199,21 @@ class DelayedReadBackend : public BucketStorageBackend {
     }
 
     std::atomic<size_t> loads{0};
+};
+
+class FailingScanBackend : public BucketStorageBackend {
+   public:
+    using BucketStorageBackend::BucketStorageBackend;
+
+    tl::expected<void, ErrorCode> ScanMeta(
+        const std::function<ErrorCode(
+            const std::vector<std::string>& keys,
+            std::vector<StorageObjectMetadata>& metadatas)>& handler) override {
+        ++scan_calls;
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+
+    std::atomic<int> scan_calls{0};
 };
 
 enum class ReclaimCase {
@@ -506,8 +523,10 @@ class FileStorageTest : public ::testing::Test {
             ~ReleaseOnExit() { backend.Release(); }
         } release_on_exit{*backend};
 
-        heartbeat = std::async(std::launch::async,
-                               [&] { return file_storage.Heartbeat(); });
+        bool productive = false;
+        heartbeat = std::async(std::launch::async, [&] {
+            return file_storage.Heartbeat(true, &productive);
+        });
         ASSERT_TRUE(backend->WaitUntilEntered(std::chrono::seconds(30)));
         drain = std::async(std::launch::async, [&] {
             return file_storage.DrainLocalDiskSegment(0);
@@ -528,6 +547,7 @@ class FileStorageTest : public ::testing::Test {
 
         backend->Release();
         EXPECT_TRUE(heartbeat.get().has_value());
+        EXPECT_TRUE(productive);
         EXPECT_TRUE(drain.get().has_value());
 
         // The pass wrote its bucket and NACKed the other two before the
@@ -1240,16 +1260,21 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(backend->Init());
         ASSERT_TRUE(storage.RegisterLocalMemory());
         storage.enable_offloading_ = true;
-        ASSERT_TRUE(storage.Heartbeat());
+        bool productive = false;
+        ASSERT_TRUE(storage.Heartbeat(true, &productive));
+        EXPECT_FALSE(productive);
         ASSERT_EQ(1u, storage.deferred_task_by_storage_key_.size());
         EXPECT_EQ(1u, backend->UngroupedOffloadingObjectsSize());
         std::vector<OffloadTaskItem> fresh;
         ASSERT_TRUE(client->OffloadObjectHeartbeat(true, fresh));
         ASSERT_TRUE(fresh.empty());
 
-        ASSERT_TRUE(storage.Heartbeat());
+        ASSERT_TRUE(storage.Heartbeat(true, &productive));
+        EXPECT_TRUE(productive);
         EXPECT_TRUE(storage.deferred_task_by_storage_key_.empty());
         EXPECT_EQ(0u, backend->UngroupedOffloadingObjectsSize());
+        ASSERT_TRUE(storage.Heartbeat(true, &productive));
+        EXPECT_FALSE(productive);
         auto query = client->Query("heartbeat-tail");
         ASSERT_TRUE(query);
         EXPECT_EQ(1u,
@@ -1594,21 +1619,23 @@ class FileStorageTest : public ::testing::Test {
                                 .key = "source_gone",
                                 .size = 128});
         }
-        auto result = file_storage.OffloadObjects(tasks);
+        const bool capacity_full =
+            capacity_rejections > keys.size() || disk_quota > 0;
+        const bool can_write = !fence_before_offload && !capacity_full;
+        bool productive = false;
+        auto result = file_storage.OffloadObjects(tasks, &productive);
         if (fail_write || fence_before_offload) {
             ASSERT_FALSE(result.has_value());
             EXPECT_EQ(result.error(), ErrorCode::FILE_WRITE_FAIL);
         } else {
             ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(productive, can_write && duplicate_count < keys.size());
         }
         EXPECT_TRUE(file_storage.deferred_task_by_storage_key_.empty());
         if (std::string(direct_write) == "aligned") {
             ASSERT_TRUE(bucket_backend);
             EXPECT_GT(bucket_backend->GetLastAlignedCopyBytesForTest(), 0u);
         }
-        const bool capacity_full =
-            capacity_rejections > keys.size() || disk_quota > 0;
-        const bool can_write = !fence_before_offload && !capacity_full;
         if (disk_quota > 0) {
             EXPECT_EQ(bucket_backend->attempts.load(),
                       workers > 1 ? keys.size() : 1u);
@@ -1739,6 +1766,7 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS");
+        UnsetEnv("MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS");
         UnsetEnv("MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION");
@@ -1782,6 +1810,15 @@ class FileStorageTest : public ::testing::Test {
                              const std::vector<int64_t>& sizes) {
         return fileStorage.AllocateBatch(keys, sizes,
                                          *fileStorage.client_buffer_allocator_);
+    }
+
+    std::optional<BufferHandle> AllocateRawStaging(FileStorage& storage,
+                                                   size_t size) {
+        return storage.client_buffer_allocator_->allocate(size);
+    }
+
+    StorageBackendInterface& FileStorageBackend(FileStorage& storage) {
+        return *storage.storage_backend_;
     }
 
     size_t ClientBufferBatchCount(FileStorage& fileStorage) {
@@ -2120,8 +2157,10 @@ class FileStorageTest : public ::testing::Test {
         // buffers than the first.
         std::vector<FileStorage::LocalBatchResult> alive;
         for (int pass = 0; pass < 2; ++pass) {
-            auto result = fileStorage.BatchGetLocal(keys, sizes);
+            auto result = fileStorage.BatchGetLocal(
+                keys, sizes, /*prefer_pinned=*/pass == 0);
             ASSERT_TRUE(result) << result.error();
+            EXPECT_FALSE(result->from_pinned_arena);
             ASSERT_EQ(result->pointers.size(), keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
                 EXPECT_TRUE(in_staging(result->pointers[i], values[i].size()))
@@ -2141,9 +2180,10 @@ class FileStorageTest : public ::testing::Test {
             offsets.push_back(size / 3);
             lengths.push_back(std::min<int64_t>(size - size / 3, 5000));
         }
-        auto ranges =
-            fileStorage.BatchGetLocalRanges(keys, offsets, lengths, sizes);
+        auto ranges = fileStorage.BatchGetLocalRanges(
+            keys, offsets, lengths, sizes, /*prefer_pinned=*/false);
         ASSERT_TRUE(ranges) << ranges.error();
+        EXPECT_FALSE(ranges->from_pinned_arena);
         ASSERT_EQ(ranges->pointers.size(), keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
             EXPECT_TRUE(in_staging(ranges->pointers[i],
@@ -2399,8 +2439,20 @@ class FileStorageTest : public ::testing::Test {
             EXPECT_TRUE(has_local_disk_replica);
         }
 
-        auto heartbeat_result = fileStorage.Heartbeat();
+        bool productive = true;
+        auto fast_result = fileStorage.Heartbeat(false, &productive);
+        ASSERT_TRUE(fast_result.has_value());
+        EXPECT_FALSE(productive);
+        for (const auto& key : expected_keys) {
+            auto exists = fileStorage.storage_backend_->IsExist(key);
+            ASSERT_TRUE(exists.has_value());
+            EXPECT_TRUE(exists.value())
+                << "fast ticks must leave regular watermark maintenance undone";
+        }
+
+        auto heartbeat_result = fileStorage.Heartbeat(true, &productive);
         ASSERT_TRUE(heartbeat_result.has_value());
+        EXPECT_FALSE(productive);
 
         for (const auto& key : expected_keys) {
             auto exists = fileStorage.storage_backend_->IsExist(key);
@@ -2701,6 +2753,58 @@ class FileStorageTest : public ::testing::Test {
         auto unmount = client.value()->UnmountSegment(seg_ptr, kSegSize);
         EXPECT_TRUE(unmount.has_value());
         std::free(seg_ptr);
+    }
+
+    void RunFailedMetadataRescanRetryGate() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/failed_rescan_gate";
+        config.local_buffer_size = 1024 * 1024;
+        config.enable_disk_watermark_eviction = false;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        auto backend =
+            std::make_shared<FailingScanBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        {
+            MutexLocker locker(&storage.offloading_mutex_);
+            storage.enable_offloading_ = true;
+        }
+        storage.metadata_resync_pending_.store(true);
+
+        auto join_rescan = [&storage] {
+            if (storage.rescan_future_.valid()) storage.rescan_future_.wait();
+        };
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(storage.Heartbeat(false));
+            join_rescan();
+        }
+        EXPECT_EQ(backend->scan_calls.load(), 0)
+            << "offload-only ticks must not restart failed metadata scans";
+
+        ASSERT_TRUE(storage.Heartbeat(true));
+        join_rescan();
+        EXPECT_EQ(backend->scan_calls.load(), 1)
+            << "the regular maintenance tick owns the retry";
+        EXPECT_TRUE(storage.metadata_resync_pending_.load())
+            << "a failed scan remains eligible for the next maintenance tick";
+
+        ASSERT_TRUE(storage.Heartbeat(false));
+        join_rescan();
+        EXPECT_EQ(backend->scan_calls.load(), 1);
     }
 };
 
@@ -3018,6 +3122,155 @@ TEST_F(FileStorageTest, StagingHugepageNeedsStoreHugepage) {
         << logs;
 }
 
+#if defined(USE_ASCEND_DIRECT) || defined(USE_UBSHMEM) || \
+    !defined(USE_MEMFABRIC)
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsFabricMem) {
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("tcp"));
+    EXPECT_FALSE(AlignedClientBufferAllocator::uses_protocol_allocator("rdma"));
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    globalConfig().ascend_use_fabric_mem = true;
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+
+TEST_F(FileStorageTest, AscendStagingUsesHugetlbWhenNonFabric) {
+    constexpr size_t kPageSize = SZ_2MB;
+    constexpr long kPages = 2;
+    const long available = AvailableHugepages(kPageSize);
+    if (available < kPages) {
+        GTEST_SKIP() << "Needs " << kPages << " free 2MB hugepages, have "
+                     << available
+                     << " (/sys/kernel/mm/hugepages/hugepages-2048kB)";
+    }
+    const bool prev_fabric = globalConfig().ascend_use_fabric_mem;
+    struct FabricGuard {
+        bool prev;
+        ~FabricGuard() { globalConfig().ascend_use_fabric_mem = prev; }
+    } guard{prev_fabric};
+    globalConfig().ascend_use_fabric_mem = false;
+
+    ScopedEnv arena("MC_MMAP_ARENA_POOL_SIZE", nullptr);
+    ScopedEnv store_hugepage("MC_STORE_USE_HUGEPAGE", "1");
+    ScopedEnv page_size("MC_STORE_HUGEPAGE_SIZE", "2MB");
+
+    auto allocator = AlignedClientBufferAllocator::create(
+        kPages * kPageSize, "ascend", /*use_hugepage=*/true);
+    ASSERT_NE(allocator, nullptr);
+    const VmaInfo vma = FindVma(allocator->getBase());
+    EXPECT_TRUE(vma.hugetlb);
+    EXPECT_EQ(vma.kernel_page_kib, kPageSize / 1024);
+}
+#else
+TEST_F(FileStorageTest, AscendStagingHugepagePolicyRespectsMemFabricMode) {
+    ScopedEnv mf_store_proto("MF_STORE_PROTOCOL", nullptr);
+    ScopedEnv mf_proto("MF_PROTOCOL", nullptr);
+
+    EXPECT_FALSE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ubshmem"));
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("sunrise_link"));
+
+    ScopedEnv sdma_proto("MF_STORE_PROTOCOL", "device_sdma");
+    EXPECT_TRUE(
+        AlignedClientBufferAllocator::uses_protocol_allocator("ascend"));
+}
+#endif
+
+TEST_F(FileStorageTest, DirectIOMemoryPolicyFollowsEnvAndUringSupport) {
+    auto uring_supported = [] { return true; };
+    auto uring_unsupported = [] { return false; };
+
+    // Baseline: neither aligned direct write nor io_uring is enabled.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          nullptr);
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", nullptr);
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+
+    // Bucket aligned direct write requests direct-IO-pinnable memory even
+    // without io_uring support, while non-aligned values or non-bucket
+    // backends do not.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "file_per_key_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "false");
+        const auto config = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+    }
+
+    // MOONCAKE_OFFLOAD_USE_URING=true only triggers direct-IO memory when
+    // USE_URING is compiled in AND the kernel supports io_uring.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", nullptr);
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_FALSE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+#ifdef USE_URING
+        EXPECT_TRUE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#else
+        EXPECT_FALSE(FileStorage::NeedsDirectIOMemory(config, uring_supported));
+#endif
+    }
+
+    // When io_uring falls back to POSIX on an unsupported kernel, bucket
+    // aligned direct writes still require direct-IO-pinnable memory.
+    {
+        ScopedEnv backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                          "bucket_storage_backend");
+        ScopedEnv direct_write("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE",
+                               "aligned");
+        ScopedEnv use_uring("MOONCAKE_OFFLOAD_USE_URING", "true");
+        const auto config = FileStorageConfig::FromEnvironment();
+        ASSERT_TRUE(config.use_uring);
+        EXPECT_TRUE(
+            FileStorage::NeedsDirectIOMemory(config, uring_unsupported));
+    }
+}
+
 #ifdef USE_URING
 TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixBucket) {
     RunUringFallbackScenario(StorageBackendType::kBucket);
@@ -3128,6 +3381,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto pinned_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(pinned_result);
+    EXPECT_TRUE(pinned_result->from_pinned_arena);
     ASSERT_EQ(pinned_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_GE(pinned_result->pointers[i], arena_begin);
@@ -3140,6 +3394,7 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
 
     auto fallback_result = fileStorage.BatchGetLocal(keys, sizes);
     ASSERT_TRUE(fallback_result);
+    EXPECT_FALSE(fallback_result->from_pinned_arena);
     ASSERT_EQ(fallback_result->pointers.size(), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         EXPECT_TRUE(fallback_result->pointers[i] < arena_begin ||
@@ -3148,6 +3403,18 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
             std::string(reinterpret_cast<char*>(fallback_result->pointers[i]),
                         sizes[i]),
             batch_data.at(keys[i]));
+    }
+
+    // Releasing pinned_result frees the pinned arena, but prefer_pinned=false
+    // must still allocate from client_buffer_allocator_.
+    *pinned_result = {};
+    auto unpinned_result =
+        fileStorage.BatchGetLocal(keys, sizes, /*prefer_pinned=*/false);
+    ASSERT_TRUE(unpinned_result);
+    EXPECT_FALSE(unpinned_result->from_pinned_arena);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_TRUE(unpinned_result->pointers[i] < arena_begin ||
+                    unpinned_result->pointers[i] >= arena_begin + arena_size);
     }
 }
 
@@ -3175,6 +3442,216 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
         EXPECT_EQ(handle.size(), 4 * 1024);
     }
 }
+
+#ifdef USE_URING
+TEST_F(FileStorageTest, BucketUringStagingSavesAlignmentPage) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+
+    const auto staged = FileStorageAllocateBatch(
+        storage, {"small", "one-page", "over-page"}, {1, 4096, 4097});
+    ASSERT_TRUE(staged);
+    const auto& handles = (*staged)->handles;
+    const auto& pointers = (*staged)->pointers;
+    ASSERT_EQ(handles.size(), 1u);
+    ASSERT_EQ(pointers.size(), 3u);
+    EXPECT_EQ(handles[0].size(), 28672u);
+    EXPECT_EQ(pointers[0], reinterpret_cast<uintptr_t>(handles[0].ptr()));
+    EXPECT_EQ(pointers[0] % 4096, 0u);
+    EXPECT_EQ(pointers[1] - pointers[0], 8192u);
+    EXPECT_EQ(pointers[2] - pointers[1], 8192u);
+    EXPECT_EQ((*staged)->total_size, 8194u);
+}
+
+TEST_F(FileStorageTest, BucketUringStagingFallsBackInMisalignedHole) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    const std::string key = "unaligned-file-offset";
+    std::string value(4096, '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        value[i] = static_cast<char>((i * 17 + i / 11) & 255);
+    }
+    const auto written = backend.BatchOffload(
+        {{key, {{value.data(), value.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    // Force the only 12 KiB free extent to start at a non-page-aligned offset.
+    auto prefix = AllocateRawStaging(storage, 1);
+    auto hole = AllocateRawStaging(storage, 12288);
+    auto tail = AllocateRawStaging(storage, 1024 * 1024);
+    ASSERT_TRUE(prefix);
+    ASSERT_TRUE(hole);
+    ASSERT_TRUE(tail);
+    ASSERT_NE(reinterpret_cast<uintptr_t>(hole->ptr()) % 4096, 0u);
+    const auto hole_start = hole->ptr();
+    hole.reset();
+
+    const auto result = storage.BatchGet({key}, {4096});
+    ASSERT_TRUE(result);
+    const auto batch = ClientBufferBatch(storage, result->batch_id);
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(batch->handles.size(), 1u);
+    EXPECT_EQ(batch->handles.front().ptr(), hole_start);
+    EXPECT_EQ(batch->handles.front().size(), 12288u);
+    ASSERT_EQ(result->pointers.size(), 1u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(result->pointers[0]),
+                          value.size()),
+              value);
+    EXPECT_TRUE(storage.ReleaseBuffer(result->batch_id));
+}
+
+TEST_F(FileStorageTest, BucketUringStagingUsesDisjointFreeExtents) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+
+    auto first = AllocateRawStaging(storage, 16 * 1024);
+    auto separator = AllocateRawStaging(storage, 4 * 1024);
+    auto second = AllocateRawStaging(storage, 16 * 1024);
+    auto tail = AllocateRawStaging(storage, 28 * 1024);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(separator);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(tail);
+    const auto first_start = reinterpret_cast<uintptr_t>(first->ptr());
+    const auto second_start = reinterpret_cast<uintptr_t>(second->ptr());
+    first.reset();
+    second.reset();
+
+    // Neither hole can hold the combined staging span.
+    auto staged =
+        FileStorageAllocateBatch(storage, {"first", "second"}, {8193, 8193});
+    ASSERT_TRUE(staged);
+    ASSERT_EQ((*staged)->handles.size(), 2u);
+    const std::array expected{first_start, second_start};
+    EXPECT_TRUE(std::is_permutation((*staged)->pointers.begin(),
+                                    (*staged)->pointers.end(), expected.begin(),
+                                    expected.end()));
+}
+
+TEST_F(FileStorageTest, BucketUringCoalescesOverlappingReadWindows) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 3 * 4096;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    std::string first(4096, 'a'), second(4096, 'b');
+    auto written = backend.BatchOffload(
+        {{"first", {{first.data(), first.size()}}},
+         {"second", {{second.data(), second.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    auto read = storage.BatchGet({"second", "first"}, {4096, 4096});
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read->pointers.size(), 2u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(read->pointers[0]), 4096),
+        second);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(read->pointers[1]), 4096),
+        first);
+    auto batch = ClientBufferBatch(storage, read->batch_id);
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(batch->handles.size(), 1u);
+    EXPECT_EQ(batch->handles.front().size(), 3u * 4096u);
+    batch.reset();
+
+    auto blocked = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::BUFFER_OVERFLOW);
+
+    // Only the on-demand reclaim can free this lease, since this test
+    // initialized the backend without starting FileStorage's background GC.
+    ASSERT_TRUE(ExpireClientBufferBatch(storage, read->batch_id));
+    auto reread = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(ClientBufferBatch(storage, read->batch_id), nullptr);
+    ASSERT_EQ(reread->pointers.size(), 2u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[0]), 4096),
+        first);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[1]), 4096),
+        second);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+}
+
+TEST_F(FileStorageTest, BucketUringReusesExactSizeHole) {
+    constexpr int64_t kKiB = 1024;
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 128 * kKiB;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    std::string large(64 * kKiB, 'a'), small(4 * kKiB, 'b');
+    auto written = backend.BatchOffload(
+        {{"a", {{large.data(), large.size()}}},
+         {"b", {{small.data(), small.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    auto first = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(first);
+    auto second = storage.BatchGet({"b"}, {4 * kKiB});
+    ASSERT_TRUE(second);
+    {
+        const auto large_batch = ClientBufferBatch(storage, first->batch_id);
+        const auto small_batch = ClientBufferBatch(storage, second->batch_id);
+        ASSERT_TRUE(large_batch);
+        ASSERT_TRUE(small_batch);
+        ASSERT_EQ(large_batch->handles.size(), 1u);
+        ASSERT_EQ(small_batch->handles.size(), 1u);
+        ASSERT_EQ(large_batch->handles.front().size(), 68u * kKiB);
+        ASSERT_EQ(small_batch->handles.front().size(), 8u * kKiB);
+    }
+
+    // Keep B live so releasing A leaves separate 68 KiB and 52 KiB holes.
+    ASSERT_TRUE(storage.ReleaseBuffer(first->batch_id));
+    auto reread = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(reread->pointers, first->pointers);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(reread->pointers.at(0)),
+                          large.size()),
+              large);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(second->pointers.at(0)),
+                          small.size()),
+              small);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+    EXPECT_TRUE(storage.ReleaseBuffer(second->batch_id));
+}
+#endif
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
     std::unordered_map<std::string, int64_t> offloading_objects;
@@ -3618,6 +4095,59 @@ TEST_F(FileStorageTest, OffloadObjects_deferred_tail_tasks_carried) {
     // construction it produces a NACK, and the NACK path dereferences the null
     // client_ this fixture relies on. It is covered at unit level by
     // PartitionUnbucketedTasks_redrained_then_skipped.
+}
+
+TEST_F(FileStorageTest, BucketEvictionRpcProtectsOnlyTheLeasedBucket) {
+    ScopedEnv quota("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "1000000000");
+    ScopedEnv policy("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "fifo");
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_default_kv_lease_ttl(60 * 1000)
+                                 .set_root_fs_dir("")
+                                 .build()));
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                  std::nullopt, master.master_address());
+    ASSERT_TRUE(created);
+    auto client = *created;
+    ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_backend_type = StorageBackendType::kBucket;
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    // Both buckets must be candidates to reach the 100-byte low watermark.
+    config.enable_disk_watermark_eviction = true;
+    config.disk_eviction_high_watermark_ratio = 1e-6;
+    config.disk_eviction_low_watermark_ratio = 1e-7;
+    FileStorage storage(config, client, endpoint);
+    auto backend = GetBackend(storage);
+    ASSERT_TRUE(backend->Init());
+    auto notify = [&](const auto& keys, auto& metadata) {
+        for (auto& item : metadata) item.transport_endpoint = endpoint;
+        auto result = client->NotifyOffloadSuccess(keys, metadata);
+        return result ? ErrorCode::OK : result.error();
+    };
+    char data[512]{};
+    const std::vector<Slice> value{{data, sizeof(data)}};
+    ASSERT_TRUE(
+        backend->BatchOffload({{"hot", value}, {"sibling", value}}, notify));
+    ASSERT_TRUE(backend->BatchOffload({{"cold", value}}, notify));
+
+    // Lease only one key. ProbeKey checks registration without leasing cold.
+    ASSERT_TRUE(client->ProbeKey("cold").value_or(false));
+    auto hits = client->BatchIsExist({"hot"});
+    ASSERT_EQ(hits.size(), 1u);
+    ASSERT_TRUE(hits[0].value_or(false));
+    ASSERT_TRUE(FileStorageHeartbeat(storage));
+
+    for (const auto* key : {"hot", "sibling"}) {
+        EXPECT_TRUE(backend->IsExist(key).value_or(false)) << key;
+        EXPECT_TRUE(client->ProbeKey(key).value_or(false)) << key;
+    }
+    EXPECT_FALSE(backend->IsExist("cold").value_or(true));
+    EXPECT_FALSE(client->ProbeKey("cold").value_or(true));
 }
 
 TEST_F(FileStorageTest, HeartbeatRunsDiskWatermarkEvictionWithoutOffloadWork) {
@@ -4838,6 +5368,83 @@ TEST_F(FileStorageTest,
     EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
         << "Expired leases should return staging memory to the pool";
     EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+}
+
+TEST_F(FileStorageTest, FailedMetadataRescanRetriesOnlyOnMaintenanceTicks) {
+    RunFailedMetadataRescanRetryGate();
+}
+
+TEST(FileStorageHeartbeatScheduleTest, BusyPollingPreservesRegularMaintenance) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::time_point{};
+    const auto regular = std::chrono::seconds(10);
+    const auto busy = std::chrono::milliseconds(100);
+    FileStorageHeartbeatSchedule schedule;
+
+    EXPECT_TRUE(schedule.ShouldRunMaintenance(start));
+    schedule.RecordMaintenance(start, regular);
+    EXPECT_EQ(schedule.NextPoll(start, false, regular, busy), start + regular);
+    EXPECT_FALSE(
+        schedule.ShouldRunMaintenance(start + std::chrono::milliseconds(1)));
+
+    const auto productive = start + std::chrono::milliseconds(1);
+    EXPECT_EQ(schedule.NextPoll(productive, true, regular, busy), productive);
+    EXPECT_EQ(schedule.NextPoll(productive, false, regular, busy),
+              start + std::chrono::milliseconds(101));
+    EXPECT_EQ(schedule.NextPoll(start + std::chrono::milliseconds(101), false,
+                                regular, busy),
+              start + std::chrono::milliseconds(201));
+    EXPECT_EQ(schedule.NextPoll(start + regular - std::chrono::milliseconds(50),
+                                false, regular, busy),
+              start + regular);
+
+    EXPECT_TRUE(schedule.ShouldRunMaintenance(start + regular));
+    schedule.RecordMaintenance(start + regular, regular);
+    EXPECT_EQ(schedule.NextPoll(start + regular, false, regular, busy),
+              start + regular + busy);
+    EXPECT_EQ(schedule.NextPoll(start + regular + std::chrono::seconds(2),
+                                false, regular, busy),
+              start + 2 * regular);
+}
+
+TEST(FileStorageHeartbeatScheduleTest, FailedHeartbeatEndsBusyWindow) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::time_point{};
+    const auto regular = std::chrono::seconds(10);
+    const auto busy = std::chrono::milliseconds(100);
+    FileStorageHeartbeatSchedule schedule;
+
+    schedule.RecordMaintenance(start, regular);
+    EXPECT_EQ(schedule.NextPoll(start, true, regular, busy), start);
+    EXPECT_EQ(schedule.NextPoll(start + std::chrono::milliseconds(1), false,
+                                regular, busy),
+              start + std::chrono::milliseconds(101));
+
+    schedule.RecordFailure();
+    EXPECT_EQ(schedule.NextPoll(start + std::chrono::milliseconds(2), false,
+                                regular, busy),
+              start + regular);
+}
+
+TEST(FileStorageHeartbeatScheduleTest, LongTickDoesNotSkipMaintenance) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::time_point{};
+    const auto regular = std::chrono::seconds(10);
+    const auto busy = std::chrono::milliseconds(100);
+    FileStorageHeartbeatSchedule schedule;
+
+    EXPECT_TRUE(schedule.ShouldRunMaintenance(start));
+    schedule.RecordMaintenance(start, regular);
+    EXPECT_FALSE(schedule.ShouldRunMaintenance(start + regular -
+                                               std::chrono::milliseconds(1)));
+
+    const auto finished = start + regular + std::chrono::milliseconds(50);
+    EXPECT_EQ(schedule.NextPoll(finished, false, regular, busy),
+              start + regular);
+    EXPECT_TRUE(schedule.ShouldRunMaintenance(finished));
+    schedule.RecordMaintenance(finished, regular);
+    EXPECT_EQ(schedule.NextPoll(finished, false, regular, busy),
+              finished + regular);
 }
 
 TEST_F(FileStorageTest, OffloadWriteWorkersBoundedAndExactlyOnce) {

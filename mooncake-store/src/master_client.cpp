@@ -450,6 +450,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchRevokeSharedKv> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchFinishLocalDiskPut> {
+    static constexpr const char* value = "BatchFinishLocalDiskPut";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::InvalidateSharedKv> {
     static constexpr const char* value = "InvalidateSharedKv";
 };
@@ -467,6 +472,11 @@ struct RpcNameTraits<&MasterRpcContract::EvictDiskReplicaIfCurrent> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::BatchEvictDiskReplica> {
     static constexpr const char* value = "BatchEvictDiskReplica";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchEvictLocalDiskBuckets> {
+    static constexpr const char* value = "BatchEvictLocalDiskBuckets";
 };
 
 template <>
@@ -1058,6 +1068,22 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchFinishLocalDiskPut(
+    const std::vector<LocalDiskObjectRef>& objects, bool commit) {
+    if (objects.empty()) {
+        return {};
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchFinishLocalDiskPut");
+    timer.LogRequest("keys_count=", objects.size(), ", commit=", commit);
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchFinishLocalDiskPut, void>(
+            objects.size(), client_id_, objects, commit, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1890,6 +1916,15 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchEvictLocalDiskBuckets(
+    const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    return invoke_batch_rpc<&MasterRpcContract::BatchEvictLocalDiskBuckets,
+                            void>(bucket_ends.size(), client_id_, scoped_keys,
+                                  bucket_ends);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PublishGatherEndpoint(

@@ -3,9 +3,11 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_library(tent_interface INTERFACE)
 target_include_directories(
   tent_interface
-  INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>
-            $<INSTALL_INTERFACE:include>)
+  INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../mooncake-common/include>
+    $<INSTALL_INTERFACE:include>)
 target_compile_features(tent_interface INTERFACE cxx_std_20)
 
 # ascend_affinity.h lives next to the shared allocator implementation, but TENT
@@ -23,6 +25,11 @@ if(TARGET asio_shared)
   target_link_libraries(tent_interface INTERFACE asio_shared)
 endif()
 
+if(UNIX AND NOT APPLE)
+  # shm_open/shm_unlink live in librt on glibc < 2.34 (e.g. manylinux_2_28).
+  target_link_libraries(tent_interface INTERFACE rt)
+endif()
+
 # CUDA
 if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -30,7 +37,7 @@ if(USE_CUDA)
   target_compile_definitions(tent_interface INTERFACE USE_CUDA)
   target_include_directories(tent_interface
                              INTERFACE ${CUDAToolkit_INCLUDE_DIRS})
-  target_link_libraries(tent_interface INTERFACE CUDA::cudart)
+  target_link_libraries(tent_interface INTERFACE CUDA::cudart ${CMAKE_DL_LIBS})
 else()
   message(STATUS "CUDA: Disabled")
 endif()
@@ -118,8 +125,8 @@ else()
   message(STATUS "RDMA: Disabled")
 endif()
 
-# libfabric (EFA, and tcp;ofi_rxm for tests). USE_EFA/USE_CXI already
-# resolve libfabric in mooncake-common/common.cmake.
+# libfabric (EFA, and tcp;ofi_rxm for tests). USE_EFA/USE_CXI already resolve
+# libfabric in mooncake-common/common.cmake.
 if(USE_FABRIC
    OR USE_EFA
    OR USE_CXI)
@@ -264,6 +271,9 @@ if(TARGET mooncake_common)
                         INTERFACE "$<TARGET_FILE:mooncake_common>")
 endif()
 target_link_libraries(tent_link_group INTERFACE "-Wl,--end-group")
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tent_link_group INTERFACE rt)
+endif()
 install(
   TARGETS tent_shared
   ARCHIVE DESTINATION lib

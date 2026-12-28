@@ -1707,6 +1707,57 @@ WrappedMasterService::BatchRevokeSharedKv(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchFinishLocalDiskPut(
+    const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+    bool commit, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchFinishLocalDiskPut");
+    const size_t total = objects.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total,
+                     ", commit=", commit);
+    const auto req_tenant = master_service_.IsTenantQuotaEnabled()
+                                ? std::string_view(tenant_id)
+                                : TenantId::kDefaultValue;
+    auto results = WithRequestTenantBatch(
+        req_tenant, total, [&](const TenantId& resolved) {
+            return master_service_.BatchFinishLocalDiskPut(client_id, objects,
+                                                           commit, resolved);
+        });
+    BatchErrorLogSampler error_logs("BatchFinishLocalDiskPut");
+    size_t failures = 0;
+    const char* mode = commit ? "commit" : "revoke";
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failures;
+            error_logs.Record(i, objects[i].key, results[i].error(), mode);
+        }
+    }
+    error_logs.FlushSummary();
+    if (total > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        const auto total_count = static_cast<int64_t>(total);
+        const auto failure_count = static_cast<int64_t>(failures);
+        if (commit) {
+            metrics.inc_batch_put_end_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_end_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_end_partial_success(failure_count);
+            }
+        } else {
+            metrics.inc_batch_put_revoke_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_revoke_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_revoke_partial_success(failure_count);
+            }
+        }
+    }
+    timer.LogResponse("result=", results.size(),
+                      " operations, failures=", failures);
+    return results;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
     const std::string& key, const std::string& tenant_id,
     uint64_t expected_allocation_id) {
@@ -1819,6 +1870,24 @@ WrappedMasterService::BatchEvictDiskReplica(
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchEvictLocalDiskBuckets(
+    const UUID& client_id, const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_evict_disk_replica_requests();
+    auto results = master_service_.BatchEvictLocalDiskBuckets(
+        client_id, scoped_keys, bucket_ends);
+    for (const auto& result : results) {
+        if (!result && result.error() != ErrorCode::OBJECT_HAS_LEASE &&
+            result.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            metrics.inc_evict_disk_replica_failures();
+            break;
+        }
+    }
     return results;
 }
 
@@ -2031,7 +2100,7 @@ WrappedMasterService::DeleteTenantQuotaPolicy(const std::string& tenant_id) {
     if (!resolved_tenant_id.IsValid()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return quota->DeletePolicy(resolved_tenant_id);
+    return master_service_.DeleteTenantQuotaPolicy(resolved_tenant_id);
 }
 
 tl::expected<uint64_t, ErrorCode>
@@ -2549,10 +2618,12 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(MoveEnd);
     MOONCAKE_REGISTER_POOLED_RPC(MoveRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchRevokeSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchFinishLocalDiskPut);
     MOONCAKE_REGISTER_POOLED_RPC(InvalidateSharedKv);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);
     MOONCAKE_REGISTER_POOLED_RPC(BatchEvictDiskReplica);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchEvictLocalDiskBuckets);
     MOONCAKE_REGISTER_POOLED_RPC(PollRemoveAll);
     MOONCAKE_REGISTER_POOLED_RPC(CreateCopyTask);
     MOONCAKE_REGISTER_POOLED_RPC(CreateMoveTask);

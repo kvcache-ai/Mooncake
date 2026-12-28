@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "conductor/prefixindex/layout_parser.h"
 #include "conductor/prefixindex/types.h"
 
 namespace {
@@ -88,6 +89,33 @@ TEST(ContextKey, ExactlyFourFieldsParticipateInEqualityAndLookup) {
         EXPECT_NE(changed, BaseContext());
         EXPECT_FALSE(contexts.contains(changed));
     }
+}
+
+TEST(ModelContext, GroupedVllmRequiresAnAdapterNameForNumericIds) {
+    namespace prefix = mooncake::conductor::prefixindex;
+    mooncake::conductor::common::ServiceConfig service;
+    service.block_size = 16;
+    prefix::CacheLayout layout;
+    layout.hash_unit_tokens = 16;
+    prefix::CacheGroupLayout group;
+    group.block_tokens = 16;
+    mooncake::conductor::zmq::VllmStoredEvent event;
+    event.block_size = 16;
+    auto accepted = [&] {
+        return prefix::ValidateVllmGroupedStoredAssertions(
+                   event, service, layout, group, prefix::StorageTier::kDevice)
+            .empty();
+    };
+
+    EXPECT_TRUE(accepted());
+    event.lora_id = 7;
+    EXPECT_FALSE(accepted());
+    event.lora_name = "";
+    EXPECT_FALSE(accepted());
+    event.lora_name = "adapter-a";
+    EXPECT_FALSE(accepted());
+    service.lora_name = "adapter-a";
+    EXPECT_TRUE(accepted());
 }
 
 TEST(ContextKey, OwnerAndRequestSaltLiveOutsideTheKey) {

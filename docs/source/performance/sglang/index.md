@@ -11,6 +11,6 @@ Benchmarks evaluating Mooncake's integration with SGLang across PD disaggregatio
 :maxdepth: 1
 :hidden:
 
-sglang-benchmark-results-v1
-sglang-hicache-benchmark-results-v1
+PD Disaggregation <sglang-benchmark-results-v1>
+HiCache <sglang-hicache-benchmark-results-v1>
 :::

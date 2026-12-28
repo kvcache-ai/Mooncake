@@ -20,7 +20,9 @@ class ShardedTenantQuotaTable {
     TenantQuotaResult UpsertTenantPolicy(const TenantId& tenant_id,
                                          uint64_t requested_quota_bytes,
                                          uint64_t allocatable_capacity_bytes);
-    TenantQuotaResult DisableTenantPolicyIfEmpty(const TenantId& tenant_id);
+    TenantQuotaResult DisableTenantPolicyIfEmpty(
+        const TenantId& tenant_id,
+        std::optional<uint64_t> completed_before_lookup = std::nullopt);
     TenantQuotaResult ApplyTenantPolicies(const TenantQuotaPolicyMap& policies,
                                           uint64_t allocatable_capacity_bytes);
     TenantQuotaPolicyMap GetTenantPolicies() const;
