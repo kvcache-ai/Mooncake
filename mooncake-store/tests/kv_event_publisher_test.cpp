@@ -1,10 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -12,31 +17,147 @@
 #include "kv_event/kv_event_publisher.h"
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
+#include "metadata/namespace.h"
 
 #if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
 #include <msgpack.hpp>
 #include <zmq.h>
+
+#include "ha/snapshot/batch_oplog/promotion.h"
+#include "ha/standby_metadata_store.h"
 #endif
 
 namespace mooncake {
 namespace {
 
+constexpr size_t kRestoreSegmentBase = 0x300000000ULL;
+constexpr size_t kRestoreSegmentSize = 16ULL * 1024ULL * 1024ULL;
+
+void PublishDiskObject(metadata::Namespace& ns, const std::string& key,
+                       UUID client_id = UUID{1, 1}) {
+    auto guard = ns.objects.WriteKey(key);
+    std::vector<Replica> reps;
+    reps.emplace_back("/tmp/" + key, 128, ReplicaStatus::COMPLETE);
+    guard.Publish(client_id, std::chrono::system_clock::now(), 128,
+                  std::move(reps));
+}
+
+UUID MountTestSegment(MasterService& service, const std::string& name = "ep1",
+                      size_t base = kRestoreSegmentBase,
+                      size_t size = kRestoreSegmentSize) {
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = name;
+    segment.base = base;
+    segment.size = size;
+    segment.te_endpoint = name;
+    const UUID client_id = generate_uuid();
+    EXPECT_TRUE(service.MountSegment(segment, client_id).has_value());
+    return client_id;
+}
+
+void PutCompletedCpuObject(MasterService& service, const UUID& client_id,
+                           const std::string& key, uint64_t size = 128,
+                           const TenantId& tenant = TenantId::Default()) {
+    ReplicateConfig cfg;
+    cfg.replica_num = 1;
+    ASSERT_TRUE(
+        service.PutStart(client_id, key, tenant, size, cfg).has_value());
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY)
+                    .has_value());
+}
+
+MasterServiceConfig MakeKvMasterConfig(const std::string& endpoint,
+                                       const std::string& backend_id,
+                                       uint64_t lease_ttl_ms = 60000) {
+    MasterServiceConfig config;
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = endpoint;
+    config.kv_events_backend_id = backend_id;
+    config.default_kv_lease_ttl = lease_ttl_ms;
+    return config;
+}
+
 TEST(KvEventPublisherTest, DisabledPublisherIsNoop) {
     KvEventConfig config;
     config.enabled = false;
     KvEventPublisher publisher(config);
+
+    // Stop-before-start must complete cleanly.
+    publisher.Stop();
     EXPECT_FALSE(publisher.enabled());
+    EXPECT_EQ(std::nullopt, publisher.ReadEpoch(TenantId::Default()));
+    EXPECT_EQ(std::nullopt, publisher.SnapshotEpochs());
+    EXPECT_EQ(ErrorCode::OK, publisher.Start());
+    EXPECT_FALSE(publisher.enabled());
+    EXPECT_EQ(std::nullopt, publisher.ReadEpoch(TenantId::Default()));
+    EXPECT_EQ(std::nullopt, publisher.SnapshotEpochs());
+
     publisher.PublishTransition("42", "default", "", "session",
                                 KvEventPublisher::kMediumCpu,
                                 KvEventPublisher::kMediumDisk);
     publisher.PublishCleared("tenant-a");
-    std::atomic<uint64_t> epoch{7};
-    EXPECT_TRUE(publisher.PublishClearedIfUnchanged("tenant-a", epoch, 7));
-    EXPECT_FALSE(publisher.PublishClearedIfUnchanged("tenant-a", epoch, 6));
+    publisher.PublishClearedIfEpochUnchanged(TenantId("tenant-a"), 0);
+    EXPECT_EQ(0u, publisher.cleared_published_count());
+    EXPECT_EQ(0u, publisher.cleared_suppressed_count());
+
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &publisher);
+    PublishDiskObject(ns, "inactive_k", UUID{1, 2});
+    {
+        auto guard = ns.objects.Write("inactive_k");
+        ASSERT_TRUE(guard.has_value());
+        guard->TearDown();
+    }
     const auto stats = publisher.GetStats();
     EXPECT_EQ(stats.published_events, 0u);
     EXPECT_EQ(stats.dropped_events, 0u);
+
+    publisher.Stop();
+    publisher.Stop();
 }
+
+#if !defined(MOONCAKE_ENABLE_KV_EVENTS) || !MOONCAKE_ENABLE_KV_EVENTS
+
+TEST(KvEventPublisherTest, DisabledBuildStartRemainsInactiveEvenWhenEnabled) {
+    KvEventConfig config;
+    config.enabled = true;
+    config.bind_endpoint = "tcp://127.0.0.1:*";
+    config.backend_id = "disabled-build";
+
+    KvEventPublisher publisher(config);
+    EXPECT_EQ(ErrorCode::OK, publisher.Start());
+    EXPECT_FALSE(publisher.enabled());
+    EXPECT_EQ(std::nullopt, publisher.ReadEpoch(TenantId::Default()));
+    EXPECT_EQ(std::nullopt, publisher.SnapshotEpochs());
+    EXPECT_EQ(0u, publisher.GetStats().published_events);
+    publisher.Stop();
+    publisher.Stop();
+
+    MasterService service(
+        MakeKvMasterConfig("tcp://127.0.0.1:*", "disabled-build-master"));
+    ErrorCode kv_err = ErrorCode::INTERNAL_ERROR;
+    EXPECT_EQ(ErrorCode::OK, service.Start(&kv_err));
+    EXPECT_EQ(ErrorCode::OK, kv_err);
+    EXPECT_TRUE(service.IsStarted());
+    EXPECT_EQ(MasterService::LifecycleState::kRunning,
+              service.GetLifecycleState());
+    EXPECT_FALSE(service.KvEventsEnabled());
+
+    const UUID client_id = MountTestSegment(service, "ep1");
+    PutCompletedCpuObject(service, client_id, "disabled_build_ok", 128);
+    EXPECT_TRUE(service.ExistKey("disabled_build_ok", TenantId::Default())
+                    .value_or(false));
+    EXPECT_TRUE(
+        service.Remove("disabled_build_ok", TenantId::Default(), /*force=*/true)
+            .has_value());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+
+    service.Stop();
+    service.Stop();
+}
+
+#endif
 
 #if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
 
@@ -159,7 +280,8 @@ struct ScopedSubscriber {
     void* ctx{nullptr};
     void* sub{nullptr};
 
-    bool Connect(const std::string& endpoint, int timeout_ms = 2000) {
+    bool Connect(const std::string& endpoint, int timeout_ms = 2000,
+                 bool handshake_sleep = true) {
         ctx = zmq_ctx_new();
         if (ctx == nullptr) {
             return false;
@@ -174,7 +296,9 @@ struct ScopedSubscriber {
             zmq_setsockopt(sub, ZMQ_SUBSCRIBE, "", 0) != 0) {
             return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (handshake_sleep) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         return true;
     }
 
@@ -196,6 +320,7 @@ TEST(KvEventPublisherTest, SessionTagIsStoredAttributionOnly) {
         auto config = MakeEnabledConfig(endpoint);
         config.emit_legacy_compat_fields = legacy;
         KvEventPublisher publisher(config);
+        ASSERT_EQ(ErrorCode::OK, publisher.Start());
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
         std::string session = "session-a";
@@ -259,6 +384,7 @@ TEST(KvEventPublisherTest, PublishesSglangObjectKeyOverZmq) {
     config.emit_legacy_compat_fields = true;
     config.queue_capacity = 64;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
 
     void* ctx = zmq_ctx_new();
@@ -331,6 +457,7 @@ TEST(KvEventPublisherTest, PublishesStoreMetadataAndMediumDelta) {
     config.emit_object_key = true;
     config.emit_legacy_compat_fields = true;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
 
     void* ctx = zmq_ctx_new();
@@ -391,6 +518,7 @@ TEST(KvEventPublisherTest, ClearIsTenantScoped) {
     config.model_name = "model-a";
     config.block_size = 64;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
 
     void* ctx = zmq_ctx_new();
@@ -428,6 +556,7 @@ TEST(KvEventPublisherTest, DisabledObjectKeySkipsObjectEventsButKeepsClear) {
     config.backend_id = "mooncake-test";
     config.emit_object_key = false;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
 
     publisher.PublishTransition("object-a", "tenant-a", "", "",
@@ -460,6 +589,7 @@ TEST(KvEventPublisherTest, DropsOldestWhenQueueFull) {
     config.emit_object_key = true;
     config.queue_capacity = 2;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
 
     for (int i = 0; i < 100; ++i) {
@@ -483,6 +613,7 @@ TEST(KvEventPublisherTest, DropsOldestWhenQueueFull) {
 TEST(KvEventPublisherTest, RemovalEmitsEveryMediumInDeterministicOrder) {
     const std::string endpoint = MakeIpcEndpoint();
     KvEventPublisher publisher(MakeEnabledConfig(endpoint));
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -511,6 +642,7 @@ TEST(KvEventPublisherTest, MemoryEvictionRetractsLastReplica) {
         config.kv_events_backend_id = "eviction-test";
         config.default_kv_lease_ttl = 0;
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -561,6 +693,7 @@ TEST(KvEventPublisherTest, SegmentUnmountRetractsOnlyLastCpuReplica) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "unmount-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -619,6 +752,7 @@ TEST(KvEventPublisherTest, MemoryCleanupDefersInvalidNoFRemoval) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "mixed-cleanup-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         test::MasterServiceTestPeer peer(service);
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -715,6 +849,7 @@ TEST(KvEventPublisherTest,
     config.kv_events_backend_id = "route-observer-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
 
@@ -770,6 +905,7 @@ TEST(KvEventPublisherTest, SurvivingTierIsNotRetractedOnPartialEviction) {
     config.kv_events_backend_id = "partial-evict-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     test::MasterServiceTestPeer peer(service);
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -840,6 +976,7 @@ TEST(KvEventPublisherTest, PendingRemovalOnlyRetainsAlreadyAnnouncedTiers) {
         config.kv_events_bind_endpoint = endpoint;
         config.kv_events_backend_id = "pending-removal-test";
         MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK, service.Start());
         test::MasterServiceTestPeer peer(service);
         ScopedSubscriber subscriber;
         ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -927,6 +1064,7 @@ TEST(KvEventPublisherTest, PendingRemovalDoesNotHideUpsertOrTierRecovery) {
     config.kv_events_backend_id = "pending-removal-recovery-test";
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     test::MasterServiceTestPeer peer(service);
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -1038,6 +1176,7 @@ TEST(KvEventPublisherTest, DisabledObjectKeyCountsSkippedObjectEvents) {
     KvEventConfig config = MakeEnabledConfig(endpoint);
     config.emit_object_key = false;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -1070,6 +1209,7 @@ TEST(KvEventPublisherTest, ClearedEventIsEnvelopeOnlyWithNilMedium) {
     config.dp_rank = 3;
     config.emit_legacy_compat_fields = true;
     KvEventPublisher publisher(config);
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ASSERT_TRUE(publisher.enabled());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
@@ -1105,11 +1245,546 @@ TEST(KvEventPublisherTest, ClearedEventIsEnvelopeOnlyWithNilMedium) {
 TEST(KvEventPublisherTest, EmptyTransitionProducesNoEvent) {
     const std::string endpoint = MakeIpcEndpoint();
     KvEventPublisher publisher(MakeEnabledConfig(endpoint));
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
     ScopedSubscriber subscriber;
     ASSERT_TRUE(subscriber.Connect(endpoint));
 
     publisher.PublishTransition("object-a", "tenant-a", "group-a", "", 0, 0);
     EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
+}
+
+namespace {
+
+StandbyObjectEntry MakeStandbyCpuEntry(const std::string& key,
+                                       uint64_t obj_size, uintptr_t addr,
+                                       const std::string& endpoint,
+                                       std::string tenant_id = "default") {
+    StandbyObjectEntry entry;
+    entry.tenant_id = std::move(tenant_id);
+    entry.key = key;
+    entry.metadata.client_id = {1, 2};
+    entry.metadata.size = obj_size;
+    AllocatedBuffer::Descriptor buf;
+    buf.size_ = obj_size;
+    buf.buffer_address_ = addr;
+    buf.transport_endpoint_ = endpoint;
+    Replica::Descriptor desc;
+    desc.id = addr;
+    desc.descriptor_variant = MemoryDescriptor{buf};
+    desc.status = ReplicaStatus::COMPLETE;
+    entry.metadata.replicas.push_back(desc);
+    return entry;
+}
+
+StandbySegmentInfo MakeStandbyMemorySegment(const std::string& name,
+                                            const std::string& endpoint,
+                                            uint64_t capacity) {
+    StandbySegmentInfo seg;
+    seg.segment_name = name;
+    seg.transport_endpoint = endpoint;
+    seg.capacity = capacity;
+    seg.is_memory_segment = true;
+    return seg;
+}
+
+template <typename Pred>
+bool PollUntil(Pred&& pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
+}
+
+class TcpPubBlocker {
+   public:
+    ~TcpPubBlocker() { Reset(); }
+
+    bool Bind(const std::string& endpoint = "tcp://127.0.0.1:*") {
+        Reset();
+        ctx_ = zmq_ctx_new();
+        if (!ctx_) return false;
+        pub_ = zmq_socket(ctx_, ZMQ_PUB);
+        if (!pub_) {
+            Reset();
+            return false;
+        }
+        const int linger = 0;
+        zmq_setsockopt(pub_, ZMQ_LINGER, &linger, sizeof(linger));
+        if (zmq_bind(pub_, endpoint.c_str()) != 0) {
+            Reset();
+            return false;
+        }
+        std::array<char, 128> buf{};
+        size_t len = buf.size();
+        if (zmq_getsockopt(pub_, ZMQ_LAST_ENDPOINT, buf.data(), &len) == 0) {
+            endpoint_.assign(buf.data());
+        }
+        return !endpoint_.empty();
+    }
+
+    void Reset() {
+        if (pub_) {
+            zmq_close(pub_);
+            pub_ = nullptr;
+        }
+        if (ctx_) {
+            zmq_ctx_destroy(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+    const std::string& endpoint() const noexcept { return endpoint_; }
+
+   private:
+    std::string endpoint_;
+    void* ctx_{nullptr};
+    void* pub_{nullptr};
+};
+
+std::string AllocateTcpEndpoint() {
+    TcpPubBlocker probe;
+    return probe.Bind() ? probe.endpoint() : std::string{};
+}
+
+bool IsEndpointUnbound(const std::string& endpoint) {
+    if (endpoint.empty()) return false;
+    TcpPubBlocker probe;
+    return probe.Bind(endpoint);
+}
+
+// Synchronizes the asynchronous ZMQ SUB handshake without a fixed sleep by
+// emitting probes via `emit_probe(probe_key)` until one arrives.
+bool AwaitSubscription(
+    void* socket, const std::function<void(const std::string&)>& emit_probe,
+    uint64_t* probes_emitted = nullptr) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    uint64_t attempt = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const std::string probe_key =
+            "__kv_pub_sub_sync_" + std::to_string(attempt++);
+        emit_probe(probe_key);
+        zmq_pollitem_t item{socket, 0, ZMQ_POLLIN, 0};
+        if (zmq_poll(&item, 1, 25) > 0 && (item.revents & ZMQ_POLLIN) != 0) {
+            msgpack::object_handle payload;
+            if (ReceivePayload(socket, &payload)) {
+                for (uint32_t i = 0; i < EventCount(payload); ++i) {
+                    const auto* key =
+                        FindMapValue(EventAt(payload, i), "object_key");
+                    if (key != nullptr && MsgpackString(*key).rfind(
+                                              "__kv_pub_sub_sync_", 0) == 0) {
+                        while (zmq_poll(&item, 1, 5) > 0 &&
+                               (item.revents & ZMQ_POLLIN) != 0 &&
+                               ReceivePayload(socket, &payload)) {
+                        }
+                        if (probes_emitted != nullptr) {
+                            *probes_emitted = attempt;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<std::string, std::string>> CollectUntilEvent(
+    void* socket, std::string_view target_type,
+    std::string_view target_key = "") {
+    std::vector<std::pair<std::string, std::string>> seen;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        zmq_pollitem_t item{socket, 0, ZMQ_POLLIN, 0};
+        if (zmq_poll(&item, 1, 50) <= 0 || (item.revents & ZMQ_POLLIN) == 0) {
+            continue;
+        }
+        msgpack::object_handle payload;
+        if (!ReceivePayload(socket, &payload)) {
+            continue;
+        }
+        bool matched = false;
+        for (uint32_t i = 0; i < EventCount(payload); ++i) {
+            const auto& ev = EventAt(payload, i);
+            const auto* type = FindMapValue(ev, "event_type");
+            const auto* key = FindMapValue(ev, "object_key");
+            const std::string t = type ? MsgpackString(*type) : std::string{};
+            const std::string k = key ? MsgpackString(*key) : std::string{};
+            seen.emplace_back(t, k);
+            if (t == target_type && (target_key.empty() || k == target_key)) {
+                matched = true;
+            }
+        }
+        if (matched) {
+            break;
+        }
+    }
+    return seen;
+}
+
+}  // namespace
+
+TEST(KvEventPublisherTest, DirectObserverEpochClearOrderingAndStopDrain) {
+    const std::string endpoint = AllocateTcpEndpoint();
+    ASSERT_FALSE(endpoint.empty());
+
+    KvEventConfig config = MakeEnabledConfig(endpoint);
+    config.removal_batch_timeout_us = 2000000;  // 2s coalesce window
+    KvEventPublisher publisher(config);
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+    publisher.Stop();  // Stop-before-Start is safe.
+
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
+    EXPECT_TRUE(publisher.enabled());
+    EXPECT_FALSE(IsEndpointUnbound(endpoint));
+
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &publisher);
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint, 2000, /*handshake_sleep=*/false));
+    uint64_t probes_emitted = 0;
+    ASSERT_TRUE(AwaitSubscription(
+        subscriber.sub,
+        [&](const std::string& probe_key) { PublishDiskObject(ns, probe_key); },
+        &probes_emitted));
+
+    // Order 1 (stored before clear check -> cleared suppressed), exercising
+    // both ReadEpoch (tenant-scoped) and SnapshotEpochs (global).
+    for (const bool use_snapshot : {false, true}) {
+        const auto pre_epoch = publisher.ReadEpoch(TenantId::Default());
+        const auto snapshot = publisher.SnapshotEpochs();
+        ASSERT_TRUE(pre_epoch.has_value());
+        ASSERT_TRUE(snapshot.has_value());
+
+        const std::string racer = use_snapshot ? "racer_snap" : "racer_read";
+        PublishDiskObject(ns, racer, UUID{1, 2});
+        EXPECT_EQ(*pre_epoch + 1, *publisher.ReadEpoch(TenantId::Default()));
+
+        const uint64_t prev_suppressed = publisher.cleared_suppressed_count();
+        if (use_snapshot) {
+            publisher.PublishClearedIfEpochUnchanged(TenantId::Default(),
+                                                     *snapshot);
+        } else {
+            publisher.PublishClearedIfEpochUnchanged(TenantId::Default(),
+                                                     *pre_epoch);
+        }
+        EXPECT_EQ(prev_suppressed + 1, publisher.cleared_suppressed_count());
+
+        const std::string sentinel =
+            use_snapshot ? "sentinel_snap" : "sentinel_read";
+        PublishDiskObject(ns, sentinel, UUID{1, 3});
+        const auto events =
+            CollectUntilEvent(subscriber.sub, "stored", sentinel);
+        EXPECT_TRUE(
+            std::any_of(events.begin(), events.end(), [&](const auto& e) {
+                return e.first == "stored" && e.second == racer;
+            }));
+        EXPECT_FALSE(
+            std::any_of(events.begin(), events.end(),
+                        [](const auto& e) { return e.first == "cleared"; }));
+    }
+
+    // Order 2 (cleared before stored) -> wire sees cleared then stored.
+    const uint64_t epoch = *publisher.ReadEpoch(TenantId::Default());
+    const uint64_t prev_published = publisher.cleared_published_count();
+    publisher.PublishClearedIfEpochUnchanged(TenantId::Default(), epoch);
+    EXPECT_EQ(prev_published + 1, publisher.cleared_published_count());
+
+    PublishDiskObject(ns, "after_clear", UUID{1, 4});
+    const auto ordered =
+        CollectUntilEvent(subscriber.sub, "stored", "after_clear");
+    int cleared_idx = -1;
+    int stored_idx = -1;
+    for (int i = 0; i < static_cast<int>(ordered.size()); ++i) {
+        if (cleared_idx < 0 && ordered[i].first == "cleared") cleared_idx = i;
+        if (ordered[i].first == "stored" &&
+            ordered[i].second == "after_clear") {
+            stored_idx = i;
+        }
+    }
+    EXPECT_GE(cleared_idx, 0);
+    EXPECT_GT(stored_idx, cleared_idx);
+
+    const uint64_t expected_before_rm = probes_emitted + 6;
+    ASSERT_TRUE(PollUntil([&] {
+        return publisher.GetStats().published_events == expected_before_rm;
+    }));
+
+    // TearDown retracts without bumping epoch; Stop() interrupts the 2s
+    // removal coalesce window, drains promptly, unbinds the socket, and keeps
+    // cumulative published_events readable with no zero window.
+    const uint64_t epoch_before_td = *publisher.ReadEpoch(TenantId::Default());
+    {
+        auto guard = ns.objects.Write("after_clear");
+        ASSERT_TRUE(guard.has_value());
+        guard->TearDown();
+    }
+    EXPECT_EQ(epoch_before_td, *publisher.ReadEpoch(TenantId::Default()));
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    publisher.Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_begin,
+              std::chrono::seconds(1));
+    EXPECT_FALSE(publisher.enabled());
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+    EXPECT_EQ(expected_before_rm + 1, publisher.GetStats().published_events);
+    publisher.Stop();
+}
+
+TEST(KvEventPublisherTest, PrivateRestoreAndRetryKeepEndpointUnbound) {
+    const std::string endpoint = AllocateTcpEndpoint();
+    ASSERT_FALSE(endpoint.empty());
+
+    // HA enables durable repairs. An empty connection string leaves the
+    // writer unavailable so a conflict forces rollback after installation.
+    MasterServiceConfig config =
+        MakeKvMasterConfig(endpoint, "private-restore");
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.cluster_id = "late-repair-rollback-cluster";
+    config.ha_backend_connstring = "";
+
+    MasterService service(config);
+    EXPECT_FALSE(service.IsStarted());
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+
+    // Early invalid-segment failure leaves endpoint unbound and silent.
+    StandbySegmentInfo invalid_seg;
+    invalid_seg.is_memory_segment = true;
+    invalid_seg.capacity = 4096;
+    EXPECT_FALSE(service
+                     .RestoreFromStandbySnapshot(
+                         {}, /*initial_oplog_sequence_id=*/0, {invalid_seg})
+                     .has_value());
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+
+    // Late durable-repair failure after installing `surviving_key` rolls back
+    // the installed object while keeping the endpoint unbound and silent.
+    [[maybe_unused]] const UUID client_id = MountTestSegment(service, "ep1");
+    const auto seg =
+        MakeStandbyMemorySegment("ep1", "ep1", kRestoreSegmentSize);
+    auto surviving =
+        MakeStandbyCpuEntry("surviving_key", 128, kRestoreSegmentBase, "ep1");
+    auto overlap_a = MakeStandbyCpuEntry("overlap_a", 128,
+                                         kRestoreSegmentBase + 4096, "ep1");
+    auto overlap_b = MakeStandbyCpuEntry(
+        "overlap_b", 128, kRestoreSegmentBase + 4096 + 64, "ep1");
+    const auto repair_fail = service.RestoreFromStandbySnapshot(
+        {surviving, overlap_a, overlap_b}, 0, {seg});
+    ASSERT_FALSE(repair_fail.has_value());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, repair_fail.error());
+    EXPECT_FALSE(
+        service.ExistKey("surviving_key", TenantId::Default()).value_or(true));
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+
+    // A clean retry succeeds, leaving the endpoint unbound until Start().
+    auto valid_entry =
+        MakeStandbyCpuEntry("restored_k", 128, kRestoreSegmentBase, "ep1");
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({valid_entry}, 0, {seg})
+                    .has_value());
+    EXPECT_TRUE(
+        service.ExistKey("restored_k", TenantId::Default()).value_or(false));
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    EXPECT_EQ(MasterService::LifecycleState::kRunning,
+              service.GetLifecycleState());
+    EXPECT_TRUE(service.IsStarted());
+    EXPECT_TRUE(service.KvEventsEnabled());
+    EXPECT_FALSE(IsEndpointUnbound(endpoint));
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+    EXPECT_EQ(ErrorCode::OK, service.Start());
+
+    service.Stop();
+    EXPECT_TRUE(IsEndpointUnbound(endpoint));
+}
+
+TEST(KvEventPublisherTest, FirstEventAfterRestoreIsRemovedAndNewKeyIsStored) {
+    for (const bool use_promotion : {false, true}) {
+        SCOPED_TRACE(use_promotion ? "batch_oplog_promotion" : "snapshot");
+        const std::string endpoint = MakeIpcEndpoint();
+
+        MasterService service(
+            MakeKvMasterConfig(endpoint, use_promotion ? "promo-first-event"
+                                                       : "snap-first-event"));
+        const UUID client_id = MountTestSegment(service, "ep1");
+        const auto seg =
+            MakeStandbyMemorySegment("ep1", "ep1", kRestoreSegmentSize);
+        const std::string restored_key =
+            use_promotion ? "restored_promo" : "restored_snap";
+        const std::string fresh_key =
+            use_promotion ? "fresh_promo" : "fresh_snap";
+        auto restored =
+            MakeStandbyCpuEntry(restored_key, 128, kRestoreSegmentBase, "ep1");
+
+        if (!use_promotion) {
+            ASSERT_TRUE(service.RestoreFromStandbySnapshot({restored}, 0, {seg})
+                            .has_value());
+        } else {
+            auto metadata = std::make_unique<StandbyMetadataStore>();
+            ASSERT_TRUE(metadata->PutMetadata("default", restored_key,
+                                              restored.metadata));
+            BatchOpLogPromotionHandoff handoff;
+            handoff.metadata_store = std::move(metadata);
+            handoff.segments = {seg};
+            handoff.applied_cursor = {.batch_id = 1, .last_seq = 1};
+            handoff.max_replica_id = kRestoreSegmentBase;
+            ASSERT_TRUE(
+                service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+        }
+
+        ASSERT_EQ(ErrorCode::OK, service.Start());
+        ASSERT_EQ(0u, service.GetKvEventStats().published_events);
+
+        ScopedSubscriber subscriber;
+        ASSERT_TRUE(
+            subscriber.Connect(endpoint, 2000, /*handshake_sleep=*/false));
+        uint64_t probes_emitted = 0;
+        ASSERT_TRUE(AwaitSubscription(
+            subscriber.sub,
+            [&](const std::string& probe_key) {
+                PutCompletedCpuObject(service, client_id, probe_key, 64);
+            },
+            &probes_emitted));
+
+        ASSERT_TRUE(
+            service.Remove(restored_key, TenantId::Default(), /*force=*/true)
+                .has_value());
+        const auto removed =
+            CollectUntilEvent(subscriber.sub, "removed", restored_key);
+        int removed_cnt = 0;
+        int stored_cnt = 0;
+        for (const auto& [type, key] : removed) {
+            if (key == restored_key) {
+                if (type == "removed") ++removed_cnt;
+                if (type == "stored") ++stored_cnt;
+            }
+        }
+        EXPECT_EQ(1, removed_cnt);
+        EXPECT_EQ(0, stored_cnt);
+        ASSERT_TRUE(PollUntil([&] {
+            return service.GetKvEventStats().published_events >=
+                   probes_emitted + 1;
+        }));
+        EXPECT_EQ(probes_emitted + 1,
+                  service.GetKvEventStats().published_events);
+
+        PutCompletedCpuObject(service, client_id, fresh_key, 128);
+        const auto fresh =
+            CollectUntilEvent(subscriber.sub, "stored", fresh_key);
+        EXPECT_TRUE(std::any_of(fresh.begin(), fresh.end(), [&](const auto& e) {
+            return e.first == "stored" && e.second == fresh_key;
+        }));
+
+        service.Stop();
+        EXPECT_EQ(probes_emitted + 2,
+                  service.GetKvEventStats().published_events);
+    }
+}
+
+TEST(KvEventPublisherTest, WorkerAndIngressWaitForPublisherStartupBeforeEvict) {
+    const std::string endpoint = MakeIpcEndpoint();
+
+    MasterServiceConfig config =
+        MakeKvMasterConfig(endpoint, "worker-order", /*lease_ttl_ms=*/0);
+    config.eviction_high_watermark_ratio = 0.0;
+    config.eviction_ratio = 1.0;
+
+    MasterService service(config);
+    const auto seg =
+        MakeStandbyMemorySegment("ep1", "ep1", kRestoreSegmentSize);
+    auto restored =
+        MakeStandbyCpuEntry("evict_target", 4096, kRestoreSegmentBase, "ep1");
+
+    ASSERT_TRUE(
+        service.RestoreFromStandbySnapshot({restored}, 0, {seg}).has_value());
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = seg.segment_name;
+    segment.te_endpoint = seg.transport_endpoint;
+    segment.base = kRestoreSegmentBase;
+    segment.size = seg.capacity;
+    ASSERT_TRUE(service.ReMountSegment({segment}, generate_uuid()).has_value());
+
+    EXPECT_FALSE(service.IsStarted());
+    EXPECT_FALSE(service.KvEventsEnabled());
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_TRUE(service.ProbeKey("evict_target", TenantId::Default())
+                        .value_or(false));
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    ASSERT_TRUE(service.IsStarted());
+    ASSERT_TRUE(service.KvEventsEnabled());
+
+    ASSERT_TRUE(PollUntil([&]() {
+        if (service.GetKvEventStats().published_events != 1) {
+            return false;
+        }
+        const auto exists =
+            service.ProbeKey("evict_target", TenantId::Default());
+        return exists.has_value() && !exists.value();
+    }));
+    const auto stats = service.GetKvEventStats();
+    EXPECT_EQ(1u, stats.published_events);
+    EXPECT_EQ(0u, stats.dropped_events);
+
+    service.Stop();
+}
+
+TEST(KvEventPublisherTest, BindFailureReportsErrorAndMasterContinuesServing) {
+    TcpPubBlocker blocker;
+    ASSERT_TRUE(blocker.Bind());
+    const std::string& endpoint = blocker.endpoint();
+
+    KvEventConfig pub_cfg = MakeEnabledConfig(endpoint);
+    KvEventPublisher direct_pub(pub_cfg);
+    EXPECT_NE(ErrorCode::OK, direct_pub.Start());
+    EXPECT_FALSE(direct_pub.enabled());
+    direct_pub.Stop();
+
+    MasterService service(MakeKvMasterConfig(endpoint, "bind-fail-master"));
+    ErrorCode kv_err = ErrorCode::OK;
+    ASSERT_EQ(ErrorCode::OK, service.Start(&kv_err));
+    EXPECT_NE(ErrorCode::OK, kv_err);
+    EXPECT_TRUE(service.IsStarted());
+    EXPECT_EQ(MasterService::LifecycleState::kRunning,
+              service.GetLifecycleState());
+    EXPECT_FALSE(service.KvEventsEnabled());
+
+    ErrorCode repeat_kv_err = ErrorCode::INTERNAL_ERROR;
+    EXPECT_EQ(ErrorCode::OK, service.Start(&repeat_kv_err));
+    EXPECT_EQ(ErrorCode::OK, repeat_kv_err);
+
+    const UUID client_id = MountTestSegment(service, "ep1");
+    PutCompletedCpuObject(service, client_id, "serving_ok", 256);
+    EXPECT_TRUE(
+        service.ExistKey("serving_ok", TenantId::Default()).value_or(false));
+    EXPECT_TRUE(
+        service.GetReplicaList("serving_ok", TenantId::Default()).has_value());
+    EXPECT_TRUE(
+        service.Remove("serving_ok", TenantId::Default(), /*force=*/true)
+            .has_value());
+    EXPECT_EQ(0u, service.GetKvEventStats().published_events);
+
+    service.Stop();
 }
 
 #endif  // MOONCAKE_ENABLE_KV_EVENTS

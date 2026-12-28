@@ -182,39 +182,23 @@ void WrappedMasterService::SetBatchOpLogTerminalCallback(
     master_service_.SetBatchOpLogTerminalCallback(std::move(callback));
 }
 
-ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return master_service_.StartBatchOpLogPruningWorker(chunk_batch_count,
-                                                        max_batches_per_second);
+ErrorCode WrappedMasterService::Start(ErrorCode* kv_event_error) {
+    return master_service_.Start(kv_event_error);
 }
 
-void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
-    master_service_.RequestStopBatchOpLogPruningWorker();
+void WrappedMasterService::RequestStop(MasterService::StopMode mode) {
+    master_service_.RequestStop(mode);
 }
 
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
+void WrappedMasterService::Stop() { master_service_.Stop(); }
+
+bool WrappedMasterService::IsStarted() const noexcept {
+    return master_service_.IsStarted();
 }
 
-void WrappedMasterService::StopBatchOpLogWriter() {
-    master_service_.StopBatchOpLogWriter();
-}
-
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
-
-void WrappedMasterService::MarkReadyForServing() {
-    master_service_.MarkReadyForServing();
-}
-
-void WrappedMasterService::ActivateServing() {
-    master_service_.ActivateServing();
-}
-
-MasterService::RestoreLifecycleState
-WrappedMasterService::GetRestoreLifecycleState() const {
-    return master_service_.GetRestoreLifecycleState();
+MasterService::LifecycleState WrappedMasterService::GetLifecycleState()
+    const noexcept {
+    return master_service_.GetLifecycleState();
 }
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>

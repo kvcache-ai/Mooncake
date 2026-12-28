@@ -224,6 +224,7 @@ TEST_F(MasterServiceSSDTest, PutStartExpires) {
     master_config.put_start_release_timeout_sec = 2;
     master_config.default_kv_lease_ttl = 500;
     std::unique_ptr<MasterService> service_(new MasterService(master_config));
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
 
     constexpr size_t kReplicaCnt = 2;  // 1 memory replica + 1 disk replica
     constexpr size_t kBaseAddr = 0x300000000;
