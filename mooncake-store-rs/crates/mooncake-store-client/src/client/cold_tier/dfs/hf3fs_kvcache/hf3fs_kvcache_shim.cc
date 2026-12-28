@@ -20,6 +20,12 @@ constexpr uint64_t kAlign = 4096;
 constexpr int32_t kChunkNotFound = 7007;
 constexpr int32_t kEcUnrecoverable = 7033;
 
+// A cleared present flag is only a definite miss. Other failures keep the
+// status visible so the caller can distinguish transport errors from misses.
+int present_for_status(int32_t code) {
+    return (code == kChunkNotFound || code == kEcUnrecoverable) ? 0 : 1;
+}
+
 struct PutView {
     const char* key;
     size_t key_len;
@@ -222,9 +228,7 @@ int mooncake_hf3fs_kvcache_check(void* raw, uint64_t timeout_us,
     if (!checked[0]) {
         out->code = checked[0].error().code();
         out->data_length = 0;
-        out->present =
-            (out->code == kChunkNotFound || out->code == kEcUnrecoverable) ? 0
-                                                                           : 1;
+        out->present = present_for_status(out->code);
         return 0;
     }
     out->code = 0;
@@ -265,7 +269,7 @@ int mooncake_hf3fs_kvcache_get(void* raw, uint64_t timeout_us, const char* key,
     if (!result[0]) {
         out->code = result[0].error().code();
         out->data_length = 0;
-        out->present = 0;
+        out->present = present_for_status(out->code);
         release(client, slot);
         return 0;
     }

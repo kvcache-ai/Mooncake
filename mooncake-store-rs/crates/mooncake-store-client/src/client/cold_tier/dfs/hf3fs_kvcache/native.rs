@@ -231,19 +231,5 @@ fn c_string(value: &str, name: &str) -> Result<CString> {
 }
 
 fn status_length(call: c_int, status: NativeStatus) -> Result<Option<u64>> {
-    if call != 0 {
-        return Err(StoreError::Transport(format!(
-            "3FS KVCache metadata call failed ({call})"
-        )));
-    }
-    if status.code == 7007 || status.code == 7033 || status.present == 0 {
-        return Ok(None);
-    }
-    super::map_status(status.code)?;
-    if status.data_length == 0 {
-        return Err(StoreError::InvalidState(
-            "3FS KVCache check returned an empty object".to_string(),
-        ));
-    }
-    Ok(Some(status.data_length))
+    super::object_length(call, status.code, status.present, status.data_length)
 }

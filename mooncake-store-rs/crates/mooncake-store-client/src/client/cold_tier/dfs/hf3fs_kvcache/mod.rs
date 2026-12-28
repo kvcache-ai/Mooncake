@@ -246,6 +246,37 @@ pub(super) fn map_status(code: i32) -> Result<()> {
     }
 }
 
+fn is_definite_miss(code: i32) -> bool {
+    code == 7007 || code == 7033
+}
+
+/// Length from one check or read.
+///
+/// Only 7007 and 7033 are misses. A cleared `present` flag does not hide a
+/// transport status such as 7029.
+pub(super) fn object_length(
+    call: i32,
+    code: i32,
+    present: i32,
+    data_length: u64,
+) -> Result<Option<u64>> {
+    if call != 0 {
+        return Err(StoreError::Transport(format!(
+            "3FS KVCache metadata call failed ({call})"
+        )));
+    }
+    if is_definite_miss(code) {
+        return Ok(None);
+    }
+    map_status(code)?;
+    if present == 0 || data_length == 0 {
+        return Err(StoreError::InvalidState(
+            "3FS KVCache reported success without an object length".to_string(),
+        ));
+    }
+    Ok(Some(data_length))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +333,23 @@ mod tests {
         assert!(matches!(map_status(7030), Err(StoreError::Conflict(_))));
         assert!(matches!(map_status(7004), Err(StoreError::Transport(_))));
         assert!(matches!(map_status(3), Err(StoreError::InvalidState(_))));
+    }
+
+    #[test]
+    fn read_status_keeps_transport_failure_distinct_from_a_miss() {
+        // call success, present cleared, code 7029: the failed-read shim shape.
+        let transport = object_length(0, 7029, 0, 0);
+        assert!(
+            matches!(transport, Err(StoreError::Transport(_))),
+            "{transport:?}"
+        );
+        assert!(matches!(object_length(0, 7007, 0, 0), Ok(None)));
+        assert!(matches!(object_length(0, 7033, 1, 0), Ok(None)));
+        assert!(matches!(object_length(0, 0, 1, 4096), Ok(Some(4096))));
+        assert!(matches!(
+            object_length(0, 0, 0, 0),
+            Err(StoreError::InvalidState(_))
+        ));
     }
 
     #[test]
