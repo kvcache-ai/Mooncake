@@ -8,9 +8,10 @@
 //
 // The reservation lives in the guard, which owns it: a write that is refused
 // in begin never changed anything, and a guard released without a commit
-// hands its reservation back unused. What remains for the commit to refuse is
-// a writer that stopped accepting or turned terminal between the reserve and
-// the commit; the hook logs that and moves on, since a release cannot fail.
+// hands its reservation back unused.
+// The final payload is only known at release. A rejected entry (including
+// an oversized payload) or a stopped/terminal writer can leave a committed
+// mutation unlogged. Notify the owner because release cannot roll it back.
 
 #include <functional>
 #include <memory>
@@ -33,14 +34,21 @@ class OpLogRouteHook : public metadata::WriteHook {
     using Serializer =
         std::function<std::optional<std::string>(const metadata::WriteGuard&)>;
 
+    // Called synchronously under the key lock. Signal the HA owner to fence
+    // the primary without blocking, throwing or re-entering the route.
+    using CommitFailure = std::function<void(const std::string&, ErrorCode)>;
+
     // `writer` must outlive every write the namespace this hook is registered
     // on serves; `tenant_id` is the namespace's own, so the entries name it
     // without a lookup under the key's lock.
     OpLogRouteHook(const TenantId& tenant_id, OrderedOpLogWriter* writer,
-                   Serializer serializer)
+                   Serializer serializer, CommitFailure on_failure)
         : tenant_id_(tenant_id.value()),
           writer_(writer),
-          serializer_(std::move(serializer)) {}
+          serializer_(std::move(serializer)),
+          on_failure_(std::move(on_failure)) {
+        CHECK(on_failure_);
+    }
 
     // Validates what the record will name and holds a slot for it, before the
     // write changes anything. A key too long for the OpLog is refused here,
@@ -90,8 +98,9 @@ class OpLogRouteHook : public metadata::WriteHook {
         auto committed = writer_->Commit(std::move(held->reservation_),
                                          std::move(entry), nullptr);
         if (!committed) {
-            LOG(WARNING) << "OpLog hook: commit failed for key=" << guard.key()
-                         << ", err=" << static_cast<int>(committed.error());
+            LOG(ERROR) << "OpLog hook: commit failed for key=" << guard.key()
+                       << ", err=" << static_cast<int>(committed.error());
+            on_failure_(guard.key(), committed.error());
         }
     }
 
@@ -111,6 +120,7 @@ class OpLogRouteHook : public metadata::WriteHook {
     const std::string tenant_id_;
     OrderedOpLogWriter* const writer_;
     const Serializer serializer_;
+    const CommitFailure on_failure_;
 };
 
 }  // namespace mooncake

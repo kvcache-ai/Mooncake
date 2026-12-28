@@ -1109,6 +1109,7 @@ ObjectRoute::AcquireForWrite(ObjectRoute& route, std::string_view key,
     if (!guard.has_value() || change == WriteChange::kNone) {
         return guard;
     }
+    guard->state_.change = change;
     if (route.observer_ != nullptr) {
         auto begun = route.observer_->OnWriteBegin(*guard, change,
                                                    guard->state_.reservations);
@@ -1119,7 +1120,6 @@ ObjectRoute::AcquireForWrite(ObjectRoute& route, std::string_view key,
             return tl::make_unexpected(begun.error());
         }
     }
-    guard->state_.change = change;
     return guard;
 }
 

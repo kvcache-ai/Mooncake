@@ -8,7 +8,7 @@
 //   * a key the OpLog cannot name is refused before the write changes
 //     anything, so no slot and no object state is spent on it;
 //   * a writer that stops between the reserve and the commit drops that one
-//     record and reports it, which is the only failure a release can meet.
+//     record and reports it, as does an oversized serialized payload.
 //
 // A recorder hangs on the serializer, so the tests can also ask the hook to
 // refuse a record it no longer trusts: the object state must go back.
@@ -18,7 +18,6 @@
 #include "object_test_helpers.h"
 
 #include <algorithm>
-#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -90,8 +89,7 @@ std::unique_ptr<OrderedOpLogWriter> MakeWriter(RecordingBackend& backend) {
         });
 }
 
-// Serializes the object's user key and its completed replicas, the way the
-// master would; an object gone or left with nothing valid records a REMOVE.
+// A missing object records a REMOVE.
 std::optional<std::string> SerializeKey(const metadata::WriteGuard& guard) {
     if (!guard.has_object()) {
         return std::nullopt;
@@ -124,7 +122,7 @@ class OpLogRouteHookTest : public ::testing::Test {
         writer_ = MakeWriter(*backend_);
         writer_->Start();
         hook_ = std::make_unique<OpLogRouteHook>(TenantId("t"), writer_.get(),
-                                                 SerializeKey);
+                                                 SerializeKey, on_failure_);
         ns_ = std::make_unique<Namespace>(TenantId("t"));
         ns_->RegisterWriteHook(hook_.get());
     }
@@ -138,6 +136,11 @@ class OpLogRouteHookTest : public ::testing::Test {
     RecordingBackend* backend() { return backend_.get(); }
     Namespace& ns() { return *ns_; }
 
+    std::vector<std::pair<std::string, ErrorCode>> failures_;
+    OpLogRouteHook::CommitFailure on_failure_ = [this](const std::string& key,
+                                                       ErrorCode error) {
+        failures_.emplace_back(key, error);
+    };
     std::unique_ptr<RecordingBackend> backend_;
     std::unique_ptr<OrderedOpLogWriter> writer_;
     std::unique_ptr<OpLogRouteHook> hook_;
@@ -235,29 +238,34 @@ TEST_F(OpLogRouteHookTest, AnUnnameableKeyIsRefusedBeforeAnythingChanged) {
 }
 
 TEST_F(OpLogRouteHookTest, TwoWritesOfOneKeyAreRecordedInTheOrderTheyBegan) {
-    ASSERT_NE(PublishRecorded(ns(), "k"), 0u);
+    // Both the update and the serializer run under the same key lock.
+    int version = 0;
+    OpLogRouteHook hook(
+        TenantId("t"), writer_.get(),
+        [&](const metadata::WriteGuard&) { return std::to_string(version); },
+        on_failure_);
+    Namespace local(TenantId("t"));
+    local.RegisterWriteHook(&hook);
+    ASSERT_NE(PublishRecorded(local, "k"), 0u);
 
-    // Two threads write the same key; whichever gets the lock first must be
-    // the first record the backend holds.
-    std::atomic<int> done{0};
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 2; ++t) {
-        threads.emplace_back([this, &done] {
-            auto result = ns().objects.Write("k", WriteChange::kNewWrite);
-            if (result.has_value() && result->has_value()) {
-                result->value().Commit();
-            }
-            ++done;
-        });
+    auto write = [&] {
+        auto result = local.objects.Write("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(result.has_value() && result->has_value());
+        ++version;
+        result->value().Commit();
+    };
+    std::thread first(write);
+    std::thread second(write);
+    first.join();
+    second.join();
+
+    ASSERT_TRUE(backend()->WaitForRecords(3));
+    const auto records = backend()->Records();
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_EQ(Count(records, OpType::PUT_END, "k"), 3u);
+    for (size_t i = 0; i < records.size(); ++i) {
+        EXPECT_EQ(records[i].payload, std::to_string(i));
     }
-    for (auto& thread : threads) {
-        thread.join();
-    }
-    EXPECT_EQ(done.load(), 2);
-    // Both writes recorded, neither lost: the lock serialized them, and the
-    // reservations were taken under it.
-    EXPECT_TRUE(backend()->WaitForRecords(3));
-    EXPECT_EQ(Count(backend()->Records(), OpType::PUT_END, "k"), 3u);
 }
 
 // The kind of change decides the record, not the post-state: a tombstone
@@ -281,9 +289,24 @@ TEST_F(OpLogRouteHookTest,
     EXPECT_EQ(Count(backend()->Records(), OpType::PUT_END, "k"), 1u);
 }
 
-// The one failure a release can meet: the writer stops accepting between the
-// reserve and the commit. The record is dropped and reported, not retried, and
-// the object state is what the write made it.
+TEST_F(OpLogRouteHookTest, OversizedPayloadNotifiesOwnerAfterMutation) {
+    OpLogRouteHook hook(
+        TenantId("t"), writer_.get(),
+        [](const metadata::WriteGuard&) {
+            return std::string(kMaxOpLogPayloadSize + 1, 'x');
+        },
+        on_failure_);
+    Namespace local(TenantId("t"));
+    local.RegisterWriteHook(&hook);
+    ASSERT_NE(PublishRecorded(local, "large"), 0u);
+    EXPECT_TRUE(local.objects.Contains("large"));
+    ASSERT_EQ(failures_.size(), 1u);
+    EXPECT_EQ(failures_[0].first, "large");
+    EXPECT_EQ(failures_[0].second, ErrorCode::INVALID_PARAMS);
+    writer_->Stop();
+    EXPECT_TRUE(backend()->Records().empty());
+}
+
 TEST_F(OpLogRouteHookTest,
        AWriterThatStopsBetweenReserveAndCommitDropsTheRecord) {
     ASSERT_NE(PublishRecorded(ns(), "k"), 0u);
@@ -296,6 +319,8 @@ TEST_F(OpLogRouteHookTest,
         writer_->Stop();
         result->value().Commit();
     }
+    ASSERT_EQ(failures_.size(), 1u);
+    EXPECT_EQ(failures_[0].second, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     EXPECT_EQ(backend()->Records().size(), 1u);
     EXPECT_TRUE(ns().objects.Contains("k"));
 }
@@ -315,7 +340,8 @@ TEST_F(OpLogRouteHookTest, ARecorderThatRefusesInBeginLeavesTheKeyAlone) {
             return OpLogRouteHook::OnWriteBegin(guard, change, reservation);
         }
     };
-    RefusingRecorder refusing(TenantId("t"), writer_.get(), SerializeKey);
+    RefusingRecorder refusing(TenantId("t"), writer_.get(), SerializeKey,
+                              on_failure_);
     Namespace with_refuser(TenantId("t"));
     with_refuser.RegisterWriteHook(&refusing);
     ASSERT_NE(test::PublishObject(with_refuser.objects, "k"), 0u);

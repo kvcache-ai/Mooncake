@@ -377,6 +377,7 @@ class ChainHook final : public WriteHook {
     tl::expected<void, ErrorCode> OnWriteBegin(
         const WriteGuard& guard, WriteChange change,
         std::unique_ptr<WriteReservation>& reservation) override {
+        EXPECT_EQ(guard.change(), change);
         ++begins_;
         begin_change_ = change;
         begin_object_ = guard.has_object();
@@ -474,6 +475,19 @@ TEST(NamespaceWriteHookTest, BothCallsHoldTheKeyAndTheSecondSeesTheChange) {
     EXPECT_TRUE(hook.release_processing_);
     EXPECT_EQ(hook.release_change_, WriteChange::kNewWrite);
     EXPECT_EQ(order, (std::vector<std::string>{"h:begin", "h:release"}));
+}
+
+TEST(NamespaceWriteHookTest, BeginSeesChangeForObjectRef) {
+    Namespace ns;
+    std::vector<std::string> order;
+    ChainHook hook("h", &order, /*refuse=*/false);
+    ns.RegisterWriteHook(&hook);
+    auto generation = test::PublishObject(ns.objects, "k");
+    ASSERT_NE(generation, 0u);
+    auto result = ns.objects.Write(route::ObjectRef{"k", generation},
+                                   WriteChange::kReplicasRemoved);
+    ASSERT_TRUE(result.has_value() && result->has_value());
+    EXPECT_EQ(hook.begin_change_, WriteChange::kReplicasRemoved);
 }
 
 // The case that makes a refused delete safe: taking a guard for a removal and
