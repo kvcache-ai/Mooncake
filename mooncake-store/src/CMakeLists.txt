@@ -428,6 +428,8 @@ set(MOONCAKE_PERSISTENCE_PROTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../proto")
 set(MOONCAKE_PERSISTENCE_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
 file(MAKE_DIRECTORY "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist")
 
+set(MOONCAKE_PERSISTENCE_PROTO_COMMON
+    "${MOONCAKE_PERSISTENCE_PROTO_ROOT}/persist/common.proto")
 set(MOONCAKE_PERSISTENCE_PROTO_NAMES common object segment)
 set(MOONCAKE_PERSISTENCE_PROTO_SRCS)
 set(MOONCAKE_PERSISTENCE_PROTO_HDRS)
@@ -438,13 +440,17 @@ foreach(_proto_name IN LISTS MOONCAKE_PERSISTENCE_PROTO_NAMES)
       "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist/${_proto_name}.pb.cc")
   set(_proto_h
       "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist/${_proto_name}.pb.h")
+  set(_proto_depends "${_proto_file}")
+  if(NOT _proto_name STREQUAL "common")
+    list(APPEND _proto_depends "${MOONCAKE_PERSISTENCE_PROTO_COMMON}")
+  endif()
   add_custom_command(
     OUTPUT "${_proto_cc}" "${_proto_h}"
     COMMAND
       ${MOONCAKE_PROTOC_EXECUTABLE}
       --cpp_out=${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}
       -I${MOONCAKE_PERSISTENCE_PROTO_ROOT} "${_proto_file}"
-    DEPENDS "${_proto_file}"
+    DEPENDS ${_proto_depends}
     COMMENT "Generating C++ protobuf for persist/${_proto_name}.proto"
     VERBATIM)
   list(APPEND MOONCAKE_PERSISTENCE_PROTO_SRCS "${_proto_cc}")

@@ -283,14 +283,8 @@ function(mooncake_provide_protobuf)
 endfunction()
 
 function(mooncake_provide_boost)
-  if(TARGET Mooncake::boost)
+  if(NOT CMAKE_SCRIPT_MODE_FILE AND TARGET Mooncake::boost)
     return()
-  endif()
-
-  include(FetchContent)
-  cmake_policy(PUSH)
-  if(POLICY CMP0135)
-    cmake_policy(SET CMP0135 NEW)
   endif()
 
   set(_boost_version "1.92.0")
@@ -299,44 +293,19 @@ function(mooncake_provide_boost)
   set(_boost_url
       "https://github.com/boostorg/boost/releases/download/boost-${_boost_version}/boost-${_boost_version}-b2-nodocs.tar.xz"
   )
-  set(_boost_urls "${_boost_url}")
-  if(GH_MIRROR)
-    string(REPLACE "," ";" _gh_mirrors "${GH_MIRROR}")
-    list(GET _gh_mirrors 0 _first_mirror)
-    string(STRIP "${_first_mirror}" _first_mirror)
-    if(_first_mirror)
-      if(NOT _first_mirror MATCHES "/$")
-        set(_first_mirror "${_first_mirror}/")
-      endif()
-      set(_boost_urls "${_first_mirror}${_boost_url}" "${_boost_url}")
-    endif()
-  endif()
+  _mooncake_build_gh_urls("${_boost_url}" _boost_urls)
 
   # Docker uses script mode to prefetch the same pinned, verified archive.
   if(CMAKE_SCRIPT_MODE_FILE)
-    set(_boost_downloaded FALSE)
-    foreach(_boost_download_url IN LISTS _boost_urls)
-      file(
-        DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
-        STATUS _boost_download_status
-        TLS_VERIFY ON
-        INACTIVITY_TIMEOUT 60
-        TIMEOUT 600)
-      list(GET _boost_download_status 0 _boost_download_code)
-      if(_boost_download_code EQUAL 0)
-        file(SHA256 "${BOOST_ARCHIVE}" _boost_actual_sha256)
-        if(_boost_actual_sha256 STREQUAL _boost_sha256)
-          set(_boost_downloaded TRUE)
-          break()
-        endif()
-      endif()
-      file(REMOVE "${BOOST_ARCHIVE}")
-    endforeach()
-    if(NOT _boost_downloaded)
-      message(FATAL_ERROR "Failed to download the pinned Boost archive")
-    endif()
-    cmake_policy(POP)
+    _mooncake_prefetch_archive("${BOOST_ARCHIVE}" "${_boost_sha256}" "Boost"
+                               ${_boost_urls})
     return()
+  endif()
+
+  include(FetchContent)
+  cmake_policy(PUSH)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
   endif()
 
   if(BOOST_ARCHIVE)
