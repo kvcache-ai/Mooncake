@@ -116,6 +116,13 @@ class BoundedSlotPool:
 class ReceiveCredits(BoundedSlotPool):
     """Remote peer receive-slot credit tracker for P/D transfers."""
 
+    def require_active(self, slot_id: int) -> None:
+        self._check_id(slot_id)
+        with self._cond:
+            # Quarantine removes the slot from the active set under this lock.
+            if slot_id not in self._active:
+                raise ValueError(f"No active receive credit for slot {slot_id}")
+
 
 class BatchSlicer:
     """Partition batch ranges by item count and cumulative byte budget."""

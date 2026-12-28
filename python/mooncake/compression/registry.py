@@ -46,6 +46,8 @@ class CodecRegistry:
         self._providers: dict[str, ProviderRegistration] = {}
         self._aliases: dict[str, str] = {}
         self._discovered: set[str] = set()
+        self._scanning: set[str] = set()
+        self._ready = threading.Condition(self._lock)
         if register_defaults:
             self.register(
                 DEFLATE_RAW_FORMAT_ID,
@@ -99,23 +101,31 @@ class CodecRegistry:
             return True
 
     def discover_entry_points(self, group: str = ENTRY_POINT_GROUP) -> list[str]:
-        with self._lock:
+        with self._ready:
+            self._ready.wait_for(lambda: group not in self._scanning)
             if group in self._discovered:
                 return []
-            self._discovered.add(group)
-        found: list[str] = []
-        for ep in entry_points(group=group):
-            ep_name = _norm(ep.name)
+            self._scanning.add(group)
+        try:
+            # Enumerate outside the lock. Publish only a complete scan.
+            entries = [(_norm(ep.name), ep) for ep in entry_points(group=group)]
+            found = []
             with self._lock:
-                if ep_name not in self._providers:
-                    self.register(
-                        ep_name,
-                        _make_ep_factory(ep),
-                        source=f"entry_point:{group}",
-                        description=f"Entry point {ep.value}",
-                    )
-                    found.append(ep_name)
-        return found
+                for name, ep in entries:
+                    if name not in self._aliases:
+                        self.register(
+                            name,
+                            _make_ep_factory(ep),
+                            source=f"entry_point:{group}",
+                            description=f"Entry point {ep.value}",
+                        )
+                        found.append(name)
+                self._discovered.add(group)
+            return found
+        finally:
+            with self._ready:
+                self._scanning.remove(group)
+                self._ready.notify_all()
 
     def list_providers(
         self, *, discover: bool = True

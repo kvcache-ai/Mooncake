@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
 MemoryDomain = Literal["host", "device"]
@@ -100,6 +100,7 @@ class HostBufferView:
     nbytes: int | None = None
     tensor_spec: TensorViewSpec | None = None
     writable: bool = False
+    owner: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.data, int):
@@ -123,7 +124,10 @@ class HostBufferView:
     def as_memoryview(self, *, writable: bool = False) -> memoryview:
         if isinstance(self.data, int):
             assert self.nbytes is not None
-            return memoryview((ctypes.c_ubyte * self.nbytes).from_address(self.data))
+            buf = (ctypes.c_ubyte * self.nbytes).from_address(self.data)
+            # The exported view may outlive this descriptor.
+            buf._owner = self.owner
+            return _byte_view(buf, writable=writable)
         return _byte_view(self.data, writable=writable)
 
     def snapshot_bytes(self) -> bytes:
@@ -145,7 +149,9 @@ def writable_bytes_view(
         addr, size = dst
         if addr <= 0 and size > 0:
             raise ValueError("Destination pointer must be non-null when size > 0")
-        return memoryview((ctypes.c_ubyte * int(size)).from_address(int(addr)))
+        return _byte_view(
+            (ctypes.c_ubyte * int(size)).from_address(int(addr)), writable=True
+        )
     return _byte_view(dst, writable=True)
 
 
@@ -156,8 +162,8 @@ def coerce_host_view(
         return (
             value
             if (tensor_spec is None or value.tensor_spec is not None)
-            else HostBufferView(
-                value.data, value.nbytes, tensor_spec, value.writable or writable
+            else replace(
+                value, tensor_spec=tensor_spec, writable=value.writable or writable
             )
         )
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -180,6 +186,7 @@ def coerce_host_view(
                 int(value.numel()) * int(value.element_size()),
                 tensor_spec,
                 writable,
+                owner=value,
             )
     raise TypeError(f"Unsupported host buffer object: {type(value).__name__}")
 

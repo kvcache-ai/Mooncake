@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from copy import copy
 import ctypes
+from dataclasses import replace
+from functools import wraps
 import os
 import threading
 from typing import Any
@@ -102,7 +105,7 @@ def plan_host_views(
         if capabilities.requires_layout_metadata and view.tensor_spec is None:
             raise ValueError(f"{capabilities.format_id!r} requires TensorViewSpec")
         if capabilities.layout_mode == "raw_bytes" and view.tensor_spec is not None:
-            view = HostBufferView(view.data, nbytes=view.nbytes, writable=view.writable)
+            view = replace(view, tensor_spec=None)
         out.append(view)
     return tuple(out)
 
@@ -133,6 +136,42 @@ class HostDeflateProvider:
         )
 
     decode = decode_into = encode  # type: ignore[assignment]
+
+
+def _write_config(config, count):
+    """Project logical per-key hints onto physical writes, including retries."""
+    fields = (
+        "group_ids",
+        "session_ids",
+        "prefix_positions",
+        "kv_cache_kinds",
+        "residency_affinity_ids",
+        "per_key_preferred_hca_names",
+    )
+    hints = {}
+    for name in fields:
+        values = getattr(config, name, None)
+        if values is not None:
+            if len(values) != count:
+                raise ValueError(f"{name} length must match keys")
+            hints[name] = values
+
+    def select(indices):
+        if not hints or indices == range(count):
+            return config
+        try:
+            result = copy(config)
+        except TypeError:
+            # Nanobind exposes writable properties but no copy constructor.
+            result = type(config)()
+            for name, prop in vars(type(config)).items():
+                if isinstance(prop, property) and prop.fset and name not in hints:
+                    setattr(result, name, getattr(config, name))
+        for name, values in hints.items():
+            setattr(result, name, [values[i] for i in indices])
+        return result
+
+    return select
 
 
 def _statuses(res: Any, count: int) -> list[int]:
@@ -189,6 +228,24 @@ def _drain(fut: Future[Any] | None) -> None:
             pass
 
 
+def _admitted(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with self._idle:
+            if self._closing:
+                raise RuntimeError("Compression adapter is closing or closed")
+            self._active += 1
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            with self._idle:
+                self._active -= 1
+                if not self._active:
+                    self._idle.notify_all()
+
+    return call
+
+
 class StoreCompressionAdapter:
     """Unified Store adapter with bounded slots, alternates, and wave overlap."""
 
@@ -216,7 +273,9 @@ class StoreCompressionAdapter:
         self._header_arena = bytearray()
         self._hdr_addr: int | None = None
         self._io_exec: ThreadPoolExecutor | None = None
-        self._closed = False
+        self._idle = threading.Condition()
+        self._active = 0
+        self._closing = self._closed = False
         self._lock = threading.RLock()
         if self.is_self_framed and self.capabilities.memory_domain != "host":
             raise UnsupportedCapabilityError("self_framed requires host provider")
@@ -234,11 +293,12 @@ class StoreCompressionAdapter:
         return self.capabilities.wire_framing == "self_framed"
 
     def _io_pool(self) -> ThreadPoolExecutor:
-        if self._io_exec is None:
-            self._io_exec = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="mc-io"
-            )
-        return self._io_exec
+        with self._idle:
+            if self._io_exec is None:
+                self._io_exec = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mc-io"
+                )
+            return self._io_exec
 
     def storage_key(self, logical_key: str) -> str:
         if self._native:
@@ -270,6 +330,7 @@ class StoreCompressionAdapter:
             manifest=manifest,
         )
 
+    @_admitted
     def register_header_buffers(self) -> list[BufferSpan]:
         if self.is_self_framed or self._hdr_addr is not None:
             return []
@@ -288,6 +349,27 @@ class StoreCompressionAdapter:
         if addr is not None and callable(unreg):
             unreg(addr)
 
+    def _profiles(self):
+        primary = self.provider.wire_profile
+        return (
+            primary,
+            *(
+                a
+                for a in getattr(self.provider, "alternatives", ())
+                if isinstance(a, str) and len(a) == 64 and a != primary
+            ),
+        )
+
+    def _exists(self, objs):
+        raw = []
+        for s, e in self.slicer.iter_ranges(len(objs)):
+            res = self.store.batch_is_exist(objs[s:e])
+            if len(res) != e - s:
+                raise CompressionError("Store batch_is_exist length mismatch")
+            raw.extend(int(v) for v in res)
+        return raw
+
+    @_admitted
     def batch_is_exist(
         self, keys: Sequence[str], *, parts: Sequence[int | str] = (0, 1)
     ) -> list[int]:
@@ -296,33 +378,34 @@ class StoreCompressionAdapter:
         if not callable(getattr(self.store, "batch_is_exist", None)):
             raise UnsupportedCapabilityError("Store lacks batch_is_exist")
         if self.is_self_framed:
-            objs, stride = [self.storage_key(k) for k in keys], 1
-        elif parts:
-            objs = [
-                self.key_for_part(k, p, manifest=m)
-                for k in keys
-                for p in parts
-                for m in (False, True)
-            ]
-            stride = 2 * len(parts)
-        else:
+            return self._exists([self.storage_key(k) for k in keys])
+        if not parts:
             raise ValueError("Paged operations require at least one component")
-        raw: list[int] = []
-        for s, e in self.slicer.iter_ranges(len(objs)):
-            res = self.store.batch_is_exist(objs[s:e])
-            if len(res) != e - s:
-                raise CompressionError("Store batch_is_exist length mismatch")
-            raw.extend(int(v) for v in res)
-        if stride == 1:
-            return raw
-        return [
-            next(
-                (c for c in raw[i : i + stride] if c < 0),
-                int(all(c == 1 for c in raw[i : i + stride])),
+        result = [1] * len(keys)
+        pending = [(i, p) for i in range(len(keys)) for p in parts]
+        for profile in self._profiles():
+            # A manifest and its payload must be present in the same namespace.
+            raw = self._exists(
+                [
+                    self.key_for_part(keys[i], p, manifest=m, profile_tag=profile[:16])
+                    for i, p in pending
+                    for m in (False, True)
+                ]
             )
-            for i in range(0, len(raw), stride)
-        ]
+            missing = []
+            for (i, p), a, b in zip(pending, raw[::2], raw[1::2], strict=True):
+                if min(a, b) < 0:
+                    result[i] = min(a, b)
+                elif a != 1 or b != 1:
+                    missing.append((i, p))
+            pending = missing
+            if not pending:
+                break
+        for i, _ in pending:
+            result[i] = min(result[i], 0)
+        return result
 
+    @_admitted
     def put_batch(
         self,
         keys: Sequence[str],
@@ -341,56 +424,64 @@ class StoreCompressionAdapter:
         planned = plan_host_views(
             values, capabilities=self.capabilities, tensor_specs=tensor_specs
         )
-        out: list[BatchItemResult] = []
+        select = _write_config(replicate_config, len(keys))
         if self._native:
-            kw: dict[str, Any] = {"backend": self.deflate_backend}
-            if replicate_config is not None:
-                kw["config"] = replicate_config
-            for s, e in self.slicer.iter_ranges(
-                len(keys), [v.byte_length for v in planned]
-            ):
-                sk = list(keys[s:e])
-                cs = _statuses(
-                    self.store.put_compressed_batch(
-                        sk, [v.snapshot_bytes() for v in planned[s:e]], **kw
-                    ),
-                    len(sk),
-                )
-                out.extend(
-                    _put_ok(k, c, "put_compressed_batch")
-                    for k, c in zip(sk, cs, strict=True)
-                )
-            return out
-        prov: HostCodecProvider = self.provider  # type: ignore[assignment]
-        eb = getattr(prov, "encode_batch", None)
-        payloads = (
-            list(eb(planned)) if callable(eb) else [prov.encode(v) for v in planned]
-        )
-        phys = [self.storage_key(k) for k in keys]
-        pb = getattr(self.store, "put_batch", None) or getattr(
-            self.store, "batch_put", None
-        )
-        p1 = getattr(self.store, "put", None)
-        cfg = () if replicate_config is None else (replicate_config,)
-        for s, e in self.slicer.iter_ranges(len(keys), [len(p) for p in payloads]):
-            sk, sp, sv = keys[s:e], phys[s:e], payloads[s:e]
-            cs = (
-                _statuses(pb(sp, sv, *cfg), len(sk))
-                if callable(pb)
-                else [int(p1(pk, pv, *cfg)) for pk, pv in zip(sp, sv)]
+            phys = list(keys)
+            sizes = [v.byte_length for v in planned]
+            batch, single = self.store.put_compressed_batch, self.store.put_compressed
+        else:
+            phys = [self.storage_key(k) for k in keys]
+            encode = getattr(self.provider, "encode_batch", None)
+            payloads = (
+                list(encode(planned))
+                if callable(encode)
+                else [self.provider.encode(v) for v in planned]
             )
-            if per_item_fallback and len(sk) > 1 and any(cs) and callable(p1):
-                for k, pk, pv in zip(sk, sp, sv, strict=True):
-                    try:
-                        out.append(_put_ok(k, int(p1(pk, pv, *cfg)), "put"))
-                    except Exception as exc:
-                        out.append(_fail(k, exc))
-            else:
-                out.extend(
-                    _put_ok(k, c, "Store put") for k, c in zip(sk, cs, strict=True)
-                )
+            sizes = [len(p) for p in payloads]
+            batch = getattr(self.store, "put_batch", None) or getattr(
+                self.store, "batch_put", None
+            )
+            single = getattr(self.store, "put", None)
+
+        def submit(fn, k, v, indices):
+            cfg = select(indices)
+            if self._native:
+                kwargs = {} if cfg is None else {"config": cfg}
+                return fn(k, v, backend=self.deflate_backend, **kwargs)
+            return fn(k, v) if cfg is None else fn(k, v, cfg)
+
+        out: list[BatchItemResult] = []
+        for s, e in self.slicer.iter_ranges(len(keys), sizes):
+            indices = range(s, e)
+            values_slice = (
+                [v.snapshot_bytes() for v in planned[s:e]]
+                if self._native
+                else payloads[s:e]
+            )
+            if callable(batch):
+                result = submit(batch, phys[s:e], values_slice, indices)
+                # A scalar error may hide partial success. Only replay idempotent puts.
+                if not (
+                    per_item_fallback
+                    and len(indices) > 1
+                    and callable(single)
+                    and isinstance(result, int)
+                    and result
+                ):
+                    out.extend(
+                        _put_ok(keys[i], rc, "Store put")
+                        for i, rc in zip(indices, _statuses(result, e - s), strict=True)
+                    )
+                    continue
+            for i, value in zip(indices, values_slice, strict=True):
+                try:
+                    rc = submit(single, phys[i], value, [i])
+                    out.append(_put_ok(keys[i], int(rc), "Store put"))
+                except Exception as exc:
+                    out.append(_fail(keys[i], exc))
         return out
 
+    @_admitted
     def get_batch(
         self,
         keys: Sequence[str],
@@ -473,6 +564,12 @@ class StoreCompressionAdapter:
                     sp = None if specs is None else specs[off + i]
                     dst = None if dsts is None else dsts[off + i]
                     if dst is not None and self.capabilities.supports_decode_into:
+                        # Validate per item before dispatching a native batch.
+                        dst = writable_bytes_view(dst)
+                        if max_output is not None:
+                            if max_output < 0:
+                                raise ValueError("max_output must be non-negative")
+                            dst = dst[:max_output]
                         if callable(dec_b):
                             bpos.append(i)
                             bfrm.append(mv)
@@ -538,8 +635,6 @@ class StoreCompressionAdapter:
     def _paged_ok(self, keys, blocks, valid, parts):
         if self._slot_pool is None:
             raise UnsupportedCapabilityError("Paged ops require manifest_split")
-        if self._closed:
-            raise RuntimeError("Compression adapter is closed")
         if not (len(keys) == len(blocks) == len(valid)) or not parts:
             raise ValueError("Invalid paged batch dimensions or empty parts")
         return self._slot_pool, self.provider
@@ -548,14 +643,15 @@ class StoreCompressionAdapter:
         base, _ = _span(self._header_arena)
         return base + j * MANIFEST_HEADER_BYTES, MANIFEST_HEADER_BYTES
 
-    def _buf_batches(self, op, keys, spans, *args):
+    def _buf_batches(self, op, keys, spans, *, select=None, indices=None):
         sizes = [[n for _, n in obj] for obj in spans]
         for s, e in self.slicer.iter_ranges(len(keys), [sum(x) for x in sizes]):
+            cfg = select(indices[s:e]) if select else None
             res = op(
                 keys[s:e],
                 [[a for a, _ in obj] for obj in spans[s:e]],
                 sizes[s:e],
-                *args,
+                *(() if cfg is None else (cfg,)),
             )
             if len(res) != e - s:
                 raise CompressionError("Unexpected multi-buffer result length")
@@ -571,6 +667,7 @@ class StoreCompressionAdapter:
                 for _ in range(count)
             ]
 
+    @_admitted
     def put_paged_blocks(
         self,
         keys: Sequence[str],
@@ -580,7 +677,7 @@ class StoreCompressionAdapter:
         parts: Sequence[int | str] = (0, 1),
         replicate_config: Any = None,
     ) -> tuple[list[int], int]:
-        cfg = () if replicate_config is None else (replicate_config,)
+        select = _write_config(replicate_config, len(keys))
         with self._lock:
             pool, paged = self._paged_ok(
                 keys, block_ids_by_group, valid_tokens_by_group, parts
@@ -638,7 +735,11 @@ class StoreCompressionAdapter:
                             )
                         rcs = list(
                             self._buf_batches(
-                                self.store.batch_put_from_multi_buffers, objs, sps, *cfg
+                                self.store.batch_put_from_multi_buffers,
+                                objs,
+                                sps,
+                                select=select,
+                                indices=[i for i, _ in act for _ in range(2)],
                             )
                         )
                         for j, (i, _) in enumerate(act):
@@ -650,7 +751,8 @@ class StoreCompressionAdapter:
                         )
             return st, total
 
-    def _probe_manifests(self, keys, targets, tag, accepted):
+    def _probe_manifests(self, keys, targets, profile):
+        tag, digest = profile[:16], bytes.fromhex(profile)
         objs = [
             self.key_for_part(keys[i], p, manifest=True, profile_tag=tag)
             for i, p in targets
@@ -675,59 +777,66 @@ class StoreCompressionAdapter:
                     desc = bytes(self._header_arena[o : o + MANIFEST_HEADER_BYTES])
                     m = StoreManifest.from_bytes(desc)
                     cid, _ = normalize_component(part)
-                    if (
-                        cid >= 0 and m.component_id != cid
-                    ) or m.profile not in accepted:
+                    if (cid >= 0 and m.component_id != cid) or m.profile != digest:
                         raise FormatMismatchError(
                             f"Manifest mismatch: {keys[i]}:{part}"
                         )
-                    found[i, part] = (m, desc, tag)
+                    found[i, part] = (m, desc, profile)
                 except (CompressionError, ValueError):
                     miss.append((i, part, -1))
         return found, miss, total
 
-    def _wave_io(self, keys, chunk, sids, part, manifests, st, paged):
-        items, fk, fs = [], [], []
-        for i, sid in zip(chunk, sids):
-            if st[i] != 0:
-                continue
-            m, desc, tag = manifests[i, part]
-            bufs = paged.slot_buffers(sid)
-            if len(m.lengths) != len(bufs) or any(
-                n > c or (n and not a) for (a, c), n in zip(bufs, m.lengths)
-            ):
-                st[i] = -1
-                continue
-            sp = [(a, n) for (a, _), n in zip(bufs, m.lengths, strict=True) if n]
-            items.append((i, sid, m, desc, sp))
-            if sp:
-                fk.append(self.key_for_part(keys[i], part, profile_tag=tag))
-                fs.append(sp)
-        return items, fk, fs
-
-    def _launch(self, items, res, blocks, valid, part, st, paged):
-        total, pos = 0, 0
-        for it in items:
-            if it[-1]:
-                rc, pos = res[pos], pos + 1
-                exp = sum(n for _, n in it[-1])
-                total += rc if rc == exp else 0
-                if rc != exp:
-                    st[it[0]] = min(-1, rc)
-        return total, [
-            (
-                sid,
-                paged.decompress(
-                    paged.plan_chunk(sid, blocks[i], part, valid[i]),
-                    m.lengths,
-                    d,
-                    synchronize=False,
-                ),
+    def _read_wave(self, keys, slots, part, manifests, profiles):
+        # Only the I/O worker touches the header arena during payload retries.
+        ready, failed, total = [], {}, 0
+        todo = {i: manifests[i, part] for i in slots}
+        for rank, profile in enumerate(profiles):
+            if rank:
+                # Retry only beyond the profile selected by the initial header probe.
+                retry = [
+                    (i, part)
+                    for i in failed
+                    if manifests[i, part][2] in profiles[:rank]
+                ]
+                if not retry:
+                    continue
+                found, _, n = self._probe_manifests(keys, retry, profile)
+                total += n
+                todo = {i: desc for (i, _), desc in found.items()}
+            objs, spans, indices = [], [], []
+            for i, (m, desc, candidate) in todo.items():
+                sid, bufs = slots[i]
+                if len(m.lengths) != len(bufs) or any(
+                    n > c or (n and not a) for (a, c), n in zip(bufs, m.lengths)
+                ):
+                    failed[i] = -1
+                    continue
+                sp = [(a, n) for (a, _), n in zip(bufs, m.lengths, strict=True) if n]
+                if sp:
+                    objs.append(
+                        self.key_for_part(keys[i], part, profile_tag=candidate[:16])
+                    )
+                    spans.append(sp)
+                    indices.append(i)
+                else:
+                    ready.append((i, sid, m, desc))
+                    failed.pop(i, None)
+            results = self._buf_batches(
+                self.store.batch_get_into_multi_buffers, objs, spans
             )
-            for i, sid, m, d, _ in items
-            if st[i] == 0
-        ]
+            for i, rc in zip(indices, results, strict=True):
+                m, desc, _ = todo[i]
+                if rc != sum(m.lengths):
+                    failed[i] = min(-1, rc)
+                    continue
+                total += rc
+                ready.append((i, slots[i][0], m, desc))
+                failed.pop(i, None)
+            if not failed:
+                break
+        return ready, failed, total
 
+    @_admitted
     def get_paged_blocks(
         self,
         keys: Sequence[str],
@@ -740,13 +849,7 @@ class StoreCompressionAdapter:
             pool, paged = self._paged_ok(
                 keys, block_ids_by_group, valid_tokens_by_group, parts
             )
-            prim = paged.wire_profile
-            alts = tuple(
-                a
-                for a in getattr(paged, "alternatives", ())
-                if isinstance(a, str) and len(a) == 64 and a != prim
-            )
-            accepted = (bytes.fromhex(prim), *(bytes.fromhex(a) for a in alts))
+            profiles = self._profiles()
             st, total = [0] * len(keys), 0
             mw = max(
                 1,
@@ -759,14 +862,14 @@ class StoreCompressionAdapter:
             for begin in range(0, len(keys), mw):
                 idxs = list(range(begin, min(begin + mw, len(keys))))
                 manifests, miss, read = self._probe_manifests(
-                    keys, [(i, p) for i in idxs for p in parts], prim[:16], accepted
+                    keys, [(i, p) for i in idxs for p in parts], profiles[0]
                 )
                 total += read
-                for alt in alts:
+                for alt in profiles[1:]:
                     if not miss:
                         break
                     af, miss, ar = self._probe_manifests(
-                        keys, [(i, p) for i, p, _ in miss], alt[:16], accepted
+                        keys, [(i, p) for i, p, _ in miss], alt
                     )
                     manifests.update(af)
                     total += ar
@@ -782,103 +885,83 @@ class StoreCompressionAdapter:
                 if avail <= 0:
                     raise QuarantinedSlotError("All compression slots are quarantined")
                 pipe = avail >= 2 and (len(ready) > 1 or len(parts) > 1)
-                bw = (avail // 2) if pipe else avail
+                bw = min(len(ready), (avail // 2) if pipe else avail)
                 tasks = [
                     (ready[p : p + bw], part)
                     for p in range(0, len(ready), bw)
                     for part in parts
                 ]
-                lease_n = (2 * bw) if (pipe and len(tasks) > 1) else min(avail, bw)
-                with self._lease(lease_n, pool, paged) as sids:
-                    if lease_n <= bw or len(tasks) == 1:
-                        for ch, part in tasks:
-                            it, fk, fs = self._wave_io(
-                                keys, ch, sids, part, manifests, st, paged
-                            )
-                            res = (
-                                list(
-                                    self._buf_batches(
-                                        self.store.batch_get_into_multi_buffers, fk, fs
-                                    )
-                                )
-                                if fk
-                                else []
-                            )
-                            rb, evs = self._launch(
-                                it,
-                                res,
-                                block_ids_by_group,
-                                valid_tokens_by_group,
-                                part,
-                                st,
-                                paged,
-                            )
-                            total += rb
-                            _sync_all(evs, paged)
-                        continue
-                    banks, ex, pevs = (
-                        (sids[:bw], sids[bw : 2 * bw]),
-                        self._io_pool(),
-                        [[], []],
-                    )
+                banks = 2 if pipe else 1
+                with self._lease(banks * bw, pool, paged) as sids:
+                    events = [[] for _ in range(banks)]
 
-                    def _sub(ti: int):
-                        ch, pt = tasks[ti]
-                        it, fk, fs = self._wave_io(
-                            keys, ch, banks[ti & 1], pt, manifests, st, paged
-                        )
-                        return it, ex.submit(
-                            lambda k=fk, sp=fs: list(
-                                self._buf_batches(
-                                    self.store.batch_get_into_multi_buffers, k, sp
-                                )
-                            )
-                        ) if fk else None
+                    def prepare(t):
+                        chunk, part = tasks[t]
+                        start = (t % banks) * bw
+                        slots = {
+                            i: (sid, paged.slot_buffers(sid))
+                            for i, sid in zip(chunk, sids[start : start + bw])
+                            if st[i] == 0
+                        }
+                        return keys, slots, part, manifests, profiles
 
-                    cit, cfut = _sub(0)
+                    pending = None
                     try:
-                        for ti, (_, part) in enumerate(tasks):
-                            b = ti & 1
-                            res = cfut.result() if cfut is not None else []
-                            cfut = None
-                            if ti + 1 < len(tasks):
-                                _sync_all(pevs[b ^ 1], paged)
-                                nit, nfut = _sub(ti + 1)
-                            else:
-                                nit, nfut = [], None
-                            rb, evs = self._launch(
-                                cit,
-                                res,
-                                block_ids_by_group,
-                                valid_tokens_by_group,
-                                part,
-                                st,
-                                paged,
+                        if pipe:
+                            ex = self._io_pool()
+                            pending = ex.submit(self._read_wave, *prepare(0))
+                        for t, (_, part) in enumerate(tasks):
+                            bank = t % banks
+                            items, errors, n = (
+                                pending.result()
+                                if pending is not None
+                                else self._read_wave(*prepare(t))
                             )
-                            total += rb
-                            pevs[b], cit, cfut = evs, nit, nfut
+                            total += n
+                            for i, rc in errors.items():
+                                st[i] = rc
+                            pending = None
+                            if pipe and t + 1 < len(tasks):
+                                _sync_all(events[bank ^ 1], paged)
+                                # Own the next read before any fallible codec call.
+                                pending = ex.submit(self._read_wave, *prepare(t + 1))
+                            for i, sid, m, desc in items:
+                                if st[i] != 0:
+                                    continue
+                                try:
+                                    plan = paged.plan_chunk(
+                                        sid,
+                                        block_ids_by_group[i],
+                                        part,
+                                        valid_tokens_by_group[i],
+                                    )
+                                    ev = paged.decompress(
+                                        plan, m.lengths, desc, synchronize=False
+                                    )
+                                    events[bank].append((sid, ev))
+                                except FormatMismatchError:
+                                    st[i] = -1
+                                    paged.synchronize_slot(sid)
+                            if not pipe:
+                                _sync_all(events[bank], paged)
                     finally:
-                        _drain(cfut)
-                        for evs in pevs:
-                            _sync_all(evs, paged)
+                        _drain(pending)
+                        for bank_events in events:
+                            _sync_all(bank_events, paged)
             return st, total
 
     def close(self, *, drain_timeout: float = 30.0) -> None:
-        if not self._lock.acquire(timeout=max(0.0, drain_timeout)):
-            raise TimeoutError("Timed out waiting for paged Store I/O to finish")
-        try:
+        with self._idle:
+            self._closing = True
+            if not self._idle.wait_for(lambda: not self._active, timeout=drain_timeout):
+                raise TimeoutError("Timed out waiting for Store operations to finish")
             if self._closed:
                 return
-            try:
-                if self._io_exec is not None:
-                    self._io_exec.shutdown(wait=True)
-                    self._io_exec = None
-                if self._slot_pool is not None:
-                    self._slot_pool.begin_close(drain_timeout=drain_timeout)
-                self.unregister_header_buffers()
-                if hasattr(self.provider, "shutdown"):
-                    self.provider.shutdown()
-            finally:
-                self._closed = True
-        finally:
-            self._lock.release()
+            self._closed = True
+        if self._io_exec is not None:
+            self._io_exec.shutdown(wait=True)
+        if self._slot_pool is not None:
+            self._slot_pool.begin_close(drain_timeout=drain_timeout)
+        self.unregister_header_buffers()
+        if hasattr(self.provider, "shutdown"):
+            self.provider.shutdown()

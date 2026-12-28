@@ -137,6 +137,7 @@ def plan_pd_transfer_blocks(
     source_spans: Sequence[BufferSpan], peer: PDNegotiatedPeer, receive_slot_id: int
 ) -> list[tuple[int, int, int]]:
     """Build bounds-checked ``(src_addr, dst_addr, size)`` Transfer Engine tuples."""
+    peer.credits.require_active(receive_slot_id)
     ptrs, caps = peer.slot_ptrs[receive_slot_id], peer.slot_capacities[receive_slot_id]
     if len(source_spans) != len(caps):
         raise FormatMismatchError("Span count mismatch against peer slot segments")
