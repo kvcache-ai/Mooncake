@@ -20,17 +20,16 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use mooncake_store_authority::RouteCasRequest;
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, ClientEndpointSet, ClientEpoch, ClientLease,
     ClientLifecycleState, ClientRuntimeId, ClientStableId, CompatibilityDescriptor, HandoffKind,
     HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute,
-    ReplicaRoute, RoutePolicy, RoutePolicyDomain, RouteVersion, SegmentAnnouncement,
-    SegmentLifecycleState, SegmentName, SegmentReservation, SegmentTargetChunk, StoreError,
-    TenantBandwidthShapingPolicy, TenantExecutionFairnessPolicy, TenantObjectAccounting,
-    TenantPlacementPolicy, TenantPolicy, TenantPolicyScope, TenantPolicySpec,
-    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaPolicy, TenantQuotaReservation,
-    TenantQuotaReservationOutcome, TenantQuotaState, TenantRoutePolicy,
+    ReplicaRoute, RoutePolicy, RoutePolicyDomain, RouteUpdate as RouteCasRequest, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation,
+    SegmentTargetChunk, StoreError, TenantBandwidthShapingPolicy, TenantExecutionFairnessPolicy,
+    TenantObjectAccounting, TenantPlacementPolicy, TenantPolicy, TenantPolicyScope,
+    TenantPolicySpec, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaPolicy,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaState, TenantRoutePolicy,
 };
 use mooncake_store_route::{RouteDirectory, RouteReplicaReference};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
@@ -2082,7 +2081,7 @@ impl RouteDirectory for CountingRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.single_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .compare_and_swap_object_route(observer, key, expected, next)
@@ -2092,9 +2091,7 @@ impl RouteDirectory for CountingRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<
-        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
-    > {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         self.batch_cas_calls.fetch_add(1, Ordering::Relaxed);
         self.max_cas_batch_size
             .fetch_max(requests.len(), Ordering::Relaxed);
@@ -2251,10 +2248,10 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         if *key == self.conflict_key {
             self.conflicted.store(true, Ordering::Relaxed);
-            return Ok(mooncake_store_authority::CasResult {
+            return Ok(CasResult {
                 applied: false,
                 current: None,
                 delete_version: None,
@@ -2269,9 +2266,7 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<
-        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
-    > {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         if requests
             .iter()
             .any(|request| request.key == self.conflict_key)
@@ -2281,7 +2276,7 @@ impl RouteDirectory for EmptyConflictRouteDirectory {
                 .iter()
                 .map(|request| {
                     if request.key == self.conflict_key {
-                        Ok(mooncake_store_authority::CasResult {
+                        Ok(CasResult {
                             applied: false,
                             current: None,
                             delete_version: None,
@@ -22195,7 +22190,7 @@ impl RouteDirectory for ApplyThenFailRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         let result = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -22236,7 +22231,7 @@ impl RouteDirectory for ApplyBatchThenFailRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.inner
             .compare_and_swap_object_route(observer, key, expected, next)
     }
@@ -22245,9 +22240,7 @@ impl RouteDirectory for ApplyBatchThenFailRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<
-        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
-    > {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let results = self
             .inner
             .compare_and_swap_object_routes(observer, requests)?;
@@ -22288,7 +22281,7 @@ impl RouteDirectory for FailBeforeApplyRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         if self.fail_once.swap(false, Ordering::SeqCst) {
             return Err(StoreError::Transport(
                 "injected route CAS failure before apply".to_string(),
@@ -24518,7 +24511,7 @@ impl RouteDirectory for AppliedMigrationReplyLossDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> Result<mooncake_store_authority::CasResult> {
+    ) -> Result<CasResult> {
         let result = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;

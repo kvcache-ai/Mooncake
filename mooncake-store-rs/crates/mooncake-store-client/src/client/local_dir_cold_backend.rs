@@ -1523,30 +1523,6 @@ mod tests {
     }
 
     #[test]
-    fn recovered_route_local_retry_only_covers_unreachable_authority() {
-        assert!(<dyn mooncake_store_authority::RouteCas>::can_retry_locally(
-            &StoreError::NotFound(
-                "no reachable mirrored route authority for recover-key".to_string()
-            )
-        ));
-        assert!(
-            !<dyn mooncake_store_authority::RouteCas>::can_retry_locally(&StoreError::NotFound(
-                "different missing object".to_string()
-            ))
-        );
-        assert!(
-            !<dyn mooncake_store_authority::RouteCas>::can_retry_locally(
-                &StoreError::InvalidState("route codec rejected manifest".to_string())
-            )
-        );
-        assert!(
-            !<dyn mooncake_store_authority::RouteCas>::can_retry_locally(&StoreError::Metadata(
-                "redis authentication failed".to_string()
-            ))
-        );
-    }
-
-    #[test]
     fn local_dir_backend_pending_source_lifecycle() {
         let root = TestTempDir::new("local-dir-pending-source");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());

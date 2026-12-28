@@ -282,7 +282,7 @@ impl RouteDirectory for LostColdCasReply {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         let cas = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -294,9 +294,7 @@ impl RouteDirectory for LostColdCasReply {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<
-        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
-    > {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let results = requests
             .iter()
             .map(|r| {

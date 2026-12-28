@@ -1,5 +1,5 @@
 use super::cold_tier::payload_checksum;
-use super::helpers::{copy_into_region, next_route_versions, record_success_metric};
+use super::helpers::{copy_into_region, record_success_metric};
 use super::membership_sync::refresh_live_client_cache;
 use super::state_core::{
     PendingRoutePublish, PreferredSegmentSource, PreparedObjectWrite, ReplicaPlacementCandidate,
@@ -13,8 +13,8 @@ use crate::observability::{registry, OperationTracker};
 use crate::transport::wait_for_batch_completion_detailed;
 use mooncake_store_core::{
     ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
-    ReplicaTier, Result, RouteControlMode, RouteState, RouteUpdate as RouteCasRequest,
-    RouteVersion, SegmentName, StoreError, TenantQuotaReservationRequest,
+    ReplicaTier, Result, RouteState, RouteUpdate, RouteVersion, SegmentName, StoreError,
+    TenantQuotaReservationRequest,
 };
 use mooncake_store_rs_transport::{Opcode, SegmentInfo, TransferPacingMode};
 use std::collections::{BTreeSet, HashMap};
@@ -1699,7 +1699,7 @@ impl StoreClient {
 
         let mut cas_requests = routes
             .iter()
-            .map(|pending| RouteCasRequest {
+            .map(|pending| RouteUpdate {
                 key: pending.key.clone(),
                 expected: None,
                 next: Some(pending.route.clone()),
@@ -1707,7 +1707,9 @@ impl StoreClient {
             .collect::<Vec<_>>();
         let cas_tracker = OperationTracker::new("batch_put_stage_route_cas");
         let publish_started = Instant::now();
-        let cas_results_result = self.route_ops().publish_routes(&cas_requests);
+        let cas_results_result = self
+            .route_ops()
+            .publish_put_batch(self.route_control, &mut cas_requests);
         registry::record_replication_publish(
             match &cas_results_result {
                 Ok(results) if results.iter().any(|result| result.is_err()) => "error",
@@ -1725,7 +1727,7 @@ impl StoreClient {
             publish_started.elapsed(),
         );
         cas_tracker.finish(&cas_results_result, 0);
-        let mut cas_results = match cas_results_result {
+        let cas_results = match cas_results_result {
             Ok(results) => results,
             Err(error) => {
                 for entry in &prepared {
@@ -1739,25 +1741,6 @@ impl StoreClient {
                 return Ok(vec![Err(error); requests.len()]);
             }
         };
-        // A custom directory can return an explicit legacy floor. The built-in
-        // MetadataOnly directory only reports the observed route and applied flag.
-        if self.route_control == RouteControlMode::EmbeddedWrh
-            || cas_results
-                .iter()
-                .any(|result| result.as_ref().is_ok_and(|cas| cas.version_floor.is_some()))
-        {
-            <dyn mooncake_store_authority::RouteCas>::retry_publications(
-                &mut cas_requests,
-                &mut cas_results,
-                |key| next_route_versions(&[None], &self.route_ops(), std::slice::from_ref(key))[0],
-                |requests| {
-                    let tracker = OperationTracker::new("batch_put_stage_route_cas_floor_retry");
-                    let result = self.route_ops().publish_routes(requests);
-                    tracker.finish(&result, 0);
-                    result
-                },
-            );
-        }
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
         for ((index, mut pending), (request, cas_result)) in routes

@@ -2,9 +2,7 @@ use super::cold_tier::payload_checksum;
 use super::StoreClient;
 use crate::memory::{RegionAllocation, ScratchReservation};
 use crate::observability::{registry, OperationTracker};
-use mooncake_store_core::{
-    ClientLease, ObjectKey, ObjectRoute, ReplicaRoute, Result, RouteVersion, StoreError,
-};
+use mooncake_store_core::{ClientLease, ObjectRoute, ReplicaRoute, Result, StoreError};
 use mooncake_store_route::{RouteHitReporter, RouteOperations};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -33,22 +31,6 @@ pub(super) fn record_success_metric(operation: &'static str, bytes_in: u64, byte
     OperationTracker::new(operation)
         .input_bytes(bytes_in)
         .finish(&result, bytes_out);
-}
-
-pub(super) fn next_route_version(
-    current: Option<&ObjectRoute>,
-    route_ops: &RouteOperations,
-    key: &ObjectKey,
-) -> RouteVersion {
-    route_ops.next_route_version(current, key)
-}
-
-pub(super) fn next_route_versions(
-    current: &[Option<ObjectRoute>],
-    route_ops: &RouteOperations,
-    keys: &[ObjectKey],
-) -> Vec<RouteVersion> {
-    route_ops.next_route_versions(current, keys)
 }
 
 pub(super) fn validate_replica_checksum(replica: &ReplicaRoute, payload: &[u8]) -> Result<()> {

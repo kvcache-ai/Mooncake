@@ -27,13 +27,13 @@ use super::{
 use crate::pb;
 use crate::pb::control_plane_service_server::ControlPlaneService as _;
 use crate::{init_peer_rpc_metrics_sink, MetricEvent, PeerRpcMetricsSink};
-use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     AllocationRouteIdentity, ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState,
     ClientRuntimeId, ClientStableId, ColdBackingReplica, ColdBackingRoute, ColdBackingState,
     CompatibilityDescriptor, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
     RouteState, RouteVersion, SegmentName, SegmentReservation, StoreError,
 };
+use mooncake_store_core::{RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult};
 use mooncake_store_route::RouteOwnerPageQuery;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};

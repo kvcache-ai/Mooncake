@@ -10,6 +10,13 @@ use parking_lot::RwLock;
 pub trait RouteMetricsSink: Send + Sync {
     fn record_route_repair(&self, operation: &'static str);
 
+    /// The completion callback runs only for batches that actually need a second attempt.
+    fn start_batch_publication_retry(
+        &self,
+    ) -> Option<Box<dyn FnOnce(mooncake_store_core::Result<()>)>> {
+        None
+    }
+
     fn record_route_cas(&self, outcome: &'static str);
 
     fn record_delete_marker_state(&self, entries: u64, bytes: u64, budget_bytes: u64);
@@ -39,7 +46,7 @@ impl dyn RouteMetricsSink {
         *route_metrics_sink().write() = sink;
     }
 
-    fn current() -> Arc<Self> {
+    pub(crate) fn current() -> Arc<Self> {
         route_metrics_sink().read().clone()
     }
 

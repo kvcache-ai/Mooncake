@@ -143,7 +143,7 @@ These decisions use different candidate sets.
 
 ### Default mode: `EmbeddedWrh`
 
-In the default route mode, the client chooses route authorities with embedded weighted rendezvous hashing.
+In the default route mode, the route directory chooses authorities with embedded weighted rendezvous hashing.
 
 - candidates come from live client leases
 - only compatible, route-capable clients are considered
@@ -185,9 +185,17 @@ returns `Err`.
   absent, a retained delete marker. A marker rejects proposals at or below its
   version. Authority code computes the next version and determines whether a
   conflict permits a retry. A create can advance past a retained delete version.
-  A live object blocks a competing create. After a lost reply, the client checks
-  the published route and retains reservations and quota if the outcome remains
-  unknown.
+  A live object blocks a competing create. For single and batched puts,
+  `RouteOperations` schedules at most one retry and returns the final outcome
+  and the version it submitted for each object.
+- **Lost or incomplete CAS reply.** The route layer requests one bounded read
+  from the same authority through peer RPC. It never replays the write to
+  confirm it. The authority checks the proposed route, expected version and
+  delete marker against the returned record. A read cannot prove a deletion
+  or tombstone publication. If the read fails or returns the wrong number of
+  records, the whole batch remains uncertain. With a complete read, each item
+  is checked independently. The client retains reservations and quota for
+  any item whose outcome remains unknown.
 - **Delete.** A fenced delete first publishes a tombstone at the successor
   version. Compaction targets that exact version so it cannot remove a later
   publish. The client determines when a cold or managed NoF object

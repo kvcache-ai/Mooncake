@@ -6,11 +6,11 @@ use std::sync::{
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
-    ReplicaTier, Result as StoreResult, RouteState, RouteVersion, SegmentName, StoreError,
+    ReplicaTier, Result as StoreResult, RouteState, RouteUpdate as RouteCasRequest,
+    RouteUpdateResult as CasResult, RouteVersion, SegmentName, StoreError,
 };
 use mooncake_store_route::RouteDirectory;
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;

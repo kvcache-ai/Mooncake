@@ -148,22 +148,19 @@ fn decode_route_batch_contains_reply(
 
 fn decode_route_batch_cas_reply(
     reply: pb::BatchCompareAndSwapRoutesReply,
-    context: &str,
-) -> Result<RouteControlResponse> {
-    Ok(RouteControlResponse::BatchCompareAndSwap(
-        reply
-            .replies
-            .into_iter()
-            .map(|entry| {
-                decode_error(entry.error)?;
-                let result = entry.result.ok_or_else(|| {
-                    StoreError::InvalidState(format!("{context} reply is missing result"))
-                        .into_route_cas_unknown()
-                })?;
-                try_cas_result(result).map_err(StoreError::into_route_cas_unknown)
-            })
-            .collect(),
-    ))
+) -> Vec<Result<CasResult>> {
+    reply
+        .replies
+        .into_iter()
+        .map(|entry| {
+            decode_error(entry.error)?;
+            let result = entry.result.ok_or_else(|| {
+                StoreError::InvalidState("route batch cas reply is missing result".into())
+                    .into_route_cas_unknown()
+            })?;
+            try_cas_result(result).map_err(StoreError::into_route_cas_unknown)
+        })
+        .collect()
 }
 
 fn decode_route_batch_replace_reply(
@@ -535,21 +532,21 @@ impl ControlPlaneClient {
                     (result.ok(), namespace)
                 }
             };
-        if let Some(reply) = reply.filter(|reply| reply.replies.len() == requests.len()) {
-            return decode_route_batch_cas_reply(reply, "route batch cas");
-        }
-        self.confirm_route_publications(lease, namespace, authority, requests)
+        RouteControlResponse::resolve_batch_cas(
+            &requests,
+            reply.map(decode_route_batch_cas_reply),
+            || self.read_routes_once(lease, namespace, authority, &requests),
+        )
     }
 
-    // Replaying a batch can turn a previous conflict into a successful write.
-    // Bound the connection and one unary read together, without stream retries.
-    fn confirm_route_publications(
+    // Bound connection setup and the unary read together, without stream retries.
+    fn read_routes_once(
         &self,
         lease: &ClientLease,
         namespace: String,
         authority: ClientStableId,
-        requests: Vec<RouteCasRequest>,
-    ) -> Result<RouteControlResponse> {
+        requests: &[RouteCasRequest],
+    ) -> Result<Vec<Result<RouteAuthorityRecord>>> {
         let query = pb::BatchGetRoutesRequest {
             namespace,
             authority: authority.0,
@@ -574,47 +571,7 @@ impl ControlPlaneClient {
                 })?
         });
         self.invalidate_on_transport_error(lease, &reply);
-        let records =
-            decode_route_batch_get_reply(reply.map_err(StoreError::into_route_cas_unknown)?);
-        if records.len() != requests.len() {
-            return Err(
-                StoreError::InvalidState("incomplete CAS confirmation".into())
-                    .into_route_cas_unknown(),
-            );
-        }
-        let results = requests
-            .into_iter()
-            .zip(records)
-            .map(|(request, record)| {
-                let record = record.map_err(StoreError::into_route_cas_unknown)?;
-                let unknown = || {
-                    StoreError::InvalidState(format!(
-                        "cannot confirm publication of {}",
-                        request.key.0
-                    ))
-                    .into_route_cas_unknown()
-                };
-                let next = request.next.ok_or_else(unknown)?;
-                if next.state == mooncake_store_core::RouteState::Tombstone
-                    || request
-                        .expected
-                        .is_some_and(|version| version >= next.version)
-                    || record
-                        .delete_version
-                        .is_some_and(|version| version >= next.version)
-                    || record.route.as_ref() != Some(&next)
-                {
-                    return Err(unknown());
-                }
-                Ok(CasResult {
-                    applied: true,
-                    current: record.route,
-                    delete_version: None,
-                    version_floor: None,
-                })
-            })
-            .collect();
-        Ok(RouteControlResponse::BatchCompareAndSwap(results))
+        reply.map(decode_route_batch_get_reply)
     }
 
     fn send_route_list_by_replica_owner(

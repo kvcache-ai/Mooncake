@@ -4,8 +4,7 @@ use super::cold_tier::{
     validate_resolved_payload_checksum,
 };
 use super::helpers::{
-    compatibility_matches, next_route_version, now_ms, record_success_metric,
-    validate_replica_checksum, ResolvedObject,
+    compatibility_matches, now_ms, record_success_metric, validate_replica_checksum, ResolvedObject,
 };
 use super::membership_sync::refresh_live_client_cache;
 use super::publication::Publication;
@@ -30,8 +29,8 @@ use crate::observability::{registry, OperationTracker};
 use crate::transport::{registration_chunks, StoreTransport};
 use mooncake_store_core::{
     ClientLease, ClientLifecycleState, ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey,
-    ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteControlMode, RouteState, RouteVersion,
-    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
+    ObjectRoute, ReplicaRoute, ReplicaTier, Result, RouteState, RouteVersion, SegmentAnnouncement,
+    SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
     TenantQuotaReservationRequest,
 };
 use mooncake_store_route::placement::ResolvedReplicationPolicy;
@@ -328,9 +327,9 @@ impl StoreClient {
                 .attribute_str("mooncake.tenant", tenant)
                 .attribute_u64("mooncake.item_count", 1);
             let publish_started = Instant::now();
-            let cas_result = self
-                .route_ops()
-                .publish_route(&route.key, expected_version, &route);
+            let cas_result =
+                self.route_ops()
+                    .publish_put(self.route_control, expected_version, &mut route);
             let publish_elapsed = publish_started.elapsed();
             registry::record_replication_publish(
                 match &cas_result {
@@ -352,7 +351,7 @@ impl StoreClient {
                 "route_publish_cas_complete"
             );
             cas_tracker.finish(&cas_result, 0);
-            let mut cas = match cas_result {
+            let cas = match cas_result {
                 Ok(cas) => cas,
                 Err(error) => {
                     self.handle_route_publish_error(
@@ -364,45 +363,6 @@ impl StoreClient {
                     return Err(error);
                 }
             };
-            let retry_version = match self.route_control {
-                RouteControlMode::MetadataOnly if cas.version_floor.is_none() => None,
-                RouteControlMode::EmbeddedWrh | RouteControlMode::MetadataOnly => {
-                    <dyn mooncake_store_authority::RouteCas>::retry_create_version(
-                        &cas,
-                        expected_version,
-                        route.version,
-                        || next_route_version(None, &self.route_ops(), &scoped_key),
-                    )
-                }
-            };
-            if let Some(retry_version) = retry_version {
-                route.version = retry_version;
-                let retry_started = Instant::now();
-                let retry_result =
-                    self.route_ops()
-                        .publish_route(&route.key, expected_version, &route);
-                registry::record_replication_publish(
-                    match &retry_result {
-                        Ok(cas) if cas.applied => "ok",
-                        Ok(_) => "conflict",
-                        Err(StoreError::Conflict(_)) => "conflict",
-                        Err(_) => "error",
-                    },
-                    retry_started.elapsed(),
-                );
-                cas = match retry_result {
-                    Ok(cas) => cas,
-                    Err(error) => {
-                        self.handle_route_publish_error(
-                            &error,
-                            &reservations,
-                            quota_reservation.as_ref(),
-                            "put_stage_route_floor_retry_outcome_unknown",
-                        );
-                        return Err(error);
-                    }
-                };
-            }
             if !cas.applied {
                 self.best_effort_release_reserved_allocations(
                     &targets,

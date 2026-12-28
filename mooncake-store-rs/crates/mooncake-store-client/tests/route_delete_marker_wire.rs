@@ -1,7 +1,7 @@
-use mooncake_store_authority::RouteCasRequest;
 use mooncake_store_core::{
     ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor, MetadataBackend, ObjectKey,
-    ObjectRoute, ReplicaRoute, ReplicaTier, RouteState, RouteVersion, SegmentName,
+    ObjectRoute, ReplicaRoute, ReplicaTier, RouteState, RouteUpdate as RouteCasRequest,
+    RouteVersion, SegmentName,
 };
 use mooncake_store_peer_rpc::ControlPlaneClient;
 use std::sync::Arc;

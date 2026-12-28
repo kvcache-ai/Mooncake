@@ -4,7 +4,7 @@ use mooncake_store_authority::{
 };
 use mooncake_store_core::{
     ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId,
-    CompatibilityDescriptor, ObjectKey, ObjectRoute, RouteState, RouteVersion,
+    CompatibilityDescriptor, ObjectKey, ObjectRoute, RouteState, RouteVersion, StoreError,
 };
 
 fn proposal(key: &ObjectKey) -> ObjectRoute {
@@ -22,6 +22,82 @@ fn proposal(key: &ObjectKey) -> ObjectRoute {
         cold_backing: None,
         nof_backing: None,
         storage_policy: None,
+    }
+}
+
+#[test]
+fn confirmation_only_accepts_matching_unfenced_publications() {
+    let key = ObjectKey::new("tenant::confirm");
+    let mut next = proposal(&key);
+    next.version = RouteVersion(2);
+    let request = RouteCasRequest {
+        key,
+        expected: Some(RouteVersion(1)),
+        next: Some(next.clone()),
+    };
+    let mut tombstone = next.clone();
+    tombstone.state = RouteState::Tombstone;
+    let mut different = next.clone();
+    different.qos_tier = Some("other".into());
+    let requests = [
+        request.clone(),
+        RouteCasRequest {
+            next: Some(tombstone.clone()),
+            ..request.clone()
+        },
+        RouteCasRequest {
+            expected: Some(next.version),
+            ..request.clone()
+        },
+        RouteCasRequest {
+            next: None,
+            ..request.clone()
+        },
+        request.clone(),
+        request.clone(),
+        request.clone(),
+        request.clone(),
+    ];
+    let observed = |route, delete_version| {
+        Ok(RouteAuthorityRecord {
+            route,
+            delete_version,
+        })
+    };
+    let records = vec![
+        observed(Some(next.clone()), Some(RouteVersion(1))),
+        observed(Some(tombstone), None),
+        observed(Some(next.clone()), None),
+        observed(None, None),
+        observed(Some(next.clone()), Some(next.version)),
+        observed(Some(different), None),
+        observed(None, None),
+        Err(StoreError::Transport("unreadable".into())),
+    ];
+    let results =
+        <dyn mooncake_store_authority::RouteCas>::confirm_publications(&requests, Ok(records))
+            .unwrap();
+    assert_eq!(results.len(), requests.len());
+    let applied = results[0].as_ref().unwrap();
+    assert!(applied.applied);
+    assert_eq!(applied.current.as_ref(), Some(&next));
+    for result in &results[1..] {
+        assert!(matches!(result, Err(StoreError::RouteCasUnknown(_))));
+    }
+}
+
+#[test]
+fn confirmation_needs_a_complete_readback() {
+    let key = ObjectKey::new("tenant::incomplete");
+    let requests = [RouteCasRequest {
+        next: Some(proposal(&key)),
+        key,
+        expected: None,
+    }];
+    for readback in [Ok(vec![]), Err(StoreError::Transport("timeout".into()))] {
+        let result =
+            <dyn mooncake_store_authority::RouteCas>::confirm_publications(&requests, readback);
+        assert!(matches!(result, Err(StoreError::RouteCasUnknown(_))));
     }
 }
 

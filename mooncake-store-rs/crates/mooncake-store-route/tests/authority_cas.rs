@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use mooncake_store_authority::{CasResult, RouteCas};
+use mooncake_store_authority::CasResult;
 use mooncake_store_core::RouteStore;
 use mooncake_store_core::{
     ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId,

@@ -57,6 +57,12 @@ centralized directory, build `mooncake-store-route` without its default
 `embedded-wrh` feature. This removes the authority dependency. The full
 client includes both modes and selects a directory at startup.
 
+The client and peer RPC crates depend on `mooncake-store-route` for routing
+and use `RouteUpdate` and `RouteUpdateResult` from core. The route crate
+calls the authority protocol to decide when a create may retry and whether a
+read-back confirms a publication. Peer RPC handles the wire format, connection
+and timeout for the read.
+
 ### `mooncake-store-rs-metadata`
 
 `build_store_backends` creates a `StoreBackends` pair for one configured keyspace.

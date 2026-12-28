@@ -1,7 +1,55 @@
-use crate::{CasResult, RouteCasRequest};
+use crate::{CasResult, RouteAuthorityRecord, RouteCasRequest};
 use mooncake_store_core::{ObjectKey, Result, RouteVersion, StoreError};
 
 impl dyn crate::RouteCas {
+    /// A missing CAS reply is not a conflict. Only a matching, unfenced
+    /// publication proves success. Never replay the write to find out.
+    pub fn confirm_publications(
+        requests: &[RouteCasRequest],
+        readback: Result<Vec<Result<RouteAuthorityRecord>>>,
+    ) -> Result<Vec<Result<CasResult>>> {
+        let records = readback.map_err(StoreError::into_route_cas_unknown)?;
+        if requests.len() != records.len() {
+            return Err(
+                StoreError::InvalidState("incomplete CAS confirmation".into())
+                    .into_route_cas_unknown(),
+            );
+        }
+        let results = requests
+            .iter()
+            .zip(records)
+            .map(|(request, record)| {
+                let record = record.map_err(StoreError::into_route_cas_unknown)?;
+                let unknown = || {
+                    StoreError::InvalidState(format!(
+                        "cannot confirm publication of {}",
+                        request.key.0
+                    ))
+                    .into_route_cas_unknown()
+                };
+                let next = request.next.as_ref().ok_or_else(unknown)?;
+                if next.state == mooncake_store_core::RouteState::Tombstone
+                    || request
+                        .expected
+                        .is_some_and(|version| version >= next.version)
+                    || record
+                        .delete_version
+                        .is_some_and(|version| version >= next.version)
+                    || record.route.as_ref() != Some(next)
+                {
+                    return Err(unknown());
+                }
+                Ok(CasResult {
+                    applied: true,
+                    current: record.route,
+                    delete_version: None,
+                    version_floor: None,
+                })
+            })
+            .collect();
+        Ok(results)
+    }
+
     /// Retry creates only when the authority requires a higher version.
     pub fn retry_publications(
         requests: &mut [RouteCasRequest],
@@ -28,7 +76,12 @@ impl dyn crate::RouteCas {
         if indices.is_empty() {
             return;
         }
-        let replies = submit(&retries).and_then(|replies| {
+        let finish = <dyn crate::RouteMetricsSink>::current().start_batch_publication_retry();
+        let replies = submit(&retries);
+        if let Some(finish) = finish {
+            finish(replies.as_ref().map(|_| ()).map_err(Clone::clone));
+        }
+        let replies = replies.and_then(|replies| {
             if replies.len() == indices.len() {
                 Ok(replies)
             } else {

@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use crate::{RouteDirectory, RouteOwnerScanStatus, RouteReplicaReference};
+#[cfg(feature = "embedded-wrh")]
+use mooncake_store_authority::RouteCas;
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
     ClientRuntimeId, ColdBackingRouteFilter, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
     Result, ReuseIdentity, RouteState, RouteVersion,
 };
-use mooncake_store_core::{RouteUpdate, RouteUpdateResult};
+use mooncake_store_core::{RouteControlMode, RouteUpdate, RouteUpdateResult};
 
 pub trait RouteHitReporter {
     fn report_route_hits(&self, routes: &[&ObjectRoute]);
@@ -39,7 +41,7 @@ impl RouteOperations {
     pub fn restore_route_policy(
         &self,
         tenant: &str,
-        mode: mooncake_store_core::RouteControlMode,
+        mode: RouteControlMode,
         topk: usize,
     ) -> Result<()> {
         crate::policy::bootstrap_route_policy(
@@ -151,6 +153,56 @@ impl RouteOperations {
     ) -> Result<Vec<Result<RouteUpdateResult>>> {
         self.directory
             .compare_and_swap_object_routes(&self.observer, requests)
+    }
+
+    /// Publish a PUT and return the final result. The caller must retain the
+    /// version actually submitted when a create needs a higher version.
+    #[cfg(feature = "embedded-wrh")]
+    pub fn publish_put(
+        &self,
+        mode: RouteControlMode,
+        expected: Option<RouteVersion>,
+        next: &mut ObjectRoute,
+    ) -> Result<RouteUpdateResult> {
+        let result = self.publish_route(&next.key, expected, next)?;
+        if result.applied
+            || (mode == RouteControlMode::MetadataOnly && result.version_floor.is_none())
+        {
+            return Ok(result);
+        }
+        let Some(version) =
+            <dyn RouteCas>::retry_create_version(&result, expected, next.version, || {
+                self.next_route_version(None, &next.key)
+            })
+        else {
+            return Ok(result);
+        };
+        next.version = version;
+        self.publish_route(&next.key, expected, next)
+    }
+
+    /// Retry only eligible creates and preserve the original order of results.
+    #[cfg(feature = "embedded-wrh")]
+    pub fn publish_put_batch(
+        &self,
+        mode: RouteControlMode,
+        requests: &mut [RouteUpdate],
+    ) -> Result<Vec<Result<RouteUpdateResult>>> {
+        let mut results = self.publish_routes(requests)?;
+        // A custom directory can report an explicit legacy version floor.
+        if mode == RouteControlMode::EmbeddedWrh
+            || results
+                .iter()
+                .any(|result| result.as_ref().is_ok_and(|cas| cas.version_floor.is_some()))
+        {
+            <dyn RouteCas>::retry_publications(
+                requests,
+                &mut results,
+                |key| self.next_route_versions(&[None], std::slice::from_ref(key))[0],
+                |retry| self.publish_routes(retry),
+            );
+        }
+        Ok(results)
     }
 
     pub fn repair_route(

@@ -142,3 +142,32 @@ fn batch_conflicts_and_errors_are_per_key_without_protocol_retries() {
     assert!(!replies[2].as_ref().unwrap().applied);
     assert_eq!(store.writes.lock().unwrap().len(), 3);
 }
+
+#[cfg(feature = "embedded-wrh")]
+#[test]
+fn put_publication_uses_one_atomic_update_per_key_on_conflict() {
+    use mooncake_store_core::RouteControlMode::MetadataOnly;
+    let (store, ops) = setup();
+    let key = ObjectKey::new("create-only");
+    let mut first = test_route(&key, 1);
+    assert!(
+        ops.publish_put(MetadataOnly, None, &mut first)
+            .unwrap()
+            .applied
+    );
+    let mut competing = test_route(&key, 2);
+    assert!(
+        !ops.publish_put(MetadataOnly, None, &mut competing)
+            .unwrap()
+            .applied
+    );
+    let mut requests = [RouteUpdate {
+        key: key.clone(),
+        expected: None,
+        next: Some(competing),
+    }];
+    let results = ops.publish_put_batch(MetadataOnly, &mut requests).unwrap();
+    assert!(!results[0].as_ref().unwrap().applied);
+    assert_eq!(ops.load_route(&key).unwrap(), Some(first));
+    assert_eq!(store.writes.lock().unwrap().len(), 3);
+}

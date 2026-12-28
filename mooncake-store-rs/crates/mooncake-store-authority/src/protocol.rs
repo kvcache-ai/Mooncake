@@ -185,3 +185,26 @@ impl dyn crate::RouteCas {
             .unwrap_or_else(lookup)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_route_local_retry_only_covers_unreachable_authority() {
+        assert!(<dyn crate::RouteCas>::can_retry_locally(
+            &StoreError::NotFound(
+                "no reachable mirrored route authority for recover-key".to_string()
+            )
+        ));
+        assert!(!<dyn crate::RouteCas>::can_retry_locally(
+            &StoreError::NotFound("different missing object".to_string())
+        ));
+        assert!(!<dyn crate::RouteCas>::can_retry_locally(
+            &StoreError::InvalidState("route codec rejected manifest".to_string())
+        ));
+        assert!(!<dyn crate::RouteCas>::can_retry_locally(
+            &StoreError::Metadata("redis authentication failed".to_string())
+        ));
+    }
+}

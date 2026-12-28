@@ -398,7 +398,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_authority::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let result = self
             .inner
@@ -413,9 +413,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<
-        Vec<mooncake_store_core::Result<mooncake_store_authority::CasResult>>,
-    > {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.version_retry && call > 0 {
             self.inner
@@ -428,7 +426,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
             .iter()
             .map(|request| {
                 if request.key == self.key && self.version_retry {
-                    Ok(mooncake_store_authority::CasResult {
+                    Ok(CasResult {
                         applied: false,
                         current: None,
                         delete_version: None,

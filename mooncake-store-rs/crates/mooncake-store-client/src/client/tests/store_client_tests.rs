@@ -18,12 +18,11 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mooncake_store_authority::RouteCas;
-use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
-    RouteState, RouteVersion, SegmentName, StoreError,
+    RouteState, RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult, RouteVersion,
+    SegmentName, StoreError,
 };
 use mooncake_store_route::LocalRouteAuthority;
 use mooncake_store_route::RouteDirectory;

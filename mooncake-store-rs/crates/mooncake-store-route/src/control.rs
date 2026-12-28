@@ -123,6 +123,25 @@ pub enum RouteControlResponse {
     AllocationReferenceKeys(Vec<AllocationRouteReference>),
 }
 
+impl RouteControlResponse {
+    /// A lost or truncated reply requires one read from the same authority.
+    /// Complete replies, including per-key failures, need no further RPC.
+    pub fn resolve_batch_cas(
+        requests: &[RouteCasRequest],
+        reply: Option<Vec<Result<CasResult>>>,
+        read_back: impl FnOnce() -> Result<Vec<Result<RouteAuthorityRecord>>>,
+    ) -> Result<Self> {
+        let results = match reply {
+            Some(results) if results.len() == requests.len() => results,
+            _ => <dyn mooncake_store_authority::RouteCas>::confirm_publications(
+                requests,
+                read_back(),
+            )?,
+        };
+        Ok(Self::BatchCompareAndSwap(results))
+    }
+}
+
 pub trait RouteControlTransport: Send + Sync {
     fn send_route_control_batch(
         &self,
@@ -626,6 +645,24 @@ mod tests {
             compatibility: CompatibilityDescriptor::mooncake_v1(),
             endpoints: ClientEndpointSet::default(),
         }
+    }
+
+    #[test]
+    fn complete_cas_replies_are_final_even_on_item_errors() {
+        let requests = [RouteCasRequest {
+            key: ObjectKey::new("item"),
+            expected: None,
+            next: None,
+        }];
+        let reply = Some(vec![Err(StoreError::Conflict("item conflict".into()))]);
+        let response = RouteControlResponse::resolve_batch_cas(&requests, reply, || {
+            panic!("a complete reply must not trigger a read")
+        })
+        .unwrap();
+        let RouteControlResponse::BatchCompareAndSwap(results) = response else {
+            panic!("wrong response type");
+        };
+        assert!(matches!(&results[..], [Err(StoreError::Conflict(_))]));
     }
 
     #[test]

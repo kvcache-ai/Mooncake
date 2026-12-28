@@ -1,12 +1,10 @@
-use mooncake_store_authority::RouteCas;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
     ClientRuntimeId, ClientStableId, MetadataBackend, ObjectKey, ObjectRoute, Result,
-    RouteControlMode, RouteVersion,
+    RouteControlMode, RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult, RouteVersion,
 };
 use mooncake_store_route::RouteDirectory;
 use mooncake_store_route::{
@@ -244,6 +242,11 @@ impl RouteMetricsSink for ClientRouteMetricsSink {
     fn record_route_repair(&self, operation: &'static str) {
         let result: Result<()> = Ok(());
         OperationTracker::new(operation).finish(&result, 0);
+    }
+
+    fn start_batch_publication_retry(&self) -> Option<Box<dyn FnOnce(Result<()>)>> {
+        let tracker = OperationTracker::new("batch_put_stage_route_cas_floor_retry");
+        Some(Box::new(move |result| tracker.finish(&result, 0)))
     }
 
     fn record_route_cas(&self, outcome: &'static str) {

@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientEpoch,
     ClientLease, ClientRuntimeId, ClientStableId, CompatibilityDescriptor, ObjectKey, ObjectRoute,
     ReplicaRoute, ReplicaTier, Result, RouteVersion, SegmentName, SegmentReservation,
     SegmentTargetChunk, StoreError, CONTROL_ADDR_LABEL,
 };
+use mooncake_store_core::{RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult};
 use parking_lot::Mutex;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{mpsc, oneshot};

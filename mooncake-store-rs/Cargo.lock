@@ -1327,7 +1327,6 @@ dependencies = [
  "io-uring",
  "is-terminal",
  "libc",
- "mooncake-store-authority",
  "mooncake-store-core",
  "mooncake-store-kvcs-sys",
  "mooncake-store-lifecycle",
@@ -1395,7 +1394,6 @@ name = "mooncake-store-peer-rpc"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "mooncake-store-authority",
  "mooncake-store-core",
  "mooncake-store-lifecycle",
  "mooncake-store-route",
