@@ -267,17 +267,20 @@ class DeviceSelector {
                         double sum_observed_bps);
 
     // Device choice for the single-slice allocations one worker makes in a
-    // posting round. The round reads each candidate's load once and then
-    // places its slices as allocate() would, one at a time on the device
-    // with the least predicted completion time, but counts its own
-    // placements locally instead of in the shared counters every worker
-    // writes. It charges those counters ahead of its placements, in steps of
-    // at least kRoundCreditBytes, so they never hold less than what has been
-    // placed and a release cannot take one below zero; endRound() returns
-    // whatever it charged and did not place. Smart mode only, and only while
-    // no GPUDirect exclusion has been learned; allocateInRound() returns
-    // false for anything it does not serve, and the caller uses allocate().
-    // Not thread-safe: one round per worker.
+    // posting round. The round looks its candidates up once and then places
+    // its slices as allocate() would, but counts its own placements locally
+    // instead of in the shared counters every worker writes.
+    // - Baseline mode: round robin over the first tier with a usable device;
+    //   endRound() adds the bytes placed to each device's total.
+    // - Smart mode: one at a time on the device with the least predicted
+    //   completion time, from the load read when the round first needed it.
+    //   The round charges the shared counters ahead of its placements, in
+    //   steps of at least kRoundCreditBytes, so they never hold less than
+    //   what has been placed and a release cannot take one below zero;
+    //   endRound() returns whatever it charged and did not place.
+    // Only while no GPUDirect exclusion has been learned. allocateInRound()
+    // returns false for anything it does not serve, and the caller uses
+    // allocate(). Not thread-safe: one round per worker.
     class SliceRound {
        public:
         bool active() const { return active_; }
@@ -309,6 +312,8 @@ class DeviceSelector {
             Candidate candidates[kMaxCandidates];
         };
         bool active_ = false;
+        bool smart_ = false;
+        uint64_t round_robin_ = 0;  // goes on from round to round
         size_t num_sets_ = 0;
         size_t num_devices_ = 0;
         Set sets_[kMaxSets];
