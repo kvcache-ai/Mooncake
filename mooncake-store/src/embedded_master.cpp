@@ -97,6 +97,9 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             wms_cfg.offload_ordered_buckets =
                 config.offload_ordered_buckets.value();
         }
+        if (config.direct_ssd_mode.has_value()) {
+            wms_cfg.direct_ssd_mode = config.direct_ssd_mode.value();
+        }
         wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
         wms_cfg.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()
@@ -122,6 +125,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         if (config.tenant_quota_connector_uri.has_value()) {
             wms_cfg.tenant_quota_connector_uri =
                 config.tenant_quota_connector_uri.value();
+        }
+        if (config.weight_reconciliation_interval_ms.has_value()) {
+            wms_cfg.weight_reconciliation_interval_ms =
+                config.weight_reconciliation_interval_ms.value();
         }
 
         wms_cfg.enable_cxl =

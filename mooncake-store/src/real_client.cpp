@@ -134,20 +134,22 @@ bool RestoreAgentModeDeviceZero() {
 
 void *AllocateAscendStoreSegment(size_t segment_size,
                                  const std::string &protocol, bool use_hugepage,
-                                 bool defer_hugetlb, size_t *mapped_size) {
+                                 bool defer_hugetlb, bool prefer_host_mmap,
+                                 size_t *mapped_size) {
     size_t actual_size = 0;
     AscendHostAllocFn host_alloc = nullptr;
     size_t host_align = 0;
     size_t alloc_size = segment_size;
-    if (use_hugepage && !globalConfig().ascend_use_fabric_mem) {
+    if (use_hugepage && protocol != "ubshmem" &&
+        !globalConfig().ascend_use_fabric_mem) {
         host_align = get_hugepage_size_from_env();
         alloc_size = align_up(segment_size, host_align);
         host_alloc =
             static_cast<AscendHostAllocFn>(allocate_buffer_mmap_memory);
     }
-    void *ptr = ascend_allocate_memory_best_effort(alloc_size, protocol,
-                                                   &actual_size, host_alloc,
-                                                   host_align, defer_hugetlb);
+    void *ptr = ascend_allocate_memory_best_effort(
+        alloc_size, protocol, &actual_size, host_alloc, host_align,
+        defer_hugetlb, prefer_host_mmap);
     if (ptr != nullptr) {
         *mapped_size = actual_size;
     }
@@ -1279,8 +1281,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // fail in some rdma implementations.
     // Dummy Client can create shm and share it with Real Client, so Real Client
     // can create client buffer allocator on the shared memory later.
-    bool use_hugepage_for_client_buffer =
-        use_hugepage_ && !globalConfig().ascend_use_fabric_mem;
+    bool use_hugepage_for_client_buffer = use_hugepage_ &&
+                                          this->protocol != "ubshmem" &&
+                                          !globalConfig().ascend_use_fabric_mem;
 #ifdef USE_MEMFABRIC
     use_hugepage_for_client_buffer &= !memfabric_use_fabric_mem(this->protocol);
 #endif
@@ -1323,6 +1326,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     } else {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
     }
+
+    prefer_direct_io_host_mmap_ =
+        enable_ssd_offload &&
+        FileStorage::NeedsDirectIOMemory(FileStorageConfig::FromEnvironment());
 
     // If global_segment_size is 0, skip mount segment. Transports with a
     // registration limit split it into balanced chunks; other transports use
@@ -1509,7 +1516,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             } else if (protocol == "ascend" || protocol == "ubshmem") {
                 ptr = AllocateAscendStoreSegment(
                     segment_size, this->protocol, use_hugepage_,
-                    parallel_hugetlb_population, &mapped_size);
+                    parallel_hugetlb_population, prefer_direct_io_host_mmap_,
+                    &mapped_size);
 #elif defined(USE_MEMFABRIC)
             } else if (protocol == "ascend") {
                 ptr = AllocateMemFabricStoreSegment(
@@ -1539,8 +1547,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 use_mmap_segment = true;
 #endif
             } else {
-                ptr = allocate_buffer_allocator_memory(segment_size,
-                                                       this->protocol);
+                ptr = allocate_buffer_allocator_memory(
+                    segment_size, this->protocol,
+                    facebook::cachelib::Slab::kSize, /*dma_allocator=*/nullptr,
+                    prefer_direct_io_host_mmap_);
             }
 
             if (!ptr) {
@@ -1569,7 +1579,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                         ptr, MemFabricSegmentDeleter{this->protocol});
                 }
 #else
-                if (use_hugepage_ && !globalConfig().ascend_use_fabric_mem) {
+                if (use_hugepage_ && this->protocol != "ubshmem" &&
+                    !globalConfig().ascend_use_fabric_mem) {
                     hugepage_segment_ptrs_.emplace_back(
                         ptr, HugepageSegmentDeleter{mapped_size});
                 } else {
@@ -2153,6 +2164,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     local_hostname = "";
     device_name = "";
     protocol = "";
+    prefer_direct_io_host_mmap_ = false;
     auto shm_it = shm_contexts_.begin();
     while (shm_it != shm_contexts_.end()) {
         auto &context = shm_it->second;
@@ -2620,7 +2632,9 @@ int RealClient::allocateAndMountSegment(
             GetNextSegmentSize(remaining, split_limit, slab_size);
         if (chunk_size == 0) break;
 
-        void *ptr = allocate_buffer_allocator_memory(chunk_size, protocol);
+        void *ptr = allocate_buffer_allocator_memory(
+            chunk_size, protocol, slab_size, /*dma_allocator=*/nullptr,
+            prefer_direct_io_host_mmap_);
         if (!ptr) {
             LOG(ERROR) << "allocate_buffer_allocator_memory failed for size "
                        << chunk_size;
@@ -5621,7 +5635,8 @@ RealClient::get_into_ranges_internal(
     const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
     const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
     const std::vector<size_t> *buffer_capacities,
-    const QueryResultCache *query_result_cache, bool allow_query_refresh) {
+    const QueryResultCache *query_result_cache, bool allow_query_refresh,
+    bool direct_only) {
     auto results = build_ranged_read_internal_error_results(
         buffers.size(), all_keys, all_dst_offsets, ErrorCode::INVALID_PARAMS);
     if (!client_) {
@@ -5719,8 +5734,19 @@ RealClient::get_into_ranges_internal(
             }
 
             const auto &metadata = metadata_result.value();
+            if (direct_only &&
+                (!metadata.replica.is_memory_replica() ||
+                 (runtime_accelerator.FindDeviceForPointer(buffers[i]) &&
+                  !client_->CanReadDirectToDevice(metadata.replica, true)))) {
+                LOG(ERROR) << "Strict direct read has no supported memory path "
+                           << "for key " << keys[j];
+                std::fill(range_results.begin(), range_results.end(),
+                          tl::unexpected(ErrorCode::INVALID_REPLICA));
+                continue;
+            }
             if (metadata.replica.is_memory_replica()) {
-                if (client_->CanUseLocalMemcpy(metadata.replica) &&
+                if (!direct_only &&
+                    client_->CanUseLocalMemcpy(metadata.replica) &&
                     runtime_accelerator.FindDeviceForPointer(buffers[i])) {
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
@@ -5857,7 +5883,11 @@ RealClient::get_into_ranges_internal(
                     if (select_replica(candidates.replicas,
                                        std::span<const Slice>(&destination, 1),
                                        selected) != ErrorCode::OK ||
-                        !selected.is_memory_replica()) {
+                        !selected.is_memory_replica() ||
+                        (direct_only &&
+                         runtime_accelerator.FindDeviceForPointer(
+                             destination.ptr) &&
+                         !client_->CanReadDirectToDevice(selected, true))) {
                         range_results[k] =
                             tl::unexpected(ErrorCode::INVALID_REPLICA);
                         continue;
@@ -5972,7 +6002,7 @@ RealClient::get_into_ranges_internal(
     // Choose only compatible contiguous-output groups. Both ordinary and
     // snapshot reads share this planner and preserve their lease semantics.
     auto plans =
-        client_->SupportsGatherRead()
+        !direct_only && client_->SupportsGatherRead()
             ? store::PlanGatherReads(memory_transfers, gather_endpoints)
             : std::vector<store::GatherReadPlan>{};
     std::vector<std::pair<size_t, store::GatherReadOperation>> gathered;
@@ -6091,6 +6121,27 @@ RealClient::get_into_ranges_internal(
         refresh_leases();
     }
     return results;
+}
+
+std::vector<std::vector<std::vector<int64_t>>>
+RealClient::get_into_ranges_direct(
+    const std::vector<void *> &buffers,
+    const std::vector<std::vector<std::string>> &all_keys,
+    const std::vector<std::vector<std::vector<size_t>>> &all_dst_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_src_offsets,
+    const std::vector<std::vector<std::vector<size_t>>> &all_sizes) {
+    // Strict reads must retain the caller's destination until physical drain.
+    // The Store TENT scatter timeout currently releases its logical batch
+    // first. Check the active engine, not whether TENT was compiled in.
+    if (client_ && !client_->SupportsStrictDirectRead()) {
+        return convert_ranged_read_results(
+            build_ranged_read_internal_error_results(buffers.size(), all_keys,
+                                                     all_dst_offsets,
+                                                     ErrorCode::NOT_SUPPORTED));
+    }
+    return convert_ranged_read_results(get_into_ranges_internal(
+        buffers, all_keys, all_dst_offsets, all_src_offsets, all_sizes, nullptr,
+        nullptr, true, true));
 }
 
 std::vector<std::vector<std::vector<int64_t>>>
@@ -6313,6 +6364,23 @@ tl::expected<void, ErrorCode> RealClient::put_from_internal(
     }
 
     return {};
+}
+
+int RealClient::put_from_direct(const std::string &key, void *buffer,
+                                size_t size, const ReplicateConfig &config) {
+    if (!client_ || config.prefer_alloc_in_same_node) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    if (!client_->SupportsStrictDirectRead()) {
+        return static_cast<int>(ErrorCode::NOT_SUPPORTED);
+    }
+    if (size == 0) return 0;
+    const auto region = resolve_writable_buffer_region(buffer);
+    if (!region || size > region->size - region->offset) {
+        return static_cast<int>(ErrorCode::INVALID_PARAMS);
+    }
+    auto slices = split_into_slices(buffer, size);
+    return to_py_ret(client_->Put(key, slices, config, true));
 }
 
 int RealClient::put_from(const std::string &key, void *buffer, size_t size,

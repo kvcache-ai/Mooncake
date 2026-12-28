@@ -3140,11 +3140,50 @@ TEST(AscendDeviceMappingTest, DualEngineIndicesAndDistinctCardSelection) {
         EXPECT_EQ(total_hits[ep], 8);
     }
 
+    // Pairwise all-engine selection (prefer_primary=false) mirrors dual-engine
+    // neighbor pairing: intra-host picks the same-NUMA partner card (0<->1,
+    // 2<->3, 4<->5, 6<->7 for even N; (i + 1) % N for odd N), never selects
+    // the same physical card, and balances 1-to-1 across all server engines.
+    const std::vector<size_t> all_eight = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (uint32_t phy = 0; phy < 8; ++phy) {
+        EXPECT_EQ(SelectRemoteCandidateIndex(
+                      all_eight, phy, [](size_t) { return -1; },
+                      /*prefer_primary=*/false, /*same_host=*/true),
+                  static_cast<size_t>(phy ^ 1u));
+    }
+    const std::vector<size_t> all_three = {0, 1, 2};
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  all_three, 0, [](size_t) { return -1; }, false, true),
+              1u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  all_three, 1, [](size_t) { return -1; }, false, true),
+              2u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  all_three, 2, [](size_t) { return -1; }, false, true),
+              0u);
+
     // Explicit physical id lookup overrides raw endpoint index so masked
     // standalone processes (e.g. endpoints {0..3} mapped to physical {4..7})
-    // still avoid same-card selection in both primary-first and reverse modes.
-    const std::vector<size_t> masked_candidates = {1, 2};
+    // still avoid same-card selection and pair neighbors on same-host.
+    const std::vector<size_t> masked_all = {0, 1, 2, 3};
     const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_all, 4, [&](size_t idx) { return remote_phy[idx]; },
+                  false, true),
+              1u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_all, 5, [&](size_t idx) { return remote_phy[idx]; },
+                  false, true),
+              0u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_all, 6, [&](size_t idx) { return remote_phy[idx]; },
+                  false, true),
+              3u);
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_all, 7, [&](size_t idx) { return remote_phy[idx]; },
+                  false, true),
+              2u);
+    const std::vector<size_t> masked_candidates = {1, 2};
     EXPECT_EQ(SelectRemoteCandidateIndex(
                   masked_candidates, 5,
                   [&](size_t idx) { return remote_phy[idx]; }, true),
@@ -3227,10 +3266,22 @@ TEST(AscendDeviceMappingTest, SameHostDetectionAndCrossHostSameCardSelection) {
                   static_cast<size_t>(phy));
     }
 
-    // Cross-host with masked remote physical IDs: prefers exact physical match
-    // and falls back to primary / reverse index when absent.
+    // Cross-host pairwise with masked remote physical IDs: prefers exact
+    // physical match and falls back to local_phy % count when absent.
+    const std::vector<size_t> masked_all = {0, 1, 2, 3};
     const std::vector<size_t> masked_candidates = {1, 2};
     const std::vector<int32_t> remote_phy = {4, 5, 6, 7};
+    for (uint32_t phy = 4; phy < 8; ++phy) {
+        EXPECT_EQ(
+            SelectRemoteCandidateIndex(
+                masked_all, phy, [&](size_t idx) { return remote_phy[idx]; },
+                /*prefer_primary=*/false, /*same_host=*/false),
+            static_cast<size_t>(phy - 4));
+    }
+    EXPECT_EQ(SelectRemoteCandidateIndex(
+                  masked_all, 1, [&](size_t idx) { return remote_phy[idx]; },
+                  /*prefer_primary=*/false, /*same_host=*/false),
+              1u);
     EXPECT_EQ(
         SelectRemoteCandidateIndex(
             masked_candidates, 5, [&](size_t idx) { return remote_phy[idx]; },
@@ -3726,8 +3777,8 @@ TEST_F(AscendDirectTransportTest, MultiEngine_ClientRoutesByPhysicalDevice) {
                     auto published = desc;
                     transport->meta()->addLocalSegment(1, desc->name,
                                                        std::move(published));
-                    const size_t selected = server_ids.size() - 1 -
-                                            (physical_id % server_ids.size());
+                    const size_t selected = PartnerEngineIndex(
+                        physical_id % server_ids.size(), server_ids.size());
                     ++counts[selected];
                     const int connects_before = adxl_mock::get_connect_count();
                     for (auto opcode : {Transport::TransferRequest::READ,
@@ -3780,7 +3831,8 @@ TEST_F(AscendDirectTransportTest,
                 desc->buffers.push_back(buffer);
             }
             transport->meta()->addLocalSegment(1, desc->name, std::move(desc));
-            const size_t selected = servers - 1 - (physical_id % servers);
+            const size_t selected =
+                PartnerEngineIndex(physical_id % servers, servers);
             ++counts[selected];
             const auto result = runRemoteTransfer(
                 transport.get(), test_buffer_src_, 1, dest, kTransferBufSize);
@@ -3908,6 +3960,106 @@ TEST_F(AscendDirectTransportTest, Batch_AllocateFree_Success) {
 
     Status s = transport->freeBatchID(batch_id);
     EXPECT_TRUE(s.ok());
+}
+
+TEST_F(AscendDirectTransportTest,
+       AscendSlicePool_AcquireRecycleRespectsCapacityBounds) {
+    auto& pool = AscendSlicePool::get();
+    std::vector<Transport::Slice*> v1;
+    pool.acquireSliceList(v1);
+    if (v1.capacity() == 0) {
+        v1.reserve(2);
+    }
+    ASSERT_LE(v1.capacity(), AscendSlicePool::kMaxCachedVecCapacity);
+    Transport::Slice dummy{};
+    v1.push_back(&dummy);
+    const auto* recycled_buf = v1.data();
+
+    pool.recycleSliceList(v1);
+    EXPECT_TRUE(v1.empty());
+
+    std::vector<Transport::Slice*> v2;
+    pool.acquireSliceList(v2);
+    EXPECT_TRUE(v2.empty());
+    EXPECT_LE(v2.capacity(), AscendSlicePool::kMaxCachedVecCapacity);
+    EXPECT_EQ(v2.data(), recycled_buf);
+
+    // Oversized vectors (> kMaxCachedVecCapacity) must not be retained.
+    std::vector<Transport::Slice*> oversized;
+    oversized.reserve(AscendSlicePool::kMaxCachedVecCapacity + 4);
+    const auto* oversized_buf = oversized.data();
+    pool.recycleSliceList(oversized);
+    EXPECT_TRUE(oversized.empty());
+
+    std::vector<Transport::Slice*> v3;
+    pool.acquireSliceList(v3);
+    EXPECT_NE(v3.data(), oversized_buf);
+}
+
+TEST_F(AscendDirectTransportTest,
+       MultiTransport_AscendDirectFreeBatchRecyclesSliceList) {
+    unsetenv("ASCEND_USE_ASYNC_TRANSFER");
+    auto metadata = std::make_shared<TransferMetadata>("P2PHANDSHAKE");
+    std::string server_name = "127.0.0.1:20105";
+    MultiTransport multi(metadata, server_name);
+    Transport* installed = multi.installTransport("ascend", nullptr);
+    ASSERT_NE(installed, nullptr);
+    auto* ascend_transport = dynamic_cast<AscendDirectTransport*>(installed);
+    ASSERT_NE(ascend_transport, nullptr);
+
+    ASSERT_EQ(ascend_transport->registerLocalMemory(
+                  test_buffer_src_, kRegisterMemSize, "cpu:0", true, true),
+              0);
+    ASSERT_EQ(ascend_transport->registerLocalMemory(
+                  test_buffer_dst_, kRegisterMemSize, "cpu:0", true, true),
+              0);
+
+    auto run_one_batch = [&](uint8_t fill_byte,
+                             const Transport::Slice* const*& out_vec_data) {
+        std::memset(test_buffer_src_, fill_byte, kTransferBufSize);
+        std::memset(test_buffer_dst_, 0, kTransferBufSize);
+
+        auto batch_id = multi.allocateBatchID(1);
+        ASSERT_NE(batch_id, 0u);
+
+        Transport::TransferRequest req{};
+        req.opcode = Transport::TransferRequest::WRITE;
+        req.source = test_buffer_src_;
+        req.target_id = 0;
+        req.target_offset = reinterpret_cast<uint64_t>(test_buffer_dst_);
+        req.length = kTransferBufSize;
+        ASSERT_TRUE(multi.submitTransfer(batch_id, {req}).ok());
+
+        auto& batch = Transport::toBatchDesc(batch_id);
+        ASSERT_EQ(batch.task_list.size(), 1u);
+        ASSERT_EQ(batch.task_list[0].slice_list.size(), 1u);
+        out_vec_data = batch.task_list[0].slice_list.data();
+
+        Transport::TransferStatus status{};
+        for (int i = 0; i < kTransferStatusMaxRetries; ++i) {
+            ASSERT_TRUE(multi.getTransferStatus(batch_id, 0, status).ok());
+            if (status.s == Transport::TransferStatusEnum::COMPLETED) {
+                break;
+            }
+            ASSERT_NE(status.s, Transport::TransferStatusEnum::FAILED);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(status.s, Transport::TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(
+            std::memcmp(test_buffer_dst_, test_buffer_src_, kTransferBufSize),
+            0);
+        ASSERT_TRUE(multi.freeBatchID(batch_id).ok());
+    };
+
+    const Transport::Slice* const* first_buf = nullptr;
+    const Transport::Slice* const* second_buf = nullptr;
+    run_one_batch(0x3a, first_buf);
+    run_one_batch(0x7c, second_buf);
+    ASSERT_NE(first_buf, nullptr);
+    EXPECT_EQ(second_buf, first_buf)
+        << "MultiTransport::tryFreeBatchID must recycle task.slice_list into "
+           "AscendSlicePool for reuse by the next submitTransfer on the same "
+           "thread";
 }
 
 // -----------------------------------------------------------------------------
@@ -4106,16 +4258,17 @@ TEST_F(AscendDirectParallelLocalCopyTest, AsyncCopyCoalescesContiguousSlices) {
     EXPECT_FALSE(result.failed);
     EXPECT_TRUE(verifyTestData(kCopyBytes));
     // Contiguous slices merge into one copy, so the group uses a single stream
-    // and writes a single completion flag. A one-stream group is issued on the
-    // dispatcher worker instead of taking a memcpy-pool round trip.
+    // and writes a single completion flag. Merged local-copy batches issue
+    // directly on the submitting thread instead of taking a memcpy-pool round
+    // trip.
     constexpr int kCompletionFlags = 1;
     EXPECT_EQ(mock_acl::memcpy_async_call_count(), 1 + kCompletionFlags);
     EXPECT_EQ(mock_acl::stream_create_count(), streams_before + 6);
     const auto thread_names = mock_acl::memcpy_async_thread_names();
     ASSERT_EQ(thread_names.size(), static_cast<size_t>(1 + kCompletionFlags));
     for (const auto& name : thread_names) {
-        EXPECT_EQ(name.compare(0, 10, "ascend-wk-"), 0)
-            << "aclrtMemcpyAsync ran on " << name;
+        EXPECT_NE(name.compare(0, 7, "mc-cpy-"), 0)
+            << "one-stream aclrtMemcpyAsync unexpectedly hopped to " << name;
     }
 }
 
@@ -4533,6 +4686,150 @@ TEST_F(LocalCopyEngineTest, MultiEngineDefersStreamCreationUntilFirstCopy) {
     engine.Finalize();
     EXPECT_EQ(mock_acl::stream_destroy_count(),
               static_cast<int>(kCopyStreamCount));
+}
+
+// A batch mixing registered host buffers (aclrtMallocHost) and unregistered
+// host memory (malloc / ACL_MEM_LOCATION_TYPE_UNREGISTERED) in the middle
+// must cleanly complete via ACL fallback without corrupting or dropping slices.
+TEST_F(LocalCopyEngineTest, MixedBatchUnregisteredHostFallsBackToAcl) {
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1), 0);
+
+    constexpr size_t kSliceCount = 8;
+    constexpr size_t kSliceBytes = 256;
+    constexpr size_t kStride = 512;
+
+    void* reg_a = nullptr;
+    void* reg_b = nullptr;
+    ASSERT_EQ(aclrtMallocHost(&reg_a, 3 * kStride), ACL_ERROR_NONE);
+    ASSERT_EQ(aclrtMallocHost(&reg_b, 3 * kStride), ACL_ERROR_NONE);
+    std::vector<char> unreg_mid(2 * kStride, 0);
+    std::vector<char> dev_buf(kSliceCount * kStride, 0);
+
+    mock_acl::set_pointer_location(reg_a, ACL_MEM_LOCATION_TYPE_HOST, 0);
+    mock_acl::set_pointer_location(reg_b, ACL_MEM_LOCATION_TYPE_HOST, 0);
+    mock_acl::set_pointer_location(unreg_mid.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+
+    std::vector<std::unique_ptr<Transport::Slice>> slices;
+    std::vector<Transport::Slice*> slice_ptrs;
+    std::vector<void*> dest_addrs;
+    slices.reserve(kSliceCount);
+    slice_ptrs.reserve(kSliceCount);
+    dest_addrs.reserve(kSliceCount);
+
+    for (size_t i = 0; i < kSliceCount; ++i) {
+        char* src_ptr = nullptr;
+        if (i < 3) {
+            src_ptr = static_cast<char*>(reg_a) + i * kStride;
+        } else if (i < 5) {
+            src_ptr = unreg_mid.data() + (i - 3) * kStride;
+            mock_acl::set_pointer_location(
+                src_ptr, ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+        } else {
+            src_ptr = static_cast<char*>(reg_b) + (i - 5) * kStride;
+        }
+        std::memset(src_ptr, static_cast<int>(0x20 + i), kSliceBytes);
+        void* dst_ptr = dev_buf.data() + i * kStride;
+        mock_acl::set_pointer_location(dst_ptr, ACL_MEM_LOCATION_TYPE_DEVICE,
+                                       0);
+
+        auto slice = std::make_unique<Transport::Slice>();
+        slice->status = Transport::Slice::PENDING;
+        slice->source_addr = src_ptr;
+        slice->length = kSliceBytes;
+        slice->opcode = Transport::TransferRequest::WRITE;
+        slice->task = &task_;
+        slice_ptrs.push_back(slice.get());
+        dest_addrs.push_back(dst_ptr);
+        slices.push_back(std::move(slice));
+    }
+
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs, dest_addrs);
+    engine.Poll();
+
+    for (size_t i = 0; i < kSliceCount; ++i) {
+        EXPECT_EQ(slices[i]->status, Transport::Slice::SUCCESS)
+            << "slice " << i << " should complete via ACL fallback";
+        for (size_t b = 0; b < kSliceBytes; ++b) {
+            EXPECT_EQ(dev_buf[i * kStride + b], static_cast<char>(0x20 + i));
+        }
+    }
+
+    engine.Finalize();
+    (void)aclrtFreeHost(reg_a);
+    (void)aclrtFreeHost(reg_b);
+}
+
+// A >64-op batch mixing registered host buffers (aclrtMallocHost) with interior
+// unregistered host buffers at indices 16 and 48 must pre-validate all ops
+// and cleanly complete all 80 slices via ACL fallback with exact integrity.
+TEST_F(LocalCopyEngineTest, MixedBatchOver64UnregisteredHostFallsBackToAcl) {
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1), 0);
+
+    constexpr size_t kSliceCount = 80;
+    constexpr size_t kSliceBytes = 256;
+    constexpr size_t kStride = 512;
+
+    void* reg_host = nullptr;
+    ASSERT_EQ(aclrtMallocHost(&reg_host, kSliceCount * kStride),
+              ACL_ERROR_NONE);
+    std::vector<char> unreg_16(kStride, 0);
+    std::vector<char> unreg_48(kStride, 0);
+    std::vector<char> dev_buf(kSliceCount * kStride, 0);
+
+    std::vector<std::unique_ptr<Transport::Slice>> slices;
+    std::vector<Transport::Slice*> slice_ptrs;
+    std::vector<void*> dest_addrs;
+    slices.reserve(kSliceCount);
+    slice_ptrs.reserve(kSliceCount);
+    dest_addrs.reserve(kSliceCount);
+
+    for (size_t i = 0; i < kSliceCount; ++i) {
+        char* src_ptr = nullptr;
+        if (i == 16) {
+            src_ptr = unreg_16.data();
+            mock_acl::set_pointer_location(
+                src_ptr, ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+        } else if (i == 48) {
+            src_ptr = unreg_48.data();
+            mock_acl::set_pointer_location(
+                src_ptr, ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0);
+        } else {
+            src_ptr = static_cast<char*>(reg_host) + i * kStride;
+            mock_acl::set_pointer_location(src_ptr, ACL_MEM_LOCATION_TYPE_HOST,
+                                           0);
+        }
+        std::memset(src_ptr, static_cast<int>(0x10 + i), kSliceBytes);
+        void* dst_ptr = dev_buf.data() + i * kStride;
+        mock_acl::set_pointer_location(dst_ptr, ACL_MEM_LOCATION_TYPE_DEVICE,
+                                       0);
+
+        auto slice = std::make_unique<Transport::Slice>();
+        slice->status = Transport::Slice::PENDING;
+        slice->source_addr = src_ptr;
+        slice->length = kSliceBytes;
+        slice->opcode = Transport::TransferRequest::WRITE;
+        slice->task = &task_;
+        slice_ptrs.push_back(slice.get());
+        dest_addrs.push_back(dst_ptr);
+        slices.push_back(std::move(slice));
+    }
+
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs, dest_addrs);
+    engine.Poll();
+
+    for (size_t i = 0; i < kSliceCount; ++i) {
+        EXPECT_EQ(slices[i]->status, Transport::Slice::SUCCESS)
+            << "slice " << i << " should complete via ACL fallback";
+        for (size_t b = 0; b < kSliceBytes; ++b) {
+            EXPECT_EQ(dev_buf[i * kStride + b], static_cast<char>(0x10 + i));
+        }
+    }
+
+    engine.Finalize();
+    (void)aclrtFreeHost(reg_host);
 }
 
 // -----------------------------------------------------------------------------

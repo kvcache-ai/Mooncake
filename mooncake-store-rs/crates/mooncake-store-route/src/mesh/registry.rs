@@ -14,6 +14,7 @@ use crate::shim::RouteAuthorityService;
 use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
+use mooncake_store_authority::ReadableOwners;
 use mooncake_store_authority::{LocalRouteTable, RouteGaugeSnapshot};
 
 #[cfg(test)]
@@ -366,7 +367,7 @@ pub(crate) fn authority_replace_many(
 
 struct ClusterRouteMesh {
     authorities: DashMap<String, AuthoritySlot>,
-    readable_filter: ParkingMutex<Option<Arc<BTreeSet<ClientRuntimeId>>>>,
+    readable_filter: ParkingMutex<Option<Arc<ReadableOwners>>>,
 }
 
 impl ClusterRouteMesh {
@@ -380,7 +381,8 @@ impl ClusterRouteMesh {
 
 pub fn update_readable_filter(namespace: &str, filter: Option<BTreeSet<ClientRuntimeId>>) {
     let mesh = route_mesh(namespace);
-    *mesh.readable_filter.lock() = filter.map(Arc::new);
+    *mesh.readable_filter.lock() =
+        filter.map(|runtimes| Arc::new(ReadableOwners::from_runtimes(runtimes)));
 }
 
 pub fn is_readable_filter_active(namespace: &str) -> bool {

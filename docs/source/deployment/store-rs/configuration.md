@@ -145,7 +145,6 @@ Policy and quota knobs:
 | `policy set --updated-by` | `MC_STORE_ADMIN_UPDATED_BY` | `admin` | policy audit author |
 | `policy list --tenant` | `MC_STORE_ADMIN_TENANT` | none | optional tenant filter |
 | `policy set --route-topk` | `MC_STORE_ADMIN_ROUTE_TOPK` | unchanged | WRH route-authority fanout |
-| `policy set --route-control` | `MC_STORE_ADMIN_ROUTE_CONTROL` | unchanged | route control mode |
 | `policy set --max-bytes` | `MC_STORE_ADMIN_MAX_BYTES` | unchanged | tenant quota byte limit |
 | `policy set --max-objects` | `MC_STORE_ADMIN_MAX_OBJECTS` | unchanged | tenant quota object limit |
 | `policy set --max-remote-batch-items-per-tenant` | `MC_STORE_ADMIN_MAX_REMOTE_BATCH_ITEMS_PER_TENANT` | unchanged | routed batch per-tenant item cap |
@@ -343,12 +342,12 @@ Startup bootstrap is metadata-authoritative:
 
 - admin-managed tenant policy is the preferred source for tenant-scoped routing
 - runtime-local `route_topk` is a bootstrap/compatibility fallback (tenant policy overrides it)
-- `route_control` is always determined by the CLI setting (cluster-level, not per-tenant)
+- `route_control` is fixed by the client's `--route-control` startup setting (cluster-level, not per-tenant)
 - if the metadata keyspace has no default route policy yet, the first successful client writes it with create-if-absent semantics
 - startup then resolves the effective policy for the client's default tenant: tenant override first, otherwise the default cluster policy
 - later clients must match that effective policy or startup fails immediately
 
-Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n> --route-control <mode>` when one tenant in a shared metadata keyspace needs a different route-authority policy.
+Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n>` when one tenant in a shared metadata keyspace needs a different route-authority fanout. `route_control` is a cluster-level startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL` on the client) and is not part of the tenant policy patch.
 
 ## Routed Placement
 
@@ -510,7 +509,7 @@ no arguments still renders help.
 | `--request-timeout-ms` | `MC_STORE_RS_REQUEST_TIMEOUT_MS` | `65000` | dispatcher and routed operation timeout |
 | `--startup-timeout-ms` | `MC_STORE_RS_STARTUP_TIMEOUT_MS` | adaptive | compatibility-managed registration timeout override |
 | `--heartbeat-timeout-ms` | `MC_STORE_RS_HEARTBEAT_TIMEOUT_MS` | `15000` | heartbeat publish timeout |
-| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | transfer no-progress timeout |
+| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | With classic RDMA auto GID, a value of `10000` allows `30000` ms without progress until the first successful remote read or write to each peer runtime. A mixed batch uses the longer window if any peer is new. Other values and the overall request deadline remain unchanged. |
 | `--metrics-addr` | `MC_STORE_RS_METRICS_ADDR` | disabled | in-process metrics bind address |
 | `--client-server-address` | `MC_STORE_RS_CLIENT_SERVER_ADDRESS` | disabled | dummy compatibility gRPC server address |
 | `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | use reserved HugeTLB pages for local memory. The standalone client accepts `0`, `false`, `no`, or `off` to disable HugeTLB |

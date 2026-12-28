@@ -134,9 +134,9 @@ jobs:
       artifact-prefix: ${{ matrix.artifact-prefix }}
       version-override: ${{ needs.version-stamp.outputs.nightly_version }}
       # Match the release/pre-release wheel matrix (classic stays the default
-      # facade unless MC_USE_TENT=1 is set).
+      # facade unless MC_USE_TENT=1 is set; TENT metrics are compiled in and
+      # stay dormant unless opted in at runtime).
       use-tent: true
-      tent-metrics: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
 
   tone-sglang-integration:
     needs: build-wheel-store-rs-tone

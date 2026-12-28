@@ -18,21 +18,25 @@ The metrics system provides two levels of control for performance optimization:
 
 ### Compile-time Disable (Zero Overhead)
 
-By default, metrics are **disabled** at compile time for maximum performance. To enable metrics, build with:
+In source builds, metrics are **disabled** at compile time by default (`TENT_METRICS_ENABLED=OFF`) for zero compiled-in instrumentation. To enable metrics in a source build, pass:
 
 ```bash
 cmake -DTENT_METRICS_ENABLED=ON ..
 ```
 
-When disabled at compile time (`TENT_METRICS_ENABLED=OFF`, the default), all metrics macros expand to `((void)0)` and the `recordTaskCompletionMetrics` body is `#if`-gated out, resulting in **zero runtime overhead** on the transfer hot path.
+Prebuilt release and nightly wheels with TENT (`use-tent: true`) are compiled with `-DTENT_METRICS_ENABLED=ON` so users can enable metrics on demand at runtime without rebuilding from source.
+
+When disabled at compile time (`TENT_METRICS_ENABLED=OFF`), all metrics macros expand to `((void)0)` and the `recordTaskCompletionMetrics` body is `#if`-gated out, resulting in **zero runtime overhead** on the transfer hot path.
 
 Code that needs to report this build capability without relying on an HTTP
 endpoint can query `TentMetrics::isCompiledIn()` in both enabled and disabled
 builds.
 
-### Runtime Disable (Minimal Overhead)
+### Runtime Opt-in & Dynamic Toggle (Minimal Overhead)
 
-When metrics are enabled at compile time, you can still disable them at runtime:
+Even when metrics are compiled in (`TENT_METRICS_ENABLED=ON`), runtime metrics collection is **opt-in** (`metrics/enabled` defaults to `false`). Until enabled via `transfer-engine.json` (`metrics/enabled: true`) or `TENT_METRICS_ENABLED=true`, `TransferEngine` does not bind an HTTP port or start the periodic summary thread, and the transfer hot path skips timestamps and recording through relaxed atomic gates.
+
+After initialization, you can still pause or resume recording at runtime:
 
 ```cpp
 // Disable metrics collection at runtime
@@ -82,6 +86,7 @@ TENT metrics configuration is integrated into the main `transfer-engine.json` co
 ```
 
 **Note**:
+- `enabled` defaults to `false` (opt-in). Set `"metrics": {"enabled": true}` or `TENT_METRICS_ENABLED=true` to start the metrics HTTP server and recording.
 - `http_port` and `http_server_threads` must be JSON integers in `[1, 65535]`.
   Invalid file values fail metrics configuration validation, even when a valid
   environment value is available. Values are checked before conversion, so an
@@ -117,8 +122,9 @@ make
 #include "tent/metrics/tent_metrics.h"
 #include "tent/metrics/config_loader.h"
 
-// Load configuration from transfer-engine.json
+// Load configuration from transfer-engine.json / environment (opt-in: enabled defaults to false)
 auto config = MetricsConfigLoader::loadWithDefaults();
+config.enabled = true;
 
 // Initialize TENT metrics system
 auto& tent_metrics = TentMetrics::instance();
@@ -424,7 +430,7 @@ keep their meaning. Use `tent_transport_attempt_latency_us` (labeled by the
 transport that actually ran each attempt) to inspect per-attempt latency in a
 multi-attempt request.
 
-**Note**: Remember to build with `-DTENT_METRICS_ENABLED=ON` to enable metrics collection.
+**Note**: Source builds require `-DTENT_METRICS_ENABLED=ON` (prebuilt TENT release wheels already compile it in). In both cases, opt in at runtime via `TENT_METRICS_ENABLED=true` or `"metrics": {"enabled": true}` in `transfer-engine.json`.
 
 ## Adding New Metrics
 

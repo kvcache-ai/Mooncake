@@ -162,6 +162,17 @@ TEST(PrintStatsTest, EmptyRunPrintsZerosInsteadOfInfOrNan) {
     EXPECT_EQ(no_ops_out.find("nan"), std::string::npos) << no_ops_out;
 }
 
+TEST(PrintStatsTest, ExplicitLayoutCountsPayloadOncePerBatch) {
+    XferBenchStats stats;
+    stats.total_duration.add(1e6);
+    stats.transfer_duration.add(std::vector<double>{10.0, 30.0});
+    testing::internal::CaptureStdout();
+    printStats(0, 7, stats, 1, 3000000);
+    const std::string out = testing::internal::GetCapturedStdout();
+    EXPECT_NE(out.find("explicit"), std::string::npos) << out;
+    EXPECT_NE(out.find("0.006000"), std::string::npos) << out;
+}
+
 TEST(PrintStatsTest, NonEmptyRunKeepsFormula) {
     XferBenchStats stats;
     stats.total_duration.add(std::vector<double>{1e6, 1e6});
@@ -175,6 +186,35 @@ TEST(PrintStatsTest, NonEmptyRunKeepsFormula) {
     EXPECT_NE(out.find("1.000000"), std::string::npos) << out;
     EXPECT_NE(out.find("1000000.0"), std::string::npos) << out;
     EXPECT_NE(out.find("20.0"), std::string::npos) << out;
+}
+
+class ColdPhaseTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        clearColdPhases();
+        XferBenchConfig::cold_path = true;
+    }
+    void TearDown() override {
+        XferBenchConfig::cold_path = false;
+        clearColdPhases();
+    }
+};
+
+TEST_F(ColdPhaseTest, FormatsPhasesInRecordedOrder) {
+    EXPECT_EQ(coldPhaseLine("target"), "[cold] role=target");
+    recordColdPhase("register_us", 1234.56);
+    recordColdPhaseNs("open_segment_us", 7000);
+    recordColdCount("steady_batches", 42);
+    EXPECT_EQ(coldPhaseLine("initiator"),
+              "[cold] role=initiator register_us=1234.6 open_segment_us=7.0 "
+              "steady_batches=42");
+}
+
+TEST_F(ColdPhaseTest, RecordsNothingWithoutColdPath) {
+    XferBenchConfig::cold_path = false;
+    recordColdPhase("register_us", 1.0);
+    recordColdCount("steady_batches", 1);
+    EXPECT_EQ(coldPhaseLine("initiator"), "[cold] role=initiator");
 }
 
 }  // namespace

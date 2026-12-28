@@ -275,10 +275,6 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
     if (!length) {
         return Status::InvalidArgument("Empty CUDA DMA-BUF range" LOC_MARK);
     }
-    if (useCudaPeerMemoryModule()) {
-        return Status::NotImplemented(
-            "CUDA peer-memory module active; using ibv_reg_mr" LOC_MARK);
-    }
 
     CUcontext caller_ctx = nullptr;
     if (!ensureCudaDriverInit() ||

@@ -10,7 +10,6 @@
 #include <vector>
 #include <mooncake_ep_api.cuh>
 #include <mooncake_ep_configs.cuh>
-#include <mooncake_ep_dispatch_slots.h>
 #include <mooncake_ep_event.h>
 #include <mooncake_ep_exception.cuh>
 #include <glog/logging.h>
@@ -77,11 +76,6 @@ struct MooncakeEpBuffer {
 
     // GDR buffer — allocated by p2p_transport_; peer mappings are optional.
     int buffer_idx{};
-    // TBO owns multiple logical dispatchers but shares one native Buffer.
-    // Keep a private top-k snapshot slot per dispatch metadata tensor so
-    // interleaved subbatches cannot overwrite one another.
-    std::mutex buffer_mutex;
-    DispatchSlots dispatch_slots;
     int64_t num_ep_buffer_bytes;
     void* gdr_buffer = nullptr;
 

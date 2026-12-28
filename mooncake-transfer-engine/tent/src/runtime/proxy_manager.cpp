@@ -17,25 +17,51 @@
 #include "remote_stage_operation.h"
 #include <algorithm>
 #include <cstring>
-#include <sstream>
+#include <functional>
 #include <mutex>
+#include <random>
+#include <sstream>
 
 namespace mooncake {
 namespace tent {
 ProxyManager::ProxyManager(TransferEngineImpl* impl, size_t chunk_size,
-                           size_t chunk_count)
+                           size_t chunk_count, size_t worker_count)
     : chunk_size_(chunk_size),
       chunk_count_(chunk_count),
       impl_(impl),
       shutdown_drain_timeout_(std::chrono::milliseconds(
-          impl->conf_->get("staging/shutdown_drain_timeout_ms", 30000L))) {
+          impl->conf_->get("staging/shutdown_drain_timeout_ms", 30000L))),
+      worker_count_(worker_count),
+      shards_(std::make_unique<WorkerShard[]>(worker_count)) {
     running_ = true;
-    for (size_t i = 0; i < kShards; ++i) {
+    for (size_t i = 0; i < worker_count_; ++i) {
         shards_[i].thread = std::thread(&ProxyManager::runner, this, i);
     }
 }
 
-ProxyManager::~ProxyManager() { deconstruct(); }
+ProxyManager::~ProxyManager() {
+    auto status = deconstruct();
+    if (!status.ok()) {
+        LOG(WARNING) << "ProxyManager destruction left stage buffers "
+                        "retained after deconstruct() failed: "
+                     << status;
+    }
+    TransferEngineImpl::DeferredStageTeardown deferred;
+    {
+        std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+        for (auto& entry : retained_stage_buffers_) {
+            deferred.stage_buffers.push_back(
+                {std::move(entry.location), entry.chunks, nullptr});
+        }
+        retained_stage_buffers_.clear();
+    }
+    if (!deferred.empty()) {
+        LOG(WARNING) << "Handing " << deferred.stage_buffers.size()
+                     << " retained local stage buffer arenas to the engine "
+                        "for deferred teardown";
+        impl_->adoptDeferredStageTeardown(std::move(deferred));
+    }
+}
 
 void ProxyManager::flushPendingCleanups(bool unpin_remote_buffers) {
     if (!has_pending_cleanups_.load(std::memory_order_relaxed)) return;
@@ -102,121 +128,168 @@ void ProxyManager::flushPendingCleanups(bool unpin_remote_buffers) {
     }
 }
 
-Status ProxyManager::deconstruct() {
-    if (!running_.exchange(false, std::memory_order_acq_rel)) {
-        return Status::OK();
-    }
-    for (size_t i = 0; i < kShards; ++i) {
-        {
-            // Pair with the waiter's predicate check so shutdown cannot
-            // notify between that check and entering the condition wait.
-            std::lock_guard<std::mutex> lk(shards_[i].mu);
-            shards_[i].cv.notify_all();
-        }
-        if (shards_[i].thread.joinable()) shards_[i].thread.join();
-    }
-
-    auto has_pending_batches = [this]() {
-        std::lock_guard<std::mutex> lk(pending_cleanups_mu_);
-        return std::any_of(
-            pending_cleanups_.begin(), pending_cleanups_.end(),
-            [](const PendingBufferCleanup& p) { return !p.batches.empty(); });
-    };
-
-    flushPendingCleanups(false);
-    const auto drain_deadline =
-        std::chrono::steady_clock::now() + shutdown_drain_timeout_;
-    while (has_pending_batches()) {
-        if (std::chrono::steady_clock::now() >= drain_deadline) {
-            LOG(WARNING) << "Timed out waiting for in-flight staging batches "
-                            "to reach a terminal state during shutdown; "
-                            "leaving the remaining cleanups pinned";
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        flushPendingCleanups(false);
-    }
-
-    flushPendingCleanups(false);
-    std::vector<PendingBufferCleanup> remaining;
-    std::vector<BatchID> deferred_batches;
-    std::vector<uint64_t> deferred_local_addrs;
-    {
-        std::lock_guard<std::mutex> lk(pending_cleanups_mu_);
-        remaining = std::move(pending_cleanups_);
-        pending_cleanups_.clear();
-        has_pending_cleanups_.store(false, std::memory_order_relaxed);
-    }
-    for (auto& pending : remaining) {
-        if (!pending.batches.empty()) {
-            // The drain deadline above makes non-terminal batches reachable
-            // here. A transport worker may still complete these batches and
-            // their slices target the local stage buffers pinned in
-            // local_addrs, so keep the remote pins held (the deferred unpin
-            // path below assumes the batches already drained) and collect
-            // both so they outlive the transports (see below).
-            LOG(WARNING) << "Leaving " << pending.remote_addrs.size()
-                         << " remote stage buffers pinned because "
-                         << pending.remote_operations.size()
-                         << " remote staging requests and "
-                         << pending.batches.size()
-                         << " staging batches have not reached a confirmed "
-                            "terminal state";
-            deferred_batches.insert(deferred_batches.end(),
-                                    pending.batches.begin(),
-                                    pending.batches.end());
-            deferred_local_addrs.insert(deferred_local_addrs.end(),
-                                        pending.local_addrs.begin(),
-                                        pending.local_addrs.end());
+Status ProxyManager::cleanupRetainedStageBuffersLocked(
+    const std::string* location) {
+    const size_t total_size = chunk_size_ * chunk_count_;
+    Status first_error = Status::OK();
+    for (auto it = retained_stage_buffers_.begin();
+         it != retained_stage_buffers_.end();) {
+        if (location && it->location != *location) {
+            ++it;
             continue;
         }
-        size_t deferred_remote_buffers = 0;
-        for (auto& operation : pending.remote_operations) {
-            if (!operation) continue;
-            operation->abandonForCleanup();
-            ++deferred_remote_buffers;
+        if (!it->unregistered) {
+            auto unreg = impl_->unregisterLocalMemory(it->chunks, total_size);
+            if (!unreg.ok()) {
+                LOG(WARNING)
+                    << "Retaining stage buffer " << it->chunks
+                    << " for location " << it->location
+                    << " because unregisterLocalMemory failed: " << unreg;
+                if (first_error.ok()) first_error = unreg;
+                ++it;
+                continue;
+            }
+            it->unregistered = true;
         }
-        if (deferred_remote_buffers != 0) {
-            LOG(WARNING)
-                << "Deferring cleanup of " << deferred_remote_buffers
-                << " remote stage buffers until their staging requests "
-                   "reach a terminal state";
+        auto freed = impl_->freeLocalMemory(it->chunks);
+        if (!freed.ok()) {
+            LOG(WARNING) << "Retaining unregistered stage buffer " << it->chunks
+                         << " for location " << it->location
+                         << " because freeLocalMemory failed: " << freed;
+            if (first_error.ok()) first_error = freed;
+            ++it;
+            continue;
         }
-        for (auto& [server, addr] : pending.remote_addrs) {
-            const bool owned_by_pending_operation = std::any_of(
-                pending.remote_operations.begin(),
-                pending.remote_operations.end(), [&](const auto& operation) {
-                    return operation &&
-                           operation->ownsRemoteBuffer(server, addr);
-                });
-            if (!owned_by_pending_operation) {
-                ControlClient::unpinStageBuffer(server, addr);
+        it = retained_stage_buffers_.erase(it);
+    }
+    return first_error;
+}
+
+Status ProxyManager::deconstruct() {
+    std::lock_guard<std::mutex> deconstruct_lk(deconstruct_mutex_);
+    TransferEngineImpl::DeferredStageTeardown deferred;
+    std::vector<uint64_t> deferred_local_addrs;
+    if (running_.exchange(false, std::memory_order_acq_rel)) {
+        for (size_t i = 0; i < worker_count_; ++i) {
+            {
+                // Pair with the waiter's predicate check so shutdown cannot
+                // notify between that check and entering the condition wait.
+                std::lock_guard<std::mutex> lk(shards_[i].mu);
+                shards_[i].cv.notify_all();
+            }
+            if (shards_[i].thread.joinable()) shards_[i].thread.join();
+        }
+
+        auto has_pending_batches = [this]() {
+            std::lock_guard<std::mutex> lk(pending_cleanups_mu_);
+            return std::any_of(pending_cleanups_.begin(),
+                               pending_cleanups_.end(),
+                               [](const PendingBufferCleanup& p) {
+                                   return !p.batches.empty();
+                               });
+        };
+
+        flushPendingCleanups(false);
+        const auto drain_deadline =
+            std::chrono::steady_clock::now() + shutdown_drain_timeout_;
+        while (has_pending_batches()) {
+            if (std::chrono::steady_clock::now() >= drain_deadline) {
+                LOG(WARNING)
+                    << "Timed out waiting for in-flight staging batches "
+                       "to reach a terminal state during shutdown; "
+                       "leaving the remaining cleanups pinned";
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            flushPendingCleanups(false);
+        }
+
+        flushPendingCleanups(false);
+        std::vector<PendingBufferCleanup> remaining;
+        std::vector<BatchID> deferred_batches;
+        {
+            std::lock_guard<std::mutex> lk(pending_cleanups_mu_);
+            remaining = std::move(pending_cleanups_);
+            pending_cleanups_.clear();
+            has_pending_cleanups_.store(false, std::memory_order_relaxed);
+        }
+        for (auto& pending : remaining) {
+            if (!pending.batches.empty()) {
+                // The drain deadline above makes non-terminal batches reachable
+                // here. A transport worker may still complete these batches and
+                // their slices target the local stage buffers pinned in
+                // local_addrs, so keep the remote pins held (the deferred unpin
+                // path below assumes the batches already drained) and collect
+                // both so they outlive the transports (see below).
+                LOG(WARNING)
+                    << "Leaving " << pending.remote_addrs.size()
+                    << " remote stage buffers pinned because "
+                    << pending.remote_operations.size()
+                    << " remote staging requests and " << pending.batches.size()
+                    << " staging batches have not reached a confirmed "
+                       "terminal state";
+                deferred_batches.insert(deferred_batches.end(),
+                                        pending.batches.begin(),
+                                        pending.batches.end());
+                deferred_local_addrs.insert(deferred_local_addrs.end(),
+                                            pending.local_addrs.begin(),
+                                            pending.local_addrs.end());
+                continue;
+            }
+            size_t deferred_remote_buffers = 0;
+            for (auto& operation : pending.remote_operations) {
+                if (!operation) continue;
+                operation->abandonForCleanup();
+                ++deferred_remote_buffers;
+            }
+            if (deferred_remote_buffers != 0) {
+                LOG(WARNING)
+                    << "Deferring cleanup of " << deferred_remote_buffers
+                    << " remote stage buffers until their staging requests "
+                       "reach a terminal state";
+            }
+            for (auto& [server, addr] : pending.remote_addrs) {
+                const bool owned_by_pending_operation = std::any_of(
+                    pending.remote_operations.begin(),
+                    pending.remote_operations.end(),
+                    [&](const auto& operation) {
+                        return operation &&
+                               operation->ownsRemoteBuffer(server, addr);
+                    });
+                if (!owned_by_pending_operation) {
+                    ControlClient::unpinStageBuffer(server, addr);
+                }
             }
         }
+        // Undrained batches and the stage buffer arenas they write into must
+        // not be freed here: the engine releases (or intentionally abandons)
+        // them only after the transports have quiesced. Everything else is
+        // detached and cleaned up below (retaining arenas whose teardown fails
+        // for retry).
+        deferred.batches = std::move(deferred_batches);
     }
-    // Undrained batches and the stage buffer arenas they write into must not
-    // be freed here: the engine releases (or intentionally abandons) them
-    // only after the transports have quiesced. Everything else is freed as
-    // before.
-    TransferEngineImpl::DeferredStageTeardown deferred;
-    deferred.batches = std::move(deferred_batches);
-    std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
-    for (auto entry : stage_buffers_) {
-        const auto base = reinterpret_cast<uint64_t>(entry.second.chunks);
-        const auto end = base + chunk_size_ * chunk_count_;
-        const bool referenced_by_undrained_batch = std::any_of(
-            deferred_local_addrs.begin(), deferred_local_addrs.end(),
-            [&](uint64_t addr) { return addr >= base && addr < end; });
-        if (referenced_by_undrained_batch) {
-            deferred.stage_buffers.push_back(
-                {entry.first, entry.second.chunks, entry.second.bitmap});
-            continue;
+
+    Status status = Status::OK();
+    {
+        std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+        for (auto& [location, buf] : stage_buffers_) {
+            const auto base = reinterpret_cast<uint64_t>(buf.chunks);
+            const auto end = base + chunk_size_ * chunk_count_;
+            const bool referenced_by_undrained_batch = std::any_of(
+                deferred_local_addrs.begin(), deferred_local_addrs.end(),
+                [&](uint64_t addr) { return addr >= base && addr < end; });
+            if (referenced_by_undrained_batch) {
+                deferred.stage_buffers.push_back(
+                    {location, buf.chunks, buf.bitmap});
+                continue;
+            }
+            delete[] buf.bitmap;
+            retained_stage_buffers_.push_back(
+                {location, buf.chunks, /*unregistered=*/false});
         }
-        impl_->unregisterLocalMemory(entry.second.chunks);
-        impl_->freeLocalMemory(entry.second.chunks);
-        delete[] entry.second.bitmap;
+        stage_buffers_.clear();
+        status = cleanupRetainedStageBuffersLocked();
     }
-    stage_buffers_.clear();
     if (!deferred.empty()) {
         LOG(WARNING) << "Handing " << deferred.batches.size()
                      << " undrained staging batches and "
@@ -225,7 +298,7 @@ Status ProxyManager::deconstruct() {
                         "deferred teardown";
         impl_->adoptDeferredStageTeardown(std::move(deferred));
     }
-    return Status::OK();
+    return status;
 }
 
 BatchID ProxyManager::submitCrossStage(
@@ -345,7 +418,19 @@ Status ProxyManager::submit(TaskInfo* task, BatchID batch,
     staging_task.route = std::move(route);
     task->staging_status.store(PENDING, std::memory_order_relaxed);
     static std::atomic<size_t> next_queue_index(0);
-    thread_local size_t id = next_queue_index.fetch_add(1) % kShards;
+    // Stay on this thread's worker while it is idle (warm caches); otherwise
+    // take the least loaded one, so one batch's requests run concurrently.
+    thread_local const size_t ticket = next_queue_index.fetch_add(1);
+    const size_t home = ticket % worker_count_;
+    size_t id = home;
+    for (size_t i = 1; i < worker_count_; ++i) {
+        const size_t other = (home + i) % worker_count_;
+        if (shards_[other].pending.load(std::memory_order_relaxed) <
+            shards_[id].pending.load(std::memory_order_relaxed))
+            id = other;
+    }
+    shards_[id].pending.fetch_add(1, std::memory_order_relaxed);
+    submitted_count_.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(shards_[id].mu);
         shards_[id].queue.push(staging_task);
@@ -365,37 +450,58 @@ Status ProxyManager::getStatus(TaskInfo* task, TransferStatus& task_status) {
 struct StageBufferCache {
     StageBufferCache(ProxyManager& mgr) : mgr(mgr) {}
 
-    uint64_t allocateLocal(const std::string& location, int idx = 0) {
+    // A full pool returns TooManyRequests.
+    Status pinLocal(const std::string& location, int idx, uint64_t& addr) {
         auto key = location + "-" + std::to_string(idx);
-        if (local_stage_buffers.count(key)) {
-            return local_stage_buffers[key];
+        auto it = local_stage_buffers.find(key);
+        if (it != local_stage_buffers.end()) {
+            addr = it->second;
+            return Status::OK();
         }
+        CHECK_STATUS(mgr.pinStageBuffer(location, addr));
+        local_stage_buffers[key] = addr;
+        return Status::OK();
+    }
+
+    // The peer reports a full pool as address 0.
+    Status pinRemote(const std::string& server_addr,
+                     const std::string& location, int idx, uint64_t& addr) {
+        auto key = location + "-" + std::to_string(idx);
+        auto& pinned = remote_stage_buffers[server_addr];
+        auto it = pinned.find(key);
+        if (it != pinned.end()) {
+            addr = it->second;
+            return Status::OK();
+        }
+        CHECK_STATUS(
+            ControlClient::pinStageBuffer(server_addr, location, addr));
+        if (!addr)
+            return Status::TooManyRequests("No available stage buffer in " +
+                                           location + " at " + server_addr);
+        pinned[key] = addr;
+        return Status::OK();
+    }
+
+    uint64_t allocateLocal(const std::string& location, int idx = 0) {
         uint64_t addr = 0;
-        auto status = mgr.pinStageBuffer(location, addr);
+        auto status = pinLocal(location, idx, addr);
         if (!status.ok()) {
             LOG(ERROR) << "Failed to pin local stage buffer: " << status
                        << ", location " << location;
             return 0;
         }
-        local_stage_buffers[key] = addr;
         return addr;
     }
 
     uint64_t allocateRemote(const std::string& server_addr,
                             const std::string& location, int idx = 0) {
-        auto key = location + "-" + std::to_string(idx);
-        if (remote_stage_buffers[server_addr].count(key)) {
-            return remote_stage_buffers[server_addr][key];
-        }
         uint64_t addr = 0;
-        auto status =
-            ControlClient::pinStageBuffer(server_addr, location, addr);
+        auto status = pinRemote(server_addr, location, idx, addr);
         if (!status.ok()) {
             LOG(ERROR) << "Failed to pin remote stage buffer: " << status
                        << ", location " << location;
             return 0;
         }
-        remote_stage_buffers[server_addr][key] = addr;
         return addr;
     }
 
@@ -437,7 +543,10 @@ void ProxyManager::runner(size_t id) {
             shard.queue.pop();
         }
 
-        if (!task.native) continue;
+        if (!task.native) {
+            shard.pending.fetch_sub(1, std::memory_order_relaxed);
+            continue;
+        }
         flushPendingCleanups();
         StageBufferCache cache(*this);
         bool buffers_safe_to_release = true;
@@ -499,8 +608,11 @@ void ProxyManager::runner(size_t id) {
                 has_pending_cleanups_.store(true, std::memory_order_relaxed);
             }
         }
+        // Before publishing, so a caller's next submit sees this worker idle.
+        shard.pending.fetch_sub(1, std::memory_order_relaxed);
         if (buffers_safe_to_release) {
-            if (suppress_failover) {
+            if (suppress_failover ||
+                (!status.ok() && !running_.load(std::memory_order_acquire))) {
                 task.native->suppress_failover.store(true,
                                                      std::memory_order_release);
             }
@@ -508,6 +620,65 @@ void ProxyManager::runner(size_t id) {
                                               std::memory_order_release);
             impl_->notifyBatchMaybeReady(task.batch);
         }
+    }
+}
+
+Status ProxyManager::reserveStageBuffers(const StagingTask& task,
+                                         StageBufferCache* cache, size_t count,
+                                         uint64_t* local, uint64_t* remote) {
+    // Back off at most 10 ms: each attempt on a staged peer pins over RPC.
+    const auto wait = std::chrono::milliseconds(
+        reserve_wait_timeout_ms_.load(std::memory_order_acquire));
+    constexpr auto kMaxBackoff = std::chrono::microseconds(10000);
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(),
+                          static_cast<uint32_t>(std::hash<std::thread::id>{}(
+                              std::this_thread::get_id()))};
+        return std::mt19937_64(seq);
+    }());
+    const auto& server_addr = task.params[0];
+    const bool local_staging = !task.params[1].empty();
+    const bool remote_staging = !task.params[2].empty();
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    auto backoff = std::chrono::microseconds(50);
+    while (true) {
+        if (!running_.load(std::memory_order_acquire))
+            return Status::InternalError(
+                "Proxy manager is shutting down" LOC_MARK);
+        Status status;
+        for (size_t i = 0; status.ok() && local_staging && i < count &&
+                           running_.load(std::memory_order_acquire);
+             ++i) {
+            status =
+                cache->pinLocal(task.params[1], static_cast<int>(i), local[i]);
+        }
+        for (size_t i = 0; status.ok() && remote_staging && i < count &&
+                           running_.load(std::memory_order_acquire);
+             ++i) {
+            status = cache->pinRemote(server_addr, task.params[2],
+                                      static_cast<int>(i), remote[i]);
+        }
+        if (!running_.load(std::memory_order_acquire)) {
+            cache->reset();
+            return Status::InternalError(
+                "Proxy manager is shutting down" LOC_MARK);
+        }
+        if (status.ok()) return status;
+        cache->reset();
+        if (!status.IsTooManyRequests()) return status;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return status;
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline -
+                                                                  now);
+        if (remaining <= std::chrono::microseconds(0)) return status;
+        std::uniform_int_distribution<int64_t> dist(backoff.count() / 2,
+                                                    backoff.count());
+        const auto delay =
+            std::min(std::chrono::microseconds(dist(rng)), remaining);
+        std::this_thread::sleep_for(delay);
+        backoff = std::min(backoff * 2, kMaxBackoff);
     }
 }
 
@@ -523,27 +694,22 @@ Status ProxyManager::transferEventLoop(
     auto server_addr = task.params[0];
     bool local_staging = !task.params[1].empty();
     bool remote_staging = !task.params[2].empty();
+    // Pin no more buffers than chunks: other workers share the pool.
+    const size_t request_chunks =
+        std::max<size_t>(1, (request.length + chunk_size_ - 1) / chunk_size_);
     const size_t kStageBuffers =
-        std::min(chunk_count_, static_cast<size_t>(16));
+        std::min({request_chunks, chunk_count_, static_cast<size_t>(16)});
     uint64_t local_stage_buffer[kStageBuffers],
         remote_stage_buffer[kStageBuffers];
-    if (local_staging) {
-        for (size_t i = 0; i < kStageBuffers; ++i) {
-            local_stage_buffer[i] =
-                cache->allocateLocal(task.params[1], static_cast<int>(i));
-            if (local_stage_buffer[i] == 0)
-                return Status::InternalError(
-                    "Failed to pin local stage buffer");
+    auto reserve_status = reserveStageBuffers(
+        task, cache, kStageBuffers, local_stage_buffer, remote_stage_buffer);
+    if (!reserve_status.ok()) {
+        if (reserve_status.IsTooManyRequests()) {
+            // The reservation wait already expired; suppress failover so the
+            // engine does not immediately restage for another full wait.
+            suppress_failover = true;
         }
-    }
-    if (remote_staging) {
-        for (size_t i = 0; i < kStageBuffers; ++i) {
-            remote_stage_buffer[i] = cache->allocateRemote(
-                server_addr, task.params[2], static_cast<int>(i));
-            if (remote_stage_buffer[i] == 0)
-                return Status::InternalError(
-                    "Failed to pin remote stage buffer");
-        }
+        return reserve_status;
     }
 
     enum class StageState {
@@ -933,6 +1099,9 @@ Status ProxyManager::allocateStageBuffers(const std::string& location) {
     // Racing instead would register the same hundreds of MB twice, then throw
     // one away.
     std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+    if (!running_.load(std::memory_order_acquire)) {
+        return Status::InternalError("Proxy manager is shutting down" LOC_MARK);
+    }
     if (stage_buffers_.count(location)) return Status::OK();
     StageBuffers buf;
     auto total_size = chunk_size_ * chunk_count_;
@@ -961,9 +1130,17 @@ Status ProxyManager::allocateStageBuffers(const std::string& location) {
             LOG(WARNING) << "Retaining failed staging allocation " << buf.chunks
                          << " because registration rollback failed: "
                          << removed;
+            retained_stage_buffers_.push_back(
+                {location, buf.chunks, /*unregistered=*/false});
             return registered;
         }
-        impl_->freeLocalMemory(buf.chunks);
+        auto freed = impl_->freeLocalMemory(buf.chunks);
+        if (!freed.ok()) {
+            LOG(WARNING) << "Retaining failed staging allocation " << buf.chunks
+                         << " because freeLocalMemory failed: " << freed;
+            retained_stage_buffers_.push_back(
+                {location, buf.chunks, /*unregistered=*/true});
+        }
         return registered;
     }
     buf.bitmap = new std::atomic_flag[chunk_count_];
@@ -975,25 +1152,47 @@ Status ProxyManager::allocateStageBuffers(const std::string& location) {
 
 Status ProxyManager::freeStageBuffers(const std::string& location) {
     std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+    bool found = false;
     auto it = stage_buffers_.find(location);
-    if (it == stage_buffers_.end())
+    if (it != stage_buffers_.end()) {
+        // Detach before unregistering so a partial failure (other transports
+        // already removed, one failed) cannot expose a half-registered arena
+        // to pinStageBuffer().
+        delete[] it->second.bitmap;
+        retained_stage_buffers_.push_back(
+            {it->first, it->second.chunks, /*unregistered=*/false});
+        stage_buffers_.erase(it);
+        found = true;
+    }
+    if (!found) {
+        found = std::any_of(retained_stage_buffers_.begin(),
+                            retained_stage_buffers_.end(),
+                            [&](const RetainedStageBuffer& entry) {
+                                return entry.location == location;
+                            });
+    }
+    if (!found)
         return Status::InvalidArgument("Stage buffer not allocated" LOC_MARK);
-    impl_->unregisterLocalMemory(it->second.chunks);
-    impl_->freeLocalMemory(it->second.chunks);
-    delete[] it->second.bitmap;
-    stage_buffers_.erase(it);
-    return Status::OK();
+    return cleanupRetainedStageBuffersLocked(&location);
 }
 
 Status ProxyManager::pinStageBuffer(const std::string& location,
                                     uint64_t& addr) {
     {
         std::shared_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+        if (!running_.load(std::memory_order_acquire)) {
+            return Status::InternalError(
+                "Proxy manager is shutting down" LOC_MARK);
+        }
         auto it = stage_buffers_.find(location);
         if (it == stage_buffers_.end()) {
             guard.unlock();
             CHECK_STATUS(allocateStageBuffers(location));
             guard.lock();
+            if (!running_.load(std::memory_order_acquire)) {
+                return Status::InternalError(
+                    "Proxy manager is shutting down" LOC_MARK);
+            }
             it = stage_buffers_.find(location);
             if (it == stage_buffers_.end())
                 return Status::InternalError(
@@ -1013,6 +1212,10 @@ Status ProxyManager::pinStageBuffer(const std::string& location,
     if (has_pending_cleanups_.load(std::memory_order_relaxed)) {
         flushPendingCleanups();
         std::shared_lock<std::shared_mutex> guard(stage_buffers_mutex_);
+        if (!running_.load(std::memory_order_acquire)) {
+            return Status::InternalError(
+                "Proxy manager is shutting down" LOC_MARK);
+        }
         auto it = stage_buffers_.find(location);
         if (it != stage_buffers_.end()) {
             auto& buf = it->second;
