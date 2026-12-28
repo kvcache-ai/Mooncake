@@ -984,6 +984,7 @@ class RealClient : public PyClient {
         // failing to read surfaces its error instead of recursing forever.
         bool heal_dangling_disk_replica = true);
 
+    std::string BatchPrefetchStatus(const std::vector<std::string>& keys);
     std::map<std::string, std::vector<Replica::Descriptor>>
     batch_get_replica_desc(const std::vector<std::string> &keys);
     std::vector<CachedQueryResultResponse> batch_get_query_results(

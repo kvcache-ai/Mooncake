@@ -10,6 +10,7 @@
 // no-op.
 #pragma once
 
+#include "prefetch_jobs.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -87,7 +88,11 @@ class SsdPrefetcher {
         job_gate_for_test_ = std::move(gate);
     }
 
+    bool Queued(const std::string& key) const { return jobs_.Active(key); }
+
    private:
+    PrefetchJobs jobs_;
+
     // Submit to the bounded pool; drop the job when the pool is unavailable
     // (shutting down). Never falls back to a detached thread: an unbounded
     // thread-per-probe storm is exactly what the pool exists to prevent.

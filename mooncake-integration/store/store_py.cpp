@@ -3224,6 +3224,7 @@ NB_MODULE(_store, m) {
     py::class_<ExistOptions>(m, "ExistOptions")
         .def(py::init<>())
         .def_rw("prefetch_to_memory", &ExistOptions::prefetch_to_memory)
+        .def_rw("grant_read_lease", &ExistOptions::grant_read_lease)
         .def("__str__", [](const ExistOptions &options) {
             std::ostringstream oss;
             oss << options;
@@ -4684,6 +4685,12 @@ NB_MODULE(_store, m) {
                 return self.store_->get_replica_desc(key);
             },
             py::arg("key"))
+        .def("batch_get_prefetch_status",
+             [](MooncakeStorePyWrapper &self, const std::vector<std::string> &keys) {
+                 auto client = std::dynamic_pointer_cast<RealClient>(self.store_);
+                 py::gil_scoped_release release;
+                 return client ? client->BatchPrefetchStatus(keys) : std::string("BYPASS");
+             }, py::arg("keys"))
         .def(
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper &self,

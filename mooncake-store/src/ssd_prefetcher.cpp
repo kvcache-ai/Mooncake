@@ -222,7 +222,8 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     }
 
     const std::string local_rpc_addr = local_rpc_addr_;
-    SubmitJob([client = std::move(client),
+    auto ticket = jobs_.Track(reserved);
+    SubmitJob([client = std::move(client), ticket,
                file_storage = std::move(file_storage),
                client_requester = std::move(client_requester), throttle,
                local_rpc_addr, keys = std::move(reserved)]() {

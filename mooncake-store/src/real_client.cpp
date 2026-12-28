@@ -3305,7 +3305,11 @@ int RealClient::isExist(const std::string &key, const ExistOptions &options) {
 std::vector<tl::expected<bool, ErrorCode>>
 RealClient::batchIsExistWithOptions_internal(
     const std::vector<std::string> &keys, const ExistOptions &options) {
-    auto results = batchIsExist_internal(keys);
+    GrantLeasePolicy probe{};
+    probe.lease_mode = ProbeLeaseMode::None;
+    auto results = options.grant_read_lease
+                       ? batchIsExist_internal(keys)
+                       : batchProbeKey_internal(keys, probe);
     if (options.prefetch_to_memory && enable_ssd_prefetch_ && prefetcher_) {
         std::vector<std::string> candidates;
         for (size_t i = 0; i < results.size(); ++i) {
@@ -10095,6 +10099,34 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     if (connection.sendFd(seg->fd, &resp, sizeof(resp)) < 0) {
         LOG(ERROR) << "Failed to send hot cache fd to dummy client";
     }
+}
+
+std::string RealClient::BatchPrefetchStatus(const std::vector<std::string>& keys) {
+    if (!client_) return "BYPASS";
+    bool pending = false;
+    bool bypass = false;
+    constexpr size_t batch_size = 200;
+    for (size_t i = 0; i < keys.size(); i += batch_size) {
+        std::vector<std::string> chunk(keys.begin() + i,
+            keys.begin() + std::min(keys.size(), i + batch_size));
+        auto states = client_->PrefetchStatus(chunk);
+        if (states.size() != chunk.size()) return "BYPASS";
+        for (size_t j = 0; j < states.size(); ++j) {
+            if (!states[j]) {
+                bypass = true;
+                continue;
+            }
+            const auto code = states[j].value();
+            if (code == 3) return "STALE";
+            if (code == 0) continue;
+            if (code == 1 || (code == 2 && prefetcher_ && prefetcher_->Queued(chunk[j]))) {
+                pending = true;
+            } else {
+                bypass = true;
+            }
+        }
+    }
+    return bypass ? "BYPASS" : (pending ? "PENDING" : "READY");
 }
 
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(

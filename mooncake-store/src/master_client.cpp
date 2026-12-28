@@ -65,6 +65,11 @@ struct RpcNameTraits<&MasterRpcContract::GetReplicaListForAdmin> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPrefetchStatus> {
+    static constexpr const char* value = "BatchPrefetchStatus";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaListForAdmin> {
     static constexpr const char* value = "BatchGetReplicaListForAdmin";
 };
@@ -869,6 +874,17 @@ MasterClient::GetReplicaListReadOnly(const std::string& object_key,
     auto result = invoke_rpc<&MasterRpcContract::GetReplicaListForAdmin,
                              GetReplicaListResponse>(object_key, tenant_id);
     timer.LogResponseExpected(result);
+    return result;
+}
+
+std::vector<tl::expected<int32_t, ErrorCode>>
+MasterClient::BatchPrefetchStatus(
+    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPrefetchStatus");
+    timer.LogRequest("keys_count=", object_keys.size(), ", tenant_id=", tenant_id);
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPrefetchStatus,
+                                   int32_t>(object_keys.size(), object_keys, tenant_id);
+    timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
 
