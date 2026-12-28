@@ -212,10 +212,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        hugepage_size = parse_size(args.hugepage_size)
+        if hugepage_size <= 0:
+            raise ValueError("--hugepage-size must be positive")
+
         available_bytes = (
             parse_size(args.available_hugetlb)
-            if args.available_hugetlb
-            else read_available_hugetlb(parse_size(args.hugepage_size))
+            if args.available_hugetlb is not None
+            else read_available_hugetlb(hugepage_size)
         )
         summary = evaluate_budget(
             tp_size=args.tp_size,
