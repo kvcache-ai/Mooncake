@@ -239,23 +239,23 @@ class StartupMaster {
 
     tl::expected<std::string, ErrorCode> service_ready() {
         {
-            std::lock_guard<std::mutex> lk(history_mutex);
-            connection_times.push_back(std::chrono::steady_clock::now());
+            std::lock_guard<std::mutex> lk(history_mutex_);
+            connection_times_.push_back(std::chrono::steady_clock::now());
         }
         return service_.service_ready();
     }
 
     tl::expected<ViewVersionId, ErrorCode> register_client(
         const P2PRegisterClientRequest& req) {
-        ++registration_calls;
-        if (before_register) {
-            before_register();
+        ++registration_calls_;
+        if (before_register_) {
+            before_register_();
         }
-        if (reject_registration) {
-            return tl::make_unexpected(registration_error.load());
+        if (reject_registration_) {
+            return tl::make_unexpected(registration_error_.load());
         }
         auto result = service_.register_client(req);
-        if (lose_registration_reply) {
+        if (lose_registration_reply_) {
             return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
         return result;
@@ -263,8 +263,8 @@ class StartupMaster {
 
     tl::expected<ViewVersionId, ErrorCode> unregister_client(
         const UUID& client_id) {
-        ++unregistration_calls;
-        if (reject_unregistration) {
+        ++unregistration_calls_;
+        if (reject_unregistration_) {
             return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
         return service_.unregister_client(client_id);
@@ -273,17 +273,17 @@ class StartupMaster {
     tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest& req) {
         {
-            std::lock_guard<std::mutex> lk(history_mutex);
-            heartbeat_times.push_back(std::chrono::steady_clock::now());
+            std::lock_guard<std::mutex> lk(history_mutex_);
+            heartbeat_times_.push_back(std::chrono::steady_clock::now());
         }
-        ++heartbeat_calls;
-        if (before_heartbeat) {
-            before_heartbeat();
+        ++heartbeat_calls_;
+        if (before_heartbeat_) {
+            before_heartbeat_();
         }
-        last_service_state.store(req.service_state);
-        if (forward_heartbeats) {
+        last_service_state_.store(req.service_state);
+        if (forward_heartbeats_) {
             auto result = service_.heartbeat(req);
-            if (lose_heartbeat_reply) {
+            if (lose_heartbeat_reply_) {
                 return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
             return result;
@@ -292,21 +292,21 @@ class StartupMaster {
     }
 
     // Assigned before the tested operation; production exposes no test hooks.
-    std::function<void()> before_register;
-    std::function<void()> before_heartbeat;
-    std::mutex history_mutex;
-    std::vector<std::chrono::steady_clock::time_point> connection_times;
-    std::vector<std::chrono::steady_clock::time_point> heartbeat_times;
-    std::atomic<int> registration_calls{0};
-    std::atomic<int> unregistration_calls{0};
-    std::atomic<bool> reject_unregistration{false};
-    std::atomic<bool> reject_registration{false};
-    std::atomic<ErrorCode> registration_error{ErrorCode::RPC_FAIL};
-    std::atomic<bool> lose_registration_reply{false};
-    std::atomic<bool> lose_heartbeat_reply{false};
-    std::atomic<bool> forward_heartbeats{false};
-    std::atomic<int> heartbeat_calls{0};
-    std::atomic<P2PClientServiceState> last_service_state{
+    std::function<void()> before_register_;
+    std::function<void()> before_heartbeat_;
+    std::mutex history_mutex_;
+    std::vector<std::chrono::steady_clock::time_point> connection_times_;
+    std::vector<std::chrono::steady_clock::time_point> heartbeat_times_;
+    std::atomic<int> registration_calls_{0};
+    std::atomic<int> unregistration_calls_{0};
+    std::atomic<bool> reject_unregistration_{false};
+    std::atomic<bool> reject_registration_{false};
+    std::atomic<ErrorCode> registration_error_{ErrorCode::RPC_FAIL};
+    std::atomic<bool> lose_registration_reply_{false};
+    std::atomic<bool> lose_heartbeat_reply_{false};
+    std::atomic<bool> forward_heartbeats_{false};
+    std::atomic<int> heartbeat_calls_{0};
+    std::atomic<P2PClientServiceState> last_service_state_{
         P2PClientServiceState::INITIALIZING};
 
    private:
@@ -327,16 +327,16 @@ class FixedMasterView final : public P2PMasterView {
     int get_leader_lease_ttl_seconds() const override { return 0; }
     ErrorCode get_master_view(std::string& address,
                               ViewVersionId& version) override {
-        ++lookups;
-        if (throw_once.exchange(false)) {
+        ++lookups_;
+        if (throw_once_.exchange(false)) {
             throw std::runtime_error("discovery injection");
         }
         address = address_;
         version = 0;
         return ErrorCode::OK;
     }
-    std::atomic<int> lookups{0};
-    std::atomic<bool> throw_once{false};
+    std::atomic<int> lookups_{0};
+    std::atomic<bool> throw_once_{false};
 
    private:
     std::string address_;
@@ -832,8 +832,8 @@ TEST_F(HAIntegrationTest, LocalOnlyRegistrationFailureRequiresManualRetry) {
     for (bool lose_reply : {false, true}) {
         SCOPED_TRACE(lose_reply);
         StartupMaster endpoint(master_.get_wrapped());
-        endpoint.reject_registration = !lose_reply;
-        endpoint.lose_registration_reply = lose_reply;
+        endpoint.reject_registration_ = !lose_reply;
+        endpoint.lose_registration_reply_ = lose_reply;
         ASSERT_TRUE(endpoint.start());
         auto config = lifecycle_config_();
         config.start_local_only = true;
@@ -845,7 +845,7 @@ TEST_F(HAIntegrationTest, LocalOnlyRegistrationFailureRequiresManualRetry) {
         ASSERT_FALSE(client->register_client_().has_value());
         EXPECT_EQ(client->get_health_status(), "LOCAL_ONLY");
         EXPECT_TRUE(client->heartbeat_thread_.joinable());
-        EXPECT_EQ(endpoint.heartbeat_calls.load(), 0);
+        EXPECT_EQ(endpoint.heartbeat_calls_.load(), 0);
         EXPECT_FALSE(client->async_route_notifier_->running_.load());
         auto meta = master_.get_wrapped()
                         .get_master_service()
@@ -854,8 +854,8 @@ TEST_F(HAIntegrationTest, LocalOnlyRegistrationFailureRequiresManualRetry) {
         if (meta) {
             EXPECT_FALSE(meta->is_ready());
         }
-        endpoint.reject_registration = false;
-        endpoint.lose_registration_reply = false;
+        endpoint.reject_registration_ = false;
+        endpoint.lose_registration_reply_ = false;
         ASSERT_TRUE(client->register_client_().has_value());
         EXPECT_EQ(client->get_health_status(), "ONLINE");
         const auto thread_id = client->heartbeat_thread_.get_id();
@@ -972,7 +972,7 @@ TEST_F(HAIntegrationTest, InitialNotifierStartupFailureFailsInit) {
     auto client = std::make_shared<P2PClientService>(
         config.metadata_connstring, config.http_port, false, config.labels);
     ThreadStartFailure failure;
-    endpoint.before_register = [&] { failure.starts_before_failure = 1; };
+    endpoint.before_register_ = [&] { failure.starts_before_failure = 1; };
     {
         ScopedThreadStartFailure injection(failure);
         EXPECT_EQ(client->init(config), ErrorCode::INTERNAL_ERROR);
@@ -1218,18 +1218,18 @@ TEST_F(HAIntegrationTest, RegistrationKeepsItsOriginStateUntilConfirmed) {
         auto client = std::make_shared<P2PClientService>(
             config.metadata_connstring, config.http_port, false, config.labels);
         if (origin != P2PClientServiceState::INITIALIZING) {
-            endpoint.reject_registration =
+            endpoint.reject_registration_ =
                 origin == P2PClientServiceState::DEGRADED;
             ASSERT_EQ(client->init(config), ErrorCode::OK);
             stop_heartbeat_for_manual_events_(client);
-            endpoint.heartbeat_calls = 0;
-            endpoint.reject_registration = false;
+            endpoint.heartbeat_calls_ = 0;
+            endpoint.reject_registration_ = false;
         }
         auto entered = std::make_shared<std::promise<void>>();
         auto release = std::make_shared<std::promise<void>>();
         auto signalled = std::make_shared<std::atomic<bool>>(false);
         auto released = release->get_future().share();
-        endpoint.before_register = [entered, released, signalled] {
+        endpoint.before_register_ = [entered, released, signalled] {
             if (!signalled->exchange(true)) {
                 entered->set_value();
             }
@@ -1249,7 +1249,7 @@ TEST_F(HAIntegrationTest, RegistrationKeepsItsOriginStateUntilConfirmed) {
             FAIL() << "Registration did not reach Master";
         }
         EXPECT_EQ(client->get_service_state_(), origin);
-        EXPECT_EQ(endpoint.heartbeat_calls.load(), 0);
+        EXPECT_EQ(endpoint.heartbeat_calls_.load(), 0);
         release->set_value();
         EXPECT_EQ(operation.get(), ErrorCode::OK);
         EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
@@ -1275,12 +1275,12 @@ TEST_F(HAIntegrationTest, DegradationPreservesMasterRegistration) {
                   ErrorCode::OK);
         EXPECT_EQ(client->get_service_state_(),
                   P2PClientServiceState::DEGRADED);
-        EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+        EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
         EXPECT_EQ(manager.get_client(client->get_client_id()), registered);
     }
     client->stop();
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPED);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
 }
 
 TEST_F(HAIntegrationTest, ManualLeaveAndOnlineStopEachOwnOneUnregister) {
@@ -1293,7 +1293,7 @@ TEST_F(HAIntegrationTest, ManualLeaveAndOnlineStopEachOwnOneUnregister) {
         ASSERT_TRUE(created.has_value());
         auto client = *created;
         stop_heartbeat_for_manual_events_(client);
-        endpoint.reject_unregistration = true;
+        endpoint.reject_unregistration_ = true;
         if (!stop_directly) {
             EXPECT_FALSE(client->unregister_client().has_value());
             EXPECT_EQ(client->get_service_state_(),
@@ -1305,7 +1305,7 @@ TEST_F(HAIntegrationTest, ManualLeaveAndOnlineStopEachOwnOneUnregister) {
         EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPED);
         EXPECT_FALSE(client->heartbeat_thread_.joinable());
         EXPECT_FALSE(client->client_rpc_service_->is_ready());
-        EXPECT_EQ(endpoint.unregistration_calls.load(), 1);
+        EXPECT_EQ(endpoint.unregistration_calls_.load(), 1);
     }
 }
 
@@ -1328,7 +1328,7 @@ TEST_F(HAIntegrationTest, MissingRegistrationSuspendsMetadataUntilConfirmed) {
     std::promise<void> entered;
     std::promise<void> release;
     auto released = release.get_future().share();
-    endpoint.before_register = [&] {
+    endpoint.before_register_ = [&] {
         entered.set_value();
         released.wait();
     };
@@ -1367,15 +1367,15 @@ TEST_F(HAIntegrationTest, RegistrationRetriesDoNotUnregister) {
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     stop_heartbeat_for_manual_events_(client);
-    endpoint.reject_registration = true;
+    endpoint.reject_registration_ = true;
     EXPECT_NE(handle_event_(client, ClientEvent::REGISTRATION_REQUIRED),
               ErrorCode::OK);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::DEGRADED);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
     EXPECT_NE(handle_event_(client, ClientEvent::HEARTBEAT_HEALTHY),
               ErrorCode::OK);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
-    endpoint.reject_registration = false;
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
+    endpoint.reject_registration_ = false;
     ASSERT_EQ(handle_event_(client, ClientEvent::HEARTBEAT_HEALTHY),
               ErrorCode::OK);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
@@ -1426,7 +1426,7 @@ TEST_F(HAIntegrationTest, StoppingRejectsLateEventsBeforeResourcesAreReleased) {
 TEST_F(HAIntegrationTest, HealthyHeartbeatAdvancesViewWithoutReregistering) {
     StartupMaster endpoint(master_.get_wrapped());
     ASSERT_TRUE(endpoint.start());
-    endpoint.forward_heartbeats = true;
+    endpoint.forward_heartbeats_ = true;
     auto config = lifecycle_config_();
     config.master_server_entry = endpoint.address();
     auto created = P2PClientService::create(config);
@@ -1458,7 +1458,7 @@ TEST_F(HAIntegrationTest, HealthyHeartbeatAdvancesViewWithoutReregistering) {
     auto current = client->register_client_();
     ASSERT_TRUE(current.has_value());
     EXPECT_EQ(*current, second);
-    EXPECT_EQ(endpoint.registration_calls.load(), 1);
+    EXPECT_EQ(endpoint.registration_calls_.load(), 1);
     EXPECT_EQ(client->recovery_worker_->get_status(),
               MetadataRecoveryWorker::Status::IDLE);
 }
@@ -1554,7 +1554,7 @@ TEST_F(HAIntegrationTest, DiscoveryAdapterConvertsProviderExceptions) {
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     auto discovery = std::make_unique<FixedMasterView>(master_address_);
-    discovery->throw_once = true;
+    discovery->throw_once_ = true;
     MutexLocker lk(&client->lifecycle_mutex_);
     client->master_view_ = std::move(discovery);
     client->master_view_entry_ = config.master_server_entry;
@@ -1578,7 +1578,7 @@ TEST_F(HAIntegrationTest, HeartbeatRecoversAfterDiscoveryAdapterFailure) {
     stop_heartbeat_for_manual_events_(client);
     auto discovery = std::make_unique<FixedMasterView>(master_address_);
     auto* observed = discovery.get();
-    observed->throw_once = true;
+    observed->throw_once_ = true;
     client->master_view_ = std::move(discovery);
     client->master_view_entry_ = config.master_server_entry;
     {
@@ -1593,7 +1593,7 @@ TEST_F(HAIntegrationTest, HeartbeatRecoversAfterDiscoveryAdapterFailure) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     stop_heartbeat_for_manual_events_(client);
-    EXPECT_GE(observed->lookups.load(), 2);
+    EXPECT_GE(observed->lookups_.load(), 2);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
     ASSERT_NE(client->get_metrics(), nullptr);
     EXPECT_GT(client->get_metrics()->heartbeat_send_failures.value(), 0);
@@ -1609,14 +1609,14 @@ TEST_F(HAIntegrationTest,
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     stop_heartbeat_for_manual_events_(client);
-    endpoint.heartbeat_calls = 0;
+    endpoint.heartbeat_calls_ = 0;
     ASSERT_NE(client->get_metrics(), nullptr);
     auto& failures = client->get_metrics()->heartbeat_send_failures;
     const auto before = failures.value();
     {
-        std::lock_guard<std::mutex> lk(endpoint.history_mutex);
-        endpoint.connection_times.clear();
-        endpoint.heartbeat_times.clear();
+        std::lock_guard<std::mutex> lk(endpoint.history_mutex_);
+        endpoint.connection_times_.clear();
+        endpoint.heartbeat_times_.clear();
     }
     {
         MutexLocker lk(&client->lifecycle_mutex_);
@@ -1624,18 +1624,18 @@ TEST_F(HAIntegrationTest,
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (endpoint.heartbeat_calls.load() < 12 &&
+    while (endpoint.heartbeat_calls_.load() < 12 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     stop_heartbeat_for_manual_events_(client);
-    std::lock_guard<std::mutex> lk(endpoint.history_mutex);
-    ASSERT_GE(endpoint.heartbeat_times.size(), 12);
-    ASSERT_EQ(endpoint.connection_times.size(), 1);
-    EXPECT_EQ(failures.value(), before + endpoint.heartbeat_calls.load());
-    EXPECT_LT(endpoint.heartbeat_times[10] - endpoint.connection_times[0],
+    std::lock_guard<std::mutex> lk(endpoint.history_mutex_);
+    ASSERT_GE(endpoint.heartbeat_times_.size(), 12);
+    ASSERT_EQ(endpoint.connection_times_.size(), 1);
+    EXPECT_EQ(failures.value(), before + endpoint.heartbeat_calls_.load());
+    EXPECT_LT(endpoint.heartbeat_times_[10] - endpoint.connection_times_[0],
               std::chrono::milliseconds(500));
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::DEGRADED);
 }
 
@@ -1649,31 +1649,31 @@ TEST_F(HAIntegrationTest, LocalOnlyWaitResetsHeartbeatFailureStreak) {
     auto client = *created;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (endpoint.heartbeat_calls.load() < 8 &&
+    while (endpoint.heartbeat_calls_.load() < 8 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    ASSERT_GE(endpoint.heartbeat_calls.load(), 8);
+    ASSERT_GE(endpoint.heartbeat_calls_.load(), 8);
     ASSERT_TRUE(client->unregister_client().has_value());
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    const auto failures_before_rejoin = endpoint.heartbeat_calls.load();
+    const auto failures_before_rejoin = endpoint.heartbeat_calls_.load();
     ASSERT_TRUE(client->register_client_().has_value());
     size_t connections;
     {
-        std::lock_guard<std::mutex> lk(endpoint.history_mutex);
-        connections = endpoint.connection_times.size();
+        std::lock_guard<std::mutex> lk(endpoint.history_mutex_);
+        connections = endpoint.connection_times_.size();
     }
     const auto rejoin_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (endpoint.heartbeat_calls.load() < failures_before_rejoin + 3 &&
+    while (endpoint.heartbeat_calls_.load() < failures_before_rejoin + 3 &&
            std::chrono::steady_clock::now() < rejoin_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     stop_heartbeat_for_manual_events_(client);
-    EXPECT_GE(endpoint.heartbeat_calls.load(), failures_before_rejoin + 3);
+    EXPECT_GE(endpoint.heartbeat_calls_.load(), failures_before_rejoin + 3);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
-    std::lock_guard<std::mutex> lk(endpoint.history_mutex);
-    EXPECT_EQ(endpoint.connection_times.size(), connections);
+    std::lock_guard<std::mutex> lk(endpoint.history_mutex_);
+    EXPECT_EQ(endpoint.connection_times_.size(), connections);
 }
 
 TEST_F(HAIntegrationTest, HeartbeatTimeoutCountsOneSendFailure) {
@@ -1681,9 +1681,9 @@ TEST_F(HAIntegrationTest, HeartbeatTimeoutCountsOneSendFailure) {
     std::promise<void> release;
     auto released = release.get_future().share();
     StartupMaster endpoint(master_.get_wrapped());
-    endpoint.forward_heartbeats = true;
-    endpoint.before_heartbeat = [&] {
-        if (endpoint.heartbeat_calls.load() == 1) {
+    endpoint.forward_heartbeats_ = true;
+    endpoint.before_heartbeat_ = [&] {
+        if (endpoint.heartbeat_calls_.load() == 1) {
             entered.set_value();
             released.wait_for(std::chrono::seconds(10));
         }
@@ -1722,8 +1722,8 @@ TEST_F(HAIntegrationTest, HeartbeatResponseCompletesBeforeUnregister) {
     std::promise<void> release;
     auto released = release.get_future().share();
     std::atomic<bool> signalled{false};
-    endpoint.forward_heartbeats = true;
-    endpoint.before_heartbeat = [&] {
+    endpoint.forward_heartbeats_ = true;
+    endpoint.before_heartbeat_ = [&] {
         if (!signalled.exchange(true)) {
             entered.set_value();
         }
@@ -1910,14 +1910,14 @@ TEST_F(HAIntegrationTest, ServiceStateSurvivesHeartbeatFailureAndReplyLoss) {
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
     EXPECT_FALSE(meta->is_ready());
 
-    endpoint.forward_heartbeats = true;
-    endpoint.lose_heartbeat_reply = true;
+    endpoint.forward_heartbeats_ = true;
+    endpoint.lose_heartbeat_reply_ = true;
     auto lost = client->get_master_client().heartbeat(
         client->build_heartbeat_request_());
     EXPECT_FALSE(lost.has_value());
     EXPECT_TRUE(meta->is_ready());
     EXPECT_TRUE(client->async_route_notifier_->running_.load());
-    endpoint.lose_heartbeat_reply = false;
+    endpoint.lose_heartbeat_reply_ = false;
     EXPECT_TRUE(client->get_master_client()
                     .heartbeat(client->build_heartbeat_request_())
                     .has_value());
@@ -1949,8 +1949,8 @@ TEST_F(HAIntegrationTest, DiscoveryFailureStartsDegradedWithoutRpcPool) {
 
 TEST_F(HAIntegrationTest, MasterInternalErrorStillAllowsDegradedStartup) {
     StartupMaster endpoint(master_.get_wrapped());
-    endpoint.reject_registration = true;
-    endpoint.registration_error = ErrorCode::INTERNAL_ERROR;
+    endpoint.reject_registration_ = true;
+    endpoint.registration_error_ = ErrorCode::INTERNAL_ERROR;
     ASSERT_TRUE(endpoint.start());
     auto config = lifecycle_config_();
     config.master_server_entry = endpoint.address();
@@ -1969,8 +1969,8 @@ TEST_F(HAIntegrationTest, InitialRegistrationFailureRetriesFromHeartbeat) {
     for (bool lost_reply : {false, true}) {
         SCOPED_TRACE(lost_reply);
         StartupMaster endpoint(master_.get_wrapped());
-        endpoint.reject_registration = !lost_reply;
-        endpoint.lose_registration_reply = lost_reply;
+        endpoint.reject_registration_ = !lost_reply;
+        endpoint.lose_registration_reply_ = lost_reply;
         ASSERT_TRUE(endpoint.start());
         auto config = lifecycle_config_();
         config.master_server_entry = endpoint.address();
@@ -1987,8 +1987,8 @@ TEST_F(HAIntegrationTest, InitialRegistrationFailureRetriesFromHeartbeat) {
         EXPECT_FALSE(client->async_route_notifier_->running_.load());
         EXPECT_FALSE(client->recovery_worker_->recovery_thread_.joinable());
 
-        endpoint.reject_registration = false;
-        endpoint.lose_registration_reply = false;
+        endpoint.reject_registration_ = false;
+        endpoint.lose_registration_reply_ = false;
         handle_healthy_master_(client);
         EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
         // The heartbeat worker must not start a second heartbeat thread.
@@ -2014,14 +2014,14 @@ TEST_F(HAIntegrationTest, LostReregistrationReplyKeepsServiceDegraded) {
     stop_heartbeat_for_manual_events_(client);
     auto& master = master_.get_wrapped().get_master_service();
     ASSERT_TRUE(master.unregister_client(client->get_client_id()).has_value());
-    endpoint.lose_registration_reply = true;
+    endpoint.lose_registration_reply_ = true;
     handle_one_heartbeat_(client);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::DEGRADED);
     auto meta = master.get_client_manager().get_client(client->get_client_id());
     ASSERT_NE(meta, nullptr);
     EXPECT_FALSE(meta->is_ready());
     EXPECT_FALSE(client->async_route_notifier_->running_.load());
-    endpoint.lose_registration_reply = false;
+    endpoint.lose_registration_reply_ = false;
     handle_healthy_master_(client);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
     EXPECT_TRUE(meta->is_ready());
@@ -2029,7 +2029,7 @@ TEST_F(HAIntegrationTest, LostReregistrationReplyKeepsServiceDegraded) {
 
 TEST_F(HAIntegrationTest, LocalOnlyParksHeartbeatAndRejoinUsesSameThread) {
     StartupMaster endpoint(master_.get_wrapped());
-    endpoint.forward_heartbeats = true;
+    endpoint.forward_heartbeats_ = true;
     ASSERT_TRUE(endpoint.start());
     auto config = lifecycle_config_();
     config.master_server_entry = endpoint.address();
@@ -2040,11 +2040,11 @@ TEST_F(HAIntegrationTest, LocalOnlyParksHeartbeatAndRejoinUsesSameThread) {
     ASSERT_NE(heartbeat_id, std::thread::id{});
     ASSERT_TRUE(client->unregister_client().has_value());
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::LOCAL_ONLY);
-    const auto heartbeats = endpoint.heartbeat_calls.load();
-    const auto registrations = endpoint.registration_calls.load();
+    const auto heartbeats = endpoint.heartbeat_calls_.load();
+    const auto registrations = endpoint.registration_calls_.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-    EXPECT_EQ(endpoint.heartbeat_calls.load(), heartbeats);
-    EXPECT_EQ(endpoint.registration_calls.load(), registrations);
+    EXPECT_EQ(endpoint.heartbeat_calls_.load(), heartbeats);
+    EXPECT_EQ(endpoint.registration_calls_.load(), registrations);
     EXPECT_EQ(client->heartbeat_thread_.get_id(), heartbeat_id);
     EXPECT_EQ(master_.get_wrapped()
                   .get_master_service()
@@ -2056,11 +2056,11 @@ TEST_F(HAIntegrationTest, LocalOnlyParksHeartbeatAndRejoinUsesSameThread) {
     EXPECT_EQ(client->heartbeat_thread_.get_id(), heartbeat_id);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (endpoint.heartbeat_calls.load() == heartbeats &&
+    while (endpoint.heartbeat_calls_.load() == heartbeats &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    EXPECT_GT(endpoint.heartbeat_calls.load(), heartbeats);
+    EXPECT_GT(endpoint.heartbeat_calls_.load(), heartbeats);
     ASSERT_TRUE(client->register_client_().has_value());
     EXPECT_EQ(client->heartbeat_thread_.get_id(), heartbeat_id);
     client->stop();
@@ -2140,7 +2140,7 @@ TEST_F(HAIntegrationTest, PeerAdmissionDoesNotDependOnServiceMode) {
 
 TEST_F(HAIntegrationTest, StopEventReportsFailureAfterCompletingCleanup) {
     StartupMaster endpoint(master_.get_wrapped());
-    endpoint.reject_unregistration = true;
+    endpoint.reject_unregistration_ = true;
     ASSERT_TRUE(endpoint.start());
     auto config = lifecycle_config_();
     config.master_server_entry = endpoint.address();
@@ -2155,7 +2155,7 @@ TEST_F(HAIntegrationTest, StopEventReportsFailureAfterCompletingCleanup) {
     EXPECT_FALSE(client->local_inflight_tracker_.is_running());
     EXPECT_EQ(handle_event_(client, ClientEvent::STOP_REQUESTED),
               ErrorCode::OK);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 1);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 1);
 }
 
 TEST_F(HAIntegrationTest, ConcurrentStopWaitsForOneShutdown) {
@@ -2184,7 +2184,7 @@ TEST_F(HAIntegrationTest, ConcurrentStopWaitsForOneShutdown) {
     request.reset();
     first.get();
     second.get();
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 1);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 1);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::STOPPED);
     EXPECT_FALSE(client->heartbeat_thread_.joinable());
 }
@@ -2211,19 +2211,19 @@ TEST_F(HAIntegrationTest, ClientEventsAreExplicitAndIdempotentAcrossStates) {
         EXPECT_EQ(client->get_service_state_(),
                   P2PClientServiceState::LOCAL_ONLY);
     }
-    EXPECT_EQ(endpoint.registration_calls.load(), 0);
+    EXPECT_EQ(endpoint.registration_calls_.load(), 0);
     ASSERT_EQ(handle_event_(client, ClientEvent::REGISTER_REQUESTED),
               ErrorCode::OK);
-    const auto registrations = endpoint.registration_calls.load();
+    const auto registrations = endpoint.registration_calls_.load();
     EXPECT_EQ(handle_event_(client, ClientEvent::REGISTER_REQUESTED),
               ErrorCode::OK);
     EXPECT_EQ(handle_event_(client, ClientEvent::HEARTBEAT_HEALTHY),
               ErrorCode::OK);
-    EXPECT_EQ(endpoint.registration_calls.load(), registrations);
+    EXPECT_EQ(endpoint.registration_calls_.load(), registrations);
     EXPECT_EQ(handle_event_(client, ClientEvent::MASTER_UNREACHABLE),
               ErrorCode::OK);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::DEGRADED);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
     EXPECT_EQ(handle_event_(client, ClientEvent::HEARTBEAT_HEALTHY),
               ErrorCode::OK);
     EXPECT_EQ(client->get_service_state_(), P2PClientServiceState::ONLINE);
@@ -2236,7 +2236,7 @@ TEST_F(HAIntegrationTest, ClientEventsAreExplicitAndIdempotentAcrossStates) {
               ErrorCode::OK);
     EXPECT_EQ(handle_event_(client, ClientEvent::STOP_REQUESTED),
               ErrorCode::OK);
-    EXPECT_EQ(endpoint.unregistration_calls.load(), 1);
+    EXPECT_EQ(endpoint.unregistration_calls_.load(), 1);
 }
 
 TEST_F(HAIntegrationTest, StopWaitsForCallsBeforeSequentialDestroy) {
@@ -2735,7 +2735,7 @@ TEST_F(HAIntegrationTest, HeartbeatRepairsMissingTierSegment) {
     ASSERT_TRUE(created.has_value());
     auto client = *created;
     stop_heartbeat_for_manual_events_(client);
-    endpoint.forward_heartbeats = true;
+    endpoint.forward_heartbeats_ = true;
 
     auto& service = master_.get_wrapped().get_master_service();
     auto& manager = service.get_client_manager();
@@ -2749,7 +2749,7 @@ TEST_F(HAIntegrationTest, HeartbeatRepairsMissingTierSegment) {
 
     // Failed repairs must stay degraded and leave the client registered.
     for (bool reject : {true, false}) {
-        endpoint.reject_registration = reject;
+        endpoint.reject_registration_ = reject;
         auto response = client->get_master_client().heartbeat(
             client->build_heartbeat_request_());
         ASSERT_TRUE(response.has_value());
@@ -2762,7 +2762,7 @@ TEST_F(HAIntegrationTest, HeartbeatRepairsMissingTierSegment) {
                   reject ? P2PClientServiceState::DEGRADED
                          : P2PClientServiceState::ONLINE);
         EXPECT_EQ(manager.get_client(client->get_client_id()), original_client);
-        EXPECT_EQ(endpoint.unregistration_calls.load(), 0);
+        EXPECT_EQ(endpoint.unregistration_calls_.load(), 0);
     }
     wait_for_recovery_(client);
 

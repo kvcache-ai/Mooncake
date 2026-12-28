@@ -150,13 +150,13 @@ constexpr uint16_t PortOf(int port) { return static_cast<uint16_t>(port); }
 
 class SlowHeartbeatMaster {
    public:
-    uint16_t heartbeat_port = 0;
+    uint16_t heartbeat_port_ = 0;
 
     tl::expected<std::string, ErrorCode> service_ready() {
         return GetMooncakeStoreVersion();
     }
     tl::expected<uint32_t, ErrorCode> heartbeat_service_ready() {
-        return heartbeat_port;
+        return heartbeat_port_;
     }
     tl::expected<P2PHeartbeatResponse, ErrorCode> heartbeat(
         const P2PHeartbeatRequest&) {
@@ -191,7 +191,7 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
         heartbeat_server.register_handler<&SlowHeartbeatMaster::service_ready>(
             &handler, coro_rpc::func_id<&P2PMasterRpcService::service_ready>());
         ASSERT_FALSE(heartbeat_server.async_start().hasResult());
-        handler.heartbeat_port = heartbeat_server.port();
+        handler.heartbeat_port_ = heartbeat_server.port();
     }
     ASSERT_FALSE(main_server.async_start().hasResult());
 
@@ -204,7 +204,7 @@ TEST_P(HeartbeatTimeoutTest, TimeoutIsPerClientAndDoesNotAffectBusinessRpc) {
     ASSERT_EQ(short_timeout.set_heartbeat_rpc_timeout_ms(100), ErrorCode::OK);
     ASSERT_EQ(long_timeout.set_heartbeat_rpc_timeout_ms(5000), ErrorCode::OK);
     for (auto* client : {&short_timeout, &long_timeout}) {
-        client->set_heartbeat_rpc_port(handler.heartbeat_port);
+        client->set_heartbeat_rpc_port(handler.heartbeat_port_);
         ASSERT_EQ(
             client->connect("127.0.0.1:" + std::to_string(main_server.port())),
             ErrorCode::OK);

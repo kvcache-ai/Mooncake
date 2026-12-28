@@ -19,7 +19,7 @@ namespace mooncake::offset_allocator {
 
 // 240 bins, according to https://github.com/sebbbi/OffsetAllocator
 constexpr uint32 NUM_BINS = 240;
-const uint32 bin_sizes[] = {
+const uint32 BIN_SIZES[] = {
     0,          1,          2,          3,          4,          5,
     6,          7,          8,          9,          10,         11,
     12,         13,         14,         15,         16,         18,
@@ -659,7 +659,7 @@ TEST_F(OffsetAllocatorTest, HintMaintenanceActivatesOnlyAfterFailure) {
 
 TEST_F(OffsetAllocatorTest,
        HintMaintenanceUsesScaledAllocatorCapacityWhenFullyFreed) {
-    const uint64_t internal_capacity = bin_sizes[NUM_BINS - 1];
+    const uint64_t internal_capacity = BIN_SIZES[NUM_BINS - 1];
     const uint64_t allocator_size = 2 * internal_capacity + 1;
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator =
@@ -711,12 +711,12 @@ TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
 TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorAcrossBinBoundaries) {
     constexpr uint32 MAX_ALLOCS = 8;
     for (uint32 i = 16; i + 1 < NUM_BINS; ++i) {
-        const uint64_t capacity = static_cast<uint64_t>(bin_sizes[i + 1]) - 1;
-        const uint64_t request_size = static_cast<uint64_t>(bin_sizes[i]) + 1;
+        const uint64_t capacity = static_cast<uint64_t>(BIN_SIZES[i + 1]) - 1;
+        const uint64_t request_size = static_cast<uint64_t>(BIN_SIZES[i]) + 1;
         auto allocator =
             OffsetAllocator::create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
 
-        ASSERT_EQ(allocator->get_largest_free_region(), bin_sizes[i])
+        ASSERT_EQ(allocator->get_largest_free_region(), BIN_SIZES[i])
             << "bin index=" << i;
         ASSERT_FALSE(can_allocate_without_fast_fail_(allocator, request_size))
             << "bin index=" << i;
@@ -729,7 +729,7 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
     constexpr uint32 MAX_ALLOCS = 8;
     constexpr uint32 PREVIOUS_BIN_INDEX = NUM_BINS - 2;
     const uint64_t INTERNAL_CAPACITY =
-        static_cast<uint64_t>(bin_sizes[NUM_BINS - 1]) - 1;
+        static_cast<uint64_t>(BIN_SIZES[NUM_BINS - 1]) - 1;
 
     for (uint64_t multiplier_bits = 1; multiplier_bits <= 4;
          ++multiplier_bits) {
@@ -737,7 +737,7 @@ TEST_F(OffsetAllocatorTest, FastFailMatchesAllocatorWithMultipliers) {
         auto allocator =
             OffsetAllocator::create(0, capacity, MAX_ALLOCS, MAX_ALLOCS);
         const uint64_t largest_free_region =
-            static_cast<uint64_t>(bin_sizes[PREVIOUS_BIN_INDEX])
+            static_cast<uint64_t>(BIN_SIZES[PREVIOUS_BIN_INDEX])
             << multiplier_bits;
         const uint64_t request_size = largest_free_region + 1;
 
@@ -972,7 +972,7 @@ TEST_F(OffsetAllocatorTest, ContinuousRandomAllocationDeallocation) {
 // Full size allocation is only possible when the buffer size is exactly the
 // same as one of the bin sizes.
 TEST_F(OffsetAllocatorTest, FullSizeAllocation) {
-    for (uint32 size : bin_sizes) {
+    for (uint32 size : BIN_SIZES) {
         if (size == 0) continue;  // Skip 0 size
         constexpr uint32 MAX_ALLOCS = 1000;
         auto allocator = AllocatorWrapper::create(0, size, MAX_ALLOCS);
@@ -984,7 +984,7 @@ TEST_F(OffsetAllocatorTest, FullSizeAllocation) {
 
 TEST_F(OffsetAllocatorTest, RepeatedLargeSizeAllocation) {
     for (size_t i = 0; i < NUM_BINS; ++i) {
-        uint32_t bin_size = bin_sizes[i];
+        uint32_t bin_size = BIN_SIZES[i];
         if (bin_size < 1024) continue;  // Skip small sizes
         constexpr uint32_t MAX_ALLOCS = 1000;
         auto allocator = AllocatorWrapper::create(0, bin_size + 10, MAX_ALLOCS);
@@ -1016,7 +1016,7 @@ TEST_F(OffsetAllocatorTest, MaxNumAllocations) {
 }
 
 TEST_F(OffsetAllocatorTest, FullAllocationAfterRandomAllocationAndFree) {
-    const uint32 ALLOCATOR_SIZE = bin_sizes[NUM_BINS - 1];
+    const uint32 ALLOCATOR_SIZE = BIN_SIZES[NUM_BINS - 1];
     constexpr uint32 MAX_ALLOCS = 1000;
     auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 
@@ -1057,7 +1057,7 @@ TEST_F(OffsetAllocatorTest, AllocationSameSizeAfterFree) {
 
 // The original implementation will fail this test.
 TEST_F(OffsetAllocatorTest, RandomRepeatAllocationSameSizeAfterFree) {
-    const uint32 ALLOCATOR_SIZE = bin_sizes[NUM_BINS - 1];
+    const uint32 ALLOCATOR_SIZE = BIN_SIZES[NUM_BINS - 1];
     constexpr uint32 MAX_ALLOCS = 10000;
     auto allocator = AllocatorWrapper::create(0, ALLOCATOR_SIZE, MAX_ALLOCS);
 

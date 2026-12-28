@@ -44,112 +44,112 @@ ErrorCode P2PMasterClient::set_heartbeat_rpc_timeout_ms(int32_t timeout_ms) {
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::exist_key> {
-    static constexpr const char* value = "ExistKey";
+    static constexpr const char* VALUE = "ExistKey";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_exist_key> {
-    static constexpr const char* value = "BatchExistKey";
+    static constexpr const char* VALUE = "BatchExistKey";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_query_ip> {
-    static constexpr const char* value = "BatchQueryIp";
+    static constexpr const char* VALUE = "BatchQueryIp";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::get_read_route_by_regex> {
-    static constexpr const char* value = "GetReadRouteByRegex";
+    static constexpr const char* VALUE = "GetReadRouteByRegex";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::get_key_clients> {
-    static constexpr const char* value = "GetKeyClients";
+    static constexpr const char* VALUE = "GetKeyClients";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::list_clients> {
-    static constexpr const char* value = "ListClients";
+    static constexpr const char* VALUE = "ListClients";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::get_read_route> {
-    static constexpr const char* value = "GetReadRoute";
+    static constexpr const char* VALUE = "GetReadRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_get_read_route> {
-    static constexpr const char* value = "BatchGetReadRoute";
+    static constexpr const char* VALUE = "BatchGetReadRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::mount_segment> {
-    static constexpr const char* value = "MountSegment";
+    static constexpr const char* VALUE = "MountSegment";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::unmount_segment> {
-    static constexpr const char* value = "UnmountSegment";
+    static constexpr const char* VALUE = "UnmountSegment";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::heartbeat> {
-    static constexpr const char* value = "Heartbeat";
+    static constexpr const char* VALUE = "Heartbeat";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::register_client> {
-    static constexpr const char* value = "RegisterClient";
+    static constexpr const char* VALUE = "RegisterClient";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::unregister_client> {
-    static constexpr const char* value = "UnregisterClient";
+    static constexpr const char* VALUE = "UnregisterClient";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::query_client_status> {
-    static constexpr const char* value = "QueryClientStatus";
+    static constexpr const char* VALUE = "QueryClientStatus";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::service_ready> {
-    static constexpr const char* value = "ServiceReady";
+    static constexpr const char* VALUE = "ServiceReady";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::heartbeat_service_ready> {
-    static constexpr const char* value = "HeartbeatServiceReady";
+    static constexpr const char* VALUE = "HeartbeatServiceReady";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::get_write_route> {
-    static constexpr const char* value = "GetWriteRoute";
+    static constexpr const char* VALUE = "GetWriteRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_get_write_route> {
-    static constexpr const char* value = "BatchGetWriteRoute";
+    static constexpr const char* VALUE = "BatchGetWriteRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::publish_route> {
-    static constexpr const char* value = "PublishRoute";
+    static constexpr const char* VALUE = "PublishRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::withdraw_route> {
-    static constexpr const char* value = "WithdrawRoute";
+    static constexpr const char* VALUE = "WithdrawRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_withdraw_route> {
-    static constexpr const char* value = "BatchWithdrawRoute";
+    static constexpr const char* VALUE = "BatchWithdrawRoute";
 };
 
 template <>
 struct RpcNameTraits<&P2PMasterRpcService::batch_sync_routes> {
-    static constexpr const char* value = "BatchSyncRoutes";
+    static constexpr const char* VALUE = "BatchSyncRoutes";
 };
 
 ErrorCode P2PMasterClient::connect(const std::string& master_addr) {

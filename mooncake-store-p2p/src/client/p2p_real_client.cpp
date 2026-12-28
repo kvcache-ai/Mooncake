@@ -267,11 +267,11 @@ RealClient::get_service_() const {
     return tl::unexpected(error);
 }
 
-int RealClient::init_all(const std::string& protocol_,
+int RealClient::init_all(const std::string& protocol,
                          const std::string& device_name,
                          size_t mount_segment_size) {
     return ToPyRet(
-        init_all_internal_(protocol_, device_name, mount_segment_size));
+        init_all_internal_(protocol, device_name, mount_segment_size));
 }
 
 tl::expected<void, ErrorCode> RealClient::init_all_internal_(

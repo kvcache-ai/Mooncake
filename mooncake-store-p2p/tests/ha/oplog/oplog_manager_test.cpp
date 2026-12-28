@@ -170,8 +170,8 @@ TEST_F(OpLogManagerTest, InitialSequenceRejectsExhaustionWithoutMutation) {
 TEST_F(OpLogManagerTest, InitialLatestReadDoesNotBlockStopWriting) {
     class BlockingLatestStore : public MockOpLogStore {
        public:
-        std::promise<void> entered;
-        std::promise<void> release;
+        std::promise<void> entered_;
+        std::promise<void> release_;
         ErrorCode get_local_committed_sequence_id(
             uint64_t& sequence_id) override {
             sequence_id = 200;
@@ -179,14 +179,14 @@ TEST_F(OpLogManagerTest, InitialLatestReadDoesNotBlockStopWriting) {
         }
         ErrorCode get_latest_sequence_id(uint64_t& sequence_id) override {
             sequence_id = 200;
-            entered.set_value();
-            release.get_future().wait();
+            entered_.set_value();
+            release_.get_future().wait();
             return ErrorCode::OK;
         }
     };
 
     auto store = std::make_shared<BlockingLatestStore>();
-    auto entered = store->entered.get_future();
+    auto entered = store->entered_.get_future();
     oplog_manager_().set_op_log_store(store);
     auto initialize = std::async(std::launch::async, [&] {
         return oplog_manager_().set_initial_sequence_id(100);
@@ -198,7 +198,7 @@ TEST_F(OpLogManagerTest, InitialLatestReadDoesNotBlockStopWriting) {
                            [&] { oplog_manager_().request_stop_writing(); });
     EXPECT_EQ(stop.wait_for(std::chrono::milliseconds(200)),
               std::future_status::ready);
-    store->release.set_value();
+    store->release_.set_value();
     stop.get();
     EXPECT_EQ(initialize.get(), ErrorCode::OK);
 }

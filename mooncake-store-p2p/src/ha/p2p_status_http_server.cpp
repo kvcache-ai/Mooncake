@@ -22,13 +22,13 @@ void RegisterStatusHttpHandlers(coro_http::coro_http_server& server) {
                 status_type::ok, HAStatusManager::instance().serialize_json());
         });
 
-    server.set_http_handler<GET>("/ha/doctor", [](coro_http_request& req,
-                                                  coro_http_response& resp) {
-        resp.add_header("Content-Type", "application/json; charset=utf-8");
-        resp.set_status_and_content(
-            status_type::ok,
-            HAStatusManager::instance().serialize_doctor_json());
-    });
+    server.set_http_handler<GET>(
+        "/ha/doctor", [](coro_http_request& req, coro_http_response& resp) {
+            resp.add_header("Content-Type", "application/json; charset=utf-8");
+            resp.set_status_and_content(
+                status_type::ok,
+                HAStatusManager::instance().serialize_doctor_json());
+        });
 
     server.set_http_handler<GET>("/metrics", [](coro_http_request& req,
                                                 coro_http_response& resp) {

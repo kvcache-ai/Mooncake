@@ -102,6 +102,41 @@ class P2PNamingTest(unittest.TestCase):
         """
         self.assertEqual(self.names(source), ["badValue", "secondKey"])
 
+    def test_check_types_at_definition_and_keep_declarators(self):
+        source = """
+        struct external_context;
+        void Read(struct external_context* ctx, const struct stat& badParam) {
+            struct stat info{};
+            struct stat badLocal{};
+        }
+        """
+        self.assertEqual(self.names(source), ["badParam", "badLocal"])
+        self.assertEqual(
+            self.names("struct bad_type {};", "struct bad_type;"), ["bad_type"]
+        )
+
+    def test_member_pointer_checks_the_field_not_the_owner(self):
+        source = """
+        struct Option {
+            bool Config::* field;
+            bool api::Config::* badField;
+            unsigned badBits : 2;
+        };
+        class Reader {
+            bool Config::* field_;
+            bool Config::* missing_suffix;
+        };
+        """
+        self.assertEqual(self.names(source), ["badField", "badBits", "missing_suffix"])
+
+    def test_macro_calls_and_direct_initialization(self):
+        source = """
+        USE_ENGINE_FLAGS;
+        DEFINE_string(address, "localhost", "Server address");
+        Config DEFINE_option(address, "localhost", "Server address");
+        """
+        self.assertEqual(self.names(source), ["DEFINE_option"])
+
     def test_types_functions_and_constants(self):
         source = """
         #define lower_macro(x) (x)

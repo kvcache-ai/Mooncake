@@ -165,12 +165,12 @@ class P2PMasterClient final {
         std::shared_ptr<coro_io::client_pool<coro_rpc::coro_rpc_client>> pool,
         coro_rpc::request_config_t config, Args&&... args) {
         if (metrics_) {
-            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::VALUE});
         }
 
         if (!pool) {
             LOG(ERROR) << "P2P master RPC pool is not initialized: "
-                       << RpcNameTraits<ServiceMethod>::value
+                       << RpcNameTraits<ServiceMethod>::VALUE
                        << ", error=" << ErrorCode::RPC_FAIL;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
@@ -183,14 +183,14 @@ class P2PMasterClient final {
             });
         if (!ret.has_value()) {
             LOG_EVERY_N(ERROR, 100) << "Master RPC client unavailable, method="
-                                    << RpcNameTraits<ServiceMethod>::value
+                                    << RpcNameTraits<ServiceMethod>::VALUE
                                     << ", error=" << ErrorCode::RPC_FAIL;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
         }
         auto result = co_await std::move(ret.value());
         if (!result) {
             LOG_EVERY_N(ERROR, 100) << "Master RPC failed, method="
-                                    << RpcNameTraits<ServiceMethod>::value
+                                    << RpcNameTraits<ServiceMethod>::VALUE
                                     << ", error=" << ErrorCode::RPC_FAIL << ": "
                                     << result.error().msg;
             co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -200,7 +200,7 @@ class P2PMasterClient final {
             auto latency =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     end_time - start_time);
-            metrics_->rpc_latency.observe({RpcNameTraits<ServiceMethod>::value},
+            metrics_->rpc_latency.observe({RpcNameTraits<ServiceMethod>::VALUE},
                                           latency.count());
         }
         co_return result->result();
@@ -219,12 +219,12 @@ class P2PMasterClient final {
         auto pool = client_accessor_.get_client_pool();
 
         if (metrics_) {
-            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::value});
+            metrics_->rpc_count.inc({RpcNameTraits<ServiceMethod>::VALUE});
         }
 
         if (!pool) {
             LOG(ERROR) << "P2P master RPC pool is not initialized: "
-                       << RpcNameTraits<ServiceMethod>::value
+                       << RpcNameTraits<ServiceMethod>::VALUE
                        << ", error=" << ErrorCode::RPC_FAIL;
             return std::vector<tl::expected<ResultType, ErrorCode>>(
                 input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
@@ -243,7 +243,7 @@ class P2PMasterClient final {
                 if (!ret.has_value()) {
                     LOG_EVERY_N(ERROR, 100)
                         << "Master RPC client unavailable, method="
-                        << RpcNameTraits<ServiceMethod>::value
+                        << RpcNameTraits<ServiceMethod>::VALUE
                         << ", error=" << ErrorCode::RPC_FAIL;
                     co_return std::vector<tl::expected<ResultType, ErrorCode>>(
                         input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
@@ -252,7 +252,7 @@ class P2PMasterClient final {
                 if (!result) {
                     LOG_EVERY_N(ERROR, 100)
                         << "Master batch RPC failed, method="
-                        << RpcNameTraits<ServiceMethod>::value
+                        << RpcNameTraits<ServiceMethod>::VALUE
                         << ", error=" << ErrorCode::RPC_FAIL << ": "
                         << result.error().msg;
                     std::vector<tl::expected<ResultType, ErrorCode>>
@@ -270,7 +270,7 @@ class P2PMasterClient final {
                         std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time);
                     metrics_->rpc_latency.observe(
-                        {RpcNameTraits<ServiceMethod>::value}, latency.count());
+                        {RpcNameTraits<ServiceMethod>::VALUE}, latency.count());
                 }
                 co_return result->result();
             }());
@@ -316,12 +316,12 @@ class P2PMasterClient final {
                     std::forward<Args>(args)...));
         } catch (const std::exception& e) {
             LOG(ERROR) << "P2P master RPC threw: "
-                       << RpcNameTraits<ServiceMethod>::value
+                       << RpcNameTraits<ServiceMethod>::VALUE
                        << ", what=" << e.what()
                        << ", error=" << ErrorCode::INTERNAL_ERROR;
         } catch (...) {
             LOG(ERROR) << "P2P master RPC threw unknown: "
-                       << RpcNameTraits<ServiceMethod>::value
+                       << RpcNameTraits<ServiceMethod>::VALUE
                        << ", error=" << ErrorCode::INTERNAL_ERROR;
         }
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

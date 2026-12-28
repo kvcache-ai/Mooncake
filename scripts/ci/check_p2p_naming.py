@@ -65,6 +65,9 @@ ANNOTATIONS = re.compile(
     rb"\b(?:CAPABILITY|GUARDED_BY|REQUIRES|EXCLUDES|ACQUIRE|RELEASE|"
     rb"ACQUIRE_SHARED|RELEASE_SHARED|TRY_ACQUIRE|TRY_ACQUIRE_SHARED) *\([^()\n]*\)"
 )
+# Parse "T Owner::*field" as "T *field". Otherwise tree-sitter-cpp can
+# mistake Owner for a bit-field name and miss the actual declarator.
+MEMBER_POINTER_SCOPE = re.compile(rb"\b(?:[A-Za-z_]\w*[ \t]*::[ \t]*)+(?=\*)")
 
 
 def scope(node):
@@ -133,7 +136,8 @@ def declarations(node):
         if kind == "namespace_definition":
             yield from namespace_names(name)
         elif kind in TYPES:
-            if name.type == "type_identifier":
+            # References and forward declarations can name external types.
+            if name.type == "type_identifier" and node.child_by_field_name("body"):
                 yield name, "type", PASCAL
         elif kind == "enumerator":
             yield name, "enumerator", UPPER
@@ -186,7 +190,8 @@ def declarations(node):
 
 
 def violations(source):
-    tree = Parser(CPP).parse(ANNOTATIONS.sub(b" ", source))
+    source = ANNOTATIONS.sub(b" ", source)
+    tree = Parser(CPP).parse(MEMBER_POINTER_SCOPE.sub(b"", source))
     for decl in QUERY.captures(tree.root_node).get("decl", []):
         for name, kind, pattern in declarations(decl):
             ident = name.text.decode()

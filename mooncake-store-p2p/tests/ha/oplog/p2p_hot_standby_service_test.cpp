@@ -217,8 +217,8 @@ class FlakySnapshotRpcService {
         EXPECT_EQ(request.session_id, SESSION_ID);
         EXPECT_EQ(request.object_offset, 0u);
         EXPECT_EQ(request.client_offset, 0u);
-        ++chunk_requests;
-        if (fail_first_chunk.exchange(false)) {
+        ++chunk_requests_;
+        if (fail_first_chunk_.exchange(false)) {
             StandbySnapshotChunkResponse response;
             response.error_code = ToInt(ErrorCode::INTERNAL_ERROR);
             return response;
@@ -245,7 +245,7 @@ class FlakySnapshotRpcService {
 
     int32_t end_snapshot(const EndStandbySnapshotRequest& request) {
         EXPECT_EQ(request.session_id, SESSION_ID);
-        ++end_requests;
+        ++end_requests_;
         return ToInt(ErrorCode::OK);
     }
 
@@ -264,9 +264,9 @@ class FlakySnapshotRpcService {
         .tags = {},
     };
 
-    std::atomic<bool> fail_first_chunk{true};
-    std::atomic<int> chunk_requests{0};
-    std::atomic<int> end_requests{0};
+    std::atomic<bool> fail_first_chunk_{true};
+    std::atomic<int> chunk_requests_{0};
+    std::atomic<int> end_requests_{0};
 };
 
 // Bind once on port 0 and keep the listener alive for the entire test. A
@@ -591,8 +591,8 @@ TEST_F(P2PHotStandbyServiceTest,
     EXPECT_EQ(result, ErrorCode::OK);
     EXPECT_EQ(baseline_sequence_id,
               FlakySnapshotRpcService::BASELINE_SEQUENCE_ID);
-    EXPECT_EQ(rpc_service.chunk_requests.load(), 2);
-    EXPECT_EQ(rpc_service.end_requests.load(), 1);
+    EXPECT_EQ(rpc_service.chunk_requests_.load(), 2);
+    EXPECT_EQ(rpc_service.end_requests_.load(), 1);
 
     auto exported = target.export_metadata();
     ASSERT_NE(exported.clients.find(FlakySnapshotRpcService::CLIENT_ID),

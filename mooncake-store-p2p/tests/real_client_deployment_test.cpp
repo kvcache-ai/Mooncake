@@ -109,17 +109,17 @@ class SharedFile {
         file_.reset(std::tmpfile());
         ASSERT_NE(file_, nullptr);
         ASSERT_EQ(ftruncate(fileno(file_.get()), TEST_SIZE), 0);
-        data = mmap(nullptr, TEST_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    fileno(file_.get()), 0);
-        ASSERT_NE(data, MAP_FAILED);
-        std::memset(data, 0x5a, TEST_SIZE);
+        data_ = mmap(nullptr, TEST_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     fileno(file_.get()), 0);
+        ASSERT_NE(data_, MAP_FAILED);
+        std::memset(data_, 0x5a, TEST_SIZE);
     }
     ~SharedFile() {
-        if (data != MAP_FAILED) EXPECT_EQ(munmap(data, TEST_SIZE), 0);
+        if (data_ != MAP_FAILED) EXPECT_EQ(munmap(data_, TEST_SIZE), 0);
     }
     int fd() const { return fileno(file_.get()); }
     static constexpr size_t TEST_SIZE = 4096;
-    void* data = MAP_FAILED;
+    void* data_ = MAP_FAILED;
 
    private:
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr,
@@ -736,8 +736,8 @@ void CheckIpcRecovery(Config config, const WriteConfig& write_config) {
     ASSERT_TRUE(reads[1]);
     EXPECT_EQ(*reads[0], first.size());
     EXPECT_EQ(*reads[1], second.size());
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), first.size()), first);
-    EXPECT_EQ(std::string(static_cast<char*>(file.data) + 128, second.size()),
+    EXPECT_EQ(std::string(static_cast<char*>(file.data_), first.size()), first);
+    EXPECT_EQ(std::string(static_cast<char*>(file.data_) + 128, second.size()),
               second);
     auto unmapped = rpc.unmap(id);
     ASSERT_TRUE(unmapped) << unmapped.error().msg;
@@ -848,12 +848,12 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     ASSERT_EQ(results.size(), 1);
     ASSERT_TRUE(results[0]);
     EXPECT_EQ(*results[0], value.size());
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), value.size()), value);
+    EXPECT_EQ(std::string(static_cast<char*>(file.data_), value.size()), value);
     EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*context));
     ASSERT_NO_FATAL_FAILURE(
         observer.expect_status(id, DummyClientStatus::HEALTH, 0));
     // Once detached, a new read must fail without modifying shared memory.
-    std::memset(file.data, 0x5a, SharedFile::TEST_SIZE);
+    std::memset(file.data_, 0x5a, SharedFile::TEST_SIZE);
     auto response_late =
         reader.read({"paused_read"}, {0x100000}, {SharedFile::TEST_SIZE}, id);
     ASSERT_TRUE(response_late) << response_late.error().msg;
@@ -861,8 +861,9 @@ void CheckUnmapWaitsForContext(Config config, const WriteConfig& write_config,
     ASSERT_EQ(late.size(), 1);
     ASSERT_FALSE(late.front());
     EXPECT_EQ(late.front().error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
-              std::string(SharedFile::TEST_SIZE, 0x5a));
+    EXPECT_EQ(
+        std::string(static_cast<char*>(file.data_), SharedFile::TEST_SIZE),
+        std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 }  // namespace
@@ -1070,7 +1071,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     // Probe extreme ranges before exercising them through the batch calls.
     // A regression must not submit huge transfers or touch invalid memory.
     RealClientTestHelper::MappedShm range;
-    range.shm_buffer = file.data;
+    range.shm_buffer = file.data_;
     range.shm_size = SharedFile::TEST_SIZE;
     range.requested_size = REQUESTED_BYTES;
     range.dummy_base_addr = DUMMY_BASE;
@@ -1085,7 +1086,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     const std::vector<uint64_t> addresses{DUMMY_BASE,
                                           DUMMY_BASE + REQUESTED_BYTES - 16};
     const std::vector<size_t> sizes{16, 16};
-    auto* data = static_cast<char*>(file.data);
+    auto* data = static_cast<char*>(file.data_);
     std::memset(data + REQUESTED_BYTES - 16, 'z', 16);
     auto writes = owner.client->batch_put_from_dummy_helper(
         keys, addresses, sizes, local_write_config_(), id);
@@ -1144,7 +1145,7 @@ TEST_F(RealClientDeploymentTest, ShmBatchBoundsOnFirstLookupAndCacheHit) {
     ASSERT_TRUE(cross[0]);
     ASSERT_TRUE(cross[1]);
     EXPECT_EQ(
-        std::string(static_cast<char*>(other.data) + REQUESTED_BYTES - 16, 16),
+        std::string(static_cast<char*>(other.data_) + REQUESTED_BYTES - 16, 16),
         std::string(16, 'z'));
 }
 
@@ -1163,16 +1164,16 @@ TEST_F(RealClientDeploymentTest, TcpIgnoresMrLimitForPoolAndUserBuffer) {
 
     const int invalid = ToInt(ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(owner.client->register_buffer(nullptr, 1), invalid);
-    EXPECT_EQ(owner.client->register_buffer(file.data, 0), invalid);
-    EXPECT_EQ(owner.client->register_buffer(file.data,
+    EXPECT_EQ(owner.client->register_buffer(file.data_, 0), invalid);
+    EXPECT_EQ(owner.client->register_buffer(file.data_,
                                             std::numeric_limits<size_t>::max()),
               invalid);
     EXPECT_EQ(owner.client->unregister_buffer(nullptr), invalid);
-    ASSERT_EQ(owner.client->register_buffer(file.data, SharedFile::TEST_SIZE),
+    ASSERT_EQ(owner.client->register_buffer(file.data_, SharedFile::TEST_SIZE),
               0);
-    ExpectRegistration(engine, file.data, SharedFile::TEST_SIZE);
-    ASSERT_EQ(owner.client->unregister_buffer(file.data), 0);
-    ExpectRegistration(engine, file.data, 0);
+    ExpectRegistration(engine, file.data_, SharedFile::TEST_SIZE);
+    ASSERT_EQ(owner.client->unregister_buffer(file.data_), 0);
+    ExpectRegistration(engine, file.data_, 0);
     auto observer = native->transfer_engine_;
     native.reset();
     ASSERT_EQ(owner.client->tear_down_all(), 0);
@@ -1718,7 +1719,7 @@ class PausedDummyRead {
         : client_(client),
           id_(id),
           after_native_(after_native),
-          released_(release.get_future()) {}
+          released_(release_.get_future()) {}
 
     int64_t read() {
         if (!after_native_) pause_();
@@ -1735,17 +1736,17 @@ class PausedDummyRead {
             LOG(ERROR) << "Dummy drain read returned " << result.size()
                        << " results for one key";
         }
-        finished.set_value(value);
+        finished_.set_value(value);
         return value;
     }
 
-    std::promise<void> reached;
-    std::promise<void> release;
-    std::promise<int64_t> finished;
+    std::promise<void> reached_;
+    std::promise<void> release_;
+    std::promise<int64_t> finished_;
 
    private:
     void pause_() {
-        reached.set_value();
+        reached_.set_value();
         released_.wait();
     }
     RealClient& client_;
@@ -1778,8 +1779,8 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
     auto native = RealClientTestHelper::native_client(*owner.client);
     std::weak_ptr<ClientServiceImpl> native_lifetime = native;
     PausedDummyRead handler(*owner.client, id, after_native);
-    auto reached = handler.reached.get_future();
-    auto finished = handler.finished.get_future();
+    auto reached = handler.reached_.get_future();
+    auto finished = handler.finished_.get_future();
     auto exited = RealClientTestHelper::start_paused_dummy_read_server(
         *owner.client, handler);
     ASSERT_FALSE(exited.hasResult());
@@ -1794,7 +1795,7 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
     });
     const auto entered = reached.wait_for(std::chrono::seconds(5));
     if (entered != std::future_status::ready) {
-        handler.release.set_value();
+        handler.release_.set_value();
         EXPECT_EQ(owner.client->tear_down_all(), 0);
         response.get();
         FAIL() << "Dummy handler did not reach its pause point";
@@ -1886,19 +1887,19 @@ void CheckDummyRpcDrain(ClientConfig config, const WriteConfig& write_config,
     }
     native.reset();
     // Release the handler before collecting a timed-out or failed task.
-    handler.release.set_value();
+    handler.release_.set_value();
     if (!after_native) late_requests.get();
     // stop() may close the response connection; server-side completion matters.
     response.get();
     EXPECT_EQ(closed.get(), 0);
     if (after_native) {
         EXPECT_EQ(finished.get(), static_cast<int64_t>(value.size()));
-        EXPECT_EQ(std::string(static_cast<char*>(file.data), value.size()),
+        EXPECT_EQ(std::string(static_cast<char*>(file.data_), value.size()),
                   value);
     } else {
         EXPECT_EQ(finished.get(), ToInt(ErrorCode::SHUTTING_DOWN));
         EXPECT_EQ(
-            std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
+            std::string(static_cast<char*>(file.data_), SharedFile::TEST_SIZE),
             std::string(SharedFile::TEST_SIZE, 0x5a));
     }
     EXPECT_TRUE(native_lifetime.expired());
@@ -2075,7 +2076,7 @@ TEST_F(RealClientDeploymentTest, DummyBytesUseShmWhenTheRealPoolIsFull) {
     ASSERT_TRUE(batch[2]);
     ASSERT_TRUE(real.unmap_shm(id));
     // Overwrite the backing file after detachment. Replies own their bytes.
-    std::memset(file.data, 0, SharedFile::TEST_SIZE);
+    std::memset(file.data_, 0, SharedFile::TEST_SIZE);
     EXPECT_EQ(*result, value + value);
     EXPECT_EQ(*batch[0], value);
     EXPECT_EQ(*batch[2], value);
@@ -2251,8 +2252,9 @@ TEST_F(RealClientDeploymentTest, CloseKeepsShmUntilPendingRpcLeaves) {
         EXPECT_EQ(response->front().error(), ErrorCode::SHUTTING_DOWN);
     }
     EXPECT_TRUE(RealClientTestHelper::shm_mappings_empty(*context));
-    EXPECT_EQ(std::string(static_cast<char*>(file.data), SharedFile::TEST_SIZE),
-              std::string(SharedFile::TEST_SIZE, 0x5a));
+    EXPECT_EQ(
+        std::string(static_cast<char*>(file.data_), SharedFile::TEST_SIZE),
+        std::string(SharedFile::TEST_SIZE, 0x5a));
 }
 
 TEST_F(RealClientDeploymentTest, DummyRpcStopWaitsBeforeNativeEntry) {
