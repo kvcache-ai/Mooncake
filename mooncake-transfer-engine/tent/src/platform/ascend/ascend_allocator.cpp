@@ -181,7 +181,7 @@ bool FreeVmm(void* ptr) {
 Status AscendPlatform::allocate(void** pptr, size_t size,
                                 MemoryOptions& options) {
     LocationParser location(options.location);
-    if (WantFabricMem(conf, options)) {
+    if (WantFabricMem(conf_, options)) {
 #ifdef ASCEND_SUPPORT_FABRIC_MEM
         *pptr = AllocateFabric(size);
         if (!(*pptr)) {

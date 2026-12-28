@@ -1088,8 +1088,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                         continue;
                     }
                 }
-                sockaddr_in addr;
-                socklen_t addr_len = sizeof(sockaddr_in);
+                sockaddr_storage addr;
+                socklen_t addr_len = sizeof(addr);
                 int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
                 if (conn_fd < 0) {
                     if (errno != EWOULDBLOCK && errno != EINTR)
@@ -1097,7 +1097,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                if (addr.sin_family != AF_INET && addr.sin_family != AF_INET6) {
+                if (addr.ss_family != AF_INET && addr.ss_family != AF_INET6) {
                     LOG(ERROR) << "SocketHandShakePlugin: unsupported socket "
                                   "type, should be AF_INET or AF_INET6";
                     close(conn_fd);
@@ -1165,7 +1165,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
     }
 
-    void handleConnection(int conn_fd, sockaddr_in addr) {
+    void handleConnection(int conn_fd, sockaddr_storage addr) {
         auto peer_hostname = getNetworkAddress((struct sockaddr *)&addr);
 
         Json::Value local, peer;
@@ -1192,6 +1192,12 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             type == HandShakeRequestType::OldProtocol) {
             if (on_connection_callback_) on_connection_callback_(peer, local);
         } else if (type == HandShakeRequestType::Metadata) {
+            // A callback can only go back to the TCP peer. Never
+            // accept a host supplied in the JSON request.
+            if (peer.isObject() && peer.isMember("watch_token")) {
+                peer["watch_host"] =
+                    peer_hostname.substr(0, peer_hostname.rfind(':'));
+            }
             if (on_metadata_callback_) on_metadata_callback_(peer, local);
         } else if (type == HandShakeRequestType::Notify) {
             if (on_notify_callback_) on_notify_callback_(peer, local);
@@ -1343,7 +1349,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return ret;
     }
 
-    int doConnect(struct addrinfo *addr, int &conn_fd) {
+    int doConnect(struct addrinfo *addr, int &conn_fd,
+                  bool invalidation = false) {
         int on = 1;
         conn_fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
         if (conn_fd == -1) {
@@ -1357,10 +1364,13 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
 
         struct timeval timeout;
-        timeout.tv_sec = globalConfig().handshake_recv_timeout;
-        timeout.tv_usec = 0;
+        timeout.tv_sec =
+            invalidation ? 0 : globalConfig().handshake_recv_timeout;
+        timeout.tv_usec = invalidation ? 250000 : 0;
         if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                       sizeof(timeout))) {
+                       sizeof(timeout)) ||
+            (invalidation && setsockopt(conn_fd, SOL_SOCKET, SO_SNDTIMEO,
+                                        &timeout, sizeof(timeout)))) {
             PLOG(ERROR) << "SocketHandShakePlugin: setsockopt(SO_RCVTIMEO)";
             close(conn_fd);
             return ERR_SOCKET;
@@ -1388,7 +1398,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 
             const int64_t deadline_ms =
                 getCurrentTimeInMilli() +
-                globalConfig().handshake_connect_timeout * 1000;
+                (invalidation
+                     ? 250
+                     : globalConfig().handshake_connect_timeout * 1000);
             struct pollfd pfd;
             pfd.fd = conn_fd;
             pfd.events = POLLOUT;
@@ -1604,7 +1616,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     int doSendMetadata(struct addrinfo *addr, const Json::Value &local_metadata,
                        Json::Value &peer_metadata) {
         int conn_fd = -1;
-        int ret = doConnect(addr, conn_fd);
+        int ret = doConnect(addr, conn_fd,
+                            local_metadata.isObject() &&
+                                local_metadata.isMember("invalidate_watch"));
         if (ret) {
             return ret;
         }
@@ -1652,7 +1666,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 
     struct PendingConn {
         int fd = -1;
-        sockaddr_in addr{};
+        sockaddr_storage addr{};
     };
     std::vector<std::thread> workers_;
     // Accepted sockets waiting for a worker; guarded by pending_conns_mutex_.

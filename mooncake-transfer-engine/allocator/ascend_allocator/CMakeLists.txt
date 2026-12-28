@@ -1,13 +1,13 @@
-# Ascend host allocator, the store-side ContextManager and the CPU-affinity
-# bound-runner registry. They live in one shared library so the classic Ascend
-# transport, the store and TENT all use the same allocator bookkeeping, and a
-# TENT-only consumer (tentpy) can load the allocator without pulling the
-# transfer engine: the library has no undefined mooncake TE symbols. The TE
-# side injects globalConfig() access through a config provider callback (see
-# src/ascend_allocator_bridge.cpp).
+# Ascend host allocator, ContextManager, CPU-affinity bound-runner registry,
+# and shared Ascend A5 UB DMA local copy engine. They live in one shared
+# library so the classic Ascend transport, the store and TENT all use the same
+# bookkeeping and runtime helpers, and a TENT-only consumer (tentpy) can load
+# the allocator without pulling the transfer engine: the library has no
+# undefined mooncake TE symbols. The TE side injects globalConfig() access
+# through a config provider callback (see src/ascend_allocator_bridge.cpp).
 add_library(ascend_allocator SHARED
             ascend_allocator.cpp context_manager.cpp
-            allocation_affinity_pools.cpp ascend_affinity.cpp
+            allocation_affinity_pools.cpp ascend_affinity.cpp ubdma_copy.cpp
             ../../src/transport/ascend_transport/ascend_direct_transport/host_memory_pin.cpp)
 set_target_properties(ascend_allocator PROPERTIES PREFIX ""
                                                  POSITION_INDEPENDENT_CODE ON)

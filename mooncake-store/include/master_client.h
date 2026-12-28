@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <csignal>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -47,12 +49,19 @@ inline constexpr bool variant_contains_v =
     variant_contains<std::decay_t<Variant>, T>::value;
 
 template <typename SocketConfigVariant>
-inline void MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
+inline bool MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
 #ifdef YLT_ENABLE_IBV
     if constexpr (variant_contains_v<SocketConfigVariant,
                                      coro_io::ib_socket_t::config_t>) {
         socket_config = coro_io::ib_socket_t::config_t{};
+        return true;
+    } else {
+        (void)socket_config;
+        return false;
     }
+#else
+    (void)socket_config;
+    return false;
 #endif
 }
 
@@ -71,6 +80,10 @@ inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
     }
 }
 
+inline constexpr uint32_t kDefaultTcpMasterRpcMaxConnections = 512;
+inline constexpr int32_t kDefaultTcpMasterRpcReuseLimit =
+    std::numeric_limits<int32_t>::max();
+
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
     bool ha_enabled = false) {
     RpcClientPool::PoolConfig config;
@@ -83,8 +96,19 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
         config.client_config.connect_timeout_duration = std::chrono::seconds{1};
     }
 
-    if (RpcProtocolConfig::FromEnvironment().use_rdma) {
+    const bool rdma_enabled =
+        RpcProtocolConfig::FromEnvironment().use_rdma &&
         MaybeEnableRdmaSocketConfig(config.client_config.socket_config);
+    if (!rdma_enabled) {
+        // YLT's TCP client_pool defaults to max_connection=100 and auto
+        // tcp_reuse_limit=160. Above 160 concurrent RPCs, pipelining interacts
+        // with client_queue's 30s idle-timeout reselect() flip to collapse
+        // traffic onto a small subset of sockets (and triggers an unsigned
+        // underflow in clear_old() when stranded sockets expire). Keep TCP
+        // connections 1:1 per in-flight RPC while leaving RDMA on YLT's
+        // QP-friendly defaults.
+        config.max_connection = kDefaultTcpMasterRpcMaxConnections;
+        config.reuse_limit = kDefaultTcpMasterRpcReuseLimit;
     }
 
     ApplyRpcTimeoutOverrides(config.client_config,
@@ -871,6 +895,12 @@ class MasterClient {
     BatchEvictDiskReplica(const std::vector<std::string>& keys,
                           const std::string& tenant_id,
                           ReplicaType replica_type);
+
+    // Each exclusive end delimits one physical bucket, even across tenants.
+    // One result per bucket. Never fall back to per-key deletion on RPC error.
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchEvictLocalDiskBuckets(const std::vector<std::string>& scoped_keys,
+                               const std::vector<uint32_t>& bucket_ends);
 
    private:
     /**

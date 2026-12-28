@@ -81,9 +81,10 @@ TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
 
     CUcontext custom = nullptr;
 #if CUDA_VERSION >= 13000
-    ASSERT_EQ(CUDA_SUCCESS, cuCtxCreate(&custom, nullptr, 0, 0));
+    ASSERT_EQ(CUDA_SUCCESS,
+              MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, nullptr, 0, 0));
 #else
-    ASSERT_EQ(CUDA_SUCCESS, cuCtxCreate(&custom, 0, 0));
+    ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, 0, 0));
 #endif
     for (void* ptr : {device, managed}) {
         EXPECT_EQ(ptr == managed ? MTYPE_UNKNOWN : MTYPE_CUDA,
@@ -93,7 +94,8 @@ TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
         EXPECT_EQ(src, dst);
         ASSERT_EQ(0, plugin.memcpy_sync(nullptr, dst.data(), ptr, dst.size()));
         CUcontext restored = nullptr;
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&restored));
+        ASSERT_EQ(CUDA_SUCCESS,
+                  MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&restored));
         EXPECT_EQ(custom, restored);
         auto locations = platform.getLocation(ptr, src.size());
         if (ptr == managed) {
@@ -106,22 +108,22 @@ TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
     // A fresh worker must still have no current context after the copy.
     std::thread worker([&] {
         CUcontext before = nullptr, after = nullptr;
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&before));
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before));
         ASSERT_EQ(nullptr, before);
         EXPECT_EQ(MTYPE_CPU, platform.getMemoryType(src.data()));
         EXPECT_EQ(MTYPE_UNKNOWN, platform.getMemoryType(managed));
         ASSERT_TRUE(platform.copy(dst.data(), managed, dst.size()).ok());
         EXPECT_EQ(src, dst);
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&after));
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after));
         EXPECT_EQ(nullptr, after);
         ASSERT_EQ(0,
                   plugin.memcpy_sync(nullptr, dst.data(), managed, dst.size()));
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&after));
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after));
         EXPECT_EQ(nullptr, after);
     });
     worker.join();
-    ASSERT_EQ(CUDA_SUCCESS, cuCtxSetCurrent(nullptr));
-    ASSERT_EQ(CUDA_SUCCESS, cuCtxDestroy(custom));
+    ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(nullptr));
+    ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(custom));
     ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
     EXPECT_FALSE(platform.free(pinned, src.size()).ok());
     EXPECT_EQ(cudaSuccess, cudaFreeHost(pinned));
@@ -167,13 +169,13 @@ TEST(CudaPointerGpuTest, ExportDmabufAlignmentSubRangeAndContextRestoration) {
 
     std::thread worker([&] {
         CUcontext before = nullptr, after = nullptr;
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&before));
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before));
         ASSERT_EQ(nullptr, before);
 
         DmabufExport exp;
         Status s = platform.exportDmabuf(static_cast<char*>(base) + kOffset,
                                          kLength, exp);
-        ASSERT_EQ(CUDA_SUCCESS, cuCtxGetCurrent(&after));
+        ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after));
         EXPECT_EQ(nullptr, after);
         if (s.ok()) {
             EXPECT_GE(exp.fd, 0);
@@ -194,4 +196,39 @@ TEST(CudaPointerGpuTest, ExportDmabufAlignmentSubRangeAndContextRestoration) {
     }
     EXPECT_EQ(cudaSuccess, cudaFree(unaligned));
     EXPECT_EQ(cudaSuccess, cudaFree(base));
+}
+
+TEST(CudaPointerGpuTest, ExportDmabufDoesNotShortCircuitOnPeerMemoryEnv) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CudaPlatform platform(nullptr);
+
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+
+    const char* prev_peermem = std::getenv("WITH_NVIDIA_PEERMEM");
+    const std::string saved_peermem = prev_peermem ? prev_peermem : "";
+    ASSERT_EQ(0, ::setenv("WITH_NVIDIA_PEERMEM", "1", 1));
+
+    DmabufExport exp;
+    Status s = platform.exportDmabuf(dev_ptr, 4096, exp);
+
+    if (prev_peermem != nullptr) {
+        ::setenv("WITH_NVIDIA_PEERMEM", saved_peermem.c_str(), 1);
+    } else {
+        ::unsetenv("WITH_NVIDIA_PEERMEM");
+    }
+
+    if (s.ok()) {
+        EXPECT_GE(exp.fd, 0);
+        EXPECT_TRUE(exp.close_fd);
+        exp.close();
+    } else {
+        EXPECT_TRUE(s.IsNotImplemented()) << s.ToString();
+        EXPECT_EQ(std::string(s.message()).find("peer-memory"),
+                  std::string::npos)
+            << s.ToString();
+    }
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
 }

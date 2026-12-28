@@ -36,7 +36,7 @@ namespace {
 constexpr size_t kDefaultThreadPoolSize = 16U;
 constexpr size_t kBufferModeThreadPoolSize = 1U;
 constexpr size_t kMaxThreadPoolSize = 32U;
-constexpr size_t kMemcpyThreadPoolSize = 6U;
+constexpr size_t kMemcpyThreadPoolSize = 8U;
 
 void StartMemcpyThreadPool(TransferExecutorBase* executor,
                            std::unique_ptr<AscendThreadPool>& pool,
@@ -45,7 +45,8 @@ void StartMemcpyThreadPool(TransferExecutorBase* executor,
                                               affinity_cpus);
     auto* raw = pool.get();
     executor->setLocalCopyTaskRunner(
-        [raw](std::function<void()> task) { raw->enqueue(std::move(task)); });
+        [raw](std::function<void()> task) { raw->enqueue(std::move(task)); },
+        kMemcpyThreadPoolSize);
 }
 
 void StopMemcpyThreadPool(TransferExecutorBase* executor,
@@ -63,24 +64,42 @@ void StopMemcpyThreadPool(TransferExecutorBase* executor,
 // list by target engine, so the worker runs it directly.
 void RunSliceGroup(TransferExecutorBase* executor,
                    const std::vector<aclrtContext>& contexts,
-                   const std::vector<Transport::Slice*>& slices) {
+                   std::vector<Transport::Slice*> slices) {
     size_t engine_idx = 0;
     if (!slices.empty() && slices[0]->ascend_direct.engine_id >= 0) {
         engine_idx = static_cast<size_t>(slices[0]->ascend_direct.engine_id);
     }
-    if (engine_idx < contexts.size()) {
-        auto ret = aclrtSetCurrentContext(contexts[engine_idx]);
-        if (ret != ACL_ERROR_NONE) {
-            LOG(ERROR) << "DefaultSliceDispatcher: aclrtSetCurrentContext "
-                          "failed, engine_idx: "
-                       << engine_idx << ", errmsg: " << aclGetRecentErrMsg();
-            for (auto* s : slices) {
-                s->markFailed();
+    if (engine_idx < contexts.size() && contexts[engine_idx] != nullptr) {
+        aclrtContext cur_ctx = nullptr;
+        if (aclrtGetCurrentContext(&cur_ctx) != ACL_ERROR_NONE ||
+            cur_ctx != contexts[engine_idx]) {
+            auto ret = aclrtSetCurrentContext(contexts[engine_idx]);
+            if (ret != ACL_ERROR_NONE) {
+                LOG(ERROR) << "DefaultSliceDispatcher: aclrtSetCurrentContext "
+                              "failed, engine_idx: "
+                           << engine_idx
+                           << ", errmsg: " << aclGetRecentErrMsg();
+                for (auto* s : slices) {
+                    s->markFailed();
+                }
+                return;
             }
-            return;
         }
     }
-    executor->processGroupedSliceList(slices);
+    executor->processGroupedSliceList(std::move(slices),
+                                      /*skip_local_copy_check=*/true);
+}
+
+void EnqueueSplitRemoteGroups(AscendThreadPool* pool,
+                              TransferExecutorBase* executor,
+                              const std::vector<aclrtContext>& contexts,
+                              std::vector<Transport::Slice*> slices) {
+    for (auto& group : executor->splitByTargetEngine(std::move(slices))) {
+        pool->enqueue(
+            [executor, contexts, moved_slices = std::move(group)]() mutable {
+                RunSliceGroup(executor, contexts, std::move(moved_slices));
+            });
+    }
 }
 
 std::string CpuRangeText(const std::vector<int>& cpus) {
@@ -177,17 +196,19 @@ DefaultSliceDispatcher::DefaultSliceDispatcher(
                       << " cpus=" << CpuRangeText(cpus);
         }
     }
-    transfer_executor_->setLocalCopyTaskRunner([memcpy_pools](
-                                                   std::function<void()> task) {
-        int32_t device_id = -1;
-        if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE || device_id < 0 ||
-            static_cast<size_t>(device_id) >= memcpy_pools.size() ||
-            memcpy_pools[static_cast<size_t>(device_id)] == nullptr) {
-            task();
-            return;
-        }
-        memcpy_pools[static_cast<size_t>(device_id)]->enqueue(std::move(task));
-    });
+    transfer_executor_->setLocalCopyTaskRunner(
+        [memcpy_pools](std::function<void()> task) {
+            int32_t device_id = -1;
+            if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE || device_id < 0 ||
+                static_cast<size_t>(device_id) >= memcpy_pools.size() ||
+                memcpy_pools[static_cast<size_t>(device_id)] == nullptr) {
+                task();
+                return;
+            }
+            memcpy_pools[static_cast<size_t>(device_id)]->enqueue(
+                std::move(task));
+        },
+        kMemcpyThreadPoolSize);
     AllocationAffinityPools pools;
     pools.per_device = std::move(alloc_runners);
     PublishAllocationAffinityPools(this, std::move(pools));
@@ -204,78 +225,146 @@ void DefaultSliceDispatcher::enqueue(
 
 void DefaultSliceDispatcher::enqueueShared(
     std::vector<Transport::Slice*> slice_list) {
-    using GroupKey =
-        std::pair<Transport::SegmentID, Transport::TransferRequest::OpCode>;
-    std::map<GroupKey, std::vector<Transport::Slice*>> seg_to_slices;
-    GroupKey last_key{};
-    std::vector<Transport::Slice*>* last_vec = nullptr;
-    for (auto slice : slice_list) {
-        const GroupKey key{slice->target_id, slice->opcode};
-        if (last_vec != nullptr && key == last_key) {
-            last_vec->push_back(slice);
-        } else {
-            auto& vec = seg_to_slices[key];
-            if (vec.empty() && seg_to_slices.size() == 1) {
-                vec.reserve(slice_list.size());
+    std::vector<TransferExecutorBase::LocalCopyBatch> local_batches;
+    std::vector<Transport::Slice*> remote_slices;
+    transfer_executor_->extractLocalCopyBatches(std::move(slice_list),
+                                                local_batches, remote_slices);
+
+    if (!remote_slices.empty()) {
+        auto* executor = transfer_executor_;
+        auto contexts = local_engine_contexts_;
+        auto* pool = thread_pool_.get();
+
+        const auto first_tid = remote_slices[0]->target_id;
+        const auto first_op = remote_slices[0]->opcode;
+        bool homogeneous = true;
+        for (size_t i = 1; i < remote_slices.size(); ++i) {
+            if (remote_slices[i]->target_id != first_tid ||
+                remote_slices[i]->opcode != first_op) {
+                homogeneous = false;
+                break;
             }
-            vec.push_back(slice);
-            last_key = key;
-            last_vec = &vec;
+        }
+        if (homogeneous) {
+            EnqueueSplitRemoteGroups(pool, executor, contexts,
+                                     std::move(remote_slices));
+        } else {
+            using GroupKey = std::pair<Transport::SegmentID,
+                                       Transport::TransferRequest::OpCode>;
+            std::map<GroupKey, std::vector<Transport::Slice*>> seg_to_slices;
+            GroupKey last_key{};
+            std::vector<Transport::Slice*>* last_vec = nullptr;
+            for (auto slice : remote_slices) {
+                const GroupKey key{slice->target_id, slice->opcode};
+                if (last_vec != nullptr && key == last_key) {
+                    last_vec->push_back(slice);
+                } else {
+                    auto& vec = seg_to_slices[key];
+                    if (vec.empty() && seg_to_slices.size() == 1) {
+                        vec.reserve(remote_slices.size());
+                    }
+                    vec.push_back(slice);
+                    last_key = key;
+                    last_vec = &vec;
+                }
+            }
+            for (auto& [key, slices] : seg_to_slices) {
+                EnqueueSplitRemoteGroups(pool, executor, contexts,
+                                         std::move(slices));
+            }
         }
     }
-    auto* executor = transfer_executor_;
-    auto contexts = local_engine_contexts_;
-    auto* pool = thread_pool_.get();
-    for (auto& [key, slices] : seg_to_slices) {
-        for (auto& group : executor->splitByTargetEngine(slices)) {
-            pool->enqueue(
-                [executor, contexts, moved_slices = std::move(group)] {
-                    RunSliceGroup(executor, contexts, moved_slices);
-                });
-        }
+
+    // Issue merged local-copy batches directly on the submitting thread after
+    // remote ADXL work has been queued (matching TENT), avoiding worker-pool
+    // wakeup hops and submit-vs-poll mutex starvation across segments.
+    for (const auto& batch : local_batches) {
+        transfer_executor_->executeLocalCopyBatch(batch);
     }
 }
 
 void DefaultSliceDispatcher::enqueuePerDevice(
     std::vector<Transport::Slice*> slice_list) {
-    using GroupKey = std::tuple<size_t, Transport::SegmentID,
-                                Transport::TransferRequest::OpCode>;
-    std::map<GroupKey, std::vector<Transport::Slice*>> grouped;
-    GroupKey last_key{};
-    std::vector<Transport::Slice*>* last_vec = nullptr;
-    for (auto* slice : slice_list) {
-        const int32_t dev_id = slice->ascend_direct.engine_id;
-        if (dev_id < 0 ||
-            static_cast<size_t>(dev_id) >= device_thread_pools_.size()) {
-            LOG(ERROR) << "DefaultSliceDispatcher: invalid engine_id "
-                       << dev_id;
-            slice->markFailed();
-            continue;
-        }
-        const GroupKey key{static_cast<size_t>(dev_id), slice->target_id,
-                           slice->opcode};
-        if (last_vec != nullptr && key == last_key) {
-            last_vec->push_back(slice);
-        } else {
-            auto& vec = grouped[key];
-            if (vec.empty() && grouped.size() == 1) {
-                vec.reserve(slice_list.size());
+    std::vector<TransferExecutorBase::LocalCopyBatch> local_batches;
+    std::vector<Transport::Slice*> remote_slices;
+    transfer_executor_->extractLocalCopyBatches(std::move(slice_list),
+                                                local_batches, remote_slices);
+
+    if (!remote_slices.empty()) {
+        auto* executor = transfer_executor_;
+        auto contexts = local_engine_contexts_;
+        const int32_t first_dev = remote_slices[0]->ascend_direct.engine_id;
+        const auto first_tid = remote_slices[0]->target_id;
+        const auto first_op = remote_slices[0]->opcode;
+        bool homogeneous = first_dev >= 0 && static_cast<size_t>(first_dev) <
+                                                 device_thread_pools_.size();
+        if (homogeneous) {
+            for (size_t i = 1; i < remote_slices.size(); ++i) {
+                if (remote_slices[i]->ascend_direct.engine_id != first_dev ||
+                    remote_slices[i]->target_id != first_tid ||
+                    remote_slices[i]->opcode != first_op) {
+                    homogeneous = false;
+                    break;
+                }
             }
-            vec.push_back(slice);
-            last_key = key;
-            last_vec = &vec;
+        }
+        if (homogeneous) {
+            const size_t engine_idx = static_cast<size_t>(first_dev);
+            EnqueueSplitRemoteGroups(device_thread_pools_[engine_idx].get(),
+                                     executor, contexts,
+                                     std::move(remote_slices));
+        } else {
+            using GroupKey = std::tuple<size_t, Transport::SegmentID,
+                                        Transport::TransferRequest::OpCode>;
+            std::map<GroupKey, std::vector<Transport::Slice*>> grouped;
+            GroupKey last_key{};
+            std::vector<Transport::Slice*>* last_vec = nullptr;
+            for (auto* slice : remote_slices) {
+                const int32_t dev_id = slice->ascend_direct.engine_id;
+                if (dev_id < 0 || static_cast<size_t>(dev_id) >=
+                                      device_thread_pools_.size()) {
+                    LOG(ERROR) << "DefaultSliceDispatcher: invalid engine_id "
+                               << dev_id;
+                    slice->markFailed();
+                    continue;
+                }
+                const GroupKey key{static_cast<size_t>(dev_id),
+                                   slice->target_id, slice->opcode};
+                if (last_vec != nullptr && key == last_key) {
+                    last_vec->push_back(slice);
+                } else {
+                    auto& vec = grouped[key];
+                    if (vec.empty() && grouped.size() == 1) {
+                        vec.reserve(remote_slices.size());
+                    }
+                    vec.push_back(slice);
+                    last_key = key;
+                    last_vec = &vec;
+                }
+            }
+            for (auto& [key, slices] : grouped) {
+                const size_t engine_idx = std::get<0>(key);
+                EnqueueSplitRemoteGroups(device_thread_pools_[engine_idx].get(),
+                                         executor, contexts, std::move(slices));
+            }
         }
     }
-    auto* executor = transfer_executor_;
-    auto contexts = local_engine_contexts_;
-    for (auto& [key, slices] : grouped) {
-        const size_t engine_idx = std::get<0>(key);
-        for (auto& group : executor->splitByTargetEngine(slices)) {
-            device_thread_pools_[engine_idx]->enqueue(
-                [executor, contexts, engine_idx,
-                 moved_slices = std::move(group)] {
-                    RunSliceGroup(executor, contexts, moved_slices);
-                });
+
+    if (local_batches.size() == 1) {
+        transfer_executor_->executeLocalCopyBatch(local_batches[0]);
+    } else if (local_batches.size() > 1) {
+        auto* executor = transfer_executor_;
+        for (auto& batch : local_batches) {
+            const size_t engine_idx = batch.local_engine_idx;
+            if (engine_idx < device_thread_pools_.size() &&
+                device_thread_pools_[engine_idx]) {
+                device_thread_pools_[engine_idx]->enqueue(
+                    [executor, moved_batch = std::move(batch)] {
+                        executor->executeLocalCopyBatch(moved_batch);
+                    });
+            } else {
+                executor->executeLocalCopyBatch(batch);
+            }
         }
     }
 }

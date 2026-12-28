@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <map>
 #include <utility>
 
@@ -45,6 +46,7 @@ bool fail_restore_context;
 CUcontext current_context;
 int current_device;
 char allocation[64];
+int cuda_driver_handle;
 
 class CudaPointerTest : public testing::Test {
    protected:
@@ -188,6 +190,35 @@ cudaError_t __wrap_cudaFree(void*) {
     ++frees;
     return fail_free ? cudaErrorUnknown : cudaSuccess;
 }
+// Intercept the loader so fault injection also applies to the CUDA plugin DSO.
+void* __real_dlopen(const char* filename, int flags);
+void* __real_dlsym(void* handle, const char* name);
+
+void* __wrap_dlopen(const char* filename, int flags) {
+    if (filename && std::strcmp(filename, "libcuda.so.1") == 0) {
+        if (std::getenv("TENT_TEST_CUDA_NO_DRIVER")) return nullptr;
+        return &cuda_driver_handle;
+    }
+    return __real_dlopen(filename, flags);
+}
+
+void* __wrap_dlsym(void* handle, const char* name) {
+    if (handle != &cuda_driver_handle) return __real_dlsym(handle, name);
+    if (std::strcmp(name, "cuInit") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuInit);
+    if (std::strcmp(name, "cuDeviceGet") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuDeviceGet);
+    if (std::strcmp(name, "cuPointerGetAttributes") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    if (std::strcmp(name, "cuPointerGetAttribute") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttribute);
+    if (std::strcmp(name, "cuCtxGetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxGetCurrent);
+    if (std::strcmp(name, "cuCtxSetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxSetCurrent);
+    return nullptr;
+}
+
 void __wrap_numa_free(void*, size_t) { ++host_frees; }
 int __wrap_numa_move_pages(int, unsigned long, void**, const int*, int*, int) {
     ++numa_probes;
@@ -302,8 +333,9 @@ TEST_F(CudaPointerTest, ManagedRegistrationDoesNotPublish) {
 TEST_F(CudaPointerTest, QueryErrorsNeverAuthorizeHostHandling) {
     CudaPlatform platform(nullptr);
     char src[] = "data", dst[sizeof(src)] = {};
-    for (CUresult error : {CUDA_ERROR_UNKNOWN, CUDA_ERROR_INVALID_VALUE,
-                           CUDA_ERROR_NO_DEVICE, CUDA_ERROR_INVALID_CONTEXT}) {
+    for (CUresult error :
+         {CUDA_ERROR_UNKNOWN, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NO_DEVICE,
+          CUDA_ERROR_INVALID_CONTEXT, CUDA_ERROR_SHARED_OBJECT_INIT_FAILED}) {
         for (void* bad : {static_cast<void*>(src), static_cast<void*>(dst)}) {
             pointers.clear();
             pointers[(CUdeviceptr)bad] = {CU_MEMORYTYPE_DEVICE, 0, 2, error};
@@ -411,11 +443,14 @@ TEST_F(CudaPointerTest, PluginErrorsStopCpuFallback) {
     auto& prober = MemoryProber::Instance();
     ASSERT_TRUE(prober.loadPlugins(CUDA_POINTER_TEST_PLUGIN_DIR).ok());
     char src[] = "data", dst[sizeof(src)] = {};
-    pointers[(CUdeviceptr)src].error = CUDA_ERROR_UNKNOWN;
-    EXPECT_FALSE(prober.memcpy(dst, src, sizeof(src)).ok());
-    EXPECT_EQ('\0', dst[0]);
-    EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
-    EXPECT_EQ("", prober.type(src));
+    for (CUresult error : {CUDA_ERROR_UNKNOWN, CUDA_ERROR_NO_DEVICE,
+                           CUDA_ERROR_SHARED_OBJECT_INIT_FAILED}) {
+        pointers[(CUdeviceptr)src].error = error;
+        EXPECT_FALSE(prober.memcpy(dst, src, sizeof(src)).ok());
+        EXPECT_EQ('\0', dst[0]);
+        EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
+        EXPECT_EQ("", prober.type(src));
+    }
     EXPECT_EQ(0, numa_probes);
     pointers[(CUdeviceptr)src] = {CU_MEMORYTYPE_HOST, 1, 2};
     EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
@@ -523,16 +558,33 @@ TEST(CudaPointerInitTest, FailureIsNotHostMemory) {
 }
 
 TEST(CudaPointerInitTest, NoVisibleDevicePreservesHostOnlyOperation) {
-    if (!std::getenv("TENT_TEST_CUDA_NO_DEVICE")) GTEST_SKIP();
+    if (!std::getenv("TENT_TEST_CUDA_NO_DEVICE") &&
+        !std::getenv("TENT_TEST_CUDA_NO_DRIVER"))
+        GTEST_SKIP();
+    EXPECT_EQ(CUDA_ERROR_NO_DEVICE, cudaDriverInitResult());
     CudaPlatform platform(nullptr);
     char src[] = "host", dst[sizeof(src)] = {};
     EXPECT_EQ(MTYPE_CPU, platform.getMemoryType(src));
+    EXPECT_FALSE(platform.getLocation(src, sizeof(src), true).empty());
     CudaPointerInfo info;
     EXPECT_TRUE(platform.validateMemoryRegistration(src, info).ok());
     EXPECT_EQ(CudaMemoryKind::Host, info.kind);
     EXPECT_TRUE(platform.copy(dst, src, sizeof(src)).ok());
     EXPECT_STREQ(src, dst);
     EXPECT_TRUE(platform.free(src, sizeof(src)).ok());
-    EXPECT_EQ(0, copies);
     EXPECT_EQ(1, host_frees);
+
+    auto& prober = MemoryProber::Instance();
+    ASSERT_TRUE(prober.loadPlugins(CUDA_POINTER_TEST_PLUGIN_DIR).ok());
+    std::vector<std::string> plugins;
+    ASSERT_TRUE(prober.listPlugins(plugins).ok());
+    ASSERT_EQ(std::vector<std::string>{"cuda"}, plugins);
+    EXPECT_EQ("cpu", prober.type(src));
+    EXPECT_FALSE(prober.locate(src, sizeof(src), true).empty());
+    char plugin_dst[sizeof(src)] = {};
+    EXPECT_TRUE(prober.memcpy(plugin_dst, src, sizeof(src)).ok());
+    EXPECT_STREQ(src, plugin_dst);
+    prober.unloadPlugins();
+    EXPECT_EQ(0, copies);
+    EXPECT_EQ(2, numa_probes);
 }
