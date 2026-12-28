@@ -156,9 +156,6 @@ class CpuInt4HostProvider:
         exp_dtype = "" if spec is None else spec.dtype
         exp_count = 0 if spec is None else spec.element_count
         try:
-            if isinstance(dst, HostBufferView) and isinstance(dst.data, int):
-                assert dst.nbytes is not None
-                dst = (dst.data, dst.nbytes)
             if isinstance(dst, tuple):
                 addr, size = dst
                 return int(
@@ -196,8 +193,18 @@ class CpuInt4HostProvider:
             raise ValueError("specs length mismatch")
         if not frames:
             return []
-        dst_views = [writable_bytes_view(d) for d in dsts]
         selected = [None] * len(frames) if specs is None else specs
+        try:
+            dst_views = [writable_bytes_view(d) for d in dsts]
+        except (ValueError, TypeError, BufferError):
+            # No writes have started. Isolate invalid destinations on the slow path.
+            results = []
+            for frame, dst, spec in zip(frames, dsts, selected, strict=True):
+                try:
+                    results.append((True, self.decode_into(frame, dst, spec), None))
+                except Exception as exc:
+                    results.append((False, 0, exc.with_traceback(None)))
+            return results
         exp_dtypes = ["" if spec is None else spec.dtype for spec in selected]
         exp_counts = [0 if spec is None else spec.element_count for spec in selected]
         raw_results = self._codec.decode_into_batch(

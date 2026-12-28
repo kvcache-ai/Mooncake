@@ -161,6 +161,13 @@ def test_cpu_int4_header_corruption_and_ptr_decode_into() -> None:
     )
     assert written == len(raw) and bytes(arr) == provider.decode(frame, spec=spec)
 
+    results = provider.decode_into_batch(
+        [frame, frame],
+        [memoryview(b"ro"), (ctypes.addressof(arr), len(raw))],
+        specs=[spec, spec],
+    )
+    assert not results[0][0] and results[1] == (True, len(raw), None)
+
     bad = bytearray(frame)
     bad[-1] ^= 0x80
     sentinel = bytearray(b"\x5a" * len(raw))
@@ -186,13 +193,6 @@ def test_cpu_int4_accuracy_and_store_adapter_partial_isolation() -> None:
     )
     arr_f16 = arr_f32.astype(np.float16)
 
-    class _Handle:
-        def __init__(self, payload: bytes) -> None:
-            self._payload = payload
-
-        def __buffer__(self, flags: int) -> memoryview:
-            return memoryview(self._payload)
-
     class _FakeStore:
         def __init__(self) -> None:
             self.objects: dict[str, bytes] = {}
@@ -203,10 +203,7 @@ def test_cpu_int4_accuracy_and_store_adapter_partial_isolation() -> None:
             return 0
 
         def batch_get_buffer(self, keys: list[str]):
-            return [
-                None if k not in self.objects else _Handle(self.objects[k])
-                for k in keys
-            ]
+            return [self.objects.get(k) for k in keys]
 
     store = _FakeStore()
     provider = create_codec(CPU_INT4_G64_FORMAT_ID, threads=4)
@@ -221,7 +218,7 @@ def test_cpu_int4_accuracy_and_store_adapter_partial_isolation() -> None:
         )
         assert all(r.ok for r in put_res)
         frame_bytes = len(store.objects[adapter.storage_key(f"{dt_name}-0")])
-        # Protected H64 stores 32 packed bytes and 13 metadata bytes per subgroup.
+        # Group64 stores 32 packed bytes and 13 metadata bytes per subgroup.
         assert frame_bytes == 64 + (count // 64) * 45
         assert frame_bytes == provider.encoded_bound(arr.nbytes, spec)
 
@@ -242,6 +239,14 @@ def test_cpu_int4_accuracy_and_store_adapter_partial_isolation() -> None:
         assert get_res[2].ok and get_res[2].value is None
         mae = float(np.mean(np.abs(dst0.astype(np.float32) - arr.astype(np.float32))))
         assert mae < 0.15
+
+    good = bytearray(arr_f32.nbytes)
+    results = adapter.get_batch(["fp32-0"] * 2, dsts=[memoryview(b"ro"), good])
+    assert [r.ok for r in results] == [False, True]
+    assert bytes(good) == provider.decode(store.objects[adapter.storage_key("fp32-0")])
+    limited = bytearray(len(good))
+    assert not adapter.get_batch(["fp32-0"], dsts=[limited], max_output=1)[0].ok
+    assert limited == bytes(len(good))
 
     with pytest.raises(PartialBatchError):
         adapter.get_batch(["fp32-0", "fp32-1"], strict=True)
