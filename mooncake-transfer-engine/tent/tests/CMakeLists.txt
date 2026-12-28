@@ -86,8 +86,6 @@ add_executable(peer_exit_watcher_test peer_exit_watcher_test.cpp
                                       ../src/runtime/peer_exit_watcher.cpp)
 target_link_libraries(peer_exit_watcher_test PRIVATE tent_common glog::glog
                                                      gtest gtest_main pthread)
-target_link_options(peer_exit_watcher_test PRIVATE "-Wl,--wrap=poll"
-                    "-Wl,--wrap=__poll_chk")
 target_include_directories(peer_exit_watcher_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME peer_exit_watcher_test COMMAND peer_exit_watcher_test)

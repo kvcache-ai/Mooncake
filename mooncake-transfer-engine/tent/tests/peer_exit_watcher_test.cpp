@@ -15,7 +15,7 @@
 #include "tent/runtime/peer_exit_watcher.h"
 
 #include <gtest/gtest.h>
-#include <poll.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,65 +28,11 @@
 #include <thread>
 #include <utility>
 
-namespace {
-
-thread_local int readiness_interrupts = 0;
-thread_local int readiness_error = 0;
-std::atomic<int> watcher_poll_error{0};
-
-bool failReadinessProbe(nfds_t count, int timeout) {
-    if (timeout == -1 && count >= 3) {
-        const int error =
-            watcher_poll_error.exchange(0, std::memory_order_acq_rel);
-        if (error != 0) {
-            errno = error;
-            return true;
-        }
-        return false;
-    }
-    // Inject failures only into the calling test thread's readiness probe.
-    if (count != 1 || timeout != 0) return false;
-    if (readiness_interrupts > 0) {
-        --readiness_interrupts;
-        errno = EINTR;
-        return true;
-    }
-    if (readiness_error != 0) {
-        errno = std::exchange(readiness_error, 0);
-        return true;
-    }
-    return false;
-}
-
-}  // namespace
-
-extern "C" int __real_poll(pollfd*, nfds_t, int);
-
-extern "C" int __wrap_poll(pollfd* fds, nfds_t count, int timeout) {
-    if (failReadinessProbe(count, timeout)) return -1;
-    return __real_poll(fds, count, timeout);
-}
-
-#ifdef __GLIBC__
-// Fortified builds may call __poll_chk in place of poll.
-extern "C" int __real___poll_chk(pollfd*, nfds_t, int, size_t);
-
-extern "C" int __wrap___poll_chk(pollfd* fds, nfds_t count, int timeout,
-                                 size_t size) {
-    if (failReadinessProbe(count, timeout)) return -1;
-    return __real___poll_chk(fds, count, timeout, size);
-}
-#endif
-
 namespace mooncake {
 namespace tent {
 
 class PeerExitWatcherTestPeer {
    public:
-    static PeerExitWatcher withOpener(PeerExitWatcher::PidfdOpener opener) {
-        return PeerExitWatcher(std::move(opener));
-    }
-
     static std::weak_ptr<void> weakState(const PeerExitWatcher& watcher) {
         return watcher.state_;
     }
@@ -252,6 +198,38 @@ TEST(PeerExitWatcherTest, NotifiesOnChildExitAndReusesSinglePidfd) {
     EXPECT_TRUE(child.reap());
 }
 
+TEST(PeerExitWatcherTest, ConcurrentResubscriptionKeepsOnlyTheLastWatch) {
+    ChildProcess child;
+    ASSERT_GT(child.pid(), 0);
+    std::promise<pid_t> exited;
+    PeerExitWatcher watcher;
+    SubscriptionId id;
+    ASSERT_TRUE(watcher.watch(child.pid(), [](pid_t) { ADD_FAILURE(); }, &id));
+    if (id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
+    watcher.unwatch(id);
+    auto churn = [&] {
+        for (int i = 0; i < 64; ++i) {
+            SubscriptionId id;
+            ASSERT_TRUE(
+                watcher.watch(child.pid(), [](pid_t) { ADD_FAILURE(); }, &id));
+            ASSERT_NE(id, kInvalid);
+            watcher.unwatch(id);
+        }
+    };
+    auto other = std::async(std::launch::async, churn);
+    churn();
+    other.get();
+    EXPECT_EQ(watcher.watchedPidCount(), 0);
+    EXPECT_EQ(watcher.subscriptionCount(), 0);
+    ASSERT_TRUE(watcher.watch(
+        child.pid(), [&](pid_t pid) { exited.set_value(pid); }, &id));
+    ASSERT_NE(id, kInvalid);
+    child.exit();
+    auto result = exited.get_future();
+    ASSERT_EQ(result.wait_for(kTimeout), std::future_status::ready);
+    EXPECT_EQ(result.get(), child.pid());
+}
+
 TEST(PeerExitWatcherTest, RejectsExitedAndZombieProcess) {
     ChildProcess child;
     const pid_t pid = child.pid();
@@ -315,7 +293,9 @@ TEST(PeerExitWatcherTest,
     auto callback_entered = entered.get_future();
     auto callback_gate = proceed.get_future();
     std::atomic<bool> finished{false};
-    SubscriptionId inflight_id, other_id, live_id;
+    SubscriptionId inflight_id, other_id, live_id, pending_id;
+    auto resource = std::make_shared<int>(0);
+    std::weak_ptr<int> pending_resource = resource;
     PeerExitWatcher watcher;
     ReleaseCallback release(proceed);
     const auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
@@ -333,11 +313,16 @@ TEST(PeerExitWatcherTest,
     if (inflight_id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
     ASSERT_TRUE(watcher.watch(child.pid(), unexpected_exit, &other_id));
     ASSERT_NE(other_id, kInvalid);
+    ASSERT_TRUE(watcher.watch(
+        child.pid(), [resource](pid_t) { ADD_FAILURE(); }, &pending_id));
+    resource.reset();
     ASSERT_TRUE(watcher.watch(other_child.pid(), [](pid_t) {}, &live_id));
     ASSERT_NE(live_id, kInvalid);
 
     child.exit();
     ASSERT_EQ(callback_entered.wait_for(kTimeout), std::future_status::ready);
+    watcher.unwatch(pending_id);
+    EXPECT_TRUE(pending_resource.expired());
     // The worker is held in the first callback while a still-registered PID
     // exits, so watch() must check the existing pidfd itself.
     other_child.exit();
@@ -425,65 +410,41 @@ TEST(PeerExitWatcherTest, CallbackCanShutdownWhileAnotherThreadJoins) {
     EXPECT_TRUE(child.reap());
 }
 
-TEST(PeerExitWatcherTest, GracefulFallbackWhenPidfdUnsupportedOrDenied) {
-    for (const int error : {ENOSYS, EPERM, EMFILE, ENFILE, ESRCH}) {
-        auto watcher =
-            PeerExitWatcherTestPeer::withOpener([error](pid_t, int& fd_error) {
-                fd_error = error;
-                return -1;
-            });
-        SubscriptionId id = 1;
-        EXPECT_EQ(watcher.watch(
-                      getpid() + 1, [](pid_t) { ADD_FAILURE(); }, &id),
-                  error != ESRCH);
-        EXPECT_EQ(id, kInvalid);
-        EXPECT_FALSE(watcher.isRunning());
-        EXPECT_EQ(watcher.watchedPidCount(), 0);
-        EXPECT_EQ(watcher.subscriptionCount(), 0);
+class ScopedFdLimit {
+   public:
+    bool lower(rlim_t limit) {
+        if (getrlimit(RLIMIT_NOFILE, &original_) != 0) return false;
+        const rlimit reduced{limit, original_.rlim_max};
+        return setrlimit(RLIMIT_NOFILE, &reduced) == 0;
     }
-}
+    ~ScopedFdLimit() {
+        if (original_.rlim_max) {
+            EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &original_), 0);
+        }
+    }
 
-TEST(PeerExitWatcherTest, RetriesPollInterruptDuringReadinessCheck) {
+   private:
+    rlimit original_{};
+};
+
+TEST(PeerExitWatcherTest, DescriptorExhaustionLeavesLivePeerUnmonitored) {
     ChildProcess child;
     ASSERT_GT(child.pid(), 0);
     PeerExitWatcher watcher;
-    const auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
     SubscriptionId id = 1;
-
-    readiness_interrupts = 2;
-    const bool watched = watcher.watch(child.pid(), unexpected_exit, &id);
-    const int interrupts_left = std::exchange(readiness_interrupts, 0);
-    if (watched && id == kInvalid && interrupts_left == 2)
-        GTEST_SKIP() << "pidfd is unavailable";
-    ASSERT_TRUE(watched);
-    ASSERT_NE(id, kInvalid);
-    EXPECT_EQ(interrupts_left, 0);
-
-    SubscriptionId second_id = 1;
-    readiness_interrupts = 2;
-    const bool watched_again =
-        watcher.watch(child.pid(), unexpected_exit, &second_id);
-    EXPECT_EQ(std::exchange(readiness_interrupts, 0), 0);
-    ASSERT_TRUE(watched_again);
-    ASSERT_NE(second_id, kInvalid);
-    EXPECT_NE(second_id, id);
-
-    readiness_error = EIO;
-    SubscriptionId failed_id = 1;
-    EXPECT_TRUE(watcher.watch(child.pid(), unexpected_exit, &failed_id));
-    EXPECT_EQ(std::exchange(readiness_error, 0), 0);
-    EXPECT_EQ(failed_id, kInvalid);
-    EXPECT_EQ(watcher.subscriptionCount(), 2);
-
-    PeerExitWatcher fresh_watcher;
-    readiness_error = EIO;
-    failed_id = 1;
-    EXPECT_TRUE(fresh_watcher.watch(child.pid(), unexpected_exit, &failed_id));
-    EXPECT_EQ(std::exchange(readiness_error, 0), 0);
-    EXPECT_EQ(failed_id, kInvalid);
-    EXPECT_FALSE(fresh_watcher.isRunning());
-    EXPECT_EQ(fresh_watcher.watchedPidCount(), 0);
-    EXPECT_EQ(fresh_watcher.subscriptionCount(), 0);
+    {
+        ScopedFdLimit limit;
+        ASSERT_TRUE(limit.lower(0));
+        EXPECT_TRUE(
+            watcher.watch(child.pid(), [](pid_t) { ADD_FAILURE(); }, &id));
+    }
+    EXPECT_EQ(id, kInvalid);
+    EXPECT_FALSE(watcher.isRunning());
+    EXPECT_EQ(watcher.watchedPidCount(), 0);
+    EXPECT_EQ(watcher.subscriptionCount(), 0);
+    ASSERT_TRUE(watcher.watch(child.pid(), [](pid_t) { ADD_FAILURE(); }, &id));
+    if (id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
+    watcher.unwatch(id);
 }
 
 TEST(PeerExitWatcherTest, CallbackReleasingLastOwnerDoesNotTerminate) {
@@ -521,55 +482,59 @@ TEST(PeerExitWatcherTest, CallbackReleasingLastOwnerDoesNotTerminate) {
 }
 
 TEST(PeerExitWatcherTest, MonitorLostNotifiesActiveWatchersWithoutClosingLive) {
-    ChildProcess first_child;
-    ChildProcess second_child;
-    ASSERT_GT(first_child.pid(), 0);
-    ASSERT_GT(second_child.pid(), 0);
-    auto watcher = std::make_shared<PeerExitWatcher>();
-    const auto weak_state = PeerExitWatcherTestPeer::weakState(*watcher);
-    auto first_lost = std::make_shared<std::promise<pid_t>>();
-    auto second_lost = std::make_shared<std::promise<pid_t>>();
-    auto first_lost_future = first_lost->get_future();
-    auto second_lost_future = second_lost->get_future();
-    SubscriptionId first_id = kInvalid;
-    SubscriptionId second_id = kInvalid;
-
-    ASSERT_TRUE(watcher->watch(
-        first_child.pid(), [](pid_t) { ADD_FAILURE(); }, &first_id,
-        [first_lost](pid_t pid) { first_lost->set_value(pid); }));
-    if (first_id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
-
-    watcher_poll_error.store(EIO, std::memory_order_release);
-    ASSERT_TRUE(watcher->watch(
-        second_child.pid(), [](pid_t) { ADD_FAILURE(); }, &second_id,
-        [owner = watcher, second_lost](pid_t pid) {
-            EXPECT_FALSE(owner->isRunning());
-            auto sub_id = SubscriptionId{1};
-            EXPECT_TRUE(
-                owner->watch(pid, [](pid_t) { ADD_FAILURE(); }, &sub_id));
-            EXPECT_EQ(sub_id, kInvalid);
-            owner->shutdown();
-            EXPECT_FALSE(owner->watch(pid, [](pid_t) {}));
-            second_lost->set_value(pid);
-        }));
-    ASSERT_NE(second_id, kInvalid);
-    watcher.reset();
-
-    ASSERT_EQ(first_lost_future.wait_for(kTimeout), std::future_status::ready);
-    ASSERT_EQ(second_lost_future.wait_for(kTimeout), std::future_status::ready);
-    EXPECT_EQ(first_lost_future.get(), first_child.pid());
-    EXPECT_EQ(second_lost_future.get(), second_child.pid());
-
-    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    while (!weak_state.expired() &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
+    ChildProcess live;
+    ChildProcess trigger;
+    ASSERT_GT(live.pid(), 0);
+    ASSERT_GT(trigger.pid(), 0);
+    std::promise<void> entered, proceed;
+    auto gate = proceed.get_future();
+    std::promise<pid_t> first, second;
+    auto first_lost = first.get_future();
+    auto second_lost = second.get_future();
+    PeerExitWatcher watcher;
+    ReleaseCallback release(proceed);
+    SubscriptionId id;
+    ASSERT_TRUE(watcher.watch(
+        trigger.pid(),
+        [&](pid_t) {
+            entered.set_value();
+            gate.wait();
+        },
+        &id));
+    if (id == kInvalid) GTEST_SKIP() << "pidfd is unavailable";
+    auto unexpected_exit = [](pid_t) { ADD_FAILURE(); };
+    ASSERT_TRUE(watcher.watch(live.pid(), unexpected_exit, &id, [&](pid_t pid) {
+        EXPECT_FALSE(watcher.isRunning());
+        SubscriptionId retry = 1;
+        EXPECT_TRUE(watcher.watch(pid, [](pid_t) { ADD_FAILURE(); }, &retry));
+        EXPECT_EQ(retry, kInvalid);
+        first.set_value(pid);
+    }));
+    ASSERT_NE(id, kInvalid);
+    ASSERT_TRUE(watcher.watch(live.pid(), unexpected_exit, &id,
+                              [&](pid_t pid) { second.set_value(pid); }));
+    ASSERT_NE(id, kInvalid);
+    trigger.exit();
+    ASSERT_EQ(entered.get_future().wait_for(kTimeout),
+              std::future_status::ready);
+    {
+        // Linux poll rejects nfds > RLIMIT_NOFILE, even for already-open fds.
+        ScopedFdLimit limit;
+        ASSERT_TRUE(limit.lower(0));
+        EXPECT_TRUE(watcher.watch(live.pid(), unexpected_exit, &id));
+        EXPECT_EQ(id, kInvalid);
+        release.release();
+        ASSERT_EQ(first_lost.wait_for(kTimeout), std::future_status::ready);
+        ASSERT_EQ(second_lost.wait_for(kTimeout), std::future_status::ready);
     }
-    EXPECT_TRUE(weak_state.expired());
-    first_child.exit();
-    second_child.exit();
-    EXPECT_TRUE(first_child.reap());
-    EXPECT_TRUE(second_child.reap());
+    EXPECT_EQ(first_lost.get(), live.pid());
+    EXPECT_EQ(second_lost.get(), live.pid());
+    EXPECT_FALSE(watcher.isRunning());
+    id = 1;
+    EXPECT_TRUE(watcher.watch(live.pid(), unexpected_exit, &id));
+    EXPECT_EQ(id, kInvalid);
+    watcher.shutdown();
+    EXPECT_FALSE(watcher.watch(live.pid(), unexpected_exit));
 }
 
 }  // namespace
