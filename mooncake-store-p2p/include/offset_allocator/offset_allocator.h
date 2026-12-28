@@ -102,11 +102,11 @@ class OffsetAllocationHandle {
 };
 
 struct OffsetAllocatorMetrics {
-    uint64_t allocated_size;        // Total bytes currently allocated
-    uint64_t allocated_num;         // Number of active allocations
-    uint64_t largest_free_region;   // Size of largest contiguous free region
-    uint64_t total_free_space;      // Total free space available
-    const uint64_t capacity;        // Total capacity of the allocator
+    uint64_t allocated_size;       // Total bytes currently allocated
+    uint64_t allocated_num;        // Number of active allocations
+    uint64_t largest_free_region;  // Size of largest contiguous free region
+    uint64_t total_free_space;     // Total free space available
+    const uint64_t capacity;       // Total capacity of the allocator
 };
 
 // Stream output operator for OffsetAllocatorMetrics

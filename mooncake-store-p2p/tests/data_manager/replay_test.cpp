@@ -183,9 +183,9 @@ class Replay {
     uint64_t rectify_calls() const { return rectify_calls_; }
 
     /** Tokens minted during the trace, addressed by name rather than value. */
-    std::map<std::string, UUID> tokens;
+    std::map<std::string, UUID> tokens_;
     /** Buffers handed out by PreWrite, so a later step can fill them. */
-    std::map<std::string, RemoteBufferDesc> buffers;
+    std::map<std::string, RemoteBufferDesc> buffers_;
 
    private:
     std::shared_ptr<TransferEngine> transfer_engine_;
@@ -335,8 +335,8 @@ std::vector<Step> BuildTrace() {
     steps.emplace_back("prewrite", [SMALL](Replay& r) {
         auto result = r.manager().pre_write("diff/forward", SMALL);
         if (!result) return Err(result.error());
-        r.tokens["forward"] = result->write_operation_id;
-        r.buffers["forward"] = result->remote_buffer;
+        r.tokens_["forward"] = result->write_operation_id;
+        r.buffers_["forward"] = result->remote_buffer;
         // The size is stable across runs.
         return "ok size=" + std::to_string(result->remote_buffer.size);
     });
@@ -349,9 +349,9 @@ std::vector<Step> BuildTrace() {
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("commit", [SMALL](Replay& r) {
-        auto pre = r.tokens.find("forward");
-        auto buffer = r.buffers.find("forward");
-        if (pre == r.tokens.end() || buffer == r.buffers.end()) {
+        auto pre = r.tokens_.find("forward");
+        auto buffer = r.buffers_.find("forward");
+        if (pre == r.tokens_.end() || buffer == r.buffers_.end()) {
             return std::string("err:no-token");
         }
         // Filled through the address PreWrite published, exactly as a peer
@@ -374,7 +374,7 @@ std::vector<Step> BuildTrace() {
                        [](Replay& r) { return DoQuery(r, "diff/forward"); });
     steps.emplace_back("commit again", [](Replay& r) {
         auto result =
-            r.manager().write_commit("diff/forward", r.tokens["forward"]);
+            r.manager().write_commit("diff/forward", r.tokens_["forward"]);
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("revoke unknown", [](Replay& r) {
@@ -395,13 +395,13 @@ std::vector<Step> BuildTrace() {
     steps.emplace_back("pin", [](Replay& r) {
         auto result = r.manager().pin_key("diff/obj/1");
         if (!result) return Err(result.error());
-        r.tokens["pin1"] = result->read_operation_id;
+        r.tokens_["pin1"] = result->read_operation_id;
         return "ok size=" + std::to_string(result->remote_buffer.size);
     });
     steps.emplace_back("pin again", [](Replay& r) {
         auto result = r.manager().pin_key("diff/obj/1");
         if (!result) return Err(result.error());
-        return std::string(result->read_operation_id == r.tokens["pin1"]
+        return std::string(result->read_operation_id == r.tokens_["pin1"]
                                ? "ok same-token"
                                : "ok new-token");
     });
@@ -414,8 +414,8 @@ std::vector<Step> BuildTrace() {
         return result ? std::string("ok") : Err(result.error());
     });
     steps.emplace_back("unpin twice", [](Replay& r) {
-        auto first = r.manager().unpin_key("diff/obj/1", r.tokens["pin1"]);
-        auto second = r.manager().unpin_key("diff/obj/1", r.tokens["pin1"]);
+        auto first = r.manager().unpin_key("diff/obj/1", r.tokens_["pin1"]);
+        auto second = r.manager().unpin_key("diff/obj/1", r.tokens_["pin1"]);
         return (first ? std::string("ok") : Err(first.error())) + "/" +
                (second ? std::string("ok") : Err(second.error()));
     });

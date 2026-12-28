@@ -40,7 +40,7 @@
 
 DEFINE_string(master_path, "./mooncake-store-p2p/src/mooncake_p2p_master",
               "Path to the P2P master executable");
-FLAG_out_dir;
+FLAG_OUT_DIR;
 DEFINE_string(clientctl_path, "./mooncake-store-p2p/tests/e2e/clientctl_p2p",
               "Path to the clientctl executable");
 DEFINE_string(redis_endpoint, "127.0.0.1:6379",

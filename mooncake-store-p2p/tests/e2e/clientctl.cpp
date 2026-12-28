@@ -15,8 +15,8 @@
 #include "e2e_utils.h"
 
 // Command line flags
-USE_engine_flags DEFINE_string(master_server_entry, "localhost:50051",
-                               "Master server address");
+USE_ENGINE_FLAGS;
+DEFINE_string(master_server_entry, "localhost:50051", "Master server address");
 DEFINE_string(p2p_local_transfer_mode, "memcpy",
               "P2P local transfer mode: memcpy or te");
 DEFINE_string(redis_cluster_id, "",

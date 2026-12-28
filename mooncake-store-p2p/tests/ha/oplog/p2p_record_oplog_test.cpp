@@ -41,13 +41,13 @@ class FailingOpLogStore : public OpLogStore {
     ErrorCode init() override { return ErrorCode::OK; }
     ErrorCode write_op_log(const OpLogEntry& entry, bool sync) override {
         (void)entry;
-        ++write_attempts;
-        last_sync = sync;
+        ++write_attempts_;
+        last_sync_ = sync;
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    size_t write_attempts{0};
-    bool last_sync{true};
+    size_t write_attempts_{0};
+    bool last_sync_{true};
     ErrorCode read_op_log(uint64_t sequence_id, OpLogEntry& entry) override {
         (void)sequence_id;
         (void)entry;
@@ -299,11 +299,11 @@ TEST_F(P2PRecordOpLogTest, CrashEnqueueFailureStillCleansLocallyWithoutRetry) {
 
     EXPECT_EQ(service.get_client_manager().get_client(client_id), nullptr);
     EXPECT_EQ(service.get_key_count(), 0u);
-    EXPECT_EQ(failing_store->write_attempts, 1u);
-    EXPECT_FALSE(failing_store->last_sync);
+    EXPECT_EQ(failing_store->write_attempts_, 1u);
+    EXPECT_FALSE(failing_store->last_sync_);
 
     P2PRecordOpLogTestPeer::run_monitor(service.get_client_manager());
-    EXPECT_EQ(failing_store->write_attempts, 1u);
+    EXPECT_EQ(failing_store->write_attempts_, 1u);
 }
 
 TEST_F(P2PRecordOpLogTest, RegisterClientRecordsOpLog) {
