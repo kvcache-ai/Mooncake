@@ -24,6 +24,7 @@
 #include "common/network.h"
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
+#include "metrics_reporter.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
@@ -207,6 +208,11 @@ std::string WriteTenantQuotaPolicyForTest(
 
 class MasterAdminServerTest : public ::testing::Test {
    protected:
+    // The DFS root and environment must outlive the bound service, even
+    // when an assertion returns early from the test body.
+    std::optional<DfsAdminEnvironment> dfs_env_;
+    AdminRuntime runtime_;
+    MetricsReporter reporter_{runtime_};
     struct HttpResponse {
         int http_status;
         std::string body;
@@ -214,7 +220,7 @@ class MasterAdminServerTest : public ::testing::Test {
 
     void SetUp() override {}
 
-    void TearDown() override {}
+    void TearDown() override { runtime_.SetServiceDelegate(nullptr); }
 
     static std::string BaseUrl(int port) {
         return "http://127.0.0.1:" + std::to_string(port);
@@ -255,18 +261,19 @@ class MasterAdminServerTest : public ::testing::Test {
 // =========================================================================
 
 TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
-    DfsAdminEnvironment env(true);
+    dfs_env_.emplace(true);
     WrappedMasterServiceConfig config;
     config.default_kv_lease_ttl = 5000;
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
     const std::string path = "/api/v1/dfs/shard_count";
 
     auto before = HttpGet(port, path);
@@ -302,18 +309,19 @@ TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
 }
 
 TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
-    DfsAdminEnvironment env(true);
+    dfs_env_.emplace(true);
     WrappedMasterServiceConfig config;
     config.default_kv_lease_ttl = 5000;
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
     const std::string path = "/api/v1/dfs/shard_count";
 
     // Declare futures first so a failed assertion releases the held workers
@@ -365,18 +373,19 @@ TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
 }
 
 TEST_F(MasterAdminServerTest, DfsShardCountRejectsDisabledBackend) {
-    DfsAdminEnvironment env(false);
+    dfs_env_.emplace(false);
     WrappedMasterServiceConfig config;
     config.default_kv_lease_ttl = 5000;
     config.enable_metric_reporting = false;
     config.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
     const std::string path = "/api/v1/dfs/shard_count";
     EXPECT_EQ(HttpGet(port, path).http_status, 409);
     EXPECT_EQ(HttpPutJson(port, path, R"({"shard_count":3})").http_status, 409);
@@ -385,9 +394,9 @@ TEST_F(MasterAdminServerTest, DfsShardCountRejectsDisabledBackend) {
 
 TEST_F(MasterAdminServerTest, DfsShardCountRejectsUnavailableService) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
     const std::string path = "/api/v1/dfs/shard_count";
     EXPECT_EQ(HttpGet(port, path).http_status, 503);
     EXPECT_EQ(HttpPutJson(port, path, R"({"shard_count":3})").http_status, 503);
@@ -396,9 +405,9 @@ TEST_F(MasterAdminServerTest, DfsShardCountRejectsUnavailableService) {
 
 TEST_F(MasterAdminServerTest, MetricsEndpointReturns200) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
 
     auto resp = HttpGet(port, "/metrics");
     EXPECT_EQ(resp.http_status, 200);
@@ -409,9 +418,9 @@ TEST_F(MasterAdminServerTest, MetricsEndpointReturns200) {
 
 TEST_F(MasterAdminServerTest, MetricsSummaryEndpointReturns200) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
 
     auto resp = HttpGet(port, "/metrics/summary");
     EXPECT_EQ(resp.http_status, 200);
@@ -423,9 +432,9 @@ TEST_F(MasterAdminServerTest, MetricsSummaryEndpointReturns200) {
 
 TEST_F(MasterAdminServerTest, HealthEndpointReturns200InStandby) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
 
     auto resp = HttpGet(port, "/health");
     EXPECT_EQ(resp.http_status, 200);
@@ -437,9 +446,9 @@ TEST_F(MasterAdminServerTest, HealthEndpointReturns200InStandby) {
 
 TEST_F(MasterAdminServerTest, HealthEndpointReturns200InServing) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
 
     auto resp = HttpGet(port, "/health");
     EXPECT_EQ(resp.http_status, 200);
@@ -450,9 +459,9 @@ TEST_F(MasterAdminServerTest, HealthEndpointReturns200InServing) {
 
 TEST_F(MasterAdminServerTest, VersionEndpointReturnsVersion) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
 
     auto resp = HttpGet(port, "/version");
     EXPECT_EQ(resp.http_status, 200);
@@ -466,9 +475,9 @@ TEST_F(MasterAdminServerTest, VersionEndpointReturnsVersion) {
 
 TEST_F(MasterAdminServerTest, VersionEndpointAvailableInStandby) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
 
     auto resp = HttpGet(port, "/version");
     EXPECT_EQ(resp.http_status, 200);
@@ -479,10 +488,10 @@ TEST_F(MasterAdminServerTest, VersionEndpointAvailableInStandby) {
 
 TEST_F(MasterAdminServerTest, HealthEndpointIncludesLeaderInfoWhenSet) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
-    admin.SetObservedLeader(ha::MasterView{
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetObservedLeader(ha::MasterView{
         .leader_address = "10.0.0.1:19000",
         .view_version = 42,
     });
@@ -498,9 +507,9 @@ TEST_F(MasterAdminServerTest, HealthEndpointIncludesLeaderInfoWhenSet) {
 
 TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForServing) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
 
     auto resp = HttpGet(port, "/role");
     EXPECT_EQ(resp.http_status, 200);
@@ -511,9 +520,9 @@ TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForServing) {
 
 TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForStandby) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
 
     auto resp = HttpGet(port, "/role");
     EXPECT_EQ(resp.http_status, 200);
@@ -524,9 +533,9 @@ TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForStandby) {
 
 TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForCandidate) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
 
     auto resp = HttpGet(port, "/role");
     EXPECT_EQ(resp.http_status, 200);
@@ -537,9 +546,9 @@ TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForCandidate) {
 
 TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForRecovering) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kRecovering);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kRecovering);
 
     auto resp = HttpGet(port, "/role");
     EXPECT_EQ(resp.http_status, 200);
@@ -550,25 +559,25 @@ TEST_F(MasterAdminServerTest, RoleEndpointReturnsCorrectRoleForRecovering) {
 
 TEST_F(MasterAdminServerTest, HaStatusEndpointReturnsCorrectState) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
 
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
     auto resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "standby");
 
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "serving");
 
-    admin.SetRuntimeState(ha::MasterRuntimeState::kRecovering);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kRecovering);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "recovering");
 
-    admin.SetRuntimeState(ha::MasterRuntimeState::kCatchingUp);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kCatchingUp);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "catching_up");
@@ -578,7 +587,7 @@ TEST_F(MasterAdminServerTest, HaStatusEndpointReturnsCorrectState) {
 
 TEST_F(MasterAdminServerTest, LeaderEndpointWithoutLeader) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
 
     auto resp = HttpGet(port, "/leader");
@@ -590,9 +599,9 @@ TEST_F(MasterAdminServerTest, LeaderEndpointWithoutLeader) {
 
 TEST_F(MasterAdminServerTest, LeaderEndpointWithLeader) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetObservedLeader(ha::MasterView{
+    runtime_.SetObservedLeader(ha::MasterView{
         .leader_address = "192.168.1.1:19000",
         .view_version = 5,
     });
@@ -608,9 +617,9 @@ TEST_F(MasterAdminServerTest, LeaderEndpointWithLeader) {
 
 TEST_F(MasterAdminServerTest, LeaderEndpointAfterClearingLeader) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetObservedLeader(ha::MasterView{
+    runtime_.SetObservedLeader(ha::MasterView{
         .leader_address = "192.168.1.1:19000",
         .view_version = 5,
     });
@@ -618,7 +627,7 @@ TEST_F(MasterAdminServerTest, LeaderEndpointAfterClearingLeader) {
     auto resp = HttpGet(port, "/leader");
     EXPECT_NE(resp.body.find("\"present\":true"), std::string::npos);
 
-    admin.SetObservedLeader(std::nullopt);
+    runtime_.SetObservedLeader(std::nullopt);
     resp = HttpGet(port, "/leader");
     EXPECT_NE(resp.body.find("\"present\":false"), std::string::npos);
 
@@ -627,9 +636,9 @@ TEST_F(MasterAdminServerTest, LeaderEndpointAfterClearingLeader) {
 
 TEST_F(MasterAdminServerTest, AllAlwaysAvailableEndpointsInStartingState) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStarting);
 
     auto metrics = HttpGet(port, "/metrics");
     EXPECT_EQ(metrics.http_status, 200);
@@ -658,9 +667,9 @@ TEST_F(MasterAdminServerTest, AllAlwaysAvailableEndpointsInStartingState) {
 
 TEST_F(MasterAdminServerTest, AlwaysAvailableEndpointsInLeaderWarmup) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kLeaderWarmup);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kLeaderWarmup);
 
     auto role = HttpGet(port, "/role");
     EXPECT_EQ(role.body, "leader");
@@ -675,7 +684,7 @@ TEST_F(MasterAdminServerTest, AlwaysAvailableEndpointsInLeaderWarmup) {
 
 TEST_F(MasterAdminServerTest, RoleWithAllStates) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
 
     // MasterRuntimeRoleToString groups kStarting/kStandby/kCandidate/
@@ -694,7 +703,7 @@ TEST_F(MasterAdminServerTest, RoleWithAllStates) {
     };
 
     for (const auto& tc : cases) {
-        admin.SetRuntimeState(tc.state);
+        runtime_.SetRuntimeState(tc.state);
         auto resp = HttpGet(port, "/role");
         EXPECT_EQ(resp.body, tc.expected_role)
             << "Unexpected role for state "
@@ -706,9 +715,9 @@ TEST_F(MasterAdminServerTest, RoleWithAllStates) {
 
 TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStandby);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStandby);
 
     const std::string unavailable_msg = "service plane is not active";
 
@@ -767,6 +776,59 @@ TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest, RemoveAllDistinguishesTenantAndGlobalRequests) {
+    const auto path = WriteTenantQuotaPolicyForTest(
+        {{"tenant-a", 1024 * 1024}, {"tenant-b", 1024 * 1024}});
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    config.enable_multi_tenants = true;
+    config.tenant_quota_connector_type = "file";
+    config.tenant_quota_connector_uri = path;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "admin_remove_all";
+    segment.base = 0x600000000;
+    segment.size = 8 * 1024 * 1024;
+    const auto client_id = generate_uuid();
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ReplicateConfig cfg;
+    cfg.replica_num = 1;
+    for (const auto* tenant : {"tenant-a", "tenant-b"}) {
+        ASSERT_TRUE(
+            service->PutStart(client_id, "key", 1024, cfg, tenant).has_value());
+        ASSERT_TRUE(service
+                        ->PutEnd(client_id, ObjectMeta{"key", std::nullopt},
+                                 ReplicaType::MEMORY, tenant)
+                        .has_value());
+    }
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
+    ASSERT_TRUE(admin.Start());
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
+    auto& metrics = MasterMetricManager::instance();
+    const auto before = metrics.get_remove_all_requests();
+    ASSERT_EQ(
+        HttpPostJson(port, "/api/v1/remove_all?tenant_id=tenant-a&force=true",
+                     "{}")
+            .http_status,
+        200);
+    EXPECT_FALSE(service->ExistKey("key", "tenant-a").value());
+    EXPECT_TRUE(service->ExistKey("key", "tenant-b").value());
+    ASSERT_EQ(
+        HttpPostJson(port, "/api/v1/remove_all?force=true", "{}").http_status,
+        200);
+    EXPECT_FALSE(service->ExistKey("key", "tenant-b").value());
+    EXPECT_EQ(metrics.get_remove_all_requests(), before + 2);
+    admin.Stop();
+    std::filesystem::remove(path);
+}
+
 TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
     const std::string policy_path = WriteTenantQuotaPolicyForTest({});
     WrappedMasterServiceConfig svc_config;
@@ -786,11 +848,12 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
     ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto upsert = HttpPutJson(port, "/api/v1/tenant_quotas?tenant_id=tenant-a",
                               "{\"requested_quota_bytes\":800}");
@@ -870,11 +933,12 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminValidationErrors) {
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto missing_tenant = HttpPutJson(port, "/api/v1/tenant_quotas",
                                       "{\"requested_quota_bytes\":100}");
@@ -914,11 +978,12 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminDisabledModeReturns409) {
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto list = HttpGet(port, "/api/v1/tenant_quotas");
     EXPECT_EQ(list.http_status, 409);
@@ -965,16 +1030,18 @@ class MasterAdminServerWithServiceTest : public ::testing::Test {
 
         port_ = getFreeTcpPort();
         admin_ = std::make_unique<MasterAdminServer>(
-            static_cast<uint16_t>(port_), false);
+            static_cast<uint16_t>(port_), runtime_, reporter_);
         ASSERT_TRUE(admin_->Start());
-        admin_->SetRuntimeState(ha::MasterRuntimeState::kServing);
-        admin_->SetServiceDelegate(service_);
-        admin_->SetServiceAvailable(true);
+        runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+        runtime_.SetServiceDelegate(
+            WrappedMasterService::MakeAdminServicePort(service_));
+        runtime_.SetServiceAvailable(true);
     }
 
     static void TearDownTestSuite() {
         if (admin_) {
             admin_->Stop();
+            runtime_.SetServiceDelegate(nullptr);
             admin_.reset();
         }
         service_.reset();
@@ -1006,6 +1073,8 @@ class MasterAdminServerWithServiceTest : public ::testing::Test {
     }
 
     static std::shared_ptr<WrappedMasterService> service_;
+    inline static AdminRuntime runtime_;
+    inline static MetricsReporter reporter_{runtime_};
     static std::unique_ptr<MasterAdminServer> admin_;
     static int port_;
     static Segment segment_;
@@ -1093,6 +1162,9 @@ TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
     }
     ASSERT_TRUE(service_->GetReplicaList("batch-remove-leased").has_value());
 
+    auto& metrics = MasterMetricManager::instance();
+    const auto requests = metrics.get_remove_requests();
+    const auto failures = metrics.get_remove_failures();
     const auto response = HttpPostJson(
         "/api/v1/batch_remove?force=true",
         R"({"keys":["batch-remove-missing","batch-remove-deletable","batch-remove-leased"]})");
@@ -1100,6 +1172,8 @@ TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
     EXPECT_EQ(
         response.body,
         R"({"results":[{"key":"batch-remove-missing","error_code":-704},{"key":"batch-remove-deletable","error_code":0},{"key":"batch-remove-leased","error_code":-706}]})");
+    EXPECT_EQ(metrics.get_remove_requests(), requests + 3);
+    EXPECT_EQ(metrics.get_remove_failures(), failures + 2);
     EXPECT_FALSE(service_->ExistKey("batch-remove-deletable").value());
     EXPECT_TRUE(service_->ExistKey("batch-remove-leased").value());
 }
@@ -1157,6 +1231,23 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
     auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_NE(resp.body.find("\"buffer_address_\""), std::string::npos);
+}
+
+TEST_F(MasterAdminServerWithServiceTest, QueryKeyLogsRequestAndLatency) {
+    const auto old_verbosity = FLAGS_v;
+    FLAGS_v = 1;
+    ::testing::internal::CaptureStderr();
+    auto resp = HttpGet("/query_key?key=" + std::string(kDefaultKey));
+    const auto log = ::testing::internal::GetCapturedStderr();
+    FLAGS_v = old_verbosity;
+
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_NE(log.find("GetReplicaListForAdmin request: key=" +
+                       std::string(kDefaultKey)),
+              std::string::npos);
+    const auto response = log.find("GetReplicaListForAdmin response:");
+    ASSERT_NE(response, std::string::npos);
+    EXPECT_NE(log.find(", latency=", response), std::string::npos);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
@@ -1407,11 +1498,12 @@ TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
     ASSERT_EQ(assignments.size(), 1u);
 
     const int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
     auto response = HttpPostJson(
         port, "/api/v1/drain_jobs/cancel?job_id=" + UuidToString(*job_id), "");
     ASSERT_EQ(response.http_status, 200);
@@ -1653,16 +1745,17 @@ TEST_F(MasterAdminServerTest, ServiceUnavailableAfterDelegateCleared) {
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(resp.http_status, 200);
 
-    admin.SetServiceDelegate(nullptr);
+    runtime_.SetServiceDelegate(nullptr);
 
     resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(resp.http_status, 503);
@@ -1678,21 +1771,22 @@ TEST_F(MasterAdminServerTest, ServiceUnavailableAfterSetServiceAvailableFalse) {
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(resp.http_status, 200);
 
-    admin.SetServiceAvailable(false);
+    runtime_.SetServiceAvailable(false);
 
     resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(resp.http_status, 503);
 
-    admin.SetServiceAvailable(true);
+    runtime_.SetServiceAvailable(true);
     resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(resp.http_status, 200);
 
@@ -1735,11 +1829,12 @@ TEST_F(MasterAdminServerTest, MultipleSegmentsAndKeys) {
     }
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto seg_resp = HttpGet(port, "/get_all_segments");
     EXPECT_EQ(seg_resp.http_status, 200);
@@ -1820,11 +1915,12 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
         service->NotifyOffloadSuccess(client_id, {task}, {sm}).has_value());
 
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
-    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
-    admin.SetServiceDelegate(service);
-    admin.SetServiceAvailable(true);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    runtime_.SetServiceDelegate(
+        WrappedMasterService::MakeAdminServicePort(service));
+    runtime_.SetServiceAvailable(true);
 
     auto resp = HttpGet(port, "/batch_query_keys?keys=" + key);
     EXPECT_EQ(resp.http_status, 200);
@@ -1840,14 +1936,14 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
 TEST_F(MasterAdminServerTest,
        RuntimeStateProviderPullsDynamicStateAndClearsOnOverrideOrStop) {
     int port = getFreeTcpPort();
-    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    MasterAdminServer admin(static_cast<uint16_t>(port), runtime_, reporter_);
     ASSERT_TRUE(admin.Start());
 
     std::atomic<ha::MasterRuntimeState> dynamic_state{
         ha::MasterRuntimeState::kStandby};
     std::atomic<int> provider_calls{0};
-    admin.SetRuntimeState(ha::MasterRuntimeState::kStarting);
-    admin.SetRuntimeStateProvider([&] {
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kStarting);
+    runtime_.SetRuntimeStateProvider([&] {
         provider_calls.fetch_add(1, std::memory_order_relaxed);
         return dynamic_state.load(std::memory_order_acquire);
     });
@@ -1867,7 +1963,7 @@ TEST_F(MasterAdminServerTest,
     // state.
     const int calls_before_override =
         provider_calls.load(std::memory_order_relaxed);
-    admin.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
+    runtime_.SetRuntimeState(ha::MasterRuntimeState::kCandidate);
     resp = HttpGet(port, "/ha_status");
     EXPECT_EQ(resp.http_status, 200);
     EXPECT_EQ(resp.body, "candidate");
@@ -1877,7 +1973,7 @@ TEST_F(MasterAdminServerTest,
     // Re-registering a provider and calling Stop() clears it cleanly.
     auto canary = std::make_shared<int>(42);
     std::weak_ptr<int> weak_canary = canary;
-    admin.SetRuntimeStateProvider([canary = std::move(canary)] {
+    runtime_.SetRuntimeStateProvider([canary = std::move(canary)] {
         (void)canary;
         return ha::MasterRuntimeState::kStandby;
     });
