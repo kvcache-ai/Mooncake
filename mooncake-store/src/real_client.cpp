@@ -6382,8 +6382,9 @@ std::vector<int64_t> RealClient::batch_get_into_by_handles(
                     if (fast_res[j].has_value() && *fast_res[j] >= 0) {
                         out[idx] = *fast_res[j];
                     } else if (!fast_res[j].has_value() &&
-                               fast_res[j].error() ==
-                                   ErrorCode::TRANSFER_TIMEOUT) {
+                               !replica_handle::
+                                   ShouldFallbackToMasterOnHandleReadError(
+                                       fast_res[j].error())) {
                         // Do not reuse buffers[idx] while an in-flight READ
                         // may still complete into it.
                         out[idx] = to_py_ret(fast_res[j]);

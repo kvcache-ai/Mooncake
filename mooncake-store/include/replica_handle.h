@@ -124,6 +124,12 @@ inline int64_t EffectiveLeaseTtlMs(int64_t master_granted_ttl_ms) {
     return clamped > margin ? (clamped - margin) : 0;
 }
 
+// Timed-out RDMA READs may still complete into the caller's buffer; never reuse
+// the buffer for a Master fallback on TRANSFER_TIMEOUT.
+inline bool ShouldFallbackToMasterOnHandleReadError(ErrorCode err) {
+    return err != ErrorCode::TRANSFER_TIMEOUT;
+}
+
 // Wire layout (explicit little-endian, forward-compatible via header_size):
 //   [0..3]   magic ("MKH1")
 //   [4]      version (1)
