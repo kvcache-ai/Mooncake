@@ -333,5 +333,6 @@ jobs:
       label: ROCm
       artifact-pattern: mooncake-wheel-rocm-*
       expected-count: 5
+      build-result: ${{ needs.build.result }}
       publish-testpypi: true
     secrets: inherit

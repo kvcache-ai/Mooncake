@@ -256,4 +256,6 @@ jobs:
       label: Memfabric
       artifact-pattern: mooncake-wheel-memfabric-*
       expected-count: 10
+      build-result: ${{ needs.build.result }}
       publish-testpypi: false
+    secrets: inherit

@@ -253,4 +253,6 @@ jobs:
       label: MUSA
       artifact-pattern: mooncake-wheel-musa-*
       expected-count: 2
+      build-result: ${{ needs.build.result }}
       publish-testpypi: false
+    secrets: inherit

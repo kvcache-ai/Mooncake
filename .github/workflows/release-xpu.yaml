@@ -318,4 +318,6 @@ jobs:
       label: XPU
       artifact-pattern: mooncake-wheel-xpu-*
       expected-count: 5
+      build-result: ${{ needs.build.result }}
       publish-testpypi: false
+    secrets: inherit
