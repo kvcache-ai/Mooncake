@@ -2295,6 +2295,24 @@ class MasterService {
         uint64_t current_version_epoch,
         uint64_t dynamic_replication_version_epoch,
         const std::vector<std::string>& target_segments);
+    tl::expected<void, ErrorCode> ValidateReplicationTargetSegments(
+        const std::string& key, std::span<const std::string> tgt_segments);
+    tl::expected<void, ErrorCode> ValidateReplicationStartObject(
+        MetadataAccessorRW& accessor, const std::string& key);
+    tl::expected<void, ErrorCode> ValidateReplicationTask(
+        MetadataAccessorRW& accessor, const std::string& key,
+        const UUID& client_id, ReplicationTask::Type expected_type,
+        const char* operation,
+        const UUID& dynamic_replication_lease_id = UUID{},
+        uint64_t dynamic_replication_version_epoch = 0);
+    tl::expected<void, ErrorCode> RevokeReplicationTask(
+        const UUID& client_id, const std::string& key,
+        const TenantId& tenant_id, ReplicationTask::Type expected_type,
+        const UUID& dynamic_replication_lease_id = UUID{},
+        uint64_t dynamic_replication_version_epoch = 0);
+    tl::expected<Replica*, ErrorCode> ValidateEndSourceOrCleanup(
+        MetadataAccessorRW& accessor, const std::string& key,
+        ReplicationTask::Type expected_type);
 
     const bool enable_oplog_;
     const bool weight_management_mutations_enabled_;
