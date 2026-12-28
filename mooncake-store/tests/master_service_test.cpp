@@ -680,10 +680,18 @@ TEST_F(MasterServiceTest, EvictDiskReplicaRespectsLocalDiskUnitPolicy) {
         EXPECT_EQ(remaining.error(), ErrorCode::OBJECT_NOT_FOUND);
     };
     expect_removed("cold", ReplicaType::LOCAL_DISK);
-    expect_removed("processing", ReplicaType::LOCAL_DISK);
     expect_removed("removed", ReplicaType::LOCAL_DISK);
     expect_removed("disk_processing", ReplicaType::DISK);
     expect_removed("disk_removed", ReplicaType::DISK);
+
+    // Uncommitted PROCESSING local-disk reservations remain intact (#6421)
+    // without triggering lease-protection rejection.
+    ASSERT_TRUE(service.EvictDiskReplica(
+        owner, "processing", TenantId::Default(), ReplicaType::LOCAL_DISK));
+    auto processing_remaining =
+        service.GetReplicaList("processing", TenantId::Default());
+    ASSERT_FALSE(processing_remaining);
+    EXPECT_EQ(processing_remaining.error(), ErrorCode::REPLICA_IS_NOT_READY);
 
     for (const auto* key : {"alternative", "disk_alternative"}) {
         const auto type = std::string(key) == "alternative"

@@ -2456,7 +2456,7 @@ tl::expected<void, ErrorCode> Client::Put(
     if (!start_result &&
         start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
         auto heal = healDanglingLocalDiskReplica(key);
-        if (!heal) return tl::unexpected(heal.error());
+        if (!heal) return tl::make_unexpected(heal.error());
         if (*heal == DiskReplicaHealResult::kEvicted) {
             start_result =
                 master_client_.PutStart(key, slice_lengths, client_cfg);

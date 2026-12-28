@@ -268,7 +268,7 @@ With HA operation logging enabled, the master reserves one journal entry per dis
 
 Journal backpressure leaves LRU timestamps and FIFO sequence numbers unchanged. If an earlier bucket with keys was approved in the same RPC, its reservation may have filled the journal. Later throttled buckets remain eligible for the next round. Otherwise, the backend skips throttled buckets for the rest of the pass. After two consecutive rounds in which the journal rejects every candidate for lack of space, the backend stops retrying. Watermark eviction continues on the next disk.
 
-Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Older stores continue to use the per-key RPC and do not gain lease protection.
+Upgrade the master first. An older master cannot approve the new RPC, so the new store restores pending buckets and can run out of write space. Per-key `EvictDiskReplica` / `BatchEvictDiskReplica` calls enforce the same per-key eligibility rules on the upgraded master (returning `UNAVAILABLE_IN_CURRENT_STATUS`), without atomic multi-key bucket decisions; conditional `EvictDiskReplicaIfCurrent` continues to repair missing local files unconditionally.
 
 **Phase 2 — `FinalizeEviction(pending)`** (called after master notification):
 
