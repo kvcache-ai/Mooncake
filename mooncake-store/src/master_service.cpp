@@ -513,6 +513,63 @@ struct MasterService::MemoryEviction {
         bool force_evict = false;
     };
 
+    class OffloadQueueAdapter final : public eviction::OffloadQueue {
+       public:
+        OffloadQueueAdapter(OffloadManager& offload, const AsyncOffload& async,
+                            size_t pending_limit)
+            : offload_(offload), async_(async), pending_limit_(pending_limit) {}
+
+        bool HasActiveOffload(const TenantId& tid,
+                              std::string_view key) const override {
+            return offload_.HasActiveOffload(tid, key);
+        }
+        bool IsRetryDue(const TenantId& tid, std::string_view key,
+                        Clock::time_point now) const override {
+            return offload_.IsRetryDue(tid, key, now);
+        }
+        void DelayRetry(const TenantId& tid, std::string_view key,
+                        Clock::time_point until) override {
+            offload_.DelayRetry(tid, key, until);
+        }
+        Pushed Push(const TenantId& tid, const std::string& key,
+                    Replica& source, Clock::time_point now) override {
+            OffloadManager::StartOptions opts;
+            opts.enqueue.pending_limit = pending_limit_;
+            if (async_.enabled) {
+                opts.enqueue.track = true;
+                opts.enqueue.max_inflight = async_.owner_room;
+                opts.enqueue.stall_window = async_.stall_window;
+            }
+            Replica* ptr = &source;
+            const auto r = offload_.Start(
+                tid, key, std::span<Replica* const>(&ptr, 1), opts, now);
+            return Pushed{.result = ToQueueResult(r.result), .token = r.token};
+        }
+        bool AllFull() const override {
+            return async_.enabled ? offload_.AllFull(async_.owner_room,
+                                                     async_.stall_window)
+                                  : offload_.AllFull();
+        }
+
+       private:
+        static Pushed::Result ToQueueResult(
+            OffloadManager::StartResult::Result r) noexcept {
+            switch (r) {
+                case OffloadManager::StartResult::Result::kQueued:
+                    return Pushed::Result::kQueued;
+                case OffloadManager::StartResult::Result::kOwnerFull:
+                    return Pushed::Result::kOwnerFull;
+                case OffloadManager::StartResult::Result::kRejected:
+                    return Pushed::Result::kRejected;
+            }
+            return Pushed::Result::kRejected;
+        }
+
+        OffloadManager& offload_;
+        const AsyncOffload& async_;
+        size_t pending_limit_;
+    };
+
     struct Settings {
         uint32_t worker_threads = 0;
         bool through_oplog = false;
@@ -530,7 +587,9 @@ struct MasterService::MemoryEviction {
                      ReplicaKind::kKvcsDfs),
           immediate(service),
           oplog(service),
-          offloading(immediate, service.offload_manager_, settings.offload),
+          offload_queue(service.offload_manager_, async,
+                        service.offload_config_.offloading_queue_limit),
+          offloading(immediate, offload_queue, settings.offload),
           log(settings.offload.cap),
           evictor(service.namespaces_, policy,
                   settings.through_oplog
@@ -747,6 +806,7 @@ struct MasterService::MemoryEviction {
     Policy dfs_policy;
     ImmediateReclaimer immediate;
     OpLogReclaimer oplog;
+    OffloadQueueAdapter offload_queue;
     eviction::OffloadingReclaimer offloading;
     eviction::MetricsObserver metrics;
     eviction::LogObserver log;
@@ -1058,11 +1118,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       << ", stall_ms=" << async_offload.stall_window.count();
         }
     }
-    offload_manager_.ConfigureEvictOffload({
-        .async_enabled = async_offload.enabled,
-        .owner_room = async_offload.owner_room,
-        .stall_window = async_offload.stall_window,
-    });
     if (offload_manager_.ordered_offloads()) {
         LOG(INFO) << "offload_ordered_buckets: offload tasks are handed to "
                      "the clients in enqueue order";
@@ -2049,8 +2104,7 @@ bool MasterService::QueueManagedWeightMemberOffload(
             auto pushed = offload_manager_.Start(
                 tenant_id, member_key, std::span<Replica* const>(&ptr, 1),
                 opts);
-            if (pushed.result ==
-                eviction::OffloadQueue::Pushed::Result::kQueued) {
+            if (pushed.queued()) {
                 started = true;
             }
         });

@@ -22,7 +22,7 @@ namespace {
 
 using Clock = std::chrono::system_clock;
 using SteadyClock = std::chrono::steady_clock;
-using Pushed = eviction::OffloadQueue::Pushed;
+using Pushed = OffloadManager::StartResult;
 
 class OffloadManagerTest : public ::testing::Test {
    protected:
@@ -65,7 +65,6 @@ class OffloadManagerTest : public ::testing::Test {
 
     OffloadManager MakeManager(
         bool ordered = false,
-        OffloadManager::EvictOffloadConfig evict_config = {},
         std::chrono::seconds timeout = std::chrono::seconds(600),
         size_t queue_limit = 100) {
         OffloadConfig config;
@@ -80,7 +79,7 @@ class OffloadManagerTest : public ::testing::Test {
                 }
                 return it->second;
             },
-            config, timeout, ordered, evict_config);
+            config, timeout, ordered);
     }
 
     static OffloadManager::StartOptions UntrackedOpts(
@@ -271,10 +270,7 @@ TEST_F(OffloadManagerTest,
 
 TEST_F(OffloadManagerTest, TrackedOffloadEnforcesTokenAndCountsByTenant) {
     auto c = AddClient({4, 1}, "seg-tok", 0x160000000ULL);
-    auto mgr = MakeManager(
-        /*ordered=*/false, {.async_enabled = true,
-                            .owner_room = 2,
-                            .stall_window = std::chrono::milliseconds(30'000)});
+    auto mgr = MakeManager();
     ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
 
     Replica ra = MakeMemoryReplica(c, 100);
@@ -282,16 +278,24 @@ TEST_F(OffloadManagerTest, TrackedOffloadEnforcesTokenAndCountsByTenant) {
     Replica rc = MakeMemoryReplica(c, 300);
 
     const auto now = Clock::now();
-    auto pa = mgr.Push(TenantId("ta"), "ka", ra, now);
+    constexpr auto kStallWindow = std::chrono::milliseconds(30'000);
+    auto opts = TrackedOpts(/*max_inflight=*/2, kStallWindow);
+    Replica* pra = &ra;
+    auto pa = mgr.Start(TenantId("ta"), "ka",
+                        std::span<Replica* const>(&pra, 1), opts, now);
     ASSERT_EQ(pa.result, Pushed::Result::kQueued);
     ASSERT_NE(pa.token, 0u);
-    EXPECT_FALSE(mgr.AllFull());
+    EXPECT_FALSE(mgr.AllFull(2, kStallWindow));
 
-    auto pb = mgr.Push(TenantId("tb"), "kb", rb, now);
+    Replica* prb = &rb;
+    auto pb = mgr.Start(TenantId("tb"), "kb",
+                        std::span<Replica* const>(&prb, 1), opts, now);
     ASSERT_EQ(pb.result, Pushed::Result::kQueued);
-    EXPECT_TRUE(mgr.AllFull());
+    EXPECT_TRUE(mgr.AllFull(2, kStallWindow));
 
-    auto pc = mgr.Push(TenantId("ta"), "kc", rc, now);
+    Replica* prc = &rc;
+    auto pc = mgr.Start(TenantId("ta"), "kc",
+                        std::span<Replica* const>(&prc, 1), opts, now);
     EXPECT_EQ(pc.result, Pushed::Result::kOwnerFull);
 
     // Tenant-filtered states.
@@ -321,7 +325,7 @@ TEST_F(OffloadManagerTest, TrackedOffloadEnforcesTokenAndCountsByTenant) {
     EXPECT_EQ(ok.queued_at, now);
     EXPECT_EQ(ra.get_refcnt(), 0u);
     EXPECT_FALSE(mgr.HasActiveOffload(ta, "ka"));
-    EXPECT_FALSE(mgr.AllFull());
+    EXPECT_FALSE(mgr.AllFull(2, kStallWindow));
 }
 
 TEST_F(OffloadManagerTest, TryCancelPendingIsStrictAllOrNothingAcrossMirrors) {
@@ -535,7 +539,7 @@ TEST_F(OffloadManagerTest, ManagedWeightAttachConflictAndNackBackoff) {
 
 TEST_F(OffloadManagerTest, ReapExpiredClearsTrackedUntrackedAndStaleRetries) {
     auto c = AddClient({9, 1}, "seg-reap", 0x240000000ULL);
-    auto mgr = MakeManager(/*ordered=*/false, {}, std::chrono::seconds(10));
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(10));
     ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
 
     Replica r_tracked = MakeMemoryReplica(c, 128);
@@ -593,12 +597,8 @@ TEST_F(OffloadManagerTest, ConcurrentLifecycleRacesStayConsistentAndLeakFree) {
                                     "seg-conc-" + std::to_string(i),
                                     0x300000000ULL + i * 0x10000000ULL));
     }
-    auto mgr = MakeManager(
-        /*ordered=*/false,
-        {.async_enabled = true,
-         .owner_room = 64,
-         .stall_window = std::chrono::milliseconds(30'000)},
-        std::chrono::seconds(1), /*queue_limit=*/64);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(1),
+                           /*queue_limit=*/64);
     for (const auto& c : clients) {
         ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
     }
@@ -711,8 +711,8 @@ TEST_F(OffloadManagerTest, ConcurrentLifecycleRacesStayConsistentAndLeakFree) {
 TEST_F(OffloadManagerTest, SyncAllFullReflectsQueueLimitAndEnabledState) {
     auto c1 = AddClient(UUID{30, 1}, "seg-sync-1", 0x500000000ULL);
     auto c2 = AddClient(UUID{30, 2}, "seg-sync-2", 0x510000000ULL);
-    auto mgr = MakeManager(/*ordered=*/false, {.async_enabled = false},
-                           std::chrono::seconds(60), /*queue_limit=*/1);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(60),
+                           /*queue_limit=*/1);
 
     // No registered clients => no available offload destination.
     EXPECT_TRUE(mgr.AllFull());
@@ -740,12 +740,8 @@ TEST_F(OffloadManagerTest, SyncAllFullReflectsQueueLimitAndEnabledState) {
 
 TEST_F(OffloadManagerTest, ReapExpiredWatermarkDoesNotSkipConcurrentInserts) {
     auto c = AddClient(UUID{31, 1}, "seg-reap-wm", 0x520000000ULL);
-    auto mgr = MakeManager(
-        /*ordered=*/false,
-        {.async_enabled = true,
-         .owner_room = 512,
-         .stall_window = std::chrono::milliseconds(30'000)},
-        std::chrono::seconds(60), /*queue_limit=*/512);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(60),
+                           /*queue_limit=*/512);
     ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
 
     constexpr int kRounds = 40;
@@ -832,12 +828,8 @@ TEST_F(OffloadManagerTest, ReapExpiredWatermarkDoesNotSkipConcurrentInserts) {
 TEST_F(OffloadManagerTest,
        ExtractedSourcePinsDropBeforeReturnUnderConcurrentHeartbeat) {
     auto c = AddClient(UUID{32, 1}, "seg-pin-drop", 0x530000000ULL);
-    auto mgr = MakeManager(
-        /*ordered=*/false,
-        {.async_enabled = true,
-         .owner_room = 512,
-         .stall_window = std::chrono::milliseconds(30'000)},
-        std::chrono::seconds(60), /*queue_limit=*/512);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(60),
+                           /*queue_limit=*/512);
     ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
 
     constexpr int kKeys = 128;
@@ -975,12 +967,8 @@ TEST_F(OffloadManagerTest,
 
 TEST_F(OffloadManagerTest, AllFullRespectsZeroStallWindow) {
     auto c = AddClient(UUID{41, 1}, "seg-zero-stall", 0x620000000ULL);
-    auto mgr = MakeManager(
-        /*ordered=*/false,
-        {.async_enabled = true,
-         .owner_room = 4,
-         .stall_window = std::chrono::milliseconds(0)},
-        std::chrono::seconds(60), /*queue_limit=*/16);
+    auto mgr = MakeManager(/*ordered=*/false, std::chrono::seconds(60),
+                           /*queue_limit=*/16);
     ASSERT_EQ(mgr.RegisterClient(c.client_id, true), ErrorCode::OK);
 
     Replica r = MakeMemoryReplica(c, 64);
@@ -999,7 +987,7 @@ TEST_F(OffloadManagerTest, AllFullRespectsZeroStallWindow) {
 
     // With stall_window == 0 (no stall gate) and objects (1) < owner_room (4),
     // AllFull() must return false.
-    EXPECT_FALSE(mgr.AllFull());
+    EXPECT_FALSE(mgr.AllFull(/*max_inflight=*/4, std::chrono::milliseconds(0)));
 }
 
 }  // namespace

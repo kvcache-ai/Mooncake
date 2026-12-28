@@ -306,19 +306,10 @@ OffloadManager::OffloadManager(OwnerResolver resolve_owner,
                                OffloadConfig config,
                                std::chrono::seconds task_timeout,
                                bool ordered_offloads)
-    : OffloadManager(std::move(resolve_owner), config, task_timeout,
-                     ordered_offloads, EvictOffloadConfig{}) {}
-
-OffloadManager::OffloadManager(OwnerResolver resolve_owner,
-                               OffloadConfig config,
-                               std::chrono::seconds task_timeout,
-                               bool ordered_offloads,
-                               EvictOffloadConfig evict_config)
     : resolve_owner_(std::move(resolve_owner)),
       config_(config),
       task_timeout_(task_timeout),
       ordered_offloads_(ordered_offloads),
-      evict_config_(evict_config),
       next_token_(
           randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max())) {}
 
@@ -607,30 +598,13 @@ void OffloadManager::DelayRetry(const TenantId& tenant_id, std::string_view key,
     RelaxMin(earliest_retry_expiry_sec_, retry_sec);
 }
 
-eviction::OffloadQueue::Pushed OffloadManager::Push(const TenantId& tenant_id,
-                                                    const std::string& key,
-                                                    Replica& source,
-                                                    Clock::time_point now) {
-    StartOptions opts;
-    opts.enqueue.pending_limit = config_.offloading_queue_limit;
-    if (evict_config_.async_enabled) {
-        opts.enqueue.track = true;
-        opts.enqueue.max_inflight = evict_config_.owner_room;
-        opts.enqueue.stall_window = evict_config_.stall_window;
-        opts.enqueue.expires_at = now + task_timeout_;
-    } else {
-        opts.enqueue.expires_at = now + task_timeout_;
-    }
-    Replica* ptr = &source;
-    return Start(tenant_id, key, std::span<Replica* const>(&ptr, 1), opts, now);
-}
-
-bool OffloadManager::AllFull() const {
+bool OffloadManager::AllFull(size_t max_inflight,
+                             std::chrono::milliseconds stall_window) const {
     std::shared_lock lock(clients_mutex_);
     if (clients_.empty()) {
         return true;
     }
-    if (!evict_config_.async_enabled) {
+    if (max_inflight == 0) {
         for (const auto& [_, record] : clients_) {
             const auto& q = record->queue;
             if (q.enable_offloading.load(std::memory_order_acquire) &&
@@ -643,8 +617,7 @@ bool OffloadManager::AllFull() const {
     }
     const int64_t now_ns = SteadyNowNs();
     const int64_t window_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            evict_config_.stall_window)
+        std::chrono::duration_cast<std::chrono::nanoseconds>(stall_window)
             .count();
     for (const auto& [_, record] : clients_) {
         const auto& q = record->queue;
@@ -656,7 +629,7 @@ bool OffloadManager::AllFull() const {
             window_ns > 0 && objects > 0 &&
             (now_ns - q.last_progress_ns.load(std::memory_order_acquire)) >
                 window_ns;
-        if (!stalled && objects < evict_config_.owner_room &&
+        if (!stalled && objects < max_inflight &&
             q.pending_size.load(std::memory_order_acquire) <
                 config_.offloading_queue_limit) {
             return false;
@@ -665,11 +638,11 @@ bool OffloadManager::AllFull() const {
     return true;
 }
 
-eviction::OffloadQueue::Pushed OffloadManager::Start(
+OffloadManager::StartResult OffloadManager::Start(
     const TenantId& tenant_id, const std::string& key,
     std::span<Replica* const> sources, const StartOptions& options,
     Clock::time_point now) NO_THREAD_SAFETY_ANALYSIS {
-    Pushed pushed;
+    StartResult pushed;
     if (!config_.enable_offload || sources.empty()) {
         return pushed;
     }
@@ -787,7 +760,7 @@ eviction::OffloadQueue::Pushed OffloadManager::Start(
                         .inc_offload_enqueue_rejected(
                             cand.record->client_id_str);
                 }
-                pushed.result = Pushed::Result::kOwnerFull;
+                pushed.result = StartResult::Result::kOwnerFull;
                 return pushed;
             }
         }
@@ -866,8 +839,9 @@ eviction::OffloadQueue::Pushed OffloadManager::Start(
                 }
                 if (!options.best_effort_mirrors) {
                     rollback_all();
-                    pushed.result = saw_owner_full ? Pushed::Result::kOwnerFull
-                                                   : Pushed::Result::kRejected;
+                    pushed.result = saw_owner_full
+                                        ? StartResult::Result::kOwnerFull
+                                        : StartResult::Result::kRejected;
                     return pushed;
                 }
                 continue;
@@ -879,8 +853,8 @@ eviction::OffloadQueue::Pushed OffloadManager::Start(
         }
 
         if (reserved.empty()) {
-            pushed.result = saw_owner_full ? Pushed::Result::kOwnerFull
-                                           : Pushed::Result::kRejected;
+            pushed.result = saw_owner_full ? StartResult::Result::kOwnerFull
+                                           : StartResult::Result::kRejected;
             return pushed;
         }
 
@@ -978,7 +952,7 @@ eviction::OffloadQueue::Pushed OffloadManager::Start(
         UpdateShardCountLocked(shard);
         active_count_.fetch_add(1, std::memory_order_relaxed);
 
-        pushed.result = Pushed::Result::kQueued;
+        pushed.result = StartResult::Result::kQueued;
         pushed.token = token;
     }
 

@@ -1351,14 +1351,16 @@ TEST_F(QueuedOffloadTest,
     for (int i = 0; i < kMemOnly; ++i) {
         Publish("a", "mem_" + std::to_string(i), seconds(1000 - i));
     }
+    auto disk_session = std::make_shared<ClientLivenessRecord>(
+        UUID{9, 9}, ClientLivenessRecord::Clock::now());
     for (int i = 0; i < kOnDisk; ++i) {
         const std::string key = "disk_" + std::to_string(i);
         Publish("a", key, seconds(200 - i));
         auto hold = namespaces_.GetOrCreate(TenantId("a")).objects.Write(key);
         ASSERT_TRUE(hold);
         std::vector<Replica> disk;
-        disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
-                          ReplicaStatus::COMPLETE);
+        disk.emplace_back(UUID{9, 9}, 64, "ssd://host", ReplicaStatus::COMPLETE,
+                          disk_session);
         hold->metadata().AddReplicas(std::move(disk));
     }
     queue_.capacity = 0;
@@ -1401,6 +1403,8 @@ TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
         for (int i = 0; i < kOffloadable; ++i) {
             Publish("a", pfx + "ok_" + std::to_string(i), seconds(500 - i));
         }
+        auto disk_session = std::make_shared<ClientLivenessRecord>(
+            UUID{9, 9}, ClientLivenessRecord::Clock::now());
         for (int i = 0; i < kOnDisk; ++i) {
             const std::string key = pfx + "disk_" + std::to_string(i);
             Publish("a", key, seconds(200 - i));
@@ -1409,7 +1413,7 @@ TEST_F(QueuedOffloadTest, SyncNonForcedDoesNotStarveBehindHostWithoutSsd) {
             ASSERT_TRUE(hold);
             std::vector<Replica> disk;
             disk.emplace_back(UUID{9, 9}, 64, "ssd://host",
-                              ReplicaStatus::COMPLETE);
+                              ReplicaStatus::COMPLETE, disk_session);
             hold->metadata().AddReplicas(std::move(disk));
         }
 

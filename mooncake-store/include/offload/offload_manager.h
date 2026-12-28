@@ -22,7 +22,6 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "config/offload_config.h"
-#include "eviction/offloading_reclaimer.h"
 #include "mutex.h"
 #include "replica.h"
 #include "tenant_id.h"
@@ -75,12 +74,26 @@ struct OffloadEnqueueOptions {
 //                           -> ClientQueue::tenant_counts_mutex (leaf)
 //  - ReplicaPin, DetachedSource, and user callbacks are always invoked/dropped
 //    outside all internal locks.
-class OffloadManager final : public eviction::OffloadQueue {
+class OffloadManager final {
    public:
     using Clock = std::chrono::system_clock;
     using SteadyClock = std::chrono::steady_clock;
     using OwnerResolver = std::function<std::optional<UUID>(std::string_view)>;
     using DetachedSource = std::shared_ptr<const void>;
+
+    struct StartResult {
+        enum class Result : uint8_t {
+            kQueued,
+            kOwnerFull,
+            kRejected,
+        };
+        Result result = Result::kRejected;
+        uint64_t token = 0;
+
+        [[nodiscard]] bool queued() const noexcept {
+            return result == Result::kQueued;
+        }
+    };
 
     // One client's counted offloads (OffloadEnqueueOptions::max_inflight),
     // across all tenants or for one tenant.
@@ -96,14 +109,6 @@ class OffloadManager final : public eviction::OffloadQueue {
 
         size_t objects() const { return pending_objects + inflight_objects; }
         uint64_t bytes() const { return pending_bytes + inflight_bytes; }
-    };
-
-    // Async eviction configuration used when OffloadManager serves
-    // eviction::OffloadQueue::Push / AllFull.
-    struct EvictOffloadConfig {
-        bool async_enabled = false;
-        size_t owner_room = 0;
-        std::chrono::milliseconds stall_window{30'000};
     };
 
     struct StartOptions {
@@ -159,38 +164,32 @@ class OffloadManager final : public eviction::OffloadQueue {
     OffloadManager(OwnerResolver resolve_owner, OffloadConfig config,
                    std::chrono::seconds task_timeout,
                    bool ordered_offloads = false);
-    OffloadManager(OwnerResolver resolve_owner, OffloadConfig config,
-                   std::chrono::seconds task_timeout, bool ordered_offloads,
-                   EvictOffloadConfig evict_config);
-    ~OffloadManager() override;
+    ~OffloadManager();
 
     OffloadManager(const OffloadManager&) = delete;
     OffloadManager& operator=(const OffloadManager&) = delete;
 
     bool ordered_offloads() const noexcept { return ordered_offloads_; }
-    void ConfigureEvictOffload(EvictOffloadConfig evict_config) noexcept {
-        evict_config_ = evict_config;
-    }
 
     // --- Client lifecycle ---
     ErrorCode RegisterClient(const UUID& client_id, bool enable_offloading);
     std::optional<UnregisterResult> UnregisterClient(const UUID& client_id);
 
-    // --- eviction::OffloadQueue ---
+    // --- Task status, retry backoff & capacity queries ---
     bool HasActiveOffload(const TenantId& tenant_id,
-                          std::string_view key) const override;
+                          std::string_view key) const;
     bool IsRetryDue(const TenantId& tenant_id, std::string_view key,
-                    Clock::time_point now) const override;
+                    Clock::time_point now) const;
     void DelayRetry(const TenantId& tenant_id, std::string_view key,
-                    Clock::time_point until) override;
-    Pushed Push(const TenantId& tenant_id, const std::string& key,
-                Replica& source, Clock::time_point now) override;
-    bool AllFull() const override;
+                    Clock::time_point until);
+    bool AllFull(size_t max_inflight = 0,
+                 std::chrono::milliseconds stall_window = {}) const;
 
     // --- Enqueue & managed weight attachment ---
-    Pushed Start(const TenantId& tenant_id, const std::string& key,
-                 std::span<Replica* const> sources, const StartOptions& options,
-                 Clock::time_point now = Clock::now());
+    StartResult Start(const TenantId& tenant_id, const std::string& key,
+                      std::span<Replica* const> sources,
+                      const StartOptions& options,
+                      Clock::time_point now = Clock::now());
     WeightAttach TryAttachWeightOp(const TenantId& tenant_id,
                                    std::string_view key,
                                    const std::optional<uint64_t>& op_id);
@@ -519,7 +518,6 @@ class OffloadManager final : public eviction::OffloadQueue {
     const OffloadConfig config_;
     const std::chrono::seconds task_timeout_;
     const bool ordered_offloads_;
-    EvictOffloadConfig evict_config_;
 
     std::atomic<size_t> active_count_{0};
     std::atomic<size_t> retry_total_{0};

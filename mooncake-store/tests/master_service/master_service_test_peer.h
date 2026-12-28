@@ -765,10 +765,9 @@ class MasterServiceTestPeer {
         auto pushed = service_.offload_manager_.Start(
             object_id.tenant_id, object_id.user_key,
             std::span<Replica* const>(&ptr, 1), opts);
-        if (pushed.result != eviction::OffloadQueue::Pushed::Result::kQueued) {
+        if (!pushed.queued()) {
             return tl::make_unexpected(
-                pushed.result ==
-                        eviction::OffloadQueue::Pushed::Result::kOwnerFull
+                pushed.result == OffloadManager::StartResult::Result::kOwnerFull
                     ? ErrorCode::KEYS_ULTRA_LIMIT
                     : ErrorCode::UNABLE_OFFLOADING);
         }
