@@ -99,26 +99,85 @@ std::vector<RemoteBufferRange> QueryRemoteBufferRanges(
     return BuildDisjointRemoteBufferRanges(buffers);
 }
 
-// Partition a per-endpoint transfer group by remote registered buffer range
-// when a single Ascend endpoint hosts multiple disjoint buffers (e.g. a
-// multi-device standalone segment holder). Non-Ascend protocols, local-memcpy
-// targets, and single-buffer peers stay on the zero-copy fast path.
+// Partition `[0, count)` into contiguous ranges whose cumulative `weight_of(i)`
+// stays within `max_weight` (always emitting at least one item per range).
+template <typename WeightFn, typename EmitFn>
+void ForEachBoundedRange(size_t count, size_t max_weight, WeightFn&& weight_of,
+                         EmitFn&& emit) {
+    if (count == 0) {
+        return;
+    }
+    if (max_weight == 0 || count <= 1) {
+        emit(0, count);
+        return;
+    }
+    size_t start = 0;
+    while (start < count) {
+        size_t end = start;
+        size_t chunk_weight = 0;
+        while (end < count) {
+            const size_t item_weight = weight_of(end);
+            if (end > start && chunk_weight + item_weight > max_weight) {
+                break;
+            }
+            chunk_weight += item_weight;
+            ++end;
+        }
+        emit(start, end);
+        start = end;
+    }
+}
+
+// Split a remote transfer group into bounded-size slice chunks so large
+// multi-layer batches pipeline CPU request prep with RDMA/TCP wire transfer
+// instead of blocking the NIC behind one oversized submission.
 template <typename Group, typename SubmitFn>
-void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
-                                 const TransferSubmitter* transfer_submitter,
-                                 std::string_view protocol,
-                                 const std::string& endpoint, Group& group,
-                                 SubmitFn&& submit_group) {
+void ForEachBoundedSliceChunk(Group& group, size_t max_chunk_slices,
+                              SubmitFn&& submit_chunk) {
     const size_t n = group.replicas.size();
-    if (n <= 1 || !ShouldPartitionRemoteBuffers(protocol) ||
-        (transfer_submitter &&
-         transfer_submitter->canUseLocalMemcpy(endpoint))) {
+    ForEachBoundedRange(
+        n, max_chunk_slices, [&](size_t i) { return group.slices[i].size(); },
+        [&](size_t start, size_t end) {
+            if (start == 0 && end == n) {
+                submit_chunk(group);
+                return;
+            }
+            Group chunk;
+            chunk.reserve(end - start);
+            for (size_t i = start; i < end; ++i) {
+                chunk.appendFrom(group, i);
+            }
+            submit_chunk(chunk);
+        });
+}
+
+// Dispatch an endpoint transfer group in submission-sized chunks:
+// - local-memcpy targets stay unchunked so CopyAuto batches all local copies;
+// - Ascend endpoints with disjoint remote buffers are partitioned per buffer;
+// - remote sub-groups are capped to `batchChunkSlices()` slices per submit.
+template <typename Group, typename SubmitFn>
+void ForEachTransferChunk(TransferEngine* transfer_engine,
+                          const TransferSubmitter* transfer_submitter,
+                          std::string_view protocol,
+                          const std::string& endpoint, Group& group,
+                          SubmitFn&& submit_group) {
+    if (transfer_submitter && transfer_submitter->canUseLocalMemcpy(endpoint)) {
         submit_group(group);
+        return;
+    }
+    const size_t max_chunk_slices =
+        transfer_submitter ? transfer_submitter->batchChunkSlices() : 0;
+    auto submit_chunked = [&](Group& sub_group) {
+        ForEachBoundedSliceChunk(sub_group, max_chunk_slices, submit_group);
+    };
+    const size_t n = group.replicas.size();
+    if (n <= 1 || !ShouldPartitionRemoteBuffers(protocol)) {
+        submit_chunked(group);
         return;
     }
     const auto ranges = QueryRemoteBufferRanges(transfer_engine, endpoint);
     if (ranges.empty()) {
-        submit_group(group);
+        submit_chunked(group);
         return;
     }
     const size_t bucket_count = ranges.size() + 1;
@@ -136,7 +195,7 @@ void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
         }
     }
     if (non_empty_buckets <= 1) {
-        submit_group(group);
+        submit_chunked(group);
         return;
     }
     std::vector<Group> sub_groups(bucket_count);
@@ -150,7 +209,7 @@ void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
     }
     for (size_t b = 0; b < bucket_count; ++b) {
         if (counts[b] > 0) {
-            submit_group(sub_groups[b]);
+            submit_chunked(sub_groups[b]);
         }
     }
 }
@@ -296,7 +355,7 @@ class ScatterRangeBuilder {
 };
 
 void CompleteScatterRanges(
-    Client& client, ScatterRangeBuilder& builder,
+    TransferSubmitter* submitter, ScatterRangeBuilder& builder,
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
     const std::vector<ScatterEntryState>& entry_states,
     const char* submit_fail_msg, const char* wait_fail_prefix,
@@ -305,8 +364,7 @@ void CompleteScatterRanges(
     if (builder.empty()) {
         return;
     }
-    auto operation = client.SubmitScatterNative(builder.ranges(), intent);
-    if (!operation) {
+    if (!submitter) {
         LOG(ERROR) << submit_fail_msg;
         for (auto& result : results) {
             if (result.has_value()) {
@@ -315,10 +373,34 @@ void CompleteScatterRanges(
         }
         return;
     }
-    const auto status = operation->wait();
-    if (!status.ok()) {
-        LOG(ERROR) << wait_fail_prefix << status.ToString();
-        MarkScatterOperationFailure(results, entry_states, status);
+    const auto& all_ranges = builder.ranges();
+    std::vector<StoreScatterTransferOperation> operations;
+    ForEachBoundedRange(
+        all_ranges.size(), submitter->batchChunkSlices(),
+        [&](size_t i) { return all_ranges[i].lengths.size(); },
+        [&](size_t start, size_t end) {
+            if (start == 0 && end == all_ranges.size()) {
+                operations.push_back(
+                    submitter->submitNativeScatter(all_ranges, intent));
+                return;
+            }
+            std::vector<TransferEngine::ScatterTransferRange> chunk(
+                all_ranges.begin() + static_cast<ptrdiff_t>(start),
+                all_ranges.begin() + static_cast<ptrdiff_t>(end));
+            operations.push_back(submitter->submitNativeScatter(chunk, intent));
+        });
+    Status first_wait_failure;
+    for (auto& operation : operations) {
+        const auto status = operation.wait();
+        if (!status.ok()) {
+            LOG(ERROR) << wait_fail_prefix << status.ToString();
+            if (first_wait_failure.ok()) {
+                first_wait_failure = status;
+            }
+        }
+    }
+    if (!first_wait_failure.ok()) {
+        MarkScatterOperationFailure(results, entry_states, first_wait_failure);
     }
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].has_value() || !entry_states[i].error.has_value()) {
@@ -2187,7 +2269,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        ForEachRemoteBufferSubGroup(
+        ForEachTransferChunk(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
             endpoint, group, [&](TargetReadGroup& sub_group) {
                 auto future = transfer_submitter_->submit_batch(
@@ -3461,7 +3543,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        ForEachRemoteBufferSubGroup(
+        ForEachTransferChunk(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
             endpoint, group, [&](TargetWriteGroup& sub_group) {
                 auto submit_result = transfer_submitter_->submit_batch(
@@ -5733,8 +5815,8 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                          : tl::expected<int64_t, ErrorCode>(transferred);
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch range read",
+    CompleteScatterRanges(transfer_submitter_.get(), builder, results,
+                          entry_states, "Failed to submit batch range read",
                           "Batch range read scatter operation failed: ",
                           "Range read failed", intent);
     return results;
@@ -5784,10 +5866,11 @@ Client::BatchTransferReadOffloadRanges(
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch offload range read",
-                          "Batch offload range read scatter operation failed: ",
-                          "Offload range read failed");
+    CompleteScatterRanges(
+        transfer_submitter_.get(), builder, results, entry_states,
+        "Failed to submit batch offload range read",
+        "Batch offload range read scatter operation failed: ",
+        "Offload range read failed", TransferIntent::kUnspecified);
     return results;
 }
 
@@ -5852,8 +5935,8 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch range write",
+    CompleteScatterRanges(transfer_submitter_.get(), builder, results,
+                          entry_states, "Failed to submit batch range write",
                           "Batch range write scatter operation failed: ",
                           "Range write failed", intent);
     return results;
@@ -5877,7 +5960,6 @@ struct Client::PiecePutPipeline {
         std::vector<size_t> pending_indices;
         std::vector<std::vector<Replica::Descriptor>> replicas;
         std::vector<std::vector<Slice>> slices;
-        std::vector<std::vector<uint64_t>> offsets;
     };
 
     Client& client;
@@ -6002,12 +6084,12 @@ struct Client::PiecePutPipeline {
             }
 
             // Master already sliced PieceTarget descriptors to
-            // `[base + offset, length)`, so each piece writes from offset 0.
+            // `[base + offset, length)`, so each piece writes from offset 0
+            // directly via TransferSubmitter::submit_batch.
             const auto& buffer = items[p.item_index].buffer;
             plan.pending_indices.push_back(i);
             plan.replicas.push_back(std::move(start.replicas));
             plan.slices.push_back(buffer.slices);
-            plan.offsets.push_back(buffer.ZeroBasedOffsets());
         }
         return plan;
     }
@@ -6017,19 +6099,95 @@ struct Client::PiecePutPipeline {
         if (plan.pending_indices.empty()) {
             return;
         }
-        auto writes = client.BatchTransferWriteRanges(
-            plan.replicas, plan.slices, plan.offsets);
-        const size_t count = plan.pending_indices.size();
-        if (writes.size() != count) {
-            LOG(ERROR) << "BatchTransferWriteRanges result size mismatch: "
-                       << "expected " << count << ", got " << writes.size();
+        if (!client.transfer_submitter_) {
+            LOG(ERROR) << "TransferSubmitter not initialized for PiecePut";
+            for (size_t pidx : plan.pending_indices) {
+                pending[pidx].error = ErrorCode::TRANSFER_FAIL;
+            }
+            return;
         }
+
+        struct PieceWriteGroup {
+            std::vector<size_t> pending_indices;
+            std::vector<Replica::Descriptor> replicas;
+            std::vector<std::vector<Slice>> slices;
+
+            void reserve(size_t count) {
+                pending_indices.reserve(count);
+                replicas.reserve(count);
+                slices.reserve(count);
+            }
+
+            void appendFrom(PieceWriteGroup& src, size_t idx) {
+                pending_indices.push_back(src.pending_indices[idx]);
+                replicas.push_back(std::move(src.replicas[idx]));
+                slices.push_back(std::move(src.slices[idx]));
+            }
+        };
+
+        std::unordered_map<std::string, PieceWriteGroup> target_groups;
+        const size_t count = plan.pending_indices.size();
         for (size_t i = 0; i < count; ++i) {
-            auto& p = pending[plan.pending_indices[i]];
-            if (i >= writes.size()) {
-                p.error = ErrorCode::TRANSFER_FAIL;
-            } else if (!writes[i].has_value()) {
-                p.error = writes[i].error();
+            const size_t pidx = plan.pending_indices[i];
+            // ValidateAllocatedWriteReplicas guarantees every replica is a
+            // non-empty memory replica.
+            const auto& item_replicas = plan.replicas[i];
+            for (size_t r = 0; r < item_replicas.size(); ++r) {
+                const auto& replica = item_replicas[r];
+                auto& group =
+                    target_groups[replica.get_memory_descriptor()
+                                      .buffer_descriptor.transport_endpoint_];
+                group.pending_indices.push_back(pidx);
+                group.replicas.push_back(replica);
+                if (r + 1 == item_replicas.size()) {
+                    group.slices.push_back(std::move(plan.slices[i]));
+                } else {
+                    group.slices.push_back(plan.slices[i]);
+                }
+            }
+        }
+
+        struct PendingChunk {
+            std::vector<size_t> pending_indices;
+            TransferFuture future;
+        };
+        std::vector<PendingChunk> pending_chunks;
+        pending_chunks.reserve(target_groups.size());
+
+        for (auto& [endpoint, group] : target_groups) {
+            ForEachTransferChunk(
+                client.transfer_engine_.get(), client.transfer_submitter_.get(),
+                client.protocol_, endpoint, group,
+                [&](PieceWriteGroup& sub_group) {
+                    auto future = client.transfer_submitter_->submit_batch(
+                        sub_group.replicas, sub_group.slices,
+                        TransferRequest::WRITE, TransferIntent::kUnspecified);
+                    if (!future) {
+                        LOG(ERROR)
+                            << "Failed to submit PiecePut batch write to "
+                            << endpoint;
+                        for (size_t pidx : sub_group.pending_indices) {
+                            if (pending[pidx].error == ErrorCode::OK) {
+                                pending[pidx].error = ErrorCode::TRANSFER_FAIL;
+                            }
+                        }
+                        return;
+                    }
+                    pending_chunks.push_back(PendingChunk{
+                        .pending_indices = std::move(sub_group.pending_indices),
+                        .future = std::move(*future),
+                    });
+                });
+        }
+
+        for (auto& chunk : pending_chunks) {
+            const ErrorCode rc = chunk.future.get();
+            if (rc != ErrorCode::OK) {
+                for (size_t pidx : chunk.pending_indices) {
+                    if (pending[pidx].error == ErrorCode::OK) {
+                        pending[pidx].error = rc;
+                    }
+                }
             }
         }
     }

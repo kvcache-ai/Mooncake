@@ -23,8 +23,9 @@
 #ifdef USE_CUDA
 #include <cuda_runtime_api.h>
 #endif
-#include "error.h"
 #include "batch_submit.h"
+#include "completion_waiter.h"
+#include "error.h"
 
 namespace mooncake {
 namespace {
@@ -1789,37 +1790,55 @@ class TransferEngine::ScatterTransferOperation::Impl {
     ~Impl() { wait(); }
 
     Status wait() {
-        while (!completed_) {
-            poll();
-            if (!completed_) std::this_thread::sleep_for(kPollInterval);
-        }
+        WaitForCompletion(
+            std::nullopt, [this] { return completed_; }, [this] { poll(); },
+            [this](CompletionDeadline d) { return waitEventDriven(d); },
+            kPollInterval);
         return aggregate_status_;
     }
 
     Status waitFor(std::chrono::nanoseconds timeout) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto until_max =
-            std::chrono::steady_clock::time_point::max() - now;
-        const auto max_timeout =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(until_max);
-        auto deadline = now;
-        if (timeout > std::chrono::nanoseconds::zero()) {
-            deadline = timeout >= max_timeout
-                           ? std::chrono::steady_clock::time_point::max()
-                           : now + timeout;
-        }
-        while (!completed_) {
-            poll();
-            if (completed_) break;
-            if (std::chrono::steady_clock::now() >= deadline)
-                return Status::Clock("scatter transfer wait timed out");
-            std::this_thread::sleep_for(kPollInterval);
+        if (!WaitForCompletion(
+                ComputeCompletionDeadline(timeout),
+                [this] { return completed_; }, [this] { poll(); },
+                [this](CompletionDeadline d) { return waitEventDriven(d); },
+                kPollInterval)) {
+            return Status::Clock("scatter transfer wait timed out");
         }
         return aggregate_status_;
     }
 
    private:
     static constexpr auto kPollInterval = std::chrono::microseconds(10);
+    static constexpr size_t kScatterTaskGroupLimit = 256;
+
+    bool waitEventDriven(CompletionDeadline deadline) {
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+        if (useTent() || batch_id_ == INVALID_BATCH_ID ||
+            legacy_submit_failed_ || abort_requested_ ||
+            globalConfig().slice_timeout > 0) {
+            return false;
+        }
+        auto& batch_desc = Transport::toBatchDesc(batch_id_);
+        if (!batch_desc.counter_eligible) return false;
+        if (batch_desc.is_finished.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::unique_lock<std::mutex> lock(batch_desc.completion_mutex);
+        auto pred = [&batch_desc] {
+            return batch_desc.is_finished.load(std::memory_order_relaxed);
+        };
+        if (HasFiniteDeadline(deadline)) {
+            batch_desc.completion_cv.wait_until(lock, *deadline, pred);
+        } else {
+            batch_desc.completion_cv.wait(lock, pred);
+        }
+        return true;
+#else
+        (void)deadline;
+        return false;
+#endif
+    }
 
     bool useTent() const {
 #ifdef USE_TENT
@@ -2105,7 +2124,8 @@ class TransferEngine::ScatterTransferOperation::Impl {
                     .target_id = *segment_handle,
                     .target_offset = range.remote_base_offset + remote_offset,
                     .length = length,
-                    .task_group_id = 1,
+                    .task_group_id =
+                        1 + (requests_.size() / kScatterTaskGroupLimit),
                 };
                 req.intent_type = range.intent_type;
                 requests_.push_back(req);
@@ -2205,7 +2225,34 @@ class TransferEngine::ScatterTransferOperation::Impl {
         finish();
     }
 
+    bool tryPollBatchFastPath() {
+        if (useTent() || abort_requested_ || legacy_submit_failed_ ||
+            batch_id_ == INVALID_BATCH_ID || globalConfig().slice_timeout > 0 ||
+            !Transport::toBatchDesc(batch_id_).counter_eligible) {
+            return false;
+        }
+        TransferStatus batch_status;
+        auto batch_res =
+            backend_.legacy->getBatchTransferStatus(batch_id_, batch_status);
+        if (!batch_res.ok()) return false;
+        if (batch_status.s == TransferStatusEnum::WAITING) return true;
+        if (batch_status.s == TransferStatusEnum::COMPLETED) {
+            for (size_t i = 0; i < requests_.size(); ++i) {
+                if (!done_[i]) completeRequest(i, Status::OK());
+            }
+            remaining_ = 0;
+            auto free_status = freeBatch(batch_id_);
+            if (!free_status.ok() && !free_status.IsBatchCleanupDeferred())
+                remember(free_status);
+            batch_id_ = INVALID_BATCH_ID;
+            finish();
+            return true;
+        }
+        return false;
+    }
+
     void poll() {
+        if (tryPollBatchFastPath()) return;
         size_t request_index = 0;
         for (size_t task_id = 0; task_id < task_sizes_.size(); ++task_id) {
             const size_t request_start = request_index;

@@ -32,6 +32,7 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -884,6 +885,51 @@ class PartialFailureSubmissionTransport : public BatchResultTransport {
 
    private:
     bool extra_slice_ = false;
+};
+
+class GroupedCounterTransport : public BatchResultTransport {
+   public:
+    Status submitTransferTask(
+        const std::vector<TransferTask*>& tasks) override {
+        for (auto* task : tasks) {
+            request_counts.push_back(task->request_count);
+            task->slice_count = 1;
+            auto* slice = new Slice{};
+            slice->task = task;
+            slice->length = task->request[0].length;
+            slice->status = Slice::POSTED;
+            task->slice_list.push_back(slice);
+            slices_.push_back(slice);
+        }
+        return Status::OK();
+    }
+
+    Status getTransferStatus(BatchID batch_id, size_t task_id,
+                             TransferStatus& status) override {
+        BatchResultTransport::getTransferStatus(batch_id, task_id, status);
+        auto& task = toBatchDesc(batch_id).task_list[task_id];
+        if (__atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE) ==
+            task.slice_count) {
+            status.s = TransferStatusEnum::COMPLETED;
+            status.transferred_bytes = task.transferred_bytes;
+            task.is_finished = true;
+        } else {
+            status.s = TransferStatusEnum::WAITING;
+        }
+        return Status::OK();
+    }
+
+    bool supportsGroupedScatter() const override { return true; }
+    bool supportsBatchCompletionCounter() const override { return true; }
+
+    void completeAll() {
+        for (auto* slice : slices_) slice->markSuccess();
+    }
+
+    std::vector<size_t> request_counts;
+
+   private:
+    std::vector<Slice*> slices_;
 };
 
 class TerminalFailureTransport : public BatchResultTransport {
@@ -2316,6 +2362,62 @@ TEST_F(TransportTest, TcpScatterCombinesRequestsIntoOneTask) {
     EXPECT_EQ(engine.closeSegment(segment), 0);
 }
 #endif
+
+TEST_F(TransportTest, ScatterSplitsLargeRequestsAcrossBoundedTaskGroups) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto transport = std::make_shared<GroupedCounterTransport>();
+    auto& impl = TransferEngineImplTestPeer::implementation(engine);
+    TransferEngineImplTestPeer::replaceTransports(
+        impl, {{"grouped-counter", transport}});
+
+    constexpr SegmentID kSegmentId = 13;
+    auto descriptor = std::make_shared<TransferMetadata::SegmentDesc>();
+    descriptor->name = "remote";
+    descriptor->protocol = "grouped-counter";
+    impl.getMetadata()->addLocalSegment(kSegmentId, "remote",
+                                        std::move(descriptor));
+
+    constexpr size_t kRequestCount = 600;
+    std::vector<char> buffer(kRequestCount, 0);
+    std::vector<size_t> offsets(kRequestCount);
+    std::vector<size_t> lengths(kRequestCount, 1);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    std::vector<size_t> completions(kRequestCount, 0);
+
+    TransferEngine::ScatterTransferRange range{
+        .opcode = TransferRequest::READ,
+        .remote_segment = "remote",
+        .remote_base_offset = 0,
+        .remote_size = buffer.size(),
+        .local_buffer = buffer.data(),
+        .local_capacity = buffer.size(),
+        .local_offsets = offsets,
+        .remote_offsets = offsets,
+        .lengths = lengths,
+        .on_fragment_complete =
+            [&](size_t idx, const Status& status) {
+                EXPECT_TRUE(status.ok());
+                ++completions[idx];
+            },
+    };
+
+    auto op = engine.submitScatter({range});
+    // 600 fragments must split into bounded 256-request task groups.
+    EXPECT_EQ(transport->request_counts, (std::vector<size_t>{256, 256, 88}));
+    // Waiting via O(1) batch counter must not poll per-task status.
+    EXPECT_TRUE(op.waitFor(std::chrono::milliseconds(2)).IsClock());
+    EXPECT_EQ(transport->statusCalls(), 0);
+
+    std::thread completer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        transport->completeAll();
+    });
+    EXPECT_TRUE(op.wait().ok());
+    completer.join();
+    EXPECT_EQ(completions, std::vector<size_t>(kRequestCount, 1));
+    EXPECT_LE(transport->statusCalls(), 3);
+}
 
 TEST_F(TransportTest, ScatterSubmitFailurePreservesCompletedFragments) {
     TransferEngine engine(false);

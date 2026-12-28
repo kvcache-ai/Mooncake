@@ -71,7 +71,6 @@ TEST(PiecePutValidationTest, ItemAndReplicaValidation) {
     char buf[16]{};
     SliceBuffer multi{{Slice{buf, 8}, Slice{buf + 8, 8}}};
     EXPECT_EQ(multi.ValidatedTotalBytes(), std::optional<uint64_t>(16u));
-    EXPECT_EQ(multi.ZeroBasedOffsets(), (std::vector<uint64_t>{0u, 8u}));
     EXPECT_FALSE(SliceBuffer{}.ValidatedTotalBytes().has_value());
     EXPECT_FALSE(
         (SliceBuffer{{Slice{nullptr, 8}}}).ValidatedTotalBytes().has_value());

@@ -172,6 +172,17 @@ class MemcpyOperationState : public OperationState {
         cv_.wait(lock, [this] { return result_.has_value(); });
     }
 
+    bool wait_for_completion_until(
+        std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (deadline == std::chrono::steady_clock::time_point::max()) {
+            cv_.wait(lock, [this] { return result_.has_value(); });
+            return true;
+        }
+        return cv_.wait_until(lock, deadline,
+                              [this] { return result_.has_value(); });
+    }
+
     TransferStrategy get_strategy() const override {
         return TransferStrategy::LOCAL_MEMCPY;
     }
@@ -721,6 +732,10 @@ class TransferSubmitter {
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
+    [[nodiscard]] size_t batchChunkSlices() const {
+        return batch_chunk_slices_;
+    }
+
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are
      * non-empty and identical. Exposed for unit testing of the locality
@@ -746,6 +761,7 @@ class TransferSubmitter {
     std::unique_ptr<NofWorkerPool> nof_pool_;
     std::unique_ptr<FilereadWorkerPool> fileread_pool_;
     bool memcpy_enabled_;
+    size_t batch_chunk_slices_;
     const std::string local_hostname_;
     TransferMetric* transfer_metric_;
 
