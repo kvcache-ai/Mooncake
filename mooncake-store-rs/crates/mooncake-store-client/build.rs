@@ -8,6 +8,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_KVCS_CAPI");
     println!("cargo:rerun-if-env-changed=KVCS_SDK_ROOT");
     println!("cargo:rerun-if-env-changed=KVCS_SDK_USE_MOCK");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_HF3FS_KVCACHE");
+    println!("cargo:rerun-if-env-changed=HF3FS_KVCACHE_INCLUDE");
+    println!("cargo:rerun-if-env-changed=HF3FS_KVCACHE_LIB_DIR");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
@@ -16,6 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=MOONCAKE_SPDK_PREFIX");
     if std::env::var_os("CARGO_FEATURE_KVCS_CAPI").is_some() {
         configure_kvcs_capi()?;
+    }
+    if std::env::var_os("CARGO_FEATURE_HF3FS_KVCACHE").is_some() {
+        configure_hf3fs_kvcache()?;
     }
     if std::env::var_os("CARGO_FEATURE_NOF_SPDK").is_some() {
         configure_nof_spdk()?;
@@ -243,4 +249,59 @@ fn run_build_command(
         String::from_utf8_lossy(&output.stderr)
     )
     .into())
+}
+
+fn configure_hf3fs_kvcache() -> Result<(), Box<dyn std::error::Error>> {
+    let include = std::env::var("HF3FS_KVCACHE_INCLUDE").map_err(|_| {
+        "HF3FS_KVCACHE_INCLUDE must point at the directory containing KvCacheLib.h"
+    })?;
+    let lib_dir = std::env::var("HF3FS_KVCACHE_LIB_DIR").map_err(|_| {
+        "HF3FS_KVCACHE_LIB_DIR must point at the directory containing libhf3fs_kvcache.so"
+    })?;
+    let header = std::path::PathBuf::from(&include).join("KvCacheLib.h");
+    let library = std::path::PathBuf::from(&lib_dir).join("libhf3fs_kvcache.so");
+    if !header.is_file() || !library.is_file() {
+        return Err(format!(
+            "3FS KVCache SDK files are missing: header {} library {}",
+            header.display(),
+            library.display()
+        )
+        .into());
+    }
+    let source = std::path::PathBuf::from(
+        "src/client/cold_tier/dfs/hf3fs_kvcache/hf3fs_kvcache_shim.cc",
+    );
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let object = out_dir.join("hf3fs_kvcache_shim.o");
+    let archive = out_dir.join("libmooncake_hf3fs_kvcache_shim.a");
+    println!("cargo:rerun-if-changed={}", header.display());
+    println!("cargo:rerun-if-changed={}", library.display());
+    println!("cargo:rerun-if-changed={}", source.display());
+    let status = std::process::Command::new("c++")
+        .arg("-std=c++20")
+        .arg("-fPIC")
+        .arg("-O2")
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .arg(format!("-I{include}"))
+        .status()?;
+    if !status.success() {
+        return Err("failed to compile the 3FS KVCache shim".into());
+    }
+    let status = std::process::Command::new("ar")
+        .arg("crs")
+        .arg(&archive)
+        .arg(&object)
+        .status()?;
+    if !status.success() {
+        return Err("failed to archive the 3FS KVCache shim".into());
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=mooncake_hf3fs_kvcache_shim");
+    println!("cargo:rustc-link-search=native={lib_dir}");
+    println!("cargo:rustc-link-lib=dylib=hf3fs_kvcache");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    Ok(())
 }

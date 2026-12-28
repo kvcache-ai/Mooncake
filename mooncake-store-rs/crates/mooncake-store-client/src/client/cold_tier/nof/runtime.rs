@@ -1510,6 +1510,18 @@ impl NofObjectAdapter {
             .to_hex()
         ))
     }
+
+    fn object_key(&self, object_id: &str) -> Result<String> {
+        if self.target.backing.preserves_object_key() {
+            if object_id.is_empty() {
+                return Err(StoreError::InvalidState(
+                    "DFS object key must not be empty".to_string(),
+                ));
+            }
+            return Ok(object_id.to_string());
+        }
+        Self::provider_key(object_id)
+    }
 }
 
 impl PersistentStorageBackend for NofObjectAdapter {
@@ -1519,7 +1531,7 @@ impl PersistentStorageBackend for NofObjectAdapter {
 
     fn put_object(&self, backing: &ColdBackingRoute, payload: &[u8]) -> Result<ColdBackingRoute> {
         validate_payload(backing, payload)?;
-        let key = Self::provider_key(&backing.object_locator)?;
+        let key = self.object_key(&backing.object_locator)?;
         self.target.init_namespace(&self.namespace)?;
         self.target.put_object(&self.namespace, &key, payload)?;
         Ok(ColdBackingRoute {
@@ -1529,7 +1541,7 @@ impl PersistentStorageBackend for NofObjectAdapter {
     }
 
     fn get_object(&self, backing: &ColdBackingRoute) -> Result<Option<Vec<u8>>> {
-        let key = Self::provider_key(&backing.object_locator)?;
+        let key = self.object_key(&backing.object_locator)?;
         match self
             .target
             .get_object_with_known_length(&self.namespace, &key, backing.length)?
@@ -1548,7 +1560,7 @@ impl PersistentStorageBackend for NofObjectAdapter {
     }
 
     fn query_object_length(&self, backing: &ColdBackingRoute) -> Result<Option<u64>> {
-        let key = Self::provider_key(&backing.object_locator)?;
+        let key = self.object_key(&backing.object_locator)?;
         match self.target.query_object(&self.namespace, &key)? {
             NofObjectState::Found(length) => Ok(Some(length)),
             NofObjectState::Missing => Ok(None),
@@ -1559,7 +1571,7 @@ impl PersistentStorageBackend for NofObjectAdapter {
     }
 
     fn delete_object(&self, backing: &ColdBackingRoute) -> Result<bool> {
-        let key = Self::provider_key(&backing.object_locator)?;
+        let key = self.object_key(&backing.object_locator)?;
         match self.target.delete_object(&self.namespace, &key)? {
             NofObjectState::Found(()) => Ok(true),
             NofObjectState::Missing => Ok(false),
