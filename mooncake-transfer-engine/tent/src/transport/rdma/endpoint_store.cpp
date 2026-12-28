@@ -318,7 +318,8 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::detachVictim() {
             break;
         }
     }
-    hand_ = (o == fifo_list_.begin() ? --fifo_list_.end() : std::prev(o));
+    hand_ =
+        (o == fifo_list_.begin() ? std::nullopt : std::optional(std::prev(o)));
     fifo_list_.erase(o);
     fifo_map_.erase(victim);
     auto victim_instance = endpoint_map_[victim].first;
