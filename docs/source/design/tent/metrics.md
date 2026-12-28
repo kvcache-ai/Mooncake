@@ -92,6 +92,7 @@ TENT metrics configuration is integrated into the main `transfer-engine.json` co
   environment value is available. Values are checked before conversion, so an
   out-of-range value cannot wrap into a different port or thread count.
   Absent or `null` keys keep their environment/default values.
+- `http_host` / `TENT_METRICS_HTTP_HOST`: parsed for configuration equivalence and log messages, but currently not passed as a bind address to `coro_http_server`.
 - `report_interval_seconds`: Set to 0 to disable periodic logging
 - Histogram buckets are fixed at compile time (see `kLatencyBuckets` / `kSizeBuckets` in `tent_metrics.h`) for reproducible observability across deployments.
 
@@ -122,8 +123,8 @@ make
 #include "tent/metrics/tent_metrics.h"
 #include "tent/metrics/config_loader.h"
 
-// Load configuration from transfer-engine.json / environment (opt-in: enabled defaults to false)
-auto config = MetricsConfigLoader::loadWithDefaults();
+// Load configuration from a loaded Config / environment (passing nullptr uses defaults + env vars only; opt-in: enabled defaults to false)
+auto config = MetricsConfigLoader::loadWithDefaults(conf.get());
 config.enabled = true;
 
 // Initialize TENT metrics system
@@ -218,8 +219,8 @@ tent_transport_failover_total{from="rdma",to="tcp"} 1
 
 # HELP tent_read_latency_us Read latency distribution in microseconds
 # TYPE tent_read_latency_us histogram
-tent_read_latency_us_bucket{transport="rdma",le="100"} 10
-tent_read_latency_us_bucket{transport="rdma",le="500"} 50
+tent_read_latency_us_bucket{transport="rdma",le="100.000000"} 10
+tent_read_latency_us_bucket{transport="rdma",le="500.000000"} 50
 ...
 ```
 
@@ -256,7 +257,7 @@ tent_read_latency_us_bucket{transport="rdma",le="500"} 50
 
 **Summary Format (`/metrics/summary`)**:
 ```
-Metrics HTTP: up (start failures: 0) | Read: 1.00 MB (100 reqs, 2 fails) | Write: 512.00 KB (50 reqs, 1 fails)
+Metrics HTTP: up (start failures: 0) | Read: 1.00 MB (100 reqs, 2 fails) | Write: 512.00 KB (50 reqs, 1 fails) | Failovers: 0 | Quarantined batches: 0
 ```
 
 ## Available Metrics
@@ -278,6 +279,7 @@ Metrics HTTP: up (start failures: 0) | Read: 1.00 MB (100 reqs, 2 fails) | Write
 | `tent_task_failures_total` | Counter | `transport`, `reason` | Task failures grouped by terminal transport and failure reason |
 | `tent_deadline_infeasible_total` | Counter | `transport` | Transfers whose deadline was already in the past at submit time |
 | `tent_quarantined_batches_total` | Counter | - | Batches abandoned after repeated reclaim failures and retained until engine teardown |
+| `tent_mnnvl_events_total` | Counter | `event` | MNNVL path and pool events (emitted as `tent_mnnvl_<event>_total` in `/metrics/json`) |
 | `tent_inflight_attempts` | Gauge | `transport` | Physical transport attempts submitted but not yet finished |
 | `tent_logical_requests_inflight` | Gauge | `operation` | Counted logical requests without a terminal outcome |
 | `tent_registered_buffer_bytes` | Gauge | `transport` | Currently registered local buffer bytes |
@@ -358,6 +360,7 @@ values are accepted.
 | `outcome` | `success`, `failed`, `timeout`, `canceled` | Bounded terminal outcome |
 | `reason` | `submit`, `poll`, `timeout`, `canceled` | Task failure classification |
 | `format` | `prometheus`, `json` | Serialization output format |
+| `event` | `fabric_fallback`, `strict_failure`, `pool_hit`, `pool_miss`, `completion_query` | MNNVL event category for `tent_mnnvl_events_total` |
 | `from` | (same set) | Transport that failed before failover |
 | `to` | (same set) | Transport that the failover switched to |
 | `version` | Build-time constant | TENT build version |
@@ -380,11 +383,12 @@ in. Total series across all metrics is bounded by these closed sets.
 
 `TransferEngine::getNicLoadStats()` returns `NicLoadStats` entries with
 `device_name`, `inflight_bytes` and `ewma_bandwidth_bps`. RDMA and UB
-both implement it: RDMA reports one entry per local NIC, UB reports one entry
-per device tracked by its quota manager under the same `ub:<name>:<eid>`
-topology name used in logs and metrics. UB reports the highest bandwidth
-sample from that device's unpaused rails, or zero when none has a sample.
-This snapshot does not filter devices by their current context health.
+both implement it: RDMA reports one entry per currently available local NIC
+(skipping NICs whose context failed to construct or whose port is down), while
+UB reports one entry per device tracked by its quota manager under the same
+`ub:<name>:<eid>` topology name used in logs and metrics. UB reports the highest
+bandwidth sample from that device's unpaused rails, or zero when none has a
+sample, and does not filter devices by their current context health.
 
 These are pull-based snapshots, not Prometheus series: UB rail health
 (pauses, errors in window, timeouts, endpoint rebuilds) lives in `RailMonitor`
@@ -446,9 +450,10 @@ Add the metric member variable in `tent_metrics.h`:
 // For a new counter:
 ylt::metric::counter_t new_counter_{"tent_new_counter", "Description of the counter"};
 
-// For a new histogram:
-ylt::metric::histogram_t new_histogram_{"tent_new_histogram", "Description",
-                                        std::vector<double>{/* bucket boundaries */}};
+// For a new histogram (N=1 per-transport label):
+metrics::CachedDynamicHistogram<1> new_histogram_{
+    "tent_new_histogram", "Description", kNewBuckets, kTransportLabel,
+    kTransportDomain};
 ```
 
 ### Step 2: Register the Metric
@@ -464,9 +469,9 @@ void TentMetrics::registerMetrics() {
     };
 
     histograms_ = {
-        {&read_latency_, &kLatencyBuckets},
-        // ... existing histograms ...
-        {&new_histogram_, &kNewBuckets},  // Add new histogram + its buckets here
+        &read_latency_,
+        // ... existing N=1 histograms ...
+        &new_histogram_,  // Add new CachedDynamicHistogram<1>* here
     };
 }
 ```
