@@ -547,10 +547,15 @@ stays fixed. `fixed` mode is unchanged: one offset per thread, spaced
 
 For read-only verification with multiple readers, first write deterministic data
 using `--op_type=write_seed`, then run readers with `--op_type=read_verify`
-against the same target range. `read_verify` performs pure READs and validates
-the local buffer without modifying the remote data. Do not combine these modes
-with `--check_consistency`; `--check_consistency` remains the existing
-WRITE→READ self-check mode.
+against the same target range. Before each measured READ, `read_verify` fills
+the local payload with a different pattern so a missing or partial transfer
+cannot pass using data left by an earlier READ. The remote data stays unchanged.
+For asynchronous device fills, the reader waits once per layout before
+submitting the READ. This wait can be significant for small transfers.
+The local fill, wait and verification count toward `BW` and `Avg Lat`, but
+are outside the transfer timers (`Avg Tx` and percentiles). Use
+`--op_type=read` to measure throughput without these checks. Keep
+`--check_consistency` separate for the WRITE→READ self-check.
 
 #### Discrete address layouts
 

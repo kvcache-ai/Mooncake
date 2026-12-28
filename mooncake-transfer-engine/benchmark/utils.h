@@ -424,6 +424,29 @@ static inline uint8_t fillData(void* addr, size_t length) {
     return seed;
 }
 
+// Device memset can return before the fill is visible to RDMA. Wait once
+// after filling the entire layout, outside the transfer timer.
+static inline void syncDeviceFill(void* addr) {
+#if defined(USE_CUDA) || defined(USE_SUNRISE)
+    if (isCudaMemory(addr)) {
+#ifdef USE_CUDA
+        useCudaDeviceOf(addr);
+#endif
+        auto err = cudaStreamSynchronize(nullptr);
+        LOG_ASSERT(err == cudaSuccess)
+            << "cudaStreamSynchronize failed: " << cudaGetErrorString(err);
+        return;
+    }
+#endif
+#ifdef USE_HIP
+    if (isHipMemory(addr)) {
+        auto err = hipStreamSynchronize(nullptr);
+        LOG_ASSERT(err == hipSuccess)
+            << "hipStreamSynchronize failed: " << hipGetErrorString(err);
+    }
+#endif
+}
+
 static inline void verifyData(void* addr, size_t length, uint8_t seed) {
     std::vector<uint8_t> ref_data(length, seed);
 #ifdef USE_XPU
