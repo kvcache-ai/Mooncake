@@ -292,9 +292,12 @@ int UbWorkerPool::submitPostSend(
                                                std::memory_order_relaxed);
         slice_queue_lock_[shard_id].unlock();
     }
-    submitted_slice_count_.fetch_add(submitted_slice_count,
-                                     std::memory_order_relaxed);
-    if (suspended_flag_.load(std::memory_order_relaxed)) cond_var_.notify_all();
+    submitted_slice_count_.fetch_add(submitted_slice_count);
+    if (submitted_slice_count &&
+        suspended_flag_.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lock(cond_mutex_);
+        cond_var_.notify_all();
+    }
     return 0;
 }
 
@@ -524,7 +527,10 @@ void UbWorkerPool::transferWorker(int thread_id) {
             if (curr_wait_ts - last_wait_ts > kWaitPeriodInNano) {
                 std::unique_lock<std::mutex> lock(cond_mutex_);
                 suspended_flag_.fetch_add(1);
-                cond_var_.wait_for(lock, std::chrono::seconds(1));
+                if (processed_slice_count_.load(std::memory_order_relaxed) ==
+                    submitted_slice_count_.load(std::memory_order_seq_cst)) {
+                    cond_var_.wait_for(lock, std::chrono::seconds(1));
+                }
                 suspended_flag_.fetch_sub(1);
                 last_wait_ts = curr_wait_ts;
             }
@@ -534,6 +540,7 @@ void UbWorkerPool::transferWorker(int thread_id) {
 #ifndef USE_FAKE_POST_SEND
         performPoll(thread_id);
 #endif
+        last_wait_ts = getCurrentTimeInNano();
     }
 }
 
