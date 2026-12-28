@@ -4356,9 +4356,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutWithReplicas(
         out_replicas->assign(ops.size(), {});
         for (size_t i = 0; i < ops.size(); ++i) {
             if (!results[i]) continue;
-            // Emit only committed memory replicas (skips revoked memory or
-            // revoked secondary descriptors in FLEXIBLE_DUAL_REPLICA).
-            if (ops[i].transfer_summary.successful_memory_transfers > 0) {
+            // Emit memory replicas only when every allocated memory replica
+            // succeeded (avoids handing out a failed replica when
+            // replica_num>=2).
+            if (ops[i].transfer_summary.successful_memory_transfers > 0 &&
+                ops[i].transfer_summary.successful_memory_transfers ==
+                    ops[i].transfer_summary.allocated_memory_replicas) {
                 for (const auto& rep : ops[i].replicas) {
                     if (rep.is_memory_replica()) {
                         (*out_replicas)[i].push_back(rep);

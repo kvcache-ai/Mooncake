@@ -21,9 +21,14 @@
 namespace mooncake {
 
 // Compact cross-process serializable fast-read handle ("MKH1") carrying a
-// memory replica descriptor, Master-backed read-lease deadline, 64-bit
+// serialized QueryResult: memory replica descriptor, Master-backed read-lease
+// deadline (capped by Master default_kv_lease_ttl, default 10000 ms), 64-bit
 // tenant-scoped key hash, optional object checksum, and CRC32C integrity check.
-// Uses explicit little-endian encoding with a forward-compatible header_size.
+//
+// Semantics match a normal QueryResult: Master protects the lease against
+// eviction, Remove(force=false), and in-place Upsert; HA failover, writer
+// restart, or UnmountSegment (which does not wait on read leases) behave
+// identically to normal Get—enable MOONCAKE_STORE_CHECKSUM=1 to detect reuse.
 namespace replica_handle {
 
 inline constexpr char kMagic[4] = {'M', 'K', 'H', '1'};
@@ -83,25 +88,30 @@ inline int64_t NowEpochMs() {
 }
 
 // Compute 64-bit XXH64 over length-prefixed (tenant_id, key) to prevent
-// cross-tenant and boundary collisions.
+// cross-tenant and boundary collisions without heap allocation for typical
+// keys.
 inline uint64_t ComputeScopedKeyHash(std::string_view tenant_id,
                                      std::string_view key) {
-    XXH64_state_t* state = XXH64_createState();
-    XXH64_reset(state, 0);
-    char len_buf[4];
-    detail::WriteLE32(len_buf, static_cast<uint32_t>(tenant_id.size()));
-    XXH64_update(state, len_buf, sizeof(len_buf));
+    const size_t total = 8 + tenant_id.size() + key.size();
+    char stack_buf[256];
+    std::string heap_buf;
+    char* dst = stack_buf;
+    if (total > sizeof(stack_buf)) {
+        heap_buf.resize(total);
+        dst = heap_buf.data();
+    }
+    detail::WriteLE32(dst, static_cast<uint32_t>(tenant_id.size()));
+    char* p = dst + 4;
     if (!tenant_id.empty()) {
-        XXH64_update(state, tenant_id.data(), tenant_id.size());
+        std::memcpy(p, tenant_id.data(), tenant_id.size());
+        p += tenant_id.size();
     }
-    detail::WriteLE32(len_buf, static_cast<uint32_t>(key.size()));
-    XXH64_update(state, len_buf, sizeof(len_buf));
+    detail::WriteLE32(p, static_cast<uint32_t>(key.size()));
+    p += 4;
     if (!key.empty()) {
-        XXH64_update(state, key.data(), key.size());
+        std::memcpy(p, key.data(), key.size());
     }
-    const uint64_t hash = XXH64_digest(state);
-    XXH64_freeState(state);
-    return hash;
+    return XXH64(dst, total, 0);
 }
 
 // Conservative clock-skew margin subtracted from a Master-granted lease TTL.

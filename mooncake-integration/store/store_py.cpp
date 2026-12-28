@@ -4507,8 +4507,9 @@ NB_MODULE(_store, m) {
             py::arg("keys"), py::arg("buffer_ptrs"), py::arg("sizes"),
             py::arg("config") = ReplicateConfig{},
             py::arg("lease_ttl_ms") = 300000,
-            "Put buffers and return (status_codes, 48B+ binary ReplicaHandles) "
-            "for zero-Master-RPC reads")
+            "Put buffers and return (status_codes, binary ReplicaHandles) "
+            "for zero-Master-RPC reads. lease_ttl_ms is an upper bound capped "
+            "by Master default_kv_lease_ttl (default 10000 ms).")
         .def(
             "batch_get_into_by_handles",
             [](MooncakeStorePyWrapper &self,
@@ -4537,7 +4538,8 @@ NB_MODULE(_store, m) {
             py::arg("keys"), py::arg("handles"), py::arg("buffer_ptrs"),
             py::arg("sizes"),
             "Get objects into buffers using serialized ReplicaHandles without "
-            "Master Query RPC (auto-fallback to Master on expiry/error)")
+            "Master Query RPC (auto-fallback to Master on expiry/error; "
+            "buffer contents are undefined on negative error return)")
         .def(
             "put",
             [](MooncakeStorePyWrapper &self, const std::string &key,

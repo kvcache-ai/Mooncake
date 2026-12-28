@@ -156,9 +156,23 @@ class Client {
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
     bool is_object_checksum_enabled() const { return object_checksum_enabled_; }
-    bool IsLocalEndpoint(const std::string& endpoint) const {
-        return endpoint == local_hostname_;
+    // Matches TransferSubmitter::canUseLocalMemcpy (local_hostname_ and
+    // P2PHANDSHAKE GetTransportEndpoint()) plus mounted segment
+    // names/endpoints.
+    bool IsLocalEndpoint(const std::string& endpoint) {
+        if (endpoint.empty()) return false;
+        if (endpoint == local_hostname_ || endpoint == GetTransportEndpoint()) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        for (const auto& [_, seg] : mounted_segments_) {
+            if (endpoint == seg.name || endpoint == seg.te_endpoint) {
+                return true;
+            }
+        }
+        return false;
     }
+    // Point-in-time check (same unmount-lifetime contract as QueryResult).
     bool IsAddressInMountedSegments(uintptr_t addr, size_t size) const {
         if (addr == 0 || size == 0) return false;
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);

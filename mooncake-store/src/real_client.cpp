@@ -4328,7 +4328,8 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         LOG(ERROR) << "Get failed for key: " << key
                    << " with error: " << toString(get_result.error());
         if (!replica.is_memory_replica() ||
-            get_result.error() != ErrorCode::TRANSFER_FAIL) {
+            (get_result.error() != ErrorCode::TRANSFER_FAIL &&
+             get_result.error() != ErrorCode::TRANSFER_TIMEOUT)) {
             return nullptr;
         }
         // The hot transfer may have outlived the original read lease.
@@ -4811,7 +4812,8 @@ RealClient::batch_get_buffer_internal(
                 final_results[op.original_index] =
                     std::make_shared<BufferHandle>(
                         std::move(*op.buffer_handle));
-            } else if (op_status[i].error() == ErrorCode::TRANSFER_FAIL &&
+            } else if ((op_status[i].error() == ErrorCode::TRANSFER_FAIL ||
+                        op_status[i].error() == ErrorCode::TRANSFER_TIMEOUT) &&
                        valid_ops[i]
                            .query_result.replicas.front()
                            .is_memory_replica()) {

@@ -206,6 +206,23 @@ TEST(ReplicaHandleTest, MasterBatchPutEndWithLeaseProtectsRemoveAndUpsert) {
     ASSERT_FALSE(rm_res.has_value());
     EXPECT_EQ(rm_res.error(), ErrorCode::OBJECT_HAS_LEASE);
 
+    // During the Master-granted read lease, Upsert MUST go out-of-place (new
+    // buffer address), never overwriting the leased chunk in-place.
+    const auto orig_addr = start_res.value()[0]
+                               .get_memory_descriptor()
+                               .buffer_descriptor.buffer_address_;
+    auto upsert_res =
+        master.UpsertStart(client_id, leased_key, tenant, 4096, rep_cfg);
+    ASSERT_TRUE(upsert_res.has_value());
+    ASSERT_FALSE(upsert_res.value().empty());
+    EXPECT_NE(upsert_res.value()[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.buffer_address_,
+              orig_addr);
+    ASSERT_TRUE(
+        master.UpsertRevoke(client_id, leased_key, tenant, ReplicaType::ALL)
+            .has_value());
+
     // Control: Put with read_lease_ttl_ms = 0 has no read lease and can be
     // removed immediately.
     const std::string unleased_key = "unleased_obj";
