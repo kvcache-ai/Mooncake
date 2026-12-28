@@ -3305,11 +3305,7 @@ int RealClient::isExist(const std::string &key, const ExistOptions &options) {
 std::vector<tl::expected<bool, ErrorCode>>
 RealClient::batchIsExistWithOptions_internal(
     const std::vector<std::string> &keys, const ExistOptions &options) {
-    GrantLeasePolicy probe{};
-    probe.lease_mode = ProbeLeaseMode::None;
-    auto results = options.grant_read_lease
-                       ? batchIsExist_internal(keys)
-                       : batchProbeKey_internal(keys, probe);
+    auto results = batchIsExist_internal(keys);
     if (options.prefetch_to_memory && enable_ssd_prefetch_ && prefetcher_) {
         std::vector<std::string> candidates;
         for (size_t i = 0; i < results.size(); ++i) {

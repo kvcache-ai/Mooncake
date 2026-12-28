@@ -398,12 +398,10 @@ enum class ReplicaWriteMode {
  */
 struct ExistOptions {
     bool prefetch_to_memory = false;
-    bool grant_read_lease = true;
     friend std::ostream& operator<<(std::ostream& os,
                                     const ExistOptions& options) noexcept {
         os << "ExistOptions: { prefetch_to_memory: "
-           << options.prefetch_to_memory << ", grant_read_lease: "
-           << options.grant_read_lease << " }";
+           << options.prefetch_to_memory << " }";
         return os;
     }
 };

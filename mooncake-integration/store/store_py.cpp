@@ -3224,7 +3224,6 @@ NB_MODULE(_store, m) {
     py::class_<ExistOptions>(m, "ExistOptions")
         .def(py::init<>())
         .def_rw("prefetch_to_memory", &ExistOptions::prefetch_to_memory)
-        .def_rw("grant_read_lease", &ExistOptions::grant_read_lease)
         .def("__str__", [](const ExistOptions &options) {
             std::ostringstream oss;
             oss << options;
