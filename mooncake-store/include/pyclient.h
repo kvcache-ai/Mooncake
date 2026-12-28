@@ -468,6 +468,11 @@ class PyClient {
         std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
+    // Zero-copy batch contiguous ranged-read entry point (symmetric with
+    // batch_put). Returns int64 bytes read per item, or negative ErrorCode.
+    virtual std::vector<int64_t> batch_get_ranges(
+        std::span<const Client::GetItem> items) = 0;
+
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient
     // overrides with the real implementations.
     virtual std::vector<int> batch_get_session_start(

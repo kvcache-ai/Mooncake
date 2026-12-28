@@ -214,6 +214,27 @@ void ForEachTransferChunk(TransferEngine* transfer_engine,
     }
 }
 
+struct MemoryReadGroup {
+    std::vector<size_t> indexes;
+    std::vector<Replica::Descriptor> replicas;
+    std::vector<std::vector<Slice>> slices;
+    std::vector<bool> cache_used;
+
+    void reserve(size_t count) {
+        indexes.reserve(count);
+        replicas.reserve(count);
+        slices.reserve(count);
+        cache_used.reserve(count);
+    }
+
+    void appendFrom(MemoryReadGroup& src, size_t idx) {
+        indexes.push_back(src.indexes[idx]);
+        replicas.push_back(std::move(src.replicas[idx]));
+        slices.push_back(std::move(src.slices[idx]));
+        cache_used.push_back(src.cache_used[idx]);
+    }
+};
+
 class ScopedObjectChecksumBuffer {
    public:
     ScopedObjectChecksumBuffer(PinnedBufferPool& pool, size_t size)
@@ -2126,27 +2147,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::tuple<size_t, std::string, TransferFuture,
                            Replica::Descriptor, bool>>
         pending_transfers;
-    struct TargetReadGroup {
-        std::vector<size_t> indexes;
-        std::vector<Replica::Descriptor> replicas;
-        std::vector<std::vector<Slice>> slices;
-        std::vector<bool> cache_used;
-
-        void reserve(size_t count) {
-            indexes.reserve(count);
-            replicas.reserve(count);
-            slices.reserve(count);
-            cache_used.reserve(count);
-        }
-
-        void appendFrom(TargetReadGroup& src, size_t idx) {
-            indexes.push_back(src.indexes[idx]);
-            replicas.push_back(std::move(src.replicas[idx]));
-            slices.push_back(std::move(src.slices[idx]));
-            cache_used.push_back(src.cache_used[idx]);
-        }
-    };
-    std::unordered_map<std::string, TargetReadGroup> target_groups;
+    std::unordered_map<std::string, MemoryReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
@@ -2271,7 +2272,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     for (auto& [endpoint, group] : target_groups) {
         ForEachTransferChunk(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
-            endpoint, group, [&](TargetReadGroup& sub_group) {
+            endpoint, group, [&](MemoryReadGroup& sub_group) {
                 auto future = transfer_submitter_->submit_batch(
                     sub_group.replicas, sub_group.slices, TransferRequest::READ,
                     TransferIntent::kForegroundGet);
@@ -2454,6 +2455,262 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     return results;
 }
 
+std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchGet(
+    std::span<const GetItem> items) {
+    if (items.empty()) {
+        return {};
+    }
+    if (!transfer_submitter_) {
+        LOG(ERROR) << "TransferSubmitter not initialized";
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::vector<tl::expected<int64_t, ErrorCode>> results(
+        items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+
+    struct ValidGetItem {
+        size_t item_index;
+        size_t query_index;
+        uint64_t total_len;
+        bool is_whole_object{false};
+    };
+    std::vector<ValidGetItem> valid_items;
+    valid_items.reserve(items.size());
+    std::vector<std::string> unique_keys;
+    unique_keys.reserve(items.size());
+    std::unordered_map<std::string_view, size_t> key_to_query_idx;
+    key_to_query_idx.reserve(items.size());
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto length = items[i].ValidatedLength();
+        if (!length) {
+            continue;
+        }
+        auto [it, inserted] =
+            key_to_query_idx.emplace(items[i].key, unique_keys.size());
+        if (inserted) {
+            unique_keys.push_back(items[i].key);
+        }
+        valid_items.push_back(ValidGetItem{
+            .item_index = i,
+            .query_index = it->second,
+            .total_len = *length,
+        });
+    }
+    if (valid_items.empty()) {
+        return results;
+    }
+
+    const auto query_results = BatchQuery(unique_keys);
+    const auto t0_batch_get = std::chrono::steady_clock::now();
+
+    std::unordered_map<std::string, MemoryReadGroup> target_groups;
+    std::vector<Replica::Descriptor> mem_candidates;
+    auto select_replica = MakeReadReplicaSelector();
+
+    for (size_t k = 0; k < valid_items.size(); ++k) {
+        auto& v = valid_items[k];
+        const size_t i = v.item_index;
+        const auto& item = items[i];
+        const auto& qr = query_results[v.query_index];
+        if (!qr) {
+            results[i] = tl::unexpected(qr.error());
+            continue;
+        }
+        if (qr->IsLeaseExpired()) {
+            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            continue;
+        }
+
+        // Select among MEMORY replicas so mixed lists like [DFS, MEMORY] do
+        // not fail when a complete MEMORY replica is available.
+        const auto* candidates = &qr->replicas;
+        bool has_non_mem = false;
+        for (const auto& r : qr->replicas) {
+            if (!r.is_memory_replica()) {
+                has_non_mem = true;
+                break;
+            }
+        }
+        if (has_non_mem) {
+            mem_candidates.clear();
+            for (const auto& r : qr->replicas) {
+                if (r.is_memory_replica()) {
+                    mem_candidates.push_back(r);
+                }
+            }
+            candidates = &mem_candidates;
+        }
+
+        Replica::Descriptor replica;
+        const ErrorCode sel_err =
+            select_replica(*candidates, item.buffer.slices, replica);
+        if (sel_err != ErrorCode::OK) {
+            if (sel_err == ErrorCode::INVALID_REPLICA) {
+                LOG(ERROR)
+                    << "BatchGet(GetItem) found no complete memory replica "
+                       "for key="
+                    << item.key;
+            }
+            results[i] = tl::unexpected(sel_err);
+            continue;
+        }
+
+        const auto& orig_bd = replica.get_memory_descriptor().buffer_descriptor;
+        const uint64_t orig_size = orig_bd.size_;
+        if (item.src_offset > orig_size ||
+            v.total_len > orig_size - item.src_offset ||
+            orig_bd.buffer_address_ >
+                std::numeric_limits<uint64_t>::max() - item.src_offset) {
+            LOG(ERROR) << "BatchGet(GetItem) out-of-bounds range for key="
+                       << item.key << ", src_offset=" << item.src_offset
+                       << ", len=" << v.total_len
+                       << ", object_size=" << orig_size;
+            results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        // RedirectToHotCache must run before slicing while size_ is the full
+        // object size; afterwards buffer_descriptor.size_ is the range length.
+        v.is_whole_object = (item.src_offset == 0 && v.total_len == orig_size);
+        const bool cache_used = v.is_whole_object && hot_cache_ &&
+                                RedirectToHotCache(item.key, replica);
+
+        auto& sliced_bd = replica.get_memory_descriptor().buffer_descriptor;
+        sliced_bd.buffer_address_ += item.src_offset;
+        sliced_bd.size_ = v.total_len;
+
+        auto& group = target_groups[sliced_bd.transport_endpoint_];
+        group.indexes.push_back(k);
+        group.replicas.push_back(std::move(replica));
+        group.slices.push_back(item.buffer.slices);
+        group.cache_used.push_back(cache_used);
+    }
+
+    struct PendingRangeChunk {
+        MemoryReadGroup group;
+        TransferFuture future;
+    };
+    std::vector<PendingRangeChunk> pending_chunks;
+    pending_chunks.reserve(target_groups.size());
+
+    auto submit_live_group = [&](const std::string& endpoint,
+                                 MemoryReadGroup& live) {
+        if (live.indexes.empty()) {
+            return;
+        }
+        auto future = transfer_submitter_->submit_batch(
+            live.replicas, live.slices, TransferRequest::READ,
+            TransferIntent::kForegroundGet);
+        if (!future) {
+            LOG(ERROR) << "Failed to submit batch_get_ranges read from "
+                       << endpoint;
+            for (size_t j = 0; j < live.indexes.size(); ++j) {
+                const size_t idx = valid_items[live.indexes[j]].item_index;
+                if (hot_cache_ && live.cache_used[j]) {
+                    hot_cache_->ReleaseHotKey(items[idx].key);
+                }
+                results[idx] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+            }
+            return;
+        }
+        pending_chunks.push_back(PendingRangeChunk{
+            .group = std::move(live),
+            .future = std::move(*future),
+        });
+    };
+
+    for (auto& [endpoint, group] : target_groups) {
+        ForEachTransferChunk(
+            transfer_engine_.get(), transfer_submitter_.get(), protocol_,
+            endpoint, group, [&](MemoryReadGroup& sub_group) {
+                auto submit_now = std::chrono::steady_clock::now();
+                bool any_expired = false;
+                for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
+                    const auto& v = valid_items[sub_group.indexes[j]];
+                    if (query_results[v.query_index]->IsLeaseExpired(
+                            submit_now)) {
+                        any_expired = true;
+                        break;
+                    }
+                }
+                if (!any_expired) {
+                    submit_live_group(endpoint, sub_group);
+                    return;
+                }
+                MemoryReadGroup live_group;
+                live_group.reserve(sub_group.indexes.size());
+                for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
+                    const auto& v = valid_items[sub_group.indexes[j]];
+                    if (query_results[v.query_index]->IsLeaseExpired(
+                            submit_now)) {
+                        if (hot_cache_ && sub_group.cache_used[j]) {
+                            hot_cache_->ReleaseHotKey(items[v.item_index].key);
+                        }
+                        results[v.item_index] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    live_group.appendFrom(sub_group, j);
+                }
+                submit_live_group(endpoint, live_group);
+            });
+    }
+
+    for (auto& chunk : pending_chunks) {
+        const ErrorCode rc = chunk.future.get();
+        auto post_now = std::chrono::steady_clock::now();
+        auto& g = chunk.group;
+        for (size_t j = 0; j < g.indexes.size(); ++j) {
+            const auto& v = valid_items[g.indexes[j]];
+            const size_t idx = v.item_index;
+            if (hot_cache_ && g.cache_used[j]) {
+                hot_cache_->ReleaseHotKey(items[idx].key);
+            }
+            if (rc != ErrorCode::OK) {
+                results[idx] = tl::unexpected(rc);
+                continue;
+            }
+            const auto& qr = *query_results[v.query_index];
+            if (qr.IsLeaseExpired(post_now)) {
+                LOG(WARNING)
+                    << "lease_expired_before_data_transfer_completed key="
+                    << items[idx].key;
+                results[idx] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            if (v.is_whole_object) {
+                auto checksum_res =
+                    VerifyObjectChecksum(items[idx].key, g.slices[j],
+                                         v.total_len, qr.object_checksum);
+                if (!checksum_res) {
+                    results[idx] = tl::unexpected(checksum_res.error());
+                    continue;
+                }
+                // ProcessSlicesAsync publishes each slice under the object key,
+                // so only a single contiguous whole-object slice is safe to
+                // admit.
+                if (g.slices[j].size() == 1 &&
+                    ShouldAdmitToHotCache(items[idx].key, g.cache_used[j])) {
+                    ProcessSlicesAsync(items[idx].key, g.slices[j],
+                                       g.replicas[j], qr.hot_cache_token);
+                }
+            }
+            results[idx] = static_cast<int64_t>(v.total_len);
+        }
+    }
+
+    const auto us_batch_get =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0_batch_get)
+            .count();
+    if (metrics_) {
+        metrics_->transfer_metric.batch_get_latency_us.observe(us_batch_get);
+    }
+    return results;
+}
+
 bool Client::RedirectToHotCache(const std::string& key,
                                 Replica::Descriptor& replica) {
     if (!replica.is_memory_replica() || !hot_cache_) {
@@ -2468,6 +2725,7 @@ bool Client::RedirectToHotCache(const std::string& key,
 
     if (mem_desc.buffer_descriptor.size_ != blk->size) {
         LOG(ERROR) << "Cache hit but size mismatch for key: " << key;
+        hot_cache_->ReleaseHotKey(key);
         return false;
     }
 
