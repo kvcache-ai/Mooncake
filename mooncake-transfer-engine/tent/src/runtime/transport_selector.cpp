@@ -306,8 +306,17 @@ void TransportSelector::loadPolicies() {
 
 TransportSelector::TransportSelector(std::shared_ptr<Config> config)
     : config_(config),
-      force_tcp_(config_->get("transports/force_tcp", false)),
-      force_fabric_(config_->get("transports/force_fabric", false)) {
+      force_tcp_(config_->get(TentConfigKeys::all().force_tcp.path, false)),
+      force_fabric_(
+          config_->get(TentConfigKeys::all().force_fabric.path, false)) {
+    loadPolicies();
+}
+
+TransportSelector::TransportSelector(std::shared_ptr<Config> config,
+                                     TransportConfig::ForceMode mode)
+    : config_(std::move(config)),
+      force_tcp_(mode == TransportConfig::ForceMode::Tcp),
+      force_fabric_(mode == TransportConfig::ForceMode::Fabric) {
     loadPolicies();
 }
 
@@ -627,9 +636,15 @@ SelectionResult TransportSelector::select(
     static const std::vector<TransportType> kEmpty;
     static const std::vector<TransportType> kTcpOnly{TCP};
     static const std::vector<TransportType> kFabricOnly{FABRIC};
-    const bool local_tpu_copy =
-        context.local_segment && (context.local_memory_type == MTYPE_TPU ||
-                                  context.remote_memory_type == MTYPE_TPU);
+    const TransportType local_device_transport =
+        !context.local_segment ? UNSPEC
+        : (context.local_memory_type == MTYPE_TPU ||
+           context.remote_memory_type == MTYPE_TPU)
+            ? TPU
+        : (context.local_memory_type == MTYPE_XPU ||
+           context.remote_memory_type == MTYPE_XPU)
+            ? XPU
+            : UNSPEC;
     const auto& base_raw =
         force_tcp_ && context.segment_type == SegmentType::Memory ? kTcpOnly
         : force_fabric_ && context.segment_type == SegmentType::Memory
@@ -637,20 +652,23 @@ SelectionResult TransportSelector::select(
         : !matching_policy->transports.empty() ? matching_policy->transports
         : context.buffer_transports            ? *context.buffer_transports
                                                : kEmpty;
-    // A local HBM<->host copy is not a network hop. When force_tcp,
-    // force_fabric, or a matching policy lists only network transports, keep
-    // TpuTransport first so local staging copies stay off TCP's RPC fallback
-    // and do not fail when the policy names only RDMA/HP TCP/Fabric.
-    std::vector<TransportType> local_tpu_raw;
+    // A local device<->host or intra-process device copy is not a network hop.
+    // When force_tcp, force_fabric, or a matching policy lists only network
+    // transports, keep the local device transport (TPU or XPU) first so local
+    // staging and device copies stay off TCP's RPC fallback and do not fail
+    // when the policy names only RDMA/HP TCP/Fabric.
+    std::vector<TransportType> local_device_raw;
     const auto* raw_ptr = &base_raw;
-    if (local_tpu_copy && context.segment_type == SegmentType::Memory &&
-        std::find(base_raw.begin(), base_raw.end(), TPU) == base_raw.end() &&
+    if (local_device_transport != UNSPEC &&
+        context.segment_type == SegmentType::Memory &&
+        std::find(base_raw.begin(), base_raw.end(), local_device_transport) ==
+            base_raw.end() &&
         (force_tcp_ || force_fabric_ || !matching_policy->transports.empty())) {
-        local_tpu_raw.reserve(base_raw.size() + 1);
-        local_tpu_raw.push_back(TPU);
-        local_tpu_raw.insert(local_tpu_raw.end(), base_raw.begin(),
-                             base_raw.end());
-        raw_ptr = &local_tpu_raw;
+        local_device_raw.reserve(base_raw.size() + 1);
+        local_device_raw.push_back(local_device_transport);
+        local_device_raw.insert(local_device_raw.end(), base_raw.begin(),
+                                base_raw.end());
+        raw_ptr = &local_device_raw;
     }
     const auto& raw = *raw_ptr;
 

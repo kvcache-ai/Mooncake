@@ -40,6 +40,9 @@ class RdmaCQ {
 
     int construct(RdmaContext *context, int cqe_limit, int index);
 
+    int construct(RdmaContext *context, int cqe_limit,
+                  ibv_comp_channel *comp_channel, int comp_vector);
+
     // To prevent CQ overflow, the user should reserve CQE quota before posting
     // ibv_post_send to HW. if there are no available CQEs, the function returns
     // false.
