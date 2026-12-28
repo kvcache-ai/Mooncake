@@ -138,6 +138,13 @@ through host staging; the initiator does not need a local GPU runtime. Local GPU
 buffers still require a device-enabled build. This applies to standard `tcp`;
 `hp_tcp` currently supports host memory only.
 
+For `rdma`, a host-only initiator can READ or WRITE a peer's CUDA buffer
+through host memory on the peer when direct access is unavailable. The
+initiator needs a registered host buffer. The peer must support RDMA,
+advertise `NVLINK` on the CUDA buffer and have a host staging location.
+The peer performs the CUDA copy locally, so the initiator needs neither
+a CUDA runtime nor a CUDA IPC handle.
+
 ### Size Filters
 
 Restrict policies to specific transfer sizes:

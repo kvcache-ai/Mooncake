@@ -148,15 +148,17 @@ multi-node hardware CI.
 (staging-trigger-constraints)=
 
 **Staging is decided before the request reaches a transport.**
-`findStagingPolicy()` inspects which hardware backends are installed and
-what memory types the request uses, then `ProxyManager` runs the staging
-loop. Swapping FakeTransport into RDMA or TCP does not change that
-decision, and every current trigger is gated on NVLink, MNNVL, TPU, XPU, or
-MLU — none of which a CPU-only fake replaces. On CPU-only Linux hosts,
-`ProxyManager` / `transferEventLoop` can still be exercised by building with
-`USE_TPU=ON`, which runs `tent_tpu_engine_test` and `tent_tpu_staged_route_test`
-against `mock_tpu_pjrt`. Covering the remaining staging paths still requires
-hardware runners.
+The engine uses the memory types, topology and available transports to
+plan each hop. For example, a host-only RDMA initiator can ask a peer
+to stage a CUDA buffer when direct access is unavailable. A CPU-only
+test can use `FakeTransport` and synthetic peer metadata to verify that
+the engine selects RDMA and stages only on the peer. Verifying the
+actual CUDA copy and RDMA data transfer requires hardware.
+
+On CPU-only Linux hosts, you can also exercise `ProxyManager` and
+`transferEventLoop` by building with `USE_TPU=ON` and running
+`tent_tpu_engine_test` and `tent_tpu_staged_route_test` against
+`mock_tpu_pjrt`.
 
 ## Running
 

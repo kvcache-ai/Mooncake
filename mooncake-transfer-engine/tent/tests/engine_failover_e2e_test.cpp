@@ -59,6 +59,11 @@ namespace mooncake {
 
 class TransferEngineImplTestPeer {
    public:
+    static tent::SelectionResult route(tent::TransferEngineImpl& engine,
+                                       const tent::Request& request) {
+        return engine.getTransportType(request);
+    }
+
     static tent::Status setCachedPeerBufferToMlu(
         tent::TransferEngineImpl& engine, tent::SegmentID peer,
         uint64_t address, size_t length) {
@@ -141,6 +146,8 @@ class FakeTransport : public Transport {
           cancellation_supported_(cancellation_supported) {
         caps.dram_to_dram = true;  // so checkAvailability returns true
     }
+
+    void enableGpuAccess() { caps.dram_to_gpu = caps.gpu_to_dram = true; }
 
     std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
@@ -1862,6 +1869,101 @@ TEST(EngineFailoverE2E, SubmitStageFailoverWithDerivedTasks) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(EngineFailoverE2E, HostInitiatorStagesOnlyTheRemoteCudaBuffer) {
+    constexpr size_t kSize = 4096;
+    for (bool legacy : {false, true}) {
+        SCOPED_TRACE(legacy);
+        auto cfg = makeMinimalP2PConfig();
+        cfg->set("use_legacy_transport_selection", legacy);
+        std::vector<uint8_t> host(kSize);
+        TransferEngineImpl target(cfg), client(cfg);
+        ASSERT_TRUE(target.available());
+        ASSERT_TRUE(client.available());
+        auto rdma = std::make_shared<FakeTransport>(RDMA);
+        rdma->enableGpuAccess();
+        client.swapTransportForTest(RDMA, rdma);
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        tcp->enableGpuAccess();
+        client.swapTransportForTest(TCP, tcp);
+        ASSERT_TRUE(client.registerLocalMemory(host.data(), kSize).ok());
+
+        // Advertise CUDA buffers without CUDA hardware. Only the second
+        // buffer is registered for direct RDMA. No CUDA IPC handle is needed
+        // for a copy performed by the peer itself.
+        auto& manager =
+            TransferEngineImplTestPeer::metadata(target)->segmentManager();
+        auto publish = manager.updateLocal([&](SegmentDesc& seg) {
+            seg.machine_id = "remote";
+            auto& mem = std::get<MemorySegmentDesc>(seg.detail);
+            mem.devices = {DeviceDesc{}};
+            mem.transport_attrs[TCP] = "peer";
+            mem.topology.mem_list_ = {
+                {"cpu:0", "", Topology::MEM_HOST, 0, {}},
+                {"cuda:0", "", Topology::MEM_CUDA, 0, {}}};
+            auto add = [&](uint64_t addr, const char* location,
+                           std::vector<TransportType> tags) {
+                BufferDesc buffer{};
+                buffer.addr = addr;
+                buffer.length = kSize;
+                buffer.location = location;
+                buffer.transports = std::move(tags);
+                mem.buffers.push_back(std::move(buffer));
+            };
+            add(kSize, "cuda:0", {NVLINK});
+            add(2 * kSize, "cuda:0", {NVLINK, RDMA});
+            add(3 * kSize, "cuda:0", {});        // No peer copy transport.
+            add(4 * kSize, "cuda:1", {NVLINK});  // No topology entry.
+            add(5 * kSize, "cuda:0", {NVLINK, TCP});
+            return Status::OK();
+        });
+        ASSERT_TRUE(publish.ok());
+        ASSERT_TRUE(manager.synchronizeLocal().ok());
+        Request req{};
+        ASSERT_TRUE(
+            client.openSegment(req.target_id, target.getSegmentName()).ok());
+        req.source = host.data();
+        req.length = kSize;
+        for (auto op : {Request::READ, Request::WRITE}) {
+            req.opcode = op;
+            for (auto hint : {UNSPEC, RDMA}) {
+                req.transport_hint = hint;
+                req.target_offset = kSize;
+                auto staged = TransferEngineImplTestPeer::route(client, req);
+                EXPECT_EQ(staged.transport, RDMA);
+                EXPECT_EQ(staged.staging_params,
+                          (std::vector<std::string>{target.getSegmentName(), "",
+                                                    "cpu:0"}));
+            }
+        }
+        req.transport_hint = UNSPEC;
+        req.target_offset = 2 * kSize;
+        auto direct = TransferEngineImplTestPeer::route(client, req);
+        EXPECT_EQ(direct.transport, RDMA);
+        EXPECT_TRUE(direct.staging_params.empty());
+        for (auto addr : {3 * kSize, 4 * kSize}) {
+            SCOPED_TRACE(addr);
+            req.target_offset = addr;
+            auto missing = TransferEngineImplTestPeer::route(client, req);
+            EXPECT_EQ(missing.transport, UNSPEC);
+            EXPECT_TRUE(missing.staging_params.empty());
+        }
+        req.transport_hint = TCP;
+        req.target_offset = kSize;
+        EXPECT_EQ(TransferEngineImplTestPeer::route(client, req).transport,
+                  UNSPEC);
+        req.target_offset = 5 * kSize;
+        auto tcp_route = TransferEngineImplTestPeer::route(client, req);
+        EXPECT_EQ(tcp_route.transport, TCP);
+        EXPECT_TRUE(tcp_route.staging_params.empty());
+
+        ASSERT_TRUE(client.unregisterLocalMemory(host.data(), kSize).ok());
+        req.transport_hint = RDMA;
+        req.target_offset = kSize;
+        EXPECT_EQ(TransferEngineImplTestPeer::route(client, req).transport,
+                  UNSPEC);
+    }
 }
 
 TEST(EngineFailoverE2E, MergedStagingRequestsShareOneSubmission) {

@@ -2118,12 +2118,26 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                   mluIpcCandidate(request, desc.get(), entry);
         if (xpu_ipc || mlu_ipc) ipc_entry = entry;
         if (device_direct) *device_direct = direct;
+        const bool peer_cuda_only =
+            !direct && local_mtype == MTYPE_CPU && remote_mtype == MTYPE_CUDA &&
+            !transport_list_[NVLINK] && transport_list_[RDMA];
         if (tpu_side || (xpu_side && !direct && transport_list_[XPU]) ||
             (mlu_side && !direct)) {
             findStagingPolicy(request, host_staging_params,
                               allow_device_direct);
             if (host_staging_params.empty() && !xpu_ipc && !mlu_ipc)
                 return SelectionResult{};
+        } else if (peer_cuda_only) {
+            // Only the peer copies device memory. Its NVLINK tag suffices
+            // for a local copy on the peer, without a CUDA IPC handle here.
+            if (std::find(entry->transports.begin(), entry->transports.end(),
+                          NVLINK) == entry->transports.end())
+                return SelectionResult{};
+            auto stage =
+                desc->getMemory().topology.findNearMem(entry->location);
+            if (stage.empty() || desc->rpc_server_addr.empty())
+                return SelectionResult{};
+            host_staging_params = {desc->rpc_server_addr, "", stage};
         } else if (cuda_side && !direct) {
             findStagingPolicy(request, host_staging_params,
                               allow_device_direct);
@@ -2166,6 +2180,7 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                 return remote_mem.getTransportAttrs(type) != nullptr;
             };
             for (auto type : {RDMA, FABRIC, TCP, HP_TCP}) {
+                if (peer_cuda_only && (type != RDMA || !local_entry)) continue;
                 if (transport_list_[type] && local_supports(type) &&
                     peer_supports(type)) {
                     staging_transports.push_back(type);
