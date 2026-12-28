@@ -419,7 +419,6 @@ struct MockHixlState {
     int concurrent_transfer = 0;
     int max_concurrent_transfer = 0;
     std::thread::id submit_thread;
-    bool export_event = false;
     bool fail_next_transfer = false;
     int fail_register_on = -1;
     int fail_deregister_on = -1;
@@ -462,10 +461,6 @@ class MockHixlVendor final : public HixlEngine::Vendor {
 
     void Finalize() override {}
 
-    bool SupportsCompletionEvent() const override {
-        return state_->export_event;
-    }
-
     uint32_t RegisterMem(uint64_t addr, size_t len, bool host, bool local_only,
                          void*& handle) override {
         (void)addr;
@@ -494,8 +489,8 @@ class MockHixlVendor final : public HixlEngine::Vendor {
     }
 
     uint32_t TransferAsync(const std::string& remote, bool write,
-                           const std::vector<HixlOpDesc>& descs, void*& req,
-                           aclrtEvent* event) override {
+                           const std::vector<HixlOpDesc>& descs,
+                           void*& req) override {
         (void)write;
         (void)descs;
         int delay_ms = 0;
@@ -521,10 +516,6 @@ class MockHixlVendor final : public HixlEngine::Vendor {
         {
             std::lock_guard<std::mutex> lock(state_->mu);
             state_->concurrent_transfer--;
-            if (event && state_->export_event) {
-                aclrtCreateEventWithFlag(event, ACL_EVENT_SYNC);
-                aclrtRecordEvent(*event, reinterpret_cast<aclrtStream>(0x6000));
-            }
             req = reinterpret_cast<void*>(
                 state_->next_handle.fetch_add(1, std::memory_order_relaxed));
         }
@@ -1313,44 +1304,26 @@ TEST_F(AscendDirectTransportTest, A5NativeWaitBypassesUbDmaInBothDirections) {
     }
 }
 
-class HixlStreamWaitTest : public AscendDirectTransportTest,
-                           public ::testing::WithParamInterface<bool> {};
-
-TEST_P(HixlStreamWaitTest, RemoteWaitRequiresNativeRecord) {
+TEST_F(AscendDirectTransportTest, NativeWaitKeepsRemoteHixlAsynchronous) {
     auto conf = std::make_shared<Config>();
     conf->set("transports/ascend_direct/native_stream_wait", true);
-    const bool supported = GetParam();
-    state_->export_event = supported;
     ASSERT_TRUE(InstallAgentTwoEngines(conf).ok());
     PublishEngineBuffers();
     g_device_id = 0;
     char src[16]{};
-    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
-    auto submit = [&] {
-        return transport_->submitTransferTasks(
-            batch_, {MakeRemoteWrite(src, sizeof(src))});
-    };
-    ASSERT_TRUE(submit().ok());
-    if (!supported) {
-        EXPECT_TRUE(WaitOnConsumer().IsNotImplemented());
-        WaitUntilTerminal(*transport_, batch_, 0);
-        std::lock_guard<std::mutex> lock(state_->mu);
-        EXPECT_EQ(state_->transfer_async_calls, 1);
-        EXPECT_NE(state_->submit_thread, std::this_thread::get_id());
-        return;
-    }
-    ASSERT_TRUE(WaitOnConsumer().ok());
-    EXPECT_EQ(g_event_waits.load(), 1);
-    // A capable vendor may still omit the next record.
-    state_->export_event = false;
-    ASSERT_TRUE(submit().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    ASSERT_TRUE(
+        transport_
+            ->submitTransferTasks(batch_, {MakeRemoteWrite(src, sizeof(src))})
+            .ok());
     EXPECT_TRUE(WaitOnConsumer().IsNotImplemented());
-    EXPECT_EQ(g_event_waits.load(), 1);
     WaitUntilTerminal(*transport_, batch_, 0);
-    WaitUntilTerminal(*transport_, batch_, 1);
+    EXPECT_TRUE(WaitOnConsumer().ok());
+    EXPECT_EQ(g_event_waits.load(), 0);
+    std::lock_guard<std::mutex> lock(state_->mu);
+    EXPECT_EQ(state_->transfer_async_calls, 1);
+    EXPECT_NE(state_->submit_thread, std::this_thread::get_id());
 }
-
-INSTANTIATE_TEST_SUITE_P(Capability, HixlStreamWaitTest, ::testing::Bool());
 
 TEST_F(AscendDirectTransportTest, LocalCopyTimeoutRecreatesStream) {
     auto conf = std::make_shared<Config>();

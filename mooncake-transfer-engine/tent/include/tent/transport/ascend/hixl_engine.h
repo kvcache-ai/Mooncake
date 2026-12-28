@@ -79,7 +79,6 @@ class HixlEngine {
             const std::map<std::string, std::string>& options) = 0;
 
         virtual void Finalize() = 0;
-        virtual bool SupportsCompletionEvent() const { return false; }
 
         // local_only keeps the range out of the HIXL export table: a buffer
         // the upper layer marked as not remotely accessible must not be
@@ -91,7 +90,7 @@ class HixlEngine {
 
         virtual uint32_t TransferAsync(const std::string& remote, bool write,
                                        const std::vector<HixlOpDesc>& descs,
-                                       void*& req, aclrtEvent* event) = 0;
+                                       void*& req) = 0;
 
         virtual uint32_t GetTransferStatus(void* req,
                                            HixlXferState& status) = 0;
@@ -126,8 +125,7 @@ class HixlEngine {
     Status deregisterMem(void* addr);
 
     Status transferAsync(const std::string& remote, bool write,
-                         const std::vector<HixlOpDesc>& descs, void*& req,
-                         aclrtEvent* event = nullptr);
+                         const std::vector<HixlOpDesc>& descs, void*& req);
     Status getTransferStatus(void* req, HixlXferState& status);
     // Aborts the peer of a route the caller judged as timed out: HIXL never
     // reports TIMEOUT and has no cancel API, so Disconnect is the only way to
@@ -144,7 +142,6 @@ class HixlEngine {
     int32_t deviceId() const { return device_id_; }
     aclrtContext context() const { return context_; }
     bool initialized() const { return initialized_; }
-    bool supportsCompletionEvent() const { return supports_completion_event_; }
 
    private:
     class ContextGuard {
@@ -171,7 +168,6 @@ class HixlEngine {
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     bool initialized_{false};
-    bool supports_completion_event_{false};
 };
 
 }  // namespace tent

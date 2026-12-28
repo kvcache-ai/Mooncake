@@ -259,7 +259,7 @@ class AscendDirectTransport : public Transport {
                     size_t local_engine_idx, bool write,
                     std::vector<HixlTask*> tasks);
     void issueGroup(HixlSubBatch* batch, const std::string& remote_hixl,
-                    size_t local_engine_idx, bool write, bool request_event,
+                    size_t local_engine_idx, bool write,
                     const std::vector<HixlTask*>& tasks);
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
                         bool write, std::vector<HixlTask*> tasks,
