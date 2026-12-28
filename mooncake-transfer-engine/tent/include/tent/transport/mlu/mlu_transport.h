@@ -21,7 +21,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include <unordered_set>
 #include <sys/types.h>
@@ -30,6 +29,7 @@
 #include "tent/platform/mlu.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/segment.h"
+#include "tent/runtime/ipc_exporter_watches.h"
 #include "tent/runtime/transport.h"
 
 namespace mooncake {
@@ -124,7 +124,10 @@ class MluTransport : public Transport {
     bool prepareRemoteBuffer(SegmentID target_id, const SegmentDesc &segment,
                              const BufferDesc &entry, void *local_source,
                              Request::OpCode opcode);
-    void closeRemoteSegment(SegmentID target_id);
+    void closeRemoteSegment(SegmentID target_id) override;
+    void setPeerExitWatcher(std::shared_ptr<PeerExitWatcher> watcher) override {
+        exporters_.setWatcher(std::move(watcher));
+    }
 
     // Both addresses must be local (or already imported), in the actual copy
     // direction. READ callers must swap the request's source and target.
@@ -148,7 +151,6 @@ class MluTransport : public Transport {
     std::shared_ptr<void> relocate(SegmentID target_id, uint64_t &addr,
                                    size_t length);
     bool watchExporterLocked(pid_t pid);
-    void watchExporters();
 
     std::mutex mutex_;
     // D2H/D2D on the source context, H2D on the destination context.
@@ -158,11 +160,8 @@ class MluTransport : public Transport {
     std::map<SegmentID, uint64_t> high_water_;
     std::string machine_id_;
     std::string pid_namespace_;
-    // Guarded by mutex_. Start watching on the first cross-process import.
-    std::map<pid_t, int> exporters_;
-    bool stop_watcher_ = false;
-    int watcher_wakeup_fd_ = -1;
-    std::thread watcher_;
+    IpcExporterWatches exporters_{mutex_};
+    bool stopping_ = false;
     bool installed_ = false;
     bool ipc_enabled_ = true;
     MluPlatform *platform_ = nullptr;

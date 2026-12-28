@@ -37,6 +37,7 @@ namespace mooncake {
 namespace tent {
 struct TentConfigBundle;
 class ConfigResolver;
+class PeerExitWatcher;
 
 struct Capabilities {
     bool dram_to_dram = false;
@@ -90,6 +91,9 @@ class Transport {
                                      const TentConfigBundle&, ConfigResolver&) {
         return install(local_segment_name, metadata, local_topology, conf);
     }
+
+    virtual void setPeerExitWatcher(std::shared_ptr<PeerExitWatcher>) {}
+    virtual void closeRemoteSegment(SegmentID) {}
 
     virtual Status uninstall() { return Status::OK(); }
 

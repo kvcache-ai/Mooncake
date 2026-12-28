@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/runtime/transfer_engine_impl.h"
+#include "tent/runtime/peer_exit_watcher.h"
 #include "tent/runtime/control_plane.h"
 
 #include <algorithm>
@@ -593,10 +594,12 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
     });
 
     std::string transport_string;
+    peer_exit_watcher_ = std::make_shared<PeerExitWatcher>();
     for (size_t transport_index = 0; transport_index < transport_list_.size();
          ++transport_index) {
         auto& transport = transport_list_[transport_index];
         if (transport) {
+            transport->setPeerExitWatcher(peer_exit_watcher_);
             auto status = transport->installWithConfig(local_segment_name_,
                                                        metadata_, topology_,
                                                        conf_, bundle, resolver);
@@ -828,6 +831,8 @@ Status TransferEngineImpl::deconstruct() {
 
     // Now safe to destroy transports (workers join here)
     for (auto& transport : transport_list_) transport.reset();
+    if (peer_exit_watcher_) peer_exit_watcher_->shutdown();
+    peer_exit_watcher_.reset();
 
     // Staging resources adopted from a timed-out ProxyManager drain may only
     // be touched now that the workers above have joined and their completion
@@ -910,15 +915,9 @@ Status TransferEngineImpl::openSegment(SegmentID& handle,
 
 Status TransferEngineImpl::closeSegment(SegmentID handle) {
     if (handle == LOCAL_SEGMENT_ID) return Status::OK();
-#ifdef USE_XPU
-    // Unmap the peer XPU buffers imported for this segment (IPC).
-    if (auto* xpu = dynamic_cast<XpuTransport*>(transport_list_[XPU].get()))
-        xpu->closeRemoteSegment(handle);
-#endif
-#ifdef USE_MLU
-    if (auto* mlu = dynamic_cast<MluTransport*>(transport_list_[MLU].get()))
-        mlu->closeRemoteSegment(handle);
-#endif
+    for (auto& transport : transport_list_) {
+        if (transport) transport->closeRemoteSegment(handle);
+    }
     return metadata_->segmentManager().closeRemote(handle);
 }
 

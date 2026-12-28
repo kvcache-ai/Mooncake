@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include "tent/runtime/peer_exit_watcher.h"
+#include "tent/runtime/ipc_exporter_watches.h"
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -24,9 +26,11 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace mooncake {
 namespace tent {
@@ -535,6 +539,235 @@ TEST(PeerExitWatcherTest, MonitorLostNotifiesActiveWatchersWithoutClosingLive) {
     EXPECT_EQ(id, kInvalid);
     watcher.shutdown();
     EXPECT_FALSE(watcher.watch(live.pid(), unexpected_exit));
+}
+
+struct HostImport {
+    pid_t pid;
+    std::shared_ptr<void> mapping;
+};
+
+struct HostSegment {
+    std::vector<HostImport> entries;
+};
+using HostImports = std::map<int, HostSegment>;
+
+TEST(IpcExporterWatchesTest, ReusesWatchUntilExitCallbackRuns) {
+    ChildProcess exporter;
+    ChildProcess trigger;
+    ASSERT_GT(exporter.pid(), 0);
+    ASSERT_GT(trigger.pid(), 0);
+    std::promise<void> entered, proceed;
+    auto gate = proceed.get_future();
+    std::mutex mutex;
+    HostImports imports;
+    IpcExporterWatches registry(mutex);
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    registry.setWatcher(watcher);
+    ReleaseCallback release(proceed);
+    SubscriptionId id;
+    ASSERT_TRUE(watcher->watch(
+        trigger.pid(),
+        [&](pid_t) {
+            entered.set_value();
+            gate.wait();
+        },
+        &id));
+    if (!id) GTEST_SKIP() << "pidfd is unavailable";
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_TRUE(registry.watchLocked(exporter.pid(), imports));
+        ASSERT_EQ(registry.size(), 1u);
+    }
+    trigger.exit();
+    ASSERT_EQ(entered.get_future().wait_for(kTimeout),
+              std::future_status::ready);
+    exporter.exit();
+    EXPECT_TRUE(exporter.waitForExit());
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_TRUE(registry.watchLocked(exporter.pid(), imports));
+        EXPECT_EQ(registry.size(), 1u);
+    }
+    release.release();
+    ASSERT_TRUE(exporter.reap());
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(mutex);
+            if (!registry.size()) return;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    FAIL() << "Exit callback did not retire the subscription";
+}
+
+TEST(IpcExporterWatchesTest, DetachingSubscriptionsKeepsEngineWatcher) {
+    ChildProcess child;
+    ASSERT_GT(child.pid(), 0);
+    std::mutex mutex;
+    HostImports imports;
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    IpcExporterWatches registry(mutex);
+    registry.setWatcher(watcher);
+    for (int i = 0; i < 2; ++i) {
+        {
+            std::lock_guard lock(mutex);
+            ASSERT_TRUE(registry.watchLocked(child.pid(), imports));
+            if (!registry.size()) GTEST_SKIP() << "pidfd is unavailable";
+            EXPECT_EQ(watcher->subscriptionCount(), 1u);
+        }
+        registry.cancelAll();
+        EXPECT_EQ(watcher->subscriptionCount(), 0u);
+    }
+}
+
+TEST(IpcExporterWatchesTest, ClosingSegmentsPreservesOtherSubscribers) {
+    auto region = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(region, MAP_FAILED);
+    std::shared_ptr<void> pending(region, [](void* p) { munmap(p, 4096); });
+    std::weak_ptr<void> mapped = pending;
+    ChildProcess child;
+    const auto pid = child.pid();
+    ASSERT_GT(pid, 0);
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    std::mutex first_lock, second_lock;
+    HostImports first;
+    for (int id : {1, 2}) first[id].entries.push_back({pid, pending});
+    std::map<int, std::vector<HostImport>> second;
+    second[3] = {{pid, pending}, {0, {}}};
+    IpcExporterWatches a(first_lock), b(second_lock);
+    a.setWatcher(watcher);
+    b.setWatcher(watcher);
+    {
+        std::lock_guard lock(first_lock);
+        ASSERT_TRUE(a.watchLocked(pid, first));
+        if (!a.size()) GTEST_SKIP() << "pidfd is unavailable";
+        ASSERT_TRUE(a.watchLocked(pid, first));
+    }
+    {
+        std::lock_guard lock(second_lock);
+        ASSERT_TRUE(b.watchLocked(pid, second));
+    }
+    ASSERT_EQ(watcher->watchedPidCount(), 1u);
+    ASSERT_EQ(watcher->subscriptionCount(), 2u);
+    {
+        std::lock_guard lock(first_lock);
+        first.clear();
+        EXPECT_EQ(a.size(), 1u);
+    }
+    EXPECT_EQ(watcher->subscriptionCount(), 2u);
+    a.cancelAll();
+    EXPECT_EQ(watcher->subscriptionCount(), 1u);
+    child.exit();
+    ASSERT_TRUE(child.reap());
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (pending.use_count() > 1 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    watcher->shutdown();
+    ASSERT_EQ(second.at(3).size(), 1u);
+    EXPECT_EQ(second.at(3).front().pid, 0);
+    EXPECT_FALSE(mapped.expired());
+    pending.reset();
+    EXPECT_TRUE(mapped.expired());
+}
+
+TEST(IpcExporterWatchesTest, UninstallWaitsForMappingReleaseOutsideLock) {
+    std::promise<void> entered, proceed;
+    auto gate = proceed.get_future();
+    auto region = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(region, MAP_FAILED);
+    std::shared_ptr<void> mapping(region, [&](void* p) {
+        entered.set_value();
+        gate.wait();
+        munmap(p, 4096);
+    });
+    ChildProcess child;
+    std::mutex mutex;
+    HostImports imports;
+    imports[1].entries.push_back({child.pid(), std::move(mapping)});
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    IpcExporterWatches registry(mutex);
+    registry.setWatcher(watcher);
+    ReleaseCallback release(proceed);
+    ASSERT_GT(child.pid(), 0);
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_TRUE(registry.watchLocked(child.pid(), imports));
+        if (!registry.size()) GTEST_SKIP() << "pidfd is unavailable";
+    }
+    child.exit();
+    ASSERT_EQ(entered.get_future().wait_for(kTimeout),
+              std::future_status::ready);
+    std::promise<void> started;
+    auto done = std::async(std::launch::async, [&] {
+        started.set_value();
+        registry.cancelAll();
+    });
+    EXPECT_EQ(started.get_future().wait_for(kTimeout),
+              std::future_status::ready);
+    EXPECT_EQ(done.wait_for(50ms), std::future_status::timeout);
+    release.release();
+    EXPECT_EQ(done.wait_for(kTimeout), std::future_status::ready);
+}
+
+TEST(IpcExporterWatchesTest, MonitorLossKeepsLiveMappingsUntilExplicitClose) {
+    ChildProcess live;
+    ChildProcess trigger;
+    ASSERT_GT(live.pid(), 0);
+    ASSERT_GT(trigger.pid(), 0);
+    std::promise<void> entered, proceed;
+    auto gate = proceed.get_future();
+    std::mutex mutex;
+    HostImports imports;
+    imports[1].entries.push_back({live.pid(), std::make_shared<int>(1)});
+    std::weak_ptr<void> mapping = imports.at(1).entries.front().mapping;
+    IpcExporterWatches registry(mutex);
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    registry.setWatcher(watcher);
+    ReleaseCallback release(proceed);
+    SubscriptionId id;
+    ASSERT_TRUE(watcher->watch(
+        trigger.pid(),
+        [&](pid_t) {
+            entered.set_value();
+            gate.wait();
+        },
+        &id));
+    if (!id) GTEST_SKIP() << "pidfd is unavailable";
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_TRUE(registry.watchLocked(live.pid(), imports));
+        ASSERT_EQ(registry.size(), 1u);
+    }
+    trigger.exit();
+    ASSERT_EQ(entered.get_future().wait_for(kTimeout),
+              std::future_status::ready);
+    {
+        ScopedFdLimit limit;
+        ASSERT_TRUE(limit.lower(0));
+        release.release();
+        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(mutex);
+                if (!registry.size()) break;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(registry.size(), 0u);
+        EXPECT_FALSE(mapping.expired());
+        EXPECT_TRUE(registry.watchLocked(live.pid(), imports));
+        EXPECT_EQ(registry.size(), 0u);
+    }
+    watcher->shutdown();
+    imports.clear();
+    EXPECT_TRUE(mapping.expired());
 }
 
 }  // namespace

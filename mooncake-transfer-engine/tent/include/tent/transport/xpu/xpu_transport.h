@@ -19,13 +19,13 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "tent/platform/xpu.h"
 #include "tent/runtime/control_plane.h"
 #include "tent/runtime/segment.h"
+#include "tent/runtime/ipc_exporter_watches.h"
 #include "tent/runtime/transport.h"
 
 namespace mooncake {
@@ -199,7 +199,10 @@ class XpuTransport : public Transport {
                              const BufferDesc &entry, void *local_source);
 
     // Drops every mapping imported from segment `target_id`.
-    void closeRemoteSegment(SegmentID target_id);
+    void closeRemoteSegment(SegmentID target_id) override;
+    void setPeerExitWatcher(std::shared_ptr<PeerExitWatcher> watcher) override {
+        exporters_.setWatcher(std::move(watcher));
+    }
 
    private:
     friend class ::mooncake::TransferEngineImplTestPeer;
@@ -215,13 +218,7 @@ class XpuTransport : public Transport {
     std::shared_ptr<void> relocate(SegmentID target_id, int source_device,
                                    uint64_t &addr, uint64_t length);
 
-    // Watch process `pid`, whose buffer was just mapped, so that its
-    // mappings are closed once it exits (see watchExporters). Returns false
-    // when it has already gone. Called with imports_lock_ held.
     bool watchExporterLocked(pid_t pid);
-    // Body of watcher_: waits on the pidfds in exporters_ and drops the
-    // mappings of every exporter that exits.
-    void watchExporters();
 
     struct ImportEntry {
         std::string attr;  // exporter attribute the mapping was made from
@@ -278,14 +275,8 @@ class XpuTransport : public Transport {
 
     std::mutex imports_lock_;
     std::unordered_map<SegmentID, SegmentImports> imports_;
-    // Exit watch over the peer processes mapped from: pidfd per exporter pid
-    // (under imports_lock_), plus an eventfd that wakes watcher_ to pick up
-    // new pidfds or stop. watcher_ starts with the first cross-process
-    // import.
-    std::unordered_map<pid_t, int> exporters_;
-    bool stop_watcher_ = false;
-    int watcher_wakeup_fd_ = -1;
-    std::thread watcher_;
+    IpcExporterWatches exporters_{imports_lock_};
+    bool stopping_ = false;
 };
 
 }  // namespace tent

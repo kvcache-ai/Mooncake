@@ -274,12 +274,6 @@ class MluTransportTestPeer {
         return it == transport.imports_.end() ? 0 : it->second.size();
     }
 
-    static bool watcherStopped(MluTransport &transport) {
-        return !transport.watcher_.joinable() &&
-               transport.watcher_wakeup_fd_ == -1 &&
-               exporterCount(transport) == 0;
-    }
-
     static const std::string &pidNamespace(MluTransport &transport) {
         return transport.pid_namespace_;
     }
@@ -489,9 +483,12 @@ bool waitForWatcher(Predicate ready) {
 
 TEST(MluExitWatcherTest, LegacyAndSelfDoNotStartWatcher) {
     MluTransport transport;
+    auto watcher = std::make_shared<PeerExitWatcher>();
+    transport.setPeerExitWatcher(watcher);
     EXPECT_TRUE(MluTransportTestPeer::watch(transport, 0));
     EXPECT_TRUE(MluTransportTestPeer::watch(transport, getpid()));
-    EXPECT_TRUE(MluTransportTestPeer::watcherStopped(transport));
+    EXPECT_FALSE(watcher->isRunning());
+    EXPECT_EQ(MluTransportTestPeer::exporterCount(transport), 0u);
 }
 
 TEST(MluExitWatcherTest,
@@ -540,13 +537,17 @@ TEST(MluExitWatcherTest,
     EXPECT_EQ(released.load(), 2);
 }
 
-TEST(MluExitWatcherTest, UninstallWakesWatcherWhileExporterIsAlive) {
+TEST(MluExitWatcherTest, UninstallCancelsOnlyItsOwnSubscription) {
     ExporterProcess exporter;
     ASSERT_GT(exporter.pid, 0);
+    auto watcher = std::make_shared<PeerExitWatcher>();
     MluTransport transport;
+    transport.setPeerExitWatcher(watcher);
+    PeerExitWatcher::SubscriptionId sibling;
+    ASSERT_TRUE(watcher->watch(exporter.pid, [](pid_t) {}, &sibling));
+    if (!sibling) GTEST_SKIP() << "pidfd monitoring unavailable";
     ASSERT_TRUE(MluTransportTestPeer::watch(transport, exporter.pid));
-    if (!MluTransportTestPeer::exporterCount(transport))
-        GTEST_SKIP() << "pidfd monitoring unavailable";
+    ASSERT_EQ(watcher->subscriptionCount(), 2u);
     std::weak_ptr<void> imported;
     {
         auto mapping = std::make_shared<int>(0);
@@ -557,7 +558,10 @@ TEST(MluExitWatcherTest, UninstallWakesWatcherWhileExporterIsAlive) {
     }
     ASSERT_TRUE(transport.uninstall().ok());
     EXPECT_TRUE(imported.expired());
-    EXPECT_TRUE(MluTransportTestPeer::watcherStopped(transport));
+    EXPECT_EQ(MluTransportTestPeer::exporterCount(transport), 0u);
+    EXPECT_EQ(watcher->subscriptionCount(), 1u);
+    EXPECT_TRUE(watcher->isRunning());
+    watcher->unwatch(sibling);
     EXPECT_EQ(kill(exporter.pid, 0), 0);
     EXPECT_TRUE(transport.uninstall().ok());
 }
