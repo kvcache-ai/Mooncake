@@ -1,123 +1,144 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "ha/oplog/oplog_types.h"
 #include "metadata_store.h"
+#include "storage/distributed/object_replica_state.h"
+#include "weight_metadata_store.h"
 
 namespace mooncake {
 
-class StandbyMetadataStore final : public MetadataStore {
+// Validates replica IDs for a single object (rejecting 0, max, and duplicates)
+// and updates max_replica_id. Uses an inline O(k^2) stack scan for small
+// replica counts to avoid per-object hash-set heap allocations.
+bool ValidateReplicaDescriptors(
+    const std::vector<Replica::Descriptor>& replicas,
+    ReplicaID& max_replica_id);
+
+class StandbyMetadataStore final {
     using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
     using TenantStore = std::unordered_map<std::string, ObjectStore>;
 
    public:
-    class SnapshotCursor {
+    // Move-only RAII snapshot reader holding a shared lock over the entire
+    // store (objects, segments, weights, object-storage) so concurrent
+    // mutations cannot invalidate traversal iterators or tear snapshot state.
+    class ScopedSnapshotReader {
        public:
-        SnapshotCursor(SnapshotCursor&&) = default;
-        SnapshotCursor& operator=(SnapshotCursor&&) = default;
-        SnapshotCursor(const SnapshotCursor&) = delete;
-        SnapshotCursor& operator=(const SnapshotCursor&) = delete;
+        ScopedSnapshotReader(ScopedSnapshotReader&& other) noexcept
+            : store_(std::exchange(other.store_, nullptr)),
+              lock_(std::move(other.lock_)),
+              tenant_(other.tenant_),
+              tenant_end_(other.tenant_end_),
+              object_(other.object_),
+              remaining_(std::exchange(other.remaining_, 0)),
+              done_(std::exchange(other.done_, true)) {}
+        ScopedSnapshotReader& operator=(ScopedSnapshotReader&& other) noexcept {
+            if (this != &other) {
+                store_ = std::exchange(other.store_, nullptr);
+                lock_ = std::move(other.lock_);
+                tenant_ = other.tenant_;
+                tenant_end_ = other.tenant_end_;
+                object_ = other.object_;
+                remaining_ = std::exchange(other.remaining_, 0);
+                done_ = std::exchange(other.done_, true);
+            }
+            return *this;
+        }
+        ScopedSnapshotReader(const ScopedSnapshotReader&) = delete;
+        ScopedSnapshotReader& operator=(const ScopedSnapshotReader&) = delete;
+        ~ScopedSnapshotReader() = default;
 
         bool done() const { return done_; }
+        size_t remaining() const { return remaining_; }
+        bool NextChunk(size_t count, std::vector<StandbyObjectEntry>& out);
+        std::vector<StandbySegmentInfo> Segments() const;
+        WeightMetadataSnapshot WeightMetadata() const;
+        ObjectReplicaSnapshot ObjectReplicas() const;
+        bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
 
        private:
         friend class StandbyMetadataStore;
 
-        SnapshotCursor(const StandbyMetadataStore* store,
-                       TenantStore::const_iterator tenant,
-                       TenantStore::const_iterator tenant_end,
-                       ObjectStore::const_iterator object, bool done)
-            : store_(store),
-              tenant_(tenant),
-              tenant_end_(tenant_end),
-              object_(object),
-              done_(done) {}
+        explicit ScopedSnapshotReader(const StandbyMetadataStore& store);
 
-        const StandbyMetadataStore* store_;
+        const StandbyMetadataStore* store_{nullptr};
+        std::shared_lock<std::shared_mutex> lock_;
         TenantStore::const_iterator tenant_;
         TenantStore::const_iterator tenant_end_;
         ObjectStore::const_iterator object_;
-        bool done_;
+        size_t remaining_{0};
+        bool done_{true};
     };
 
-    using MetadataStore::Exists;
-    using MetadataStore::GetMetadata;
-    using MetadataStore::PutMetadata;
-    using MetadataStore::Remove;
+    // Incremental mutations (atomic under a single unique_lock).
+    void PutObject(const std::string& tenant_id, const std::string& key,
+                   StandbyObjectMetadata metadata);
+    bool RemoveObject(const std::string& tenant_id, const std::string& key);
+    void PutSegment(StandbySegmentInfo info);
+    void RemoveSegment(const std::string& transport_endpoint);
+    bool Apply(const WeightMetadataUpsertOp& upsert);
+    bool Apply(const WeightMetadataDeleteOp& deletion);
+    bool Apply(const WeightRevisionLease& lease);
+    bool Apply(const WeightLeaseDeleteOp& deletion);
+    bool Apply(const std::string& tenant_id, const std::string& key,
+               const ObjectReplicaMutation& mutation);
 
-    bool PutMetadata(const std::string& tenant_id, const std::string& key,
-                     const StandbyObjectMetadata& metadata) override;
-    bool RestoreMetadata(const std::string& tenant_id, const std::string& key,
-                         const StandbyObjectMetadata& metadata);
-    bool Put(const std::string& key,
-             const std::string& payload = std::string()) override;
-    std::optional<StandbyObjectMetadata> GetMetadata(
-        const std::string& tenant_id, const std::string& key) const override;
-    bool Remove(const std::string& tenant_id, const std::string& key) override;
-    bool Exists(const std::string& tenant_id,
-                const std::string& key) const override;
-    size_t GetKeyCountForTenant(const std::string& tenant_id) const override;
-    size_t GetKeyCount() const override;
+    // Bulk snapshot baseline restore (single unique_lock per domain/chunk).
+    bool RestoreObjectChunk(std::vector<StandbyObjectEntry> objects);
+    bool Restore(const std::vector<StandbySegmentInfo>& segments);
+    bool Restore(const WeightMetadataSnapshot& snapshot);
+    bool Restore(const ObjectReplicaSnapshot& snapshot);
+
+    // Consistent multi-domain read view.
+    ScopedSnapshotReader OpenSnapshotReader() const;
+
+    // Lifecycle & lightweight point/invariant queries.
     void Clear();
-
-    bool PutWeightMetadata(const WeightRevisionMetadata& metadata) override;
-    bool PutWeightMetadataAndOperation(
-        const WeightRevisionMetadata& metadata,
-        const std::optional<WeightResidencyOperation>& operation) override;
-    std::optional<WeightRevisionMetadata> GetWeightMetadata(
-        const WeightRevisionIdentity& identity) const override;
-    std::optional<uint64_t> GetWeightMetadataTombstoneGeneration(
-        const WeightRevisionIdentity& identity) const override;
-    bool RemoveWeightMetadata(const WeightRevisionIdentity& identity,
-                              uint64_t metadata_generation) override;
-    bool PutWeightLease(const WeightRevisionLease& lease) override;
-    std::optional<WeightRevisionLease> GetWeightLease(
-        uint64_t lease_id) const override;
-    std::optional<WeightRevisionLease> GetWeightLeaseTombstone(
-        uint64_t lease_id) const override;
-    bool RemoveWeightLease(uint64_t lease_id,
-                           const WeightRevisionIdentity& identity,
-                           uint64_t fenced_metadata_generation) override;
-    bool PutWeightOperation(const WeightResidencyOperation& operation) override;
-    std::optional<WeightResidencyOperation> GetWeightOperation(
-        uint64_t operation_id) const override;
-    bool RestoreWeightMetadata(const WeightMetadataSnapshot& snapshot);
-    WeightMetadataSnapshot SnapshotWeightMetadata() const;
-    bool ApplyObjectReplicaMutation(
-        const std::string& tenant_id, const std::string& key,
-        const ObjectReplicaMutation& mutation) override;
-    bool RestoreObjectReplicas(const ObjectReplicaSnapshot& snapshot);
-    ObjectReplicaSnapshot SnapshotObjectReplicas() const;
+    size_t GetKeyCount() const;
     bool HasObjectReplicaState() const;
-
-    void Snapshot(std::vector<StandbyObjectEntry>& out) const;
     bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
-    bool DrainChunk(size_t count, std::vector<StandbyObjectEntry>& out);
-    // Mutations must remain frozen for the lifetime of the returned cursor.
-    SnapshotCursor BeginSnapshotTraversal() const;
-    bool CopyNextSnapshotChunk(size_t count, SnapshotCursor& cursor,
-                               std::vector<StandbyObjectEntry>& out) const;
+    std::optional<StandbyObjectMetadata> GetObject(
+        const std::string& tenant_id, const std::string& key) const;
+    std::optional<StandbySegmentInfo> GetSegment(
+        const std::string& transport_endpoint) const;
 
    private:
-    mutable std::mutex mutex_;
-    TenantStore store_;
-    std::optional<ObjectReplicaTarget> object_storage_target_;
-    std::map<std::string, ObjectUploadRecord> object_uploads_;
-    std::unordered_map<ReplicaID, std::string> object_upload_names_;
-    std::map<WeightRevisionIdentity, WeightRevisionMetadata> weight_metadata_;
-    std::map<WeightRevisionIdentity, uint64_t> weight_metadata_tombstones_;
-    std::unordered_map<uint64_t, WeightRevisionLease> weight_leases_;
-    std::unordered_map<uint64_t, WeightRevisionLease> weight_lease_tombstones_;
-    std::unordered_map<uint64_t, WeightResidencyOperation> weight_operations_;
-    std::map<WeightLineageIdentity, WeightLineageMetadata> weight_lineages_;
-    uint64_t next_weight_lease_id_{1};
-    uint64_t next_weight_operation_id_{1};
+    struct State {
+        TenantStore objects;
+        std::unordered_map<std::string, StandbySegmentInfo> segments;
+        std::optional<ObjectReplicaTarget> object_storage_target;
+        std::map<std::string, ObjectUploadRecord> object_uploads;
+        std::unordered_map<ReplicaID, std::string> object_upload_names;
+        std::map<WeightRevisionIdentity, WeightRevisionMetadata>
+            weight_metadata;
+        std::map<WeightRevisionIdentity, uint64_t> weight_metadata_tombstones;
+        std::unordered_map<uint64_t, WeightRevisionLease> weight_leases;
+        std::unordered_map<uint64_t, WeightRevisionLease>
+            weight_lease_tombstones;
+        std::unordered_map<uint64_t, WeightResidencyOperation>
+            weight_operations;
+        std::map<WeightLineageIdentity, WeightLineageMetadata> weight_lineages;
+        uint64_t next_weight_lease_id{1};
+        uint64_t next_weight_operation_id{1};
+    };
+
+    std::vector<StandbySegmentInfo> SegmentsLocked() const;
+    WeightMetadataSnapshot WeightMetadataLocked() const;
+    ObjectReplicaSnapshot ObjectReplicasLocked() const;
+    bool ValidateReplicaIdsLocked(ReplicaID& max_replica_id) const;
+
+    mutable std::shared_mutex mutex_;
+    State state_;
 };
 
 }  // namespace mooncake

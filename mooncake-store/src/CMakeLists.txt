@@ -103,8 +103,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_test_failpoint.cpp
     ha/oplog/oplog_applier.cpp
     hot_standby_service.cpp
-    metadata_store.cpp
-    standby_state_machine.cpp
     ha_metric_manager.cpp)
 
 # Memory-heavy master TUs (large files and coro_rpc handlers) are compiled in a

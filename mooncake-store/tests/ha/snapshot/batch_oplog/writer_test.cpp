@@ -383,7 +383,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
     }
 
     struct CapturedSource {
-        BatchOpLogPromotionHandoff handoff;
+        ha::PromotionContext handoff;
         uint64_t last_included_batch_id{0};
         uint64_t last_included_seq{0};
         WeightMetadataSnapshot weight_metadata;
@@ -394,14 +394,13 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                 .cursor = handoff.applied_cursor,
                 .producer_view_version = handoff.producer_view_version,
                 .metadata_store = *handoff.metadata_store,
-                .segments = handoff.segments,
             };
         }
     };
 
     static std::optional<CapturedSource> DetachAsSource(
         HotStandbyService& standby) {
-        auto handoff = standby.PromoteAndDetachBatchOpLogStore();
+        auto handoff = standby.PromoteAndDetach();
         if (!handoff || !handoff->metadata_store) {
             return std::nullopt;
         }
@@ -409,9 +408,9 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         captured.last_included_batch_id = handoff->applied_cursor.batch_id;
         captured.last_included_seq = handoff->applied_cursor.last_seq;
         captured.weight_metadata =
-            handoff->metadata_store->SnapshotWeightMetadata();
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata();
         captured.object_storage =
-            handoff->metadata_store->SnapshotObjectReplicas();
+            handoff->metadata_store->OpenSnapshotReader().ObjectReplicas();
         captured.handoff = std::move(*handoff);
         return captured;
     }
@@ -498,10 +497,9 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         HotStandbyConfig config;
         config.enable_snapshot_bootstrap = false;
         config.enable_oplog_following = true;
-        config.enable_verification = false;
         config.oplog_poll_interval_ms = 1;
         standby_ = std::make_unique<HotStandbyService>(config);
-        standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+        standby_->SetBatchKvBackend(backend_);
         standby_->SetBatchOpLogSnapshotProvider(
             std::make_unique<BatchOpLogSnapshotProvider>(
                 kClusterId, *backend_, capture_object_store_, "snapshots"));
@@ -518,11 +516,10 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         HotStandbyConfig config;
         config.enable_snapshot_bootstrap = true;
         config.enable_oplog_following = true;
-        config.enable_verification = false;
         config.oplog_poll_interval_ms = 1;
         config.batch_oplog_retry_timeout_sec = 0;
         auto standby = std::make_unique<HotStandbyService>(config);
-        standby->SetCatchUpBatchKvBackendForTesting(backend);
+        standby->SetBatchKvBackend(backend);
         standby->SetBatchOpLogSnapshotProvider(
             std::make_unique<BatchOpLogSnapshotProvider>(
                 kClusterId, *backend, object_store, "snapshots"));
@@ -533,14 +530,15 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
     void VerifyPromotion(HotStandbyService& standby,
                          const WeightMetadataSnapshot& expected,
                          DurablePrefix cursor) {
-        auto handoff = standby.PromoteAndDetachBatchOpLogStore();
+        auto handoff = standby.PromoteAndDetach();
         ASSERT_TRUE(handoff) << toString(handoff.error());
         EXPECT_EQ(cursor, handoff->applied_cursor);
         ASSERT_TRUE(handoff->metadata_store);
-        EXPECT_EQ(expected, handoff->metadata_store->SnapshotWeightMetadata());
+        EXPECT_EQ(
+            expected,
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata());
         MasterService restored;
-        ASSERT_TRUE(
-            restored.RestoreFromBatchOpLogPromotion(std::move(*handoff)));
+        ASSERT_TRUE(restored.RestoreFromPromotionContext(*handoff));
         for (const auto& metadata : expected.metadata) {
             const auto view = restored.GetWeightRevision({metadata.identity});
             ASSERT_TRUE(view);
@@ -651,9 +649,11 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
             backend_->Put(ha::BuildBatchOpLogSnapshotLatestKey(kClusterId),
                           *descriptor));
         auto source = Bootstrap(backend_, object_store);
-        auto handoff = source->PromoteAndDetachBatchOpLogStore();
+        auto handoff = source->PromoteAndDetach();
         ASSERT_TRUE(handoff);
-        ASSERT_EQ(before, handoff->metadata_store->SnapshotWeightMetadata());
+        ASSERT_EQ(
+            before,
+            handoff->metadata_store->OpenSnapshotReader().WeightMetadata());
         MasterService primary(
             MasterServiceConfig::builder()
                 .set_enable_ha(true)
@@ -662,8 +662,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                 .set_cluster_id(kClusterId)
                 .set_oplog_batch_max_entries(1)
                 .build());
-        ASSERT_TRUE(
-            primary.RestoreFromBatchOpLogPromotion(std::move(*handoff)));
+        ASSERT_TRUE(primary.RestoreFromPromotionContext(*handoff));
         ASSERT_EQ(ErrorCode::OK,
                   MasterServiceTestPeer(primary).SetBatchOpLogBackendForTesting(
                       backend_));
@@ -745,7 +744,8 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                 EXPECT_EQ(WeightAvailabilityState::DELETING,
                           upsert.metadata.availability);
                 EXPECT_FALSE(upsert.metadata.operation_id.has_value());
-                const auto snapshot = replayed.SnapshotWeightMetadata();
+                const auto snapshot =
+                    replayed.OpenSnapshotReader().WeightMetadata();
                 WeightMetadataStore restored;
                 ASSERT_TRUE(restored.RestoreSnapshot(snapshot));
                 const auto queried = restored.QueryOperation(9);
@@ -757,7 +757,7 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
         }
         EXPECT_EQ(1u, cancellation_envelopes);
         EXPECT_EQ(final_cursor.last_seq + 1, applier.GetExpectedSequenceId());
-        EXPECT_EQ(expected, replayed.SnapshotWeightMetadata());
+        EXPECT_EQ(expected, replayed.OpenSnapshotReader().WeightMetadata());
         auto restored = Bootstrap(backend_, object_store);
         VerifyPromotion(*restored, expected, final_cursor);
     }
@@ -811,10 +811,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     HotStandbyConfig config;
     config.enable_snapshot_bootstrap = false;
     config.enable_oplog_following = true;
-    config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     standby_ = std::make_unique<HotStandbyService>(config);
-    standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+    standby_->SetBatchKvBackend(backend_);
     standby_->SetBatchOpLogSnapshotProvider(
         std::make_unique<BatchOpLogSnapshotProvider>(
             kClusterId, *backend_, capture_object_store_, "snapshots"));
@@ -847,11 +846,11 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     const auto downloads_before = object_store.download_attempts;
     auto recovered = Bootstrap(compacted, object_store);
     EXPECT_GT(object_store.download_attempts, downloads_before);
-    auto handoff = recovered->PromoteAndDetachBatchOpLogStore();
+    auto handoff = recovered->PromoteAndDetach();
     ASSERT_TRUE(handoff) << toString(handoff.error());
     EXPECT_EQ(cursor, handoff->applied_cursor);
     MasterService restored;
-    ASSERT_TRUE(restored.RestoreFromBatchOpLogPromotion(std::move(*handoff)));
+    ASSERT_TRUE(restored.RestoreFromPromotionContext(*handoff));
     auto before_remount = restored.GetReplicaList(key, tenant);
     ASSERT_FALSE(before_remount);
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, before_remount.error());
@@ -954,8 +953,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
             capture->weight_metadata.lineages =
                 std::vector<WeightLineageMetadata>{};
         }
-        ASSERT_TRUE(capture->handoff.metadata_store->RestoreWeightMetadata(
-            capture->weight_metadata));
+        ASSERT_TRUE(
+            capture->handoff.metadata_store->Restore(capture->weight_metadata));
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         auto encoded =
@@ -1025,8 +1024,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
             }};
         }
         ASSERT_TRUE(ValidateWeightMetadataSnapshot(weights));
-        ASSERT_TRUE(
-            capture->handoff.metadata_store->RestoreWeightMetadata(weights));
+        ASSERT_TRUE(capture->handoff.metadata_store->Restore(weights));
         FakeObjectStore object_store;
         BatchOpLogSnapshotWriter writer(object_store);
         auto encoded =
@@ -1263,10 +1261,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     HotStandbyConfig config;
     config.enable_snapshot_bootstrap = false;
     config.enable_oplog_following = true;
-    config.enable_verification = false;
     config.oplog_poll_interval_ms = 1;
     standby_ = std::make_unique<HotStandbyService>(config);
-    standby_->SetCatchUpBatchKvBackendForTesting(backend_);
+    standby_->SetBatchKvBackend(backend_);
     standby_->SetBatchOpLogSnapshotProvider(
         std::make_unique<BatchOpLogSnapshotProvider>(
             kClusterId, *backend_, capture_object_store_, "snapshots"));
@@ -1417,10 +1414,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     BatchOpLogSnapshotProvider provider(kClusterId, compacted_backend,
                                         object_store, "snapshots");
     StandbyMetadataStore restored;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(restored, registry);
+    auto result = provider.RestoreBaseline(restored);
     ASSERT_TRUE(result) << toString(result.error());
-    EXPECT_EQ(expected, restored.SnapshotWeightMetadata());
+    EXPECT_EQ(expected, restored.OpenSnapshotReader().WeightMetadata());
 
     auto renewed = lease;
     renewed.expires_at_ms = 2000;
@@ -1444,10 +1440,10 @@ TEST_F(BatchOpLogSnapshotWriterTest,
               compacted_backend.Put(
                   BuildDurablePrefixKey(kClusterId),
                   EncodeDurablePrefix({.batch_id = 2, .last_seq = 5})));
-    ASSERT_TRUE(provider.RestoreBaseline(restored, registry));
+    ASSERT_TRUE(provider.RestoreBaseline(restored));
     auto after_suffix = expected;
     after_suffix.leases.front() = renewed;
-    EXPECT_EQ(after_suffix, restored.SnapshotWeightMetadata());
+    EXPECT_EQ(after_suffix, restored.OpenSnapshotReader().WeightMetadata());
 
     const auto weight_key =
         ha::BuildBatchOpLogSnapshotWeightMetadataKey("snapshots", "1-42");
@@ -1456,8 +1452,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     ASSERT_FALSE(weight_bytes.empty());
     weight_bytes.back() ^= 1;
     ASSERT_TRUE(object_store.UploadBuffer(weight_key, weight_bytes));
-    EXPECT_FALSE(provider.RestoreBaseline(restored, registry));
-    EXPECT_TRUE(restored.SnapshotWeightMetadata().metadata.empty());
+    EXPECT_FALSE(provider.RestoreBaseline(restored));
+    EXPECT_TRUE(
+        restored.OpenSnapshotReader().WeightMetadata().metadata.empty());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest,
@@ -1516,20 +1513,18 @@ TEST_F(BatchOpLogSnapshotWriterTest,
     BatchOpLogSnapshotProvider provider(kClusterId, compacted, objects,
                                         "snapshots");
     StandbyMetadataStore restored;
-    StandbySegmentRegistry registry;
-    ASSERT_TRUE(provider.RestoreBaseline(restored, registry));
-    EXPECT_EQ(
-        struct_pack::serialize<std::string>(restored.SnapshotObjectReplicas()),
-        expected);
-    EXPECT_TRUE(restored.Exists("tenant", "key-0"));
+    ASSERT_TRUE(provider.RestoreBaseline(restored));
+    EXPECT_EQ(struct_pack::serialize<std::string>(
+                  restored.OpenSnapshotReader().ObjectReplicas()),
+              expected);
+    EXPECT_TRUE(restored.GetObject("tenant", "key-0").has_value());
 
     // The baseline must fail closed if this new artifact is corrupt.
     objects.PutExisting(
         ha::BuildBatchOpLogSnapshotObjectStorageKey("snapshots", "1-45"));
     StandbyMetadataStore corrupt;
-    StandbySegmentRegistry empty_registry;
-    EXPECT_FALSE(provider.RestoreBaseline(corrupt, empty_registry));
-    EXPECT_FALSE(corrupt.Exists("tenant", "key-0"));
+    EXPECT_FALSE(provider.RestoreBaseline(corrupt));
+    EXPECT_FALSE(corrupt.GetObject("tenant", "key-0").has_value());
 }
 
 TEST_F(BatchOpLogSnapshotWriterTest,

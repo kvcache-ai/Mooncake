@@ -2,7 +2,7 @@
 
 #include <glog/logging.h>
 
-#include "standby_state_machine.h"
+#include "ha/ha_types.h"
 
 #include <iomanip>
 #include <sstream>
@@ -243,9 +243,8 @@ HAMetricManager::HAMetricManager()
       // State Machine
       standby_state_(
           "ha_standby_state",
-          "Current state of the Standby service (0=STOPPED, 1=CONNECTING, "
-          "2=SYNCING, 3=WATCHING, 4=RECOVERING, 5=RECONNECTING, "
-          "6=PROMOTING, 7=PROMOTED, 8=FAILED)"),
+          "Current phase of the Standby service (0=STOPPED, 2=BOOTSTRAPPING, "
+          "3=FOLLOWING, 4=REBOOTSTRAPPING, 6=PROMOTING, 8=FAILED)"),
       state_transitions_total_(
           "ha_state_transitions_total",
           "Total number of Standby state machine transitions") {
@@ -615,13 +614,9 @@ std::string HAMetricManager::serialize_metrics() {
                << name << " " << value << "\n";
         };
         gauge("enabled", snapshot.enabled ? 1 : 0);
-        const auto state = static_cast<StandbyState>(get_standby_state());
-        const bool active = state == StandbyState::CONNECTING ||
-                            state == StandbyState::SYNCING ||
-                            state == StandbyState::WATCHING ||
-                            state == StandbyState::RECOVERING ||
-                            state == StandbyState::RECONNECTING;
-        gauge("active", snapshot.enabled && active ? 1 : 0);
+        const auto phase = static_cast<ha::StandbyPhase>(get_standby_state());
+        gauge("active",
+              snapshot.enabled && ha::IsStandbyPhaseActive(phase) ? 1 : 0);
         const auto now_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())

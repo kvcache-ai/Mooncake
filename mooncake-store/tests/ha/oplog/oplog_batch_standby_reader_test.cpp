@@ -12,7 +12,7 @@
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_codec.h"
-#include "mock_metadata_store.h"
+#include "ha/standby_metadata_store.h"
 
 namespace mooncake::test {
 namespace {
@@ -142,7 +142,7 @@ TEST(OpLogBatchStandbyReaderTest, CompactionFloorBoundariesAndDeletion) {
                 EncodeDurablePrefix({.batch_id = 2, .last_seq = 2}));
     backend.Put(BuildBatchRecordKey("clusterA", 2),
                 EncodeOpLogBatchRecord(MakeBatch(2, 2, 2)));
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     applier.Recover(2);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -176,7 +176,7 @@ TEST(OpLogBatchStandbyReaderTest, InvalidFloorFailsClosed) {
         SCOPED_TRACE(value);
         FakeHaKvBackend backend;
         backend.Put("/oplog/clusterA/snapshot/compaction_floor", value);
-        MockMetadataStore metadata;
+        StandbyMetadataStore metadata;
         OpLogApplier applier(&metadata, "clusterA");
         OpLogBatchStandbyReader reader("clusterA", backend, applier);
         EXPECT_EQ(OpLogBatchStandbyPollDisposition::FATAL,
@@ -193,7 +193,7 @@ TEST(OpLogBatchStandbyReaderTest, FloorAdvancingDuringPollRequiresRebootstrap) {
     backend.before_range = [&] {
         backend.Put("/oplog/clusterA/snapshot/compaction_floor", "2");
     };
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     applier.Recover(1);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -222,7 +222,7 @@ TEST(OpLogBatchStandbyReaderTest,
         compacted = true;
         backend.Put("/oplog/clusterA/snapshot/compaction_floor", "3");
     };
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     applier.Recover(1);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -251,7 +251,7 @@ TEST(OpLogBatchStandbyReaderTest, FailsWhenRangeSkipsPastDurablePrefix) {
                     EncodeOpLogBatchRecord(MakeBatch(4, 4, 4)));
         backend.Put(BuildBatchRecordKey("clusterA", 5),
                     EncodeOpLogBatchRecord(MakeBatch(5, 5, 5)));
-        MockMetadataStore metadata;
+        StandbyMetadataStore metadata;
         OpLogApplier applier(&metadata, "clusterA");
         applier.Recover(1);
         OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -273,7 +273,7 @@ TEST(OpLogBatchStandbyReaderTest, FloorDoesNotHideUnknownSuffixGap) {
                 EncodeDurablePrefix({.batch_id = 3, .last_seq = 3}));
     backend.Put(BuildBatchRecordKey("clusterA", 3),
                 EncodeOpLogBatchRecord(MakeBatch(3, 3, 3)));
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     applier.Recover(1);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -286,65 +286,49 @@ TEST(OpLogBatchStandbyReaderTest, FloorDoesNotHideUnknownSuffixGap) {
 
 TEST(OpLogBatchStandbyReaderTest,
      CompactionRetryKeepsSuffixWaitDespiteAccumulatedProgress) {
-    class FailOnceLeaseRemovalStore : public MockMetadataStore {
+    class GapThenPartialLocalBackend final : public FakeHaKvBackend {
        public:
-        std::function<void()> on_failure;
-
-        bool RemoveWeightLease(uint64_t lease_id,
-                               const WeightRevisionIdentity& identity,
-                               uint64_t generation) override {
-            if (on_failure) {
-                auto callback = std::move(on_failure);
-                callback();
-                return false;
+        ErrorCode RangeSerializable(std::string_view begin_key,
+                                    std::string_view end_key, size_t limit,
+                                    std::vector<KvPair>& kvs) override {
+            if (++calls_ == 1) {
+                // First pass returns batch 1 followed by batch 3 (gap at 2),
+                // so batch 1 applies and batch 3 triggers FATAL. Simultaneously
+                // advance compaction_floor to 1 and make only batch 2 visible
+                // locally so the compaction retry applies batch 2 and waits for
+                // suffix batch 3.
+                std::string b1;
+                std::string b3;
+                EXPECT_EQ(ErrorCode::OK,
+                          Get(BuildBatchRecordKey("clusterA", 1), b1));
+                EXPECT_EQ(ErrorCode::OK,
+                          Get(BuildBatchRecordKey("clusterA", 3), b3));
+                kvs = {
+                    {.key = BuildBatchRecordKey("clusterA", 1), .value = b1},
+                    {.key = BuildBatchRecordKey("clusterA", 3), .value = b3},
+                };
+                Put("/oplog/clusterA/snapshot/compaction_floor", "1");
+                return ErrorCode::OK;
             }
-            return MockMetadataStore::RemoveWeightLease(lease_id, identity,
-                                                        generation);
+            return FakeHaKvBackend::RangeSerializable(begin_key, end_key, limit,
+                                                      kvs);
         }
-    } metadata;
-    const WeightRevisionLease lease{
-        .lease_id = 1,
-        .identity = {.tenant_id = "tenant",
-                     .name_space = "production",
-                     .resource_id = "model",
-                     .revision = "v1",
-                     .weight_generation = 1},
-        .holder = "reader",
-        .expires_at_ms = 100,
-        .fenced_metadata_generation = 1,
-    };
-    ASSERT_TRUE(metadata.PutWeightLease(lease));
-    auto lease_batch = MakeBatch(2, 2, 2);
-    auto& entry = lease_batch.entries.front();
-    entry.op_type = OpType::WEIGHT_LEASE_DELETE;
-    entry.object_key = MakeWeightLeaseMetadataKey(lease.lease_id);
-    const auto payload = struct_pack::serialize(WeightLeaseDeleteOp{
-        .lease_id = lease.lease_id,
-        .identity = lease.identity,
-        .fenced_metadata_generation = lease.fenced_metadata_generation,
-    });
-    entry.payload.assign(payload.begin(), payload.end());
-    entry.checksum = static_cast<uint32_t>(
-        XXH32(entry.payload.data(), entry.payload.size(), 0));
-    entry.prefix_hash = static_cast<uint32_t>(
-        XXH32(entry.object_key.data(), entry.object_key.size(), 0));
 
-    FakeHaKvBackend backend;
+       private:
+        int calls_{0};
+    };
+
+    StandbyMetadataStore metadata;
+    GapThenPartialLocalBackend backend;
     backend.Put(BuildDurablePrefixKey("clusterA"),
                 EncodeDurablePrefix({.batch_id = 3, .last_seq = 3}));
     for (uint64_t id = 1; id <= 3; ++id) {
         backend.Put(BuildBatchRecordKey("clusterA", id),
-                    EncodeOpLogBatchRecord(id == 2 ? lease_batch
-                                                   : MakeBatch(id, id, id)));
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, id)));
     }
     backend.PublishLocal(BuildBatchRecordKey("clusterA", 1));
     backend.PublishLocal(BuildBatchRecordKey("clusterA", 2));
-    // The first pass applies batch 1, then fails to apply batch 2 while
-    // compaction advances to the applied cursor. The retry applies batch 2,
-    // but the local view still lacks batch 3.
-    metadata.on_failure = [&] {
-        backend.Put("/oplog/clusterA/snapshot/compaction_floor", "1");
-    };
+
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -356,7 +340,6 @@ TEST(OpLogBatchStandbyReaderTest,
     EXPECT_EQ(2u, waiting.applied_batches);
     EXPECT_FALSE(waiting.has_more_pages);
     EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_FALSE(metadata.GetWeightLease(lease.lease_id).has_value());
     const auto cursor = reader.GetLastAppliedDurablePrefix();
     ASSERT_TRUE(cursor.has_value());
     EXPECT_EQ(2u, cursor->batch_id);
@@ -372,7 +355,7 @@ TEST(OpLogBatchStandbyReaderTest,
 
 TEST(OpLogBatchStandbyReaderTest, MissingPrefixWaitsWithoutLegacyFallback) {
     FakeHaKvBackend backend;
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -393,7 +376,7 @@ TEST(OpLogBatchStandbyReaderTest, ResumesAfterSnapshotBatchCursor) {
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 2, 2))));
 
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     applier.Recover(1);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -420,7 +403,7 @@ TEST(OpLogBatchStandbyReaderTest,
                                          EncodeOpLogBatchRecord(second)));
     backend.PublishLocal(BuildBatchRecordKey("clusterA", 1));
 
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -464,7 +447,7 @@ TEST(OpLogBatchStandbyReaderTest,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
 
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -495,7 +478,7 @@ TEST(OpLogBatchStandbyReaderTest,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 2, 2))));
 
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -529,7 +512,7 @@ TEST(OpLogBatchStandbyReaderTest,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 4, 4))));
 
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -547,7 +530,7 @@ TEST(OpLogBatchStandbyReaderTest, MissingPrefixAfterObservationFailsClosed) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
     ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
@@ -561,7 +544,7 @@ TEST(OpLogBatchStandbyReaderTest, MissingPrefixAfterObservationFailsClosed) {
 
 TEST(OpLogBatchStandbyReaderTest, PrefixTransportErrorIsRetryable) {
     FakeHaKvBackend backend;
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -580,7 +563,7 @@ TEST(OpLogBatchStandbyReaderTest, RangeTransportErrorIsRetryable) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
     backend.FailNextRange(ErrorCode::ETCD_OPERATION_ERROR);
@@ -597,7 +580,7 @@ TEST(OpLogBatchStandbyReaderTest,
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildDurablePrefixKey("clusterA"),
                           EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -618,7 +601,7 @@ TEST(OpLogBatchStandbyReaderTest, DurablePrefixRegressionFailsClosed) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
     ASSERT_EQ(ErrorCode::OK, reader.PollOnce().error);
@@ -635,7 +618,7 @@ TEST(OpLogBatchStandbyReaderTest, BatchZeroMustHaveZeroSequence) {
         ErrorCode::OK,
         backend.Put(BuildDurablePrefixKey("clusterA"),
                     EncodeDurablePrefix({.batch_id = 0, .last_seq = 42})));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -653,7 +636,7 @@ TEST(OpLogBatchStandbyReaderTest, RangeReadsBatchesWhenDurablePrefixAdvances) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -673,7 +656,7 @@ TEST(OpLogBatchStandbyReaderTest, DoesNothingWhenDurablePrefixDoesNotAdvance) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 1))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -697,7 +680,7 @@ TEST(OpLogBatchStandbyReaderTest, FullPageContinuesOnNextPoll) {
                   backend.Put(BuildBatchRecordKey("clusterA", id),
                               EncodeOpLogBatchRecord(MakeBatch(id, id, id))));
     }
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -734,7 +717,7 @@ TEST(OpLogBatchStandbyReaderTest, DefaultPageLimitBoundsPollProgress) {
         backend.Put(BuildBatchRecordKey("clusterA", id),
                     EncodeOpLogBatchRecord(MakeBatch(id, id, id)));
     }
-    MockMetadataStore metadata;
+    StandbyMetadataStore metadata;
     OpLogApplier applier(&metadata, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -768,7 +751,7 @@ TEST(OpLogBatchStandbyReaderTest,
                     EncodeDurablePrefix({.batch_id = 2, .last_seq = 2}));
     };
 
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -791,7 +774,7 @@ TEST(OpLogBatchStandbyReaderTest, ReportsValidZeroBoundaryAsComplete) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildDurablePrefixKey("clusterA"),
                           EncodeDurablePrefix({.batch_id = 0, .last_seq = 0})));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -810,7 +793,7 @@ TEST(OpLogBatchStandbyReaderTest, RejectsPrefixPointingIntoBatch) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 3))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -832,7 +815,7 @@ TEST(OpLogBatchStandbyReaderTest, AppliesExpandedEntriesInSequenceOrder) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 2, 3))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -855,7 +838,7 @@ TEST(OpLogBatchStandbyReaderTest, AcceptsFirstBatchAfterSnapshotBaseline) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 3, 4))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     applier.Recover(2);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -878,7 +861,7 @@ TEST(OpLogBatchStandbyReaderTest, FailsWhenLaterBatchHasSequenceGap) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 4, 4))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -902,7 +885,7 @@ TEST(OpLogBatchStandbyReaderTest, MissingBatchMarksReaderUnhealthy) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 2, 2))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -923,7 +906,7 @@ TEST(OpLogBatchStandbyReaderTest, StartsFromEarliestExistingBatch) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 42),
                           EncodeOpLogBatchRecord(MakeBatch(42, 43, 44))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     applier.Recover(42);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -949,7 +932,7 @@ TEST(OpLogBatchStandbyReaderTest, RejectsEarlierBatchAtDurablePrefixSequence) {
             ASSERT_EQ(ErrorCode::OK,
                       backend.Put(BuildBatchRecordKey("clusterA", 2),
                                   EncodeOpLogBatchRecord(MakeBatch(2, 2, 3))));
-            MockMetadataStore metadata;
+            StandbyMetadataStore metadata;
             OpLogApplier applier(&metadata, "clusterA");
             applier.Recover(1);
             OpLogBatchStandbyReader reader("clusterA", backend, applier);
@@ -981,7 +964,7 @@ TEST(OpLogBatchStandbyReaderTest, RejectsSequenceOverlapAcrossBatches) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 2),
                           EncodeOpLogBatchRecord(MakeBatch(2, 2, 3))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -1001,7 +984,7 @@ TEST(OpLogBatchStandbyReaderTest, ChecksumFailureMarksReaderUnhealthy) {
     encoded.back() = static_cast<char>(encoded.back() ^ 0x1);
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1), encoded));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -1020,7 +1003,7 @@ TEST(OpLogBatchStandbyReaderTest, RejectsFutureFirstSequence) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 2, 2))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     OpLogBatchStandbyReader reader("clusterA", backend, applier);
 
@@ -1039,7 +1022,7 @@ TEST(OpLogBatchStandbyReaderTest, AlreadyAppliedEntriesAreSkipped) {
     ASSERT_EQ(ErrorCode::OK,
               backend.Put(BuildBatchRecordKey("clusterA", 1),
                           EncodeOpLogBatchRecord(MakeBatch(1, 1, 3))));
-    MockMetadataStore metadata_store;
+    StandbyMetadataStore metadata_store;
     OpLogApplier applier(&metadata_store, "clusterA");
     applier.Recover(2);
     OpLogBatchStandbyReader reader("clusterA", backend, applier);

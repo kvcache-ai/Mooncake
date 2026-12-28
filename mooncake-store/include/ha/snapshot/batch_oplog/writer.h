@@ -22,7 +22,6 @@ struct BatchOpLogSnapshotSource {
     DurablePrefix cursor;
     ViewVersionId producer_view_version{0};
     const StandbyMetadataStore& metadata_store;
-    std::vector<StandbySegmentInfo> segments;
 };
 
 struct BatchOpLogStageOptions {

@@ -30,7 +30,7 @@
 
 #include "hot_standby_service.h"
 #include "ha/kv/ha_kv_backend.h"
-#include "ha/oplog/mock_metadata_store.h"
+#include "ha/standby_metadata_store.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
@@ -499,7 +499,7 @@ class MasterServiceHATest : public ::testing::Test {
         service.StopBatchOpLogWriter();
 
         StandbyMetadataStore standby;
-        ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+        ASSERT_TRUE(standby.Restore(baseline));
         OpLogApplier applier(&standby, cluster_id);
         OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
         const auto replayed = reader.PollOnce();
@@ -508,7 +508,7 @@ class MasterServiceHATest : public ::testing::Test {
         EXPECT_EQ(replayed.durable_prefix.last_seq + 1,
                   applier.GetExpectedSequenceId());
         EXPECT_EQ(ExportWeightMetadata(service),
-                  standby.SnapshotWeightMetadata());
+                  standby.OpenSnapshotReader().WeightMetadata());
     }
 
     static void SetUpTestSuite() {
@@ -1410,18 +1410,19 @@ TEST_F(MasterServiceHATest, PromotionRestoresObjectChecksum) {
     EXPECT_EQ("legacy-affinity", legacy_accessor.Get().residency_affinity_id);
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(source->PutMetadata(batch_object.tenant_id, batch_object.key,
-                                    batch_object.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(batch_object.tenant_id, batch_object.key,
+                      batch_object.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = batch_object.metadata.replicas.front().id;
 
     MasterService batch_service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
     ASSERT_TRUE(
-        batch_service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+        batch_service.RestoreFromPromotionContext(handoff, 1).has_value());
     MasterServiceTestPeer::MetadataAccessorRO batch_accessor(
         &batch_service, MasterServiceTestPeer::ObjectIdentity{
                             kDefaultTenant, batch_object.key});
@@ -1486,21 +1487,22 @@ TEST_F(MasterServiceHATest, BatchPromotionCopiesMultipleChunksAndPreservesIds) {
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(
-        source->PutMetadata(first.tenant_id, first.key, first.metadata));
-    ASSERT_TRUE(
-        source->PutMetadata(second.tenant_id, second.key, second.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(first.tenant_id, first.key, first.metadata);
+    source->PutObject(second.tenant_id, second.key, second.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 42;
 
-    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+    ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
     ASSERT_TRUE(handoff.metadata_store);
     EXPECT_EQ(2u, handoff.metadata_store->GetKeyCount());
-    EXPECT_TRUE(handoff.metadata_store->Exists(first.tenant_id, first.key));
-    EXPECT_TRUE(handoff.metadata_store->Exists(second.tenant_id, second.key));
+    EXPECT_TRUE(handoff.metadata_store->GetObject(first.tenant_id, first.key)
+                    .has_value());
+    EXPECT_TRUE(handoff.metadata_store->GetObject(second.tenant_id, second.key)
+                    .has_value());
     auto first_descriptors =
         ReplicaDescriptorsForTesting(service, kDefaultTenant, first.key);
     auto second_descriptors = ReplicaDescriptorsForTesting(
@@ -1527,24 +1529,25 @@ TEST_F(MasterServiceHATest, BatchPromotionRejectsCrossChunkOverlap) {
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(
-        source->PutMetadata(first.tenant_id, first.key, first.metadata));
-    ASSERT_TRUE(
-        source->PutMetadata(second.tenant_id, second.key, second.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(first.tenant_id, first.key, first.metadata);
+    source->PutObject(second.tenant_id, second.key, second.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 52;
 
-    auto result = service.RestoreFromBatchOpLogPromotion(handoff, 1);
+    auto result = service.RestoreFromPromotionContext(handoff, 1);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
     ASSERT_TRUE(handoff.metadata_store);
     EXPECT_EQ(2u, handoff.metadata_store->GetKeyCount());
-    EXPECT_TRUE(handoff.metadata_store->Exists(first.tenant_id, first.key));
-    EXPECT_TRUE(handoff.metadata_store->Exists(second.tenant_id, second.key));
+    EXPECT_TRUE(handoff.metadata_store->GetObject(first.tenant_id, first.key)
+                    .has_value());
+    EXPECT_TRUE(handoff.metadata_store->GetObject(second.tenant_id, second.key)
+                    .has_value());
     EXPECT_EQ(
         HasMetadataEntryForTesting(service, kDefaultTenant, first.key) +
             HasMetadataEntryForTesting(service, kDefaultTenant, second.key),
@@ -1563,31 +1566,31 @@ TEST_F(MasterServiceHATest,
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(
-        source->PutMetadata(object.tenant_id, object.key, object.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(object.tenant_id, object.key, object.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 11, .last_seq = 11};
     handoff.max_replica_id = 61;
 
-    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(handoff, 1).has_value());
+    ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
     ASSERT_TRUE(handoff.metadata_store);
     EXPECT_EQ(1u, handoff.metadata_store->GetKeyCount());
-    EXPECT_TRUE(handoff.metadata_store->Exists(object.tenant_id, object.key));
+    EXPECT_TRUE(handoff.metadata_store->GetObject(object.tenant_id, object.key)
+                    .has_value());
     auto replicas =
         ReplicaDescriptorsForTesting(service, kDefaultTenant, object.key);
     ASSERT_EQ(replicas.size(), 1);
     EXPECT_EQ(replicas.front().id, 61);
 
     HotStandbyConfig config;
-    config.enable_verification = false;
     HotStandbyService standby(config);
+    handoff.producer_view_version = 7;
     ASSERT_EQ(ErrorCode::OK,
-              standby.PreservePromotionBaseline(
-                  std::move(handoff.metadata_store), handoff.applied_cursor,
-                  /*producer_view_version=*/7, handoff.segments));
+              standby.PreservePromotionBaseline(std::move(handoff)));
     EXPECT_EQ(11u, standby.GetSyncStatus().applied_seq_id);
+    EXPECT_EQ(11u, standby.GetLatestAppliedSequenceId());
     EXPECT_EQ(1u, standby.GetMetadataCount());
 }
 
@@ -1743,16 +1746,15 @@ TEST_F(MasterServiceHATest, BatchPromotionDropsReplicasOnUnloadedSegments) {
     object.metadata.replicas.push_back(std::move(stale_tombstone));
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(
-        source->PutMetadata(object.tenant_id, object.key, object.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(object.tenant_id, object.key, object.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 3;
 
-    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(std::move(handoff), 1)
-                    .has_value());
+    ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
 
     auto replicas =
         ReplicaDescriptorsForTesting(service, kDefaultTenant, "batch_drop_key");
@@ -1780,19 +1782,18 @@ TEST_F(MasterServiceHATest, BatchPromotionSkipsObjectWhenAllReplicasAreStale) {
     empty.metadata.replicas.clear();
 
     auto source = std::make_unique<StandbyMetadataStore>();
-    ASSERT_TRUE(source->PutMetadata(good.tenant_id, good.key, good.metadata));
-    ASSERT_TRUE(source->PutMetadata(stale_only.tenant_id, stale_only.key,
-                                    stale_only.metadata));
-    ASSERT_TRUE(
-        source->PutMetadata(empty.tenant_id, empty.key, empty.metadata));
-    BatchOpLogPromotionHandoff handoff;
+    source->PutObject(good.tenant_id, good.key, good.metadata);
+    source->PutObject(stale_only.tenant_id, stale_only.key,
+                      stale_only.metadata);
+    source->PutObject(empty.tenant_id, empty.key, empty.metadata);
+    ASSERT_TRUE(source->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+    ha::PromotionContext handoff;
     handoff.metadata_store = std::move(source);
-    handoff.segments = {MakeStandbyMemorySegment(endpoint)};
     handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
     handoff.max_replica_id = 2;
 
-    ASSERT_TRUE(service.RestoreFromBatchOpLogPromotion(std::move(handoff), 1)
-                    .has_value());
+    ASSERT_TRUE(service.RestoreFromPromotionContext(handoff, 1).has_value());
 
     EXPECT_EQ(
         ReplicaCountForTesting(service, kDefaultTenant, "batch_skip_good"), 1);
@@ -3078,6 +3079,72 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairWritesDurableRecords) {
     EXPECT_EQ(2u, prefix.last_seq);
 }
 
+TEST_F(MasterServiceHATest,
+       TolerantPromotionContextRestoreDiscardsOverlapAndEmitsDurableRepair) {
+    const std::string cluster_id = "test_promotion_tolerant_repair";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(2)
+                              .build();
+    MasterService service(service_config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    ASSERT_TRUE(HasOpLogWriter(service));
+
+    const std::string endpoint = "promotion_tolerant_repair_segment";
+    auto survivor = MakeStandbyObject("promotion_repair_survivor", endpoint);
+    auto lost = MakeStandbyObject("promotion_repair_lost", endpoint);
+    survivor.metadata.replicas[0].id = 1;
+    survivor.metadata.replicas[0]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    survivor.metadata.replicas.push_back(MakeStandbyMemoryReplica(endpoint));
+    survivor.metadata.replicas[1].id = 2;
+    survivor.metadata.replicas[1]
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 8192;
+    lost.metadata.replicas.front().id = 3;
+    lost.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+
+    auto store = std::make_unique<StandbyMetadataStore>();
+    store->PutObject(survivor.tenant_id, survivor.key, survivor.metadata);
+    store->PutObject(lost.tenant_id, lost.key, lost.metadata);
+    ASSERT_TRUE(store->Restore(
+        std::vector<StandbySegmentInfo>{MakeStandbyMemorySegment(endpoint)}));
+
+    ha::PromotionContext handoff;
+    handoff.metadata_store = std::move(store);
+    handoff.applied_cursor = {.batch_id = 7, .last_seq = 7};
+    handoff.max_replica_id = 3;
+
+    auto result = service.RestoreFromPromotionContext(
+        handoff, /*chunk_object_count=*/1,
+        ha::PromotionRestoreMode::kTolerantRepair);
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    ASSERT_TRUE(handoff.metadata_store);
+    EXPECT_EQ(2u, handoff.metadata_store->GetKeyCount());
+    EXPECT_EQ(1, ReplicaCountForTesting(service, kDefaultTenant,
+                                        "promotion_repair_survivor"));
+    EXPECT_EQ(0, ReplicaCountForTesting(service, kDefaultTenant,
+                                        "promotion_repair_lost"));
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord repair_batch;
+    ReadBatchEventually(storage, 1, repair_batch);
+    ASSERT_EQ(2u, repair_batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, repair_batch.entries[0].op_type);
+    EXPECT_EQ("promotion_repair_lost", repair_batch.entries[0].object_key);
+    EXPECT_EQ(OpType::PUT_END, repair_batch.entries[1].op_type);
+    EXPECT_EQ("promotion_repair_survivor", repair_batch.entries[1].object_key);
+}
+
 TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
     const std::string cluster_id = "test_restore_repair_rejected";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
@@ -3481,12 +3548,12 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     // the discard and leave only the survivor's canonical replica. The
     // repair went out as one batch record, so no durable prefix can replay
     // a proper subset that keeps one side of the conflict alive.
-    MockMetadataStore standby_metadata;
-    standby_metadata.PutMetadata(kDefaultTenant.value(),
-                                 "standby_repair_replay_survivor",
-                                 survivor.metadata);
-    standby_metadata.PutMetadata(kDefaultTenant.value(),
-                                 "standby_repair_replay_lost", lost.metadata);
+    StandbyMetadataStore standby_metadata;
+    standby_metadata.PutObject(kDefaultTenant.value(),
+                               "standby_repair_replay_survivor",
+                               survivor.metadata);
+    standby_metadata.PutObject(kDefaultTenant.value(),
+                               "standby_repair_replay_lost", lost.metadata);
     OpLogApplier applier(&standby_metadata, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
 
@@ -3506,11 +3573,13 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     }
     ASSERT_EQ(prefix.last_seq, applied);
 
-    EXPECT_FALSE(standby_metadata.Exists(kDefaultTenant.value(),
-                                         "standby_repair_replay_lost"));
-    auto canonical = standby_metadata.GetMetadata(kDefaultTenant.value(),
-                                                  "standby_repair_replay_"
-                                                  "survivor");
+    EXPECT_FALSE(
+        standby_metadata
+            .GetObject(kDefaultTenant.value(), "standby_repair_replay_lost")
+            .has_value());
+    auto canonical = standby_metadata.GetObject(kDefaultTenant.value(),
+                                                "standby_repair_replay_"
+                                                "survivor");
     ASSERT_TRUE(canonical.has_value());
     ASSERT_EQ(1u, canonical->replicas.size());
     EXPECT_EQ(kDefaultSegmentBase + 8192,
@@ -3601,12 +3670,12 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     }
     ASSERT_TRUE(new_key_durable);
 
-    MockMetadataStore standby_metadata;
-    standby_metadata.PutMetadata(kDefaultTenant.value(),
-                                 "standby_repair_reuse_survivor",
-                                 survivor.metadata);
-    standby_metadata.PutMetadata(kDefaultTenant.value(),
-                                 "standby_repair_reuse_lost", lost.metadata);
+    StandbyMetadataStore standby_metadata;
+    standby_metadata.PutObject(kDefaultTenant.value(),
+                               "standby_repair_reuse_survivor",
+                               survivor.metadata);
+    standby_metadata.PutObject(kDefaultTenant.value(),
+                               "standby_repair_reuse_lost", lost.metadata);
     OpLogApplier applier(&standby_metadata, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
 
@@ -3621,18 +3690,20 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     }
     ASSERT_EQ(prefix.last_seq, applied);
 
-    EXPECT_FALSE(standby_metadata.Exists(kDefaultTenant.value(),
-                                         "standby_repair_reuse_lost"));
-    auto reused = standby_metadata.GetMetadata(kDefaultTenant.value(),
-                                               "standby_repair_reuse_new");
+    EXPECT_FALSE(
+        standby_metadata
+            .GetObject(kDefaultTenant.value(), "standby_repair_reuse_lost")
+            .has_value());
+    auto reused = standby_metadata.GetObject(kDefaultTenant.value(),
+                                             "standby_repair_reuse_new");
     ASSERT_TRUE(reused.has_value());
     ASSERT_EQ(1u, reused->replicas.size());
     EXPECT_EQ(reused_address, reused->replicas.front()
                                   .get_memory_descriptor()
                                   .buffer_descriptor.buffer_address_);
-    auto canonical = standby_metadata.GetMetadata(kDefaultTenant.value(),
-                                                  "standby_repair_reuse_"
-                                                  "survivor");
+    auto canonical = standby_metadata.GetObject(kDefaultTenant.value(),
+                                                "standby_repair_reuse_"
+                                                "survivor");
     ASSERT_TRUE(canonical.has_value());
     EXPECT_EQ(1u, canonical->replicas.size());
 }
@@ -5258,7 +5329,7 @@ TEST_F(MasterServiceBatchRecordE2ETest, StandbyAppliesPrimaryBatchRecords) {
                        "batch_e2e_standby_segment");
     ReadBatchEventually(storage, 2, batch);
 
-    MockMetadataStore standby_metadata;
+    StandbyMetadataStore standby_metadata;
     OpLogApplier applier(&standby_metadata, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
 
@@ -5266,7 +5337,8 @@ TEST_F(MasterServiceBatchRecordE2ETest, StandbyAppliesPrimaryBatchRecords) {
     ASSERT_EQ(ErrorCode::OK, result.error);
     EXPECT_EQ(2u, result.applied_entries);
     EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    EXPECT_TRUE(standby_metadata.Exists(kDefaultTenant.value(), key));
+    EXPECT_TRUE(
+        standby_metadata.GetObject(kDefaultTenant.value(), key).has_value());
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest, PromotionCatchesUpToDurablePrefix) {
@@ -5295,27 +5367,23 @@ TEST_F(MasterServiceBatchRecordE2ETest, PromotionCatchesUpToDurablePrefix) {
     ReadBatchEventually(storage, 2, batch);
 
     HotStandbyConfig standby_config;
-    standby_config.enable_verification = false;
     standby_config.max_replication_lag_entries = 1000;
     standby_config.enable_oplog_following = true;
     standby_config.enable_snapshot_bootstrap = false;
     standby_config.oplog_poll_interval_ms = 50;
 
     HotStandbyService standby(standby_config);
-    standby.SetCatchUpBatchKvBackendForTesting(backend);
+    standby.SetBatchKvBackend(backend);
     auto start_err = standby.Start("", "", cluster_id);
     ASSERT_EQ(ErrorCode::OK, start_err);
-    ASSERT_EQ(StandbyState::WATCHING, standby.GetState());
+    ASSERT_EQ(ha::StandbyPhase::kFollowing, standby.GetPhase());
 
-    StandbySnapshot snapshot;
-    ASSERT_EQ(ErrorCode::OK, standby.PromoteAndExportSnapshot(snapshot));
-    EXPECT_EQ(2u, snapshot.oplog_sequence_id);
-
-    bool found_key = false;
-    for (const auto& object : snapshot.objects) {
-        found_key = found_key || object.key == key;
-    }
-    EXPECT_TRUE(found_key);
+    auto promoted = standby.PromoteAndDetach();
+    ASSERT_TRUE(promoted.has_value()) << toString(promoted.error());
+    EXPECT_EQ(2u, promoted->applied_seq_id());
+    ASSERT_NE(nullptr, promoted->metadata_store);
+    EXPECT_TRUE(
+        promoted->metadata_store->GetObject("default", key).has_value());
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,
@@ -6935,17 +7003,16 @@ TEST_F(MasterServiceHATest, FullWriterMustNotLeaveRetiredOwnerInStandby) {
     OpLogApplier applier(&standby, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
     ASSERT_EQ(ErrorCode::OK, reader.PollOnce(10).error);
-    const auto& registry = applier.GetSegmentRegistry();
-    EXPECT_FALSE(registry.HasSegment(old_owner.te_endpoint))
+    EXPECT_FALSE(standby.GetSegment(old_owner.te_endpoint).has_value())
         << "Primary retired the old endpoint, but standby still owns it";
-    EXPECT_TRUE(registry.HasSegment(replacement.te_endpoint));
+    EXPECT_TRUE(standby.GetSegment(replacement.te_endpoint).has_value());
 
     // The stale entry is observable as an actual restore failure, not merely a
     // missing log record: two endpoint-keyed entries compete for one name
     // alias.
     MasterService promoted(MasterServiceConfig::builder().build());
-    EXPECT_TRUE(promoted.RestoreFromStandbySnapshot({}, batch.last_seq,
-                                                    registry.GetAllSegments()))
+    EXPECT_TRUE(promoted.RestoreFromStandbySnapshot(
+        {}, batch.last_seq, standby.OpenSnapshotReader().Segments()))
         << "A successful retirement must not poison standby promotion";
 }
 
@@ -8620,7 +8687,7 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
     service.StopBatchOpLogWriter();
 
     StandbyMetadataStore standby_metadata;
-    ASSERT_TRUE(standby_metadata.RestoreWeightMetadata(baseline));
+    ASSERT_TRUE(standby_metadata.Restore(baseline));
     OpLogApplier applier(&standby_metadata, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
     const auto replayed = reader.PollOnce();
@@ -8629,9 +8696,10 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
         << ", renewed expiry=" << renewed->expires_at_ms;
     EXPECT_EQ(2u, replayed.applied_entries);
     EXPECT_EQ(3u, applier.GetExpectedSequenceId());
-    const auto restored = standby_metadata.GetWeightLease(acquired->lease_id);
-    ASSERT_TRUE(restored.has_value());
-    EXPECT_EQ(*renewed, *restored);
+    const auto restored_snapshot =
+        standby_metadata.OpenSnapshotReader().WeightMetadata();
+    ASSERT_EQ(1u, restored_snapshot.leases.size());
+    EXPECT_EQ(*renewed, restored_snapshot.leases.front());
 }
 
 TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
@@ -8828,14 +8896,14 @@ TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
     service.StopBatchOpLogWriter();
 
     StandbyMetadataStore standby;
-    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    ASSERT_TRUE(standby.Restore(baseline));
     OpLogApplier applier(&standby, cluster_id);
     OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
     const auto replayed = reader.PollOnce();
     ASSERT_EQ(ErrorCode::OK, replayed.error);
     EXPECT_EQ(1u, replayed.applied_entries);
     EXPECT_EQ(2u, applier.GetExpectedSequenceId());
-    const auto snapshot = standby.SnapshotWeightMetadata();
+    const auto snapshot = standby.OpenSnapshotReader().WeightMetadata();
     EXPECT_EQ(pending, snapshot);
     MasterService restored;
     ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
@@ -8973,7 +9041,8 @@ TEST_F(MasterServiceHATest,
         const auto replayed = policy_reader.PollOnce();
         ASSERT_EQ(ErrorCode::OK, replayed.error);
         ASSERT_TRUE(replayed.durable_prefix_present);
-        const auto snapshot = policy_standby.SnapshotWeightMetadata();
+        const auto snapshot =
+            policy_standby.OpenSnapshotReader().WeightMetadata();
         const auto published = ExportWeightMetadata(service);
         EXPECT_EQ(published.schema_version, snapshot.schema_version);
         EXPECT_EQ(published.metadata, snapshot.metadata);
@@ -9022,7 +9091,7 @@ TEST_F(MasterServiceHATest,
             ASSERT_TRUE(replayed.durable_prefix_present);
             EXPECT_EQ(replayed.durable_prefix.last_seq + 1,
                       applier.GetExpectedSequenceId());
-            const auto snapshot = standby.SnapshotWeightMetadata();
+            const auto snapshot = standby.OpenSnapshotReader().WeightMetadata();
             EXPECT_EQ(ExportWeightMetadata(service), snapshot);
             MasterService restored;
             ASSERT_TRUE(restored.RestoreFromStandbySnapshot(

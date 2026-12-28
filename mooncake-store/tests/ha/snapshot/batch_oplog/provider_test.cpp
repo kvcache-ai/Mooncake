@@ -122,8 +122,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     BatchOpLogSnapshotProvider provider("clusterA", backend, objects,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    EXPECT_FALSE(provider.RestoreBaseline(metadata, registry));
+    EXPECT_FALSE(provider.RestoreBaseline(metadata));
     EXPECT_EQ(
         42u,
         HAMetricManager::instance().get_snapshot_runtime().compaction_floor);
@@ -138,7 +137,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
                 ha::EncodeBatchOpLogSnapshotDescriptor(descriptor));
     HAMetricManager::instance().reset_snapshot_runtime(true);
-    EXPECT_FALSE(provider.RestoreBaseline(metadata, registry));
+    EXPECT_FALSE(provider.RestoreBaseline(metadata));
     EXPECT_EQ(
         42u,
         HAMetricManager::instance().get_snapshot_runtime().compaction_floor);
@@ -165,9 +164,8 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     BatchOpLogSnapshotProvider provider("clusterA", backend, objects,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
     OpLogApplier applier(&metadata, "clusterA");
-    const auto result = provider.RestoreBaseline(metadata, registry, &applier);
+    const auto result = provider.RestoreBaseline(metadata, &applier);
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error());
     EXPECT_EQ(257u, applier.GetExpectedSequenceId());
@@ -182,9 +180,8 @@ TEST_F(BatchOpLogSnapshotProviderTest, AllAbsentNamespaceIsAnEmptyBaseline) {
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
 
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_applied_seq);
@@ -278,9 +275,8 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore restored;
-    StandbySegmentRegistry registry;
     OpLogApplier applier(&restored, "clusterA");
-    auto result = provider.RestoreBaseline(restored, registry, &applier);
+    auto result = provider.RestoreBaseline(restored, &applier);
 
     ASSERT_TRUE(result.has_value()) << toString(result.error());
     EXPECT_EQ(2u, result->last_included_seq);
@@ -289,8 +285,9 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     EXPECT_EQ(2u, result->last_applied_batch_id);
     EXPECT_EQ(4u, applier.GetExpectedSequenceId());
     EXPECT_EQ(1u, restored.GetKeyCount());
-    EXPECT_FALSE(restored.Exists("tenant", "removed-after-snapshot"));
-    const auto recovered = restored.GetMetadata("tenant", "managed-weight");
+    EXPECT_FALSE(
+        restored.GetObject("tenant", "removed-after-snapshot").has_value());
+    const auto recovered = restored.GetObject("tenant", "managed-weight");
     ASSERT_TRUE(recovered.has_value());
     EXPECT_EQ(metadata_value.client_id, recovered->client_id);
     EXPECT_EQ(8192u, recovered->size);
@@ -306,9 +303,8 @@ TEST_F(BatchOpLogSnapshotProviderTest, RestoreHonorsCancellation) {
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry, nullptr, 0,
-                                           [] { return true; });
+    auto result =
+        provider.RestoreBaseline(metadata, nullptr, 0, [] { return true; });
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error());
 }
@@ -356,15 +352,14 @@ TEST_F(BatchOpLogSnapshotProviderTest,
                                         "snapshots", 2,
                                         std::chrono::milliseconds(0));
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
     OpLogApplier applier(&metadata, "clusterA");
-    const auto result = provider.RestoreBaseline(metadata, registry, &applier,
-                                                 0, [&] { return cancelled; });
+    const auto result = provider.RestoreBaseline(metadata, &applier, 0,
+                                                 [&] { return cancelled; });
 
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, result.error());
     EXPECT_EQ(0u, metadata.GetKeyCount());
-    EXPECT_TRUE(registry.GetAllSegments().empty());
+    EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
     EXPECT_EQ(1u, applier.GetExpectedSequenceId());
 }
 
@@ -377,15 +372,14 @@ TEST_F(BatchOpLogSnapshotProviderTest, EmptyCompleteHistoryIsAValidBaseline) {
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
 
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, result->last_included_batch_id);
     EXPECT_EQ(0u, metadata.GetKeyCount());
-    EXPECT_TRUE(registry.GetAllSegments().empty());
+    EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
@@ -434,8 +428,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, UsesFallbackWhenLatestIsCorrupt) {
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(0u, result->last_included_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
@@ -501,8 +494,7 @@ TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {
     BatchOpLogSnapshotProvider provider("clusterA", backend, object_store,
                                         "snapshots");
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(1u, result->last_included_seq);
@@ -576,17 +568,15 @@ TEST_F(BatchOpLogSnapshotProviderTest,
         BatchOpLogSnapshotProvider provider("clusterA", backend, objects,
                                             "snapshots", page_size);
         StandbyMetadataStore metadata;
-        StandbySegmentRegistry registry;
         OpLogApplier applier(&metadata, "clusterA");
 
-        const auto result =
-            provider.RestoreBaseline(metadata, registry, &applier);
+        const auto result = provider.RestoreBaseline(metadata, &applier);
 
         EXPECT_FALSE(result.has_value());
         if (result) continue;
         EXPECT_EQ(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, result.error());
         EXPECT_EQ(0u, metadata.GetKeyCount());
-        EXPECT_TRUE(registry.GetAllSegments().empty());
+        EXPECT_TRUE(metadata.OpenSnapshotReader().Segments().empty());
         EXPECT_EQ(1u, applier.GetExpectedSequenceId());
     }
 }
@@ -626,8 +616,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
         "clusterA", backend, object_store, "snapshots", 1024,
         std::chrono::milliseconds(0), std::chrono::milliseconds(0));
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(2u, result->last_applied_seq);
@@ -646,9 +635,8 @@ TEST_F(BatchOpLogSnapshotProviderTest,
         "clusterA", backend, objects, "snapshots", 1024,
         std::chrono::milliseconds(1), std::chrono::milliseconds(30));
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
 
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_GE(result->last_applied_batch_id, 2u);
@@ -665,9 +653,8 @@ TEST_F(BatchOpLogSnapshotProviderTest,
         "clusterA", backend, objects, "snapshots", 2,
         std::chrono::milliseconds(1), std::chrono::milliseconds(30));
     StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
 
-    auto result = provider.RestoreBaseline(metadata, registry);
+    auto result = provider.RestoreBaseline(metadata);
 
     ASSERT_TRUE(result.has_value());
     EXPECT_GE(result->last_applied_batch_id, 4u);

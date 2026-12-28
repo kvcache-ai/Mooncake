@@ -190,6 +190,67 @@ inline const char* MasterRuntimeRoleToString(MasterRuntimeState state) {
     return "unknown";
 }
 
+// Single source of truth for standby lifecycle state.
+// Numeric values preserve legacy StandbyState metric slots for dashboards and
+// alerting rules.
+enum class StandbyPhase : uint8_t {
+    kStopped = 0,
+    kBootstrapping = 2,
+    kFollowing = 3,
+    kRebootstrapping = 4,
+    kPromoting = 6,
+    kFailed = 8,
+};
+
+inline const char* StandbyPhaseToString(StandbyPhase phase) {
+    switch (phase) {
+        case StandbyPhase::kStopped:
+            return "STOPPED";
+        case StandbyPhase::kBootstrapping:
+            return "BOOTSTRAPPING";
+        case StandbyPhase::kFollowing:
+            return "FOLLOWING";
+        case StandbyPhase::kRebootstrapping:
+            return "REBOOTSTRAPPING";
+        case StandbyPhase::kPromoting:
+            return "PROMOTING";
+        case StandbyPhase::kFailed:
+            return "FAILED";
+    }
+    return "UNKNOWN";
+}
+
+inline bool IsStandbyPhaseActive(StandbyPhase phase) {
+    return phase == StandbyPhase::kBootstrapping ||
+           phase == StandbyPhase::kFollowing ||
+           phase == StandbyPhase::kRebootstrapping;
+}
+
+inline bool IsStandbyPhaseRunning(StandbyPhase phase) {
+    return IsStandbyPhaseActive(phase) || phase == StandbyPhase::kPromoting;
+}
+
+inline MasterRuntimeState MapStandbyPhaseToRuntimeState(
+    StandbyPhase phase, bool has_lag, bool has_observed_leader,
+    bool has_oplog_following) {
+    switch (phase) {
+        case StandbyPhase::kStopped:
+            return MasterRuntimeState::kStandby;
+        case StandbyPhase::kBootstrapping:
+        case StandbyPhase::kRebootstrapping:
+        case StandbyPhase::kFailed:
+            return MasterRuntimeState::kRecovering;
+        case StandbyPhase::kFollowing:
+            if (has_oplog_following && has_observed_leader && has_lag) {
+                return MasterRuntimeState::kCatchingUp;
+            }
+            return MasterRuntimeState::kStandby;
+        case StandbyPhase::kPromoting:
+            return MasterRuntimeState::kLeaderWarmup;
+    }
+    return MasterRuntimeState::kStandby;
+}
+
 enum class LeadershipLossReason {
     kRenewError,
     kLostLeadership,

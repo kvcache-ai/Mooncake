@@ -313,8 +313,8 @@ class HAMetricManager {
     // ========== State Machine Metrics ==========
 
     /**
-     * @brief Set the current Standby state (as integer for Prometheus)
-     * @param state_value Integer representation of StandbyState
+     * @brief Set the current Standby phase (as integer for Prometheus)
+     * @param state_value Integer representation of ha::StandbyPhase
      */
     void set_standby_state(int64_t state_value);
     int64_t get_standby_state();
