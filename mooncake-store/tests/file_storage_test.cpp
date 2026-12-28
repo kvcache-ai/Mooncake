@@ -1857,6 +1857,11 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.ShareStagingBuffer(staging, staging->pointers);
     }
 
+    static void FileStorageInvalidateColdReads(
+        FileStorage& fileStorage, const std::vector<std::string>& keys) {
+        fileStorage.InvalidateColdReads(keys);
+    }
+
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
                                size_t size) {
         fileStorage.pinned_restore_arena_allocator_ =
@@ -5282,6 +5287,77 @@ TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
     EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
     EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
         << "The last release should return staging memory to the pool";
+}
+
+TEST_F(FileStorageTest,
+       BatchGetSingleflight_ScopedInvalidationPreservesDisjointFlight) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.total_keys_limit = 1000;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto delayed = InstallDelayedReadBackend(storage, config);
+
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
+    ASSERT_GE(keys.size(), 3u);
+
+    const std::vector<std::string> multi_keys = {keys[0], keys[1]};
+    const std::vector<int64_t> multi_sizes = {sizes[0], sizes[1]};
+    const std::vector<std::string> disjoint_key = {keys[2]};
+    const std::vector<std::string> overlap_key = {keys[1]};
+
+    // 1. Disjoint invalidation preserves an in-flight multi-key read so a
+    // follower deterministically coalesces onto the same staging batch.
+    RequireColdReadWaiters(storage, 1);
+    auto leader1 = std::async(std::launch::async, [&] {
+        return storage.BatchGet(multi_keys, multi_sizes);
+    });
+    // Wait until leader1 is parked on RequireColdReadWaiters (in-flight, before
+    // BatchLoad), then invalidate an unrelated key before follower1 joins.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    FileStorageInvalidateColdReads(storage, disjoint_key);
+    auto follower1 = std::async(std::launch::async, [&] {
+        return storage.BatchGet(multi_keys, multi_sizes);
+    });
+    auto r1a = leader1.get();
+    auto r1b = follower1.get();
+    ClearColdReadWaiters(storage);
+    ASSERT_TRUE(r1a);
+    ASSERT_TRUE(r1b);
+    EXPECT_EQ(delayed->loads.load(), 1u);
+    EXPECT_EQ(ClientBufferBatch(storage, r1a->batch_id),
+              ClientBufferBatch(storage, r1b->batch_id));
+    ASSERT_TRUE(storage.ReleaseBuffer(r1a->batch_id));
+    ASSERT_TRUE(storage.ReleaseBuffer(r1b->batch_id));
+
+    // 2. Overlapping invalidation retires the in-flight multi-key entry so a
+    // concurrent reader starts a fresh read instead of joining pre-mutation
+    // staging.
+    auto leader2 = std::async(std::launch::async, [&] {
+        return storage.BatchGet(multi_keys, multi_sizes);
+    });
+    const auto d2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (delayed->loads.load() < 2 && std::chrono::steady_clock::now() < d2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(delayed->loads.load(), 2u);
+    FileStorageInvalidateColdReads(storage, overlap_key);
+    auto follower2 = std::async(std::launch::async, [&] {
+        return storage.BatchGet(multi_keys, multi_sizes);
+    });
+    auto r2a = leader2.get();
+    auto r2b = follower2.get();
+    ASSERT_TRUE(r2a);
+    ASSERT_TRUE(r2b);
+    EXPECT_EQ(delayed->loads.load(), 3u);
+    EXPECT_NE(ClientBufferBatch(storage, r2a->batch_id),
+              ClientBufferBatch(storage, r2b->batch_id));
+    ASSERT_TRUE(storage.ReleaseBuffer(r2a->batch_id));
+    ASSERT_TRUE(storage.ReleaseBuffer(r2b->batch_id));
 }
 
 TEST_F(FileStorageTest, BatchGetSingleflight_AliasLeasesAreIndependent) {

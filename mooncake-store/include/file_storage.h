@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -264,6 +265,8 @@ class FileStorage {
 
     struct AllocatedBatch;
     struct ColdReadInvalidation;
+    void InvalidateColdReads(const std::unordered_set<std::string_view>& keys);
+    void InvalidateColdReads(const std::vector<std::string>& keys);
 
     tl::expected<BatchGetResult, ErrorCode> BatchGetOnce(
         const std::vector<std::string>& keys,
