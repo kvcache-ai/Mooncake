@@ -5,6 +5,7 @@
 #include <cassert>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -220,9 +221,8 @@ class Buckets {
     void Add(Rank rank, route::KeySlot& slot, uint64_t refile_seq) {
         Bucket& bucket = GetOrCreate(rank);
         bucket.keys.push_back(slot);
-        if (refile_seq != 0) {
-            bucket.last_refile_seq = refile_seq;
-        }
+        // Deferred entries can arrive out of refile order.
+        bucket.last_refile_seq = std::max(bucket.last_refile_seq, refile_seq);
     }
 
     void Remove(Rank rank, route::KeySlot& slot) {
@@ -272,8 +272,8 @@ class Buckets {
 
     void RemoveGroupMember(Rank rank) { --LookupExisting(rank).group_members; }
 
-    bool ReadMatching(Rank rank, uint64_t born_cutoff, uint64_t min_refile_seq,
-                      CopiedBucket& out) const {
+    bool ReadMatching(Rank rank, Rank last_rank, uint64_t born_cutoff,
+                      uint64_t min_refile_seq, CopiedBucket& out) const {
         const Bucket* bucket = Find(rank);
         if (bucket == nullptr) {
             return false;
@@ -281,8 +281,10 @@ class Buckets {
         bool had_unrefiled = false;
         for (const route::KeySlot& slot : bucket->keys) {
             const route::SlotEvictionState& state = slot.owner_state().eviction;
+            // A later scan can drain leases beyond this cursor's cutoff.
             if (state.born_seq <= born_cutoff &&
-                state.refile_seq >= min_refile_seq) {
+                state.refile_seq >= min_refile_seq &&
+                rank + state.lease_delay <= last_rank) {
                 out.StartEntry(rank, state.identity);
                 out.AddKey(slot.key());
                 if (state.refile_seq <= born_cutoff) {
@@ -445,6 +447,10 @@ struct ThreadShardHint {
 struct alignas(128) LeaseEvictionIndex::Shard {
     mutable std::mutex mutex;
     Buckets buckets;
+    // Under mutex, keys ranked ahead of a live lease share one intrusive
+    // list per lease bucket, independent of their adjusted ranks.
+    std::map<Rank, SlotList> deferred;
+    Rank drained_until = std::numeric_limits<Rank>::min();
     // Declared after `buckets` so groups unlink before their buckets go.
     std::unordered_map<const Lease*, std::unique_ptr<Group>> groups;
     uint64_t seq = 0;
@@ -468,13 +474,57 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         return filed_group != nullptr && filed_group->lease() == group_lease;
     }
 
+    void LinkStandalone(route::KeySlot& slot, route::SlotEvictionState& state,
+                        Filing filing) {
+        state.lease_delay = filing.lease_delay;
+        const Rank lease = filing.rank + filing.lease_delay;
+        state.filed_by_lease = filing.live && lease > drained_until;
+        if (state.filed_by_lease) {
+            deferred[lease].push_back(slot);
+        } else {
+            buckets.Add(state.rank, slot, state.refile_seq);
+        }
+    }
+
+    void UnlinkStandalone(route::KeySlot& slot,
+                          const route::SlotEvictionState& state) {
+        const Rank lease = state.rank + state.lease_delay;
+        if (state.filed_by_lease && lease > drained_until) {
+            const auto it = deferred.find(lease);
+            auto& slots = it->second;
+            slots.erase(slots.iterator_to(slot));
+            if (slots.empty()) deferred.erase(it);
+        } else {
+            buckets.Remove(state.rank, slot);
+        }
+    }
+
+    // Advance once per scan. A later refile due by this cutoff goes straight
+    // to its rank, including between waves. Moving the hook under mutex leaves
+    // the filing record shared with key-lock readers untouched.
+    void DrainThrough(Rank cutoff) {
+        if (cutoff <= drained_until) return;
+        while (!deferred.empty() && deferred.begin()->first <= cutoff) {
+            auto it = deferred.begin();
+            auto& slots = it->second;
+            while (!slots.empty()) {
+                auto& slot = slots.front();
+                slots.pop_front();
+                const auto& state = slot.owner_state().eviction;
+                buckets.Add(state.rank, slot, state.refile_seq);
+            }
+            deferred.erase(it);
+        }
+        drained_until = cutoff;
+    }
+
     void FileStandalone(uint16_t shard_id, route::KeySlot& slot,
-                        route::SlotEvictionState& state, Rank rank,
+                        route::SlotEvictionState& state, Filing filing,
                         uint64_t standalone_id) {
         ++size;
         const uint64_t born = ++seq;
-        buckets.Add(rank, slot, /*refile_seq=*/0);
-        state.FileStandalone(shard_id, rank, standalone_id, born);
+        state.FileStandalone(shard_id, filing.rank, standalone_id, born);
+        LinkStandalone(slot, state, filing);
     }
 
     void FileInGroup(uint16_t shard_id, route::KeySlot& slot,
@@ -503,14 +553,14 @@ struct alignas(128) LeaseEvictionIndex::Shard {
     }
 
     void UpdateRank(route::KeySlot& slot, route::SlotEvictionState& state,
-                    Rank rank) {
+                    Filing filing) {
+        const Rank rank = filing.rank;
         Group* const filed_group = GroupOf(state);
         if (filed_group == nullptr) {
-            buckets.Remove(state.rank, slot);
-            const uint64_t refile_seq = ++seq;
+            UnlinkStandalone(slot, state);
             state.rank = rank;
-            state.refile_seq = refile_seq;
-            buckets.Add(rank, slot, refile_seq);
+            state.refile_seq = ++seq;
+            LinkStandalone(slot, state, filing);
         } else {
             filed_group->MoveTo(rank, seq);
             state.rank = rank;
@@ -520,13 +570,12 @@ struct alignas(128) LeaseEvictionIndex::Shard {
     void Unfile(route::KeySlot& slot, route::SlotEvictionState& state) {
         --size;
         Group* const filed_group = GroupOf(state);
-        const Rank old_rank = state.rank;
-        state.Clear();
         if (filed_group == nullptr) {
-            buckets.Remove(old_rank, slot);
+            UnlinkStandalone(slot, state);
         } else if (filed_group->Leave(slot)) {
             groups.erase(groups.find(filed_group->lease()));
         }
+        state.Clear();
     }
 };
 
@@ -551,8 +600,9 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
         : index_(index), last_rank_(last_rank) {
         size_t total = 0;
         for (uint16_t s = 0; s < kShards; ++s) {
-            const Shard& shard = index_.shards_[s];
+            Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.DrainThrough(last_rank_);
             born_cutoff_[s] = shard.seq;
             wave_seq_[s] = shard.seq;
             total += shard.size;
@@ -801,7 +851,8 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
             unit.observed_seq.Store(shard.seq);
-            shard.buckets.ReadMatching(unit.rank, born_cutoff_[unit.shard],
+            shard.buckets.ReadMatching(unit.rank, last_rank_,
+                                       born_cutoff_[unit.shard],
                                        unit.min_refile_seq, out);
         }
         out.Seal();
@@ -846,8 +897,9 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
         heads_.reserve(kShards);
         size_t total = 0;
         for (uint16_t s = 0; s < kShards; ++s) {
-            const Shard& shard = index_.shards_[s];
+            Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.DrainThrough(last_rank_);
             born_cutoff_[s] = shard.seq;
             total += shard.size;
             AddHead(s, shard);
@@ -933,7 +985,8 @@ class LeaseEvictionIndex::SerialCursor final : public Cursor {
                     }
                 }
                 const bool had_unrefiled = shard.buckets.ReadMatching(
-                    *rank, born_cutoff_[s], /*min_refile_seq=*/0, copy_);
+                    *rank, last_rank_, born_cutoff_[s], /*min_refile_seq=*/0,
+                    copy_);
                 from_[s] = *rank + 1;
                 const std::optional<Rank> next_rank =
                     shard.buckets.FirstFrom(from_[s]);
@@ -1034,15 +1087,16 @@ void LeaseEvictionIndex::OnWrite(const route::WriteGuard& guard) {
     }
 
     const ObjectMetadata& metadata = guard.metadata();
-    const Rank rank = RankOf(metadata);
+    const Filing filing = FilingOf(guard);
     const Lease* const group_lease = GroupLeaseOf(metadata);
     const uint64_t standalone_id =
         EntryIdentity::ForStandalone(guard.generation());
 
     if (Shard::IsSameFiledEntry(state, group_lease, standalone_id)) {
-        if (rank != state.rank) {
+        if (filing.rank != state.rank ||
+            filing.lease_delay != state.lease_delay) {
             LockRecordedShard(state).shard.UpdateRank(guard.slot(), state,
-                                                      rank);
+                                                      filing);
         }
         return;
     }
@@ -1057,12 +1111,12 @@ void LeaseEvictionIndex::OnWrite(const route::WriteGuard& guard) {
         // attaches, the subsequent OnWrite unfiles the standalone entry above
         // and refiles it under FileInGroup.
         LockedShard target = LockAnyShardForStandalone();
-        target.shard.FileStandalone(target.id, guard.slot(), state, rank,
+        target.shard.FileStandalone(target.id, guard.slot(), state, filing,
                                     standalone_id);
     } else {
         LockedShard target = LockShardForGroup(group_lease);
         target.shard.FileInGroup(target.id, guard.slot(), state, metadata,
-                                 group_lease, rank);
+                                 group_lease, filing.rank);
     }
 }
 
@@ -1141,19 +1195,31 @@ bool LeaseEvictionIndex::StillFiledAt(const route::WriteGuard& guard,
         !EntryIdentity::MatchesSlot(entry.identity, guard)) {
         return false;
     }
-    return RankOf(guard.metadata()) <= entry.rank;
+    return FilingOf(guard).rank <= entry.rank;
 }
 
-Rank LeaseEvictionIndex::RankOf(const ObjectMetadata& metadata) const {
-    Clock::time_point deadline = metadata.EvictionDeadline();
-    if (options_.defer_until_soft_pin_expiry && !metadata.IsGrouped()) {
-        // One that ran out may not be cleared yet; it is in the past then,
-        // so it delays nothing past the walk at `now` that meets the key.
+LeaseEvictionIndex::Filing LeaseEvictionIndex::FilingOf(
+    const route::WriteGuard& guard) const {
+    const auto& metadata = guard.metadata();
+    const auto lease = metadata.EvictionDeadline();
+    if (metadata.IsGrouped()) return {BucketOf(lease), 0};
+
+    const auto age =
+        std::chrono::milliseconds(guard.owner_state().eviction_age_ms);
+    auto deadline = std::max(lease, Clock::time_point::min() + age) - age;
+    if (options_.defer_until_soft_pin_expiry) {
         if (const auto soft_pin = metadata.GetCommittedSoftPinTimeout()) {
             deadline = std::max(deadline, *soft_pin);
         }
     }
-    return BucketOf(deadline);
+    const Rank rank = BucketOf(deadline);
+    // At most UINT32_MAX ms separate the two buckets. A later soft pin
+    // already defers the key beyond the lease and needs no extra delay.
+    const auto delay = deadline < lease ? BucketOf(lease) - rank : 0;
+    // PutEnd grants a zero-length lease. File those keys directly even
+    // when the shard has not had its first scan yet.
+    return {rank, static_cast<uint32_t>(delay),
+            delay != 0 && lease > options_.now()};
 }
 
 Rank LeaseEvictionIndex::BucketOf(Clock::time_point deadline) {
