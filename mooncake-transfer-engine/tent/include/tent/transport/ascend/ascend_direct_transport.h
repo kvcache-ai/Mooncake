@@ -231,7 +231,7 @@ class AscendDirectTransport : public Transport {
     void startPools(const std::vector<std::vector<int>>& engine_cpus);
     void stopPools();
     Status publishLocalEngines();
-    size_t currentEngineIndex(size_t fallback = 0) const;
+    size_t currentEngineIndex() const;
     bool isLocalRoute(size_t engine_idx, const std::string& remote_hixl) const;
     bool isSameHostSegment(const SegmentDesc& desc,
                            const HixlNameResolver& resolver) const;

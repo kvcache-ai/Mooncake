@@ -692,17 +692,17 @@ Status AscendDirectTransport::publishLocalEngines() {
         });
 }
 
-size_t AscendDirectTransport::currentEngineIndex(size_t fallback) const {
+size_t AscendDirectTransport::currentEngineIndex() const {
     if (engines_.size() <= 1) {
         return 0;
     }
     int32_t device_id = 0;
     if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE) {
-        return fallback;
+        return 0;
     }
     auto idx = static_cast<size_t>(device_id);
     if (idx >= engines_.size()) {
-        return fallback;
+        return 0;
     }
     return idx;
 }
@@ -1264,8 +1264,11 @@ Status AscendDirectTransport::validateSubBatchStreamWait(SubBatchRef batch,
 
 Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
                                                    void* stream) {
-    const auto idx = currentEngineIndex(engines_.size());
-    if (idx >= engines_.size())
+    const auto* sub = dynamic_cast<const HixlSubBatch*>(batch);
+    if (!sub || sub->completion_groups.empty())
+        return validateSubBatchStreamWait(batch, stream);
+    const auto idx = sub->completion_groups.front().engine_idx;
+    if (idx >= local_copy_mutexes_.size())
         return Status::InvalidArgument("Invalid Ascend device" LOC_MARK);
     std::lock_guard<std::mutex> wait(local_copy_mutexes_[idx]);
     std::vector<aclrtEvent> events;
