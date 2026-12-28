@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -25,36 +26,40 @@ struct ObjectKeyRef {
     std::string_view key;
 };
 
-struct EncodedSegmentAlloc {
+struct SegmentAllocKey {
     std::string seg_id;
+    uint64_t offset = 0;
+
+    bool operator==(const SegmentAllocKey&) const = default;
+};
+
+// Synchronous SPI write views: string_view/span borrow from caller mutations
+// during the driver call; blobs own freshly encoded RecordEnvelope payloads.
+struct EncodedSegmentAlloc {
+    std::string_view seg_id;
     uint64_t offset = 0;
     std::string blob;
 };
 
-struct SegmentAllocKey {
-    std::string seg_id;
-    uint64_t offset = 0;
-};
-
 struct EncodedObjectPut {
-    std::string tenant_id;
-    std::string key;
+    std::string_view tenant_id;
+    std::string_view key;
     std::string object_blob;
     std::vector<EncodedSegmentAlloc> allocs;
 };
 
 struct EncodedObjectDelete {
-    std::string tenant_id;
-    std::string key;
+    std::string_view tenant_id;
+    std::string_view key;
     // Absent deletes the entire object; present replaces it (partial replica
     // eviction/demotion).
     std::optional<std::string> updated_object_blob;
-    std::vector<SegmentAllocKey> removed_allocs;
+    std::span<const SegmentAllocKey> removed_allocs;
 };
 
 struct EncodedCtrlOp {
     CtrlTable table = CtrlTable::kSegment;
-    std::string key;
+    std::string_view key;
     // Present = upsert, absent = delete.
     std::optional<std::string> blob;
 };
@@ -70,20 +75,21 @@ struct SchemaMeta {
     bool operator==(const SchemaMeta&) const = default;
 };
 
-struct PersistedBufferLocation {
+struct PersistedMemoryLocation {
     uint64_t size = 0;
     uint64_t address = 0;
     std::string protocol;
     std::string endpoint;
 
-    bool operator==(const PersistedBufferLocation&) const = default;
-};
-
-struct PersistedMemoryLocation : PersistedBufferLocation {
     bool operator==(const PersistedMemoryLocation&) const = default;
 };
 
-struct PersistedNofLocation : PersistedBufferLocation {
+struct PersistedNofLocation {
+    uint64_t size = 0;
+    uint64_t address = 0;
+    std::string protocol;
+    std::string endpoint;
+
     bool operator==(const PersistedNofLocation&) const = default;
 };
 
@@ -190,11 +196,16 @@ struct PersistedSegment {
     bool operator==(const PersistedSegment&) const = default;
 };
 
+struct SegmentAllocMutation {
+    std::string seg_id;
+    PersistedSegmentAlloc alloc;
+};
+
 struct ObjectPutMutation {
     std::string tenant_id;
     std::string key;
     PersistedObject object;
-    std::vector<std::pair<std::string, PersistedSegmentAlloc>> allocs;
+    std::vector<SegmentAllocMutation> allocs;
 };
 
 struct ObjectDeleteMutation {

@@ -14,38 +14,39 @@ TEST(RecordEnvelopeTest, DefaultAndChecksumRoundTrip) {
 
     // Default encoding omits CRC32C and decodes as a zero-copy slice.
     const std::string plain =
-        RecordEnvelopeCodec::Encode(RecordType::kObject, payload);
+        EncodeRecordEnvelope(RecordType::kObject, payload);
     EXPECT_EQ(plain.size(), kEnvelopeHeaderSize + payload.size());
-    auto plain_dec = RecordEnvelopeCodec::Decode(plain, RecordType::kObject);
+    auto plain_dec = DecodeRecordEnvelope(plain, RecordType::kObject);
     ASSERT_TRUE(plain_dec.has_value());
     EXPECT_FALSE(plain_dec->has_checksum());
     EXPECT_EQ(plain_dec->payload, payload);
     EXPECT_EQ(plain_dec->payload.data(), plain.data() + kEnvelopeHeaderSize);
 
-    // Optional CRC32C detects corruption across header, payload, and trailer.
-    const std::string checked = RecordEnvelopeCodec::Encode(
+    // Optional CRC32C detects corruption across header bytes 1..3, payload,
+    // and trailer.
+    const std::string checked = EncodeRecordEnvelope(
         RecordType::kSegmentAlloc, payload, {.enable_checksum = true});
     EXPECT_EQ(checked.size(),
               kEnvelopeHeaderSize + payload.size() + kEnvelopeChecksumSize);
-    auto checked_dec =
-        RecordEnvelopeCodec::Decode(checked, RecordType::kSegmentAlloc);
+    auto checked_dec = DecodeRecordEnvelope(checked, RecordType::kSegmentAlloc);
     ASSERT_TRUE(checked_dec.has_value());
     EXPECT_TRUE(checked_dec->has_checksum());
     EXPECT_EQ(checked_dec->payload, payload);
 
-    for (size_t idx : {size_t{1}, kEnvelopeHeaderSize, checked.size() - 1}) {
+    for (size_t idx : {size_t{1}, size_t{2}, size_t{3}, kEnvelopeHeaderSize,
+                       checked.size() - 1}) {
         std::string corrupted = checked;
         corrupted[idx] ^= 0x01;
-        auto res = RecordEnvelopeCodec::Decode(corrupted);
+        auto res = DecodeRecordEnvelope(corrupted);
         ASSERT_FALSE(res.has_value());
         EXPECT_EQ(res.error(), ErrorCode::CHECKSUM_MISMATCH);
     }
 
     // Empty payloads work with both checksum settings.
     for (bool crc : {false, true}) {
-        const std::string empty = RecordEnvelopeCodec::Encode(
+        const std::string empty = EncodeRecordEnvelope(
             RecordType::kSchema, "", {.enable_checksum = crc});
-        auto dec = RecordEnvelopeCodec::Decode(empty, RecordType::kSchema);
+        auto dec = DecodeRecordEnvelope(empty, RecordType::kSchema);
         ASSERT_TRUE(dec.has_value());
         EXPECT_TRUE(dec->payload.empty());
         EXPECT_EQ(dec->has_checksum(), crc);
@@ -53,11 +54,9 @@ TEST(RecordEnvelopeTest, DefaultAndChecksumRoundTrip) {
 }
 
 TEST(RecordEnvelopeTest, RejectsInvalidHeaderFlagsAndTypeMismatch) {
-    EXPECT_EQ(RecordEnvelopeCodec::Decode("M\x11").error(),
-              ErrorCode::CORRUPTED_DATA);
+    EXPECT_EQ(DecodeRecordEnvelope("M\x11").error(), ErrorCode::CORRUPTED_DATA);
 
-    std::string raw = RecordEnvelopeCodec::Encode(RecordType::kObject, "abc");
-
+    std::string raw = EncodeRecordEnvelope(RecordType::kObject, "abc");
     auto mutate = [&](size_t idx, uint8_t value) {
         std::string copy = raw;
         copy[idx] = static_cast<char>(value);
@@ -65,17 +64,17 @@ TEST(RecordEnvelopeTest, RejectsInvalidHeaderFlagsAndTypeMismatch) {
     };
 
     // Bad magic, unknown type, expected type mismatch.
-    EXPECT_EQ(RecordEnvelopeCodec::Decode(mutate(0, 'X')).error(),
+    EXPECT_EQ(DecodeRecordEnvelope(mutate(0, 'X')).error(),
               ErrorCode::CORRUPTED_DATA);
-    EXPECT_EQ(RecordEnvelopeCodec::Decode(mutate(2, 0x7F)).error(),
+    EXPECT_EQ(DecodeRecordEnvelope(mutate(2, 0x7F)).error(),
               ErrorCode::CORRUPTED_DATA);
-    EXPECT_EQ(RecordEnvelopeCodec::Decode(raw, RecordType::kSegment).error(),
+    EXPECT_EQ(DecodeRecordEnvelope(raw, RecordType::kSegment).error(),
               ErrorCode::CORRUPTED_DATA);
 
     // Major compat mismatch fails fast; newer minor writer stays readable.
-    EXPECT_EQ(RecordEnvelopeCodec::Decode(mutate(1, 0x21)).error(),
+    EXPECT_EQ(DecodeRecordEnvelope(mutate(1, 0x21)).error(),
               ErrorCode::SCHEMA_INCOMPATIBLE);
-    auto newer_minor = RecordEnvelopeCodec::Decode(mutate(1, 0x12));
+    auto newer_minor = DecodeRecordEnvelope(mutate(1, 0x12));
     ASSERT_TRUE(newer_minor.has_value());
     EXPECT_EQ(newer_minor->payload, "abc");
 
@@ -83,13 +82,12 @@ TEST(RecordEnvelopeTest, RejectsInvalidHeaderFlagsAndTypeMismatch) {
     for (uint8_t bad_flag :
          {uint8_t{0x01}, uint8_t{0x04}, kEnvelopeFlagHasExtension,
           uint8_t{0x40}, uint8_t{0x80}}) {
-        EXPECT_EQ(RecordEnvelopeCodec::Decode(mutate(3, bad_flag)).error(),
+        EXPECT_EQ(DecodeRecordEnvelope(mutate(3, bad_flag)).error(),
                   ErrorCode::SCHEMA_INCOMPATIBLE);
     }
 
     // Checksum flag set without 4-byte trailer fails as corrupted.
-    EXPECT_EQ(RecordEnvelopeCodec::Decode(mutate(3, kEnvelopeFlagHasChecksum))
-                  .error(),
+    EXPECT_EQ(DecodeRecordEnvelope(mutate(3, kEnvelopeFlagHasChecksum)).error(),
               ErrorCode::CORRUPTED_DATA);
 }
 

@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -68,18 +69,36 @@ struct DecodedEnvelope {
     }
 };
 
-class RecordEnvelopeCodec {
-   public:
-    static std::string Encode(RecordType type, std::string_view payload,
-                              EnvelopeEncodeOptions options = {});
+namespace detail {
 
-    static void EncodeTo(RecordType type, std::string_view payload,
-                         std::string& out, EnvelopeEncodeOptions options = {});
+void WriteEnvelopeHeader(char* dst, RecordType type,
+                         EnvelopeEncodeOptions options) noexcept;
+void FinalizeEnvelopeChecksum(std::string& frame) noexcept;
 
-    static tl::expected<DecodedEnvelope, ErrorCode> Decode(
-        std::string_view raw,
-        std::optional<RecordType> expected_type = std::nullopt);
-};
+}  // namespace detail
+
+template <typename Writer>
+tl::expected<std::string, ErrorCode> EncodeRecordEnvelopeWith(
+    RecordType type, size_t payload_size, Writer&& writer,
+    EnvelopeEncodeOptions options = {}) {
+    const size_t trailer = options.enable_checksum ? kEnvelopeChecksumSize : 0;
+    std::string out(kEnvelopeHeaderSize + payload_size + trailer, '\0');
+    detail::WriteEnvelopeHeader(out.data(), type, options);
+    if (!std::forward<Writer>(writer)(out.data() + kEnvelopeHeaderSize)) {
+        return tl::make_unexpected(ErrorCode::SERIALIZE_FAIL);
+    }
+    if (options.enable_checksum) {
+        detail::FinalizeEnvelopeChecksum(out);
+    }
+    return out;
+}
+
+std::string EncodeRecordEnvelope(RecordType type, std::string_view payload,
+                                 EnvelopeEncodeOptions options = {});
+
+tl::expected<DecodedEnvelope, ErrorCode> DecodeRecordEnvelope(
+    std::string_view raw,
+    std::optional<RecordType> expected_type = std::nullopt);
 
 }  // namespace persistence
 }  // namespace ha

@@ -81,9 +81,11 @@ class InMemoryPersistenceDriver final : public PersistenceKvDriver {
         }
         for (const auto& put : puts) {
             for (const auto& alloc : put.allocs) {
-                seg_allocs_[alloc.seg_id][alloc.offset] = alloc.blob;
+                seg_allocs_[std::string(alloc.seg_id)][alloc.offset] =
+                    alloc.blob;
             }
-            objects_[ObjectMapKey{put.tenant_id, put.key}] = put.object_blob;
+            objects_[ObjectMapKey{std::string(put.tenant_id),
+                                  std::string(put.key)}] = put.object_blob;
         }
         return ErrorCode::OK;
     }
@@ -96,7 +98,8 @@ class InMemoryPersistenceDriver final : public PersistenceKvDriver {
             return err;
         }
         for (const auto& del : dels) {
-            ObjectMapKey map_key{del.tenant_id, del.key};
+            ObjectMapKey map_key{std::string(del.tenant_id),
+                                 std::string(del.key)};
             if (del.updated_object_blob.has_value()) {
                 objects_[std::move(map_key)] = *del.updated_object_blob;
             } else {
@@ -171,16 +174,23 @@ class InMemoryPersistenceDriver final : public PersistenceKvDriver {
         }
         for (const auto& op : ops) {
             if (op.blob.has_value()) {
-                ctrl_tables_[op.table][op.key] = *op.blob;
+                ctrl_tables_[op.table][std::string(op.key)] = *op.blob;
             } else if (auto it = ctrl_tables_.find(op.table);
                        it != ctrl_tables_.end()) {
-                it->second.erase(op.key);
+                if (auto k = it->second.find(op.key); k != it->second.end()) {
+                    it->second.erase(k);
+                }
             }
         }
         return ErrorCode::OK;
     }
 
-    // Raw blob accessors for corruption / rollback wire-format tests.
+    // Test-only accessors for fencing / corruption / rollback checks.
+    uint64_t FencedEpochForTest() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return fenced_epoch_;
+    }
+
     std::optional<std::string> GetRawObjectBlob(std::string_view tenant_id,
                                                 std::string_view key) const {
         std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -223,7 +233,8 @@ class InMemoryPersistenceDriver final : public PersistenceKvDriver {
     std::map<ObjectMapKey, std::string> objects_;
     std::map<std::string, std::map<uint64_t, std::string>, std::less<>>
         seg_allocs_;
-    std::map<CtrlTable, std::map<std::string, std::string>> ctrl_tables_;
+    std::map<CtrlTable, std::map<std::string, std::string, std::less<>>>
+        ctrl_tables_;
 };
 
 }  // namespace persistence

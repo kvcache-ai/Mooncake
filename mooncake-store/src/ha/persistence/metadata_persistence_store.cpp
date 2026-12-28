@@ -18,6 +18,16 @@ uint64_t NowEpochMs() {
             .count());
 }
 
+tl::expected<std::string, ErrorCode> EncodeObjectWithEpoch(
+    const MetadataCodec& codec, const PersistedObject& obj, uint64_t epoch) {
+    if (obj.write_epoch != 0) {
+        return codec.EncodeObject(obj);
+    }
+    PersistedObject stamped = obj;
+    stamped.write_epoch = epoch;
+    return codec.EncodeObject(stamped);
+}
+
 }  // namespace
 
 MetadataPersistenceStore::MetadataPersistenceStore(
@@ -48,33 +58,16 @@ ErrorCode MetadataPersistenceStore::OpenAndFence(uint64_t epoch) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
     }
 
-    const ErrorCode fence_err = driver_->FenceEpoch(epoch);
-    if (fence_err != ErrorCode::OK) {
-        return fence_err;
-    }
-
+    // Check existing schema before fencing so an incompatible older binary
+    // fails fast without fencing out an active newer leader.
     auto existing = driver_->GetSchemaMeta();
     if (!existing) {
         return existing.error();
     }
 
     SchemaMeta resolved;
-    if (!existing->has_value()) {
-        resolved.schema_version = options_.supported_schema_version;
-        resolved.min_reader_version = 1;
-        resolved.write_format_version = options_.supported_schema_version;
-        resolved.updated_epoch = epoch;
-        resolved.updated_at_ms = NowEpochMs();
-
-        auto encoded = codec_->EncodeSchemaMeta(resolved);
-        if (!encoded) {
-            return encoded.error();
-        }
-        const ErrorCode put_err = driver_->PutSchemaMeta(epoch, *encoded);
-        if (put_err != ErrorCode::OK) {
-            return put_err;
-        }
-    } else {
+    const bool has_existing = existing->has_value();
+    if (has_existing) {
         auto decoded = codec_->DecodeSchemaMeta(**existing);
         if (!decoded) {
             LOG(ERROR) << "Failed to decode persisted SchemaMetaRecord: "
@@ -92,6 +85,28 @@ ErrorCode MetadataPersistenceStore::OpenAndFence(uint64_t epoch) {
             return ErrorCode::SCHEMA_INCOMPATIBLE;
         }
         resolved = std::move(*decoded);
+    }
+
+    if (const ErrorCode fence_err = driver_->FenceEpoch(epoch);
+        fence_err != ErrorCode::OK) {
+        return fence_err;
+    }
+
+    if (!has_existing) {
+        resolved.schema_version = options_.supported_schema_version;
+        resolved.min_reader_version = 1;
+        resolved.write_format_version = options_.supported_schema_version;
+        resolved.updated_epoch = epoch;
+        resolved.updated_at_ms = NowEpochMs();
+
+        auto encoded = codec_->EncodeSchemaMeta(resolved);
+        if (!encoded) {
+            return encoded.error();
+        }
+        if (const ErrorCode put_err = driver_->PutSchemaMeta(epoch, *encoded);
+            put_err != ErrorCode::OK) {
+            return put_err;
+        }
     }
 
     {
@@ -134,70 +149,66 @@ MetadataPersistenceStore::BatchGetObjects(std::span<const ObjectKeyRef> keys) {
 
 ErrorCode MetadataPersistenceStore::BatchPutObjects(
     std::span<const ObjectPutMutation> puts) {
-    if (puts.empty()) {
-        return ErrorCode::OK;
-    }
     const uint64_t epoch = ActiveEpoch();
     if (epoch == 0) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (puts.empty()) {
+        return ErrorCode::OK;
     }
 
     std::vector<EncodedObjectPut> encoded_puts;
     encoded_puts.reserve(puts.size());
     for (const auto& put : puts) {
-        PersistedObject obj = put.object;
-        if (obj.write_epoch == 0) {
-            obj.write_epoch = epoch;
-        }
-        auto obj_blob = codec_->EncodeObject(obj);
+        auto obj_blob = EncodeObjectWithEpoch(*codec_, put.object, epoch);
         if (!obj_blob) {
             return obj_blob.error();
         }
-        EncodedObjectPut encoded;
-        encoded.tenant_id = put.tenant_id;
-        encoded.key = put.key;
-        encoded.object_blob = std::move(*obj_blob);
+        EncodedObjectPut encoded{
+            .tenant_id = put.tenant_id,
+            .key = put.key,
+            .object_blob = std::move(*obj_blob),
+            .allocs = {},
+        };
         encoded.allocs.reserve(put.allocs.size());
-        for (const auto& [seg_id, alloc] : put.allocs) {
-            auto alloc_blob = codec_->EncodeSegmentAlloc(alloc);
+        for (const auto& entry : put.allocs) {
+            auto alloc_blob = codec_->EncodeSegmentAlloc(entry.alloc);
             if (!alloc_blob) {
                 return alloc_blob.error();
             }
             encoded.allocs.push_back(EncodedSegmentAlloc{
-                .seg_id = seg_id,
-                .offset = alloc.offset,
+                .seg_id = entry.seg_id,
+                .offset = entry.alloc.offset,
                 .blob = std::move(*alloc_blob),
             });
         }
         encoded_puts.push_back(std::move(encoded));
     }
-
     return driver_->BatchPutObjects(epoch, encoded_puts);
 }
 
 ErrorCode MetadataPersistenceStore::BatchDeleteObjects(
     std::span<const ObjectDeleteMutation> dels) {
-    if (dels.empty()) {
-        return ErrorCode::OK;
-    }
     const uint64_t epoch = ActiveEpoch();
     if (epoch == 0) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (dels.empty()) {
+        return ErrorCode::OK;
     }
 
     std::vector<EncodedObjectDelete> encoded_dels;
     encoded_dels.reserve(dels.size());
     for (const auto& del : dels) {
-        EncodedObjectDelete encoded;
-        encoded.tenant_id = del.tenant_id;
-        encoded.key = del.key;
-        encoded.removed_allocs = del.removed_allocs;
+        EncodedObjectDelete encoded{
+            .tenant_id = del.tenant_id,
+            .key = del.key,
+            .updated_object_blob = std::nullopt,
+            .removed_allocs = del.removed_allocs,
+        };
         if (del.updated_object.has_value()) {
-            PersistedObject updated = *del.updated_object;
-            if (updated.write_epoch == 0) {
-                updated.write_epoch = epoch;
-            }
-            auto blob = codec_->EncodeObject(updated);
+            auto blob =
+                EncodeObjectWithEpoch(*codec_, *del.updated_object, epoch);
             if (!blob) {
                 return blob.error();
             }
@@ -205,7 +216,6 @@ ErrorCode MetadataPersistenceStore::BatchDeleteObjects(
         }
         encoded_dels.push_back(std::move(encoded));
     }
-
     return driver_->BatchDeleteObjects(epoch, encoded_dels);
 }
 
@@ -225,10 +235,7 @@ ErrorCode MetadataPersistenceStore::ScanSegmentAllocations(
             }
             return cb(std::move(*decoded));
         });
-    if (decode_error != ErrorCode::OK) {
-        return decode_error;
-    }
-    return scan_err;
+    return decode_error != ErrorCode::OK ? decode_error : scan_err;
 }
 
 ErrorCode MetadataPersistenceStore::DeleteSegmentAllocations(
@@ -260,12 +267,12 @@ MetadataPersistenceStore::LoadAllSegments() {
 
 ErrorCode MetadataPersistenceStore::UpsertSegments(
     std::span<const std::pair<std::string, PersistedSegment>> segments) {
-    if (segments.empty()) {
-        return ErrorCode::OK;
-    }
     const uint64_t epoch = ActiveEpoch();
     if (epoch == 0) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (segments.empty()) {
+        return ErrorCode::OK;
     }
 
     std::vector<EncodedCtrlOp> ops;
@@ -286,12 +293,12 @@ ErrorCode MetadataPersistenceStore::UpsertSegments(
 
 ErrorCode MetadataPersistenceStore::DeleteSegments(
     std::span<const std::string_view> segment_keys) {
-    if (segment_keys.empty()) {
-        return ErrorCode::OK;
-    }
     const uint64_t epoch = ActiveEpoch();
     if (epoch == 0) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (segment_keys.empty()) {
+        return ErrorCode::OK;
     }
 
     std::vector<EncodedCtrlOp> ops;
@@ -299,7 +306,7 @@ ErrorCode MetadataPersistenceStore::DeleteSegments(
     for (std::string_view key : segment_keys) {
         ops.push_back(EncodedCtrlOp{
             .table = CtrlTable::kSegment,
-            .key = std::string(key),
+            .key = key,
             .blob = std::nullopt,
         });
     }

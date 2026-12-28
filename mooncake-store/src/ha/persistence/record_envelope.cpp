@@ -21,13 +21,6 @@ bool IsKnownRecordType(uint8_t raw_type) noexcept {
     return false;
 }
 
-void AppendLe32(std::string& out, uint32_t value) {
-    out.push_back(static_cast<char>(value & 0xFFu));
-    out.push_back(static_cast<char>((value >> 8) & 0xFFu));
-    out.push_back(static_cast<char>((value >> 16) & 0xFFu));
-    out.push_back(static_cast<char>((value >> 24) & 0xFFu));
-}
-
 uint32_t ReadLe32(const char* ptr) noexcept {
     const auto* b = reinterpret_cast<const uint8_t*>(ptr);
     return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
@@ -37,40 +30,47 @@ uint32_t ReadLe32(const char* ptr) noexcept {
 
 }  // namespace
 
-std::string RecordEnvelopeCodec::Encode(RecordType type,
-                                        std::string_view payload,
-                                        EnvelopeEncodeOptions options) {
-    std::string out;
-    EncodeTo(type, payload, out, options);
-    return out;
-}
+namespace detail {
 
-void RecordEnvelopeCodec::EncodeTo(RecordType type, std::string_view payload,
-                                   std::string& out,
-                                   EnvelopeEncodeOptions options) {
-    const size_t total_size =
-        kEnvelopeHeaderSize + payload.size() +
-        (options.enable_checksum ? kEnvelopeChecksumSize : 0);
-    out.clear();
-    out.reserve(total_size);
-
+void WriteEnvelopeHeader(char* dst, RecordType type,
+                         EnvelopeEncodeOptions options) noexcept {
     const uint8_t flags = static_cast<uint8_t>(
         kEnvelopeCodecProtobuf3 | kEnvelopeCompressNone |
         (options.enable_checksum ? kEnvelopeFlagHasChecksum : 0));
-
-    out.push_back(static_cast<char>(kEnvelopeMagic));
-    out.push_back(static_cast<char>(kEnvelopeVersionV1));
-    out.push_back(static_cast<char>(static_cast<uint8_t>(type)));
-    out.push_back(static_cast<char>(flags));
-    out.append(payload.data(), payload.size());
-
-    if (options.enable_checksum) {
-        const uint32_t crc = Crc32cValue(out.data(), out.size());
-        AppendLe32(out, crc);
-    }
+    dst[0] = static_cast<char>(kEnvelopeMagic);
+    dst[1] = static_cast<char>(kEnvelopeVersionV1);
+    dst[2] = static_cast<char>(static_cast<uint8_t>(type));
+    dst[3] = static_cast<char>(flags);
 }
 
-tl::expected<DecodedEnvelope, ErrorCode> RecordEnvelopeCodec::Decode(
+void FinalizeEnvelopeChecksum(std::string& frame) noexcept {
+    const size_t payload_end = frame.size() - kEnvelopeChecksumSize;
+    const uint32_t crc = Crc32cValue(frame.data(), payload_end);
+    char* dst = frame.data() + payload_end;
+    dst[0] = static_cast<char>(crc & 0xFFu);
+    dst[1] = static_cast<char>((crc >> 8) & 0xFFu);
+    dst[2] = static_cast<char>((crc >> 16) & 0xFFu);
+    dst[3] = static_cast<char>((crc >> 24) & 0xFFu);
+}
+
+}  // namespace detail
+
+std::string EncodeRecordEnvelope(RecordType type, std::string_view payload,
+                                 EnvelopeEncodeOptions options) {
+    const size_t trailer = options.enable_checksum ? kEnvelopeChecksumSize : 0;
+    std::string out(kEnvelopeHeaderSize + payload.size() + trailer, '\0');
+    detail::WriteEnvelopeHeader(out.data(), type, options);
+    if (!payload.empty()) {
+        std::memcpy(out.data() + kEnvelopeHeaderSize, payload.data(),
+                    payload.size());
+    }
+    if (options.enable_checksum) {
+        detail::FinalizeEnvelopeChecksum(out);
+    }
+    return out;
+}
+
+tl::expected<DecodedEnvelope, ErrorCode> DecodeRecordEnvelope(
     std::string_view raw, std::optional<RecordType> expected_type) {
     if (raw.size() < kEnvelopeHeaderSize) {
         return tl::make_unexpected(ErrorCode::CORRUPTED_DATA);
@@ -84,10 +84,20 @@ tl::expected<DecodedEnvelope, ErrorCode> RecordEnvelopeCodec::Decode(
     if (magic != kEnvelopeMagic) {
         return tl::make_unexpected(ErrorCode::CORRUPTED_DATA);
     }
-
-    const uint8_t compat_version = static_cast<uint8_t>(version >> 4);
-    if (compat_version != kEnvelopeCompatVersion) {
+    if (static_cast<uint8_t>(version >> 4) != kEnvelopeCompatVersion) {
         return tl::make_unexpected(ErrorCode::SCHEMA_INCOMPATIBLE);
+    }
+
+    size_t payload_end = raw.size();
+    if ((flags & kEnvelopeFlagHasChecksum) != 0) {
+        if (raw.size() < kEnvelopeHeaderSize + kEnvelopeChecksumSize) {
+            return tl::make_unexpected(ErrorCode::CORRUPTED_DATA);
+        }
+        payload_end = raw.size() - kEnvelopeChecksumSize;
+        if (Crc32cValue(raw.data(), payload_end) !=
+            ReadLe32(raw.data() + payload_end)) {
+            return tl::make_unexpected(ErrorCode::CHECKSUM_MISMATCH);
+        }
     }
 
     if (!IsKnownRecordType(raw_type)) {
@@ -97,7 +107,6 @@ tl::expected<DecodedEnvelope, ErrorCode> RecordEnvelopeCodec::Decode(
     if (expected_type.has_value() && type != *expected_type) {
         return tl::make_unexpected(ErrorCode::CORRUPTED_DATA);
     }
-
     if ((flags & kEnvelopeCodecMask) != kEnvelopeCodecProtobuf3 ||
         (flags & kEnvelopeCompressMask) != kEnvelopeCompressNone ||
         (flags & kEnvelopeFlagHasExtension) != 0 ||
@@ -105,27 +114,13 @@ tl::expected<DecodedEnvelope, ErrorCode> RecordEnvelopeCodec::Decode(
         return tl::make_unexpected(ErrorCode::SCHEMA_INCOMPATIBLE);
     }
 
-    const bool has_checksum = (flags & kEnvelopeFlagHasChecksum) != 0;
-    size_t payload_end = raw.size();
-    if (has_checksum) {
-        if (raw.size() < kEnvelopeHeaderSize + kEnvelopeChecksumSize) {
-            return tl::make_unexpected(ErrorCode::CORRUPTED_DATA);
-        }
-        payload_end = raw.size() - kEnvelopeChecksumSize;
-        const uint32_t expected_crc = ReadLe32(raw.data() + payload_end);
-        const uint32_t actual_crc = Crc32cValue(raw.data(), payload_end);
-        if (actual_crc != expected_crc) {
-            return tl::make_unexpected(ErrorCode::CHECKSUM_MISMATCH);
-        }
-    }
-
-    DecodedEnvelope decoded;
-    decoded.type = type;
-    decoded.version = version;
-    decoded.flags = flags;
-    decoded.payload =
-        raw.substr(kEnvelopeHeaderSize, payload_end - kEnvelopeHeaderSize);
-    return decoded;
+    return DecodedEnvelope{
+        .type = type,
+        .version = version,
+        .flags = flags,
+        .payload =
+            raw.substr(kEnvelopeHeaderSize, payload_end - kEnvelopeHeaderSize),
+    };
 }
 
 }  // namespace persistence

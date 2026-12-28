@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -51,30 +52,30 @@ PersistedObject MakeRichObject() {
     obj.meta.residency_affinity_id = "rack-a";
     obj.meta.extensions["custom_ext"] = std::string("\x01\x02\x03", 3);
 
-    PersistedMemoryLocation mem_loc;
-    mem_loc.size = 65536;
-    mem_loc.address = 0x7F00100000ULL;
-    mem_loc.protocol = "rdma";
-    mem_loc.endpoint = "10.0.0.1:12345";
     obj.replicas.push_back(PersistedReplica{
         .id = 1,
         .status = ReplicaStatus::COMPLETE,
-        .location = mem_loc,
+        .location =
+            PersistedMemoryLocation{
+                .size = 65536,
+                .address = 0x7F00100000ULL,
+                .protocol = "rdma",
+                .endpoint = "10.0.0.1:12345",
+            },
         .unknown_fields = {},
     });
-
-    PersistedNofLocation nof_loc;
-    nof_loc.size = 65536;
-    nof_loc.address = 0x400000ULL;
-    nof_loc.protocol = "nvmeof";
-    nof_loc.endpoint = "10.0.0.2:4420";
     obj.replicas.push_back(PersistedReplica{
         .id = 2,
         .status = ReplicaStatus::COMPLETE,
-        .location = nof_loc,
+        .location =
+            PersistedNofLocation{
+                .size = 65536,
+                .address = 0x400000ULL,
+                .protocol = "nvmeof",
+                .endpoint = "10.0.0.2:4420",
+            },
         .unknown_fields = {},
     });
-
     obj.replicas.push_back(PersistedReplica{
         .id = 3,
         .status = ReplicaStatus::COMPLETE,
@@ -145,7 +146,7 @@ TEST(MetadataPersistenceStoreTest, AllEntitiesRoundTripAndDelete) {
             .tenant_id = "tenant-a",
             .key = "kv/block/1",
             .object = rich,
-            .allocs = {{"seg-0", alloc}},
+            .allocs = {SegmentAllocMutation{.seg_id = "seg-0", .alloc = alloc}},
         },
     };
     ASSERT_EQ(store.BatchPutObjects(puts), ErrorCode::OK);
@@ -153,7 +154,7 @@ TEST(MetadataPersistenceStoreTest, AllEntitiesRoundTripAndDelete) {
     // Default envelope omits checksum.
     auto raw_blob = driver->GetRawObjectBlob("tenant-a", "kv/block/1");
     ASSERT_TRUE(raw_blob.has_value());
-    auto env = RecordEnvelopeCodec::Decode(*raw_blob, RecordType::kObject);
+    auto env = DecodeRecordEnvelope(*raw_blob, RecordType::kObject);
     ASSERT_TRUE(env.has_value());
     EXPECT_FALSE(env->has_checksum());
 
@@ -230,19 +231,20 @@ TEST(MetadataPersistenceStoreTest,
                                    codec);
     ASSERT_EQ(store.OpenAndFence(1), ErrorCode::OK);
 
-    // Simulate a v2 writer by appending unknown Protobuf fields to v1 payload.
+    // Simulate a v2 writer with unknown Protobuf fields and a future enum.
     PersistedObject base = MakeRichObject();
+    base.meta.data_type = static_cast<ObjectDataType>(42);
+    base.meta.kv_cache_kind = static_cast<KVCacheKind>(42);
     auto v1_encoded = codec->EncodeObject(base);
     ASSERT_TRUE(v1_encoded.has_value());
-    auto env = RecordEnvelopeCodec::Decode(*v1_encoded, RecordType::kObject);
+    auto env = DecodeRecordEnvelope(*v1_encoded, RecordType::kObject);
     ASSERT_TRUE(env.has_value());
 
     std::string v2_payload(env->payload.data(), env->payload.size());
     AppendUnknownStringField(v2_payload, 99, "v2-rollback-safe-token");
     AppendUnknownVarintField(v2_payload, 98, 424242ULL);
     driver->PutRawObjectBlobForTest(
-        "t1", "k-v2",
-        RecordEnvelopeCodec::Encode(RecordType::kObject, v2_payload));
+        "t1", "k-v2", EncodeRecordEnvelope(RecordType::kObject, v2_payload));
 
     std::vector<ObjectKeyRef> keys = {{"t1", "k-v2"}};
     auto fetched = store.BatchGetObjects(keys);
@@ -250,7 +252,7 @@ TEST(MetadataPersistenceStoreTest,
     PersistedObject modified = *(*fetched)[0];
     EXPECT_FALSE(modified.unknown_fields.empty());
 
-    // Partial replica update rewrites object while preserving unknown fields.
+    // Partial replica update preserves unknown fields and open enum values.
     modified.size = 32768;
     modified.replicas.pop_back();
     std::vector<ObjectDeleteMutation> partial = {
@@ -266,7 +268,7 @@ TEST(MetadataPersistenceStoreTest,
     auto rewritten_raw = driver->GetRawObjectBlob("t1", "k-v2");
     ASSERT_TRUE(rewritten_raw.has_value());
     auto rewritten_env =
-        RecordEnvelopeCodec::Decode(*rewritten_raw, RecordType::kObject);
+        DecodeRecordEnvelope(*rewritten_raw, RecordType::kObject);
     ASSERT_TRUE(rewritten_env.has_value());
     EXPECT_NE(rewritten_env->payload.find("v2-rollback-safe-token"),
               std::string_view::npos);
@@ -276,11 +278,13 @@ TEST(MetadataPersistenceStoreTest,
     EXPECT_EQ(roundtrip->size, 32768u);
     EXPECT_EQ(roundtrip->replicas.size(), base.replicas.size() - 1);
     EXPECT_EQ(roundtrip->unknown_fields, modified.unknown_fields);
+    EXPECT_EQ(static_cast<uint8_t>(roundtrip->meta.data_type), 42u);
+    EXPECT_EQ(static_cast<uint8_t>(roundtrip->meta.kv_cache_kind), 42u);
 }
 
 TEST(MetadataPersistenceStoreTest,
      SchemaIncompatibilityAndEpochFencingEnforcement) {
-    // 1. Persisted schema newer than binary fails fast on OpenAndFence.
+    // 1. Incompatible older binary fails fast BEFORE fencing the backend epoch.
     auto schema_driver = std::make_shared<InMemoryPersistenceDriver>();
     auto codec = CreateProtobufMetadataCodec();
     MetadataPersistenceStore v2_store(
@@ -304,7 +308,8 @@ TEST(MetadataPersistenceStoreTest,
         MetadataPersistenceStoreOptions{.supported_schema_version = 1});
     EXPECT_EQ(v1_store.OpenAndFence(2), ErrorCode::SCHEMA_INCOMPATIBLE);
     EXPECT_EQ(v1_store.ActiveEpoch(), 0u);
-    EXPECT_EQ(v2_store.OpenAndFence(3), ErrorCode::OK);
+    EXPECT_EQ(schema_driver->FencedEpochForTest(), 1u);
+    EXPECT_EQ(v2_store.OpenAndFence(2), ErrorCode::OK);
 
     // 2. Unfenced driver requires explicit allow_client_side_fencing_only.
     auto unfenced = std::make_shared<InMemoryPersistenceDriver>(
@@ -373,13 +378,16 @@ TEST(MetadataPersistenceStoreTest,
 }
 
 TEST(PersistenceDriverRegistryTest, RegistersCreatesAndRejectsDuplicates) {
+    static std::atomic<uint64_t> run_counter{0};
     auto& registry = PersistenceDriverRegistry::Instance();
     EXPECT_FALSE(registry.Register("", [](const DriverConfig&) {
         return std::make_unique<InMemoryPersistenceDriver>();
     }));
     EXPECT_FALSE(registry.Register("null_factory", nullptr));
 
-    const std::string name = "test_custom_kv_driver";
+    const std::string name =
+        "test_custom_kv_driver_" +
+        std::to_string(run_counter.fetch_add(1, std::memory_order_relaxed));
     ASSERT_TRUE(registry.Register(name, [](const DriverConfig&) {
         return std::make_unique<InMemoryPersistenceDriver>();
     }));
