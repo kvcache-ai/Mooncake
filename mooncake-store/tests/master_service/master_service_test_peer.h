@@ -514,8 +514,7 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_active_.store(false, std::memory_order_release);
-        service.job_dispatch_timer_.reset();
+        service.StopJobDispatch();
     }
 
     static void RunDrainRoundForTesting(MasterService& service) {
