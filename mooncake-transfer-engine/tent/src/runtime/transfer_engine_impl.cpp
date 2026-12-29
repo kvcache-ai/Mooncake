@@ -3586,11 +3586,27 @@ void TransferEngineImpl::startPreparedSubmit(
 // Clearing the segment's owners must not re-enable a cache invalidated by
 // an earlier segment.
 struct TransferEngineImpl::SubmitRoutes {
-    explicit SubmitRoutes(const TransportSelector* selector)
-        : cache(selector && selector->hasSizeConstraint()) {}
+    SubmitRoutes(const TransportSelector* selector, SegmentManager& segments)
+        : cache(selector && selector->hasSizeConstraint()), segments(segments) {
+        segments.dropStaleRemotes();
+        remote_drop_count = segments.remoteDropCount();
+    }
+
+    // Whether the boundaries and the cached routes still describe the remote
+    // descriptors this thread sees. A peer's update can replace those at any
+    // lookup, not only at one that finds no route.
+    bool reusable() {
+        if (!disabled && segments.remoteDropCount() != remote_drop_count) {
+            cache.clear();
+            disabled = true;
+        }
+        return !disabled;
+    }
 
     std::vector<RequestBoundaryInfo> boundaries;
     DirectRouteCache cache;
+    SegmentManager& segments;
+    uint64_t remote_drop_count{0};
     bool disabled{false};
 };
 
@@ -3777,7 +3793,7 @@ Status TransferEngineImpl::addPreparedOwner(
     owner.unreachable = unreachable.count(request.target_id) != 0;
     owner.staged_route = staged_route;
     // A staged hop routes with its staged request, not through the cache.
-    const auto* boundary = !staged_route && !routes.disabled &&
+    const auto* boundary = !staged_route && routes.reusable() &&
                                    public_idx < routes.boundaries.size()
                                ? &routes.boundaries[public_idx]
                                : nullptr;
@@ -3817,8 +3833,8 @@ Status TransferEngineImpl::addPreparedOwner(
         findStagingPolicy(request, owner.staging_params);
     }
     owner.staging = !owner.staging_params.empty() && staging_proxy_;
-    if (!owner.unreachable && !route_cache_hit && !routes.disabled &&
-        boundary != nullptr) {
+    if (!owner.unreachable && !route_cache_hit && boundary != nullptr &&
+        routes.reusable()) {
         routes.cache.store(request, *boundary, cached_local_mtype, owner.route,
                            owner.staging, owner.staging_params);
     }
@@ -3851,7 +3867,7 @@ Status TransferEngineImpl::prepareSubmit(
     startPreparedSubmit(prepared, require_post_submit_cancellation);
     const size_t start_task_id = batch->task_list.size();
     MergeResult merged;
-    SubmitRoutes routes(transport_selector_.get());
+    SubmitRoutes routes(transport_selector_.get(), metadata_->segmentManager());
     const bool pass_through =
         mergeForSubmit(request_list, unreachable, merged, routes);
     prepared.identity_requests = pass_through;
@@ -4186,7 +4202,7 @@ bool TransferEngineImpl::submitUnmergedSegment(
             last = &request;
             continue;
         }
-        if (routes.disabled) return false;
+        if (!routes.reusable()) return false;
         SelectionResult route;
         MemoryType local_mtype = MTYPE_UNKNOWN;
         if (routes.cache.tryGet(request, boundary, local_mtype, route)) {
@@ -4327,7 +4343,7 @@ Status TransferEngineImpl::submitInSegments(
         return submitMergeOrderedInSegments(batch, request_list, unreachable,
                                             owner_kind, segment, start_task_id);
     MergeResult merged;
-    SubmitRoutes routes(transport_selector_.get());
+    SubmitRoutes routes(transport_selector_.get(), metadata_->segmentManager());
     if (mergeForSubmit(request_list, unreachable, merged, routes)) {
         // Nothing merges: each request owns itself, in order, and a segment
         // is just the next submit_segment_size_ of them. The requests are
@@ -4418,7 +4434,7 @@ Status TransferEngineImpl::submitMergeOrderedInSegments(
     // a time.
     std::vector<RequestBoundaryInfo> window;
     size_t window_begin = 0;
-    SubmitRoutes routes(transport_selector_.get());
+    SubmitRoutes routes(transport_selector_.get(), metadata_->segmentManager());
     MergeResult merged;
     // The boundary of the open merged request's first input, and how many
     // inputs it has taken.

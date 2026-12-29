@@ -91,6 +91,14 @@ class SegmentManager {
     // Invalidates all threads' caches.
     Status invalidateAllCacheForRemote(const std::string &segment_name);
 
+    // Drops the calling thread's cached remote descriptors if they were
+    // invalidated or their TTL has passed. getRemoteCached() does so as well.
+    void dropStaleRemotes() { refreshThreadCache(tl_remote_cache_.get()); }
+
+    // How many times the calling thread has dropped cached remote descriptors.
+    // While it stays the same, getRemoteCached() returns the same descriptors.
+    uint64_t remoteDropCount() { return tl_remote_cache_.get().drop_count; }
+
     // Execute an operation with automatic cache invalidation and retry.
     //
     // This helper wraps segment cache lookups with automatic retry logic:
@@ -293,6 +301,7 @@ class SegmentManager {
     struct RemoteSegmentCache {
         uint64_t last_refresh = 0;
         uint64_t version = 0;
+        uint64_t drop_count = 0;
         std::unordered_map<SegmentID, CachedRemote> id_to_desc_map;
     };
 

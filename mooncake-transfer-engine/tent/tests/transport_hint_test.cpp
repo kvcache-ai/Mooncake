@@ -25,8 +25,11 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -147,6 +150,13 @@ class FakeTransport : public Transport {
     std::string fail_qp_pool_once;
     // Requests of this length report FAILED when polled. Zero disables it.
     size_t fail_length = 0;
+    // Runs once, at the next capability check of a route selection.
+    mutable std::function<void()> on_next_selection;
+
+    const Capabilities capabilities() const override {
+        if (auto hook = std::exchange(on_next_selection, nullptr)) hook();
+        return caps;
+    }
 
     Status install(std::string&, std::shared_ptr<ControlService>,
                    std::shared_ptr<Topology>,
@@ -947,6 +957,84 @@ TEST(TransportPolicy, DirectRouteCacheInvalidatesAfterMetadataRefresh) {
     EXPECT_TRUE(
         peer.unregisterLocalMemory(remote_buf_b.data(), remote_buf_b.size())
             .ok());
+}
+
+// The peer's update arrives while the first request is being routed, and the
+// second request's lookup picks it up without a failed selection. The third
+// request, with the same key as the first, must not reuse the first's route.
+TEST(TransportPolicy, DirectRouteCacheDropsRoutesWhenPeerUpdatesMidSubmit) {
+    for (size_t segment_size : {0, 2}) {
+        SCOPED_TRACE(segment_size);
+        TransferEngineImpl peer(makeMinimalP2PConfig());
+        ASSERT_TRUE(peer.available());
+        auto peer_fabric = std::make_shared<FakeTransport>(FABRIC);
+        peer.swapTransportForTest(FABRIC, peer_fabric);
+        peer.swapTransportForTest(TCP, std::make_shared<FakeTransport>(TCP));
+
+        auto cfg = makeMinimalP2PConfig();
+        cfg->set("merge_requests", true);
+        cfg->set("submit_segment_size", segment_size);
+        TransferEngineImpl client(cfg);
+        ASSERT_TRUE(client.available());
+        auto fabric = std::make_shared<FakeTransport>(FABRIC);
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        client.swapTransportForTest(FABRIC, fabric);
+        client.swapTransportForTest(TCP, tcp);
+
+        std::vector<uint8_t> remote_a(4096), remote_b(4096), local(4096);
+        auto publish = [&](std::vector<uint8_t>& buffer, bool with_fabric) {
+            peer.swapTransportForTest(FABRIC,
+                                      with_fabric ? peer_fabric : nullptr);
+            EXPECT_TRUE(
+                peer.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        };
+        auto withdraw = [&](std::vector<uint8_t>& buffer) {
+            EXPECT_TRUE(
+                peer.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+        };
+        publish(remote_a, true);
+        publish(remote_b, true);
+
+        SegmentID remote_id = 0, other_id = 0;
+        ASSERT_TRUE(client.openSegment(remote_id, peer.getSegmentName()).ok());
+        fabric->on_next_selection = [&] {
+            withdraw(remote_a);
+            publish(remote_a, false);
+            // Opening a segment invalidates the cached descriptors, as the
+            // peer's notification does, but at a known point.
+            EXPECT_TRUE(client.openSegment(other_id, "other").ok());
+        };
+
+        auto write = [&](size_t offset, std::vector<uint8_t>& remote) {
+            Request request;
+            request.opcode = Request::WRITE;
+            request.source = local.data() + offset;
+            request.target_id = remote_id;
+            request.target_offset =
+                reinterpret_cast<uint64_t>(remote.data()) + offset;
+            request.length = 64;
+            return request;
+        };
+        BatchID batch = client.allocateBatch(3);
+        ASSERT_TRUE(client
+                        .submitTransfer(
+                            batch, {write(0, remote_a), write(128, remote_b),
+                                    write(256, remote_a)})
+                        .ok());
+        auto total = [](const FakeTransport& transport) {
+            return std::accumulate(transport.submitted_request_counts.begin(),
+                                   transport.submitted_request_counts.end(),
+                                   size_t{0});
+        };
+        EXPECT_EQ(total(*fabric), 2u);
+        EXPECT_EQ(total(*tcp), 1u);
+
+        EXPECT_TRUE(client.freeBatch(batch).ok());
+        EXPECT_TRUE(client.closeSegment(remote_id).ok());
+        EXPECT_TRUE(client.closeSegment(other_id).ok());
+        withdraw(remote_a);
+        withdraw(remote_b);
+    }
 }
 
 // ---------------------------------------------------------------------------
