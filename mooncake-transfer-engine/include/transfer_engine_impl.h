@@ -144,6 +144,10 @@ class TransferEngineImpl {
                             bool remote_accessible = true,
                             bool update_metadata = true);
 
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata, bool pre_populated);
+
     int unregisterLocalMemory(void* addr, bool update_metadata = true);
 
     Status submitTransfer(BatchID batch_id,

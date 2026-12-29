@@ -570,6 +570,11 @@ class Client {
         const void* buffer, size_t size, const std::string& protocol = "tcp",
         const std::string& location = kWildcardLocation);
 
+    tl::expected<void, ErrorCode> MountSegment(const void* buffer, size_t size,
+                                               const std::string& protocol,
+                                               const std::string& location,
+                                               bool pre_populated);
+
     /**
      * @brief Unregisters a memory segment from master
      * @param buffer Memory buffer to unregister
@@ -586,6 +591,10 @@ class Client {
     tl::expected<UUID, ErrorCode> MountSegmentAndGetId(
         const void* buffer, size_t size, const std::string& protocol = "tcp",
         const std::string& location = kWildcardLocation);
+
+    tl::expected<UUID, ErrorCode> MountSegmentAndGetId(
+        const void* buffer, size_t size, const std::string& protocol,
+        const std::string& location, bool pre_populated);
 
     /**
      * @brief Unmounts a segment by its UUID.

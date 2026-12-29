@@ -371,5 +371,35 @@ TEST_F(RdmaRegisteredNicTest, HostSegmentsAndUnknownLocationUseValidKeys) {
     }
 }
 
+TEST(RdmaLocalMemoryRegPlanTest, PrePopulatedDmabufAndThresholdMatrix) {
+    constexpr size_t k4GiB = 4ULL * 1024 * 1024 * 1024;
+    constexpr size_t k64MiB = 64ULL * 1024 * 1024;
+    struct Case {
+        size_t len, ctx, reg_nics;
+        unsigned int hwc;
+        int cfg;
+        bool seq, dmabuf, pre_pop, want_pt, want_par;
+    };
+    const Case cases[] = {
+        {k4GiB, 2, 2, 4, -1, false, false, false, true, true},
+        {k4GiB, 2, 2, 4, -1, false, false, true, false, true},
+        {k4GiB, 2, 1, 4, -1, false, false, true, false, false},
+        {k4GiB, 2, 2, 4, -1, false, true, false, false, false},
+        {k4GiB, 2, 2, 4, -1, false, true, true, false, false},
+        {k64MiB, 2, 2, 4, -1, false, false, true, false, false},
+        {k4GiB - 1, 2, 2, 4, -1, false, false, true, false, false},
+        {k4GiB, 2, 2, 3, -1, false, false, false, false, false},
+        {k4GiB, 2, 2, 4, 0, false, false, false, true, false},
+        {k64MiB, 2, 1, 1, 1, false, false, true, false, true},
+        {k4GiB, 2, 2, 4, 1, true, false, true, false, false},
+    };
+    for (const auto &c : cases) {
+        auto p = RdmaTransport::planLocalMemoryRegistration(
+            c.len, c.ctx, c.reg_nics, c.hwc, c.cfg, c.seq, c.dmabuf, c.pre_pop);
+        EXPECT_EQ(p.do_pre_touch, c.want_pt);
+        EXPECT_EQ(p.use_parallel_reg, c.want_par);
+    }
+}
+
 }  // namespace
 }  // namespace mooncake
