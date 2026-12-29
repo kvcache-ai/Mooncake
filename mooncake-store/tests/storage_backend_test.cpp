@@ -4354,6 +4354,31 @@ TEST_F(StorageBackendTest, WatermarkProtectedPrefixRotatesBehindOrdinaryFiles) {
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/newest"));
 }
 
+TEST_F(StorageBackendTest, StoreObjectEvictionDeletesApprovedKeylessFiles) {
+    const auto test_dir = data_path + "/reactive_keyless_prefix";
+    std::filesystem::create_directories(test_dir);
+    StorageBackend backend(test_dir, "", true);
+    ASSERT_TRUE(backend.Init(2000));
+
+    const std::string data(1000, 'r');
+    ASSERT_TRUE(backend.StoreObject(test_dir + "/recovered", data));
+    ASSERT_TRUE(backend.StoreObject(test_dir + "/keyed", data, "keyed"));
+
+    const std::string incoming(2000, 'w');
+    auto res = backend.StoreObject(
+        test_dir + "/incoming", incoming, "incoming",
+        [](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            EXPECT_EQ(keys, (std::vector<std::string>{"keyed"}));
+            return {};
+        });
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::vector<std::string>{"keyed"}));
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/recovered"));
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/keyed"));
+    EXPECT_TRUE(std::filesystem::exists(test_dir + "/incoming"));
+}
+
 TEST_F(StorageBackendTest, StoreObjectEvictionSkipsProtectedHeadAcrossPasses) {
     const auto test_dir = data_path + "/reactive_protected_prefix";
     std::filesystem::create_directories(test_dir);

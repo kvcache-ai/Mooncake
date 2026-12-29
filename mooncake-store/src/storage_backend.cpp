@@ -1235,8 +1235,14 @@ StorageBackend::EnsureDiskSpace(
                     }
                 }
             }
-            for (auto it = anonymous.rbegin(); it != anonymous.rend(); ++it) {
-                RestoreFileToWriteQueueFront(*it);
+            if (protected_files.empty() && failed.empty()) {
+                approved.insert(approved.end(), anonymous.begin(),
+                                anonymous.end());
+            } else {
+                for (auto it = anonymous.rbegin(); it != anonymous.rend();
+                     ++it) {
+                    RestoreFileToWriteQueueFront(*it);
+                }
             }
             for (auto it = failed.rbegin(); it != failed.rend(); ++it) {
                 RestoreFileToWriteQueueFront(*it);
