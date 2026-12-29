@@ -9774,6 +9774,28 @@ TEST_F(StorageBackendTest, AlignedDirectWriteCopiesValuesAfterEfault) {
     ExpectLoadsBack(storage_backend, second);
 }
 
+// When bounce_direct_io is set (e.g. Ascend FabricMem / ubshmem), the very
+// first aligned direct bucket copies every value without waiting for an EFAULT.
+TEST_F(StorageBackendTest,
+       AlignedDirectWriteCopiesFirstBucketWhenBounceDirectIOEnabled) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.bounce_direct_io = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+
+    std::vector<AlignedTestObject> first;
+    first.push_back(MakeAlignedTestObject("ad_bounce_first", {{0, 65536}}, 7));
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(first), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    EXPECT_EQ(storage_backend.GetLastAlignedCopyBytesForTest(), 4096u + 65536u);
+    ExpectAlignedLayout(storage_backend, first, data_path);
+    ExpectLoadsBack(storage_backend, first);
+}
+
 // A bucket whose copy also fails is reported, not retried again.
 TEST_F(StorageBackendTest, AlignedDirectWriteRetriesEfaultOnce) {
     FileStorageConfig config;
@@ -9992,6 +10014,231 @@ TEST_F(StorageBackendTest, AlignedDirectBucketBatchLoadWithUring) {
                                      loaded.size) == object.value)
             << object.key.substr(0, 16);
     }
+}
+
+TEST_F(StorageBackendTest, BucketBackendBounceDirectIOWithUring) {
+    if (!UringFile::is_supported()) {
+        GTEST_SKIP() << "io_uring is unavailable";
+    }
+    const std::string probe_path = data_path + "/.direct_probe";
+    const int probe_fd =
+        ::open(probe_path.c_str(),
+               O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    if (probe_fd < 0 &&
+        (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(probe_fd, 0) << strerror(errno);
+    ::close(probe_fd);
+    ::unlink(probe_path.c_str());
+
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    config.bounce_direct_io = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+
+    auto objects = MixedAlignedTestObjects();
+    objects.push_back(
+        MakeAlignedTestObject("ad_bounce_large", {{0, 1536 * 1024 + 123}}, 11));
+    ASSERT_TRUE(storage_backend.BatchOffload(BatchOf(objects), AcceptAll));
+
+    // 1. Normal BatchLoad (UringFile::batch_read_multi -> bounced) into
+    // non-4 KiB-aligned buffers.
+    std::vector<std::vector<char>> normal_buffers;
+    normal_buffers.reserve(objects.size());
+    std::unordered_map<std::string, Slice> load_batch;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const size_t shift = (i % 13) + 1;
+        normal_buffers.emplace_back(objects[i].value.size() + 8192 + shift, 0);
+        load_batch.emplace(objects[i].key,
+                           Slice{normal_buffers.back().data() + shift,
+                                 objects[i].value.size()});
+    }
+    auto load_result = storage_backend.BatchLoad(load_batch);
+    ASSERT_TRUE(load_result.has_value()) << load_result.error();
+    for (const auto& object : objects) {
+        const auto& loaded = load_batch.at(object.key);
+        EXPECT_TRUE(std::string_view(static_cast<char*>(loaded.ptr),
+                                     loaded.size) == object.value)
+            << object.key.substr(0, 16);
+    }
+
+    // 2. Coalesced BatchLoadWithStaging (UringFile::batch_read -> bounced).
+    std::vector<char> coalesced_staging;
+    std::unordered_map<std::string, Slice> coalesced_batch;
+    for (const auto& object : objects) {
+        coalesced_batch.emplace(object.key,
+                                Slice{nullptr, object.value.size()});
+    }
+    auto coalesced_res = storage_backend.BatchLoadWithStaging(
+        coalesced_batch, [&](size_t bytes) -> void* {
+            coalesced_staging.resize(bytes + 17);
+            return coalesced_staging.data() + 17;
+        });
+    ASSERT_TRUE(coalesced_res.has_value()) << coalesced_res.error();
+    for (const auto& object : objects) {
+        const auto& loaded = coalesced_batch.at(object.key);
+        EXPECT_TRUE(std::string_view(static_cast<char*>(loaded.ptr),
+                                     loaded.size) == object.value)
+            << object.key.substr(0, 16);
+    }
+
+    // 3. Partial range reads via BatchLoadSpans.
+    std::vector<std::vector<char>> span_buffers;
+    span_buffers.reserve(objects.size());
+    std::unordered_map<std::string, StorageValueSpan> span_batch;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const size_t off = std::min<size_t>(123, objects[i].value.size() / 2);
+        const size_t len =
+            std::min<size_t>(5000, objects[i].value.size() - off);
+        span_buffers.emplace_back(len + 8192 + 5, 0);
+        span_batch.emplace(
+            objects[i].key,
+            StorageValueSpan{off, objects[i].value.size(),
+                             Slice{span_buffers.back().data() + 5, len}});
+    }
+    auto span_res = storage_backend.BatchLoadSpans(span_batch);
+    ASSERT_TRUE(span_res.has_value()) << span_res.error();
+    for (const auto& object : objects) {
+        const auto& span = span_batch.at(object.key);
+        EXPECT_TRUE(std::string_view(static_cast<char*>(span.slice.ptr),
+                                     span.slice.size) ==
+                    std::string_view(object.value.data() + span.offset,
+                                     span.slice.size))
+            << object.key.substr(0, 16);
+    }
+}
+
+TEST_F(StorageBackendTest, OffsetAllocatorBackendBounceDirectIOWithUring) {
+    if (!UringFile::is_supported()) {
+        GTEST_SKIP() << "io_uring is unavailable";
+    }
+    const std::string probe_path = data_path + "/.direct_probe";
+    const int probe_fd =
+        ::open(probe_path.c_str(),
+               O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    if (probe_fd < 0 &&
+        (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOTSUP)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(probe_fd, 0) << strerror(errno);
+    ::close(probe_fd);
+    ::unlink(probe_path.c_str());
+
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 16 * 1024 * 1024;
+    config.use_uring = true;
+    config.bounce_direct_io = true;
+
+    OffsetAllocatorStorageBackend backend(config);
+    ASSERT_TRUE(backend.Init().has_value());
+
+    const std::vector<size_t> sizes = {1500, 4096, 65536, 1536 * 1024 + 77};
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    std::unordered_map<std::string, std::vector<Slice>> offload_batch;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        keys.push_back("oa_bounce_key_" + std::to_string(i));
+        values.push_back(OffsetReadPathValue(i + 1, sizes[i]));
+        offload_batch.emplace(keys.back(),
+                              std::vector<Slice>{Slice{values.back().data(),
+                                                       values.back().size()}});
+    }
+    auto offloaded = backend.BatchOffload(offload_batch, AcceptAll);
+    ASSERT_TRUE(offloaded.has_value()) << offloaded.error();
+
+    // 1. Page-aligned BatchLoad (ReadRecordsDirect -> batch_read bounced).
+    std::vector<AlignedTestBuffer> aligned_bufs;
+    std::unordered_map<std::string, Slice> aligned_load;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        aligned_bufs.push_back(AllocateAligned(values[i].size() + 8192));
+        aligned_load.emplace(
+            keys[i], Slice{aligned_bufs.back().get(), values[i].size()});
+    }
+    auto aligned_res = backend.BatchLoad(aligned_load);
+    ASSERT_TRUE(aligned_res.has_value()) << aligned_res.error();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& s = aligned_load.at(keys[i]);
+        EXPECT_TRUE(std::string_view(static_cast<const char*>(s.ptr), s.size) ==
+                    values[i])
+            << keys[i];
+    }
+
+    // 2. Unaligned BatchLoad (ReadRecord -> vector_read bounced).
+    std::vector<std::vector<char>> unaligned_bufs;
+    unaligned_bufs.reserve(keys.size());
+    std::unordered_map<std::string, Slice> unaligned_load;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        unaligned_bufs.emplace_back(values[i].size() + 5, 0);
+        unaligned_load.emplace(
+            keys[i], Slice{unaligned_bufs.back().data() + 3, values[i].size()});
+    }
+    auto unaligned_res = backend.BatchLoad(unaligned_load);
+    ASSERT_TRUE(unaligned_res.has_value()) << unaligned_res.error();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& s = unaligned_load.at(keys[i]);
+        EXPECT_EQ(s.ptr, unaligned_bufs[i].data() + 3);
+        EXPECT_TRUE(std::string_view(static_cast<const char*>(s.ptr), s.size) ==
+                    values[i])
+            << keys[i];
+    }
+
+    // 3. Partial range reads via BatchLoadSpans (both aligned and unaligned).
+    std::vector<AlignedTestBuffer> span_aligned_bufs;
+    std::vector<std::vector<char>> span_unaligned_bufs;
+    span_unaligned_bufs.reserve(keys.size());
+    std::unordered_map<std::string, StorageValueSpan> span_batch;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const size_t off = std::min<size_t>(333, values[i].size() / 2);
+        const size_t len = std::min<size_t>(4096 + 77, values[i].size() - off);
+        if (i % 2 == 0) {
+            span_aligned_bufs.push_back(AllocateAligned(len + 8192));
+            span_batch.emplace(
+                keys[i],
+                StorageValueSpan{off, values[i].size(),
+                                 Slice{span_aligned_bufs.back().get(), len}});
+        } else {
+            span_unaligned_bufs.emplace_back(len + 5, 0);
+            span_batch.emplace(
+                keys[i],
+                StorageValueSpan{
+                    off, values[i].size(),
+                    Slice{span_unaligned_bufs.back().data() + 3, len}});
+        }
+    }
+    auto span_res = backend.BatchLoadSpans(span_batch);
+    ASSERT_TRUE(span_res.has_value()) << span_res.error();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& span = span_batch.at(keys[i]);
+        EXPECT_TRUE(
+            std::string_view(static_cast<const char*>(span.slice.ptr),
+                             span.slice.size) ==
+            std::string_view(values[i].data() + span.offset, span.slice.size))
+            << keys[i];
+    }
+
+    // 4. RemoveAll re-creates the UringFile with bounce_direct_io preserved.
+    backend.RemoveAll();
+    std::string after_val = OffsetReadPathValue(99, 8192);
+    auto after_offload = backend.BatchOffload(
+        {{"oa_after_remove_all", {{after_val.data(), after_val.size()}}}},
+        AcceptAll);
+    ASSERT_TRUE(after_offload.has_value()) << after_offload.error();
+    auto after_buf = AllocateAligned(after_val.size() + 8192);
+    std::unordered_map<std::string, Slice> after_load{
+        {"oa_after_remove_all", Slice{after_buf.get(), after_val.size()}}};
+    auto after_res = backend.BatchLoad(after_load);
+    ASSERT_TRUE(after_res.has_value()) << after_res.error();
+    const auto& after_slice = after_load.at("oa_after_remove_all");
+    EXPECT_EQ(std::string_view(static_cast<const char*>(after_slice.ptr),
+                               after_slice.size),
+              after_val);
 }
 #endif
 

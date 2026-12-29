@@ -910,7 +910,8 @@ std::unique_ptr<StorageFile> StorageBackend::create_file(
         // writes. This avoids unnecessary bounce-buffer allocation on the write
         // path while keeping correct alignment enforcement on the read path.
         bool use_direct_io = (mode == FileMode::Read);
-        return std::make_unique<UringFile>(path, fd, 32, use_direct_io);
+        return std::make_unique<UringFile>(path, fd, 32, use_direct_io,
+                                           use_direct_io && bounce_direct_io_);
     }
 #endif
     return std::make_unique<PosixFile>(path, fd);
@@ -1413,6 +1414,7 @@ tl::expected<void, ErrorCode> StorageBackendAdaptor::Init() {
         file_storage_config_.storage_filepath, file_per_key_config_.fsdir,
         file_per_key_config_.enable_eviction);
     storage_backend_->use_uring_ = file_storage_config_.use_uring;
+    storage_backend_->bounce_direct_io_ = file_storage_config_.bounce_direct_io;
     auto init_result = storage_backend_->Init();
     if (!init_result) {
         LOG(ERROR) << "Failed to init storage backend";
@@ -1774,6 +1776,7 @@ BucketStorageBackend::BucketStorageBackend(
     const FileStorageConfig& file_storage_config_,
     const BucketBackendConfig& bucket_backend_config_)
     : StorageBackendInterface(file_storage_config_),
+      aligned_direct_copy_values_(file_storage_config_.bounce_direct_io),
       bucket_backend_config_(bucket_backend_config_) {
     // Derive the disk list from storage_filepath rather than from the
     // storage_paths cache: storage_filepath is the authoritative field that
@@ -5494,7 +5497,11 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
     }
 #ifdef USE_URING
     if (use_direct) {
-        return std::make_unique<UringFile>(path, fd, 32, true);
+        // Packed direct writes already pack into a host posix_memalign buffer,
+        // so only O_DIRECT reads need UringFile-level bouncing.
+        const bool bounce_direct =
+            file_storage_config_.bounce_direct_io && mode == FileMode::Read;
+        return std::make_unique<UringFile>(path, fd, 32, true, bounce_direct);
     }
 #endif
     return std::make_unique<PosixFile>(path, fd);
@@ -5660,6 +5667,18 @@ std::string OffsetAllocatorStorageBackend::GetMetaFilePath() const {
 }
 
 //-----------------------------------------------------------------------------
+
+std::shared_ptr<StorageFile> OffsetAllocatorStorageBackend::CreateDataFile(
+    int fd) const {
+#ifdef USE_URING
+    if (file_storage_config_.use_uring) {
+        return std::make_shared<UringFile>(
+            data_file_path_, fd, 32, true,
+            file_storage_config_.bounce_direct_io);
+    }
+#endif
+    return std::make_shared<PosixFile>(data_file_path_, fd);
+}
 
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
     namespace fs = std::filesystem;
@@ -5856,16 +5875,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         }
 
         // Release fd to StorageFile (takes ownership and will close it)
-#ifdef USE_URING
-        if (file_storage_config_.use_uring) {
-            data_file_ = std::make_shared<UringFile>(
-                data_file_path_, fd_guard.release(), 32, true);
-        } else
-#endif
-        {
-            data_file_ = std::make_shared<PosixFile>(data_file_path_,
-                                                     fd_guard.release());
-        }
+        data_file_ = CreateDataFile(fd_guard.release());
         if (cfg_.persist_mode != OffsetPersistMode::kDisabled) {
             data_file_->SetDeleteOnWriteFail(false);
         }
@@ -6648,16 +6658,7 @@ OffsetAllocatorStorageBackend::TryRecoverFromMetadata() {
             return RecoveryResult::kCorrupt;
         }
 
-#ifdef USE_URING
-        if (file_storage_config_.use_uring) {
-            data_file_ = std::make_shared<UringFile>(
-                data_file_path_, fd_guard.release(), 32, true);
-        } else
-#endif
-        {
-            data_file_ = std::make_shared<PosixFile>(data_file_path_,
-                                                     fd_guard.release());
-        }
+        data_file_ = CreateDataFile(fd_guard.release());
         data_file_->SetDeleteOnWriteFail(false);
 
         // Move allocator to member only after all checks pass
@@ -7924,15 +7925,7 @@ void OffsetAllocatorStorageBackend::RemoveAll() {
 #endif
         int fd = open(data_file_path_.c_str(), flags, 0644);
         if (fd >= 0) {
-#ifdef USE_URING
-            if (file_storage_config_.use_uring) {
-                data_file_ =
-                    std::make_shared<UringFile>(data_file_path_, fd, 32, true);
-            } else
-#endif
-            {
-                data_file_ = std::make_shared<PosixFile>(data_file_path_, fd);
-            }
+            data_file_ = CreateDataFile(fd);
         } else {
             LOG(WARNING) << "RemoveAll: failed to truncate data file: "
                          << data_file_path_;

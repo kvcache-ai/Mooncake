@@ -175,6 +175,15 @@ std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
     return allocator;
 }
 
+FileStorageConfig ResolveEffectiveConfig(const FileStorageConfig& config,
+                                         const std::string& protocol) {
+    FileStorageConfig effective = config;
+    if (AlignedClientBufferAllocator::requires_direct_io_bounce(protocol)) {
+        effective.bounce_direct_io = true;
+    }
+    return effective;
+}
+
 }  // namespace
 
 bool FileStorageHeartbeatSchedule::ShouldRunMaintenance(
@@ -260,13 +269,14 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                          const std::string& local_rpc_addr,
                          SsdMetric* ssd_metric, bool (*uring_supported)())
 #endif
-    : config_(config),
+    : config_(
+          ResolveEffectiveConfig(config, client ? client->GetProtocol() : "")),
       client_(client),
       ssd_metric_(ssd_metric),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       client_buffer_allocator_(CreateStagingBufferAllocator(
-          config, client ? client->GetProtocol() : "",
+          config_, client ? client->GetProtocol() : "",
 #ifdef USE_URING
           uring_supported
 #else
@@ -348,7 +358,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     // mechanism. This must happen before any I/O threads start so that they
     // can lazily pick up the registration on their first I/O call.
 #ifdef USE_URING
-    if (config_.use_uring) {
+    if (config_.use_uring && !config_.bounce_direct_io) {
         auto aligned_allocator =
             std::static_pointer_cast<AlignedClientBufferAllocator>(
                 client_buffer_allocator_);
@@ -363,6 +373,11 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                 LOG(WARNING) << "Failed to register buffer with UringFile";
             }
         }
+    } else if (config_.use_uring && config_.bounce_direct_io) {
+        const std::string protocol = client_ ? client_->GetProtocol() : "";
+        LOG(INFO) << "Skipping UringFile global buffer registration because "
+                     "bounce_direct_io is enabled for protocol="
+                  << (protocol.empty() ? "<none>" : protocol);
     }
 #endif
 }

@@ -23,11 +23,11 @@ constexpr std::string_view kAscendProtocol = "ascend";
 constexpr std::string_view kUbshmemProtocol = "ubshmem";
 constexpr std::string_view kSunriseLinkProtocol = "sunrise_link";
 
-// Protocols that must always use their own allocator (VMM / device-managed)
-// and therefore ignore HugeTLB requests. Plain Ascend (non-fabric) allows
-// HugeTLB when requested.
-bool RequiresProtocolAllocator(const std::string& protocol) {
-    if (protocol == kUbshmemProtocol || protocol == kSunriseLinkProtocol) {
+// Protocols whose host buffers are backed by Ascend FabricMem / ubshmem VMM
+// mappings (VM_PFNMAP | VM_IO) that the kernel cannot pin for O_DIRECT or
+// io_uring fixed-buffer registration.
+bool IsAscendFabricMemProtocol(const std::string& protocol) {
+    if (protocol == kUbshmemProtocol) {
         return true;
     }
     if (protocol == kAscendProtocol) {
@@ -40,6 +40,14 @@ bool RequiresProtocolAllocator(const std::string& protocol) {
 #endif
     }
     return false;
+}
+
+// Protocols that must always use their own allocator (VMM / device-managed)
+// and therefore ignore HugeTLB requests. Plain Ascend (non-fabric) allows
+// HugeTLB when requested.
+bool RequiresProtocolAllocator(const std::string& protocol) {
+    return protocol == kSunriseLinkProtocol ||
+           IsAscendFabricMemProtocol(protocol);
 }
 
 bool UsesProtocolAllocatorForBasePages(const std::string& protocol) {
@@ -125,6 +133,11 @@ void* AllocateAlignedBuffer(size_t aligned_size, const std::string& protocol,
 bool AlignedClientBufferAllocator::uses_protocol_allocator(
     const std::string& protocol) {
     return RequiresProtocolAllocator(protocol);
+}
+
+bool AlignedClientBufferAllocator::requires_direct_io_bounce(
+    const std::string& protocol) {
+    return IsAscendFabricMemProtocol(protocol);
 }
 
 std::shared_ptr<AlignedClientBufferAllocator>

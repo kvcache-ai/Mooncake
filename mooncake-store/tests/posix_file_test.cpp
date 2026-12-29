@@ -1869,6 +1869,584 @@ TEST_F(PosixFileTest, UringBounceBufferReuseZeroFillsPastEofAndOversizedIo) {
         EXPECT_EQ(check_prefix, prefix);
     }
 }
+
+namespace {
+struct ScopedUnlink {
+    std::string path;
+    ~ScopedUnlink() {
+        if (!path.empty()) ::remove(path.c_str());
+    }
+};
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f = -1) : fd(f) {}
+    ~ScopedFd() {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    int get() const { return fd; }
+    int release() {
+        int out = fd;
+        fd = -1;
+        return out;
+    }
+};
+
+bool IsDirectIOUnsupportedErrno(int err) {
+    return err == EINVAL || err == EOPNOTSUPP || err == ENOTSUP;
+}
+
+std::string MakePatternBytes(size_t len, uint8_t seed) {
+    std::string out(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        out[i] = static_cast<char>(((i * 131 + seed * 17) ^ (i >> 8)) & 0xFF);
+    }
+    return out;
+}
+
+bool WriteAllToFile(const std::string& path, const std::string& data) {
+    int fd =
+        ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < data.size()) {
+        ssize_t n = ::pwrite(fd, data.data() + done, data.size() - done,
+                             static_cast<off_t>(done));
+        if (n <= 0) {
+            ::close(fd);
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return true;
+}
+}  // namespace
+
+TEST_F(PosixFileTest,
+       UringBouncedBatchReadMultiAcrossFilesSlotsAndUnalignedDst) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path_a = test_filename + ".bounce_a";
+    const std::string path_b = test_filename + ".bounce_b";
+    ScopedUnlink guard_a{path_a};
+    ScopedUnlink guard_b{path_b};
+
+    constexpr size_t kFileBytes = 4 * 1024 * 1024;
+    const std::string data_a = MakePatternBytes(kFileBytes, 1);
+    const std::string data_b = MakePatternBytes(kFileBytes, 2);
+    ASSERT_TRUE(WriteAllToFile(path_a, data_a));
+    ASSERT_TRUE(WriteAllToFile(path_b, data_b));
+
+    ScopedFd fd_a(::open(path_a.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    if (fd_a.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(fd_a.get(), 0) << strerror(errno);
+    ScopedFd fd_b(::open(path_b.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(fd_b.get(), 0) << strerror(errno);
+
+    UringFile file_a(path_a, fd_a.release(), 32, /*use_direct_io=*/true,
+                     /*bounce_direct_io=*/true);
+    UringFile file_b(path_b, fd_b.release(), 32, /*use_direct_io=*/true,
+                     /*bounce_direct_io=*/true);
+
+    // 40 requests (> QUEUE_DEPTH=32) across two files, including multi-slot
+    // reads (> 512 KiB slot: 2.5 MiB and 3 MiB) into non-4 KiB-aligned buffers
+    // with guard bytes on both sides.
+    struct ReqSpec {
+        UringFile* file;
+        const std::string* src;
+        off_t off;
+        size_t len;
+        size_t misalign;
+    };
+    std::vector<ReqSpec> specs;
+    specs.reserve(42);
+    specs.push_back({&file_a, &data_a, 0, 2560 * 1024, 13});
+    specs.push_back({&file_b, &data_b, 4096, 3 * 1024 * 1024, 7});
+    for (int i = 0; i < 40; ++i) {
+        const bool use_b = (i % 2) == 1;
+        const off_t off = static_cast<off_t>(i * 16384);
+        specs.push_back({use_b ? &file_b : &file_a, use_b ? &data_b : &data_a,
+                         off, 16384, static_cast<size_t>((i % 37) + 1)});
+    }
+
+    constexpr char kGuard = static_cast<char>(0xA5);
+    std::vector<std::vector<char>> buffers(specs.size());
+    std::vector<UringFile::ReadDesc> descs(specs.size());
+    std::vector<UringFile::BatchReadItem> items(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        buffers[i].assign(specs[i].misalign + specs[i].len + 16, kGuard);
+        descs[i] = UringFile::ReadDesc{buffers[i].data() + specs[i].misalign,
+                                       specs[i].len, specs[i].off};
+        items[i] = UringFile::BatchReadItem{specs[i].file, &descs[i]};
+    }
+
+    auto res = UringFile::batch_read_multi(items.data(),
+                                           static_cast<int>(items.size()));
+    ASSERT_TRUE(res.has_value()) << toString(res.error());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        EXPECT_TRUE(descs[i].completed) << "req " << i;
+        EXPECT_EQ(descs[i].error, ErrorCode::OK) << "req " << i;
+        EXPECT_EQ(descs[i].bytes_read, specs[i].len) << "req " << i;
+        const std::string_view got(buffers[i].data() + specs[i].misalign,
+                                   specs[i].len);
+        const std::string_view want(specs[i].src->data() + specs[i].off,
+                                    specs[i].len);
+        EXPECT_EQ(got, want) << "req " << i;
+        for (size_t g = 0; g < specs[i].misalign; ++g) {
+            EXPECT_EQ(buffers[i][g], kGuard) << "head guard req " << i;
+        }
+        for (size_t g = 0; g < 16; ++g) {
+            EXPECT_EQ(buffers[i][specs[i].misalign + specs[i].len + g], kGuard)
+                << "tail guard req " << i;
+        }
+    }
+
+    // Single-file batch_read also works on bounced direct files, while
+    // misaligned length or offset is still rejected.
+    std::vector<char> single_buf(16384 + 5, 0);
+    UringFile::ReadDesc good_desc{single_buf.data() + 5, 16384, 8192};
+    ASSERT_TRUE(file_a.batch_read(&good_desc, 1).has_value());
+    EXPECT_TRUE(good_desc.completed);
+    EXPECT_EQ(good_desc.bytes_read, 16384u);
+    EXPECT_EQ(std::string_view(single_buf.data() + 5, 16384),
+              std::string_view(data_a.data() + 8192, 16384));
+
+    UringFile::ReadDesc bad_len{single_buf.data() + 5, 4095, 0};
+    auto bad_len_res = file_a.batch_read(&bad_len, 1);
+    ASSERT_FALSE(bad_len_res.has_value());
+    EXPECT_EQ(bad_len_res.error(), ErrorCode::FILE_INVALID_BUFFER);
+
+    UringFile::ReadDesc bad_off{single_buf.data() + 5, 4096, 1};
+    auto bad_off_res = file_a.batch_read(&bad_off, 1);
+    ASSERT_FALSE(bad_off_res.has_value());
+    EXPECT_EQ(bad_off_res.error(), ErrorCode::FILE_INVALID_BUFFER);
+
+    UringFile::ReadDesc neg_off{single_buf.data() + 5, 4096, -4096};
+    auto neg_off_res = file_a.batch_read(&neg_off, 1);
+    ASSERT_FALSE(neg_off_res.has_value());
+    EXPECT_EQ(neg_off_res.error(), ErrorCode::FILE_INVALID_BUFFER);
+    EXPECT_EQ(neg_off.error, ErrorCode::FILE_INVALID_BUFFER);
+}
+
+TEST_F(PosixFileTest, UringBouncedBatchReadShortReadAndEof) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string unaligned_path = test_filename + ".bounce_eof_unaligned";
+    const std::string aligned_path = test_filename + ".bounce_eof_aligned";
+    const std::string exact_slot_path = test_filename + ".bounce_eof_slot";
+    const std::string empty_path = test_filename + ".bounce_eof_empty";
+    ScopedUnlink g1{unaligned_path};
+    ScopedUnlink g2{aligned_path};
+    ScopedUnlink g3{exact_slot_path};
+    ScopedUnlink g4{empty_path};
+
+    constexpr size_t kSlot = 512 * 1024;
+    constexpr size_t kMiB = 1024 * 1024;
+    const std::string unaligned_data = MakePatternBytes(kMiB + 5000, 11);
+    const std::string aligned_data = MakePatternBytes(kMiB + 4096, 12);
+    const std::string exact_slot_data = MakePatternBytes(kSlot, 13);
+    ASSERT_TRUE(WriteAllToFile(unaligned_path, unaligned_data));
+    ASSERT_TRUE(WriteAllToFile(aligned_path, aligned_data));
+    ASSERT_TRUE(WriteAllToFile(exact_slot_path, exact_slot_data));
+    ASSERT_TRUE(WriteAllToFile(empty_path, ""));
+
+    ScopedFd fd1(
+        ::open(unaligned_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    if (fd1.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(fd1.get(), 0) << strerror(errno);
+    ScopedFd fd2(::open(aligned_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(fd2.get(), 0) << strerror(errno);
+    ScopedFd fd3(
+        ::open(exact_slot_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(fd3.get(), 0) << strerror(errno);
+    ScopedFd fd4(::open(empty_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(fd4.get(), 0) << strerror(errno);
+
+    UringFile f_unaligned(unaligned_path, fd1.release(), 32, true, true);
+    UringFile f_aligned(aligned_path, fd2.release(), 32, true, true);
+    UringFile f_slot(exact_slot_path, fd3.release(), 32, true, true);
+    UringFile f_empty(empty_path, fd4.release(), 32, true, true);
+
+    std::vector<char> out_unaligned(2 * kMiB + 3, 0);
+    std::vector<char> out_tail(16384 + 5, 0);
+    std::vector<char> out_past_eof(8192 + 7, 0);
+    std::vector<char> out_aligned(2 * kMiB + 9, 0);
+    std::vector<char> out_slot(2 * kMiB + 11, 0);
+    std::vector<char> out_empty(8192 + 13, 0);
+
+    std::array<UringFile::ReadDesc, 6> descs{
+        UringFile::ReadDesc{out_unaligned.data() + 3, 2 * kMiB, 0},
+        UringFile::ReadDesc{out_tail.data() + 5, 16384,
+                            static_cast<off_t>(kMiB + 4096)},
+        UringFile::ReadDesc{out_past_eof.data() + 7, 8192,
+                            static_cast<off_t>(2 * kMiB)},
+        UringFile::ReadDesc{out_aligned.data() + 9, 2 * kMiB, 0},
+        UringFile::ReadDesc{out_slot.data() + 11, 2 * kMiB, 0},
+        UringFile::ReadDesc{out_empty.data() + 13, 8192, 0}};
+    std::array<UringFile::BatchReadItem, 6> items{
+        UringFile::BatchReadItem{&f_unaligned, &descs[0]},
+        UringFile::BatchReadItem{&f_unaligned, &descs[1]},
+        UringFile::BatchReadItem{&f_unaligned, &descs[2]},
+        UringFile::BatchReadItem{&f_aligned, &descs[3]},
+        UringFile::BatchReadItem{&f_slot, &descs[4]},
+        UringFile::BatchReadItem{&f_empty, &descs[5]}};
+
+    auto res = UringFile::batch_read_multi(items.data(),
+                                           static_cast<int>(items.size()));
+    ASSERT_TRUE(res.has_value()) << toString(res.error());
+
+    for (size_t i = 0; i < descs.size(); ++i) {
+        EXPECT_TRUE(descs[i].completed) << "desc " << i;
+        EXPECT_EQ(descs[i].error, ErrorCode::OK) << "desc " << i;
+    }
+
+    EXPECT_EQ(descs[0].bytes_read, unaligned_data.size());
+    EXPECT_EQ(std::string_view(out_unaligned.data() + 3, unaligned_data.size()),
+              unaligned_data);
+
+    EXPECT_EQ(descs[1].bytes_read, 904u);
+    EXPECT_EQ(std::string_view(out_tail.data() + 5, 904u),
+              std::string_view(unaligned_data.data() + kMiB + 4096, 904u));
+
+    EXPECT_EQ(descs[2].bytes_read, 0u);
+
+    EXPECT_EQ(descs[3].bytes_read, aligned_data.size());
+    EXPECT_EQ(std::string_view(out_aligned.data() + 9, aligned_data.size()),
+              aligned_data);
+
+    EXPECT_EQ(descs[4].bytes_read, exact_slot_data.size());
+    EXPECT_EQ(std::string_view(out_slot.data() + 11, exact_slot_data.size()),
+              exact_slot_data);
+
+    EXPECT_EQ(descs[5].bytes_read, 0u);
+}
+
+TEST_F(PosixFileTest, UringBouncedBatchReadErrorDrainAndRingRecovery) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path = test_filename + ".bounce_err";
+    ScopedUnlink guard{path};
+    constexpr size_t kBlock = 4096;
+    constexpr int kReads = 64;
+    const std::string data = MakePatternBytes(kReads * kBlock, 21);
+    ASSERT_TRUE(WriteAllToFile(path, data));
+
+    ScopedFd write_only_fd(
+        ::open(path.c_str(), O_WRONLY | O_DIRECT | O_CLOEXEC));
+    if (write_only_fd.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(write_only_fd.get(), 0) << strerror(errno);
+    ScopedFd read_only_fd(
+        ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(read_only_fd.get(), 0) << strerror(errno);
+
+    UringFile write_only(path, write_only_fd.release(), 32, true, true);
+    UringFile valid(path, read_only_fd.release(), 32, true, true);
+
+    std::vector<std::vector<char>> bufs(kReads, std::vector<char>(kBlock + 3));
+    std::vector<UringFile::ReadDesc> descs(kReads);
+    std::vector<UringFile::BatchReadItem> items(kReads);
+    for (int i = 0; i < kReads; ++i) {
+        descs[i] = UringFile::ReadDesc{bufs[i].data() + 3, kBlock,
+                                       static_cast<off_t>(i * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i == 0 ? &write_only : &valid, &descs[i]};
+    }
+
+    auto err_res = UringFile::batch_read_multi(items.data(), kReads);
+    ASSERT_FALSE(err_res.has_value());
+    EXPECT_EQ(err_res.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_TRUE(descs[0].completed);
+    EXPECT_EQ(descs[0].error, ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(write_only.sys_errno(), EBADF);
+    EXPECT_EQ(valid.sys_errno(), 0);
+    EXPECT_FALSE(descs.back().completed);
+
+    // Same thread's ring and bounce pool must recover cleanly for subsequent
+    // bounced reads.
+    std::vector<char> verify_buf(kBlock * 4 + 11, 0);
+    UringFile::ReadDesc ok_desc{verify_buf.data() + 11, kBlock * 4, kBlock * 2};
+    auto ok_res = valid.batch_read(&ok_desc, 1);
+    ASSERT_TRUE(ok_res.has_value()) << toString(ok_res.error());
+    EXPECT_TRUE(ok_desc.completed);
+    EXPECT_EQ(ok_desc.bytes_read, kBlock * 4);
+    EXPECT_EQ(std::string_view(verify_buf.data() + 11, kBlock * 4),
+              std::string_view(data.data() + kBlock * 2, kBlock * 4));
+}
+
+TEST_F(PosixFileTest, UringBouncedReadAlignedWriteAlignedAndVectorIo) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path = test_filename + ".bounce_rw";
+    ScopedUnlink guard{path};
+    ScopedFd fd(::open(
+        path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644));
+    if (fd.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(fd.get(), 0) << strerror(errno);
+
+    UringFile file(path, fd.release(), 32, /*use_direct_io=*/true,
+                   /*bounce_direct_io=*/true);
+
+    // 1. write_aligned > 8 MiB (tests multi-chunk 8 MiB bounce loop) from an
+    // unaligned source buffer, followed by read_aligned > 512 KiB slot into an
+    // unaligned destination buffer.
+    constexpr size_t kBigBytes = 9 * 1024 * 1024;
+    const std::string big_pattern = MakePatternBytes(kBigBytes, 31);
+    std::vector<char> unaligned_src(kBigBytes + 7, 0);
+    std::memcpy(unaligned_src.data() + 7, big_pattern.data(), kBigBytes);
+
+    auto wres = file.write_aligned(unaligned_src.data() + 7, kBigBytes, 0);
+    ASSERT_TRUE(wres.has_value()) << toString(wres.error());
+    EXPECT_EQ(*wres, kBigBytes);
+
+    constexpr size_t kReadSlice = 2560 * 1024;  // 2.5 MiB (5 x 512 KiB slots)
+    constexpr off_t kReadOff = 512 * 1024;
+    std::vector<char> unaligned_dst(kReadSlice + 19, 0);
+    auto rres =
+        file.read_aligned(unaligned_dst.data() + 19, kReadSlice, kReadOff);
+    ASSERT_TRUE(rres.has_value()) << toString(rres.error());
+    EXPECT_EQ(*rres, kReadSlice);
+    EXPECT_EQ(std::string_view(unaligned_dst.data() + 19, kReadSlice),
+              std::string_view(big_pattern.data() + kReadOff, kReadSlice));
+
+    std::vector<char> full_dst(kBigBytes + 5, 0);
+    auto full_rres = file.read_aligned(full_dst.data() + 5, kBigBytes, 0);
+    ASSERT_TRUE(full_rres.has_value()) << toString(full_rres.error());
+    EXPECT_EQ(*full_rres, kBigBytes);
+    EXPECT_EQ(std::string_view(full_dst.data() + 5, kBigBytes), big_pattern);
+
+    // Length, offset alignment, and negative offset checks still apply.
+    EXPECT_FALSE(file.write_aligned(unaligned_src.data() + 7, 4095, 0));
+    EXPECT_FALSE(file.write_aligned(unaligned_src.data() + 7, 4096, 1));
+    auto neg_w = file.write_aligned(unaligned_src.data() + 7, 4096, -4096);
+    ASSERT_FALSE(neg_w.has_value());
+    EXPECT_EQ(neg_w.error(), ErrorCode::FILE_INVALID_BUFFER);
+    EXPECT_FALSE(file.read_aligned(unaligned_dst.data() + 19, 4095, 0));
+    EXPECT_FALSE(file.read_aligned(unaligned_dst.data() + 19, 4096, 1));
+    auto neg_r = file.read_aligned(unaligned_dst.data() + 19, 4096, -4096);
+    ASSERT_FALSE(neg_r.has_value());
+    EXPECT_EQ(neg_r.error(), ErrorCode::FILE_INVALID_BUFFER);
+
+    // 2. vector_write and vector_read with 4 KiB-aligned iovecs and offset
+    // still route through the bounce buffer when bounce_direct_io is enabled.
+    void* raw_a = nullptr;
+    void* raw_b = nullptr;
+    ASSERT_EQ(posix_memalign(&raw_a, 4096, 8192), 0);
+    ASSERT_EQ(posix_memalign(&raw_b, 4096, 8192), 0);
+    std::unique_ptr<void, decltype(&std::free)> buf_a(raw_a, &std::free);
+    std::unique_ptr<void, decltype(&std::free)> buf_b(raw_b, &std::free);
+    const std::string vec_a = MakePatternBytes(8192, 41);
+    const std::string vec_b = MakePatternBytes(8192, 42);
+    std::memcpy(buf_a.get(), vec_a.data(), vec_a.size());
+    std::memcpy(buf_b.get(), vec_b.data(), vec_b.size());
+
+    std::array<iovec, 2> wiov{iovec{buf_a.get(), 8192},
+                              iovec{buf_b.get(), 8192}};
+    auto vw = file.vector_write(wiov.data(), 2, 4096);
+    ASSERT_TRUE(vw.has_value()) << toString(vw.error());
+    EXPECT_EQ(*vw, 16384u);
+
+    std::memset(buf_a.get(), 0, 8192);
+    std::memset(buf_b.get(), 0, 8192);
+    std::array<iovec, 2> riov{iovec{buf_a.get(), 8192},
+                              iovec{buf_b.get(), 8192}};
+    auto vr = file.vector_read(riov.data(), 2, 4096);
+    ASSERT_TRUE(vr.has_value()) << toString(vr.error());
+    EXPECT_EQ(*vr, 16384u);
+    EXPECT_EQ(std::string_view(static_cast<const char*>(buf_a.get()), 8192),
+              vec_a);
+    EXPECT_EQ(std::string_view(static_cast<const char*>(buf_b.get()), 8192),
+              vec_b);
+}
+
+TEST_F(PosixFileTest, UringBouncedMultiThreadConcurrentReads) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path = test_filename + ".bounce_mt";
+    ScopedUnlink guard{path};
+    constexpr size_t kFileBytes = 3 * 1024 * 1024;
+    const std::string data = MakePatternBytes(kFileBytes, 55);
+    ASSERT_TRUE(WriteAllToFile(path, data));
+
+    ScopedFd probe_fd(::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    if (probe_fd.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(probe_fd.get(), 0) << strerror(errno);
+
+    constexpr int kThreads = 4;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    struct JoinGuard {
+        std::vector<std::thread>& threads;
+        ~JoinGuard() {
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } join_guard{workers};
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+            if (fd < 0) {
+                failures.fetch_add(1);
+                return;
+            }
+            UringFile file(path, fd, 32, /*use_direct_io=*/true,
+                           /*bounce_direct_io=*/true);
+
+            // Mix a multi-slot (> 512 KiB) read with > QUEUE_DEPTH small reads
+            // on each thread.
+            constexpr int kSmall = 36;
+            std::vector<std::vector<char>> bufs(kSmall + 1);
+            std::vector<UringFile::ReadDesc> descs(kSmall + 1);
+            constexpr size_t kLargeLen = 2 * 1024 * 1024 + 4096;
+            const size_t shift = static_cast<size_t>(t * 3 + 1);
+
+            for (int iter = 0; iter < 3; ++iter) {
+                bufs[0].assign(kLargeLen + shift, 0);
+                descs[0] = UringFile::ReadDesc{bufs[0].data() + shift,
+                                               kLargeLen, 4096};
+                for (int i = 0; i < kSmall; ++i) {
+                    bufs[i + 1].assign(8192 + shift, 0);
+                    descs[i + 1] =
+                        UringFile::ReadDesc{bufs[i + 1].data() + shift, 8192,
+                                            static_cast<off_t>(i * 8192)};
+                }
+                auto r = file.batch_read(descs.data(), kSmall + 1);
+                if (!r.has_value() || !descs[0].completed ||
+                    descs[0].bytes_read != kLargeLen ||
+                    std::memcmp(bufs[0].data() + shift, data.data() + 4096,
+                                kLargeLen) != 0) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                for (int i = 0; i < kSmall; ++i) {
+                    if (!descs[i + 1].completed ||
+                        descs[i + 1].bytes_read != 8192 ||
+                        std::memcmp(bufs[i + 1].data() + shift,
+                                    data.data() + i * 8192, 8192) != 0) {
+                        failures.fetch_add(1);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    EXPECT_EQ(failures.load(), 0);
+}
+
+TEST_F(PosixFileTest, UringBouncedBatchReadMultiMixedDirectAndBouncedItems) {
+    if (!UringFile::is_supported()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string bounced_path = test_filename + ".mixed_bounced";
+    const std::string direct_path = test_filename + ".mixed_direct";
+    const std::string buffered_path = test_filename + ".mixed_buffered";
+    ScopedUnlink g1{bounced_path};
+    ScopedUnlink g2{direct_path};
+    ScopedUnlink g3{buffered_path};
+
+    constexpr size_t kBouncedLen = 1536 * 1024;  // 1.5 MiB (3 x 512 KiB slots)
+    constexpr size_t kDirectLen = 64 * 1024;
+    constexpr size_t kBufferedFileLen = 6000;
+    const std::string bounced_data = MakePatternBytes(kBouncedLen, 61);
+    const std::string direct_data = MakePatternBytes(kDirectLen, 62);
+    const std::string buffered_data = MakePatternBytes(kBufferedFileLen, 63);
+    ASSERT_TRUE(WriteAllToFile(bounced_path, bounced_data));
+    ASSERT_TRUE(WriteAllToFile(direct_path, direct_data));
+    ASSERT_TRUE(WriteAllToFile(buffered_path, buffered_data));
+
+    ScopedFd bounced_fd(
+        ::open(bounced_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    if (bounced_fd.get() < 0 && IsDirectIOUnsupportedErrno(errno)) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(bounced_fd.get(), 0) << strerror(errno);
+    ScopedFd direct_fd(
+        ::open(direct_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(direct_fd.get(), 0) << strerror(errno);
+    ScopedFd buffered_fd(::open(buffered_path.c_str(), O_RDONLY | O_CLOEXEC));
+    ASSERT_GE(buffered_fd.get(), 0) << strerror(errno);
+
+    UringFile f_bounced(bounced_path, bounced_fd.release(), 32,
+                        /*use_direct_io=*/true, /*bounce_direct_io=*/true);
+    UringFile f_direct(direct_path, direct_fd.release(), 32,
+                       /*use_direct_io=*/true, /*bounce_direct_io=*/false);
+    UringFile f_buffered(buffered_path, buffered_fd.release(), 32,
+                         /*use_direct_io=*/false, /*bounce_direct_io=*/false);
+
+    std::vector<char> bounced_out(kBouncedLen + 11, 0);
+    void* raw_direct = nullptr;
+    ASSERT_EQ(posix_memalign(&raw_direct, 4096, kDirectLen), 0);
+    std::unique_ptr<void, decltype(&std::free)> direct_out(raw_direct,
+                                                           &std::free);
+    std::vector<char> buffered_out(8192, 0);
+
+    // Buffered item uses non-4 KiB offset and reads across EOF.
+    constexpr off_t kBufOff = 17;
+    std::array<UringFile::ReadDesc, 3> descs{
+        UringFile::ReadDesc{bounced_out.data() + 11, kBouncedLen, 0},
+        UringFile::ReadDesc{direct_out.get(), kDirectLen, 0},
+        UringFile::ReadDesc{buffered_out.data(), 8192, kBufOff}};
+    std::array<UringFile::BatchReadItem, 3> items{
+        UringFile::BatchReadItem{&f_bounced, &descs[0]},
+        UringFile::BatchReadItem{&f_direct, &descs[1]},
+        UringFile::BatchReadItem{&f_buffered, &descs[2]}};
+
+    auto res = UringFile::batch_read_multi(items.data(),
+                                           static_cast<int>(items.size()));
+    ASSERT_TRUE(res.has_value()) << toString(res.error());
+
+    EXPECT_TRUE(descs[0].completed);
+    EXPECT_EQ(descs[0].bytes_read, kBouncedLen);
+    EXPECT_EQ(std::string_view(bounced_out.data() + 11, kBouncedLen),
+              bounced_data);
+
+    EXPECT_TRUE(descs[1].completed);
+    EXPECT_EQ(descs[1].bytes_read, kDirectLen);
+    EXPECT_EQ(std::string_view(static_cast<const char*>(direct_out.get()),
+                               kDirectLen),
+              direct_data);
+
+    const size_t expected_buffered = kBufferedFileLen - kBufOff;
+    EXPECT_TRUE(descs[2].completed);
+    EXPECT_EQ(descs[2].bytes_read, expected_buffered);
+    EXPECT_EQ(
+        std::string_view(buffered_out.data(), expected_buffered),
+        std::string_view(buffered_data.data() + kBufOff, expected_buffered));
+
+    // Also verify mixed-batch CQE error draining when a direct item fails
+    // alongside a bounced item.
+    ScopedFd bad_direct_fd(
+        ::open(direct_path.c_str(), O_WRONLY | O_DIRECT | O_CLOEXEC));
+    ASSERT_GE(bad_direct_fd.get(), 0) << strerror(errno);
+    UringFile f_bad_direct(direct_path, bad_direct_fd.release(), 32,
+                           /*use_direct_io=*/true, /*bounce_direct_io=*/false);
+    std::array<UringFile::ReadDesc, 2> err_descs{
+        UringFile::ReadDesc{direct_out.get(), kDirectLen, 0},
+        UringFile::ReadDesc{bounced_out.data() + 11, kBouncedLen, 0}};
+    std::array<UringFile::BatchReadItem, 2> err_items{
+        UringFile::BatchReadItem{&f_bad_direct, &err_descs[0]},
+        UringFile::BatchReadItem{&f_bounced, &err_descs[1]}};
+    auto err_res = UringFile::batch_read_multi(err_items.data(), 2);
+    ASSERT_FALSE(err_res.has_value());
+    EXPECT_EQ(err_res.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_TRUE(err_descs[0].completed);
+    EXPECT_EQ(err_descs[0].error, ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(f_bad_direct.sys_errno(), EBADF);
+}
 #endif
 
 TEST(UringWritePolicyTest, ExtendingDirectWriteOnLocalDeviceUsesOneSqe) {

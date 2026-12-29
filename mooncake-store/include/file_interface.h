@@ -204,7 +204,7 @@ class PosixFile : public StorageFile {
 class UringFile : public StorageFile {
    public:
     UringFile(const std::string &filename, int fd, unsigned queue_depth = 32,
-              bool use_direct_io = false);
+              bool use_direct_io = false, bool bounce_direct_io = false);
     ~UringFile() override;
 
     tl::expected<size_t, ErrorCode> write(const std::string &buffer,
@@ -274,6 +274,7 @@ class UringFile : public StorageFile {
 
    private:
     bool use_direct_io_;
+    bool bounce_direct_io_;
     static constexpr size_t ALIGNMENT_ = 4096;
 
     // Lazily populated on the first O_DIRECT write (never touched on read-only
