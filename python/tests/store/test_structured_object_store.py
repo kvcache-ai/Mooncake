@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from types import MappingProxyType
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -6500,7 +6501,10 @@ def test_bundle_buffer_pool_exposes_existing_transport_pool_readonly():
         transfer.buffer_pool = None
 
 
-def test_materialize_ranges_batch_shares_one_transfer() -> None:
+def test_materialize_ranges_batch_shares_one_transfer(monkeypatch) -> None:
+    prepare = Mock(wraps=sos._prepare_member_ranges)
+    monkeypatch.setattr(sos, "_prepare_member_ranges", prepare)
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
     store, transfer = make_transfer()
     left = bytes(range(64))
     right = bytes(range(64, 128))
@@ -6543,40 +6547,40 @@ def test_materialize_ranges_batch_shares_one_transfer() -> None:
     )
 
     assert store.get_into_ranges_calls == before + 1
+    assert prepare.call_count == 2  # One plan per object, including at the budget.
     assert bytes(left_buf.raw) == left[8:24]
     assert bytes(right_buf.raw) == right[4:20]
     assert len(results) == 2
     assert results[0].objects["payload"].ptr == ctypes.addressof(left_buf)
 
 
-def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch) -> None:
+@pytest.mark.parametrize("payloads", [(b"abcdef",), (b"ab", b"cdef")])
+def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch, payloads) -> None:
     monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
     store, transfer = make_transfer()
-    payload = bytes(range(8))
-    ref = transfer.put_structured_object(structured_payload(payload=payload))
-    buf = ctypes.create_string_buffer(3)
-    before = store.get_into_ranges_calls
-
-    transfer.materialize_ranges_batch(
-        [
-            (
-                transfer.read_spec(ref),
-                [
-                    StructuredMemberRange("payload", 0, 1, 0),
-                    StructuredMemberRange("payload", 2, 1, 1),
-                    StructuredMemberRange("payload", 4, 1, 2),
-                ],
-                {
-                    "payload": raw_destination(
-                        ctypes.addressof(buf), 3, buf, pre_registered=True
-                    )
-                },
-            )
+    requests = []
+    buffers = []
+    for payload in payloads:
+        ref = transfer.put_structured_object(structured_payload(payload=payload))
+        ranges = [
+            StructuredMemberRange("payload", i, 1, i // 2)
+            for i in range(0, len(payload), 2)
         ]
-    )
+        buf = ctypes.create_string_buffer(len(ranges))
+        buffers.append(buf)
+        dest = raw_destination(
+            ctypes.addressof(buf), len(ranges), buf, pre_registered=True
+        )
+        requests.append((transfer.read_spec(ref), ranges, {"payload": dest}))
 
-    assert store.get_into_ranges_calls == before + 2
-    assert bytes(buf.raw) == bytes([payload[0], payload[2], payload[4]])
+    transfer.materialize_ranges_batch(requests)
+
+    # The second object straddles the budget when the first uses one slot.
+    assert [
+        sum(size for columns in sizes for column in columns for size in column)
+        for *_, sizes in store.get_into_ranges_requests
+    ] == [2, 1]
+    assert b"".join(buf.raw for buf in buffers) == b"ace"
 
 
 def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
