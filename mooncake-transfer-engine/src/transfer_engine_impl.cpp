@@ -257,6 +257,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                 return -1;
             } else {
                 desc.ip_or_host_name = ip_list[0];
+                desc.ip_auto_selected = true;
             }
         }
 
