@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -47,26 +48,28 @@ struct OrphanedSegment {
 // Callers hold the master's state lock: shared to read, exclusive to change.
 class OrphanedSegments {
    public:
-    // Replaces every orphan with `orphans`, whose names and endpoints are
-    // unique.
+    // Replaces every orphan with `orphans`, whose endpoints are unique. Names
+    // may repeat, so the endpoint is the identity and a name resolves only
+    // when exactly one orphan carries it.
     void Reset(std::vector<OrphanedSegment> orphans) {
-        by_name_.clear();
-        name_by_endpoint_.clear();
+        by_endpoint_.clear();
+        endpoints_by_name_.clear();
         for (auto& orphan : orphans) {
             const std::string name = orphan.info.segment_name;
-            name_by_endpoint_[orphan.info.transport_endpoint] = name;
-            by_name_[name] = std::move(orphan);
+            const std::string endpoint = orphan.info.transport_endpoint;
+            endpoints_by_name_[name].push_back(endpoint);
+            by_endpoint_.emplace(endpoint, std::move(orphan));
         }
     }
 
-    bool empty() const { return by_name_.empty(); }
+    bool empty() const { return by_endpoint_.empty(); }
 
     // Visits each orphaned segment that still accounts for non-zero memory.
     template <typename Func>
     void ForEachChargedSegment(Func&& fn) const {
-        for (const auto& [name, orphan] : by_name_) {
+        for (const auto& [endpoint, orphan] : by_endpoint_) {
             if (orphan.charged_bytes > 0) {
-                fn(name, orphan.charged_bytes);
+                fn(orphan.info.segment_name, orphan.charged_bytes);
             }
         }
     }
@@ -75,43 +78,69 @@ class OrphanedSegments {
     // same endpoint takes over its allocator, lifetime, charge, and replicas,
     // so the buffers restored before stay alive and are still re-adopted.
     const OrphanedSegment* FindAtEndpoint(const std::string& endpoint) const {
-        auto it = name_by_endpoint_.find(endpoint);
-        return it == name_by_endpoint_.end() ? nullptr : FindByName(it->second);
+        auto it = by_endpoint_.find(endpoint);
+        return it == by_endpoint_.end() ? nullptr : &it->second;
     }
 
-    // Validates that a client presenting `segment` does not contradict an
-    // orphan it names, or name two different ones.
+    // Validates that a client presenting `segment` does not contradict the
+    // orphan at its exact endpoint. A name is only a fallback, and an
+    // ambiguous repeated name is rejected when no endpoint disambiguates it.
     ErrorCode Validate(const Segment& segment) const {
-        const OrphanedSegment* by_endpoint =
-            FindAtEndpoint(segment.te_endpoint);
-        const OrphanedSegment* by_name = FindByName(segment.name);
-        if (by_endpoint != nullptr && by_name != nullptr &&
-            by_endpoint != by_name) {
+        if (const auto* by_endpoint = FindAtEndpoint(segment.te_endpoint)) {
+            return CheckMatch(*by_endpoint, segment);
+        }
+        const auto* endpoints = FindEndpointsByName(segment.name);
+        if (endpoints == nullptr) {
+            return ErrorCode::OK;
+        }
+        if (endpoints->size() != 1) {
             return ErrorCode::INVALID_PARAMS;
         }
-        const OrphanedSegment* orphan =
-            by_endpoint != nullptr ? by_endpoint : by_name;
-        return orphan == nullptr ? ErrorCode::OK : CheckMatch(*orphan, segment);
+        const auto* by_name = FindAtEndpoint(endpoints->front());
+        return by_name == nullptr ? ErrorCode::INVALID_PARAMS
+                                  : CheckMatch(*by_name, segment);
     }
 
     // The orphan matching `segment`, or nullptr when none matches.
     const OrphanedSegment* Find(const Segment& segment) const {
-        const OrphanedSegment* orphan = FindByName(segment.name);
-        return orphan != nullptr &&
-                       CheckMatch(*orphan, segment) == ErrorCode::OK
-                   ? orphan
+        const OrphanedSegment* by_endpoint =
+            FindAtEndpoint(segment.te_endpoint);
+        if (by_endpoint != nullptr) {
+            return CheckMatch(*by_endpoint, segment) == ErrorCode::OK
+                       ? by_endpoint
+                       : nullptr;
+        }
+        const auto* endpoints = FindEndpointsByName(segment.name);
+        if (endpoints == nullptr || endpoints->size() != 1) {
+            return nullptr;
+        }
+        const auto* by_name = FindAtEndpoint(endpoints->front());
+        return by_name != nullptr &&
+                       CheckMatch(*by_name, segment) == ErrorCode::OK
+                   ? by_name
                    : nullptr;
     }
 
     // Ends the orphan `segment` re-adopts, releasing its placeholder allocator
     // and standby charge now that the mounted allocator owns usage accounting.
     void Adopt(const Segment& segment) {
-        if (Find(segment) == nullptr) {
+        const auto* orphan = Find(segment);
+        if (orphan == nullptr) {
             return;
         }
-        OrphanedSegment orphan = std::move(by_name_.at(segment.name));
-        name_by_endpoint_.erase(orphan.info.transport_endpoint);
-        by_name_.erase(segment.name);
+        const std::string endpoint = orphan->info.transport_endpoint;
+        const std::string name = orphan->info.segment_name;
+        by_endpoint_.erase(endpoint);
+        auto names = endpoints_by_name_.find(name);
+        if (names != endpoints_by_name_.end()) {
+            auto& endpoints = names->second;
+            endpoints.erase(
+                std::remove(endpoints.begin(), endpoints.end(), endpoint),
+                endpoints.end());
+            if (endpoints.empty()) {
+                endpoints_by_name_.erase(names);
+            }
+        }
     }
 
    private:
@@ -128,13 +157,15 @@ class OrphanedSegments {
         return ErrorCode::OK;
     }
 
-    const OrphanedSegment* FindByName(const std::string& name) const {
-        auto it = by_name_.find(name);
-        return it == by_name_.end() ? nullptr : &it->second;
+    const std::vector<std::string>* FindEndpointsByName(
+        const std::string& name) const {
+        auto it = endpoints_by_name_.find(name);
+        return it == endpoints_by_name_.end() ? nullptr : &it->second;
     }
 
-    std::unordered_map<std::string, OrphanedSegment> by_name_;
-    std::unordered_map<std::string, std::string> name_by_endpoint_;
+    std::unordered_map<std::string, OrphanedSegment> by_endpoint_;
+    std::unordered_map<std::string, std::vector<std::string>>
+        endpoints_by_name_;
 };
 
 }  // namespace mooncake
