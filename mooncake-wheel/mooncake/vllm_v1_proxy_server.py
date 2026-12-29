@@ -210,25 +210,54 @@ async def stream_service_response(
             yield chunk
 
 
+def num_sequences(req_data: dict) -> int:
+    """Number of sequences vLLM serves for a completions or chat request.
+
+    vLLM runs every prompt of a prompt list, and every one of the n samples,
+    as its own engine request with its own KV blocks, but the prefill response
+    carries a single kv_transfer_params, which the decoder would then apply to
+    every sequence.
+    """
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and prompt and not isinstance(prompt[0], int):
+        num_prompts = len(prompt)  # several text or token-id prompts
+    else:
+        num_prompts = 0 if prompt in (None, "") else 1
+    embeds = req_data.get("prompt_embeds")
+    if embeds is not None:
+        num_prompts += len(embeds) if isinstance(embeds, list) else 1
+    try:
+        n = int(req_data.get("n") or 1)  # vLLM also accepts "2" or 2.0
+    except (TypeError, ValueError):
+        n = 1
+    return max(num_prompts, 1) * max(n, 1)
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
         request_id = str(uuid.uuid4())
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
+        if num_sequences(req_data) > 1:
+            # One KV handoff cannot serve several sequences: the decoder
+            # prefills them itself.
+            prefill_client_info = None
+            req_data.pop("kv_transfer_params", None)
+        else:
+            # Get the next prefill client in round-robin fashion
+            prefill_client_info = get_next_client(request.app, "prefill")
 
-        # Send request to prefill service
-        response = await send_request_to_service(
-            prefill_client_info, api, req_data, request_id
-        )
+            # Send request to prefill service
+            response = await send_request_to_service(
+                prefill_client_info, api, req_data, request_id
+            )
 
-        # Extract the needed fields
-        response_json = response.json()
-        await response.aclose()  # CRITICAL: Release connection back to pool
-        kv_transfer_params = response_json.get("kv_transfer_params", {})
-        if kv_transfer_params:
-            req_data["kv_transfer_params"] = kv_transfer_params
+            # Extract the needed fields
+            response_json = response.json()
+            await response.aclose()  # CRITICAL: Release connection back to pool
+            kv_transfer_params = response_json.get("kv_transfer_params", {})
+            if kv_transfer_params:
+                req_data["kv_transfer_params"] = kv_transfer_params
 
         # Get the next decode client in round-robin fashion
         decode_client_info = get_next_client(request.app, "decode")
