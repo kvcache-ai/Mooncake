@@ -226,16 +226,17 @@ class WorkerPool {
     std::vector<std::thread> worker_thread_;
     std::atomic<bool> workers_running_;
 
-    std::atomic<int> parked_worker_count_;
+    alignas(64) std::atomic<int> parked_worker_count_;
 
-    // The poll worker updates these on every poll pass. The monitor worker
-    // reads them when CQ entries stay outstanding, so a transfer timeout can
-    // be distinguished from a stalled poller.
-    std::atomic<uint64_t> last_poll_ts_ns_{0};
+    // The poll worker updates these (throttled to avoid per-poll atomic RMW
+    // and notify overhead). The monitor worker reads them when CQ entries stay
+    // outstanding, so a transfer timeout can be distinguished from a stalled
+    // poller.
+    alignas(64) std::atomic<uint64_t> last_poll_ts_ns_{0};
     std::atomic<uint64_t> last_poll_interval_ns_{0};
     std::atomic<uint64_t> max_poll_interval_ns_{0};
 
-    std::mutex posted_slices_mutex_;
+    alignas(64) std::mutex posted_slices_mutex_;
     std::unordered_set<Transport::Slice *> posted_slices_;
 
     std::atomic<int> redispatch_counter_;
@@ -270,7 +271,8 @@ class WorkerPool {
     std::vector<std::unordered_map<SegmentID, PendingRedispatch>>
         pending_redispatch_;
 
-    std::atomic<uint64_t> submitted_slice_count_, processed_slice_count_;
+    alignas(64) std::atomic<uint64_t> submitted_slice_count_;
+    alignas(64) std::atomic<uint64_t> processed_slice_count_;
     std::atomic<uint64_t> recovery_activate_after_ns_{0};
     // Fatal async event that owns the inactive context, or -1 when none does.
     // The 1 Hz port poll resumes only IBV_EVENT_PORT_ERR.

@@ -353,21 +353,25 @@ class Transport {
         // Any slice that does not match the single-slice, sealed, same-batch
         // fast path falls back to markSuccess().
         static void markSuccessBatch(const std::vector<Slice *> &slices) {
-            if (slices.empty()) return;
+            markSuccessBatch(slices.data(), slices.size());
+        }
+
+        static void markSuccessBatch(Slice *const *slices, size_t count) {
+            if (!slices || count == 0) return;
             TransferTask *first_task =
                 slices[0] ? slices[0]->task.load(std::memory_order_acquire)
                           : nullptr;
             const BatchID batch_id = first_task ? first_task->batch_id : 0;
             if (!batch_id) {
-                for (auto *s : slices) {
-                    if (s) s->markSuccess();
+                for (size_t i = 0; i < count; ++i) {
+                    if (slices[i]) slices[i]->markSuccess();
                 }
                 return;
             }
             auto &batch_desc = toBatchDesc(batch_id);
             if (batch_desc.event_enabled) {
-                for (auto *s : slices) {
-                    if (s) s->markSuccess();
+                for (size_t i = 0; i < count; ++i) {
+                    if (slices[i]) slices[i]->markSuccess();
                 }
                 return;
             }
@@ -383,7 +387,7 @@ class Transport {
             TransferTask *ready[kBlockSize];
 
             uint64_t batch_completed = 0;
-            size_t remaining = slices.size();
+            size_t remaining = count;
             while (remaining > 0) {
                 const size_t n =
                     remaining < kBlockSize ? remaining : kBlockSize;

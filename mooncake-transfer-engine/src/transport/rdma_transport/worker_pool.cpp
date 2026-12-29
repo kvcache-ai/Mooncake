@@ -1636,38 +1636,68 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (context_.cqCount() <= 0) return 0;
     if (thread_id < 0 || thread_id >= worker_count_) return 0;
 
-    const uint64_t poll_ts = getCurrentTimeInNano();
-    const uint64_t previous_poll_ts =
-        last_poll_ts_ns_.exchange(poll_ts, std::memory_order_release);
-    last_poll_ts_ns_.notify_all();
-    if (previous_poll_ts > 0 && poll_ts > previous_poll_ts) {
-        const uint64_t interval = poll_ts - previous_poll_ts;
-        last_poll_interval_ns_.store(interval, std::memory_order_relaxed);
-        uint64_t previous_max =
-            max_poll_interval_ns_.load(std::memory_order_relaxed);
-        while (interval > previous_max &&
-               !max_poll_interval_ns_.compare_exchange_weak(
-                   previous_max, interval, std::memory_order_relaxed)) {
+    // Defer timestamp publication on empty polls (throttled to 10 ms) to avoid
+    // per-poll atomic RMW, cache-line bouncing, and unconditional notify_all()
+    // in busy loops. Non-empty polls still record the exact poll timestamp (for
+    // rail latency accounting and tests), and the first 0 -> nonzero transition
+    // always notifies immediately (for last_poll_ts_ns_.wait() callers).
+    constexpr uint64_t kPollTsUpdateIntervalNs = 10000000ull;  // 10 ms
+    const int64_t raw_poll_ts = getCurrentTimeInNano();
+    const uint64_t poll_ts =
+        raw_poll_ts > 0 ? static_cast<uint64_t>(raw_poll_ts) : 0;
+    auto record_poll_ts = [&](uint64_t ts) {
+        if (ts == 0) return;
+        const uint64_t previous_poll_ts =
+            last_poll_ts_ns_.exchange(ts, std::memory_order_release);
+        if (previous_poll_ts == 0) {
+            last_poll_ts_ns_.notify_all();
+        } else if (ts > previous_poll_ts) {
+            const uint64_t interval = ts - previous_poll_ts;
+            last_poll_interval_ns_.store(interval, std::memory_order_relaxed);
+            uint64_t previous_max =
+                max_poll_interval_ns_.load(std::memory_order_relaxed);
+            while (interval > previous_max &&
+                   !max_poll_interval_ns_.compare_exchange_weak(
+                       previous_max, interval, std::memory_order_relaxed)) {
+            }
         }
-    }
+    };
+    auto maybe_record_idle_poll_ts = [&]() {
+        const uint64_t cached_poll_ts =
+            last_poll_ts_ns_.load(std::memory_order_relaxed);
+        if (poll_ts > 0 &&
+            (cached_poll_ts == 0 || poll_ts < cached_poll_ts ||
+             poll_ts - cached_poll_ts >= kPollTsUpdateIntervalNs)) {
+            record_poll_ts(poll_ts);
+        }
+    };
 
     constexpr size_t kPollCount = 256;
     const int cq_index = cqIndexForPostingThread(thread_id);
-    if (cq_index < 0) return 0;
-    if (!context_.cq(cq_index)) return 0;
+    if (cq_index < 0) {
+        maybe_record_idle_poll_ts();
+        return 0;
+    }
+    if (!context_.cq(cq_index)) {
+        maybe_record_idle_poll_ts();
+        return 0;
+    }
     ibv_wc wc[kPollCount];
     int nr_poll = context_.poll(kPollCount, wc, cq_index);
     if (nr_poll < 0) {
+        maybe_record_idle_poll_ts();
         LOG(ERROR) << "Worker: Failed to poll completion queues";
         return nr_poll;
     }
     if (nr_poll == 0) {
+        maybe_record_idle_poll_ts();
         if (context_.dcEnabled() &&
             context_.dcContext()->hasPendingRecovery(thread_id)) {
             context_.dcContext()->processDciRecovery(thread_id);
         }
         return 0;
     }
+    record_poll_ts(poll_ts);
 
     int wr_retired = 0;
     const bool use_fifo =
@@ -1877,22 +1907,9 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
         }
     }
     if (all_success) {
-#ifndef USE_EVENT_DRIVEN_COMPLETION
-        Transport::BatchID pinned_batch_id = 0;
-        uint64_t batch_completed = 0;
-        auto flush_pinned_batch = [&]() {
-            if (!pinned_batch_id) return;
-            auto &bd = Transport::toBatchDesc(pinned_batch_id);
-            if (batch_completed) {
-                bd.finished_task_count.fetch_add(batch_completed,
-                                                 std::memory_order_acq_rel);
-            }
-            bd.active_completion_callbacks.fetch_sub(1,
-                                                     std::memory_order_acq_rel);
-            pinned_batch_id = 0;
-            batch_completed = 0;
-        };
-#endif
+        constexpr size_t kStackBatchSize = 256;
+        Transport::Slice *completed_slices[kStackBatchSize];
+        size_t batch_count = 0;
         for (size_t i = 0; i < wc_count; ++i) {
             const auto &wc = wc_arr[i];
             Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
@@ -1905,40 +1922,16 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
             if (slice->rdma.auto_gid_token.observe_success) {
                 recordAutoGidDataPathSuccess(slice);
             }
-#ifndef USE_EVENT_DRIVEN_COMPLETION
-            Transport::TransferTask *t =
-                slice->task.load(std::memory_order_acquire);
-            const Transport::BatchID bid = t ? t->batch_id : 0;
-            if (bid && !Transport::toBatchDesc(bid).event_enabled &&
-                __atomic_load_n(&t->slice_count, __ATOMIC_ACQUIRE) == 1 &&
-                __atomic_load_n(&t->completion_state, __ATOMIC_ACQUIRE) ==
-                    Transport::Slice::kCompletionSealBit) {
-                if (bid != pinned_batch_id) {
-                    flush_pinned_batch();
-                    Transport::toBatchDesc(bid)
-                        .active_completion_callbacks.fetch_add(
-                            1, std::memory_order_acq_rel);
-                    pinned_batch_id = bid;
-                }
-                slice->status = Transport::Slice::SUCCESS;
-                __atomic_store_n(&t->transferred_bytes, slice->length,
-                                 __ATOMIC_RELAXED);
-                __atomic_store_n(&t->success_slice_count, 1, __ATOMIC_RELEASE);
-                __atomic_store_n(&t->completion_published, true,
-                                 __ATOMIC_RELEASE);
-                __atomic_store_n(&t->completion_state,
-                                 Transport::Slice::kCompletionSealBit | 1,
-                                 __ATOMIC_RELEASE);
-                ++batch_completed;
-                continue;
+            completed_slices[batch_count++] = slice;
+            if (batch_count == kStackBatchSize) {
+                Transport::Slice::markSuccessBatch(completed_slices,
+                                                   batch_count);
+                batch_count = 0;
             }
-            flush_pinned_batch();
-#endif
-            slice->markSuccess();
         }
-#ifndef USE_EVENT_DRIVEN_COMPLETION
-        flush_pinned_batch();
-#endif
+        if (batch_count > 0) {
+            Transport::Slice::markSuccessBatch(completed_slices, batch_count);
+        }
         processed_slice_count_.fetch_add(static_cast<int>(wc_count));
         markContextSuccess();
         return;
