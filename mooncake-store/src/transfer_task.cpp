@@ -887,6 +887,9 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
             case TransferStatusEnum::TIMEOUT: {
+                if (*classic_status == TransferStatusEnum::TIMEOUT) {
+                    has_timeout_ = true;
+                }
                 std::vector<tent::TransferStatus> task_statuses;
                 auto list_s =
                     tent_engine_->getTransferStatus(batch_id_, task_statuses);
@@ -894,6 +897,9 @@ void TransferEngineOperationState::check_task_status() {
                     for (size_t i = 0; i < task_statuses.size(); ++i) {
                         if (task_statuses[i].s != tent::COMPLETED) {
                             failed_task_ids_.push_back(i);
+                            if (task_statuses[i].s == tent::TIMEOUT) {
+                                has_timeout_ = true;
+                            }
                         }
                     }
                 }
@@ -911,7 +917,8 @@ void TransferEngineOperationState::check_task_status() {
                                << " completed with failure status "
                                << static_cast<int>(*classic_status);
                 }
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                set_result_internal(has_timeout_ ? ErrorCode::TRANSFER_TIMEOUT
+                                                 : ErrorCode::TRANSFER_FAIL);
                 return;
             }
             default:
@@ -951,6 +958,9 @@ void TransferEngineOperationState::check_task_status() {
                 VLOG(1) << "Transfer failed for batch " << batch_id_ << " task "
                         << i << " with status " << static_cast<int>(status.s);
 #endif
+                if (status.s == TransferStatusEnum::TIMEOUT) {
+                    has_timeout_ = true;
+                }
                 failed_task_ids_.push_back(i);
                 ++next_pending_task_;
                 break;
@@ -971,7 +981,8 @@ void TransferEngineOperationState::check_task_status() {
         LOG(ERROR) << "Batch " << batch_id_
                    << " completed with task failures: task_ids=[" << oss.str()
                    << "]";
-        ec = ErrorCode::TRANSFER_FAIL;
+        ec = has_timeout_ ? ErrorCode::TRANSFER_TIMEOUT
+                          : ErrorCode::TRANSFER_FAIL;
     }
 
     set_result_internal(ec);

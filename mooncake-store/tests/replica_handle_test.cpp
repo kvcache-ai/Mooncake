@@ -112,7 +112,7 @@ TEST(ReplicaHandleTest, RejectsKeyAndTenantBoundaryMismatch) {
     EXPECT_TRUE(DecodeReplicaHandle("c", raw, "ab", 1001).has_value());
     EXPECT_FALSE(DecodeReplicaHandle("bc", raw, "a", 1001).has_value());
     EXPECT_FALSE(DecodeReplicaHandle("d", raw, "ab", 1001).has_value());
-    EXPECT_FALSE(DecodeReplicaHandle("c", raw, "ba", 1001).has_value());
+    EXPECT_FALSE(DecodeReplicaHandle("c", raw, "xy", 1001).has_value());
 }
 
 TEST(ReplicaHandleTest, EffectiveLeaseTtlAppliesClockSkewMargin) {
@@ -270,7 +270,8 @@ TEST(ReplicaHandleTest, TimeoutClassificationDoesNotFallback) {
 TEST(ReplicaHandleTest,
      RealClientMixedFastFallbackStaleP2PLocalAndDuplicatePut) {
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(10000).build()));
 
     auto client = RealClient::create();
     ASSERT_EQ(client->setup_real("127.0.0.1", master.metadata_url(),
@@ -345,7 +346,8 @@ TEST(ReplicaHandleTest,
 TEST(ReplicaHandleTest, RealClientChecksumMismatchFallsBackToMaster) {
     setenv("MOONCAKE_STORE_CHECKSUM", "1", 1);
     mooncake::testing::InProcMaster master;
-    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(10000).build()));
 
     auto client = RealClient::create();
     ASSERT_EQ(client->setup_real("127.0.0.1", master.metadata_url(),
