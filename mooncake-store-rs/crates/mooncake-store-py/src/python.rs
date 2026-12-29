@@ -2277,11 +2277,11 @@ mod tests {
     use std::time::Duration;
 
     use mooncake_store_client::MooncakeCompatibilityFacade;
+    use mooncake_store_core::RouteStore;
     use mooncake_store_core::{
         ClientEpoch, ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor,
-        MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
-        RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-        StoreError,
+        NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState,
+        RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
     };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
     use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
@@ -2379,7 +2379,7 @@ mod tests {
     fn build_real_store_with_dispatcher_scope_and_metadata(
         name: &str,
         compat_scope: &str,
-        metadata: Arc<dyn MetadataBackend>,
+        metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
     ) -> PyMooncakeDistributedStore {
         build_real_store_with_default_scope(name, compat_scope, metadata, None, None)
     }
@@ -2387,7 +2387,7 @@ mod tests {
     fn build_real_store_with_default_scope(
         name: &str,
         compat_scope: &str,
-        metadata: Arc<dyn MetadataBackend>,
+        metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
         domain: Option<&str>,
         object_set: Option<&str>,
     ) -> PyMooncakeDistributedStore {
@@ -3646,7 +3646,7 @@ mod tests {
             release.clone(),
             entered_tx,
         ));
-        let metadata: Arc<dyn MetadataBackend> = metadata;
+
         let store_a = build_real_store_with_dispatcher_scope_and_metadata(
             "py-cache-race-a",
             "default",
@@ -4797,7 +4797,7 @@ mod tests {
         let fail_route_lookup = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+        let metadata = Arc::new(
             BlockingHealthMetadata::new_with_route_lookup(
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
@@ -4908,7 +4908,7 @@ mod tests {
         let fail_route_lookup = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+        let metadata = Arc::new(
             BlockingHealthMetadata::new_with_route_lookup(
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),

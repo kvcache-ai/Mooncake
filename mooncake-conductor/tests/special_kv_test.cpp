@@ -2,10 +2,13 @@
 #include <json/json.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "conductor/kvevent/conductor_service.h"
@@ -1217,6 +1220,207 @@ TEST(SpecialKVDeployment,
     // p2 never received the deployment: its reader keeps an empty domain set,
     // so the same shared copy stays invisible. This pins the pre-fix behaviour.
     EXPECT_EQ(hits.at("p2").cpu_share, 0);
+}
+
+TEST(SpecialKV, MultiInstanceHybridQueryMatchesFilteredSingleInstanceQueries) {
+    // Verify the single-pass multi-candidate HybridIndex::Query path produces
+    // identical per-instance, per-rank, and per-tier results to querying each
+    // instance individually across dense, window, and checkpoint groups plus
+    // mixed engine and shared-domain replicas.
+    auto g0 = Group("full", MatchPolicy::kDense, 16);
+    g0.parts = {"k", "v"};
+    auto g1 = Group("win", MatchPolicy::kWindow, 16, 32);
+    g1.parts = {"w"};
+    auto g2 = Group("state", MatchPolicy::kCheckpoint, 16);
+    g2.parts = {"s"};
+    auto layout = Layout({g0, g1, g2});
+
+    PrefixCacheTable table;
+    const auto hashes = Hashes();
+    ASSERT_EQ(hashes.size(), 10u);
+
+    constexpr int kInstances = 10;
+    constexpr int kRanks = 3;
+    for (int inst = 0; inst < kInstances; ++inst) {
+        const std::string id = "p" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            auto reg = Registration(layout, id, rank);
+            reg.readable_domains = (inst % 2 == 0)
+                                       ? std::set<std::string>{"pool-a"}
+                                       : std::set<std::string>{"pool-b"};
+            ASSERT_TRUE(table.Register(reg).error.empty());
+        }
+    }
+
+    // Store varied engine prefixes across dense/window/checkpoint groups.
+    for (int inst = 0; inst < kInstances; ++inst) {
+        const std::string id = "p" + std::to_string(inst);
+        for (int rank = 0; rank < kRanks; ++rank) {
+            const size_t depth = 1 + ((inst * 3 + rank * 2) % 8);
+            std::vector<ProjectedPrefix> pref;
+            for (size_t i = 0; i < depth; ++i)
+                pref.push_back(hashes[i].projected);
+            const auto tier =
+                (rank == 0) ? StorageTier::kDevice : StorageTier::kCpuLocal;
+            for (size_t g : {size_t{0}, size_t{1}}) {
+                GroupMutation gm{
+                    .context = Context(),
+                    .prefixes = pref,
+                    .group = g,
+                    .part = std::nullopt,
+                    .tier = tier,
+                    .owner = EngineOwner{"s-" + id + "-" + std::to_string(rank),
+                                         id, rank},
+                    .storage_domain = ""};
+                ASSERT_EQ(table.StoreGrouped(gm), "");
+            }
+            if (depth >= 2) {
+                GroupMutation cp{
+                    .context = Context(),
+                    .prefixes = {hashes[depth - 1].projected},
+                    .group = 2,
+                    .part = std::nullopt,
+                    .tier = tier,
+                    .owner = EngineOwner{"s-" + id + "-" + std::to_string(rank),
+                                         id, rank},
+                    .storage_domain = ""};
+                ASSERT_EQ(table.StoreGrouped(cp), "");
+            }
+        }
+    }
+
+    // Add shared multi-part replicas in pool-a extending prefix through
+    // block 7.
+    for (size_t i = 0; i < 8; ++i) {
+        for (size_t part = 0; part < 2; ++part) {
+            GroupMutation gm{
+                .context = Context(),
+                .prefixes = {hashes[i].projected},
+                .group = 0,
+                .part = part,
+                .tier = StorageTier::kCpuShare,
+                .owner = SharedObjectOwner{"store", "be",
+                                           "obj-0-" + std::to_string(part)},
+                .storage_domain = "pool-a"};
+            ASSERT_EQ(table.StoreGrouped(gm), "");
+        }
+        GroupMutation gm1{.context = Context(),
+                          .prefixes = {hashes[i].projected},
+                          .group = 1,
+                          .part = size_t{0},
+                          .tier = StorageTier::kCpuShare,
+                          .owner = SharedObjectOwner{"store", "be", "obj-1"},
+                          .storage_domain = "pool-a"};
+        ASSERT_EQ(table.StoreGrouped(gm1), "");
+    }
+    GroupMutation cp_shared{.context = Context(),
+                            .prefixes = {hashes[7].projected},
+                            .group = 2,
+                            .part = size_t{0},
+                            .tier = StorageTier::kDisk,
+                            .owner = SharedObjectOwner{"store", "be", "obj-2"},
+                            .storage_domain = "pool-a"};
+    ASSERT_EQ(table.StoreGrouped(cp_shared), "");
+
+    const auto all_hits = table.Query(Context(), Tokens());
+    ASSERT_EQ(all_hits.size(), static_cast<size_t>(kInstances));
+    for (int inst = 0; inst < kInstances; ++inst) {
+        const std::string id = "p" + std::to_string(inst);
+        const auto single = table.Query(Context(), Tokens(), std::nullopt, id);
+        ASSERT_EQ(single.size(), 1u);
+        EXPECT_EQ(all_hits.at(id), single.at(id)) << "instance=" << id;
+        // pool-a readers reach the shared disk checkpoint at 8 * 16 = 128.
+        if (inst % 2 == 0) {
+            EXPECT_EQ(all_hits.at(id).disk, 128) << "instance=" << id;
+        }
+    }
+}
+
+TEST(SpecialKV, ConcurrentTaggedRegistrationNeverProducesCrossFormatSaltedHit) {
+    auto layout = Layout({Group("full", MatchPolicy::kDense, 16)});
+    const ContextKey context = Context();
+    const std::string salt = "hybrid-salt-race";
+    const auto tokens = Tokens(512);
+
+    std::string err;
+    auto untagged_strategy =
+        CreateHashStrategy(Profile(), &err, HashDomain::kRaw, std::nullopt,
+                           VllmExtraKeyFormat::kUntagged);
+    ASSERT_NE(untagged_strategy, nullptr) << err;
+    std::vector<HashBlock> untagged_blocks;
+    ASSERT_EQ(
+        untagged_strategy->Compute(context, tokens, salt, &untagged_blocks),
+        "");
+
+    auto tagged_strategy =
+        CreateHashStrategy(Profile(), &err, HashDomain::kRaw, std::nullopt,
+                           VllmExtraKeyFormat::kTagged);
+    ASSERT_NE(tagged_strategy, nullptr) << err;
+    std::vector<HashBlock> tagged_blocks;
+    ASSERT_EQ(tagged_strategy->Compute(context, tokens, salt, &tagged_blocks),
+              "");
+    ASSERT_NE(untagged_blocks[0].projected, tagged_blocks[0].projected);
+
+    for (int round = 0; round < 32; ++round) {
+        PrefixCacheTable table;
+        auto old_reg = Registration(layout, "old", 0);
+        old_reg.extra_key_format = std::nullopt;
+        ASSERT_TRUE(table.Register(old_reg).error.empty());
+        GroupMutation shared_untagged{
+            .context = context,
+            .prefixes = {untagged_blocks[0].projected},
+            .group = 0,
+            .part = size_t{0},
+            .tier = StorageTier::kCpuShare,
+            .owner = SharedObjectOwner{"store", "be", "obj-untagged"},
+            .storage_domain = "pool"};
+        ASSERT_EQ(table.StoreGrouped(shared_untagged), "");
+
+        std::barrier gate(2);
+        std::atomic<bool> done{false};
+        struct ScopeDone {
+            std::atomic<bool>& flag;
+            ~ScopeDone() { flag.store(true, std::memory_order_release); }
+        };
+        std::jthread registrar([&] {
+            ScopeDone signal_done{done};
+            gate.arrive_and_wait();
+            auto new_reg = Registration(layout, "new-tagged", 0);
+            new_reg.extra_key_format = VllmExtraKeyFormat::kTagged;
+            ASSERT_TRUE(table.Register(new_reg).error.empty());
+            GroupMutation engine_tagged{
+                .context = context,
+                .prefixes = {tagged_blocks[0].projected,
+                             tagged_blocks[1].projected},
+                .group = 0,
+                .part = std::nullopt,
+                .tier = StorageTier::kDevice,
+                .owner = EngineOwner{"s-new-tagged-0", "new-tagged", 0},
+                .storage_domain = ""};
+            ASSERT_EQ(table.StoreGrouped(engine_tagged), "");
+        });
+
+        gate.arrive_and_wait();
+        do {
+            const auto res = table.Query(context, tokens, salt);
+            ASSERT_TRUE(res.contains("old"));
+            if (!res.contains("new-tagged")) {
+                EXPECT_EQ(res.at("old").cpu_share, 16);
+            } else {
+                EXPECT_EQ(res.at("old").disk, 0);
+                const auto& hit = res.at("new-tagged");
+                EXPECT_TRUE(hit.device == 0 || hit.device == 32);
+                EXPECT_EQ(hit.cpu_share, hit.device);
+                EXPECT_EQ(hit.disk, hit.device);
+            }
+        } while (!done.load(std::memory_order_acquire));
+        registrar.join();
+
+        const auto final_res = table.Query(context, tokens, salt);
+        ASSERT_TRUE(final_res.contains("new-tagged"));
+        EXPECT_EQ(final_res.at("old").disk, 0);
+        EXPECT_EQ(final_res.at("new-tagged").device, 32);
+    }
 }
 
 }  // namespace

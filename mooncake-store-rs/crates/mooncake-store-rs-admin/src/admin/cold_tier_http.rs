@@ -98,8 +98,13 @@ fn route_cold_tier_device_request(
                 Ok(payload) => payload,
                 Err(response) => return response,
             };
+            let status = if payload.dry_run {
+                "200 OK"
+            } else {
+                "202 Accepted"
+            };
             match service.drain_cold_tier_device(tenant, &device_id, payload) {
-                Ok(response) => http_json_response("200 OK", &response),
+                Ok(response) => http_json_response(status, &response),
                 Err(error) => http_store_error(error),
             }
         }

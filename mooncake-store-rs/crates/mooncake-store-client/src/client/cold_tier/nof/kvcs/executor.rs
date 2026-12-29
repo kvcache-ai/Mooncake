@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use mooncake_store_core::{Result, StoreError};
 
+use super::capi::*;
 use super::*;
 use crate::client::cold_tier::nof::{
     NofBacking, NofHealth, NofPhysicalDelete, NofPhysicalDeleteRequest, NofPhysicalRead,
@@ -320,9 +321,11 @@ mod low_level {
     //! KVCS Low-Level SDK executor for the provider-addressed physical KV contract.
 
     use std::collections::BTreeSet;
+    use std::ffi::c_int;
 
     use mooncake_store_core::{Result, StoreError};
 
+    use super::super::capi::*;
     use super::super::*;
     use super::{
         NofHealth, NofPhysicalDelete, NofPhysicalDeleteRequest, NofPhysicalRead,
