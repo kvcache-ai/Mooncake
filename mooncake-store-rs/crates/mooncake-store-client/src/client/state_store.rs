@@ -2520,7 +2520,7 @@ impl StorageOwnerState {
             let Some(mut allocator) = self.allocator.try_lock() else {
                 return;
             };
-            if !allocator.publication_backpressure && !allocator.unknown_over_budget() {
+            if allocator.unknown.is_empty() {
                 return;
             }
             for _ in 0..allocator.unknown.len().min(Self::PUBLICATION_BATCH) {

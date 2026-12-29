@@ -764,7 +764,6 @@ struct LocalAllocatorState {
     pending_publication_bytes: u64,
     unknown: hashlink::LinkedHashMap<AllocationIdentity, UnknownPublication>,
     unknown_bytes: u64,
-    publication_backpressure: bool,
 
     reconcile_candidate_cursor: Option<AllocationIdentity>,
 }
@@ -1548,7 +1547,7 @@ impl LocalAllocatorState {
     }
 
     fn ensure_pending_publication_capacity(
-        &mut self,
+        &self,
         length_bytes: u64,
         lifecycle: AllocationLifecycleConfig,
     ) -> Result<()> {
@@ -1557,8 +1556,6 @@ impl LocalAllocatorState {
         if next_count > lifecycle.max_pending_publications
             || next_bytes > lifecycle.max_pending_publication_bytes
         {
-            // Small reservations can exhaust the ledger before the byte budget.
-            self.publication_backpressure = !self.unknown.is_empty();
             return Err(StoreError::Backpressure(format!(
                 "pending publication ledger is full: entries={}/{} bytes={}/{}",
                 self.pending_publication_count,
@@ -1628,7 +1625,6 @@ impl LocalAllocatorState {
                 self.remove_pending_publication_ready(*next_attempt_at_ms, &identity);
                 if let Some(entry) = self.unknown.remove(&identity) {
                     self.unknown_bytes -= entry.bytes;
-                    self.publication_backpressure = false;
                 }
             }
         }

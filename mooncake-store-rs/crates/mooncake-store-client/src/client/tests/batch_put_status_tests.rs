@@ -577,6 +577,26 @@ fn unknown_put_client(
 }
 
 #[test]
+fn route_cas_unknown_rechecks_without_backpressure() {
+    let (client, _, directory) = unknown_put_client(RouteControlMode::MetadataOnly);
+    assert!(matches!(
+        client.put("unknown", b"tiny"),
+        Err(StoreError::RouteCasUnknown(_))
+    ));
+    assert!(!client.allocator.lock().unknown_over_budget());
+    let route = directory.delayed.as_ref().unwrap().get().unwrap();
+    assert!(
+        directory
+            .inner
+            .compare_and_swap_object_route(&client.lease, &route.key, None, Some(route))
+            .unwrap()
+            .applied
+    );
+    wait_for_unknown_put(|| client.allocator.lock().unknown_bytes == 0);
+    assert_eq!(client.get("unknown").unwrap(), b"tiny");
+}
+
+#[test]
 fn route_cas_unknown_full_ledger_rechecks_below_byte_budget() {
     let (client, _, directory) = unknown_put_client(RouteControlMode::EmbeddedWrh);
     assert!(matches!(
