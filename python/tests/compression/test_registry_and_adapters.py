@@ -1,4 +1,4 @@
-"""Unit tests for registry discovery, Store adapter, P/D, and optional KVServe."""
+"""Unit tests for registry discovery, Store adapter, P/D, and paged codecs."""
 
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ from mooncake.compression import (
     BoundedSlotPool,
     CodecCapabilities,
     CodecRegistry,
+    CompressedChunkResult,
+    CompressionError,
+    CapacityExceededError,
     FormatMismatchError,
     HostBufferView,
     HostDeflateProvider,
@@ -42,7 +45,6 @@ from mooncake.compression import (
     plan_pd_transfer_blocks,
     validate_pd_frame_header,
 )
-from mooncake.compression.providers.kvserve import KVServePagedProvider
 
 
 def _make_fake_structured_provider() -> object:
@@ -88,7 +90,7 @@ def test_lazy_import_and_entry_point_discovery() -> None:
     code = (
         "import sys, mooncake.compression as mc\n"
         "codecs = mc.list_codecs()\n"
-        "assert 'deflate-raw-v1' in codecs and 'kvserve' in codecs\n"
+        "assert 'deflate-raw-v1' in codecs \n"
         "assert 'torch' not in sys.modules and 'kvserve_v1' not in sys.modules\n"
     )
     subprocess.run(
@@ -98,6 +100,9 @@ def test_lazy_import_and_entry_point_discovery() -> None:
     )
 
     registry = CodecRegistry(register_defaults=True)
+    assert "kvserve" not in registry.list_providers(discover=False)
+    with pytest.raises(TypeError, match="level"):
+        registry.resolve("deflate", discover=False, level=3)
     loaded: list[str] = []
 
     class _MockEP:
@@ -106,13 +111,13 @@ def test_lazy_import_and_entry_point_discovery() -> None:
 
         def load(self):
             loaded.append(self.name)
-            return lambda level=5: HostDeflateProvider(level=level)
+            return HostDeflateProvider
 
     with patch("mooncake.compression.registry.entry_points", return_value=[_MockEP()]):
         assert "custom-codec" in registry.list_providers(discover=True)
         assert loaded == []
-        inst = registry.resolve("custom-codec", level=3)
-        assert isinstance(inst, HostDeflateProvider) and inst.level == 3
+        inst = registry.resolve("custom-codec", backend="qat")
+        assert isinstance(inst, HostDeflateProvider) and inst.backend == "qat"
         assert loaded == ["custom-codec"]
 
     deflate = create_codec("deflate")
@@ -192,6 +197,29 @@ def test_native_deflate_bridge_and_refusal() -> None:
         assert adapter.get_batch(["a"], dsts=[dest])[0].ok
         assert (bytes(dest) if isinstance(dest, bytearray) else buf.raw) == b"hello-a"
 
+    def into(keys, ptrs, capacities, backend):
+        assert (
+            keys == ["a", "b", "missing", "small"]
+            and capacities == [7, 7, 7, 7]
+            and backend == "cpu"
+        )
+        ctypes.memmove(ptrs[0], b"hello-a", 7)
+        return [7, -801, -704, -10]
+
+    store.batch_get_compressed_into = into
+    targets = [bytearray(12) for _ in range(5)] + [b"readonly"]
+    with patch.object(store, "get_compressed_batch", side_effect=AssertionError):
+        res = adapter.get_batch(
+            ["a", "b", "missing", "small", "", "readonly"], dsts=targets, max_output=7
+        )
+        assert res[0].bytes_read == 7 and targets[0][:7] == b"hello-a"
+        assert (
+            isinstance(res[1].error, FormatMismatchError)
+            and res[2].ok
+            and res[2].bytes_read == 0
+        )
+        assert isinstance(res[3].error, CapacityExceededError)
+        assert not res[4].ok and not res[5].ok
     cfg = types.SimpleNamespace(session_ids=["s1", "s2"], replica_num=2)
     calls = []
 
@@ -373,75 +401,75 @@ def test_self_framed_put_fallback_and_partial_isolation() -> None:
     assert not read_res[2].ok and isinstance(read_res[2].error, FormatMismatchError)
 
 
-def test_pd_session_and_kv_codec_adapter() -> None:
-    profile_hex = hashlib.sha256(b"test-profile").hexdigest()
+class _PagedCodec:
+    capabilities = CodecCapabilities(
+        KV_CODEC_FORMAT_ID,
+        frozenset({"pd", "store"}),
+        "device",
+        "kv_paged",
+        "manifest_inline",
+    )
+    wire_profile = hashlib.sha256(b"test-profile").hexdigest()
+    alternatives = ()
 
-    class _Buf:
-        def __init__(self, b: bytearray) -> None:
-            self._b = b
-            self._arr = (ctypes.c_uint8 * len(b)).from_buffer(b)
+    def __init__(self, slots=1):
+        self.slots = [ctypes.create_string_buffer(320) for _ in range(slots)]
+        self.restores = []
 
-        def data_ptr(self) -> int:
-            return ctypes.addressof(self._arr)
+    def slot_count(self):
+        return len(self.slots)
 
-        def numel(self) -> int:
-            return len(self._b)
+    def slot_buffers(self, sid):
+        addr = ctypes.addressof(self.slots[sid])
+        return ((addr, 256), (addr + 256, 64), (0, 0))
 
-        def element_size(self) -> int:
-            return 1
+    def plan_chunk(self, sid, blocks, part, valid):
+        return sid, blocks[0][0], part
 
-    class _Runtime:
-        wire_profile = profile_hex
-        standard_wire_profile = hashlib.sha256(b"fallback-profile").hexdigest()
+    def compress(self, plan):
+        sid, block, part = plan
+        ptr = ctypes.addressof(self.slots[sid])
+        ctypes.memmove(ptr, bytes((block, part)), 2)
+        ctypes.memmove(ptr + 256, b"AUX0", 4)
+        desc = StoreManifest(part, (2, 4, 0), 64, bytes.fromhex(self.wire_profile))
+        return CompressedChunkResult(
+            ((ptr, 2), (ptr + 256, 4), (0, 0)), desc.to_bytes(), 64
+        )
 
-        def __init__(self, slots=1):
-            self.slots = [
-                types.SimpleNamespace(
-                    arena_a=_Buf(bytearray(256)), aux=_Buf(bytearray(64)), raw_tail=None
-                )
-                for _ in range(slots)
-            ]
-            self.restores = []
+    def decompress(self, plan, lengths, desc, *, synchronize):
+        sid, block, part = plan
+        payload = self.slots[sid][: lengths[0]]
+        assert payload == bytes((block, part))
+        self.restored = (
+            sid,
+            part,
+            lengths[0],
+            StoreManifest.from_bytes(desc).decoded_bytes,
+            payload,
+        )
+        self.restores.append((block, part))
 
-        def aux_bytes(self, kv_part, valid_tokens) -> int:
-            return 4
+    def synchronize_slot(self, sid):
+        pass
 
-        def compress(self, slot_id, blocks, kv_part, *, valid_tokens_by_group):
-            slot = self.slots[slot_id]
-            slot.arena_a._b[:2] = bytes((blocks[0][0], kv_part))
-            slot.aux._b[:4] = b"AUX0"
-            return types.SimpleNamespace(
-                codec_bytes=2, u8_bytes=64, raw_tail_bytes=0, event=None
-            )
 
-        def compress_into(
-            self, slot_id, blocks, kv_part, *, valid_tokens_by_group, output, auxiliary
-        ):
-            output._b[:6] = b"BANKED"
-            auxiliary._b[:4] = b"AUXB"
-            self.used_output_bank = True
-            return types.SimpleNamespace(
-                codec_bytes=6, u8_bytes=64, raw_tail_bytes=0, event=None
-            )
+class _InlineStore:
+    def get_into_ranges(self, ptrs, keys, dst, src, sizes):
+        names = [key for [key] in keys]
+        self.reads.append(names)
+        assert dst == src == [[[0]]] * len(names) and sizes == [[[64]]] * len(names)
+        out = []
+        for addr, key in zip(ptrs, names, strict=True):
+            data = self.kv.get(key, b"")[:64]
+            ctypes.memmove(addr, data, len(data))
+            out.append([[len(data) or -1]])
+        return out
 
-        def decompress(
-            self,
-            slot_id,
-            blocks,
-            kv_part,
-            cbytes,
-            dbytes,
-            *,
-            valid_tokens_by_group,
-            wire_profile=None,
-        ):
-            payload = bytes(self.slots[slot_id].arena_a._b[:cbytes])
-            assert payload == bytes((blocks[0][0], kv_part))
-            self.restored = (slot_id, kv_part, cbytes, dbytes, payload)
-            self.restored_wire_profile = wire_profile
-            self.restores.append((blocks[0][0], kv_part))
 
-    class _MultiBufStore:
+def test_pd_session_and_kv_codec_adapter():
+    profile_hex = _PagedCodec.wire_profile
+
+    class _MultiBufStore(_InlineStore):
         def __init__(self) -> None:
             self.kv: dict[str, bytes] = {}
             self.registered: set[int] = set()
@@ -482,13 +510,20 @@ def test_pd_session_and_kv_codec_adapter() -> None:
                 out.append(off)
             return out
 
-    rt = _Runtime()
-    provider = KVServePagedProvider(rt)
+    rt = provider = _PagedCodec()
     reg = build_pd_registration(provider, page_size=16, execution="decode")
     assert (
         reg["version"] == PD_PROTOCOL_VERSION
         and reg["static_offset_prefetch_supported"] is False
     )
+    for local in ("encode", "decode", "both"):
+        for remote in ("encode", "decode", "both", "invalid"):
+            other = dict(reg, execution=remote)
+            if remote == "invalid" or (remote == local and local != "both"):
+                with pytest.raises(UnsupportedCapabilityError):
+                    negotiate_pd_peer([profile_hex], other, local_role=local)
+            else:
+                negotiate_pd_peer([profile_hex], other, local_role=local)
     peer = negotiate_pd_peer(
         [profile_hex], reg, local_role="encode", expected_page_size=16
     )
@@ -531,21 +566,35 @@ def test_pd_session_and_kv_codec_adapter() -> None:
     )
     assert st_p == [0] and written > 0
     assert adapter.batch_is_exist(["r1"], parts=(0,)) == [1]
-    assert (
-        f"__mc_codec__/{KV_CODEC_FORMAT_ID}/{profile_hex[:16]}/r1:k:manifest"
-        in store.kv
-    )
-    rt.slots[0].arena_a._b[:] = b"\xff" * 256
+    assert f"__mc_codec__/{KV_CODEC_FORMAT_ID}/{profile_hex[:16]}/r1:k" in store.kv
+    rt.slots[0][:256] = b"\xff" * 256
     st_g, total_r = adapter.get_paged_blocks(
         ["r1"], [[[0, 1]]], valid_tokens_by_group=[{0: 16}], parts=(0,)
     )
     assert st_g == [0] and total_r > 0 and rt.restored == (0, 0, 2, 64, b"\x00\x00")
+    # A replacement after the range read may have the same size but new boundaries.
+    key = adapter.key_for_part("r1", 0)
+    original = store.batch_get_into_multi_buffers
+
+    def replace_before_read(*args):
+        store.kv[key] = (
+            StoreManifest(0, (3, 3, 0), 64, bytes.fromhex(profile_hex)).to_bytes()
+            + b"abcdef"
+        )
+        return original(*args)
+
+    store.batch_get_into_multi_buffers = replace_before_read
+    rt.restores.clear()
+    assert adapter.get_paged_blocks(
+        ["r1"], [[[0, 1]]], valid_tokens_by_group=[{0: 16}], parts=(0,)
+    )[0] == [-1]
+    assert not rt.restores
     adapter.close()
     assert store.registered == set()
 
-    batch_rt = _Runtime(slots=2)
+    batch_rt = _PagedCodec(slots=2)
     batch_store = _MultiBufStore()
-    batch_adapter = StoreCompressionAdapter(batch_store, KVServePagedProvider(batch_rt))
+    batch_adapter = StoreCompressionAdapter(batch_store, batch_rt)
     batch_adapter.register_header_buffers()
     keys = ["a", "b", "c"]
     blocks = [[[i]] for i in range(3)]
@@ -553,21 +602,24 @@ def test_pd_session_and_kv_codec_adapter() -> None:
     statuses, written = batch_adapter.put_paged_blocks(
         keys, blocks, valid_tokens_by_group=valid
     )
-    assert statuses == [0, 0, 0] and written == 6 * (76 + 6)
-    assert [len(call) for call in batch_store.writes] == [4, 4, 2, 2]
+    assert statuses == [0, 0, 0] and written == 6 * (64 + 6)
+    assert [len(call) for call in batch_store.writes] == [2, 2, 1, 1]
+    assert len(batch_store.kv) == 6 and not any(
+        k.endswith(":manifest") for k in batch_store.kv
+    )
     # All six manifests are fetched together, then payloads double-buffer at slots//2=1.
     statuses, read = batch_adapter.get_paged_blocks(
         keys, blocks, valid_tokens_by_group=valid
     )
-    assert statuses == [0, 0, 0] and read == written
+    assert statuses == [0, 0, 0] and read == written + 6 * 64
     assert [len(call) for call in batch_store.reads] == [6, 1, 1, 1, 1, 1, 1]
-    assert all(key.endswith(":manifest") for key in batch_store.reads[0])
+    assert set(batch_store.reads[0]) == set(batch_store.kv)
     assert sorted(batch_rt.restores) == [
         (i, part) for i in range(3) for part in range(2)
     ]
     # Missing and corrupt manifests fail independently; the good page is restored.
-    del batch_store.kv[batch_adapter.key_for_part("a", 0, manifest=True)]
-    batch_store.kv[batch_adapter.key_for_part("b", 1, manifest=True)] = b"x" * 76
+    del batch_store.kv[batch_adapter.key_for_part("a", 0)]
+    batch_store.kv[batch_adapter.key_for_part("b", 1)] = b"x" * 64
     batch_rt.restores.clear()
     statuses, _ = batch_adapter.get_paged_blocks(
         keys, blocks, valid_tokens_by_group=valid
@@ -594,22 +646,14 @@ def test_pd_session_and_kv_codec_adapter() -> None:
         keys, blocks, valid_tokens_by_group=valid, replicate_config=cfg
     )
     assert statuses == [-1, 0, 0]
-    assert [c.group_ids for c in submitted] == [
-        ["a", "a", "b"],
-        ["b"],
-        ["b", "b"],
-        ["c", "c"],
-        ["c", "c"],
-    ]
-    assert submitted[0].prefix_positions == [0, 0, 16]
-    assert submitted[0].kv_cache_kinds == [1, 1, 2] and submitted[0].replica_num == 2
-    assert submitted[2].per_key_preferred_hca_names == [["b"], ["b"]]
+    assert [c.group_ids for c in submitted] == [["a", "b"], ["b"], ["c"], ["c"]]
+    assert submitted[0].prefix_positions == [0, 16]
+    assert submitted[0].kv_cache_kinds == [1, 2] and submitted[0].replica_num == 2
+    assert submitted[1].per_key_preferred_hca_names == [["b"]]
     assert cfg.group_ids == keys
     batch_adapter.close()
     assert not batch_store.registered
-    narrow = StoreCompressionAdapter(
-        batch_store, KVServePagedProvider(batch_rt), slicer=BatchSlicer(1, 76)
-    )
+    narrow = StoreCompressionAdapter(batch_store, batch_rt, slicer=BatchSlicer(1, 64))
     narrow.register_header_buffers()
     statuses, _ = narrow.get_paged_blocks(
         keys[2:], blocks[2:], valid_tokens_by_group=valid[2:]
@@ -617,77 +661,6 @@ def test_pd_session_and_kv_codec_adapter() -> None:
     assert statuses == [0]
     assert all(len(call) == 1 for call in batch_store.reads[-4:])
     narrow.close()
-
-    bank_pay, bank_aux = bytearray(256), bytearray(64)
-    enc = provider.compress(
-        provider.plan_chunk(0, [[0, 1]], 0, {0: 16}),
-        output_bank=(_Buf(bank_pay), _Buf(bank_aux)),
-    )
-    assert not provider.requires_in_place_encode(
-        provider.plan_chunk(0, [[0, 1]], 0, {0: 16})
-    )
-    assert rt.used_output_bank and bytes(bank_pay[:6]) == b"BANKED"
-    assert enc.buffers[1][1] == 4
-    with pytest.raises(FormatMismatchError, match="auxiliary"):
-        provider.decompress(
-            provider.plan_chunk(0, [[0, 1]], 0, {0: 16}),
-            (2, 5, 0),
-            StoreManifest(0, 2, 64, 5, 0, bytes.fromhex(profile_hex)).to_bytes(),
-        )
-    alt_hex = rt.standard_wire_profile
-    provider.decompress(
-        provider.plan_chunk(0, [[0, 1]], 0, {0: 16}),
-        (2, 4, 0),
-        StoreManifest(0, 2, 64, 4, 0, bytes.fromhex(alt_hex)).to_bytes(),
-    )
-    assert rt.restored_wire_profile == alt_hex
-
-
-def test_raw_tail_requires_retained_codec_slot() -> None:
-    """Output-bank callers must explicitly choose the slot for a terminal tail."""
-
-    def buf(ptr, nbytes):
-        return types.SimpleNamespace(
-            data_ptr=lambda: ptr, numel=lambda: nbytes, element_size=lambda: 1
-        )
-
-    def encode(*args, **kwargs):
-        return types.SimpleNamespace(
-            codec_bytes=6, u8_bytes=64, raw_tail_bytes=12, event=None
-        )
-
-    runtime = types.SimpleNamespace(
-        wire_profile="ab" * 32,
-        slots=[
-            types.SimpleNamespace(
-                arena_a=buf(100, 64), aux=buf(200, 16), raw_tail=buf(300, 16)
-            )
-        ],
-        layout=types.SimpleNamespace(raw_tail_bytes=lambda part, valid: 12),
-        aux_bytes=lambda part, valid: 4,
-        compress=encode,
-    )
-    provider = KVServePagedProvider(runtime)
-    plan = provider.plan_chunk(0, [[0, 1]], 0, {0: 15})
-    bank = (buf(400, 64), buf(500, 16))
-    with patch.object(runtime, "compress_into", create=True) as into:
-        assert provider.requires_in_place_encode(plan)
-        with pytest.raises(UnsupportedCapabilityError, match="retained codec slot"):
-            provider.compress(plan, output_bank=bank)
-        into.assert_not_called()
-        result = provider.compress(plan)
-        assert result.buffers == ((100, 6), (200, 4), (300, 12))
-        assert StoreManifest.from_bytes(result.descriptor).lengths == (6, 4, 12)
-
-    # Unknown tail geometry is conservative; a backend unexpectedly reporting
-    # a tail on the detached path must never expose a nonzero null span.
-    del runtime.layout
-    assert provider.requires_in_place_encode(plan)
-    runtime.layout = types.SimpleNamespace(raw_tail_bytes=lambda part, valid: 0)
-    runtime.compress_into = encode
-    assert not provider.requires_in_place_encode(plan)
-    with pytest.raises(FormatMismatchError, match="raw_tail exceeds"):
-        provider.compress(plan, output_bank=bank)
 
 
 def test_compression_packaging_rules() -> None:
@@ -708,72 +681,33 @@ def test_compression_packaging_rules() -> None:
         in (repo_root / "scripts" / "build_wheel.sh").read_text()
     )
     assert ENTRY_POINT_GROUP == "mooncake.compression.providers"
-    assert StoreManifest(0, 1, 2, 0, 0, b"a" * 32).component_id == 0
+    assert StoreManifest(0, (1,), 2, b"a" * 32).component_id == 0
 
 
 def test_store_alternatives_and_async_wave_overlap() -> None:
-    import threading
-    import time
-
-    primary = hashlib.sha256(b"primary-prof").hexdigest()
-    alt = hashlib.sha256(b"alt-prof").hexdigest()
-
-    class _Buf:
-        def __init__(self, n: int) -> None:
-            self._b = bytearray(n)
-            self._a = (ctypes.c_uint8 * n).from_buffer(self._b)
-
-        def data_ptr(self) -> int:
-            return ctypes.addressof(self._a)
-
-        def numel(self) -> int:
-            return len(self._b)
-
-        def element_size(self) -> int:
-            return 1
+    primary, alt = "ab" * 32, "cd" * 32
+    started, overlapped = Event(), Event()
 
     class _Event:
-        def __init__(self, delay_s: float) -> None:
-            self._delay_s = delay_s
-            self._done = time.monotonic() + delay_s
+        def synchronize(self):
+            assert overlapped.wait(3)
 
-        def synchronize(self) -> None:
-            rem = self._done - time.monotonic()
-            if rem > 0:
-                time.sleep(rem)
-
-    class _PipeRuntime:
+    class _PipeRuntime(_PagedCodec):
         wire_profile = primary
-        standard_wire_profile = alt
+        alternatives = (alt,)
 
-        def __init__(self) -> None:
-            self.slots = [
-                types.SimpleNamespace(arena_a=_Buf(64), aux=_Buf(16), raw_tail=None)
-                for _ in range(4)
-            ]
-            self.seen_profiles: list[str | None] = []
-            self.decomp_started = threading.Event()
-            self.fetch_during_decomp = False
+        def __init__(self):
+            super().__init__(4)
+            self.seen_profiles = []
 
-        def aux_bytes(self, kv_part, valid_tokens) -> int:
-            return 4
+        def decompress(self, plan, lengths, desc, *, synchronize):
+            if lengths[1] != 4:
+                raise FormatMismatchError("wrong auxiliary size")
+            self.seen_profiles.append(StoreManifest.from_bytes(desc).profile.hex())
+            started.set()
+            return _Event()
 
-        def decompress(
-            self,
-            slot_id,
-            blocks,
-            kv_part,
-            cbytes,
-            dbytes,
-            *,
-            valid_tokens_by_group,
-            wire_profile=None,
-        ):
-            self.seen_profiles.append(wire_profile)
-            self.decomp_started.set()
-            return _Event(0.04)
-
-    class _PipeStore:
+    class _PipeStore(_InlineStore):
         def __init__(self, rt: _PipeRuntime) -> None:
             self.rt = rt
             self.kv: dict[str, bytes] = {}
@@ -784,8 +718,9 @@ def test_store_alternatives_and_async_wave_overlap() -> None:
 
         def batch_get_into_multi_buffers(self, ks, ptrs_l, sizes_l):
             self.reads.append(list(ks))
-            if not ks[0].endswith(":manifest") and self.rt.decomp_started.is_set():
-                self.rt.fetch_during_decomp = True
+            if ks[0].endswith(":v") and not overlapped.is_set():
+                assert started.wait(3)
+                overlapped.set()
             out = []
             for k, ps, ss in zip(ks, ptrs_l, sizes_l, strict=True):
                 blob = self.kv.get(k)
@@ -801,23 +736,23 @@ def test_store_alternatives_and_async_wave_overlap() -> None:
 
     rt = _PipeRuntime()
     store = _PipeStore(rt)
-    adapter = StoreCompressionAdapter(store, KVServePagedProvider(rt))
+    adapter = StoreCompressionAdapter(store, rt)
     adapter.register_header_buffers()
     # Store 5 keys (odd tail < bank_w=2) under alternate profile tag; verify fallback + overlap.
     alt_bytes = bytes.fromhex(alt)
     for i in range(5):
         for p in (0, 1):
-            mk = adapter.key_for_part(f"k{i}", p, manifest=True, profile_tag=alt[:16])
             pk = adapter.key_for_part(f"k{i}", p, profile_tag=alt[:16])
-            store.kv[mk] = StoreManifest(p, 2, 64, 4, 0, alt_bytes).to_bytes()
-            store.kv[pk] = b"ABAUX0"
+            store.kv[pk] = (
+                StoreManifest(p, (2, 4, 0), 64, alt_bytes).to_bytes() + b"ABAUX0"
+            )
     statuses, read_b = adapter.get_paged_blocks(
         [f"k{i}" for i in range(5)],
         [[[i]] for i in range(5)],
         valid_tokens_by_group=[{0: 16}] * 5,
     )
-    assert statuses == [0, 0, 0, 0, 0] and read_b == 10 * (76 + 6)
-    assert rt.fetch_during_decomp is True
+    assert statuses == [0, 0, 0, 0, 0] and read_b == 10 * (128 + 6)
+    assert overlapped.is_set()
     assert rt.seen_profiles == [alt] * 10
     store.batch_is_exist = lambda keys: [int(k in store.kv) for k in keys]
     assert adapter.batch_is_exist(["k0", "missing"]) == [1, 0]
@@ -830,11 +765,11 @@ def test_store_alternatives_and_async_wave_overlap() -> None:
             parts=parts,
         )[0]
 
-    mk = adapter.key_for_part("k0", 0, manifest=True)
-    store.kv[mk] = StoreManifest(0, 3, 64, 4, 0, bytes.fromhex(primary)).to_bytes()
+    mk = adapter.key_for_part("k0", 0)
+    store.kv[mk] = StoreManifest(0, (3, 4, 0), 64, bytes.fromhex(primary)).to_bytes()
     assert read(["k0"]) == [0] and rt.seen_profiles[-1] == alt
-    store.kv[mk] = StoreManifest(0, 3, 64, 3, 0, bytes.fromhex(primary)).to_bytes()
-    store.kv[adapter.key_for_part("k0", 0)] = b"ABC123"
+    store.kv[mk] = StoreManifest(0, (3, 3, 0), 64, bytes.fromhex(primary)).to_bytes()
+    store.kv[mk] += b"ABC123"
     before = len(rt.seen_profiles)
     assert read(["k0", "k1"]) == [-1, 0]
     assert len(rt.seen_profiles) == before + 1
@@ -926,19 +861,18 @@ def test_host_config_slicing_and_invalid_destination():
 
 
 def test_failed_launch_drains_next_bank(monkeypatch):
-    from mooncake.compression import store_adapter
+    from mooncake.compression import paged_adapter as store_adapter
 
     started, resume, drained = Event(), Event(), Event()
     profile = "ab" * 32
 
     def fetch(keys, ptrs, sizes):
         for k, ps in zip(keys, ptrs, strict=True):
-            if k.endswith(":manifest"):
-                desc = StoreManifest(
-                    int(k.endswith(":v:manifest")), 2, 64, 0, 0, bytes.fromhex(profile)
-                )
-                ctypes.memmove(ps[0], desc.to_bytes(), 76)
-            elif k.endswith(":v"):
+            desc = StoreManifest(
+                int(k.endswith(":v")), (2, 0, 0), 64, bytes.fromhex(profile)
+            )
+            ctypes.memmove(ps[0], desc.to_bytes(), 64)
+            if len(ps) > 1 and k.endswith(":v"):
                 started.set()
                 assert resume.wait(5)
                 drained.set()
@@ -950,10 +884,15 @@ def test_failed_launch_drains_next_bank(monkeypatch):
 
     buffers = [ctypes.create_string_buffer(2) for _ in range(2)]
     store = types.SimpleNamespace(
-        batch_put_from_multi_buffers=lambda: None, batch_get_into_multi_buffers=fetch
+        batch_put_from_multi_buffers=lambda: None,
+        batch_get_into_multi_buffers=fetch,
+        get_into_ranges=lambda ptrs, ks, dst, src, ss: [
+            [[n]]
+            for n in fetch([k[0] for k in ks], [[p] for p in ptrs], [s[0] for s in ss])
+        ],
     )
     provider = types.SimpleNamespace(
-        capabilities=KVServePagedProvider.capabilities,
+        capabilities=_PagedCodec.capabilities,
         wire_profile=profile,
         slot_count=lambda: 2,
         slot_buffers=lambda i: ((ctypes.addressof(buffers[i]), 2), (0, 0), (0, 0)),
@@ -977,3 +916,173 @@ def test_failed_launch_drains_next_bank(monkeypatch):
     finally:
         resume.set()
         adapter.close()
+
+
+def test_paged_concurrent_headers_and_registration():
+    entered, resume = Event(), Event()
+    addresses = []
+
+    def put(keys, ptrs, sizes):
+        addr = ptrs[0][0]
+        addresses.append(addr)
+        if "/a:" in keys[0]:
+            entered.set()
+            assert resume.wait(3)
+        assert ctypes.string_at(ptrs[0][1], 2) == bytes(
+            (1 if "/a:" in keys[0] else 2, 0)
+        )
+        return [0]
+
+    store = types.SimpleNamespace(
+        get_into_ranges=lambda *a: [],
+        batch_put_from_multi_buffers=put,
+        batch_get_into_multi_buffers=lambda *args: [],
+        register_buffer=lambda *args: 0,
+        unregister_buffer=lambda addr: 0,
+    )
+    a = StoreCompressionAdapter(store, _PagedCodec(2), slicer=BatchSlicer(2))
+    [(base, size)] = a.register_header_buffers()
+    assert not a.register_header_buffers()
+
+    def write(key, i):
+        return a.put_paged_blocks(
+            [key], [[[i]]], valid_tokens_by_group=[{0: 16}], parts=(0,)
+        )[0]
+
+    with ThreadPoolExecutor(1) as ex:
+        first = ex.submit(write, "a", 1)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(RuntimeError, match="idle"):
+                a.unregister_header_buffers()
+            assert write("b", 2) == [0]
+            assert len(set(addresses)) == 2 and all(
+                base <= p < base + size for p in addresses
+            )
+        finally:
+            resume.set()
+        assert first.result() == [0]
+    a.close()
+
+
+def test_header_capacity_and_retryable_cleanup():
+    released = []
+
+    def unregister(addr):
+        released.append(addr)
+        return -1 if len(released) == 1 else 0
+
+    def read(ptrs, keys, dst, src, sizes):
+        assert ptrs == [base] and sizes == [[[size]]]
+        return [[[-1]]]
+
+    store = types.SimpleNamespace(
+        batch_put_from_multi_buffers=lambda *args: [],
+        get_into_ranges=read,
+        batch_get_into_multi_buffers=lambda *args: [],
+        register_buffer=lambda *args: 0,
+        unregister_buffer=unregister,
+    )
+    provider = _PagedCodec(2)
+    stopped = []
+    provider.shutdown = lambda: stopped.append(True)
+    a = StoreCompressionAdapter(store, provider, slicer=BatchSlicer(1))
+    [(base, size)] = a.register_header_buffers()
+    a.slicer.max_items = 32
+    assert a.get_paged_blocks(
+        ["a", "b"], [[[0]], [[1]]], valid_tokens_by_group=[{0: 1}] * 2
+    )[0] == [-1, -1]
+    with pytest.raises(IndexError):
+        a._hdr_span(1)
+    with patch.object(
+        a._slot_pool, "begin_close", side_effect=RuntimeError("slot drain")
+    ):
+        with pytest.raises(CompressionError, match="slot drain.*unregister_buffer"):
+            a.close()
+    assert stopped == [True] and released == [base]
+    a.close()
+    a.close()
+    assert stopped == [True] and released == [base, base]
+
+
+def test_close_drains_header_registration():
+    entered, release = Event(), Event()
+    calls = []
+
+    def register(addr, size):
+        calls.append(addr)
+        entered.set()
+        assert release.wait(3)
+        return 0
+
+    store = types.SimpleNamespace(
+        batch_put_from_multi_buffers=lambda *a: [],
+        batch_get_into_multi_buffers=lambda *a: [],
+        get_into_ranges=lambda *a: [],
+        register_buffer=register,
+        unregister_buffer=calls.append,
+    )
+    adapter = StoreCompressionAdapter(store, _PagedCodec())
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(adapter.register_header_buffers)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(RuntimeError, match="idle"):
+                adapter.register_header_buffers()
+            with pytest.raises(TimeoutError):
+                adapter.close(drain_timeout=0)
+        finally:
+            release.set()
+        [(addr, _)] = task.result()
+    adapter.close()
+    assert calls == [addr, addr]
+
+
+def test_inline_embedded_store():
+    try:
+        from mooncake.store import MooncakeDistributedStore
+    except ImportError as exc:
+        pytest.skip(str(exc))
+    store = MooncakeDistributedStore()
+    assert (
+        store.setup(
+            "localhost",
+            "P2PHANDSHAKE",
+            64 << 20,
+            16 << 20,
+            "tcp",
+            "",
+            "",
+            enable_embedded_master=True,
+        )
+        == 0
+    )
+    codec = _PagedCodec(2)
+    adapter = StoreCompressionAdapter(store, codec)
+    registered = []
+    try:
+        adapter.register_header_buffers()
+        for slot in codec.slots:
+            addr = ctypes.addressof(slot)
+            assert store.register_buffer(addr, len(slot)) == 0
+            registered.append(addr)
+        keys = ["first", "second"]
+        blocks = [[[7]], [[9]]]
+        valid = [{0: 16}] * 2
+        assert adapter.put_paged_blocks(keys, blocks, valid_tokens_by_group=valid) == (
+            [0, 0],
+            4 * 70,
+        )
+        for slot in codec.slots:
+            slot[:] = bytes(len(slot))
+        assert adapter.batch_is_exist(keys) == [1, 1]
+        assert adapter.get_paged_blocks(keys, blocks, valid_tokens_by_group=valid) == (
+            [0, 0],
+            4 * 134,
+        )
+        assert sorted(codec.restores) == [(7, 0), (7, 1), (9, 0), (9, 1)]
+    finally:
+        adapter.close()
+        for addr in registered:
+            store.unregister_buffer(addr)
+        store.close()

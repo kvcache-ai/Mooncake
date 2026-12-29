@@ -8,7 +8,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 MemoryDomain = Literal["host", "device"]
 LayoutMode = Literal["raw_bytes", "tensor_structured", "kv_paged"]
-WireFraming = Literal["self_framed", "manifest_split"]
+WireFraming = Literal["self_framed", "manifest_inline"]
 ExecutionRole = Literal["both", "encode", "decode"]
 BufferSpan = tuple[int, int]
 
@@ -232,6 +232,11 @@ class HostCodecProvider(Protocol):
 
 @runtime_checkable
 class PagedKVCodecProvider(Protocol):
+    """Independent slots may execute concurrently. Callers must serialize
+    restores to the same target blocks. An encode without an event must be
+    complete on return. A failed slot fence must raise to prevent reuse.
+    """
+
     capabilities: CodecCapabilities
     wire_profile: str
     alternatives: tuple[str, ...]

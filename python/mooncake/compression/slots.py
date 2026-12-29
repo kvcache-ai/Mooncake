@@ -28,22 +28,29 @@ class BoundedSlotPool:
         self._closing = False
 
     def acquire(self, timeout: float | None = None) -> int:
+        return self._acquire(1, timeout)[0]
+
+    def _acquire(self, count: int, timeout: float | None) -> tuple[int, ...]:
+        # Reserve a whole wave atomically. Two callers must never hold partial
+        # banks while each waits for slots owned by the other.
+        if not 1 <= count <= self.slot_count:
+            raise ValueError("Invalid slot count")
         with self._cond:
             ready = self._cond.wait_for(
-                lambda: self._free
+                lambda: len(self._free) >= count
                 or self._closing
-                or len(self._quarantined) == self.slot_count,
+                or self.slot_count - len(self._quarantined) < count,
                 timeout=timeout,
             )
             if self._closing:
                 raise RuntimeError("Compression slot pool is closing")
             if not ready:
                 raise TimeoutError("Timed out acquiring compression slot")
-            if not self._free:
-                raise QuarantinedSlotError("All compression slots are quarantined")
-            slot_id = self._free.popleft()
-            self._active.add(slot_id)
-            return slot_id
+            if len(self._free) < count:
+                raise QuarantinedSlotError("Too few healthy compression slots")
+            slots = tuple(self._free.popleft() for _ in range(count))
+            self._active.update(slots)
+            return slots
 
     def release(self, slot_id: int) -> None:
         self._check_id(slot_id)
@@ -92,21 +99,37 @@ class BoundedSlotPool:
         *,
         on_error_drain: Callable[[int], None] | None = None,
     ) -> Iterator[int]:
-        slot_id = self.acquire(timeout=timeout)
+        with self.lease_many(1, timeout=timeout, on_error_drain=on_error_drain) as ids:
+            yield ids[0]
+
+    @contextmanager
+    def lease_many(
+        self,
+        count: int,
+        *,
+        timeout: float | None = None,
+        on_error_drain: Callable[[int], None] | None = None,
+    ) -> Iterator[tuple[int, ...]]:
+        ids = self._acquire(count, timeout)
         try:
-            yield slot_id
+            yield ids
         except BaseException as exc:
             if on_error_drain is not None:
-                try:
-                    on_error_drain(slot_id)
-                except BaseException as drain_exc:
-                    self.quarantine(slot_id, f"{type(exc).__name__} / {drain_exc}")
-                    raise
+                failure = None
+                for sid in ids:
+                    try:
+                        on_error_drain(sid)
+                    except BaseException as err:
+                        self.quarantine(sid, f"{type(exc).__name__} / {err}")
+                        failure = err
+                if failure is not None:
+                    raise failure from exc
             raise
         finally:
             with self._cond:
-                if slot_id in self._active:
-                    self.release(slot_id)
+                for sid in ids:
+                    if sid in self._active:
+                        self.release(sid)
 
     def _check_id(self, slot_id: int) -> None:
         if type(slot_id) is not int or not 0 <= slot_id < self.slot_count:

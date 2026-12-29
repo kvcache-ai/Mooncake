@@ -61,11 +61,10 @@ from .registry import (
     register_provider,
 )
 from .slots import BatchSlicer, BoundedSlotPool, ReceiveCredits
+from .host_adapter import HostDeflateProvider, plan_host_views
 from .store_adapter import (
-    HostDeflateProvider,
     StoreCompressionAdapter,
     ensure_store_supports_codec,
-    plan_host_views,
 )
 
 __all__ = [

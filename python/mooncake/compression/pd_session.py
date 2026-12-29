@@ -96,8 +96,8 @@ def negotiate_pd_peer(
     if selected is None:
         raise FormatMismatchError(f"No compatible P/D profile in {supported}")
     peer_role = selected.get("execution", "decode")
-    if peer_role not in (
-        ("decode", "both") if local_role == "encode" else ("encode", "both")
+    if peer_role not in ("encode", "decode", "both") or (
+        local_role == peer_role != "both"
     ):
         raise UnsupportedCapabilityError(
             f"Incompatible P/D roles: {local_role} vs {peer_role}"
