@@ -481,6 +481,21 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
                               rpc_threads_default, rpc_server_threads));
     resolver.resolve(keys.rpc_server_threads, rpc_server_threads,
                      rpc_threads_default);
+    {
+        using std::chrono::milliseconds;
+        ControlClient::setRequestTimeout(
+            milliseconds(conf_->get("rpc/request_timeout_ms", int64_t{-1})));
+
+        PeerHealth::Config peer_health;
+        peer_health.enabled = conf_->get("peer_health/enable", true);
+        peer_health.cooldown =
+            milliseconds(conf_->get("peer_health/cooldown_ms", int64_t{5000}));
+        peer_health.probe_interval = milliseconds(
+            conf_->get("peer_health/probe_interval_ms", int64_t{1000}));
+        peer_health.probe_timeout =
+            milliseconds(conf_->get("rpc/probe_timeout_ms", int64_t{2000}));
+        PeerHealth::instance().configure(peer_health);
+    }
     merge_requests_ = resolver.get(*conf_, keys.merge_requests);
     submit_segment_size_ = resolver.get(*conf_, keys.submit_segment_size);
     notify_rpc_fallback_ = conf_->get("notification/rpc_fallback", true);
