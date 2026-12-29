@@ -141,6 +141,7 @@ jobs:
             -DUSE_TENT=ON
             -DUSE_ETCD=ON
             -DSTORE_USE_ETCD=ON
+            -DENABLE_KV_EVENTS=ON
             -DBUILD_UNIT_TESTS=OFF
             -DCMAKE_BUILD_TYPE=Release
             -DPython3_EXECUTABLE="${PYTHON_BIN}"
