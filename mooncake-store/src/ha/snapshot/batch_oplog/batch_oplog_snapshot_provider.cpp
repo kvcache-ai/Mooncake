@@ -152,7 +152,8 @@ bool WaitForCancellation(
 }
 
 AttemptResult ReplaySuffix(
-    const std::string& cluster_id, HaKvBackend& backend, OpLogApplier& applier,
+    const std::string& cluster_id, HaKvBackend& backend,
+    SnapshotObjectStore* external_body_store, OpLogApplier& applier,
     const DurablePrefix* baseline, size_t max_batches_per_poll,
     std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
@@ -160,7 +161,8 @@ AttemptResult ReplaySuffix(
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Replay);
-    OpLogBatchStandbyReader reader(cluster_id, backend, applier);
+    OpLogBatchStandbyReader reader(cluster_id, backend, applier,
+                                   external_body_store);
     const DurablePrefix start =
         baseline == nullptr ? DurablePrefix{} : *baseline;
     if (reader.SetBaselineCursor(start) != ErrorCode::OK) {
@@ -408,8 +410,8 @@ AttemptResult RestorePointer(
         }
     }
 
-    auto suffix = ReplaySuffix(cluster_id, backend, *applier, &baseline,
-                               max_batches_per_poll, poll_interval,
+    auto suffix = ReplaySuffix(cluster_id, backend, &object_store, *applier,
+                               &baseline, max_batches_per_poll, poll_interval,
                                no_progress_timeout, cancelled, wait_cancelled);
     if (suffix.disposition != AttemptDisposition::kSuccess) {
         return suffix;
@@ -445,9 +447,9 @@ AttemptResult RestorePointer(
 
 AttemptResult RestoreCompleteOpLog(
     const std::string& cluster_id, HaKvBackend& backend,
-    StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
-    OpLogApplier* supplied_applier, size_t max_batches_per_poll,
-    std::chrono::milliseconds poll_interval,
+    SnapshotObjectStore& object_store, StandbyMetadataStore& metadata,
+    StandbySegmentRegistry& registry, OpLogApplier* supplied_applier,
+    size_t max_batches_per_poll, std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
     const std::function<bool()>& cancelled,
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
@@ -460,15 +462,15 @@ AttemptResult RestoreCompleteOpLog(
     }
     applier->Recover(0);
     applier->LoadSegmentRegistry({});
-    OpLogBatchStorage storage(cluster_id, backend);
+    OpLogBatchStorage storage(cluster_id, backend, &object_store);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
     if (init_error != ErrorCode::OK) {
         return IsRetryableBackendError(init_error) ? Infrastructure(init_error)
                                                    : Invalid(init_error);
     }
-    auto replay = ReplaySuffix(cluster_id, backend, *applier, nullptr,
-                               max_batches_per_poll, poll_interval,
+    auto replay = ReplaySuffix(cluster_id, backend, &object_store, *applier,
+                               nullptr, max_batches_per_poll, poll_interval,
                                no_progress_timeout, cancelled, wait_cancelled);
     if (replay.disposition != AttemptDisposition::kSuccess) {
         return replay;
@@ -591,10 +593,10 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
     if (minimum_snapshot_batch != 0) {
         return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
     }
-    auto full_replay =
-        RestoreCompleteOpLog(cluster_id_, backend_, metadata, registry, applier,
-                             max_batches_per_poll_, poll_interval_,
-                             no_progress_timeout_, cancelled, wait_cancelled);
+    auto full_replay = RestoreCompleteOpLog(
+        cluster_id_, backend_, object_store_, metadata, registry, applier,
+        max_batches_per_poll_, poll_interval_, no_progress_timeout_, cancelled,
+        wait_cancelled);
     if (cancelled && cancelled()) {
         full_replay = Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     }

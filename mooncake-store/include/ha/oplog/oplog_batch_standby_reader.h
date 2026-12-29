@@ -13,6 +13,7 @@ namespace mooncake {
 
 class HaKvBackend;
 class OpLogApplier;
+class SnapshotObjectStore;
 
 enum class OpLogBatchStandbyPollDisposition {
     OK,
@@ -47,7 +48,8 @@ struct OpLogBatchStandbyPollResult {
 class OpLogBatchStandbyReader {
    public:
     OpLogBatchStandbyReader(std::string cluster_id, HaKvBackend& backend,
-                            OpLogApplier& applier);
+                            OpLogApplier& applier,
+                            SnapshotObjectStore* external_body_store = nullptr);
 
     OpLogBatchStandbyPollResult PollOnce(
         size_t max_batches = kDefaultOpLogStandbyMaxBatchesPerPoll,

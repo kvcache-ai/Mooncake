@@ -562,4 +562,103 @@ TEST(OpLogBatchRecordCodecTest, RejectsInvalidBase64Payload) {
     EXPECT_NE(std::string::npos, reason.find("base64"));
 }
 
+TEST(OpLogBatchPointerCodecTest, DecodesImmutableGoldenVectorAndTruncations) {
+    static constexpr unsigned char kGoldenPointerBytes[] = {
+        0x4D, 0x43, 0x4F, 0x50, 0x01, 0x00, 0x3A, 0x00, 0x00, 0x00, 0x24, 0x00,
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0x16, 0x00, 0x63, 0x2F,
+        0x6F, 0x70, 0x6C, 0x6F, 0x67, 0x5F, 0x62, 0x61, 0x74, 0x63, 0x68, 0x65,
+        0x73, 0x2F, 0x37, 0x2E, 0x6D, 0x63, 0x6F, 0x62, 0x0B, 0x4F, 0xD8, 0x1E};
+    const std::string golden(reinterpret_cast<const char*>(kGoldenPointerBytes),
+                             sizeof(kGoldenPointerBytes));
+
+    const OpLogBatchPointer expected{
+        .batch_id = 7,
+        .first_seq = 10,
+        .last_seq = 25,
+        .body_size = 4096,
+        .body_checksum = 0x12345678u,
+        .body_key = "c/oplog_batches/7.mcob",
+    };
+    const std::string encoded = EncodeOpLogBatchPointer(expected);
+    EXPECT_EQ(golden, encoded);
+    EXPECT_TRUE(IsOpLogBatchPointer(encoded));
+    EXPECT_FALSE(IsOpLogBatchPointer(
+        EncodeOpLogBatchRecord(MakeBatch(1, {MakeEntry(1)}))));
+
+    OpLogBatchPointer decoded;
+    std::string reason;
+    ASSERT_TRUE(DecodeOpLogBatchPointer(encoded, &decoded, &reason)) << reason;
+    EXPECT_EQ(expected, decoded);
+
+    for (size_t cut = 0; cut < golden.size(); ++cut) {
+        OpLogBatchPointer out;
+        EXPECT_NO_THROW(EXPECT_FALSE(
+            DecodeOpLogBatchPointer(golden.substr(0, cut), &out, &reason)));
+    }
+}
+
+TEST(OpLogBatchPointerCodecTest, RejectsCorruptionAndHandlesTlvExtensions) {
+    const OpLogBatchPointer ptr{
+        .batch_id = 42,
+        .first_seq = 100,
+        .last_seq = 200,
+        .body_size = 8192,
+        .body_checksum = 0xCAFEBABEu,
+        .body_key = "clusterA/oplog_batches/00000000000000000042-deadbeef.mcob",
+    };
+    const std::string base = EncodeOpLogBatchPointer(ptr);
+
+    OpLogBatchPointer out;
+    std::string reason;
+
+    auto bad_csum = base;
+    bad_csum[bad_csum.size() - 5] ^= 0x01;
+    EXPECT_FALSE(DecodeOpLogBatchPointer(bad_csum, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("checksum"));
+
+    auto bad_ver = base;
+    bad_ver[4] = 2;
+    EXPECT_FALSE(DecodeOpLogBatchPointer(bad_ver, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("version"));
+
+    auto bad_flags = base;
+    bad_flags[5] = 1;
+    EXPECT_FALSE(DecodeOpLogBatchPointer(bad_flags, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("flags"));
+
+    auto build_with_trailing_tlv = [&](uint8_t tag, std::string val) {
+        std::string frame = base.substr(0, base.size() - 4);
+        frame.push_back(static_cast<char>(tag));
+        const uint32_t vlen = static_cast<uint32_t>(val.size());
+        frame.push_back(static_cast<char>(vlen & 0xFFu));
+        frame.push_back(static_cast<char>((vlen >> 8) & 0xFFu));
+        frame.push_back(static_cast<char>((vlen >> 16) & 0xFFu));
+        frame.push_back(static_cast<char>((vlen >> 24) & 0xFFu));
+        frame.append(val);
+        const uint32_t new_body_len = static_cast<uint32_t>(frame.size() - 10);
+        frame[6] = static_cast<char>(new_body_len & 0xFFu);
+        frame[7] = static_cast<char>((new_body_len >> 8) & 0xFFu);
+        frame[8] = static_cast<char>((new_body_len >> 16) & 0xFFu);
+        frame[9] = static_cast<char>((new_body_len >> 24) & 0xFFu);
+        const uint32_t csum =
+            static_cast<uint32_t>(XXH32(frame.data(), frame.size(), 0));
+        frame.push_back(static_cast<char>(csum & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 8) & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 16) & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 24) & 0xFFu));
+        return frame;
+    };
+
+    ASSERT_TRUE(DecodeOpLogBatchPointer(
+        build_with_trailing_tlv(0x02, "optional-meta"), &out, &reason))
+        << reason;
+    EXPECT_EQ(ptr, out);
+
+    EXPECT_FALSE(DecodeOpLogBatchPointer(
+        build_with_trailing_tlv(0x82, "critical-meta"), &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("critical"));
+}
+
 }  // namespace mooncake::test

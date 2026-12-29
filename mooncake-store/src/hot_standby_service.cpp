@@ -299,7 +299,8 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
         return ErrorCode::INTERNAL_ERROR;
     }
     batch_standby_reader_ = std::make_unique<OpLogBatchStandbyReader>(
-        cluster_id_, *batch_standby_kv_backend_, *oplog_applier_);
+        cluster_id_, *batch_standby_kv_backend_, *oplog_applier_,
+        batch_oplog_object_store_.get());
     if (batch_snapshot_baseline_) {
         const ErrorCode cursor_error =
             batch_standby_reader_->SetBaselineCursor(*batch_snapshot_baseline_);
@@ -336,6 +337,12 @@ void HotStandbyService::SetBatchOpLogSnapshotCoordinator(
     BatchOpLogSnapshotCoordinator* coordinator) {
     batch_oplog_snapshot_coordinator_.store(coordinator,
                                             std::memory_order_release);
+}
+
+void HotStandbyService::SetBatchOpLogObjectStore(
+    std::shared_ptr<SnapshotObjectStore> store) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    batch_oplog_object_store_ = std::move(store);
 }
 
 void HotStandbyService::SetBatchKvBackend(
@@ -518,7 +525,8 @@ ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
     OpLogBatchStandbyReader* reader = batch_standby_reader_.get();
     if (reader == nullptr) {
         local_reader = std::make_unique<OpLogBatchStandbyReader>(
-            cluster_id_, backend, *oplog_applier_);
+            cluster_id_, backend, *oplog_applier_,
+            batch_oplog_object_store_.get());
         reader = local_reader.get();
     }
     const auto initial_retry_delay =
@@ -1039,10 +1047,12 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
         return false;
     };
     std::shared_ptr<BatchOpLogSnapshotProvider> provider;
+    std::shared_ptr<SnapshotObjectStore> external_body_store;
     {
         std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
         if (!lock_while_running(lock)) return ErrorCode::ETCD_CTX_CANCELLED;
         provider = batch_oplog_snapshot_provider_;
+        external_body_store = batch_oplog_object_store_;
     }
     if (!provider) return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
 
@@ -1059,7 +1069,8 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
         });
     if (!restored) return restored.error();
     auto reader = std::make_unique<OpLogBatchStandbyReader>(
-        cluster_id_, *batch_standby_kv_backend_, *applier);
+        cluster_id_, *batch_standby_kv_backend_, *applier,
+        external_body_store.get());
     const DurablePrefix baseline{.batch_id = restored->last_applied_batch_id,
                                  .last_seq = restored->last_applied_seq};
     auto err = reader->SetBaselineCursor(baseline);
@@ -1114,7 +1125,8 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     }
     TestFailPoint::Wait("standby_rebootstrap_before_swap");
     uint64_t current_floor = 0;
-    OpLogBatchStorage storage(cluster_id_, *batch_standby_kv_backend_);
+    OpLogBatchStorage storage(cluster_id_, *batch_standby_kv_backend_,
+                              external_body_store.get());
     err = storage.ReadCompactionFloor(current_floor);
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST)
         return err;

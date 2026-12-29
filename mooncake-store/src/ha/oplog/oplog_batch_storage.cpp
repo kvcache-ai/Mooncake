@@ -2,21 +2,41 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
+#include <limits>
 #include <string_view>
+#include <thread>
 
 #include <glog/logging.h>
+#include <xxhash.h>
 
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
+#include "random.h"
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 #include "ha_metric_manager.h"
 #endif
 
 namespace mooncake {
 namespace {
+
+constexpr size_t kMaxExternalIoWorkers = 8;
+
+std::string BuildExternalBatchBodyKey(const std::string& cluster_id,
+                                      uint64_t batch_id) {
+    const uint64_t nonce =
+        randomUniform<uint64_t>(0, std::numeric_limits<uint64_t>::max());
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx",
+                  static_cast<unsigned long long>(nonce));
+    return cluster_id + "/oplog_batches/" + FormatOpLogBatchId(batch_id) + "-" +
+           hex + ".mcob";
+}
 
 bool SameBatchRecord(const OpLogBatchRecord& lhs, const OpLogBatchRecord& rhs) {
     if (lhs.schema_version != rhs.schema_version ||
@@ -73,9 +93,14 @@ bool IsAmbiguousTxnError(ErrorCode error) {
 
 }  // namespace
 
-OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
-                                     HaKvBackend& backend)
-    : cluster_id_(std::move(cluster_id)), backend_(backend) {
+OpLogBatchStorage::OpLogBatchStorage(
+    std::string cluster_id, HaKvBackend& backend,
+    SnapshotObjectStore* external_body_store,
+    std::optional<size_t> external_body_threshold_bytes)
+    : cluster_id_(std::move(cluster_id)),
+      backend_(backend),
+      external_body_store_(external_body_store),
+      external_body_threshold_bytes_(external_body_threshold_bytes) {
     cluster_id_valid_ =
         NormalizeAndValidateClusterId(cluster_id_) && !cluster_id_.empty();
 }
@@ -381,6 +406,57 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     HAMetricManager::instance().observe_batch_record_batch_bytes(
         encoded_batch.size());
 #endif
+
+    std::string kv_value;
+    std::string uploaded_body_key;
+    if (external_body_store_ != nullptr &&
+        external_body_threshold_bytes_.has_value() &&
+        encoded_batch.size() >= *external_body_threshold_bytes_) {
+        if (encoded_batch.size() > std::numeric_limits<uint32_t>::max()) {
+            LOG(ERROR) << "Encoded OpLog batch exceeds 4 GiB external limit";
+            return ErrorCode::INVALID_PARAMS;
+        }
+        uploaded_body_key =
+            BuildExternalBatchBodyKey(cluster_id_, batch.batch_id);
+        std::vector<uint8_t> body_bytes(
+            reinterpret_cast<const uint8_t*>(encoded_batch.data()),
+            reinterpret_cast<const uint8_t*>(encoded_batch.data()) +
+                encoded_batch.size());
+        auto uploaded =
+            external_body_store_->UploadBuffer(uploaded_body_key, body_bytes);
+        if (!uploaded) {
+            LOG(WARNING) << "Failed to upload external OpLog batch body key="
+                         << uploaded_body_key << ": " << uploaded.error();
+            return ErrorCode::PERSISTENT_FAIL;
+        }
+        const uint32_t body_checksum = static_cast<uint32_t>(
+            XXH32(encoded_batch.data(), encoded_batch.size(), 0));
+        kv_value = EncodeOpLogBatchPointer(OpLogBatchPointer{
+            .batch_id = batch.batch_id,
+            .first_seq = batch.first_seq,
+            .last_seq = batch.last_seq,
+            .body_size = static_cast<uint32_t>(encoded_batch.size()),
+            .body_checksum = body_checksum,
+            .body_key = uploaded_body_key,
+        });
+    } else {
+        kv_value = encoded_batch;
+    }
+
+    auto cleanup_orphan_body = [&](bool committed_ours) {
+        if (committed_ours || uploaded_body_key.empty() ||
+            external_body_store_ == nullptr) {
+            return;
+        }
+        auto del = external_body_store_->DeleteObject(uploaded_body_key);
+        if (!del && !external_body_store_->IsNotFoundError(del.error())) {
+            LOG(WARNING) << "Failed to clean up uncommitted OpLog body key="
+                         << uploaded_body_key << ": " << del.error();
+        }
+    };
+
+    const std::string batch_record_key =
+        BuildBatchRecordKey(cluster_id_, batch.batch_id);
     KvTxn txn;
     if (producer_view_version != nullptr) {
         txn.compares.push_back(
@@ -393,8 +469,7 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
         {.key = durable_key,
          .kind = KvCompareKind::kValueEquals,
          .expected_value = EncodeDurablePrefix(expected_prefix)});
-    txn.puts.push_back({.key = BuildBatchRecordKey(cluster_id_, batch.batch_id),
-                        .value = encoded_batch});
+    txn.puts.push_back({.key = batch_record_key, .value = kv_value});
     txn.puts.push_back({.key = durable_key,
                         .value = EncodeDurablePrefix({
                             .batch_id = batch.batch_id,
@@ -425,7 +500,11 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
             err = execute_txn();
         }
     }
+    if (err == ErrorCode::OK) {
+        return ErrorCode::OK;
+    }
     if (err != ErrorCode::ETCD_TRANSACTION_FAIL && !IsAmbiguousTxnError(err)) {
+        cleanup_orphan_body(false);
         return err;
     }
 
@@ -435,9 +514,11 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
         if (view_err == ErrorCode::ETCD_KEY_NOT_EXIST ||
             (view_err == ErrorCode::OK &&
              current_view != *producer_view_version)) {
+            cleanup_orphan_body(false);
             return ErrorCode::ETCD_TRANSACTION_FAIL;
         }
         if (view_err != ErrorCode::OK) {
+            cleanup_orphan_body(false);
             return view_err;
         }
     }
@@ -446,12 +527,119 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     if (ReadDurablePrefix(current_prefix) != ErrorCode::OK ||
         current_prefix != DurablePrefix{.batch_id = batch.batch_id,
                                         .last_seq = batch.last_seq}) {
+        cleanup_orphan_body(false);
         return err;
     }
-    OpLogBatchRecord current_batch;
-    if (ReadBatch(batch.batch_id, current_batch) != ErrorCode::OK ||
-        !SameBatchRecord(batch, current_batch)) {
+    std::string committed_raw;
+    if (backend_.Get(batch_record_key, committed_raw) != ErrorCode::OK) {
+        cleanup_orphan_body(false);
         return err;
+    }
+    const bool committed_ours =
+        !uploaded_body_key.empty() && committed_raw == kv_value;
+    OpLogBatchRecord current_batch;
+    if (DecodeStoredRecord(committed_raw, batch.batch_id, current_batch) !=
+            ErrorCode::OK ||
+        !SameBatchRecord(batch, current_batch)) {
+        cleanup_orphan_body(committed_ours);
+        return err;
+    }
+    cleanup_orphan_body(committed_ours);
+    return ErrorCode::OK;
+}
+
+ErrorCode OpLogBatchStorage::DecodeStoredRecord(std::string_view raw_value,
+                                                uint64_t expected_batch_id,
+                                                OpLogBatchRecord& batch) const {
+    std::string reason;
+    if (IsOpLogBatchPointer(raw_value)) {
+        if (external_body_store_ == nullptr) {
+            LOG(ERROR) << "Encountered external OpLog batch pointer for "
+                          "batch_id="
+                       << expected_batch_id
+                       << " without an external body object store configured";
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        OpLogBatchPointer pointer;
+        if (!DecodeOpLogBatchPointer(raw_value, &pointer, &reason)) {
+            LOG(ERROR) << "Failed to decode OpLog batch pointer for batch_id="
+                       << expected_batch_id << ": " << reason;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        if (pointer.batch_id != expected_batch_id) {
+            LOG(ERROR) << "OpLog batch pointer id mismatch: expected="
+                       << expected_batch_id << ", pointer=" << pointer.batch_id;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        std::vector<uint8_t> body_bytes;
+        auto downloaded =
+            external_body_store_->DownloadBuffer(pointer.body_key, body_bytes);
+        if (!downloaded) {
+            LOG(ERROR) << "Failed to download external OpLog batch body key="
+                       << pointer.body_key << ": " << downloaded.error();
+            return external_body_store_->IsNotFoundError(downloaded.error())
+                       ? ErrorCode::ETCD_KEY_NOT_EXIST
+                       : ErrorCode::ETCD_OPERATION_ERROR;
+        }
+        if (body_bytes.size() != pointer.body_size) {
+            LOG(ERROR) << "External OpLog batch body size mismatch for key="
+                       << pointer.body_key << ": expected=" << pointer.body_size
+                       << ", actual=" << body_bytes.size();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const uint32_t computed_checksum = static_cast<uint32_t>(
+            XXH32(body_bytes.data(), body_bytes.size(), 0));
+        if (computed_checksum != pointer.body_checksum) {
+            LOG(ERROR) << "External OpLog batch body checksum mismatch for key="
+                       << pointer.body_key;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const std::string_view body_view(
+            reinterpret_cast<const char*>(body_bytes.data()),
+            body_bytes.size());
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        const auto decode_started_at = std::chrono::steady_clock::now();
+#endif
+        if (!DecodeOpLogBatchRecord(body_view, &batch, &reason)) {
+            LOG(ERROR) << "Failed to decode external OpLog batch record key="
+                       << pointer.body_key << ": " << reason;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        HAMetricManager::instance().observe_batch_record_decode_latency_us(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - decode_started_at)
+                .count());
+#endif
+        if (batch.batch_id != pointer.batch_id ||
+            batch.first_seq != pointer.first_seq ||
+            batch.last_seq != pointer.last_seq) {
+            LOG(ERROR) << "External OpLog batch header mismatch with pointer "
+                          "for batch_id="
+                       << expected_batch_id;
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        return ErrorCode::OK;
+    }
+
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+    const auto decode_started_at = std::chrono::steady_clock::now();
+#endif
+    if (!DecodeOpLogBatchRecord(raw_value, &batch, &reason)) {
+        LOG(ERROR) << "Failed to decode OpLog batch record for batch_id="
+                   << expected_batch_id << ": " << reason;
+        return ErrorCode::INTERNAL_ERROR;
+    }
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+    HAMetricManager::instance().observe_batch_record_decode_latency_us(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - decode_started_at)
+            .count());
+#endif
+    if (batch.batch_id != expected_batch_id) {
+        LOG(ERROR) << "OpLog batch id does not match key: requested="
+                   << expected_batch_id << ", payload=" << batch.batch_id;
+        return ErrorCode::INTERNAL_ERROR;
     }
     return ErrorCode::OK;
 }
@@ -467,26 +655,7 @@ ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,
     if (err != ErrorCode::OK) {
         return err;
     }
-    std::string reason;
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    const auto decode_started_at = std::chrono::steady_clock::now();
-#endif
-    if (!DecodeOpLogBatchRecord(value, &batch, &reason)) {
-        LOG(ERROR) << "Failed to decode OpLog batch record: " << reason;
-        return ErrorCode::INTERNAL_ERROR;
-    }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    HAMetricManager::instance().observe_batch_record_decode_latency_us(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - decode_started_at)
-            .count());
-#endif
-    if (batch.batch_id != batch_id) {
-        LOG(ERROR) << "OpLog batch id does not match key: requested="
-                   << batch_id << ", payload=" << batch.batch_id;
-        return ErrorCode::INTERNAL_ERROR;
-    }
-    return ErrorCode::OK;
+    return DecodeStoredRecord(value, batch_id, batch);
 }
 
 ErrorCode OpLogBatchStorage::ReadBatchesAfter(
@@ -509,33 +678,66 @@ ErrorCode OpLogBatchStorage::ReadBatchesAfter(
         if (err != ErrorCode::OK) {
             return err;
         }
-        for (const auto& kv : kvs) {
+        struct PageItem {
+            size_t kv_index{0};
+            uint64_t batch_id{0};
+        };
+        std::vector<PageItem> items;
+        items.reserve(kvs.size());
+        size_t external_count = 0;
+        for (size_t i = 0; i < kvs.size(); ++i) {
             uint64_t key_batch_id = 0;
-            if (!TryParseBatchIdFromKey(kv.key, key_batch_id)) {
+            if (!TryParseBatchIdFromKey(kvs[i].key, key_batch_id)) {
                 continue;
             }
-            OpLogBatchRecord batch;
-            std::string reason;
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-            const auto decode_started_at = std::chrono::steady_clock::now();
-#endif
-            if (!DecodeOpLogBatchRecord(kv.value, &batch, &reason)) {
-                LOG(ERROR) << "Failed to decode OpLog batch record at key="
-                           << kv.key << ": " << reason;
-                return ErrorCode::INTERNAL_ERROR;
+            if (IsOpLogBatchPointer(kvs[i].value)) {
+                ++external_count;
             }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-            HAMetricManager::instance().observe_batch_record_decode_latency_us(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - decode_started_at)
-                    .count());
-#endif
-            if (batch.batch_id != key_batch_id) {
-                LOG(ERROR) << "OpLog batch id does not match key at key="
-                           << kv.key;
-                return ErrorCode::INTERNAL_ERROR;
+            items.push_back({i, key_batch_id});
+        }
+
+        if (external_count >= 2) {
+            std::vector<OpLogBatchRecord> decoded(items.size());
+            std::vector<ErrorCode> errors(items.size(), ErrorCode::OK);
+            std::atomic<size_t> next_item{0};
+            const size_t workers =
+                std::min(kMaxExternalIoWorkers, items.size());
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (size_t w = 0; w < workers; ++w) {
+                threads.emplace_back([&] {
+                    while (true) {
+                        const size_t idx =
+                            next_item.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= items.size()) {
+                            break;
+                        }
+                        const auto& item = items[idx];
+                        errors[idx] =
+                            DecodeStoredRecord(kvs[item.kv_index].value,
+                                               item.batch_id, decoded[idx]);
+                    }
+                });
             }
-            batches.push_back(std::move(batch));
+            for (auto& t : threads) {
+                t.join();
+            }
+            for (size_t idx = 0; idx < items.size(); ++idx) {
+                if (errors[idx] != ErrorCode::OK) {
+                    return errors[idx];
+                }
+                batches.push_back(std::move(decoded[idx]));
+            }
+        } else {
+            for (const auto& item : items) {
+                OpLogBatchRecord batch;
+                ErrorCode dec_err = DecodeStoredRecord(kvs[item.kv_index].value,
+                                                       item.batch_id, batch);
+                if (dec_err != ErrorCode::OK) {
+                    return dec_err;
+                }
+                batches.push_back(std::move(batch));
+            }
         }
         if (limit == 0 || batches.size() >= limit || kvs.size() < remaining) {
             break;
@@ -579,9 +781,66 @@ ErrorCode OpLogBatchStorage::DeleteBatchesInRange(uint64_t first_id,
     if (!IsValidClusterId() || first_id == 0 || first_id > last_id) {
         return ErrorCode::INVALID_PARAMS;
     }
+    const std::string begin_key = BuildBatchRecordKey(cluster_id_, first_id);
     const auto end = BuildBatchRecordRange(cluster_id_, last_id);
-    return backend_.DeleteRange(BuildBatchRecordKey(cluster_id_, first_id),
-                                end.begin_key);
+    if (external_body_store_ != nullptr) {
+        std::vector<KvPair> kvs;
+        ErrorCode range_err =
+            backend_.Range(begin_key, end.begin_key, /*limit=*/0, kvs);
+        if (range_err != ErrorCode::OK) {
+            return range_err;
+        }
+        std::vector<std::string> body_keys;
+        for (const auto& kv : kvs) {
+            if (!IsOpLogBatchPointer(kv.value)) {
+                continue;
+            }
+            OpLogBatchPointer ptr;
+            if (DecodeOpLogBatchPointer(kv.value, &ptr)) {
+                body_keys.push_back(std::move(ptr.body_key));
+            }
+        }
+        if (!body_keys.empty()) {
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> failed{false};
+            const size_t workers =
+                std::min(kMaxExternalIoWorkers, body_keys.size());
+            auto delete_fn = [&] {
+                while (true) {
+                    const size_t idx =
+                        next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= body_keys.size()) {
+                        break;
+                    }
+                    auto del =
+                        external_body_store_->DeleteObject(body_keys[idx]);
+                    if (!del &&
+                        !external_body_store_->IsNotFoundError(del.error())) {
+                        LOG(WARNING)
+                            << "Failed to delete external OpLog body key="
+                            << body_keys[idx] << ": " << del.error();
+                        failed.store(true, std::memory_order_release);
+                    }
+                }
+            };
+            if (workers == 1) {
+                delete_fn();
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(workers);
+                for (size_t w = 0; w < workers; ++w) {
+                    threads.emplace_back(delete_fn);
+                }
+                for (auto& t : threads) {
+                    t.join();
+                }
+            }
+            if (failed.load(std::memory_order_acquire)) {
+                return ErrorCode::PERSISTENT_FAIL;
+            }
+        }
+    }
+    return backend_.DeleteRange(begin_key, end.begin_key);
 }
 
 bool OpLogBatchStorage::IsValidClusterId() const { return cluster_id_valid_; }

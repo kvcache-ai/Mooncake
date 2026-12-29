@@ -30,6 +30,7 @@ class BatchOpLogSnapshotCoordinator;
 class MasterService;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
+class SnapshotObjectStore;
 enum class OpLogBatchStandbyPollDisposition;
 struct OpLogBatchStandbyPollResult;
 
@@ -202,6 +203,11 @@ class HotStandbyService {
     void SetBatchOpLogSnapshotProvider(
         std::unique_ptr<BatchOpLogSnapshotProvider> provider);
 
+    // Injects a SnapshotObjectStore used to resolve external OpLog batch body
+    // pointers ("MCOP") during standby replication, rebootstrap, and final
+    // catch-up.
+    void SetBatchOpLogObjectStore(std::shared_ptr<SnapshotObjectStore> store);
+
     // Injects a HaKvBackend used for Start()/replication and promotion
     // catch-up instead of opening one via CreateHaKvBackend().
     void SetBatchKvBackend(std::shared_ptr<HaKvBackend> backend);
@@ -273,6 +279,7 @@ class HotStandbyService {
     // OpLog replication components
     std::unique_ptr<OpLogApplier> oplog_applier_;
     std::shared_ptr<HaKvBackend> batch_standby_kv_backend_;
+    std::shared_ptr<SnapshotObjectStore> batch_oplog_object_store_;
     std::unique_ptr<OpLogBatchStandbyReader> batch_standby_reader_;
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};

@@ -495,6 +495,12 @@ DEFINE_int32(oplog_poll_interval_ms, 1000,
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
+DEFINE_bool(enable_oplog_external_body, false,
+            "Offload OpLog batch bodies to the configured object store and "
+            "store compact pointers in the HA KV backend.");
+DEFINE_uint64(oplog_external_body_threshold_bytes, 0,
+              "Minimum encoded OpLog batch size in bytes to offload when "
+              "enable_oplog_external_body is true (0 offloads all batches).");
 DEFINE_uint32(oplog_standby_max_batches_per_poll,
               mooncake::kDefaultOpLogStandbyMaxBatchesPerPoll,
               "Maximum number of durable batch records fetched per standby "
@@ -850,6 +856,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetBool("enable_oplog_external_body",
+                           &master_config.enable_oplog_external_body,
+                           FLAGS_enable_oplog_external_body);
+    {
+        uint64_t tmp_external_body_threshold =
+            FLAGS_oplog_external_body_threshold_bytes;
+        default_config.GetUInt64("oplog_external_body_threshold_bytes",
+                                 &tmp_external_body_threshold,
+                                 FLAGS_oplog_external_body_threshold_bytes);
+        master_config.oplog_external_body_threshold_bytes =
+            static_cast<size_t>(tmp_external_body_threshold);
+    }
     default_config.GetUInt32("oplog_standby_max_batches_per_poll",
                              &master_config.oplog_standby_max_batches_per_poll,
                              FLAGS_oplog_standby_max_batches_per_poll);
@@ -1439,6 +1457,19 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
     }
+    if ((google::GetCommandLineFlagInfo("enable_oplog_external_body", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.enable_oplog_external_body =
+            FLAGS_enable_oplog_external_body;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_external_body_threshold_bytes",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_external_body_threshold_bytes =
+            static_cast<size_t>(FLAGS_oplog_external_body_threshold_bytes);
+    }
     if ((google::GetCommandLineFlagInfo("oplog_standby_max_batches_per_poll",
                                         &info) &&
          !info.is_default) ||
@@ -1770,6 +1801,10 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << *error;
         return 1;
     }
+    if (auto error = ValidateOpLogExternalBodyConfig(master_config)) {
+        LOG(FATAL) << *error;
+        return 1;
+    }
     if (master_config.oplog_standby_max_batches_per_poll == 0) {
         LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
@@ -1886,6 +1921,10 @@ int main(int argc, char* argv[]) {
         << ", weight_management_oplog_capability_confirmed="
         << master_config.weight_management_oplog_capability_confirmed
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
+        << ", enable_oplog_external_body="
+        << master_config.enable_oplog_external_body
+        << ", oplog_external_body_threshold_bytes="
+        << master_config.oplog_external_body_threshold_bytes
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
         << ", oplog_prune_chunk_batch_count="

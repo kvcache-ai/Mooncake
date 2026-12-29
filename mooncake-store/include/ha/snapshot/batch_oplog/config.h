@@ -40,4 +40,29 @@ inline std::optional<std::string> ValidateBatchOpLogSnapshotConfig(
     return std::nullopt;
 }
 
+inline std::optional<std::string> ValidateOpLogExternalBodyConfig(
+    const MasterConfig& config) {
+    if (!config.enable_oplog_external_body) {
+        return std::nullopt;
+    }
+    if (!config.enable_oplog) {
+        return "enable_oplog_external_body requires enable_oplog=true";
+    }
+    if (!config.enable_ha) {
+        return "enable_oplog_external_body requires enable_ha=true";
+    }
+    if (ha::BuildBatchOpLogSnapshotRoot(config.cluster_id).empty()) {
+        return "enable_oplog_external_body requires a valid cluster_id";
+    }
+    try {
+        ParseSnapshotObjectStoreType(config.snapshot_object_store_type);
+    } catch (const std::exception& error) {
+        return std::string(
+                   "enable_oplog_external_body requires valid "
+                   "snapshot_object_store_type: ") +
+               error.what();
+    }
+    return std::nullopt;
+}
+
 }  // namespace mooncake

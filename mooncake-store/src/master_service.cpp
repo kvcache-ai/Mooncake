@@ -921,6 +921,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
           .ha_backend_connstring = config.ha_backend_connstring,
           .ha_redis_expected_replicas_per_shard =
               config.ha_redis_expected_replicas_per_shard,
+          .enable_external_body = config.enable_oplog_external_body,
+          .external_body_threshold_bytes =
+              config.oplog_external_body_threshold_bytes,
+          .external_body_object_store_type = config.snapshot_object_store_type,
       }),
       client_offboarding_worker_(client_sessions_,
                                  [this](ClientOffboardingJob& job) {

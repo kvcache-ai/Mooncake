@@ -9,6 +9,7 @@
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/oplog/batch_oplog_pruning_worker.h"
 #include "ha/oplog/oplog_batch_storage.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
 
 namespace mooncake {
 
@@ -107,12 +108,17 @@ HaJournal::HaJournal(HaJournalConfig config, WriterFactory writer_factory)
 
 HaJournal::~HaJournal() { Stop(); }
 
-ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
-    const auto err = Prepare(std::move(backend));
+ErrorCode HaJournal::Initialize(
+    std::shared_ptr<HaKvBackend> backend,
+    std::shared_ptr<SnapshotObjectStore> external_body_store) {
+    const auto err =
+        Prepare(std::move(backend), std::move(external_body_store));
     return err == ErrorCode::OK ? Start() : err;
 }
 
-ErrorCode HaJournal::Prepare(std::shared_ptr<HaKvBackend> backend) {
+ErrorCode HaJournal::Prepare(
+    std::shared_ptr<HaKvBackend> backend,
+    std::shared_ptr<SnapshotObjectStore> external_body_store) {
     if (!backend) {
         if (!config_.enabled || config_.cluster_id.empty()) {
             return ErrorCode::OK;
@@ -155,9 +161,30 @@ ErrorCode HaJournal::Prepare(std::shared_ptr<HaKvBackend> backend) {
         return ErrorCode::INVALID_PARAMS;
     }
 
+    if (config_.enable_external_body && !external_body_store) {
+        try {
+            const auto type = ParseSnapshotObjectStoreType(
+                config_.external_body_object_store_type);
+            external_body_store = SnapshotObjectStore::Create(type);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Failed to initialize OpLog external body store: "
+                       << e.what();
+            return ErrorCode::INVALID_PARAMS;
+        }
+        if (!external_body_store) {
+            LOG(ERROR) << "OpLog external body store creation returned null";
+            return ErrorCode::INTERNAL_ERROR;
+        }
+    }
+
     const bool require_fenced_writer = config_.view_version > 0;
-    auto storage =
-        std::make_unique<OpLogBatchStorage>(config_.cluster_id, *backend);
+    const std::optional<size_t> offload_threshold =
+        config_.enable_external_body
+            ? std::optional<size_t>(config_.external_body_threshold_bytes)
+            : std::nullopt;
+    auto storage = std::make_unique<OpLogBatchStorage>(
+        config_.cluster_id, *backend, external_body_store.get(),
+        offload_threshold);
     DurablePrefix durable_prefix;
     ErrorCode err = storage->InitDurablePrefix(durable_prefix);
     if (err != ErrorCode::OK) {
@@ -200,6 +227,7 @@ ErrorCode HaJournal::Prepare(std::shared_ptr<HaKvBackend> backend) {
     }
 
     kv_backend_ = std::move(backend);
+    external_body_store_ = std::move(external_body_store);
     batch_oplog_storage_ = std::move(storage);
     ordered_oplog_writer_ = std::move(writer);
     ordered_oplog_writer_->ActivateRuntimeMetrics();

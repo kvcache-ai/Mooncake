@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -20,6 +21,7 @@
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
 #include "ha_metric_manager.h"
 
 namespace mooncake::test {
@@ -165,6 +167,121 @@ class FakeHaKvBackend : public HaKvBackend {
     ErrorCode next_txn_error_{ErrorCode::OK};
     ErrorCode next_committed_txn_error_{ErrorCode::OK};
     std::vector<size_t> range_limits_;
+};
+
+class InMemorySnapshotObjectStore : public SnapshotObjectStore {
+   public:
+    tl::expected<void, std::string> UploadBuffer(
+        const std::string& key, const std::vector<uint8_t>& buffer) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (fail_next_upload_) {
+            fail_next_upload_ = false;
+            return tl::make_unexpected("injected upload failure");
+        }
+        objects_[key] = buffer;
+        return {};
+    }
+
+    tl::expected<void, std::string> DownloadBuffer(
+        const std::string& key, std::vector<uint8_t>& buffer) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = objects_.find(key);
+        if (it == objects_.end()) {
+            return tl::make_unexpected("not_found: " + key);
+        }
+        buffer = it->second;
+        return {};
+    }
+
+    tl::expected<void, std::string> UploadString(
+        const std::string& key, const std::string& data) override {
+        return UploadBuffer(key,
+                            std::vector<uint8_t>(data.begin(), data.end()));
+    }
+
+    tl::expected<void, std::string> DownloadString(const std::string& key,
+                                                   std::string& data) override {
+        std::vector<uint8_t> buf;
+        auto res = DownloadBuffer(key, buf);
+        if (!res) return tl::make_unexpected(res.error());
+        data.assign(reinterpret_cast<const char*>(buf.data()), buf.size());
+        return {};
+    }
+
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (fail_next_delete_) {
+            fail_next_delete_ = false;
+            return tl::make_unexpected("injected delete failure");
+        }
+        objects_.erase(key);
+        return {};
+    }
+
+    tl::expected<void, std::string> DeleteObjectsWithPrefix(
+        const std::string& prefix) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = objects_.begin(); it != objects_.end();) {
+            if (it->first.rfind(prefix, 0) == 0) {
+                it = objects_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return {};
+    }
+
+    tl::expected<void, std::string> ListObjectsWithPrefix(
+        const std::string& prefix,
+        std::vector<std::string>& object_keys) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        object_keys.clear();
+        for (const auto& [k, _] : objects_) {
+            if (k.rfind(prefix, 0) == 0) {
+                object_keys.push_back(k);
+            }
+        }
+        return {};
+    }
+
+    bool IsNotFoundError(const std::string& error) const override {
+        return error.rfind("not_found:", 0) == 0;
+    }
+
+    std::string GetConnectionInfo() const override { return "in-memory"; }
+
+    size_t ObjectCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return objects_.size();
+    }
+
+    bool HasObject(const std::string& key) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return objects_.count(key) > 0;
+    }
+
+    void MutateObject(const std::string& key,
+                      const std::function<void(std::vector<uint8_t>&)>& fn) {
+        std::lock_guard<std::mutex> lock(mu_);
+        fn(objects_.at(key));
+    }
+
+    void FailNextUpload() {
+        std::lock_guard<std::mutex> lock(mu_);
+        fail_next_upload_ = true;
+    }
+
+    void FailNextDelete() {
+        std::lock_guard<std::mutex> lock(mu_);
+        fail_next_delete_ = true;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::map<std::string, std::vector<uint8_t>> objects_;
+    bool fail_next_upload_{false};
+    bool fail_next_delete_{false};
 };
 
 OpLogEntry MakeEntry(uint64_t seq) {
@@ -1133,6 +1250,157 @@ TEST(EtcdHaKvBackendDeleteTest, RejectsUnboundedAndReversedRanges) {
               backend.DeleteRange("a", std::string_view("\0", 1)));
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, backend.DeleteRange("z", "a"));
     EXPECT_EQ(ErrorCode::OK, backend.DeleteRange("a", "a"));
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     OffloadsBodiesAndRoundTripsMixedInlineAndExternalBatches) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage inline_writer("clusterA", backend);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, inline_writer.InitDurablePrefix(prefix));
+
+    // Batch 1 written inline.
+    const auto b1 = MakeBatch(/*batch_id=*/1, /*first_seq=*/1, /*count=*/2);
+    ASSERT_EQ(ErrorCode::OK,
+              inline_writer.WriteBatchAndAdvancePrefix(b1, prefix));
+    prefix = {.batch_id = 1, .last_seq = 2};
+
+    // Batches 2..6 offloaded to external object store.
+    OpLogBatchStorage ext_writer("clusterA", backend, &object_store,
+                                 /*external_body_threshold_bytes=*/0);
+    std::vector<OpLogBatchRecord> expected{b1};
+    for (uint64_t id = 2; id <= 6; ++id) {
+        auto batch = MakeBatch(id, prefix.last_seq + 1, /*count=*/4);
+        ASSERT_EQ(ErrorCode::OK,
+                  ext_writer.WriteBatchAndAdvancePrefix(batch, prefix));
+        std::string raw_kv;
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Get(BuildBatchRecordKey("clusterA", id), raw_kv));
+        EXPECT_TRUE(IsOpLogBatchPointer(raw_kv));
+        EXPECT_LT(raw_kv.size(), 160u);
+        prefix = {.batch_id = id, .last_seq = batch.last_seq};
+        expected.push_back(std::move(batch));
+    }
+    EXPECT_EQ(5u, object_store.ObjectCount());
+
+    // Reader without write threshold reads both inline and external batches
+    // (including parallel external download path for >=2 pointers).
+    OpLogBatchStorage reader("clusterA", backend, &object_store);
+    std::vector<OpLogBatchRecord> batches;
+    ASSERT_EQ(ErrorCode::OK, reader.ReadBatchesAfter(0, 10, batches));
+    ASSERT_EQ(expected.size(), batches.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i].batch_id, batches[i].batch_id);
+        EXPECT_EQ(expected[i].first_seq, batches[i].first_seq);
+        EXPECT_EQ(expected[i].last_seq, batches[i].last_seq);
+        ASSERT_EQ(expected[i].entries.size(), batches[i].entries.size());
+        EXPECT_EQ(expected[i].entries.front().payload,
+                  batches[i].entries.front().payload);
+    }
+
+    // Reader without an object store fails closed on external pointers.
+    OpLogBatchStorage no_store_reader("clusterA", backend);
+    OpLogBatchRecord single;
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, no_store_reader.ReadBatch(2, single));
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     FailsClosedOnCorruptedOrMissingExternalBody) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage storage("clusterA", backend, &object_store,
+                              /*external_body_threshold_bytes=*/0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK,
+              storage.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 3), prefix));
+
+    std::string raw_ptr;
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(BuildBatchRecordKey("clusterA", 1), raw_ptr));
+    OpLogBatchPointer ptr;
+    ASSERT_TRUE(DecodeOpLogBatchPointer(raw_ptr, &ptr));
+
+    // Corrupt a byte -> checksum mismatch.
+    object_store.MutateObject(
+        ptr.body_key, [](std::vector<uint8_t>& buf) { buf.back() ^= 0xFFu; });
+    OpLogBatchRecord out;
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, storage.ReadBatch(1, out));
+
+    // Truncate -> size mismatch.
+    object_store.MutateObject(
+        ptr.body_key, [](std::vector<uint8_t>& buf) { buf.pop_back(); });
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, storage.ReadBatch(1, out));
+
+    // Delete object -> missing body.
+    ASSERT_TRUE(object_store.DeleteObject(ptr.body_key).has_value());
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST, storage.ReadBatch(1, out));
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     CleansUpUncommittedBodyOnFenceAndPreservesWinnerOnAmbiguousCommit) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage storage("clusterA", backend, &object_store,
+                              /*external_body_threshold_bytes=*/0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
+
+    // Stale producer view (7 < 8) is fenced -> uploaded orphan body cleaned up.
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 2), prefix,
+                                                 /*producer_view_version=*/7));
+    EXPECT_EQ(0u, object_store.ObjectCount());
+
+    // Ambiguous committed Txn error -> winner body must NOT be deleted.
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::OK,
+              storage.WriteBatchAndAdvancePrefix(MakeBatch(1, 1, 2), prefix,
+                                                 /*producer_view_version=*/8));
+    EXPECT_EQ(1u, object_store.ObjectCount());
+    OpLogBatchRecord round_tripped;
+    EXPECT_EQ(ErrorCode::OK, storage.ReadBatch(1, round_tripped));
+    EXPECT_EQ(2u, round_tripped.entries.size());
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     DeleteBatchesInRangeDeletesExternalBodiesBeforeKvPointers) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage storage("clusterA", backend, &object_store,
+                              /*external_body_threshold_bytes=*/0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    for (uint64_t id = 1; id <= 4; ++id) {
+        auto batch = MakeBatch(id, id, 1);
+        ASSERT_EQ(ErrorCode::OK,
+                  storage.WriteBatchAndAdvancePrefix(batch, prefix));
+        prefix = {.batch_id = id, .last_seq = id};
+    }
+    ASSERT_EQ(4u, object_store.ObjectCount());
+
+    // If external object deletion fails, KV pointers remain intact so retry
+    // succeeds without leaking external objects.
+    object_store.FailNextDelete();
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, storage.DeleteBatchesInRange(1, 3));
+    std::string raw_kv;
+    EXPECT_EQ(ErrorCode::OK,
+              backend.Get(BuildBatchRecordKey("clusterA", 1), raw_kv));
+    EXPECT_EQ(ErrorCode::OK,
+              backend.Get(BuildBatchRecordKey("clusterA", 3), raw_kv));
+
+    // Retry succeeds and leaves only batch 4 in both KV and object store.
+    ASSERT_EQ(ErrorCode::OK, storage.DeleteBatchesInRange(1, 3));
+    EXPECT_EQ(1u, object_store.ObjectCount());
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend.Get(BuildBatchRecordKey("clusterA", 1), raw_kv));
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend.Get(BuildBatchRecordKey("clusterA", 3), raw_kv));
+    OpLogBatchRecord remaining;
+    EXPECT_EQ(ErrorCode::OK, storage.ReadBatch(4, remaining));
+    EXPECT_EQ(4u, remaining.batch_id);
 }
 
 #ifdef STORE_USE_ETCD

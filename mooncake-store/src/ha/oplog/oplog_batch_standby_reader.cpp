@@ -24,10 +24,11 @@ void SetPollError(OpLogBatchStandbyPollResult& result, ErrorCode error,
 
 }  // namespace
 
-OpLogBatchStandbyReader::OpLogBatchStandbyReader(std::string cluster_id,
-                                                 HaKvBackend& backend,
-                                                 OpLogApplier& applier)
-    : storage_(std::move(cluster_id), backend), applier_(applier) {}
+OpLogBatchStandbyReader::OpLogBatchStandbyReader(
+    std::string cluster_id, HaKvBackend& backend, OpLogApplier& applier,
+    SnapshotObjectStore* external_body_store)
+    : storage_(std::move(cluster_id), backend, external_body_store),
+      applier_(applier) {}
 
 ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
     const DurablePrefix& cursor) {

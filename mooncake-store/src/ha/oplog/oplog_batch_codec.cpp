@@ -20,7 +20,9 @@ namespace mooncake {
 namespace {
 
 constexpr char kBinaryMagic[4] = {'M', 'C', 'O', 'B'};
+constexpr char kPointerMagic[4] = {'M', 'C', 'O', 'P'};
 constexpr uint8_t kBinaryFormatVersion = 2;
+constexpr uint8_t kPointerFormatVersion = 1;
 constexpr uint8_t kBinaryFlagsNone = 0;
 constexpr size_t kBinaryOuterHeaderSize =
     10;                                   // magic(4)+ver(1)+flags(1)+len(4)
@@ -29,6 +31,8 @@ constexpr size_t kBinaryMinFrameSize =
     kBinaryOuterHeaderSize + kBinaryTrailerSize;
 constexpr uint16_t kBinaryBatchHeaderMinLen =
     30;  // header_len(2)+batch_id(8)+first_seq(8)+last_seq(8)+entry_count(4)
+constexpr uint16_t kPointerFixedMinLen =
+    36;  // fixed_len(2)+batch_id(8)+first_seq(8)+last_seq(8)+body_size(4)+body_checksum(4)+body_key_len(2)
 constexpr size_t kBinaryEntryFixedSize =
     12;  // op_type(1)+flags(1)+tenant_len(2)+key_len(4)+payload_len(4)
 constexpr uint8_t kEntryFlagHasTlvExt = 0x01;
@@ -165,7 +169,7 @@ std::string EncodeOpLogBatchRecordBinaryV2(const OpLogBatchRecord& batch) {
     return out;
 }
 
-bool DecodeOpLogBatchRecordBinaryV2(const std::string& value,
+bool DecodeOpLogBatchRecordBinaryV2(std::string_view value,
                                     OpLogBatchRecord* batch,
                                     std::string* reason) {
     if (value.size() < kBinaryMinFrameSize) {
@@ -319,8 +323,7 @@ std::string WriteJson(const Json::Value& root) {
     return oss.str();
 }
 
-bool ParseJson(const std::string& value, Json::Value* root,
-               std::string* reason) {
+bool ParseJson(std::string_view value, Json::Value* root, std::string* reason) {
     Json::CharReaderBuilder builder;
     std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
     std::string errors;
@@ -425,7 +428,7 @@ bool JsonEntryToOpLogEntry(const Json::Value& root, uint64_t sequence_id,
     return true;
 }
 
-bool DecodeOpLogBatchRecordJsonV1(const std::string& value,
+bool DecodeOpLogBatchRecordJsonV1(std::string_view value,
                                   OpLogBatchRecord* batch,
                                   std::string* reason) {
     Json::Value root;
@@ -544,7 +547,7 @@ std::string EncodeOpLogBatchRecord(const OpLogBatchRecord& batch,
     return EncodeOpLogBatchRecordBinaryV2(batch);
 }
 
-bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
+bool DecodeOpLogBatchRecord(std::string_view value, OpLogBatchRecord* batch,
                             std::string* reason) {
     if (reason != nullptr) {
         reason->clear();
@@ -558,6 +561,126 @@ bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
         return DecodeOpLogBatchRecordBinaryV2(value, batch, reason);
     }
     return DecodeOpLogBatchRecordJsonV1(value, batch, reason);
+}
+
+bool IsOpLogBatchPointer(std::string_view value) noexcept {
+    return value.size() >= sizeof(kPointerMagic) &&
+           std::memcmp(value.data(), kPointerMagic, sizeof(kPointerMagic)) == 0;
+}
+
+std::string EncodeOpLogBatchPointer(const OpLogBatchPointer& pointer) {
+    const size_t key_len = pointer.body_key.size();
+    const size_t body_len = kPointerFixedMinLen + key_len;
+    const size_t total_len =
+        kBinaryOuterHeaderSize + body_len + kBinaryTrailerSize;
+
+    std::string out(total_len, '\0');
+    char* p = out.data();
+    std::memcpy(p, kPointerMagic, sizeof(kPointerMagic));
+    p[4] = static_cast<char>(kPointerFormatVersion);
+    p[5] = static_cast<char>(kBinaryFlagsNone);
+    WriteLe32(p + 6, static_cast<uint32_t>(body_len));
+    p += kBinaryOuterHeaderSize;
+
+    WriteLe16(p, kPointerFixedMinLen);
+    WriteLe64(p + 2, pointer.batch_id);
+    WriteLe64(p + 10, pointer.first_seq);
+    WriteLe64(p + 18, pointer.last_seq);
+    WriteLe32(p + 26, pointer.body_size);
+    WriteLe32(p + 30, pointer.body_checksum);
+    WriteLe16(p + 34, static_cast<uint16_t>(key_len));
+    p += kPointerFixedMinLen;
+    if (key_len > 0) {
+        std::memcpy(p, pointer.body_key.data(), key_len);
+        p += key_len;
+    }
+    const uint32_t checksum = static_cast<uint32_t>(
+        XXH32(out.data(), total_len - kBinaryTrailerSize, 0));
+    WriteLe32(p, checksum);
+    return out;
+}
+
+bool DecodeOpLogBatchPointer(std::string_view value, OpLogBatchPointer* pointer,
+                             std::string* reason) {
+    if (reason != nullptr) {
+        reason->clear();
+    }
+    if (pointer == nullptr) {
+        SetReason(reason, "pointer output is null");
+        return false;
+    }
+    if (!IsOpLogBatchPointer(value) || value.size() < kBinaryMinFrameSize) {
+        SetReason(reason, "invalid or truncated OpLog batch pointer");
+        return false;
+    }
+    const char* data = value.data();
+    const uint8_t version = static_cast<uint8_t>(data[4]);
+    if (version != kPointerFormatVersion) {
+        SetReason(reason, "unsupported OpLog batch pointer format version");
+        return false;
+    }
+    const uint8_t flags = static_cast<uint8_t>(data[5]);
+    if (flags != kBinaryFlagsNone) {
+        SetReason(reason, "unsupported OpLog batch pointer flags");
+        return false;
+    }
+    const uint32_t body_len = ReadLe32(data + 6);
+    if (static_cast<size_t>(body_len) != value.size() - kBinaryMinFrameSize) {
+        SetReason(reason, "OpLog batch pointer length mismatch");
+        return false;
+    }
+    const uint32_t stored_checksum =
+        ReadLe32(data + value.size() - kBinaryTrailerSize);
+    const uint32_t computed_checksum = static_cast<uint32_t>(
+        XXH32(data, value.size() - kBinaryTrailerSize, 0));
+    if (stored_checksum != computed_checksum) {
+        SetReason(reason, "OpLog batch pointer checksum mismatch");
+        return false;
+    }
+    if (body_len < kPointerFixedMinLen) {
+        SetReason(reason, "OpLog batch pointer body is truncated");
+        return false;
+    }
+    const size_t body_begin = kBinaryOuterHeaderSize;
+    const size_t body_end = body_begin + body_len;
+    const uint16_t fixed_len = ReadLe16(data + body_begin);
+    if (fixed_len < kPointerFixedMinLen || fixed_len > body_len) {
+        SetReason(reason, "invalid OpLog batch pointer fixed_len");
+        return false;
+    }
+
+    OpLogBatchPointer decoded;
+    decoded.batch_id = ReadLe64(data + body_begin + 2);
+    decoded.first_seq = ReadLe64(data + body_begin + 10);
+    decoded.last_seq = ReadLe64(data + body_begin + 18);
+    decoded.body_size = ReadLe32(data + body_begin + 26);
+    decoded.body_checksum = ReadLe32(data + body_begin + 30);
+    const uint16_t key_len = ReadLe16(data + body_begin + 34);
+
+    if (decoded.batch_id == 0 || decoded.first_seq == 0 ||
+        decoded.last_seq < decoded.first_seq || decoded.body_size == 0 ||
+        key_len == 0) {
+        SetReason(reason, "OpLog batch pointer has invalid metadata fields");
+        return false;
+    }
+    if (fixed_len > kPointerFixedMinLen &&
+        !SkipUnknownTlvExtensions(data, body_begin + kPointerFixedMinLen,
+                                  body_begin + fixed_len, reason)) {
+        return false;
+    }
+    size_t pos = body_begin + fixed_len;
+    if (static_cast<size_t>(key_len) > body_end - pos) {
+        SetReason(reason, "OpLog batch pointer body_key out of bounds");
+        return false;
+    }
+    decoded.body_key.assign(data + pos, key_len);
+    pos += key_len;
+    if (pos < body_end &&
+        !SkipUnknownTlvExtensions(data, pos, body_end, reason)) {
+        return false;
+    }
+    *pointer = std::move(decoded);
+    return true;
 }
 
 }  // namespace mooncake

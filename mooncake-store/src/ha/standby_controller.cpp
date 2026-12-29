@@ -158,6 +158,26 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                     std::string("Failed to initialize batch OpLog snapshot: ") +
                     e.what());
             }
+        } else if (config_.enable_oplog_external_body) {
+            try {
+                if (!capabilities_.has_oplog_following) {
+                    throw std::invalid_argument(
+                        "enable_oplog_external_body requires OpLog following");
+                }
+                if (!snapshot_object_store_) {
+                    auto type = ParseSnapshotObjectStoreType(
+                        config_.snapshot_object_store_type);
+                    snapshot_object_store_ = SnapshotObjectStore::Create(type);
+                }
+            } catch (const std::exception& e) {
+                throw std::runtime_error(
+                    std::string("Failed to initialize OpLog external body "
+                                "store: ") +
+                    e.what());
+            }
+        }
+        if (snapshot_object_store_) {
+            standby_service_->SetBatchOpLogObjectStore(snapshot_object_store_);
         }
     }
 

@@ -2,27 +2,31 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "ha/oplog/oplog_batch_types.h"
 
 namespace mooncake {
 
-// Wire format specification for OpLogBatchRecord binary v2 ("MCOB"):
+// Wire format specification for OpLogBatchRecord binary v2 ("MCOB") and
+// external batch pointer ("MCOP"):
 //
 // All multi-byte integers are unsigned little-endian.
 //
 // Outer Frame (10-byte header + body + 4-byte trailer):
-//   [0..3]   magic[4]       = "MCOB" (0x4D 0x43 0x4F 0x42); legacy v1 JSON
-//                             always starts with '[' (0x5B), so readers
-//                             dispatch v1/v2 unambiguously.
-//   [4]      format_version = 2 (unknown versions fail closed).
+//   [0..3]   magic[4]       = "MCOB" (inline batch v2) or "MCOP" (external
+//                             batch pointer v1); legacy v1 JSON always starts
+//                             with '[' (0x5B), so readers dispatch
+//                             unambiguously.
+//   [4]      format_version = 2 for "MCOB", 1 for "MCOP" (unknown versions
+//                             fail closed).
 //   [5]      flags          = 0 (reserved for future feature bits such as
 //                             compression; unknown non-zero bits fail closed).
 //   [6..9]   body_len       = u32 byte length of body (14 + body_len == size).
-//   [10..]   body           = BatchBody (body_len bytes).
+//   [10..]   body           = BatchBody ("MCOB") or PointerBody ("MCOP").
 //   [end-4..] checksum      = u32 XXH32 over frame[0 .. end-4) with seed 0.
 //
-// BatchBody:
+// BatchBody ("MCOB"):
 //   header_len   : u16  (>= 30; bytes [30..header_len) are header TLV stream)
 //   batch_id     : u64
 //   first_seq    : u64
@@ -41,17 +45,41 @@ namespace mooncake {
 //     payload     : [payload_len bytes] (raw bytes, no Base64)
 //     [if entry_flags & 0x01: trailing TLV extension stream]
 //
-// TLV Extension Stream (header or entry tail):
+// PointerBody ("MCOP", ~104 bytes total in etcd):
+//   fixed_len     : u16  (= 36; >= 36; bytes [36..fixed_len) are header TLV)
+//   batch_id      : u64
+//   first_seq     : u64
+//   last_seq      : u64
+//   body_size     : u32  (exact byte size of external "MCOB" object)
+//   body_checksum : u32  (XXH32 of the full external object bytes, seed 0)
+//   body_key_len  : u16
+//   [optional header TLV extensions: (fixed_len - 36) bytes]
+//   body_key      : [body_key_len bytes] (immutable object key in object store)
+//   [optional trailing TLV extensions up to body_len]
+//
+// TLV Extension Stream (header or entry/pointer tail):
 //   Repeated { tag: u8, len: u32, val: [len bytes] }.
 //   - bit 7 (0x80) == 0: optional extension; unknown tags are skipped safely.
 //   - bit 7 (0x80) == 1: critical extension; unknown tags fail closed.
 //
 // Rolling-upgrade compatibility:
 //   DecodeOpLogBatchRecord reads both v1 JSON and v2 binary frames. Deploy
-//   readers capable of v2 before enabling v2 writers in mixed-version clusters.
+//   readers capable of v2 / external pointers before enabling them on writers.
 enum class OpLogBatchEncoding : uint8_t {
     kJsonV1 = 1,
     kBinaryV2 = 2,
+};
+
+struct OpLogBatchPointer {
+    uint64_t batch_id{0};
+    uint64_t first_seq{0};
+    uint64_t last_seq{0};
+    uint32_t body_size{0};
+    uint32_t body_checksum{0};
+    std::string body_key;
+
+    friend bool operator==(const OpLogBatchPointer&,
+                           const OpLogBatchPointer&) = default;
 };
 
 std::string EncodeDurablePrefix(const DurablePrefix& prefix);
@@ -61,7 +89,12 @@ bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
 std::string EncodeOpLogBatchRecord(
     const OpLogBatchRecord& batch,
     OpLogBatchEncoding encoding = OpLogBatchEncoding::kBinaryV2);
-bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
+bool DecodeOpLogBatchRecord(std::string_view value, OpLogBatchRecord* batch,
                             std::string* reason = nullptr);
+
+bool IsOpLogBatchPointer(std::string_view value) noexcept;
+std::string EncodeOpLogBatchPointer(const OpLogBatchPointer& pointer);
+bool DecodeOpLogBatchPointer(std::string_view value, OpLogBatchPointer* pointer,
+                             std::string* reason = nullptr);
 
 }  // namespace mooncake

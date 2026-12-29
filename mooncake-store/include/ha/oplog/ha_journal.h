@@ -21,6 +21,7 @@ namespace mooncake {
 
 class BatchOpLogPruningWorker;
 class OpLogBatchStorage;
+class SnapshotObjectStore;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -35,6 +36,9 @@ struct HaJournalConfig {
     std::string ha_backend_type;
     std::string ha_backend_connstring;
     uint32_t ha_redis_expected_replicas_per_shard{0};
+    bool enable_external_body{false};
+    size_t external_body_threshold_bytes{0};
+    std::string external_body_object_store_type;
 };
 
 // Pure HA OpLog persistence substrate (Layer 0).
@@ -96,11 +100,15 @@ class HaJournal {
     //   config_.enabled == true and single-init (returns
     //   UNAVAILABLE_IN_CURRENT_STATUS if already initialized).
     // Producer-view fencing is enabled whenever config_.view_version > 0.
-    ErrorCode Prepare(std::shared_ptr<HaKvBackend> backend = nullptr);
+    ErrorCode Prepare(
+        std::shared_ptr<HaKvBackend> backend = nullptr,
+        std::shared_ptr<SnapshotObjectStore> external_body_store = nullptr);
     // Idempotent across durable restore repair and normal startup.
     ErrorCode Start();
     // Existing direct journal users prepare and start in one call.
-    ErrorCode Initialize(std::shared_ptr<HaKvBackend> backend = nullptr);
+    ErrorCode Initialize(
+        std::shared_ptr<HaKvBackend> backend = nullptr,
+        std::shared_ptr<SnapshotObjectStore> external_body_store = nullptr);
 
     // Late binding for MasterServiceSupervisor. Caches the callback if called
     // before Prepare() and applies it once the writer is created.
@@ -154,8 +162,9 @@ class HaJournal {
     TerminalCallback terminal_callback_;
     // Declared in dependency order so reverse destruction tears down
     // pruning_worker_ -> ordered_oplog_writer_ -> batch_oplog_storage_ ->
-    // kv_backend_.
+    // external_body_store_ -> kv_backend_.
     std::shared_ptr<HaKvBackend> kv_backend_;
+    std::shared_ptr<SnapshotObjectStore> external_body_store_;
     std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
     std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
     std::unique_ptr<BatchOpLogPruningWorker> pruning_worker_;
