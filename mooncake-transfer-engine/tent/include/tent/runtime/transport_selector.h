@@ -188,6 +188,8 @@ struct SelectionResult {
 class TransportSelector {
    public:
     TransportSelector(std::shared_ptr<Config> config);
+    TransportSelector(std::shared_ptr<Config> config,
+                      TransportConfig::ForceMode mode);
 
     /**
      * @brief Set topology for device name to ID conversion

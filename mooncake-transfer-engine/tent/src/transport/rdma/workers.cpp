@@ -23,9 +23,11 @@
 #include <cerrno>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 #include "tent/transport/rdma/bw_arbitration.h"
 #include "tent/transport/rdma/endpoint_store.h"
@@ -41,17 +43,23 @@ namespace tent {
 thread_local int tl_wid = -1;
 
 namespace {
-// Look up (or create) the RailMonitor for `machine_id` on this worker's map.
-// Return shared ownership so slices retained through endpoint teardown keep
-// the monitor alive after the worker context is released.
-std::shared_ptr<RailMonitor> getOrCreateRail(
-    std::unordered_map<std::string, std::shared_ptr<RailMonitor>>& rails,
-    const std::string& machine_id) {
-    auto it = rails.find(machine_id);
-    if (it != rails.end()) return it->second;
-    auto rail = std::make_shared<RailMonitor>();
-    rails.emplace(machine_id, rail);
-    return rail;
+constexpr uint64_t kExpiryScanIntervalNs = 1000000;
+
+template <class T>
+void prefetchForWrite(const T* object) {
+    const char* begin = reinterpret_cast<const char*>(object);
+    for (size_t offset = 0; offset < sizeof(T); offset += 64)
+        __builtin_prefetch(begin + offset, 1);
+}
+
+// The thread that submitted a list wrote its slices and tasks last, so their
+// lines are all misses for the worker. Bring in what the next two slices need
+// while the current one is resolved.
+void prefetchAfter(const RdmaSlice* slice) {
+    const RdmaSlice* next = slice->next;
+    if (!next) return;
+    prefetchForWrite(next->task);
+    if (next->next) prefetchForWrite(next->next);
 }
 
 RailMonitor& getOrCreateRail(
@@ -81,6 +89,22 @@ bool soleBuffer(const SegmentDesc* segment, const BufferDesc* buffer) {
         if (entry.addr < end && begin < entry.addr + entry.length) return false;
     }
     return true;
+}
+
+// A machine id is boot id plus machine id, about 70 characters, so a copy per
+// slice is a heap allocation in the worker and a free wherever the batch is
+// released. Peers are few: keep one copy per id for the life of the process
+// and hand slices a pointer to it. Each worker remembers the last id it saw,
+// which is nearly always the next one asked for.
+const std::string* internMachineId(const std::string& machine_id) {
+    thread_local const std::string* last = nullptr;
+    if (last && *last == machine_id) return last;
+    static std::mutex mutex;
+    // Never destroyed: completions may still read it during exit.
+    static auto* interned = new std::unordered_set<std::string>();
+    std::lock_guard<std::mutex> lock(mutex);
+    last = &*interned->insert(machine_id).first;
+    return last;
 }
 
 void cancelSliceProbe(RdmaSlice* slice) {
@@ -131,9 +155,8 @@ Workers::Workers(RdmaTransport* transport)
 
     // Keep smart scheduling opt-in while platform-specific scheduling issues
     // are investigated (false = simple round-robin).
-    bool enable_smart_scheduling =
-        conf->get("transports/rdma/enable_smart_scheduling", false);
-    device_selector_->setSmartSelection(enable_smart_scheduling);
+    device_selector_->setSmartSelection(
+        transport_->params_->workers.enable_smart_scheduling);
 
     // ============================================================
     // NUMA Distance Penalties
@@ -462,7 +485,12 @@ void Workers::submitFromTick(WorkerContext& worker, RdmaSlice* slice) {
 
 Status Workers::cancel(RdmaTask* task) {
     if (!task) return Status::InvalidArgument("Invalid RDMA task" LOC_MARK);
-    if (task->cancel_requested.exchange(true, std::memory_order_acq_rel)) {
+    const bool already_cancelled =
+        task->cancel_requested.exchange(true, std::memory_order_acq_rel);
+    // Advance even on duplicate cancel so a caller cannot return while the
+    // first cancel() is still preempted before publishing the epoch bump.
+    noteUnpostableEvent();
+    if (already_cancelled) {
         return Status::OK();
     }
     if (!running_.load(std::memory_order_acquire) || !worker_context_ ||
@@ -553,9 +581,21 @@ bool Workers::dropUnpostableSlice(WorkerContext& worker, RdmaSlice* slice) {
     // back where they came from, each idempotently, since whichever path
     // resolved the slice may already have run them -- and updateSliceStatus
     // is a no-op once the slice is terminal.
+    // Roll back any probe/trial admission before updateSliceStatus() publishes
+    // terminal status and allows the caller to free the batch and slice.
+    cancelSliceProbe(slice);
     retireSweptSlice(worker, slice, getCurrentTimeInNano(), nullptr);
     updateSliceStatus(slice, CANCELED);
     return true;
+}
+
+void Workers::pruneUnpostableSlices(WorkerContext& worker,
+                                    std::vector<RdmaSlice*>& slices) {
+    slices.erase(std::remove_if(slices.begin(), slices.end(),
+                                [&](RdmaSlice* slice) {
+                                    return dropUnpostableSlice(worker, slice);
+                                }),
+                 slices.end());
 }
 
 void Workers::releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
@@ -571,6 +611,56 @@ void Workers::releaseSliceQuota(RdmaSlice* slice, uint64_t now_ns,
         slice->charged_dev.exchange(-1, std::memory_order_acq_rel);
     if (charged >= 0)
         device_selector_->release(charged, slice->length, latency);
+}
+
+void Workers::releaseSliceQuotaInPass(WorkerContext& worker, RdmaSlice* slice,
+                                      uint64_t now_ns, double latency) {
+    auto& run = worker.release_run;
+    if (!run.active || run.now_ns != now_ns) {
+        releaseSliceQuota(slice, now_ns, latency);
+        return;
+    }
+    if (!slice || !device_selector_) return;
+    // The slice gives up both devices now, as releaseSliceQuota() does, so
+    // no other path releases it again; only the shared counters wait for
+    // the rest of the pass.
+    const int posted =
+        slice->posted_dev.exchange(-1, std::memory_order_acq_rel);
+    const int charged =
+        slice->charged_dev.exchange(-1, std::memory_order_acq_rel);
+    if ((posted >= 0 && run.ended_bytes > 0 && posted != run.ended_dev) ||
+        (charged >= 0 && run.released_bytes > 0 && charged != run.released_dev))
+        settleReleases(worker);
+    if (posted >= 0) {
+        run.ended_dev = posted;
+        run.ended_bytes += slice->length;
+    }
+    if (charged >= 0) {
+        run.released_dev = charged;
+        run.released_bytes += slice->length;
+        if (latency > 0.0) {
+            ++run.samples;
+            run.sum_observed_bps += slice->length / latency;
+        }
+    }
+}
+
+void Workers::settleReleases(WorkerContext& worker) {
+    auto& run = worker.release_run;
+    // As releaseSliceQuota() does per slice: the posted backlog first, then
+    // the charge.
+    if (run.ended_bytes > 0)
+        device_selector_->notePostEnded(run.ended_dev, run.ended_bytes,
+                                        run.now_ns);
+    if (run.released_bytes > 0)
+        device_selector_->releaseBatch(run.released_dev, run.released_bytes,
+                                       run.samples, run.sum_observed_bps);
+    run.ended_dev = -1;
+    run.ended_bytes = 0;
+    run.released_dev = -1;
+    run.released_bytes = 0;
+    run.samples = 0;
+    run.sum_observed_bps = 0.0;
 }
 
 Workers::WorkerContext* Workers::ownerContext(const RdmaSlice* slice) {
@@ -591,13 +681,13 @@ bool Workers::routeSetRemoval(WorkerContext& self, RdmaSlice* slice) {
     // entry. So this lane takes out whatever it holds itself, and the
     // owning lane, if it is somebody else, is handed the slice regardless --
     // a hand-over for an entry it does not hold costs one erase of nothing.
-    const bool mine = self.inflight_slice_set.count(slice) > 0;
     auto* owner = ownerContext(slice);
-    if (owner && owner != &self) {
+    if (!owner || owner == &self) return true;
+    {
         std::lock_guard<std::mutex> lock(owner->reclaim_mutex);
         owner->reclaimed.push_back(slice);
     }
-    return mine || !owner || owner == &self;
+    return self.inflight_slice_set.count(slice) > 0;
 }
 
 void Workers::retireSweptSlice(WorkerContext& self, RdmaSlice* slice,
@@ -646,18 +736,39 @@ void Workers::drainReclaimed(WorkerContext& worker) {
 
 void Workers::notePostedSlice(RdmaSlice* slice) {
     if (!slice || !device_selector_) return;
-    int none = -1;
-    if (slice->posted_dev.compare_exchange_strong(none, slice->source_dev_id,
-                                                  std::memory_order_acq_rel))
-        device_selector_->notePosted(slice->source_dev_id, slice->length,
-                                     slice->submit_ts);
+    // Only the lane about to post a slice gives it a device, and the paths
+    // that release one leave a slice without a device alone. So once it reads
+    // -1 there is no race to win, and no locked instruction to pay for one.
+    if (slice->posted_dev.load(std::memory_order_acquire) != -1) return;
+    slice->posted_dev.store(slice->source_dev_id, std::memory_order_release);
+    device_selector_->notePosted(slice->source_dev_id, slice->length,
+                                 slice->submit_ts);
 }
 
 void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
                          uint64_t post_ts) {
     slice->submit_ts = post_ts;
-    notePostedSlice(slice);
+    // Within a submitSlices() call every slice goes to one device, whose
+    // backlog flushPostCharge() charges once, before the post. Each slice
+    // still records the device, so its release goes there.
+    auto& charge = worker.post_charge;
+    if (charge.active && charge.dev == slice->source_dev_id &&
+        device_selector_) {
+        int none = -1;
+        if (slice->posted_dev.compare_exchange_strong(
+                none, slice->source_dev_id, std::memory_order_acq_rel))
+            charge.bytes += slice->length;
+    } else {
+        notePostedSlice(slice);
+    }
     worker.inflight_slice_set.insert(slice);
+}
+
+void Workers::flushPostCharge(WorkerContext& worker) {
+    auto& charge = worker.post_charge;
+    if (charge.bytes == 0 || !device_selector_) return;
+    device_selector_->notePosted(charge.dev, charge.bytes, charge.ts);
+    charge.bytes = 0;
 }
 
 std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
@@ -789,14 +900,20 @@ void Workers::asyncPostSend() {
     size_t round_slices = 0;
     for (const auto& slice_list : result) round_slices += slice_list.num_slices;
     worker.route_memo.active = round_slices > 1;
+    // One device choice for the round's slices: the load each device had
+    // when the round began, plus what the round itself placed.
+    if (device_selector_ && round_slices > 1)
+        device_selector_->beginRound(worker.sel_round);
     for (auto& slice_list : result) {
         if (slice_list.num_slices == 0) continue;
         auto slice = slice_list.first;
         for (int id = 0; id < slice_list.num_slices; ++id) {
+            auto* next_slice = slice->next;
             if (dropUnpostableSlice(worker, slice)) {
-                slice = slice->next;
+                slice = next_slice;
                 continue;
             }
+            prefetchAfter(slice);
             auto status = generatePostPath(slice);
             if (!status.ok()) {
                 VLOG(1) << "Failed to generate post path for slice " << slice
@@ -817,10 +934,7 @@ void Workers::asyncPostSend() {
                                              ? CANCELED
                                              : FAILED);
             } else if (dropUnpostableSlice(worker, slice)) {
-                // Path generated OK (admit may have armed a probe), then the
-                // slice was canceled before posting: roll back the admission.
-                cancelSliceProbe(slice);
-                slice = slice->next;
+                slice = next_slice;
                 continue;
             } else {
                 PostPath path{
@@ -832,9 +946,10 @@ void Workers::asyncPostSend() {
                     last_path_vec = &worker.requests[path];
                     has_last_path = true;
                 }
+                if (slice->retry_count > 0) worker.has_retried_requests = true;
                 last_path_vec->push_back(slice);
             }
-            slice = slice->next;
+            slice = next_slice;
         }
     }
     // Release the round's snapshot pins; the next round resolves afresh.
@@ -842,32 +957,36 @@ void Workers::asyncPostSend() {
         worker.route_memo.active = false;
         if (worker.route_memo.valid) worker.route_memo.clear();
     }
+    // Settle the round's charges before anything is posted.
+    if (worker.sel_round.active()) device_selector_->endRound(worker.sel_round);
+
+    const uint64_t pre_unpostable_epoch = unpostableEpoch();
+    if (worker.clean_unpostable_epoch != pre_unpostable_epoch) {
+        for (auto& entry : worker.requests) {
+            if (!entry.second.empty())
+                pruneUnpostableSlices(worker, entry.second);
+        }
+        worker.clean_unpostable_epoch = pre_unpostable_epoch;
+    }
 
     for (auto& entry : worker.requests) {
         auto& path = entry.first;
         auto& slices = entry.second;
         if (slices.empty()) continue;
-        slices.erase(std::remove_if(slices.begin(), slices.end(),
-                                    [&](RdmaSlice* slice) {
-                                        if (!dropUnpostableSlice(worker, slice))
-                                            return false;
-                                        // Canceled after admit() armed a
-                                        // probe/trial but before the endpoint
-                                        // was obtained: roll back the
-                                        // admission.
-                                        cancelSliceProbe(slice);
-                                        return true;
-                                    }),
-                     slices.end());
-        if (slices.empty()) continue;
+        // Re-check before posting when a retried slice is queued (another
+        // lane's timeout sweep could resolve it before incrementing the epoch)
+        // or when a cancel/timeout arrived while posting an earlier path.
+        if (worker.has_retried_requests ||
+            unpostableEpoch() != worker.clean_unpostable_epoch) {
+            pruneUnpostableSlices(worker, slices);
+            if (slices.empty()) continue;
+        }
         auto endpoint = getEndpoint(path);
         if (!endpoint) {
             std::vector<RdmaSlice*> clone;
             slices.swap(clone);
             for (auto slice : clone) {
                 if (dropUnpostableSlice(worker, slice)) {
-                    // Canceled after admit() armed a probe/trial: roll back.
-                    cancelSliceProbe(slice);
                     continue;
                 }
                 slice->retry_count++;
@@ -915,9 +1034,18 @@ void Workers::asyncPostSend() {
         // poller that finds no posted device on the slice would leave the
         // device's backlog holding these bytes for good.
         const uint64_t post_ts = getCurrentTimeInNano();
+        auto& post_charge = worker.post_charge;
+        post_charge.active = device_selector_ != nullptr;
+        post_charge.dev = path.local_device_id;
+        post_charge.bytes = 0;
+        post_charge.ts = post_ts;
         int num_submitted = endpoint->submitSlices(
             slices, tl_wid,
-            [&](RdmaSlice* posted) { markPosted(worker, posted, post_ts); });
+            [&](RdmaSlice* posted) { markPosted(worker, posted, post_ts); },
+            [&]() { flushPostCharge(worker); });
+        // Nothing is left unless submitSlices() returned before posting.
+        flushPostCharge(worker);
+        post_charge.active = false;
         int first_failed = num_submitted;
         for (int id = 0; id < num_submitted; ++id) {
             if (slices[id]->failed) {
@@ -974,6 +1102,16 @@ void Workers::asyncPostSend() {
         if (num_submitted) {
             slices.erase(slices.begin(), slices.begin() + num_submitted);
         }
+    }
+    if (worker.has_retried_requests) {
+        bool any_remaining = false;
+        for (const auto& entry : worker.requests) {
+            if (!entry.second.empty()) {
+                any_remaining = true;
+                break;
+            }
+        }
+        if (!any_remaining) worker.has_retried_requests = false;
     }
 }
 
@@ -1081,6 +1219,7 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
                 cancelSliceProbe(slice);
                 retire(slice);
                 updateSliceStatus(slice, TIMEOUT);
+                noteUnpostableEvent();
                 continue;
             }
             auto num_slices = ep->markPrefix(slice, TIMEOUT, retire);
@@ -1107,6 +1246,7 @@ void Workers::expireTimedOutSlices(WorkerContext& worker, uint64_t now_ns) {
                     slice_to_remove.push_back(slice);
                 updateSliceStatus(slice, TIMEOUT);
             }
+            noteUnpostableEvent();
         }
     }
     for (auto& slice : slice_to_remove) worker.inflight_slice_set.erase(slice);
@@ -1157,7 +1297,9 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         ewma_sample ? (poll_ts - slice->submit_ts) / 1e9 : 0.0;
     const int dev_id = slice->source_dev_id;
     const uint64_t moved = slice->length;
-    releaseSliceQuota(slice, poll_ts, sample_lat_sec);
+    releaseSliceQuotaInPass(worker, slice, poll_ts, sample_lat_sec);
+    // The pass's releases are all in before its transmit sample below.
+    if (last_in_pass && worker.release_run.active) settleReleases(worker);
     // The transmit estimate is metered from bytes completed over the time
     // the NIC spent busy, so it needs the release above to have taken this
     // slice out of the backlog first -- that is what closes the stretch.
@@ -1247,9 +1389,10 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
             GdrReachability::instance().reportLocalFailure(
                 slice->source_nic_name, slice->source_gpu_ordinal);
         } else if (remote_gdr_err && slice->target_gpu_ordinal >= 0 &&
-                   !slice->target_nic_name.empty()) {
+                   !slice->target_nic_name.empty() &&
+                   slice->target_machine_id) {
             GdrReachability::instance().reportRemoteFailure(
-                slice->target_machine_id, slice->target_nic_name,
+                *slice->target_machine_id, slice->target_nic_name,
                 slice->target_gpu_ordinal);
         }
         slice->retry_count++;
@@ -1308,8 +1451,8 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
                 gdr.reportLocalSuccess(slice->source_nic_name,
                                        slice->source_gpu_ordinal);
             if (slice->target_gpu_ordinal >= 0 &&
-                !slice->target_nic_name.empty())
-                gdr.reportRemoteSuccess(slice->target_machine_id,
+                !slice->target_nic_name.empty() && slice->target_machine_id)
+                gdr.reportRemoteSuccess(*slice->target_machine_id,
                                         slice->target_nic_name,
                                         slice->target_gpu_ordinal);
         }
@@ -1338,7 +1481,15 @@ void Workers::asyncPollCq() {
     int num_contexts = (int)transport_->context_set_.size();
     int num_cq_list = transport_->params_->device.num_cq_list;
 
-    expireTimedOutSlices(worker, getCurrentTimeInNano());
+    drainReclaimed(worker);
+    // The scan visits every slice this lane has in flight, for a timeout of
+    // seconds, so it does not belong in every poll.
+    const uint64_t scan_ts = getCurrentTimeInNano();
+    if (scan_ts >= worker.next_expiry_scan_ns) {
+        expireTimedOutSlices(worker, scan_ts);
+        worker.next_expiry_scan_ns =
+            scan_ts + std::min(kExpiryScanIntervalNs, slice_timeout_ns_ / 8);
+    }
 
     const bool use_prefix = transport_->params_->endpoint.signal_interval > 1;
     const bool show_lat = transport_->params_->workers.show_latency_info;
@@ -1352,6 +1503,10 @@ void Workers::asyncPollCq() {
         int nr_poll = cq->poll(kPollCount, wc);
         if (nr_poll <= 0) continue;
         auto poll_ts = getCurrentTimeInNano();
+        // The pass's selector releases, settled per device.
+        auto& release_run = worker.release_run;
+        release_run.active = device_selector_ != nullptr && nr_poll > 0;
+        release_run.now_ns = poll_ts;
 
         if (!use_prefix) {
             // Fast path: batch consecutive IBV_WC_SUCCESS CQEs targeting the
@@ -1380,6 +1535,10 @@ void Workers::asyncPollCq() {
             int last_success_dev = -1;
 
             auto flush_moved = [&]() {
+                // The run's selector releases go first, as
+                // releaseSliceQuota() releases a slice before its bytes
+                // count as completed.
+                if (release_run.active) settleReleases(worker);
                 if (device_selector_ && moved_bytes > 0 && moved_dev >= 0) {
                     device_selector_->noteCompleted(moved_dev, moved_bytes);
                 }
@@ -1398,6 +1557,10 @@ void Workers::asyncPollCq() {
                                             run_transitioned);
                 // Run post-ack recovery/probe handling while completions_owed
                 // still pins each slice alive, then pay completions_owed last.
+                // Slices without a probe token all tell their rail the same,
+                // so the first one speaks for those that follow on that rail.
+                const RailMonitor* told_rail = nullptr;
+                int told_source = -1, told_target = -1;
                 for (size_t j = 0; j < run_count; ++j) {
                     RdmaSlice* s = run_slices[j];
                     if (run_transitioned[j]) {
@@ -1408,8 +1571,9 @@ void Workers::asyncPollCq() {
                                 gdr.reportLocalSuccess(s->source_nic_name,
                                                        s->source_gpu_ordinal);
                             if (s->target_gpu_ordinal >= 0 &&
-                                !s->target_nic_name.empty())
-                                gdr.reportRemoteSuccess(s->target_machine_id,
+                                !s->target_nic_name.empty() &&
+                                s->target_machine_id)
+                                gdr.reportRemoteSuccess(*s->target_machine_id,
                                                         s->target_nic_name,
                                                         s->target_gpu_ordinal);
                         }
@@ -1419,10 +1583,17 @@ void Workers::asyncPollCq() {
                                 ? s->rail_probe_token.exchange(
                                       0, std::memory_order_acq_rel)
                                 : 0;
-                        if (auto* rail = s->rail_monitor.get();
-                            rail && rail->ready()) {
+                        auto* rail = s->rail_monitor.get();
+                        const bool told = probe_token == 0 &&
+                                          rail == told_rail &&
+                                          s->source_dev_id == told_source &&
+                                          s->target_dev_id == told_target;
+                        if (rail && !told && rail->ready()) {
                             rail->markRecovered(s->source_dev_id,
                                                 s->target_dev_id, probe_token);
+                            told_rail = rail;
+                            told_source = s->source_dev_id;
+                            told_target = s->target_dev_id;
                         }
                         if (show_lat) {
                             worker.perf.inflight_lat.add(
@@ -1450,14 +1621,11 @@ void Workers::asyncPollCq() {
                         PENDING &&
                     slice->completions_owed.load(std::memory_order_relaxed) ==
                         1) {
-                    // Compare weak_ptr/shared_ptr control blocks (ABA-free and
-                    // lock-free) instead of raw endpoint addresses so a late
-                    // CQE from a destroyed endpoint cannot alias a new one at
-                    // the same address.
+                    // Compares control blocks (ABA-free and lock-free) instead
+                    // of raw endpoint addresses so a late CQE from a destroyed
+                    // endpoint cannot alias a new one at the same address.
                     const bool same_ep =
-                        cached_ep &&
-                        !slice->ep_weak_ptr.owner_before(cached_ep) &&
-                        !cached_ep.owner_before(slice->ep_weak_ptr);
+                        cached_ep && slice->ep_weak_ptr.refersTo(cached_ep);
                     if (!same_ep) {
                         flush_run();
                         cached_ep = slice->ep_weak_ptr.lock();
@@ -1476,7 +1644,6 @@ void Workers::asyncPollCq() {
                             (poll_ts - slice->submit_ts) / 1e9;
                         const int dev_id = slice->source_dev_id;
                         const uint64_t len = slice->length;
-                        releaseSliceQuota(slice, poll_ts, sample_lat_sec);
                         if (device_selector_) {
                             if (dev_id != moved_dev) {
                                 flush_moved();
@@ -1485,6 +1652,10 @@ void Workers::asyncPollCq() {
                             moved_bytes += len;
                             last_success_dev = dev_id;
                         }
+                        // After the device check above, so a slice is
+                        // settled with the rest of its device's run.
+                        releaseSliceQuotaInPass(worker, slice, poll_ts,
+                                                sample_lat_sec);
                         const int lane = slice->counted_lane.exchange(
                             -1, std::memory_order_acq_rel);
                         if (lane == self_lane) {
@@ -1505,6 +1676,10 @@ void Workers::asyncPollCq() {
                                  i + 1 == nr_poll);
             }
             flush_run();
+            if (release_run.active) {
+                settleReleases(worker);
+                release_run.active = false;
+            }
             if (device_selector_ && last_success_dev >= 0) {
                 device_selector_->maybeSampleTransmit(last_success_dev,
                                                       poll_ts);
@@ -1542,6 +1717,10 @@ void Workers::asyncPollCq() {
                     i + 1 == nr_poll && index + 1 == completion_prefix.size(),
                     true, true);
             }
+        }
+        if (release_run.active) {
+            settleReleases(worker);
+            release_run.active = false;
         }
     }
 }
@@ -1955,9 +2134,8 @@ int Workers::getDeviceRank(const RouteHint& hint, int device_id) {
 Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
                                     RdmaSlice* slice) {
     auto& worker = worker_context_[tl_wid];
-    auto rail_monitor =
-        getOrCreateRail(worker.rails, target.segment->machine_id);
-    auto& rail = *rail_monitor;
+    auto& worker_rail = worker.rails[target.segment->machine_id];
+    auto& rail = *worker_rail.monitor;
     if (!rail.ready() || source.topo != rail.local() ||
         target.topo != rail.remote())
         CHECK_STATUS(
@@ -1970,9 +2148,13 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
             rail.localDeviceMask(
                 *target.topo_entry,
                 source.segment->machine_id == target.segment->machine_id);
-        CHECK_STATUS(device_selector_->allocate(
-            slice->length, source.topo_entry->name, slice->source_dev_id,
-            slice->priority, device_mask));
+        if (!worker.sel_round.active() ||
+            !device_selector_->allocateInRound(
+                worker.sel_round, source.topo_entry, slice->length,
+                slice->priority, device_mask, slice->source_dev_id))
+            CHECK_STATUS(device_selector_->allocate(
+                slice->length, source.topo_entry->name, slice->source_dev_id,
+                slice->priority, device_mask));
         slice->charged_dev = slice->source_dev_id;
     }
 
@@ -2097,7 +2279,7 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
     // device this attempt will actually use. The first attempt already set
     // charged_dev, and rechargeSlice is a no-op in that case.
     rechargeSlice(slice, slice->source_dev_id);
-    slice->rail_monitor = std::move(rail_monitor);
+    slice->rail_monitor = worker_rail.forSlice();
     slice->rail_probe_token = probe_token;
     return Status::OK();
 }
@@ -2178,9 +2360,9 @@ Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,
     // pair. Rail-down and GDR-excluded pairs are skipped, so the scan converges
     // onto a reachable rail instead of exhausting retries.
     auto& worker = worker_context_[tl_wid];
-    auto rail_mon = same_machine ? std::shared_ptr<RailMonitor>{}
-                                 : getOrCreateRail(worker.rails,
-                                                   target.segment->machine_id);
+    auto* worker_rail =
+        same_machine ? nullptr : &worker.rails[target.segment->machine_id];
+    auto* rail_mon = worker_rail ? worker_rail->monitor.get() : nullptr;
     if (rail_mon && (!rail_mon->ready() || source.topo != rail_mon->local() ||
                      target.topo != rail_mon->remote())) {
         CHECK_STATUS(rail_mon->load(
@@ -2222,7 +2404,7 @@ Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,
             rechargeSlice(slice, sdev);
             slice->source_dev_id = sdev;
             slice->target_dev_id = tdev;
-            slice->rail_monitor = rail_mon;
+            if (worker_rail) slice->rail_monitor = worker_rail->forSlice();
             slice->rail_probe_token = probe_token;
             // Keys are assigned by generatePostPath() once the device pair is
             // settled.
@@ -2301,7 +2483,7 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     if (slice->retry_count != 0 && dest_device_affinity_ &&
         slice->source_dev_id >= 0 && target.segment) {
         auto& worker = worker_context_[tl_wid];
-        auto rail = getOrCreateRail(worker.rails, target.segment->machine_id);
+        auto& rail = worker.rails[target.segment->machine_id].monitor;
         if (!rail->ready() || source.topo != rail->local() ||
             target.topo != rail->remote()) {
             CHECK_STATUS(rail->load(
@@ -2323,8 +2505,9 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // trial.
     // select* has usually set it already; look it up only if not.
     if (!slice->rail_monitor)
-        slice->rail_monitor = getOrCreateRail(worker_context_[tl_wid].rails,
-                                              target.segment->machine_id);
+        slice->rail_monitor = worker_context_[tl_wid]
+                                  .rails[target.segment->machine_id]
+                                  .forSlice();
     // Keys are NicID-indexed. A peer running an older build publishes a
     // compacted rkey vector, so a NicID from its device_list can point past the
     // end; fail the slice instead of reading out of bounds.
@@ -2350,11 +2533,17 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
             slice->source_gpu_ordinal = gdrOrdinal(s);
             slice->target_gpu_ordinal = gdrOrdinal(d);
         }
-        const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
-        const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
-        slice->source_nic_name = lnic ? lnic->name : "";
-        slice->target_nic_name = rnic ? rnic->name : "";
-        slice->target_machine_id = target.segment->machine_id;
+        // Only GPU sides are ever reported, so host memory copies nothing.
+        if (slice->source_gpu_ordinal >= 0) {
+            const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
+            slice->source_nic_name = lnic ? lnic->name : "";
+        }
+        if (slice->target_gpu_ordinal >= 0) {
+            const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
+            slice->target_nic_name = rnic ? rnic->name : "";
+            slice->target_machine_id =
+                internMachineId(target.segment->machine_id);
+        }
     }
     if (transport_->params_->log_slice_affinity) {
         const auto* local_nic = source.topo->getNicEntry(slice->source_dev_id);

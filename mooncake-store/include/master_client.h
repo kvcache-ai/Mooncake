@@ -369,6 +369,10 @@ class MasterClient {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::vector<uint64_t>& shared_allocation_ids = {});
 
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchFinishLocalDiskPut(const std::vector<LocalDiskObjectRef>& objects,
+                            bool commit = true);
+
     /**
      * @brief Starts an upsert operation (insert or update)
      * @param key Object key

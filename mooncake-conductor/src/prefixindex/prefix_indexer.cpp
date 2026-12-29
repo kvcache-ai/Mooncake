@@ -702,12 +702,15 @@ void PrefixCacheTable::DiscardUnusedContext(const ContextKey& context) {
     if (it == contexts_.end()) {
         return;
     }
-    std::shared_lock state_lock(it->second->mutex);
+    std::unique_lock state_lock(it->second->mutex);
     const auto& hybrid = it->second->hybrid;
     if (it->second->instance_ranks.empty() &&
         it->second->instance_publishers.empty() && it->second->blocks.empty() &&
         (!hybrid ||
          (hybrid->PrefixCount() == 0 && hybrid->RecordCount() == 0))) {
+        // Mark the detached state before erasing so in-flight writers fail
+        // instead of silently inserting into a dead context.
+        it->second->retired = true;
         state_lock.unlock();
         contexts_.erase(it);
     }
@@ -836,8 +839,16 @@ std::string PrefixCacheTable::StoreShared(const SharedMutation& mutation) {
     if (!state) {
         return "ContextKey is not registered";
     }
+    return StoreSharedWithState(state, mutation);
+}
 
+std::string PrefixCacheTable::StoreSharedWithState(
+    const std::shared_ptr<ContextState>& state,
+    const SharedMutation& mutation) {
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "ContextKey is not registered";
+    }
     if (state->hybrid) return "special-KV context requires a grouped mutation";
     for (ProjectedPrefix prefix : mutation.prefixes) {
         auto& presence = state->blocks[prefix];

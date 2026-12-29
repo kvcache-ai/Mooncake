@@ -51,6 +51,16 @@ Set up disaggregated serving or use Mooncake Store as the L3 cache for HiCache.
 Transfer KV cache from prefill to decode workers or share it across instances.
 :::
 
+:::{grid-item-card} {octicon}`rocket;22px` Deploy with TokenSpeed
+:columns: 12
+:link: deployment/integrations/tokenspeed
+:link-type: doc
+:link-alt: Deploy with TokenSpeed
+:shadow: none
+
+Reuse cached prefixes across restarts or transfer KV cache between prefill and decode engines.
+:::
+
 :::{grid-item-card} {octicon}`terminal;22px` Build from source
 :link: getting_started/build
 :link-type: doc
@@ -199,6 +209,7 @@ performance/index
 
 SGLang <deployment/integrations/sglang/index>
 vLLM <deployment/integrations/vllm/index>
+TokenSpeed <deployment/integrations/tokenspeed>
 LMCache <deployment/integrations/lmcache/index>
 LMDeploy <deployment/integrations/lmdeploy>
 :::

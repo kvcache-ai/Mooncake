@@ -182,39 +182,23 @@ void WrappedMasterService::SetBatchOpLogTerminalCallback(
     master_service_.SetBatchOpLogTerminalCallback(std::move(callback));
 }
 
-ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return master_service_.StartBatchOpLogPruningWorker(chunk_batch_count,
-                                                        max_batches_per_second);
+ErrorCode WrappedMasterService::Start(ErrorCode* kv_event_error) {
+    return master_service_.Start(kv_event_error);
 }
 
-void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
-    master_service_.RequestStopBatchOpLogPruningWorker();
+void WrappedMasterService::RequestStop(MasterService::StopMode mode) {
+    master_service_.RequestStop(mode);
 }
 
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
+void WrappedMasterService::Stop() { master_service_.Stop(); }
+
+bool WrappedMasterService::IsStarted() const noexcept {
+    return master_service_.IsStarted();
 }
 
-void WrappedMasterService::StopBatchOpLogWriter() {
-    master_service_.StopBatchOpLogWriter();
-}
-
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
-
-void WrappedMasterService::MarkReadyForServing() {
-    master_service_.MarkReadyForServing();
-}
-
-void WrappedMasterService::ActivateServing() {
-    master_service_.ActivateServing();
-}
-
-MasterService::RestoreLifecycleState
-WrappedMasterService::GetRestoreLifecycleState() const {
-    return master_service_.GetRestoreLifecycleState();
+MasterService::LifecycleState WrappedMasterService::GetLifecycleState()
+    const noexcept {
+    return master_service_.GetLifecycleState();
 }
 
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
@@ -1683,6 +1667,57 @@ WrappedMasterService::BatchRevokeSharedKv(
     return results;
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchFinishLocalDiskPut(
+    const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+    bool commit, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchFinishLocalDiskPut");
+    const size_t total = objects.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total,
+                     ", commit=", commit);
+    const auto req_tenant = master_service_.IsTenantQuotaEnabled()
+                                ? std::string_view(tenant_id)
+                                : TenantId::kDefaultValue;
+    auto results = WithRequestTenantBatch(
+        req_tenant, total, [&](const TenantId& resolved) {
+            return master_service_.BatchFinishLocalDiskPut(client_id, objects,
+                                                           commit, resolved);
+        });
+    BatchErrorLogSampler error_logs("BatchFinishLocalDiskPut");
+    size_t failures = 0;
+    const char* mode = commit ? "commit" : "revoke";
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++failures;
+            error_logs.Record(i, objects[i].key, results[i].error(), mode);
+        }
+    }
+    error_logs.FlushSummary();
+    if (total > 0) {
+        auto& metrics = MasterMetricManager::instance();
+        const auto total_count = static_cast<int64_t>(total);
+        const auto failure_count = static_cast<int64_t>(failures);
+        if (commit) {
+            metrics.inc_batch_put_end_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_end_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_end_partial_success(failure_count);
+            }
+        } else {
+            metrics.inc_batch_put_revoke_requests(total_count);
+            if (failures == total) {
+                metrics.inc_batch_put_revoke_failures(failure_count);
+            } else if (failures > 0) {
+                metrics.inc_batch_put_revoke_partial_success(failure_count);
+            }
+        }
+    }
+    timer.LogResponse("result=", results.size(),
+                      " operations, failures=", failures);
+    return results;
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
     const std::string& key, const std::string& tenant_id,
     uint64_t expected_allocation_id) {
@@ -2553,6 +2588,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(MoveEnd);
     MOONCAKE_REGISTER_POOLED_RPC(MoveRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchRevokeSharedKv);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchFinishLocalDiskPut);
     MOONCAKE_REGISTER_POOLED_RPC(InvalidateSharedKv);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplica);
     MOONCAKE_REGISTER_POOLED_RPC(EvictDiskReplicaIfCurrent);
