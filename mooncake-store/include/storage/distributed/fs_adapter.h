@@ -180,6 +180,12 @@ class FileSystemAdapter {
 
     // === Lifecycle ===
 
+    // Monotonically increasing epoch bumped when the adapter recovers from a
+    // mount or session loss (e.g., 3FS FUSE remount) and cached shard fds must
+    // be closed and reopened before further I/O. Adapters that do not require
+    // epoch-based fd invalidation leave this at 0.
+    virtual uint64_t RecoveryEpoch() const { return 0; }
+
     virtual tl::expected<void, ErrorCode> Init(
         const std::string& mount_path) = 0;
 

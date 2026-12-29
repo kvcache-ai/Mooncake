@@ -766,6 +766,22 @@ target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
 
+if(NOT USE_3FS)
+  # Compile the production Hf3fsAdapter against the USRBIO test double when
+  # USE_3FS is disabled so timeout, stale-fd, and remount-recovery logic run in
+  # standard CI without a live 3FS cluster.
+  add_executable(
+    hf3fs_adapter_test hf3fs_adapter_test.cpp
+                       ../src/storage/distributed/hf3fs_adapter.cpp
+                       ../src/hf3fs/hf3fs_resource_manager.cpp)
+  target_include_directories(hf3fs_adapter_test BEFORE
+                             PRIVATE hf3fs_stub ${MOONCAKE_STORE_INCLUDE_ROOT})
+  target_link_libraries(
+    hf3fs_adapter_test
+    PRIVATE mooncake_store mooncake_common glog::glog gtest gtest_main pthread)
+  add_test(NAME hf3fs_adapter_test COMMAND hf3fs_adapter_test)
+endif()
+
 add_store_test(weight_cold_import_e2e_test weight_cold_import_e2e_test.cpp)
 target_link_options(weight_cold_import_e2e_test PRIVATE
                     "-Wl,--wrap=posix_memalign" "-Wl,--wrap=pread")

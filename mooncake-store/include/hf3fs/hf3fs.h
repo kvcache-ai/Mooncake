@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -13,6 +14,8 @@ namespace mooncake {
 
 // Forward declaration of USRBIOResourceManager
 struct Hf3fsConfig {
+    static constexpr int kDefaultIoWaitTimeoutMs = 30000;
+
     // 3FS cluster related parameters
 
     // USRBIO related parameters
@@ -27,20 +30,32 @@ struct Hf3fsConfig {
     // prepared I/O requests to server ASAP.
     size_t io_depth = 0;  // IO batch processing depth
     int ior_timeout = 0;  // IO timeout (milliseconds)
+    // Client-side timeout for hf3fs_wait_for_ios() in milliseconds.
+    int io_wait_timeout_ms = kDefaultIoWaitTimeoutMs;
 };
 
 class USRBIOResourceManager {
    public:
     USRBIOResourceManager();
 
-    void setDefaultParams(const Hf3fsConfig &config) {
-        default_config_ = config;
-    }
+    void setDefaultParams(const Hf3fsConfig &config);
 
     struct ThreadUSRBIOResource *getThreadResource(const Hf3fsConfig &config);
 
-    struct ThreadUSRBIOResource *getThreadResource() {
-        return getThreadResource(default_config_);
+    struct ThreadUSRBIOResource *getThreadResource();
+
+    // Detaches the calling thread's resource from this manager and clears its
+    // TLS fast-path entry without invoking Cleanup(). Callers can defer
+    // destruction to a recovery thread after an I/O timeout so the request
+    // thread never blocks on FUSE unlink() inside hf3fs_iordestroy().
+    std::unique_ptr<struct ThreadUSRBIOResource> detachCurrentThreadResource();
+
+    // Advances the resource epoch so every thread lazily cleans up and
+    // reinitializes its USRBIO rings/iov on its next getThreadResource() call.
+    void invalidateAll();
+
+    uint64_t currentEpoch() const {
+        return epoch_.load(std::memory_order_acquire);
     }
 
     ~USRBIOResourceManager();
@@ -48,10 +63,16 @@ class USRBIOResourceManager {
    private:
     USRBIOResourceManager(const USRBIOResourceManager &) = delete;
     USRBIOResourceManager &operator=(const USRBIOResourceManager &) = delete;
+    struct ThreadUSRBIOResource *getThreadResourceLocked(
+        const Hf3fsConfig &config, uint64_t current_epoch);
+
     Hf3fsConfig default_config_;
 
     // Unique across manager lifetimes, including reuse of the same address.
     const uint64_t cache_id_;
+
+    // Generation bumped by invalidateAll() after a 3FS hang or remount.
+    std::atomic<uint64_t> epoch_{1};
 
     // Thread resources map protection lock
     std::mutex resource_map_mutex;
@@ -71,6 +92,9 @@ struct ThreadUSRBIOResource {
 
     // Resource initialization status
     bool initialized;
+
+    // Epoch at which this resource was initialized.
+    uint64_t epoch_ = 0;
 
     // Resource belongs to parameters
     Hf3fsConfig config_;

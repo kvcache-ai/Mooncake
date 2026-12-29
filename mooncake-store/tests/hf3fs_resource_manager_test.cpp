@@ -137,4 +137,50 @@ TEST_F(Hf3fsResourceManagerTest, ConcurrentThreadsHaveSeparateResources) {
     }
 }
 
+TEST_F(Hf3fsResourceManagerTest, InvalidateAllForcesLazyReinitialization) {
+    USRBIOResourceManager manager;
+    auto* resource = manager.getThreadResource();
+    ASSERT_NE(resource, nullptr);
+    EXPECT_EQ(hf3fs_test::calls, 3);
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+
+    manager.invalidateAll();
+    auto* rebuilt = manager.getThreadResource();
+    ASSERT_NE(rebuilt, nullptr);
+    EXPECT_EQ(rebuilt, resource);
+    EXPECT_EQ(hf3fs_test::calls, 6);
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+}
+
+TEST_F(Hf3fsResourceManagerTest,
+       DetachCurrentThreadResourceDefersCleanupAndClearsTls) {
+    USRBIOResourceManager manager;
+    auto* first = manager.getThreadResource();
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+
+    auto detached = manager.detachCurrentThreadResource();
+    ASSERT_NE(detached, nullptr);
+    EXPECT_EQ(detached.get(), first);
+    // Detach transfers ownership without invoking Cleanup() synchronously.
+    EXPECT_TRUE(detached->initialized);
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+
+    // Next lookup creates a fresh resource rather than reusing the detached
+    // TLS entry.
+    auto* second = manager.getThreadResource();
+    ASSERT_NE(second, nullptr);
+    EXPECT_NE(second, detached.get());
+    EXPECT_EQ(hf3fs_test::live_iovs, 2);
+    EXPECT_EQ(hf3fs_test::live_rings, 4);
+
+    detached.reset();
+    EXPECT_EQ(hf3fs_test::live_iovs, 1);
+    EXPECT_EQ(hf3fs_test::live_rings, 2);
+}
+
 }  // namespace mooncake::test
