@@ -1,3 +1,5 @@
+use mooncake_store_core::MetadataBackend;
+use mooncake_store_core::RouteStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -5,10 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mooncake_store_client::{AllocationLifecycleConfig, ColdTierTargetConfig, ColdTierTargetSpec};
 #[cfg(test)]
 use mooncake_store_client::{ColdTierKind, ColdTierSsdEngine};
-use mooncake_store_core::{MetadataBackend, Result, StoreError};
-use mooncake_store_rs_metadata::{
-    build_store_metadata_backend, resolve_redis_auth, MetadataKeyspace,
-};
+use mooncake_store_core::{Result, StoreError};
+use mooncake_store_rs_metadata::{build_store_backends, resolve_redis_auth, MetadataKeyspace};
 use mooncake_store_rs_transport::{
     ClassicEngineConfig, ClassicTransportProtocol, TentEngineConfig,
 };
@@ -155,6 +155,7 @@ pub enum CompatTransportConfig {
 /// `route_topk` remain here as compatibility fallbacks so existing integrations continue to work.
 pub struct CompatBuildPlan {
     pub metadata: Arc<dyn MetadataBackend>,
+    pub routes: Arc<dyn RouteStore>,
     pub transport_backend: TransportBackend,
     pub transport_config: CompatTransportConfig,
     pub timeouts: CompatTimeoutConfig,
@@ -175,6 +176,7 @@ pub struct CompatBuildPlan {
     pub lease_ttl_ms: u64,
     pub use_hugepage: Option<bool>,
     pub hugepage_size_bytes: Option<usize>,
+    pub madv_hugepage: Option<bool>,
     pub cold_tier_targets: Vec<ColdTierTargetConfig>,
 }
 
@@ -215,6 +217,7 @@ pub struct CompatSetupArgs {
     pub expires_at_ms: Option<u64>,
     pub use_hugepage: Option<bool>,
     pub hugepage_size_bytes: Option<usize>,
+    pub madv_hugepage: Option<bool>,
     pub timeouts: Option<CompatTimeoutConfig>,
     pub cold_tier_targets: Option<Vec<ColdTierTargetSpec>>,
 }
@@ -247,6 +250,7 @@ impl CompatSetupArgs {
             expires_at_ms,
             use_hugepage,
             hugepage_size_bytes,
+            madv_hugepage,
             timeouts,
             cold_tier_targets,
         } = self;
@@ -264,7 +268,8 @@ impl CompatSetupArgs {
                 "metadata_url (setup arg7) is required: pass a redis:// or etcd:// URL for the Store-RS metadata backend".to_string(),
             ));
         }
-        let metadata = build_store_metadata_backend(&metadata_url, keyspace)?;
+        let mooncake_store_rs_metadata::StoreBackends { metadata, routes } =
+            build_store_backends(&metadata_url, keyspace)?;
         let transport_metadata_uri = resolve_transport_metadata_uri(&transport_metadata_url)?;
         let transport_config = build_transport_config(
             transport_backend,
@@ -335,6 +340,7 @@ impl CompatSetupArgs {
         }
         Ok(CompatBuildPlan {
             metadata,
+            routes,
             transport_backend,
             transport_config,
             timeouts,
@@ -355,6 +361,7 @@ impl CompatSetupArgs {
             lease_ttl_ms,
             use_hugepage,
             hugepage_size_bytes,
+            madv_hugepage,
             cold_tier_targets,
         })
     }
@@ -811,6 +818,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         }
@@ -1001,6 +1009,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         }
@@ -1139,6 +1148,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1179,6 +1189,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });
@@ -1217,6 +1228,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });
@@ -1255,6 +1267,7 @@ mod tests {
             expires_at_ms: None,
             use_hugepage: Some(true),
             hugepage_size_bytes: Some(2 * 1024 * 1024),
+            madv_hugepage: Some(true),
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1270,6 +1283,7 @@ mod tests {
         assert_eq!(plan.scratch_bytes, 1024);
         assert_eq!(plan.use_hugepage, Some(true));
         assert_eq!(plan.hugepage_size_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(plan.madv_hugepage, Some(true));
         assert_eq!(plan.labels.get("pool").map(String::as_str), Some("pool-a"));
         assert_eq!(plan.labels.get("storage").map(String::as_str), Some("true"));
         assert!(plan.expires_at_ms > 0);
@@ -1314,6 +1328,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1361,6 +1376,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1402,6 +1418,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1471,6 +1488,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });

@@ -53,7 +53,6 @@ ClientMetric::ClientMetric(uint64_t interval_seconds,
                  "and the version strings are carried by the labels",
                  WithBuildInfoLabels(labels)),
       master_heartbeat_metric(labels),
-      should_stop_metrics_thread_(false),
       metrics_interval_seconds_(interval_seconds),
       bandwidth_reporting_enabled_(bandwidth_reporting_enabled),
       master_rpc_metrics_enabled_(master_rpc_metrics_enabled) {
@@ -178,46 +177,30 @@ std::string ClientMetric::BuildBandwidthReport() {
 }
 
 void ClientMetric::StartMetricsReportingThread() {
-    should_stop_metrics_thread_ = false;
-    metrics_reporting_thread_ =
-        std::jthread([this](const std::stop_token& stop_token) {
-            LOG(INFO) << "Client metrics reporting thread started (interval: "
-                      << metrics_interval_seconds_ << "s)";
-
-            while (!stop_token.stop_requested() &&
-                   !should_stop_metrics_thread_) {
-                // Sleep for the interval, checking periodically for stop signal
-                for (uint64_t i = 0; i < metrics_interval_seconds_ &&
-                                     !stop_token.stop_requested() &&
-                                     !should_stop_metrics_thread_;
-                     ++i) {
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                }
-
-                if (stop_token.stop_requested() ||
-                    should_stop_metrics_thread_) {
-                    break;  // Exit if stopped during sleep
-                }
-
-                // Print metrics summary
-                std::string summary = summary_metrics();
-                std::string bandwidth_report = BuildBandwidthReport();
-                std::string report = "Client Metrics Report:\n" + summary;
-                if (!bandwidth_report.empty()) {
-                    report += "\n" + bandwidth_report;
-                }
-                LOG(INFO) << report;
+    LOG(INFO) << "Client metrics reporting thread started (interval: "
+              << metrics_interval_seconds_ << "s)";
+    const auto interval =
+        TimerScheduler::ClampSeconds(metrics_interval_seconds_);
+    metrics_reporting_timer_ = metrics_reporting_scheduler_.CreateTimer(
+        [this, interval](TimerScheduler::Timer& self) {
+            std::string summary = summary_metrics();
+            std::string bandwidth_report = BuildBandwidthReport();
+            std::string report = "Client Metrics Report:\n" + summary;
+            if (!bandwidth_report.empty()) {
+                report += "\n" + bandwidth_report;
             }
-            LOG(INFO) << "Client metrics reporting thread stopped";
+            LOG(INFO) << report;
+            self.Enable(interval);
         });
+    metrics_reporting_timer_->Enable(interval);
+    metrics_reporting_scheduler_.Start();
 }
 
 void ClientMetric::StopMetricsReportingThread() {
-    should_stop_metrics_thread_ = true;  // Signal the thread to stop
-    if (metrics_reporting_thread_.joinable()) {
+    if (metrics_reporting_scheduler_.IsRunning()) {
         LOG(INFO) << "Waiting for client metrics reporting thread to join...";
-        metrics_reporting_thread_.request_stop();
-        metrics_reporting_thread_.join();  // Wait for the thread to finish
+        metrics_reporting_scheduler_.Stop();
+        metrics_reporting_timer_.reset();
         LOG(INFO) << "Client metrics reporting thread joined";
     }
 }

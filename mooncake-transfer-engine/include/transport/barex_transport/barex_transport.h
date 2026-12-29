@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -150,8 +151,26 @@ class BarexTransport : public Transport {
    public:
     static int selectDevice(SegmentDesc *desc, uint64_t offset, size_t length,
                             int &buffer_id, int &device_id, int retry_cnt = 0);
+    static int selectDevice(SegmentDesc *desc, uint64_t offset, size_t length,
+                            std::string_view hint, int &buffer_id,
+                            int &device_id, int retry_cnt = 0);
+    // Binary search over address-sorted buffers, with a cheap reuse check for
+    // the previously matched buffer. Returns 2 when the last buffer was reused,
+    // 1 when the transfer must be split across two buffers, 0 for a single
+    // buffer. `local` selects a NIC for the matched buffer; `hint` is an HCA
+    // name the local side prefers, and is ignored for the peer side.
+    int selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
+                                size_t length, std::string_view hint,
+                                int &buffer_id, int &device_id,
+                                int &last_buffer_id, int &last_device_id,
+                                bool local, int retry_cnt = 0);
+    int GetRandomDevice();
 
    private:
+    // Maps TransferRequest::nic_hint, an index into the local HCA list (the
+    // same value the RDMA transport resolves), to an HCA name. Empty when the
+    // hint is unset or out of range, i.e. no preference.
+    std::string_view nicHintName(int nic_hint) const;
 #ifdef USE_BAREX
     std::vector<std::shared_ptr<BarexContext>> server_context_list_;
     std::vector<std::shared_ptr<BarexContext>> client_context_list_;
@@ -160,6 +179,16 @@ class BarexTransport : public Transport {
     std::shared_ptr<XSimpleMempool> mempool_;
     std::shared_ptr<XListener> listener_;
     std::shared_ptr<XConnector> connector_;
+    // Published set of devices that have at least one working channel.
+    // Writers (OpenChannel, cold path) build a new vector and swap the
+    // pointer; readers (GetRandomDevice, hot path) are lock-free. Replaced
+    // vectors are retired here rather than freed: a submit thread may still be
+    // walking one, and OpenChannel can run concurrently with transfers when a
+    // peer is opened lazily. Everything is released in shutdownResources().
+    std::atomic<std::vector<int> *> active_devices_ptr_{nullptr};
+    std::atomic<int> active_devices_cnt_{0};
+    std::mutex active_devices_write_mtx_;
+    std::vector<std::vector<int> *> retired_active_devices_;
 #endif
     std::shared_ptr<Topology> local_topology_;
     std::mutex buf_mutex_;
@@ -170,6 +199,7 @@ class BarexTransport : public Transport {
     int local_port_ = 8089;
     int peer_port_ = 8089;
     std::random_device rd;
+    bool print_log_ = false;
 };
 
 }  // namespace mooncake

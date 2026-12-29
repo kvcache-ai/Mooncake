@@ -14,6 +14,11 @@
 #include "types.h"
 
 namespace mooncake {
+
+class HaKvBackend;
+class SnapshotMaintenanceLease;
+class SnapshotObjectStore;
+
 namespace ha {
 
 /**
@@ -45,11 +50,6 @@ struct PromotionContext {
 
 class StandbyController {
    public:
-    using RuntimeStateCallback = std::function<void(MasterRuntimeState)>;
-    // Test-only seam for exercising controller error propagation without
-    // relying on an asynchronous HA backend connection failure.
-    using StartErrorInjector = std::function<ErrorCode()>;
-
     virtual ~StandbyController() = default;
 
     virtual ErrorCode StartStandby(
@@ -73,9 +73,6 @@ class StandbyController {
 
     virtual MasterRuntimeState GetStandbyRuntimeState() const = 0;
 
-    virtual void SetStandbyRuntimeStateCallback(
-        RuntimeStateCallback callback) = 0;
-
     // Put a detached promotion handoff back onto the standby so the next
     // StartStandby resumes from that cursor instead of an older snapshot.
     virtual ErrorCode RestorePromotionBaseline(PromotionContext) {
@@ -83,10 +80,19 @@ class StandbyController {
     }
 };
 
+// Optional dependency overrides for CreateStandbyController (used by tests to
+// inject in-memory or fault-injecting storage/lease doubles).
+struct StandbyControllerDependencies {
+    std::shared_ptr<HaKvBackend> kv_backend;
+    std::shared_ptr<SnapshotObjectStore> snapshot_object_store;
+    std::function<std::unique_ptr<SnapshotMaintenanceLease>()>
+        snapshot_lease_factory;
+};
+
 std::unique_ptr<StandbyController> CreateStandbyController(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
-    StandbyController::StartErrorInjector start_error_injector = {},
-    std::function<bool()> startup_cancelled = {});
+    std::function<bool()> startup_cancelled = {},
+    StandbyControllerDependencies dependencies = {});
 
 }  // namespace ha
 }  // namespace mooncake

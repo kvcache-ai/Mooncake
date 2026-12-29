@@ -40,7 +40,7 @@
 #include "metadata/object_view.h"
 #include "object_metadata.h"
 #include "rpc_types.h"
-#include "segment.h"
+#include "segment/pool_read_access.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -78,6 +78,8 @@ class DynamicReplicationController {
     // Starts the admission thread. Stop() joins it and is idempotent; the
     // owner calls it before anything `submit` reaches is torn down.
     void Start(SubmitFn submit);
+    // Wake admission without waiting for an in-flight submission.
+    void RequestStop();
     void Stop();
 
     bool Enabled() const { return mode_ != Mode::kOff; }
@@ -115,7 +117,8 @@ class DynamicReplicationController {
     // Picks a source among the readable MEMORY replicas and a target segment
     // with room to spare, preferring another host.
     std::optional<Plan> SelectPlan(
-        ScopedSegmentAccess& segment_access, const metadata::ObjectView& object,
+        const SegmentPool::ReadAccess& segment_access,
+        const metadata::ObjectView& object,
         const std::function<bool(const Replica&)>& is_readable,
         const std::optional<std::string>& preferred_target_segment,
         std::string target_domain) const;

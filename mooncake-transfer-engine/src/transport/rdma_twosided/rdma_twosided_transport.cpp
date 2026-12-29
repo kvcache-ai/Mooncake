@@ -15,6 +15,8 @@
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 
 #include <glog/logging.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <mutex>
 #include <random>
@@ -39,6 +41,7 @@ RdmaTwoSidedTransport::~RdmaTwoSidedTransport() {
     }
     ctrl_channels_.clear();
     ctrl_cv_.notify_all();
+    if (ctrl_wakeup_fd_ >= 0) close(ctrl_wakeup_fd_);
 }
 
 int RdmaTwoSidedTransport::install(std::string &local_server_name,
@@ -46,7 +49,9 @@ int RdmaTwoSidedTransport::install(std::string &local_server_name,
                                    std::shared_ptr<Topology> topo) {
     int ret = RdmaTransport::install(local_server_name, meta, topo);
     if (ret) return ret;
-    if (globalConfig().rdma_notify_enabled) {
+    if (notifyEnabled()) {
+        // Without it the worker stops when its wait times out.
+        ctrl_wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         startCtrlWorker();
     }
     return 0;

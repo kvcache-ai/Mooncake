@@ -2,9 +2,14 @@ name: Pre-Release
 
 # Build the same core wheel matrix as the stable release workflows and attach
 # the artifacts to a GitHub Pre-release. Also publish the exact artifacts to
-# TestPyPI, then consume them in smoke and T-one tests. No production PyPI upload.
-# Stable vX.Y.Z / vX.Y.Z.postN tags go to release*.yaml instead. Tags that match
-# neither set (e.g. v0.3.14a1, v0.3.14post1) trigger no workflow at all.
+# TestPyPI, then consume them in smoke and T-one tests. Hardware variants
+# (Ascend NPU, ROCm, XPU, MUSA, Memfabric) build and publish independently in
+# their own release-*.yaml workflows so each variant stays in sync with its
+# stable build and can be re-run or dispatched individually. No production PyPI
+# upload. Stable vX.Y.Z / vX.Y.Z.postN tags go to release*.yaml instead. Tags
+# that match neither set (e.g. v0.3.14a1, v0.3.14post1) trigger no workflow at
+# all. Hyphen-free pre-release tags such as v0.3.14rc1 build the core wheels
+# here but not the hardware variants, which only take hyphenated ones.
 on:
   push:
     tags:
@@ -76,145 +81,7 @@ jobs:
       architecture: ${{ matrix.architecture }}
       artifact-prefix: ${{ matrix.artifact-prefix }}
       version-override: ${{ needs.version-stamp.outputs.package_version }}
-
-
-  build-npu:
-    name: Build NPU wheels (${{ matrix.arch }}, py${{ matrix.python-version }})
-    needs: version-stamp
-    strategy:
-      fail-fast: false
-      # Match the stable release-npu pipeline: at most two toolchain-heavy
-      # jobs in flight, bounding CDN load and runner-recycling exposure.
-      max-parallel: 2
-      matrix:
-        arch: [aarch64, x86_64]
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
-        include:
-          - arch: aarch64
-            runner: ubuntu-22.04-arm
-            cann_arch: aarch64
-          - arch: x86_64
-            runner: ubuntu-22.04
-            cann_arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    env:
-      NPU_BUILD: "1"
-      WHEEL_VERSION: ${{ needs.version-stamp.outputs.package_version }}
-
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Set Python bin
-        shell: bash
-        run: |
-          set -euo pipefail
-          PYTHON_BIN="$(command -v python${{ matrix.python-version }})"
-          "$PYTHON_BIN" --version
-          echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
-
-      - name: Install CANN Toolkit
-        shell: bash
-        run: |
-          set -euo pipefail
-          CANN_BASE_URL="https://ascend.devcloud.huaweicloud.com/cann/run/software"
-          CANN_VERSION=$(curl -s "${CANN_BASE_URL}/" | grep -oP '[0-9]+\.[0-9]+\.[0-9]+(?=/)' | sort -V | tail -1)
-          echo "Latest CANN version: ${CANN_VERSION}"
-          CANN_URL="${CANN_BASE_URL}/${CANN_VERSION}/${{ matrix.cann_arch }}/Ascend-cann-toolkit_${CANN_VERSION}_linux-${{ matrix.cann_arch }}.run"
-          echo "Downloading CANN ${CANN_VERSION} from ${CANN_URL}"
-          wget -q --show-progress -O /tmp/cann_toolkit.run "${CANN_URL}"
-          chmod +x /tmp/cann_toolkit.run
-          sudo /tmp/cann_toolkit.run --install --install-for-all --install-path=/usr/local/Ascend --quiet
-          rm -f /tmp/cann_toolkit.run
-
-      - name: Build and install HIXL
-        shell: bash
-        run: |
-          set -eo pipefail
-          export PYTHONPATH="${PYTHONPATH:-}"
-          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-          source /usr/local/Ascend/cann/set_env.sh
-          sudo ${PYTHON_BIN} -m pip install setuptools
-          cd /tmp
-          git clone https://gitcode.com/cann/hixl.git
-          cd hixl
-          bash build.sh -j$(nproc)
-          sudo ./build_out/cann-hixl_*.run --full --quiet --pylocal --install-path=/usr/local/Ascend
-
-      - name: Install dependencies
-        shell: bash
-        run: |
-          set -eo pipefail
-          export PYTHONPATH="${PYTHONPATH:-}"
-          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-          source /usr/local/Ascend/cann/set_env.sh
-          sudo bash dependencies.sh -y
-          sudo bash scripts/ascend/dependencies_ascend_installation.sh
-
-      - name: Configure project
-        shell: bash
-        run: |
-          set -eo pipefail
-          export PYTHONPATH="${PYTHONPATH:-}"
-          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-          source /usr/local/Ascend/cann/set_env.sh
-          rm -rf build
-          mkdir build
-          cd build
-          cmake ..             -DWITH_CONDUCTOR=ON             -DUSE_ASCEND_DIRECT=ON             -DUSE_ETCD=ON             -DSTORE_USE_ETCD=ON             -DBUILD_UNIT_TESTS=OFF             -DCMAKE_BUILD_TYPE=Release             -DPython3_EXECUTABLE="${PYTHON_BIN}"             -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF             -DCMAKE_BUILD_WITH_INSTALL_RPATH=OFF             -DCMAKE_SKIP_INSTALL_RPATH=ON
-
-      - name: Build project
-        shell: bash
-        run: |
-          set -eo pipefail
-          export PYTHONPATH="${PYTHONPATH:-}"
-          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-          source /usr/local/Ascend/cann/set_env.sh
-          cd build
-          # Cap parallelism: the mooncake-store TUs (~3-4GB each with Ascend
-          # headers) at -j$(nproc)=4 peak at 12-16GB and get the 16GB runner
-          # killed mid-compile. -j2 peaks at ~7GB and builds in ~2x the time.
-          cmake --build . -j2
-          sudo cmake --install .
-
-      - name: Generate Python version tag
-        id: generate_tag_release
-        shell: bash
-        run: |
-          echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> $GITHUB_OUTPUT
-
-      - name: Patch wheel version in pyproject.toml
-        run: |
-          cd mooncake-wheel
-          sed -i "s/^version = .*/version = \"${WHEEL_VERSION}\"/" pyproject.toml
-          echo "Patched pyproject.toml version to: ${WHEEL_VERSION}"
-
-      - name: Build Python wheel
-        shell: bash
-        run: |
-          set -eo pipefail
-          export PYTHONPATH="${PYTHONPATH:-}"
-          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-}"
-          source /usr/local/Ascend/cann/set_env.sh
-          export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
-          NPU_BUILD=1 PYTHON_VERSION=${{ matrix.python-version }} \
-            OUTPUT_DIR=dist-npu-py${{ steps.generate_tag_release.outputs.python_version_tag }} \
-            ./scripts/build_wheel.sh
-
-      - name: Upload Python wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          # Prefix deliberately does not match the core 'mooncake-wheel*pre-release*'
-          # download pattern: core publish jobs must never pick up NPU artifacts.
-          name: mooncake-npu-wheel-pre-release-${{ matrix.arch }}-py${{ steps.generate_tag_release.outputs.python_version_tag }}
-          path: mooncake-wheel/dist-npu-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
+      use-tent: true
 
   publish-github-release:
     name: Upload wheels to GitHub Pre-release
@@ -314,90 +181,6 @@ jobs:
             --directory mooncake-wheel/dist-release \
             --version "$PACKAGE_VERSION"
 
-  publish-npu-wheels:
-    name: Publish NPU wheels (best-effort)
-    # True best-effort: depends only on the core pre-release having been
-    # created. Publishes whichever NPU wheels actually made it; a partial
-    # matrix is published with a warning, and zero wheels leaves the run green.
-    needs: [build-npu, publish-github-release]
-    # !cancelled() keeps best-effort semantics when NPU legs fail, while the
-    # needs edge guarantees every NPU leg has reached a terminal state before
-    # this job collects artifacts (the NPU matrix at max-parallel: 2 runs far
-    # longer than the core build).
-    if: ${{ !cancelled() && needs.publish-github-release.result == 'success' }}
-    runs-on: ubuntu-22.04
-    environment: nightly
-    concurrency:
-      group: pre-release-npu-${{ github.ref_name }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - name: Download NPU wheel artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: mooncake-wheel/dist-npu
-          pattern: mooncake-npu-wheel-pre-release-*
-          merge-multiple: true
-
-      - name: Collect NPU wheels and check coverage
-        run: |
-          set -euo pipefail
-          mkdir -p mooncake-wheel/dist-npu mooncake-wheel/dist-release
-          find mooncake-wheel/dist-npu -name "*.whl" -exec cp {} mooncake-wheel/dist-release/ \;
-          count=$(find mooncake-wheel/dist-release -name "*.whl" | wc -l)
-          echo "Collected ${count} NPU wheel(s):"
-          find mooncake-wheel/dist-release -name "*.whl" -exec ls -la {} \;
-          if [ "${count}" -eq 0 ]; then
-            echo "::warning::No NPU wheels were produced; skipping NPU publication."
-            echo "PUBLISH_NPU=no" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "PUBLISH_NPU=yes" >> "$GITHUB_ENV"
-          if [ "${count}" -lt 10 ]; then
-            echo "::warning::Partial NPU wheel set (${count}/10 expected for 2 arches x 5 Pythons); publishing what exists."
-          fi
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Require TestPyPI credentials
-        if: env.PUBLISH_NPU == 'yes'
-        env:
-          TESTPYPI_API_TOKEN: ${{ secrets.TESTPYPI_API_TOKEN }}
-        run: |
-          if [ -z "$TESTPYPI_API_TOKEN" ]; then
-            echo "TESTPYPI_API_TOKEN is required"
-            exit 1
-          fi
-
-      - name: Validate NPU wheels with twine
-        if: env.PUBLISH_NPU == 'yes'
-        run: |
-          python -m pip install twine
-          twine check mooncake-wheel/dist-release/*.whl
-
-      - name: Append NPU wheels to GitHub Pre-release
-        if: env.PUBLISH_NPU == 'yes'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          prerelease: true
-          make_latest: false
-          files: mooncake-wheel/dist-release/*.whl
-          fail_on_unmatched_files: true
-
-      - name: Publish NPU wheels to TestPyPI
-        if: env.PUBLISH_NPU == 'yes'
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.TESTPYPI_API_TOKEN }}
-        run: >-
-          twine upload --repository testpypi --skip-existing
-          mooncake-wheel/dist-release/*.whl
-
   consume-testpypi:
     name: Consume ${{ matrix.package }} on ${{ matrix.architecture }}
     needs: [version-stamp, publish-testpypi]
@@ -418,7 +201,7 @@ jobs:
       PACKAGE_VERSION: ${{ needs.version-stamp.outputs.package_version }}
       TARGET_PACKAGE: ${{ matrix.package }}
     steps:
-      - name: Install CUDA runtime and driver stub
+      - name: Install CUDA runtime
         if: ${{ matrix.package != 'mooncake-transfer-engine-non-cuda' }}
         env:
           CUDA_PACKAGE_VERSION: ${{ matrix.package == 'mooncake-transfer-engine-cuda13' && '13-0' || '12-8' }}
@@ -436,8 +219,7 @@ jobs:
           sudo dpkg -i "$keyring"
           sudo apt-get update
           sudo apt-get install -y \
-            "cuda-cudart-${CUDA_PACKAGE_VERSION}" \
-            "cuda-driver-dev-${CUDA_PACKAGE_VERSION}"
+            "cuda-cudart-${CUDA_PACKAGE_VERSION}"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -469,25 +251,10 @@ jobs:
             "$download_dir"/*.whl
 
           if [ "$TARGET_PACKAGE" != mooncake-transfer-engine-non-cuda ]; then
-            cuda_stub=
-            for candidate in /usr/local/cuda*/lib64/stubs/libcuda.so \
-                             /usr/local/cuda*/targets/*/lib/stubs/libcuda.so; do
-              if [ -f "$candidate" ]; then
-                cuda_stub="$candidate"
-                break
-              fi
-            done
-            if [ -z "$cuda_stub" ]; then
-              echo "CUDA driver stub libcuda.so was not found"
-              exit 1
-            fi
-            stub_dir=$(mktemp -d)
-            ln -s "$cuda_stub" "$stub_dir/libcuda.so.1"
-            export LD_LIBRARY_PATH="$stub_dir:${LD_LIBRARY_PATH:-}"
             for directory in /usr/local/cuda*/lib64 \
                              /usr/local/cuda*/targets/*/lib; do
               if [ -d "$directory" ]; then
-                export LD_LIBRARY_PATH="$directory:$LD_LIBRARY_PATH"
+                export LD_LIBRARY_PATH="$directory:${LD_LIBRARY_PATH:-}"
               fi
             done
           fi
@@ -518,3 +285,148 @@ jobs:
     with:
       testpypi_version: ${{ needs.version-stamp.outputs.package_version }}
     secrets: inherit
+
+  # Side channel. always() still runs after failed or skipped jobs, and
+  # !cancelled() does not post when the run itself is cancelled. The repository
+  # guard skips forks before a runner starts. An empty webhook exits 0 so a
+  # missing secret cannot fail the release. continue-on-error keeps a Slack
+  # outage from turning a green pre-release red; the job still shows the HTTP
+  # failure. No environment: this must not wait on nightly protection rules.
+  notify-slack:
+    name: Notify Slack
+    needs:
+      - version-stamp
+      - build
+      - publish-github-release
+      - publish-testpypi
+      - consume-testpypi
+      - tone-integration
+    if: ${{ always() && !cancelled() && github.repository == 'kvcache-ai/Mooncake' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Post pre-release summary
+        env:
+          SLACK_PRE_RELEASE_WEBHOOK_URL: ${{ secrets.SLACK_PRE_RELEASE_WEBHOOK_URL }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" != "kvcache-ai/Mooncake" ]; then
+            echo "Skipping Slack notification outside kvcache-ai/Mooncake."
+            exit 0
+          fi
+          webhook="${SLACK_PRE_RELEASE_WEBHOOK_URL:-}"
+          if [ -z "${webhook//[[:space:]]/}" ]; then
+            echo "SLACK_PRE_RELEASE_WEBHOOK_URL is unset; skipping Slack notification."
+            exit 0
+          fi
+
+          payload_file="$(mktemp)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$payload_file" "$response_file"' EXIT
+          python3 - <<'PY' >"$payload_file"
+          import json
+          import os
+
+          CORE_JOBS = [
+              "version-stamp",
+              "build",
+              "publish-github-release",
+              "publish-testpypi",
+              "consume-testpypi",
+              "tone-integration",
+          ]
+          KNOWN_RESULTS = {"success", "failure", "cancelled", "skipped"}
+
+
+          def job_result(needs, name):
+              job = needs.get(name)
+              if not isinstance(job, dict):
+                  return "unknown"
+              result = job.get("result")
+              if result in KNOWN_RESULTS:
+                  return result
+              return "unknown"
+
+
+          def summarize(needs):
+              core = {name: job_result(needs, name) for name in CORE_JOBS}
+              if all(result == "success" for result in core.values()):
+                  return "passed", "good", core
+              return "failed", "danger", core
+
+
+          def bullet_list(results):
+              return "\n".join(
+                  f"• `{name}`: {result}" for name, result in results.items()
+              )
+
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          tag = os.environ["RELEASE_TAG"]
+          short_sha = os.environ["COMMIT_SHA"][:7]
+          actor = os.environ["ACTOR"]
+          run_url = os.environ["RUN_URL"]
+          overall, color, core = summarize(needs)
+          context = (
+              f"*Tag:* `{tag}`\n"
+              f"*Commit:* `{short_sha}`\n"
+              f"*Actor:* `{actor}`\n"
+              f"*Run:* <{run_url}|view run>"
+          )
+          payload = {
+              "text": f"Pre-Release {tag}: {overall} ({short_sha}) {run_url}",
+              "attachments": [
+                  {
+                      "color": color,
+                      "blocks": [
+                          {
+                              "type": "header",
+                              "text": {
+                                  "type": "plain_text",
+                                  "text": f"Pre-Release: {overall}",
+                                  "emoji": True,
+                              },
+                          },
+                          {
+                              "type": "section",
+                              "text": {"type": "mrkdwn", "text": context},
+                          },
+                          {
+                              "type": "section",
+                              "text": {
+                                  "type": "mrkdwn",
+                                  "text": "*Core*\n" + bullet_list(core),
+                              },
+                          },
+                      ],
+                  }
+              ],
+          }
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+
+          # stderr is discarded: curl includes the request URL in some errors.
+          http_code="$(
+            curl --silent \
+              --output "$response_file" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --header "Content-Type: application/json; charset=utf-8" \
+              --data-binary @"$payload_file" \
+              --max-time 20 \
+              --url "$webhook" \
+              2>/dev/null
+          )" || true
+          if [ "$http_code" != "200" ]; then
+            echo "Slack notification failed with HTTP ${http_code:-000}."
+            exit 1
+          fi
+          echo "Posted pre-release summary to Slack."

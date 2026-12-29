@@ -19,6 +19,7 @@ OTHER_RELEASE_WFS = (
     REPO / ".github/workflows/release-cuda13.yaml",
     REPO / ".github/workflows/release-non-cuda.yaml",
     REPO / ".github/workflows/release-rocm.yaml",
+    REPO / ".github/workflows/release-xpu.yaml",
     REPO / ".github/workflows/release-musa.yaml",
     REPO / ".github/workflows/release-memfabric.yaml",
     REPO / ".github/workflows/pre-release.yaml",
@@ -75,8 +76,9 @@ class ReleaseNpuWorkflowTest(unittest.TestCase):
         for tag, expected in (
             ("v0.3.15", True),
             ("v0.3.14.post1", False),
-            ("v0.3.15-rc1", False),
+            ("v0.3.15-rc1", True),
             ("v0.3.15rc1", False),
+            ("v0.3.15-foo", False),
             ("npu-v0.3.14", True),
             ("npu-v0.3.14.post1", True),
             ("npu-v0.3.14-rc1", False),

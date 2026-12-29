@@ -130,7 +130,7 @@ Server and migration knobs:
 | `migrate copy --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENTS` | required | comma-separated copy target segments |
 | `migrate move --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENT` | required | move target segment |
 | `migrate --task-executor` | `MC_STORE_ADMIN_TASK_EXECUTOR` | required | executor runtime id |
-| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | admin queue default | per-task retry override |
+| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | coordinator default | per-task retry override |
 | `migrate task get --task-id` | `MC_STORE_ADMIN_TASK_ID` | required | route-migration task id |
 
 Policy and quota knobs:
@@ -145,7 +145,6 @@ Policy and quota knobs:
 | `policy set --updated-by` | `MC_STORE_ADMIN_UPDATED_BY` | `admin` | policy audit author |
 | `policy list --tenant` | `MC_STORE_ADMIN_TENANT` | none | optional tenant filter |
 | `policy set --route-topk` | `MC_STORE_ADMIN_ROUTE_TOPK` | unchanged | WRH route-authority fanout |
-| `policy set --route-control` | `MC_STORE_ADMIN_ROUTE_CONTROL` | unchanged | route control mode |
 | `policy set --max-bytes` | `MC_STORE_ADMIN_MAX_BYTES` | unchanged | tenant quota byte limit |
 | `policy set --max-objects` | `MC_STORE_ADMIN_MAX_OBJECTS` | unchanged | tenant quota object limit |
 | `policy set --max-remote-batch-items-per-tenant` | `MC_STORE_ADMIN_MAX_REMOTE_BATCH_ITEMS_PER_TENANT` | unchanged | routed batch per-tenant item cap |
@@ -169,24 +168,26 @@ Policy and quota knobs:
 Boolean admin environment variables use falsey parsing: `0`, `false`, `no`,
 and `off` disable the flag; other non-empty values enable it.
 
-## Admin route-migration queue
+## Store migration queue
 
-The standalone admin HTTP server keeps explicit route-migration tasks in process memory and retries transient executor failures automatically while the server remains alive.
-
-Environment knobs:
+Set these environment variables on the Store runtime that coordinates the
+task. The runtime reads them when it creates its queue on first submission.
+Each setting accepts an unsigned 32-bit integer. Zero is raised to one.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `MC_STORE_ADMIN_MIGRATION_MAX_RETRIES` | `5` | default retry budget for tasks that do not override `max_retries` |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | background admin polling interval for task dispatch and executor status refresh |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | coordinator polling interval for task dispatch and executor status refresh |
 
-Notes:
-
-- these knobs are read by `mooncake-store-rs-admin server` through `AdminService::from_config(...)`
-- the same defaults apply to tasks submitted through the long-lived admin HTTP server
-- task state is not persisted in metadata, so these settings control a live in-memory queue rather than a durable scheduler
+Each coordinator retains at most 1,024 tasks in memory. At capacity, a new
+submission evicts the oldest finished task. If all slots are active, submission
+returns a backpressure error. Restarting the Store coordinator clears its queue.
+One device drain uses one coordinator slot and a window of at most 16 object
+moves, independent of the number of objects on the device. The executor retains
+the most recent 1,024 completed attempts. It rejects new work when active
+attempts and retained results together occupy 2,048 slots.
 
 ## `StoreClientBuilder`
 
@@ -231,8 +232,9 @@ System-managed behavior:
 | `eviction_high_watermark_percent` | `90` | start background eviction when local usage reaches this percentage |
 | `eviction_low_watermark_percent` | `80` | stop background eviction after usage falls to this percentage |
 | `eviction_poll_interval` | `100ms` | background storage-owner eviction polling interval; `0` disables the worker |
-| `hugepage_enabled` | `None` | override hugepage enablement for local storage and scratch |
-| `hugepage_size_bytes` | `None` | override hugepage size; `2 MiB` and `1 GiB` are supported |
+| `hugepage_enabled` | `None` | override explicit HugeTLB allocation for local storage and scratch |
+| `hugepage_size_bytes` | `None` | HugeTLB page size, 2 MiB, 512 MiB, or 1 GiB |
+| `madv_hugepage` | `None` | override THP advice for ordinary local mappings |
 
 Validation rules:
 
@@ -240,7 +242,7 @@ Validation rules:
 - `location` must not be empty
 - `eviction_high_watermark_percent` must be in `1..=100`
 - `eviction_low_watermark_percent` must be lower than `eviction_high_watermark_percent`
-- hugepage size must be either `2 MiB` or `1 GiB`
+- HugeTLB page size must be 2 MiB, 512 MiB, or 1 GiB
 
 `storage_bytes` may be `0`. This is how scratch-only rw clients are configured when storage and inference are deployed as separate roles.
 
@@ -250,11 +252,16 @@ Storage-role normalization:
 - if `storage_bytes=0` and the storage label is missing, the runtime normalizes it to `storage=false`
 - a scratch-only client may still enable `routed_writes`; placement will choose live `storage=true` runtimes and will not use stale segment metadata as a candidate source
 
-Hugepage behavior:
+HugeTLB uses the reserved pool selected by `MC_STORE_HUGEPAGE_SIZE`.
+Enable it with `--use-hugepage` or `MC_STORE_USE_HUGEPAGE=1`. The default
+HugeTLB size is 2 MiB.
 
-- if `hugepage_enabled` is `Some(true)`, the client allocates native local memory with `MAP_HUGETLB`
-- if `hugepage_size_bytes` is set, hugepage mode is implicitly enabled
-- if both fields are `None`, the runtime falls back to `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`
+To request transparent huge pages (THP), leave HugeTLB disabled and use
+`--madv-hugepage` or `MC_STORE_MADV_HUGEPAGE=1`. Linux receives
+`MADV_HUGEPAGE` advice for the ordinary mapping and decides whether to
+promote it. The HugeTLB size setting applies only to the reserved pool.
+When both modes are enabled, Store-RS requests HugeTLB. An exhausted
+HugeTLB pool produces an allocation error.
 
 Compatibility entrypoints expose the same background eviction watermarks:
 
@@ -337,12 +344,12 @@ Startup bootstrap is metadata-authoritative:
 
 - admin-managed tenant policy is the preferred source for tenant-scoped routing
 - runtime-local `route_topk` is a bootstrap/compatibility fallback (tenant policy overrides it)
-- `route_control` is always determined by the CLI setting (cluster-level, not per-tenant)
+- `route_control` is fixed by the client's `--route-control` startup setting (cluster-level, not per-tenant)
 - if the metadata keyspace has no default route policy yet, the first successful client writes it with create-if-absent semantics
 - startup then resolves the effective policy for the client's default tenant: tenant override first, otherwise the default cluster policy
 - later clients must match that effective policy or startup fails immediately
 
-Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n> --route-control <mode>` when one tenant in a shared metadata keyspace needs a different route-authority policy.
+Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n>` when one tenant in a shared metadata keyspace needs a different route-authority fanout. `route_control` is a cluster-level startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL` on the client) and is not part of the tenant policy patch.
 
 ## Routed Placement
 
@@ -504,11 +511,12 @@ no arguments still renders help.
 | `--request-timeout-ms` | `MC_STORE_RS_REQUEST_TIMEOUT_MS` | `65000` | dispatcher and routed operation timeout |
 | `--startup-timeout-ms` | `MC_STORE_RS_STARTUP_TIMEOUT_MS` | adaptive | compatibility-managed registration timeout override |
 | `--heartbeat-timeout-ms` | `MC_STORE_RS_HEARTBEAT_TIMEOUT_MS` | `15000` | heartbeat publish timeout |
-| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | transfer no-progress timeout |
+| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | With classic RDMA auto GID, a value of `10000` allows `30000` ms without progress until the first successful remote read or write to each peer runtime. A mixed batch uses the longer window if any peer is new. Other values and the overall request deadline remain unchanged. |
 | `--metrics-addr` | `MC_STORE_RS_METRICS_ADDR` | disabled | in-process metrics bind address |
 | `--client-server-address` | `MC_STORE_RS_CLIENT_SERVER_ADDRESS` | disabled | dummy compatibility gRPC server address |
-| `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | enable hugepage-backed local store memory; standalone env accepts falsey values such as `0`, `false`, `no`, or `off` |
-| `--hugepage-size` | `MC_STORE_HUGEPAGE_SIZE` | backend default | hugepage size such as `2M` or `1G` |
+| `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | use reserved HugeTLB pages for local memory. The standalone client accepts `0`, `false`, `no`, or `off` to disable HugeTLB |
+| `--hugepage-size` | `MC_STORE_HUGEPAGE_SIZE` | `2MB` | select a HugeTLB page size of `2MB`, `512MB`, or `1GB` |
+| `--madv-hugepage` | `MC_STORE_MADV_HUGEPAGE` | disabled | request THP advice for ordinary local storage and scratch mappings |
 | `--trace-filter` | `MC_STORE_RS_TRACE_FILTER` | tracing default | standalone tracing filter |
 | `--route-control` | `MC_STORE_RS_ROUTE_CONTROL` | `embedded_wrh` | route-control fallback; accepts `embedded_wrh` / `embedded-wrh` or `metadata_only` / `metadata-only` |
 | `--drain-on-exit` | `MC_STORE_RS_DRAIN_ON_EXIT` | `false` | drain owned routes during graceful shutdown; env accepts falsey values such as `0`, `false`, `no`, or `off`, and treats other non-empty values as true |
@@ -538,8 +546,9 @@ Important Python-only compatibility knobs:
 | `route_topk` | WRH route-authority fanout; must match the policy already stored in the metadata keyspace |
 | `transport_backend` | choose `tent` or `classic_te` for the real transport runtime |
 | `transport_rpc_port` | fixed real data-plane TCP port for real-mode peers |
-| `use_hugepage` | enable hugepage-backed local store memory |
-| `hugepage_size` | hugepage size for local store memory; accepts `2MB` or `1GB` |
+| `use_hugepage` | request reserved HugeTLB pages for local store memory |
+| `hugepage_size` | select the HugeTLB pool size class, `2MB`, `512MB`, or `1GB` |
+| `madv_hugepage` | request THP advice for local storage and scratch; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
 The config-dict path accepts the same compatibility knobs. For port pinning, both `transport_rpc_port` and `rpc_server_port` map to the real-mode backend data-plane port.
 
@@ -647,10 +656,12 @@ The client keeps membership refresh out of the steady-state request path.
 
 | Parameter | Meaning |
 |-----------|---------|
-| `use_hugepage` | request hugepage-backed shm regions |
-| `hugepage_size` | hugepage size for shm regions; accepts `2MB` or `1GB` |
+| `use_hugepage` | request HugeTLB-backed shared memory |
+| `hugepage_size` | select the HugeTLB page size, `2MB`, `512MB`, or `1GB` |
+| `madv_hugepage` | request THP advice for ordinary shared memory; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
-When the native extension is unavailable, the pure-Python allocator falls back to `mmap` and does not support hugepages.
+Set `MC_STORE_MADV_HUGEPAGE=1` in the allocating process to request THP for
+ordinary shared memory. The dummy server receives this choice with the fd.
 
 ## Environment Variables
 
@@ -730,8 +741,9 @@ The current repository uses these environment variables.
 | `MC_STORE_RS_VALUE_SIZE` | Rust e2e | payload size for validation and benchmark loops |
 | `MC_STORE_RS_BENCH_ITERS` | Rust e2e and local scripts | benchmark iteration count; default `64` |
 | `MC_STORE_RS_PRINT_METRICS` | Rust e2e | print the Prometheus text snapshot at the end of the run |
-| `MC_STORE_USE_HUGEPAGE` | local memory, standalone client, and Python shm allocator | enable hugepage-backed allocation; standalone client treats `0`, `false`, `no`, or `off` as an explicit disable |
-| `MC_STORE_HUGEPAGE_SIZE` | local memory and Python shm allocator | hugepage size; `2MB` or `1GB` |
+| `MC_STORE_USE_HUGEPAGE` | local memory, standalone client, and Python shm allocator | request explicit HugeTLB. Leave unset for THP-only deployments |
+| `MC_STORE_HUGEPAGE_SIZE` | local memory and Python shm allocator | HugeTLB page size, `2MB`, `512MB`, or `1GB` |
+| `MC_STORE_MADV_HUGEPAGE` | local storage, scratch, and native Python shm allocator | request THP advice. Use `1`, `true`, `yes`, or `on` to enable, and `0`, `false`, `no`, or `off` to disable |
 | `MOONCAKE_STORE_RS_DIR` | local scripts and Python source runtime | explicit Store-RS source tree |
 | `MOONCAKE_ROOT_DIR` | local scripts and native shim builds | explicit Mooncake source tree |
 | `MOONCAKE_BUILD_DIR` | local scripts and native runtime loading | explicit Mooncake CMake build output tree |

@@ -17,6 +17,10 @@ store:
       - 'python/mooncake/spdk_tgt_create.py'
       - 'python/tests/ssd/**/*'
 
+store-rs:
+  - changed-files:
+    - any-glob-to-any-file: 'mooncake-store-rs/**/*'
+
 Mooncake Conductor:
   - changed-files:
     - any-glob-to-any-file: 'mooncake-conductor/**/*'

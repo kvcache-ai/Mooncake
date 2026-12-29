@@ -110,8 +110,7 @@ class PromotionOnHitTest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             service, MasterServiceTestPeer::ObjectIdentity{
                          .tenant_id = tenant_id, .user_key = key});
-        return accessor.IsPublished() &&
-               accessor.GetState().promotion_task.has_value();
+        return accessor.IsPublished() && accessor.GetState().promotion_task();
     }
 
     // std::nullopt when the key has no in-flight promotion task.
@@ -121,10 +120,10 @@ class PromotionOnHitTest : public ::testing::Test {
         MasterServiceTestPeer::MetadataAccessorRO accessor(
             service, MasterServiceTestPeer::ObjectIdentity{
                          .tenant_id = tenant_id, .user_key = key});
-        if (!accessor.IsPublished() || !accessor.GetState().promotion_task) {
+        if (!accessor.IsPublished() || !accessor.GetState().promotion_task()) {
             return std::nullopt;
         }
-        return accessor.GetState().promotion_task->execution_failures;
+        return accessor.GetState().promotion_task()->execution_failures;
     }
 
     static bool PromotionAdmissionBlockedByPrimaryWriteForTesting(
@@ -156,8 +155,8 @@ class PromotionOnHitTest : public ::testing::Test {
         std::shared_ptr<BufferAllocatorBase> allocator;
         {
             auto segment_access =
-                MasterServiceTestPeer::SegmentManager(*service)
-                    .getSegmentAccess();
+                MasterServiceTestPeer::GetSegmentPool(*service)
+                    .AcquireReadAccess();
             allocator = segment_access.GetAllocator(segment_id);
         }
         if (!allocator) {
@@ -522,6 +521,7 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     Segment holder_segment =
@@ -536,14 +536,6 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
 
     ReplicateConfig upsert_config;
     upsert_config.replica_num = 1;
-    ASSERT_TRUE(service
-                    ->UpsertStart(holder_id, "k_cold", TenantId::Default(),
-                                  1024, upsert_config)
-                    .has_value());
-    ASSERT_TRUE(service
-                    ->UpsertEnd(holder_id, "k_cold", TenantId::Default(),
-                                ReplicaType::LOCAL_DISK)
-                    .has_value());
 
     auto read = service->GetReplicaList("k_cold", TenantId::Default());
     ASSERT_TRUE(read.has_value());
@@ -551,7 +543,7 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
                                               TenantId::Default(), 1024, {});
     ASSERT_TRUE(alloc.has_value());
 
-    // Retrying the completed End is a no-op: it succeeds, and the promotion
+    // A completed-target End is a no-op: it succeeds, and the promotion
     // still owns its PROCESSING MEMORY replica and task.
     ASSERT_TRUE(service
                     ->UpsertEnd(holder_id, "k_cold", TenantId::Default(),
@@ -608,7 +600,7 @@ TEST_F(PromotionOnHitTest, PrimaryWriteBlocksPromotionAdmission) {
     EXPECT_EQ(GetPromotionInFlightForTesting(service.get()), 0u);
 
     auto end = service->UpsertEnd(holder.client_id, "k_cold",
-                                  TenantId::Default(), ReplicaType::LOCAL_DISK);
+                                  TenantId::Default(), ReplicaType::ALL);
     ASSERT_TRUE(end.has_value());
 
     service->RemoveAll();
@@ -620,6 +612,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     Segment holder_segment =
@@ -768,6 +761,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx =
@@ -839,6 +833,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx =
@@ -1144,6 +1139,7 @@ TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -1263,6 +1259,7 @@ TEST_F(PromotionOnHitTest, AllocStartResetsTaskDeadline) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 2;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -1507,6 +1504,7 @@ TEST_F(PromotionOnHitTest, AllocStartRejectsReapedTask) {
     config.put_start_discard_timeout_sec = 0;
     config.put_start_release_timeout_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto ctx = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
@@ -2096,6 +2094,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
     config.client_active_ttl_sec = 1;
     config.client_suspicion_ttl_sec = 1;
     auto service = std::make_unique<MasterService>(config);
+    ASSERT_EQ(ErrorCode::OK, service->Start());
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto holder =

@@ -3,22 +3,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use mooncake_store_core::RouteStore;
 use mooncake_store_core::{
     ClientLease, ClientLifecycleState, ClientRuntimeId, ColdTierDeviceRecord, ColdTierDeviceState,
     ColdTierDeviceUpdate, ColdTierPutDeviceResult, ColdTierTargetSpec, MetadataBackend,
     ObjectRoute, Result, StoreError,
 };
+use mooncake_store_lifecycle::NodeRegistry;
+use mooncake_store_route::RouteRecoveryIndex;
 
+use crate::client::remote::RemoteAccess;
 use crate::client::{
     ColdTierDeviceManager, PersistentStorageBackend, PersistentStorageBackendHealth,
     SharedLiveClientCache,
 };
-use crate::control_plane::ControlPlaneClient;
 use crate::placement::stable_rendezvous_score;
 
 const TARGET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -26,7 +29,8 @@ pub(super) const TARGET_HEARTBEAT_FAILURE_THRESHOLD: u32 = 3;
 pub(super) const TARGET_HEARTBEAT_DOWNLINE_FAILURE_THRESHOLD: u32 = 60;
 pub(in crate::client) const NOF_TARGET_SET_LABEL: &str = "nof.target-set";
 pub(in crate::client) const NOF_UNHEALTHY_TARGETS_LABEL: &str = "nof.unhealthy-targets";
-const NOF_MANAGED_LABELS: [&str; 2] = [NOF_TARGET_SET_LABEL, NOF_UNHEALTHY_TARGETS_LABEL];
+pub(in crate::client) const NOF_MANAGED_LABELS: [&str; 2] =
+    [NOF_TARGET_SET_LABEL, NOF_UNHEALTHY_TARGETS_LABEL];
 const NOF_DEVICE_KIND: &str = "nof";
 
 impl ColdTierDeviceManager {
@@ -60,12 +64,8 @@ impl ColdTierDeviceManager {
             .accept_nof_owner_snapshot(target_id, from, to, routes)
     }
 
-    pub(in crate::client) fn release_nof_ownership_on_shutdown(
-        &self,
-        control_client: &ControlPlaneClient,
-    ) {
-        self.nof_targets
-            .release_ownership_on_shutdown(control_client);
+    pub(in crate::client) fn release_nof_ownership_on_shutdown(&self, remote: &RemoteAccess) {
+        self.nof_targets.release_ownership_on_shutdown(remote);
     }
 }
 
@@ -187,11 +187,13 @@ impl NofTargetHealthState {
 pub(super) struct NofOwnerState {
     pub(super) local_runtime: ClientRuntimeId,
     metadata: Arc<dyn MetadataBackend>,
+    nodes: NodeRegistry,
     live_clients: SharedLiveClientCache,
     target_set_fingerprint: String,
-    managed: bool,
+    recovery_index: Option<RouteRecoveryIndex>,
     pub(super) targets: BTreeMap<String, Arc<NofRuntimeTarget>>,
     owners: parking_lot::RwLock<BTreeMap<String, ClientRuntimeId>>,
+    owner_keys: parking_lot::RwLock<BTreeMap<String, String>>,
     handoff_snapshots: parking_lot::Mutex<BTreeMap<String, NofHandoffSnapshot>>,
     handoff_dirty_targets: parking_lot::Mutex<BTreeSet<String>>,
     remote_unhealthy_targets: parking_lot::RwLock<BTreeSet<String>>,
@@ -211,17 +213,19 @@ impl NofOwnerState {
         metadata: Arc<dyn MetadataBackend>,
         live_clients: SharedLiveClientCache,
         target_set_fingerprint: String,
-        managed: bool,
+        managed_routes: Option<Arc<dyn RouteStore>>,
         targets: BTreeMap<String, Arc<NofRuntimeTarget>>,
     ) -> Self {
         Self {
             local_runtime,
+            nodes: NodeRegistry::new(metadata.clone()),
             metadata,
             live_clients,
             target_set_fingerprint,
-            managed,
+            recovery_index: managed_routes.map(RouteRecoveryIndex::new),
             targets,
             owners: parking_lot::RwLock::new(BTreeMap::new()),
+            owner_keys: parking_lot::RwLock::new(BTreeMap::new()),
             handoff_snapshots: parking_lot::Mutex::new(BTreeMap::new()),
             handoff_dirty_targets: parking_lot::Mutex::new(BTreeSet::new()),
             remote_unhealthy_targets: parking_lot::RwLock::new(BTreeSet::new()),
@@ -231,17 +235,23 @@ impl NofOwnerState {
         }
     }
 
+    pub(super) fn set_owner_keys(&self, keys: BTreeMap<String, String>) {
+        *self.owner_keys.write() = keys;
+    }
+
     pub(super) fn refresh_ownership(&self) {
         if self.released.load(Ordering::Acquire) {
             return;
         }
         let leases = self.live_clients.lock().snapshot().unwrap_or_default();
+        let owner_keys = self.owner_keys.read();
         let preferred = assign_target_owners(
             self.targets.keys().map(String::as_str),
             &leases,
             &self.target_set_fingerprint,
+            &owner_keys,
         );
-        let next = if self.managed {
+        let next = if self.recovery_index.is_some() {
             self.rebalance_managed_ownership(&preferred);
             self.refresh_managed_ownership(&preferred)
         } else {
@@ -249,7 +259,7 @@ impl NofOwnerState {
         };
         let mut owners = self.owners.write();
         if *owners != next {
-            if self.managed {
+            if self.recovery_index.is_some() {
                 let mut snapshots = self.handoff_snapshots.lock();
                 for (target_id, owner) in &next {
                     if owner == &self.local_runtime && owners.get(target_id) != Some(owner) {
@@ -446,7 +456,7 @@ impl NofOwnerState {
     }
 
     fn managed_owner_lease_is_active(&self, owner: &ClientRuntimeId) -> Result<bool> {
-        Ok(self.metadata.get_client_lease(owner)?.is_some_and(|lease| {
+        Ok(self.nodes.get_client_lease(owner)?.is_some_and(|lease| {
             lease_can_manage_target_set(
                 &lease,
                 &self.target_set_fingerprint,
@@ -478,6 +488,12 @@ impl NofOwnerState {
         if self.released.load(Ordering::Acquire) {
             return;
         }
+        let shared_targets = self
+            .owner_keys
+            .read()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let unhealthy = self
             .locally_owned_target_ids()
             .into_iter()
@@ -486,7 +502,8 @@ impl NofOwnerState {
                     .targets
                     .get(target_id)
                     .expect("ownership only contains registered NoF targets");
-                !target.heartbeat(target_id)
+                let unhealthy = !target.heartbeat(target_id);
+                unhealthy && !shared_targets.contains(target_id)
             })
             .collect();
         self.publish_unhealthy_targets(unhealthy);
@@ -514,13 +531,13 @@ impl NofOwnerState {
         &self,
         target_id: &str,
     ) -> Result<Vec<mooncake_store_core::ObjectRoute>> {
-        self.metadata.list_object_routes_by_nof_backing(
-            &mooncake_store_core::NofBackingRouteFilter {
-                target_id: Some(target_id.to_string()),
-                state: None,
-                limit: None,
-            },
-        )
+        self.recovery_index()?.list_nof_routes(target_id)
+    }
+
+    pub(super) fn recovery_index(&self) -> Result<&RouteRecoveryIndex> {
+        self.recovery_index
+            .as_ref()
+            .ok_or_else(|| StoreError::Unsupported("managed NoF requires a route store".into()))
     }
 
     pub(super) fn mirror_managed_route(
@@ -528,7 +545,7 @@ impl NofOwnerState {
         route: &ObjectRoute,
         touched_target_id: &str,
     ) -> Result<()> {
-        let result = super::nof::mirror_managed_route_index(self.metadata.as_ref(), route);
+        let result = self.recovery_index()?.mirror_nof(route);
         if result.is_err() {
             self.handoff_dirty_targets
                 .lock()
@@ -590,15 +607,22 @@ impl NofOwnerState {
         self.handoff_dirty_targets.lock().remove(target_id);
     }
 
-    pub(super) fn handoff_owned_targets(&self, control_client: &ControlPlaneClient) {
+    pub(super) fn handoff_owned_targets(&self, remote: &RemoteAccess) {
         self.refresh_ownership();
         if self.released.load(Ordering::Acquire) {
             return;
         }
         let leases = self.live_clients.lock().snapshot().unwrap_or_default();
         for target_id in self.locally_owned_target_ids() {
+            let owner_key = {
+                let owner_keys = self.owner_keys.read();
+                owner_keys
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_else(|| target_id.clone())
+            };
             let Some(successor) = select_target_owner(
-                &target_id,
+                &owner_key,
                 &leases,
                 &self.target_set_fingerprint,
                 Some(&self.local_runtime),
@@ -634,11 +658,10 @@ impl NofOwnerState {
                 );
                 continue;
             }
-            if let Err(error) = control_client.transfer_nof_owner_snapshot(
+            if let Err(error) = remote.transfer_nof_owner_snapshot(
                 successor,
                 &target_id,
                 &self.local_runtime,
-                &successor.runtime,
                 routes,
             ) {
                 tracing::warn!(
@@ -689,6 +712,17 @@ impl NofOwnerState {
         &self,
         target_id: &str,
     ) -> Result<PersistentStorageBackendHealth> {
+        if self.owner_keys.read().contains_key(target_id) {
+            if !self.targets.contains_key(target_id) {
+                return Err(StoreError::InvalidState(format!(
+                    "NoF target backend {target_id} is not registered"
+                )));
+            }
+            return Ok(PersistentStorageBackendHealth {
+                capacity_bytes: None,
+                available_bytes: None,
+            });
+        }
         let owner = self.owner_for(target_id).ok_or_else(|| {
             StoreError::Transport(format!("NoF target {target_id} has no live owner"))
         })?;
@@ -717,24 +751,18 @@ impl NofOwnerState {
         if self.published_unhealthy_targets.lock().as_ref() == Some(&unhealthy) {
             return;
         }
-        let result = {
-            let _guard = nof_managed_label_lock().lock();
+        let Some((lease, result)) = self.nodes.edit_lease(&self.local_runtime, |current| {
             if self.released.load(Ordering::Acquire) {
-                return;
+                return None;
             }
-            let Some(mut lease) = self
-                .metadata
-                .get_client_lease(&self.local_runtime)
-                .ok()
-                .flatten()
-            else {
-                return;
-            };
+            let mut lease = current?;
             set_unhealthy_target_label(&mut lease, &unhealthy);
-            self.metadata.upsert_client_lease(&lease).map(|()| lease)
+            Some(lease)
+        }) else {
+            return;
         };
         match result {
-            Ok(lease) => {
+            Ok(()) => {
                 replace_cached_lease(&self.live_clients, &lease);
                 *self.published_unhealthy_targets.lock() = Some(unhealthy);
             }
@@ -755,31 +783,23 @@ impl NofOwnerState {
 
         // Withdraw only the NoF-manager capability. The Client remains live
         // long enough to finish the rest of its normal shutdown cleanup.
-        let released_lease = {
-            let _guard = nof_managed_label_lock().lock();
-            self.metadata
-                .get_client_lease(&self.local_runtime)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    self.live_clients
-                        .lock()
-                        .snapshot()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|lease| lease.runtime == self.local_runtime)
-                })
-                .map(|mut lease| {
-                    for label in NOF_MANAGED_LABELS {
-                        lease.endpoints.labels.remove(label);
-                    }
-                    let error = self.metadata.upsert_client_lease(&lease).err();
-                    (lease, error)
-                })
-        };
-        if let Some((lease, error)) = released_lease {
+        let released_lease = self.nodes.edit_lease(&self.local_runtime, |current| {
+            let mut lease = current.or_else(|| {
+                self.live_clients
+                    .lock()
+                    .snapshot()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|lease| lease.runtime == self.local_runtime)
+            })?;
+            for label in NOF_MANAGED_LABELS {
+                lease.endpoints.labels.remove(label);
+            }
+            Some(lease)
+        });
+        if let Some((lease, result)) = released_lease {
             replace_cached_lease(&self.live_clients, &lease);
-            if let Some(error) = error {
+            if let Err(error) = result {
                 tracing::warn!(
                     runtime = %self.local_runtime,
                     error = %error,
@@ -800,26 +820,6 @@ fn nof_record_owner(record: &ColdTierDeviceRecord) -> Option<ClientRuntimeId> {
         stable_id: mooncake_store_core::ClientStableId(record.stable_id.clone()),
         epoch: mooncake_store_core::ClientEpoch(record.epoch?),
     })
-}
-
-fn nof_managed_label_lock() -> &'static parking_lot::Mutex<()> {
-    static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
-}
-
-pub(in crate::client) fn upsert_client_lease_preserving_nof_labels(
-    metadata: &dyn MetadataBackend,
-    lease: &mut ClientLease,
-) -> Result<()> {
-    if NOF_MANAGED_LABELS
-        .iter()
-        .all(|label| !lease.endpoints.labels.contains_key(*label))
-    {
-        return metadata.upsert_client_lease(lease);
-    }
-    let _guard = nof_managed_label_lock().lock();
-    preserve_nof_managed_labels(metadata, lease);
-    metadata.upsert_client_lease(lease)
 }
 
 fn set_unhealthy_target_label(lease: &mut ClientLease, unhealthy: &BTreeSet<String>) {
@@ -874,35 +874,21 @@ fn replace_cached_lease(live_clients: &SharedLiveClientCache, updated: &ClientLe
     }
 }
 
-fn preserve_nof_managed_labels(metadata: &dyn MetadataBackend, lease: &mut ClientLease) {
-    let Ok(Some(current)) = metadata.get_client_lease(&lease.runtime) else {
-        return;
-    };
-    for key in NOF_MANAGED_LABELS {
-        match current.endpoints.labels.get(key) {
-            Some(value) => {
-                lease
-                    .endpoints
-                    .labels
-                    .insert(key.to_string(), value.clone());
-            }
-            None => {
-                lease.endpoints.labels.remove(key);
-            }
-        }
-    }
-}
-
 fn assign_target_owners<'a>(
     target_ids: impl Iterator<Item = &'a str>,
     leases: &[ClientLease],
     target_set_fingerprint: &str,
+    owner_keys: &BTreeMap<String, String>,
 ) -> BTreeMap<String, ClientRuntimeId> {
     // LiveClientCache already removes expired leases and older active epochs.
     let now_ms = crate::client::current_time_ms();
     target_ids
         .filter_map(|target_id| {
-            select_target_owner(target_id, leases, target_set_fingerprint, None, now_ms)
+            let owner_key = owner_keys
+                .get(target_id)
+                .map(String::as_str)
+                .unwrap_or(target_id);
+            select_target_owner(owner_key, leases, target_set_fingerprint, None, now_ms)
                 .map(|owner| (target_id.to_string(), owner.runtime.clone()))
         })
         .collect()
@@ -1107,7 +1093,39 @@ mod tests {
             target_ids.iter().map(String::as_str),
             leases,
             "same-target-set",
+            &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn shared_pool_owner_key_is_shared_by_its_mounts() {
+        let leases = vec![
+            owner_lease("node-a", 1, "same-target-set"),
+            owner_lease("node-b", 1, "same-target-set"),
+            owner_lease("node-c", 1, "same-target-set"),
+            owner_lease("node-z", 1, "other-target-set"),
+        ];
+        let targets = vec!["kvcs:pool-a".to_string(), "kvcs:pool-b".to_string()];
+        let mut owner_keys = BTreeMap::new();
+        owner_keys.insert("kvcs:pool-a".to_string(), "pool".to_string());
+        owner_keys.insert("kvcs:pool-b".to_string(), "pool".to_string());
+        let now_ms = crate::client::current_time_ms();
+        let pool_owner = select_target_owner("pool", &leases, "same-target-set", None, now_ms)
+            .expect("pool owner");
+        let target_owner =
+            select_target_owner("kvcs:pool-a", &leases, "same-target-set", None, now_ms)
+                .expect("target owner");
+        let shared = assign_target_owners(
+            targets.iter().map(String::as_str),
+            &leases,
+            "same-target-set",
+            &owner_keys,
+        );
+        assert_eq!(shared["kvcs:pool-a"], pool_owner.runtime);
+        assert_eq!(shared["kvcs:pool-b"], pool_owner.runtime);
+        assert_ne!(pool_owner.runtime.stable_id.0, "node-z");
+        let local = assigned(&targets, &leases);
+        assert_eq!(local["kvcs:pool-a"], target_owner.runtime);
     }
 
     #[test]
@@ -1227,7 +1245,7 @@ mod tests {
             metadata.clone(),
             live_clients.clone(),
             "same-target-set".to_string(),
-            true,
+            Some(metadata.clone()),
             target(),
         );
         state_a.refresh_ownership();
@@ -1238,10 +1256,10 @@ mod tests {
         state_a.refresh_ownership();
         let state_b = NofOwnerState::new(
             b.runtime.clone(),
-            metadata,
+            metadata.clone(),
             live_clients,
             "same-target-set".to_string(),
-            true,
+            Some(metadata.clone()),
             target(),
         );
         state_b.refresh_ownership();
@@ -1270,7 +1288,7 @@ mod tests {
             Arc::new(InMemoryMetadataBackend::new()),
             live_clients,
             "same-target-set".to_string(),
-            false,
+            None,
             targets,
         );
         state.heartbeat_owned_targets();
@@ -1327,13 +1345,14 @@ mod tests {
             metadata.clone(),
             live_clients.clone(),
             "same-target-set".to_string(),
-            true,
+            Some(metadata.clone()),
             BTreeMap::from([(
                 target_id.clone(),
                 Arc::new(runtime_target(Arc::new(CountingHealthBackend::new(false)))),
             )]),
         );
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("handoff-route"),
             namespace: None,
             logical_key: None,
@@ -1405,7 +1424,7 @@ mod tests {
             metadata.clone(),
             live_clients,
             "same-target-set".to_string(),
-            false,
+            None,
             BTreeMap::from([(target_id, Arc::new(NofRuntimeTarget::new(backend)))]),
         );
         for _ in 0..TARGET_HEARTBEAT_FAILURE_THRESHOLD {
@@ -1425,7 +1444,9 @@ mod tests {
             .contains_key(NOF_UNHEALTHY_TARGETS_LABEL));
         assert_eq!(released.state, ClientLifecycleState::Active);
 
-        upsert_client_lease_preserving_nof_labels(metadata.as_ref(), &mut stale_heartbeat)
+        let nodes = NodeRegistry::new(metadata.clone()).with_managed_labels(&NOF_MANAGED_LABELS);
+        nodes
+            .publish_lease(&mut stale_heartbeat)
             .expect("stale heartbeat should preserve the ownership withdrawal");
         assert!(!stale_heartbeat
             .endpoints
@@ -1462,7 +1483,7 @@ mod tests {
             metadata.clone(),
             live_clients,
             "same-target-set".to_string(),
-            false,
+            None,
             BTreeMap::from([(target_id.clone(), Arc::new(NofRuntimeTarget::new(backend)))]),
         );
 
@@ -1504,7 +1525,7 @@ mod tests {
             Arc::new(InMemoryMetadataBackend::new()),
             live_clients,
             "same-target-set".to_string(),
-            true,
+            Some(Arc::new(InMemoryMetadataBackend::new())),
             BTreeMap::from([(
                 target_id.clone(),
                 Arc::new(runtime_target(Arc::new(CountingHealthBackend::new(false)))),
@@ -1534,7 +1555,7 @@ mod tests {
             Arc::new(InMemoryMetadataBackend::new()),
             live_clients,
             "same-target-set".to_string(),
-            true,
+            Some(Arc::new(InMemoryMetadataBackend::new())),
             BTreeMap::from([(target_id.clone(), Arc::new(runtime_target(backend.clone())))]),
         );
         state.refresh_ownership();

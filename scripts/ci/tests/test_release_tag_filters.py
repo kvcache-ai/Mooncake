@@ -11,14 +11,21 @@ import yaml
 REPOSITORY = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPOSITORY / ".github" / "workflows"
 
-STABLE_RELEASE_WORKFLOWS = (
+# Core workflows: stable tags only; pre-release.yaml builds core pre-releases.
+CORE_RELEASE_WORKFLOWS = (
     "release.yaml",
     "release-cuda13.yaml",
+    "release-non-cuda.yaml",
+)
+# Hardware workflows also build hyphenated pre-release tags in place, and their
+# publish jobs treat any tag without '-' as stable.
+HARDWARE_RELEASE_WORKFLOWS = (
     "release-memfabric.yaml",
     "release-musa.yaml",
-    "release-non-cuda.yaml",
     "release-rocm.yaml",
+    "release-xpu.yaml",
 )
+STABLE_RELEASE_WORKFLOWS = CORE_RELEASE_WORKFLOWS + HARDWARE_RELEASE_WORKFLOWS
 
 STABLE_TAGS = ("v0.3.14", "v1.0.0", "v0.3.12.post1", "v0.3.10.post12")
 PRERELEASE_TAGS = (
@@ -30,6 +37,7 @@ PRERELEASE_TAGS = (
     "v0.3.14beta2",
     "v0.3.14-pre1",
 )
+HYPHENATED_PRERELEASE_TAGS = tuple(t for t in PRERELEASE_TAGS if "-" in t)
 NON_RELEASE_TAGS = PRERELEASE_TAGS + (
     "v0.3.14a1",
     "v0.3.14b1",
@@ -72,34 +80,45 @@ def tag_patterns(name):
 
 
 def matches(patterns, tag):
-    return any(github_filter_to_regex(p).fullmatch(tag) for p in patterns)
+    matched = False
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            if github_filter_to_regex(pattern[1:]).fullmatch(tag):
+                matched = False
+        elif github_filter_to_regex(pattern).fullmatch(tag):
+            matched = True
+    return matched
 
 
 # Stable workflows that build through a reusable workflow carry the version
 # check there; the others run it in their own build job.
-VERSION_CHECK_SOURCES = {
-    "release.yaml": "_build-wheel.yaml",
-    "release-cuda13.yaml": "_build-wheel.yaml",
-    "release-non-cuda.yaml": "_build-wheel.yaml",
-    "release-memfabric.yaml": "release-memfabric.yaml",
-    "release-musa.yaml": "release-musa.yaml",
-    "release-rocm.yaml": "release-rocm.yaml",
-}
 VERSION_CHECK_STEP = "Check tag matches wheel version"
+VERSION_CHECK_SOURCES = {
+    "release.yaml": ("_build-wheel.yaml", VERSION_CHECK_STEP),
+    "release-cuda13.yaml": ("_build-wheel.yaml", VERSION_CHECK_STEP),
+    "release-non-cuda.yaml": ("_build-wheel.yaml", VERSION_CHECK_STEP),
+    "release-memfabric.yaml": ("release-memfabric.yaml", VERSION_CHECK_STEP),
+    "release-musa.yaml": ("release-musa.yaml", VERSION_CHECK_STEP),
+    "release-rocm.yaml": ("release-rocm.yaml", VERSION_CHECK_STEP),
+    "release-xpu.yaml": (
+        "release-xpu.yaml",
+        "Validate release tag and wheel version",
+    ),
+}
 
 
-def version_check_script(name):
+def version_check_step(name, step_name):
     with (WORKFLOWS / name).open() as workflow_file:
         workflow = yaml.safe_load(workflow_file)
-    scripts = [
-        step["run"]
+    steps = [
+        step
         for job in workflow["jobs"].values()
         for step in job.get("steps", [])
-        if step.get("name") == VERSION_CHECK_STEP
+        if step.get("name") == step_name
     ]
-    if len(scripts) != 1:
-        raise AssertionError(f"{name}: expected one '{VERSION_CHECK_STEP}' step")
-    return scripts[0]
+    if len(steps) != 1:
+        raise AssertionError(f"{name}: expected one '{step_name}' step")
+    return steps[0]
 
 
 def run_version_check(script, tag, pyproject_version):
@@ -111,7 +130,7 @@ def run_version_check(script, tag, pyproject_version):
             'name = "mooncake-transfer-engine"\n'
             f'version = "{pyproject_version}"\n'
         )
-        env = dict(os.environ, RELEASE_TAG=tag)
+        env = dict(os.environ, RELEASE_TAG=tag, GITHUB_EVENT_NAME="push")
         return subprocess.run(
             ["bash", "-c", script],
             cwd=root,
@@ -122,13 +141,25 @@ def run_version_check(script, tag, pyproject_version):
 
 
 class ReleaseTagFilterTest(unittest.TestCase):
-    def test_stable_release_workflows_only_trigger_on_stable_tags(self):
-        for name in STABLE_RELEASE_WORKFLOWS:
+    def test_core_release_workflows_only_trigger_on_stable_tags(self):
+        for name in CORE_RELEASE_WORKFLOWS:
             patterns = tag_patterns(name)
             for tag in STABLE_TAGS:
                 with self.subTest(workflow=name, tag=tag):
                     self.assertTrue(matches(patterns, tag))
             for tag in NON_RELEASE_TAGS:
+                with self.subTest(workflow=name, tag=tag):
+                    self.assertFalse(matches(patterns, tag))
+
+    def test_hardware_release_workflows_skip_hyphen_free_prerelease_tags(self):
+        for name in HARDWARE_RELEASE_WORKFLOWS:
+            patterns = tag_patterns(name)
+            for tag in STABLE_TAGS + HYPHENATED_PRERELEASE_TAGS:
+                with self.subTest(workflow=name, tag=tag):
+                    self.assertTrue(matches(patterns, tag))
+            for tag in NON_RELEASE_TAGS + ("v0.3.15-foo",):
+                if tag in HYPHENATED_PRERELEASE_TAGS:
+                    continue
                 with self.subTest(workflow=name, tag=tag):
                     self.assertFalse(matches(patterns, tag))
 
@@ -138,6 +169,8 @@ class ReleaseTagFilterTest(unittest.TestCase):
         patterns = tag_patterns("release-npu.yaml")
         self.assertTrue(matches(patterns, "v0.3.14"))
         for tag in NON_RELEASE_TAGS + tuple("npu-" + t for t in NON_RELEASE_TAGS):
+            if tag in HYPHENATED_PRERELEASE_TAGS:
+                continue
             with self.subTest(tag=tag):
                 self.assertFalse(matches(patterns, tag))
 
@@ -155,9 +188,21 @@ class ReleaseVersionCheckTest(unittest.TestCase):
     def test_every_stable_workflow_has_a_version_check(self):
         self.assertEqual(set(STABLE_RELEASE_WORKFLOWS), set(VERSION_CHECK_SOURCES))
 
+    def test_hardware_version_check_skips_prerelease_tags(self):
+        # Pre-release builds stamp pyproject.toml from the tag later in the job.
+        for name in (
+            "release-memfabric.yaml",
+            "release-musa.yaml",
+            "release-rocm.yaml",
+        ):
+            with self.subTest(workflow=name):
+                condition = version_check_step(name, VERSION_CHECK_STEP).get("if", "")
+                self.assertIn("!contains(", condition)
+                self.assertIn("'-')", condition)
+
     def test_matching_tag_passes(self):
-        for name in sorted(set(VERSION_CHECK_SOURCES.values())):
-            script = version_check_script(name)
+        for name, step in sorted(set(VERSION_CHECK_SOURCES.values())):
+            script = version_check_step(name, step)["run"]
             for tag, version in (
                 ("v0.3.14", "0.3.14"),
                 ("v0.3.13.post1", "0.3.13.post1"),
@@ -169,8 +214,8 @@ class ReleaseVersionCheckTest(unittest.TestCase):
                     )
 
     def test_valid_stable_tag_with_stale_pyproject_fails(self):
-        for name in sorted(set(VERSION_CHECK_SOURCES.values())):
-            script = version_check_script(name)
+        for name, step in sorted(set(VERSION_CHECK_SOURCES.values())):
+            script = version_check_step(name, step)["run"]
             for tag, version in (("v0.3.14", "0.3.13"), ("v0.3.13.post1", "0.3.13")):
                 with self.subTest(workflow=name, tag=tag):
                     result = run_version_check(script, tag, version)

@@ -324,8 +324,7 @@ TEST_P(KVCacheKindEvictionTest, ControlsOnlyApplyToKVCacheObjects) {
     config.kv_cache_kind_evict =
         "UNSPECIFIED=" + control_name + ",MAMBA=" + control_name;
     MasterService service(config);
-    MasterServiceTestPeer::EvictionRunning(service) = false;
-    MasterServiceTestPeer::EvictionThread(service).join();
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     ASSERT_TRUE(
         service.MountSegment(MakeSegment(), generate_uuid()).has_value());
 
@@ -359,8 +358,7 @@ TEST_P(KVCacheKindEvictionTest, ControlsOnlyApplyToKVCacheObjects) {
                 service, {TenantId::Default(), key});
             ASSERT_TRUE(hold);
             auto& metadata = hold->metadata();
-            SpinLocker locker(&metadata.lock);
-            metadata.lease_->SetDeadline(expired);
+            metadata.SetLeaseDeadline(expired);
             objects.emplace_back(key, data_type);
         }
     }

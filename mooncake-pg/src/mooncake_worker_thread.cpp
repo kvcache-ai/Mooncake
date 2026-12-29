@@ -1,5 +1,7 @@
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 #include <algorithm>
+#include <atomic>
+#include <optional>
 #include <thread>
 #include <mooncake_worker.cuh>
 #include <mooncake_communicator.h>
@@ -19,6 +21,21 @@ enum WorkerTaskStatus {
 };
 
 static constexpr size_t kInvalidTaskId = static_cast<size_t>(-1);
+
+// A GPU task's publisher writes the task's fields, sets active and then holds
+// its stream until the worker clears active: the enqueue kernel on CUDA, and
+// on XPU a host thread whose host task does the holding. The flag stays
+// volatile for the kernels; the worker accesses it atomically so that reading
+// the fields and releasing the task are ordered with it.
+static bool taskActive(const Task& task) {
+    return std::atomic_ref<bool>(const_cast<bool&>(task.active))
+        .load(std::memory_order_acquire);
+}
+
+static void releaseTask(Task& task) {
+    std::atomic_ref<bool>(const_cast<bool&>(task.active))
+        .store(false, std::memory_order_release);
+}
 
 // How often a task that waits for readers asks a target again for its read
 // counts: at once for the first kReadPollGraceUs of the wait, then at an
@@ -66,6 +83,7 @@ static void notePeerRead(TransferGroupMeta::PeerReads& reads, int half,
 // True when a peer is known to have read the last run of its half, so that the
 // half may take new data.
 static bool peerHasRead(const TransferGroupMeta::PeerReads& reads, int half) {
+    if (reads.admissionAwaited[half]) return false;
     return !reads.awaited[half] ||
            (reads.knownValid[half] &&
             static_cast<int32_t>(reads.known[half] - reads.needed[half]) >= 0);
@@ -73,6 +91,57 @@ static bool peerHasRead(const TransferGroupMeta::PeerReads& reads, int half) {
 
 static uint64_t loadSyncFlagWord(uint64_t& word) {
     return std::atomic_ref<uint64_t>(word).load(std::memory_order_acquire);
+}
+
+// Takes note of the runs a peer had started when it applied the view that last
+// admitted a rank: the peer has read them all once its count reaches their
+// number. A word of an earlier admission says nothing yet: the peer has not
+// applied this rank's admission.
+static void noteAdmissionHalfRuns(const TransferGroupMeta& group,
+                                  TransferGroupMeta::PeerReads& reads,
+                                  ReadCounts& counts) {
+    for (int half = 0; half < 2; ++half) {
+        const uint64_t word = loadSyncFlagWord(counts.admissionHalfRuns[half]);
+        if (!reads.admissionAwaited[half] ||
+            static_cast<int32_t>(syncFlagWordTag(word) -
+                                 group.admissionTagSeen) < 0) {
+            continue;
+        }
+        const uint32_t started = syncFlagWordCount(word);
+        if (!reads.awaited[half] ||
+            static_cast<int32_t>(started - reads.needed[half]) > 0) {
+            reads.needed[half] = started;
+            reads.awaited[half] = true;
+        }
+        reads.admissionAwaited[half] = false;
+    }
+}
+
+// True when the issuing GPU stores `peer`'s piece of the task's chunk through
+// a peer copy. A remote peer counts only while the mapping the copy was
+// resolved from is still current: once it is retired, the kernel may skip the
+// peer or store into a replaced process, and the worker resends the piece. The
+// local piece does not depend on a mapping.
+static bool peerCopied(const Task& task, const TransferGroupMeta& group,
+                       int peer) {
+    if (!((task.peerCopyMask >> peer) & 1) || !group.peerReplacedAt) {
+        return false;
+    }
+    if (peer == group.rank) return true;
+    // The caller read the peer's active bit before this call. Keep that read
+    // ordered before this one: applyGroupState retires a replaced peer's
+    // mapping before it can admit the replacement.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t replaced_at =
+        std::atomic_ref<uint64_t>(group.peerReplacedAt[peer])
+            .load(std::memory_order_acquire);
+    return replaced_at <= task.peerTableVersion;
+}
+
+// True when the task's copies to other ranks wait until this worker clears
+// them (see MooncakeWorker::putTaskCuda).
+static bool holdsPeerCopies(const Task& task, const TransferGroupMeta& group) {
+    return (task.peerCopyMask & ~(uint64_t{1} << group.rank)) != 0;
 }
 
 void MooncakeWorker::Start() {
@@ -111,35 +180,39 @@ bool MooncakeWorker::drainTasks(const TransferGroupMeta* meta) const {
     return waiter.wait_for(
         std::chrono::milliseconds(kDrainTasksTimeoutMs), [this, meta] {
             for (size_t i = 0; i < kNumTasks_; ++i) {
-                if (tasks_[i].active && tasks_[i].transferGroupMeta == meta)
+                if (taskActive(tasks_[i]) &&
+                    tasks_[i].transferGroupMeta == meta)
                     return false;
             }
             return true;
         });
 }
 
-void MooncakeWorker::waitUntilTasksSubmitted(
-    const std::vector<CudaTaskSubmissionToken>& tasks) const {
-    if (tasks.empty()) {
+void MooncakeWorker::waitUntilTasksSubmitted(size_t task_id,
+                                             uint64_t sequence) const {
+    if (task_id >= kNumTasks_) {
+        LOG(ERROR) << "Invalid task id.";
         return;
     }
 
-    auto submitted = [this, &tasks] {
-        for (const auto& task : tasks) {
-            if (task.task_id >= kNumTasks_) {
-                LOG(ERROR) << "Invalid task id.";
-                return true;
-            }
-            if (submitted_task_sequence_[task.task_id].load(
-                    std::memory_order_acquire) < task.sequence) {
-                return false;
-            }
-        }
-        return true;
+    // The worker submits the chunks of one task slot in order, so the last
+    // chunk's sequence covers the earlier ones.
+    auto submitted = [this, task_id, sequence] {
+        return submitted_task_sequence_[task_id].load(
+                   std::memory_order_acquire) >= sequence;
     };
 
-    BackoffWaiter waiter(
-        BackoffWaiterConfig::constantSleep(std::chrono::microseconds(10)));
+    // The worker usually submits within tens of microseconds. Sleeping right
+    // away would round each wait up to the kernel timer slack (50 us by
+    // default on Linux) on every eager collective, so spin briefly first, then
+    // yield and keep the original 10 us sleep cadence for long waits.
+    BackoffWaiter waiter(BackoffWaiterConfig{
+        .spin_limit = 0,
+        .yield_limit = 50,
+        .init_sleep = std::chrono::microseconds(10),
+        .max_sleep = std::chrono::microseconds(10),
+        .spin_duration = std::chrono::microseconds(100),
+    });
     waiter.wait(submitted);
 }
 
@@ -162,10 +235,12 @@ void MooncakeWorker::startWorker() {
         // A task that waits for its targets to read asks them for their read
         // counts with a batch of its own, and asks again later while a target
         // is still short. readEpochs holds the rank epoch each target had when
-        // it was asked.
+        // it was asked, and readAdmissions whether the admission words were
+        // asked for too.
         BatchID readBatchIDs[kNumTasks_]{};
         bool readPending[kNumTasks_]{};
         uint64_t readEpochs[kNumTasks_][kMaxNumRanks]{};
+        bool readAdmissions[kNumTasks_][kMaxNumRanks]{};
         // The pacing of those reads runs on a steady clock, so that a step of
         // the wall clock does not hold them back. readRejected records that the
         // engine refused a batch of the task, which is logged once.
@@ -173,6 +248,16 @@ void MooncakeWorker::startWorker() {
         pace_clock::time_point nextReadAt[kNumTasks_];
         int64_t readDelayUs[kNumTasks_]{};
         bool readRejected[kNumTasks_]{};
+        // Set while the engine rejects the task's chunk or flags: the time of
+        // the first rejection.
+        std::optional<clock::time_point> rejectedSince[kNumTasks_];
+        // A phase allocates a batch only when it has Transfer Engine requests.
+        bool batchAllocated[kNumTasks_]{};
+        // The GPU stored the local piece, so no loopback transfer or flag.
+        bool localPieceCopied[kNumTasks_]{};
+        // The pieces that the task's held peer copies did not store have been
+        // sent through Transfer Engine.
+        bool peerCopiesChecked[kNumTasks_]{};
         size_t rankToTaskId[kNumTasks_][kMaxNumRanks];
         int32_t failedRanks[kNumTasks_][kMaxNumRanks]{};
         int32_t attemptedRanks[kNumTasks_][kMaxNumRanks]{};
@@ -196,25 +281,130 @@ void MooncakeWorker::startWorker() {
             PAUSE();
             for (size_t i = 0; i < kNumTasks_; ++i) {
                 auto& task = tasks_[i];
-                if (!task.active) {
+                if (!taskActive(task)) {
                     continue;
                 }
 
                 auto group = (TransferGroupMeta*)task.transferGroupMeta;
                 const auto op_type = static_cast<OpType>(task.opType);
-                bool skipTransfer = (op_type == OpType::Broadcast &&
-                                     group->rank != task.broadcastRoot) ||
-                                    (op_type == OpType::Scatter &&
-                                     group->rank != task.broadcastRoot) ||
-                                    op_type == OpType::Barrier;
+                const bool skipTransfer = collectiveSkipsData(
+                    op_type, group->rank, task.broadcastRoot);
                 auto storesInto = [&](int j) {
-                    if (!group->activeRanks[j] || hasFailed(i, j)) {
-                        return false;
-                    }
-                    return (op_type != OpType::Gather &&
-                            op_type != OpType::Reduce) ||
-                           j == task.broadcastRoot;
+                    return group->activeRanks[j] && !hasFailed(i, j) &&
+                           collectiveSendsTo(op_type, j, task.broadcastRoot);
                 };
+                auto dataWrite = [&](int j) {
+                    const uint64_t source =
+                        group->segmentInfos[group->rank]
+                            .send_buffer[task.bufferOffset] +
+                        collectiveSourceOffset(op_type, j, task.dataSize);
+                    const uint64_t target_offset =
+                        group->segmentInfos[j].recv_buffer[task.bufferOffset] +
+                        collectiveTargetOffset(op_type, group->rank,
+                                               task.dataSize);
+                    return TransferRequest{
+                        .opcode = TransferRequest::WRITE,
+                        .source = (void*)source,
+                        .target_id = group->segmentIDs[j],
+                        .target_offset = target_offset,
+                        .length = task.dataSize,
+                    };
+                };
+                // False if the engine rejected the batch. The task then stays
+                // in its state and sends the batch again.
+                auto submitBatch =
+                    [&](const std::vector<TransferRequest>& entries) {
+                        Status s = Status::OK();
+                        batchAllocated[i] = !entries.empty();
+                        if (batchAllocated[i]) {
+                            batchIDs[i] =
+                                group->engine->allocateBatchID(entries.size());
+                            s = group->engine->submitTransfer(batchIDs[i],
+                                                              entries);
+                        }
+                        if (s.ok()) {
+                            rejectedSince[i].reset();
+                        } else if (!rejectedSince[i]) {
+                            rejectedSince[i] = clock::now();
+                            LOG(WARNING)
+                                << "Rank " << group->globalRank
+                                << " submitTransfer failed: " << s.message();
+                        }
+                        return s.ok();
+                    };
+
+                if (rejectedSince[i] && batchAllocated[i]) {
+                    // A rejected submission says nothing about its peers:
+                    // resend it. After the collective timeout, give up on the
+                    // peers that are gone or, if none is, on every other peer;
+                    // on this rank only when a batch of it alone is rejected.
+                    if (pace_clock::now() < nextReadAt[i]) {
+                        continue;
+                    }
+                    const auto waited =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            clock::now() - *rejectedSince[i]);
+                    const bool timed_out =
+                        waited.count() > *group->collectiveTimeoutUs;
+                    nextReadAt[i] =
+                        pace_clock::now() +
+                        std::clamp(waited, std::chrono::microseconds(1000),
+                                   std::chrono::microseconds(100000));
+                    auto giveUpOn = [&](int j) {
+                        markFailed(i, j);
+                        task_detected_failure[i] = true;
+                        LOG(ERROR) << "Rank " << group->globalRank
+                                   << " submission to peer " << j
+                                   << " rejected for op " << (int)task.opType;
+                    };
+                    bool in_flight = false;
+                    bool peer_gone = false;
+                    bool alone = true;
+                    std::vector<int> unsent;
+                    for (int j = 0; j < group->maxGroupSize; ++j) {
+                        if (rankToTaskId[i][j] == kInvalidTaskId) {
+                            continue;
+                        }
+                        alone &= j == group->rank;
+                        if (!group->activeRanks[j] || hasFailed(i, j)) {
+                            continue;
+                        }
+                        TransferStatus status;
+                        const bool created =
+                            group->engine
+                                ->getTransferStatus(batchIDs[i],
+                                                    rankToTaskId[i][j], status)
+                                .ok();
+                        if (created &&
+                            status.s == TransferStatusEnum::COMPLETED) {
+                            continue;
+                        }
+                        if (timed_out && j != group->rank &&
+                            group->engine->probePeerAliveByID(
+                                group->segmentIDs[j]) != PeerLiveness::Alive) {
+                            giveUpOn(j);
+                            peer_gone = true;
+                        } else if (created &&
+                                   status.s != TransferStatusEnum::FAILED) {
+                            in_flight = true;
+                        } else {
+                            unsent.push_back(j);
+                        }
+                    }
+                    if (in_flight) {
+                        continue;
+                    }
+                    if (timed_out && !peer_gone) {
+                        for (int j : unsent) {
+                            if (j != group->rank || alone) {
+                                giveUpOn(j);
+                            }
+                        }
+                    }
+                    group->engine->freeBatchID(batchIDs[i]);
+                    batchAllocated[i] = false;
+                    std::fill_n(rankToTaskId[i], kMaxNumRanks, kInvalidTaskId);
+                }
 
                 if (task_status[i].load(std::memory_order_acquire) == IDLE) {
                     const auto submit_sequence = task.submitSequence;
@@ -233,6 +423,20 @@ void MooncakeWorker::startWorker() {
                         group->bufferHalfRuns[task.bufferOffset].fetch_add(
                             1, std::memory_order_relaxed);
                     syncFlagOffset[i] = syncFlagRun[i] % 2;
+                    // Once admitted, this rank waits for each peer to read
+                    // what it had started before the admission (see
+                    // PeerReads::admissionAwaited).
+                    const uint32_t admission =
+                        group->admissionTag.load(std::memory_order_acquire);
+                    if (admission != group->admissionTagSeen) {
+                        group->admissionTagSeen = admission;
+                        for (int j = 0; j < group->maxGroupSize; ++j) {
+                            if (j == group->rank) continue;
+                            auto& reads = peerReadsOf(*group, j);
+                            reads.admissionAwaited[0] = true;
+                            reads.admissionAwaited[1] = true;
+                        }
+                    }
 
                     if (task.resetFailedRanksHint &&
                         active_failed_ranks_hint[i]) {
@@ -241,6 +445,9 @@ void MooncakeWorker::startWorker() {
                         std::fill_n(active_failed_ranks_hint[i],
                                     group->maxGroupSize, int32_t{0});
                     }
+                    batchAllocated[i] = false;
+                    localPieceCopied[i] = peerCopied(task, *group, group->rank);
+                    peerCopiesChecked[i] = false;
                     if (skipTransfer) {
                         submitted_task_sequence_[i].store(
                             submit_sequence, std::memory_order_release);
@@ -327,10 +534,16 @@ void MooncakeWorker::startWorker() {
                                 // peer's slot say nothing about this one.
                                 auto& reads = peerReadsOf(*group, j);
                                 if (reads.rankEpoch == readEpochs[i][j]) {
-                                    const volatile uint32_t* counts =
+                                    auto& in =
                                         recvSync(*group, half)->readCountsIn[j];
+                                    const volatile uint32_t* counts =
+                                        in.halfReads;
                                     for (int h = 0; h < 2; ++h) {
                                         notePeerRead(reads, h, counts[h]);
+                                    }
+                                    if (readAdmissions[i][j]) {
+                                        noteAdmissionHalfRuns(*group, reads,
+                                                              in);
                                     }
                                 }
                             } else if (status.s == TransferStatusEnum::FAILED ||
@@ -388,15 +601,20 @@ void MooncakeWorker::startWorker() {
                             }
                             rankToTaskId[i][j] = reads.size();
                             readEpochs[i][j] = peer.rankEpoch;
+                            // The admission words follow the counts.
+                            readAdmissions[i][j] = peer.admissionAwaited[0] ||
+                                                   peer.admissionAwaited[1];
                             reads.push_back(TransferRequest{
                                 .opcode = TransferRequest::READ,
-                                .source = (void*)recvSync(*group, half)
+                                .source = (void*)&recvSync(*group, half)
                                               ->readCountsIn[j],
                                 .target_id = target,
                                 .target_offset =
                                     group->segmentInfos[j].send_sync[0] +
-                                    offsetof(HalfSendSync, halfReads),
-                                .length = sizeof(HalfSendSync::halfReads),
+                                    offsetof(HalfSendSync, readCounts),
+                                .length = readAdmissions[i][j]
+                                              ? sizeof(ReadCounts)
+                                              : sizeof(ReadCounts::halfReads),
                             });
                         }
                         if (!reads.empty()) {
@@ -429,8 +647,19 @@ void MooncakeWorker::startWorker() {
                     }
                     if (timed_out) {
                         for (int j = 0; j < group->maxGroupSize; ++j) {
-                            if (j != group->rank && storesInto(j) &&
-                                !peerHasRead(peerReadsOf(*group, j), half)) {
+                            if (j == group->rank || !storesInto(j)) {
+                                continue;
+                            }
+                            const auto& peer = peerReadsOf(*group, j);
+                            if (peer.admissionAwaited[half]) {
+                                LOG(WARNING)
+                                    << "Rank " << group->globalRank
+                                    << " [READS] peer " << j
+                                    << " (global=" << group->rank_order[j]
+                                    << ") has not reported this rank's "
+                                       "admission yet, waited_us="
+                                    << waited.count();
+                            } else if (!peerHasRead(peer, half)) {
                                 LOG(WARNING)
                                     << "Rank " << group->globalRank
                                     << " [READS] peer " << j
@@ -451,64 +680,36 @@ void MooncakeWorker::startWorker() {
                     }
                     std::vector<TransferRequest> entries;
                     entries.reserve(group->maxGroupSize);
+                    uint64_t peer_copy_allowed = 0;
                     for (int j = 0; j < group->maxGroupSize; ++j) {
                         if (!storesInto(j)) {
                             continue;
                         }
-
-                        uint64_t source = group->segmentInfos[group->rank]
-                                              .send_buffer[task.bufferOffset];
-
-                        switch (op_type) {
-                            case OpType::Broadcast:
-                            case OpType::AllReduce:
-                            case OpType::AllGather:
-                            case OpType::Reduce:
-                            case OpType::Gather:
-                                break;
-                            case OpType::AllToAll:
-                            case OpType::ReduceScatter:
-                            case OpType::Scatter:
-                                source += j * task.dataSize;
-                                break;
-                            default:
-                                break;
-                        }
-                        uint64_t target_offset =
-                            group->segmentInfos[j]
-                                .recv_buffer[task.bufferOffset];
-
-                        switch (op_type) {
-                            case OpType::Broadcast:
-                            case OpType::Scatter:
-                                break;
-                            case OpType::AllReduce:
-                            case OpType::AllGather:
-                            case OpType::AllToAll:
-                            case OpType::ReduceScatter:
-                            case OpType::Reduce:
-                            case OpType::Gather:
-                                target_offset += group->rank * task.dataSize;
-                                break;
-
-                            default:
-                                break;
+                        // The GPU stores this piece through a peer copy, which
+                        // waits for the clearance below if it includes peers.
+                        if (peerCopied(task, *group, j)) {
+                            peer_copy_allowed |= uint64_t{1} << j;
+                            continue;
                         }
                         rankToTaskId[i][j] = entries.size();
-                        entries.push_back(TransferRequest{
-                            .opcode = TransferRequest::WRITE,
-                            .source = (void*)source,
-                            .target_id = group->segmentIDs[j],
-                            .target_offset = target_offset,
-                            .length = task.dataSize,
-                        });
+                        entries.push_back(dataWrite(j));
 
                         // Attempted to transfer to this peer
                         markAttempted(i, j);
                     }
-                    batchIDs[i] =
-                        group->engine->allocateBatchID(entries.size());
-                    group->engine->submitTransfer(batchIDs[i], entries);
+                    // Before the clearance, which is given only once.
+                    if (!submitBatch(entries)) {
+                        continue;
+                    }
+                    // Every target has read the half's last run, or has been
+                    // given up on and is left out.
+                    if (holdsPeerCopies(task, *group)) {
+                        std::atomic_ref<uint64_t>(task.peerCopyAllowed)
+                            .store(peer_copy_allowed,
+                                   std::memory_order_relaxed);
+                        std::atomic_ref<uint64_t>(task.peerCopyPhase)
+                            .store(kPeerCopyCleared, std::memory_order_release);
+                    }
                     submitted_task_sequence_[i].store(
                         task.submitSequence, std::memory_order_release);
                     activeTime[i] = clock::now();
@@ -516,10 +717,21 @@ void MooncakeWorker::startWorker() {
                                          std::memory_order_release);
                 } else if (task_status[i].load(std::memory_order_acquire) ==
                            TRANSFERRED_1) {
+                    const bool checks_peer_copies =
+                        holdsPeerCopies(task, *group) && !peerCopiesChecked[i];
+                    uint64_t peer_copy_phase = kPeerCopyStored;
+                    if (checks_peer_copies) {
+                        peer_copy_phase =
+                            std::atomic_ref<uint64_t>(task.peerCopyPhase)
+                                .load(std::memory_order_acquire);
+                        if (peer_copy_phase < kPeerCopyStored) {
+                            continue;
+                        }
+                    }
                     bool batch_done = true;
                     TransferStatus status;
 
-                    if (!skipTransfer) {
+                    if (batchAllocated[i]) {
                         auto now = clock::now();
                         auto diff = std::chrono::duration_cast<
                             std::chrono::microseconds>(now - activeTime[i]);
@@ -567,13 +779,48 @@ void MooncakeWorker::startWorker() {
                         continue;
                     }
 
-                    if (!skipTransfer) {
+                    if (batchAllocated[i]) {
                         auto s = group->engine->freeBatchID(batchIDs[i]);
                         if (!s.ok()) {
                             LOG(WARNING)
                                 << "BatchID leaked due to freeBatchID "
                                    "failure (likely caused by a timeout): "
                                 << s.message();
+                        }
+                        batchAllocated[i] = false;
+                    }
+
+                    // Send what the held copies did not store: every cleared
+                    // piece when the copy kernel was not launched, and a
+                    // peer's piece when its mapping was retired since.
+                    if (checks_peer_copies) {
+                        const uint64_t allowed =
+                            std::atomic_ref<uint64_t>(task.peerCopyAllowed)
+                                .load(std::memory_order_relaxed);
+                        for (size_t j = 0; j < kMaxNumRanks; ++j) {
+                            rankToTaskId[i][j] = kInvalidTaskId;
+                        }
+                        std::vector<TransferRequest> entries;
+                        for (int j = 0; j < group->maxGroupSize; ++j) {
+                            if (!((allowed >> j) & 1) || !storesInto(j)) {
+                                continue;
+                            }
+                            if (peer_copy_phase == kPeerCopyStored &&
+                                peerCopied(task, *group, j)) {
+                                continue;
+                            }
+                            if (j == group->rank) localPieceCopied[i] = false;
+                            rankToTaskId[i][j] = entries.size();
+                            entries.push_back(dataWrite(j));
+                            markAttempted(i, j);
+                        }
+                        if (!submitBatch(entries)) {
+                            continue;
+                        }
+                        peerCopiesChecked[i] = true;
+                        if (batchAllocated[i]) {
+                            activeTime[i] = clock::now();
+                            continue;
                         }
                     }
 
@@ -607,6 +854,11 @@ void MooncakeWorker::startWorker() {
                         if (!group->activeRanks[j] || hasFailed(i, j)) {
                             continue;
                         }
+                        // The GPU stored the local piece, so it needs no
+                        // loopback flag.
+                        if (j == group->rank && localPieceCopied[i]) {
+                            continue;
+                        }
                         rankToTaskId[i][j] = entries.size();
                         entries.push_back(TransferRequest{
                             .opcode = TransferRequest::WRITE,
@@ -622,9 +874,9 @@ void MooncakeWorker::startWorker() {
                         });
                         markAttempted(i, j);
                     }
-                    batchIDs[i] =
-                        group->engine->allocateBatchID(entries.size());
-                    group->engine->submitTransfer(batchIDs[i], entries);
+                    if (!submitBatch(entries)) {
+                        continue;
+                    }
                     activeTime[i] = clock::now();
                     task_status[i].store(SIGNALED_1, std::memory_order_release);
                 } else if (task_status[i].load(std::memory_order_acquire) ==
@@ -808,12 +1060,15 @@ void MooncakeWorker::startWorker() {
                             }
                         }
 
-                        auto s = group->engine->freeBatchID(batchIDs[i]);
-                        if (!s.ok()) {
-                            LOG(WARNING)
-                                << "BatchID leaked due to freeBatchID "
-                                   "failure (likely caused by a timeout): "
-                                << s.message();
+                        if (batchAllocated[i]) {
+                            auto s = group->engine->freeBatchID(batchIDs[i]);
+                            if (!s.ok()) {
+                                LOG(WARNING)
+                                    << "BatchID leaked due to freeBatchID "
+                                       "failure (likely caused by a timeout): "
+                                    << s.message();
+                            }
+                            batchAllocated[i] = false;
                         }
 
                         if (task_detected_failure[i] &&
@@ -832,7 +1087,7 @@ void MooncakeWorker::startWorker() {
                         // looks at the slot again, and that task starts from
                         // IDLE.
                         task_status[i].store(IDLE, std::memory_order_release);
-                        task.active = false;
+                        releaseTask(task);
                         if (hasCallback_[i]) {
                             // Move the callback to release the captured values
                             // immediately after execution.
