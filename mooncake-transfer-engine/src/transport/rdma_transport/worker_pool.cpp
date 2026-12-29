@@ -1921,6 +1921,8 @@ void WorkerPool::processCompletions(int thread_id, const ibv_wc *wc_arr,
                     pinned_batch_id = bid;
                 }
                 slice->status = Transport::Slice::SUCCESS;
+                // Release the MR before publishing success.
+                if (slice->cleanup_on_terminal) slice->invokeCleanupOnce();
                 __atomic_store_n(&t->transferred_bytes, slice->length,
                                  __ATOMIC_RELAXED);
                 __atomic_store_n(&t->success_slice_count, 1, __ATOMIC_RELEASE);

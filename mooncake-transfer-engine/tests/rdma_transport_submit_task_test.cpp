@@ -53,6 +53,14 @@ class WorkerPoolTestPeer {
         for (auto &thread : pool.worker_thread_) thread.join();
     }
 
+    static void completeSuccessfully(WorkerPool &pool,
+                                     Transport::Slice *slice) {
+        ibv_wc wc{};
+        wc.status = IBV_WC_SUCCESS;
+        wc.wr_id = reinterpret_cast<uint64_t>(slice);
+        pool.processCompletions(0, &wc, 1);
+    }
+
     static std::vector<Transport::Slice *> takeQueuedSlices(WorkerPool &pool) {
         std::vector<Transport::Slice *> result;
         for (auto &queues : pool.worker_slice_queue_) {
@@ -513,7 +521,14 @@ TEST_F(SubmitTransferTaskTest, PreparedPostsHoldLeaseOnlyWhileInFlight) {
     request.target_id = LOCAL_SEGMENT_ID;
     request.target_offset = kBufferAddr;
     request.length = 64;
-    Transport::TransferTask active, stale;
+    // A valid, sealed single-slice task takes the CQ worker's fast path.
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto &active = batch.task_list.front();
+    active.batch_id = batch.id;
+    Transport::TransferTask stale;
     active.request = stale.request = &request;
     Transport::PreparedPost first, second;
     ASSERT_TRUE(transport_->prepareTransferTasks({&active}, first).ok());
@@ -523,7 +538,8 @@ TEST_F(SubmitTransferTaskTest, PreparedPostsHoldLeaseOnlyWhileInFlight) {
     auto queued = WorkerPoolTestPeer::takeQueuedSlices(*pool);
     ASSERT_EQ(queued.size(), 1u);
     EXPECT_EQ(lease->inflight(), 1u);
-    queued.front()->markSuccess();
+    WorkerPoolTestPeer::completeSuccessfully(*pool, queued.front());
+    EXPECT_EQ(batch.finished_task_count.load(), 1u);
     EXPECT_EQ(lease->inflight(), 0u);
 
     // A plan built before an unregister must never post its cached lkey.
