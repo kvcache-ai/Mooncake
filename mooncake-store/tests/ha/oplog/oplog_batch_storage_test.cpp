@@ -755,6 +755,22 @@ TEST(OpLogBatchStorageTest, CompareFailureIsOkWhenTargetBatchAlreadyDurable) {
                                  batch, {.batch_id = 1, .last_seq = 3}));
 }
 
+TEST(OpLogBatchStorageTest, RetryComparesBinaryKeysPastEmbeddedNull) {
+    FakeHaKvBackend backend;
+    OpLogBatchStorage storage("clusterA", backend);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    auto batch = MakeBatch(/*batch_id=*/1, /*first_seq=*/1, /*count=*/1);
+    batch.entries.front().object_key = std::string("k\0\xff", 3);
+
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    ASSERT_EQ(ErrorCode::OK, storage.WriteBatchAndAdvancePrefix(batch, prefix));
+
+    batch.entries.front().object_key.back() = '\xfe';
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.WriteBatchAndAdvancePrefix(batch, prefix));
+}
+
 TEST(OpLogBatchStorageTest, FencedBatchIsNotIdempotentSuccess) {
     FakeHaKvBackend backend;
     ASSERT_EQ(ErrorCode::OK,
