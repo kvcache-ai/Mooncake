@@ -1214,7 +1214,7 @@ std::optional<TransferFuture> TransferSubmitter::submit(
 }
 
 namespace {
-// Always drain every chunk, including those following a failed submission.
+// Drain all submitted chunks even if a later submission failed.
 class WriteReadChunks final : public OperationState {
    public:
     explicit WriteReadChunks(std::vector<TransferFuture> chunks)
@@ -1231,7 +1231,8 @@ class WriteReadChunks final : public OperationState {
         auto status = ErrorCode::OK;
         for (auto& chunk : chunks_) {
             auto code = chunk.get();
-            if (code != ErrorCode::OK) status = code;
+            if (code != ErrorCode::OK && status != ErrorCode::RPC_FAIL)
+                status = code;  // Preserve a failed fence across later errors.
         }
         std::lock_guard lock(mutex_);
         result_ = status;
@@ -1354,6 +1355,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                     future =
                         store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
                 chunks.push_back(std::move(*future));
+                if (strict && chunks.back().hasError()) break;
             }
             if (!strict || std::none_of(chunks.begin(), chunks.end(),
                                         [](const auto& chunk) {

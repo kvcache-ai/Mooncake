@@ -16,6 +16,7 @@
 #ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
 namespace {
 std::atomic<size_t> test_writes{0}, fail_submission{0}, fail_completion{0};
+std::atomic<uint64_t> last_write_destination{0};
 std::atomic<mooncake::BatchID> failed_batch{mooncake::INVALID_BATCH_ID};
 struct ScopedWriteFailure {
     ScopedWriteFailure(size_t submission, size_t completion = 0) {
@@ -42,6 +43,9 @@ wrapped_gather_submit(mooncake::TransferEngine*, mooncake::BatchID, const std::v
 extern "C" mooncake::Status wrapped_gather_submit(
     mooncake::TransferEngine* engine, mooncake::BatchID batch,
     const std::vector<mooncake::TransferRequest>& entries) {
+    if (entries.size() == 1 &&
+        entries[0].opcode == mooncake::TransferRequest::WRITE)
+        last_write_destination = entries[0].target_offset;
     if ((fail_submission || fail_completion) && entries.size() == 1 &&
         entries[0].opcode == mooncake::TransferRequest::WRITE) {
         const auto write = ++test_writes;
@@ -637,6 +641,30 @@ TEST(GatherReadPolicyTest, InvalidTimeoutUsesDefault) {
     EXPECT_EQ(OwnerPushExecTimeout(), std::chrono::milliseconds(30000));
 }
 
+TEST(GatherReadPolicyTest, OwnerPushSettingsAreTypedAndBounded) {
+    ScopedGatherEnv batch("MC_STORE_RANGES_BATCH", "true");
+    ScopedGatherEnv clients("MC_STORE_OWNER_PUSH_CLIENTS", "-1");
+    ScopedGatherEnv workers("MC_STORE_OWNER_PUSH_PREWARM_THREADS", "128");
+    ScopedGatherEnv chunk("MC_STORE_OWNER_PUSH_CHUNK", "-4096");
+    ScopedGatherEnv depth("MC_STORE_OWNER_PUSH_DEPTH", "15");
+    ScopedGatherEnv wait("MC_STORE_OWNER_PUSH_WAIT_MS", "9223372036854775807");
+    auto config = GetOwnerPushSettings();
+    EXPECT_TRUE(config.batch_ranges);
+    EXPECT_EQ(config.clients, 8);
+    EXPECT_EQ(config.prewarm_threads, 64);
+    EXPECT_EQ(config.service.chunk_bytes, GatherReadOptions{}.chunk_bytes);
+    EXPECT_EQ(config.service.pipeline_depth, 8);
+    EXPECT_EQ(config.wait_timeout, std::chrono::milliseconds(5000));
+    setenv("MC_STORE_RANGES_BATCH", "false", 1);
+    setenv("MC_STORE_OWNER_PUSH_WAIT_MS", "31", 1);
+    setenv("MC_STORE_OWNER_PUSH_CHUNK", "10", 1);
+    ResetGatherReadConfigForTest();
+    config = GetOwnerPushSettings();
+    EXPECT_FALSE(config.batch_ranges);
+    EXPECT_EQ(config.wait_timeout, std::chrono::milliseconds(31));
+    EXPECT_EQ(config.service.chunk_bytes, 4096);
+}
+
 // A failed owner-push submission must surface as a terminal error future, not
 // as an empty optional that callers could mistake for "nothing to do".
 TEST(GatherReadPolicyTest, FailedFutureCarriesError) {
@@ -700,14 +728,26 @@ TEST_F(GatherReadTest, BatchRejectionFallsBackToTcpRead) {
 
 TEST_F(GatherReadTest, StagedReadPublishesOnceToBorrowedMemory) {
     ScopedGatherEnv protocol_override("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
+    auto pool = std::make_shared<GatherReadStagingPool>(reader);
+    auto seed = pool->acquire(128);
+    ASSERT_TRUE(seed);
+    auto* first = seed.get();
+    seed.reset();
     std::vector<char> output(128, 0);
     const auto address = reinterpret_cast<uint64_t>(output.data());
     ASSERT_TRUE(client->tryReserve());
     auto operation = client->submitReservedStagedBatch(
         {{address, 64, addresses({{32, 64}}), 1},
-         {address + 64, 64, addresses({{0, 64}}), 1}});
+         {address + 64, 64, addresses({{0, 64}}), 1}},
+        *pool);
+    auto concurrent = pool->acquire(128);
+    ASSERT_TRUE(concurrent);
+    EXPECT_NE(first, concurrent.get());
     auto result = operation.wait();
     ASSERT_TRUE(result.ok()) << result.error;
+    // The first operation is still live, but publication released its lease.
+    auto reused = pool->acquire(128);
+    EXPECT_EQ(first, reused.get());
     EXPECT_EQ(
         std::memcmp(output.data(), static_cast<char*>(source.get()) + 32, 64),
         0);
@@ -717,7 +757,7 @@ TEST_F(GatherReadTest, StagedReadPublishesOnceToBorrowedMemory) {
     EXPECT_EQ(output[0], 42);
     ASSERT_TRUE(client->tryReserve());
     auto rejected = client->submitReservedStagedBatch(
-        {{address, 64, addresses({{0, 65}}), 1}});
+        {{address, 64, addresses({{0, 65}}), 1}}, *pool);
     EXPECT_TRUE(rejected.wait().rejected());
     EXPECT_EQ(output[0], 42);
     EXPECT_TRUE(client->available());
@@ -913,6 +953,37 @@ TEST(GatherReadPlannerTest, RespectsDestinationOrdering) {
               t.remote_base_offset + t.remote_offsets.back());
 }
 
+TEST(StoreGatherPoolTest, StrictLocalRangesUseMemcpyIncludingSnapshots) {
+    ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedGatherEnv strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherEnv local("MC_STORE_MEMCPY", "1");
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto owner = RealClient::create();
+    ASSERT_EQ(owner->setup_real("127.0.0.1:0", P2PHANDSHAKE, 16 << 20, 8 << 20,
+                                "tcp", "", master.master_address()),
+              0);
+    std::vector<char> value(4096, 'a'), output(32, 'z');
+    value[7] = 'b';
+    ASSERT_EQ(owner->put("local-range", value), 0);
+    ASSERT_EQ(owner->register_buffer(output.data(), output.size()), 0);
+    auto snapshot = owner->prepare_get_into_ranges_snapshot({"local-range"});
+    for (bool cached : {false, true}) {
+        std::fill(output.begin(), output.end(), 'z');
+        auto results =
+            cached ? owner->get_into_ranges_from_snapshot(
+                         {output.data()}, {{"local-range"}}, {{{3}}}, {{{7}}},
+                         {{{8}}}, snapshot.query_result_cache)
+                   : owner->get_into_ranges({output.data()}, {{"local-range"}},
+                                            {{{3}}}, {{{7}}}, {{{8}}});
+        EXPECT_EQ(results.at(0).at(0).at(0), 8);
+        EXPECT_EQ(memcmp(output.data() + 3, value.data() + 7, 8), 0);
+        EXPECT_EQ(output[2], 'z');
+        EXPECT_EQ(output[11], 'z');
+    }
+    EXPECT_EQ(owner->unregister_buffer(output.data()), 0);
+}
+
 TEST(StoreGatherPoolTest, ConcurrentStrictReadsShareOneTcpSession) {
     ScopedGatherEnv transport("MC_STORE_OWNER_PUSH_PROTOCOL", "tcp");
     ScopedGatherEnv write("MC_STORE_READ_VIA_WRITE", "1");
@@ -930,6 +1001,19 @@ TEST(StoreGatherPoolTest, ConcurrentStrictReadsShareOneTcpSession) {
               0);
     std::vector<char> value(4096, 'p');
     ASSERT_EQ(owner->put("pool-key", value), 0);
+    auto handle = reader->get_buffer("pool-key");
+    ASSERT_TRUE(handle);
+    EXPECT_EQ(std::memcmp(handle->ptr(), value.data(), value.size()), 0);
+#ifdef MOONCAKE_GATHER_TEST_WRAPPED_SUBMIT
+    EXPECT_EQ(last_write_destination.load(),
+              reinterpret_cast<uint64_t>(handle->ptr()));
+#endif
+    auto handles = reader->batch_get_buffer({"pool-key", "pool-key"});
+    ASSERT_EQ(handles.size(), 2);
+    for (const auto& item : handles) {
+        ASSERT_TRUE(item);
+        EXPECT_EQ(std::memcmp(item->ptr(), value.data(), value.size()), 0);
+    }
     std::vector<char> outputs(4 * value.size());
     ASSERT_EQ(reader->register_buffer(outputs.data(), outputs.size()), 0);
     std::vector<std::thread> workers;

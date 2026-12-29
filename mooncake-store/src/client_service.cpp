@@ -17,8 +17,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <asio/post.hpp>
-#include <asio/thread_pool.hpp>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -652,7 +650,9 @@ Client::~Client() {
         pool->stopping = true;
         pool->cv.notify_all();
     }
+    gather_prewarm_.reset();
     pools.clear();
+    gather_staging_.reset();
 
     // Make copies to avoid modifying while iterating
     std::vector<Segment> mounted_segments_copy;
@@ -4979,25 +4979,9 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                  .FindDeviceForPointer(buffer)) {
             try {
                 if (!gather_service_) {
-                    auto options = store::GatherReadOptions{};
-                    if (const char* value =
-                            std::getenv("MC_STORE_OWNER_PUSH_CHUNK")) {
-                        const auto n = static_cast<size_t>(
-                            std::strtoull(value, nullptr, 10));
-                        if (n)
-                            options.chunk_bytes =
-                                std::clamp<size_t>(n, 4096, 16ULL << 20);
-                    }
-                    if (const char* value =
-                            std::getenv("MC_STORE_OWNER_PUSH_DEPTH")) {
-                        const auto n = static_cast<size_t>(
-                            std::strtoull(value, nullptr, 10));
-                        if (n)
-                            options.pipeline_depth =
-                                std::clamp<size_t>(n, 1, 8);
-                    }
                     auto service = std::make_unique<store::GatherReadService>(
-                        transfer_engine_, options, GetSegmentEndpoint());
+                        transfer_engine_, store::GetOwnerPushSettings().service,
+                        GetSegmentEndpoint());
                     service->start("0.0.0.0");
                     auto gather_endpoint = buildHostNameWithPort(
                         getHostNameWithoutPort(
@@ -6276,6 +6260,12 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                 {endpoint,
                  {fragments.begin() + begin, fragments.begin() + end},
                  SubmitGatherReadBatch(endpoint, targets)});
+            if (strict && !pending.back().operation) {
+                for (size_t j = end; j < fragments.size(); ++j)
+                    results[fragments[j].entry] =
+                        tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                break;
+            }
         }
     }
     for (auto& [i, future] : local) {
@@ -7692,59 +7682,29 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
     return false;
 }
 
-namespace {
-
-// Number of persistent gather clients (and therefore owner sessions) warmed
-// per peer endpoint. Defaults to 8; MC_STORE_OWNER_PUSH_CLIENTS is clamped to
-// [1, 64].
-size_t OwnerPushClientTarget() {
-    const size_t target = [] {
-        const char* value = std::getenv("MC_STORE_OWNER_PUSH_CLIENTS");
-        const auto parsed = value ? std::strtoull(value, nullptr, 10) : 0;
-        return static_cast<size_t>(
-            std::clamp<unsigned long long>(parsed ? parsed : 8, 1, 64));
-    }();
-    return target;
-}
-
-// Owner-push prewarm jobs are created per peer but short-lived; run them on a
-// shared pool instead of spawning one detached thread per peer.
-asio::thread_pool& PrewarmPool() {
-    static asio::thread_pool pool([] {
-        const char* value = std::getenv("MC_STORE_OWNER_PUSH_PREWARM_THREADS");
-        const auto parsed = value ? std::strtoull(value, nullptr, 10) : 0;
-        return std::clamp<unsigned long long>(parsed ? parsed : 4, 1, 64);
-    }());
-    return pool;
-}
-
-// Maximum time a read waits for a prewarmed gather client before returning
-// backpressure to the caller. Defaults to 5 seconds.
-std::chrono::milliseconds OwnerPushWaitTimeout() {
-    static const auto timeout = [] {
-        const char* value = std::getenv("MC_STORE_OWNER_PUSH_WAIT_MS");
-        const auto parsed = value ? std::strtoll(value, nullptr, 10) : 0;
-        return std::chrono::milliseconds(parsed > 0 ? parsed : 5000);
-    }();
-    return timeout;
-}
-
-}  // namespace
-
 std::shared_ptr<store::GatherReadClient> Client::GatherReadClientPool::Reserve(
     const std::string& owner, std::shared_ptr<TransferEngine> engine,
-    MasterClient& master) {
+    MasterClient& master, ThreadPool& workers) {
     using Clock = std::chrono::steady_clock;
-    const auto deadline = Clock::now() + OwnerPushWaitTimeout();
+    const auto deadline =
+        Clock::now() + store::GetOwnerPushSettings().wait_timeout;
     // Drop old sessions outside the pool mutex (close can initiate an RPC).
     std::vector<std::shared_ptr<store::GatherReadClient>> discarded;
     std::unique_lock lock(mutex);
     if (!refreshing && Clock::now() >= refresh_at) {
+        struct RefreshGuard {
+            GatherReadClientPool& pool;
+            std::unique_lock<std::mutex>& lock;
+            ~RefreshGuard() {
+                if (!lock.owns_lock()) lock.lock();
+                pool.refreshing = false;
+                pool.cv.notify_all();
+            }
+        } guard{*this, lock};
         refreshing = true;
         lock.unlock();
         auto discovered = master.ResolveGatherEndpoint(owner);
         lock.lock();
-        refreshing = false;
         const std::string resolved = discovered ? *discovered : endpoint;
         if (resolved != endpoint) {
             ++generation;
@@ -7756,13 +7716,12 @@ std::shared_ptr<store::GatherReadClient> Client::GatherReadClientPool::Reserve(
         refresh_at =
             Clock::now() +
             std::chrono::seconds(!discovered || endpoint.empty() ? 5 : 30);
-        cv.notify_all();
     }
 
     auto prewarm = [&] {
         prewarming = true;
-        asio::post(PrewarmPool(), [weak = weak_from_this(), engine, owner,
-                                   target = endpoint, epoch = generation] {
+        workers.enqueue([weak = weak_from_this(), engine, owner,
+                         target = endpoint, epoch = generation] {
             for (;;) {
                 auto pool = weak.lock();
                 if (!pool) return;
@@ -7835,10 +7794,45 @@ std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
         bytes += range.length;
     }
     auto batch = SubmitGatherReadBatch(
-        endpoint,
-        {{reinterpret_cast<uint64_t>(destination), bytes, ranges, 0}});
+        endpoint, {{reinterpret_cast<uint64_t>(destination), bytes, ranges,
+                    ranges.size() <= 8 ? uint8_t{1} : uint8_t{0}}});
     if (!batch) return std::nullopt;
     return store::GatherReadOperation(std::move(*batch));
+}
+
+void Client::GatherOutputs::add(const std::shared_ptr<BufferHandle>& buffer) {
+    const auto address = reinterpret_cast<uintptr_t>(buffer->ptr());
+    addresses.push_back(address);
+    std::lock_guard lock(client.gather_clients_mutex_);
+    client.gather_outputs_.emplace(address, buffer);
+}
+
+Client::GatherOutputs::~GatherOutputs() {
+    if (addresses.empty()) return;
+    std::lock_guard lock(client.gather_clients_mutex_);
+    for (auto address : addresses) client.gather_outputs_.erase(address);
+}
+
+// Called under gather_clients_mutex_. Registration alone does not prevent
+// the caller from reusing a borrowed pointer after a failed fence.
+std::shared_ptr<void> Client::RetainGatherOutputs(
+    const std::vector<store::GatherReadTarget>& targets) const {
+    if (gather_outputs_.empty()) return {};
+    std::vector<std::shared_ptr<BufferHandle>> handles;
+    for (const auto& target : targets) {
+        auto it = gather_outputs_.upper_bound(target.destination);
+        if (it == gather_outputs_.begin()) return {};
+        --it;
+        const auto& handle = it->second;
+        const auto offset = target.destination - it->first;
+        if (offset >= handle->size() ||
+            target.capacity > handle->size() - offset)
+            return {};
+        if (targets.size() == 1) return handle;
+        if (handles.empty() || handles.back() != handle)
+            handles.push_back(handle);
+    }
+    return std::make_shared<decltype(handles)>(std::move(handles));
 }
 
 std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
@@ -7849,18 +7843,35 @@ std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
         !SupportsGatherRead())
         return std::nullopt;
     std::shared_ptr<GatherReadClientPool> pool;
+    std::shared_ptr<void> lifetime;
+    std::shared_ptr<store::GatherReadStagingPool> staging;
     {
         std::lock_guard lock(gather_clients_mutex_);
+        lifetime = RetainGatherOutputs(targets);
+        if (!lifetime) {
+            if (!gather_staging_)
+                gather_staging_ =
+                    std::make_shared<store::GatherReadStagingPool>(
+                        transfer_engine_);
+            staging = gather_staging_;
+        }
+        if (!gather_prewarm_)
+            gather_prewarm_ = std::make_unique<ThreadPool>(
+                store::GetOwnerPushSettings().prewarm_threads);
         auto& slot = gather_clients_[endpoint];
         if (!slot) {
             slot = std::make_shared<GatherReadClientPool>();
-            slot->target_clients = OwnerPushClientTarget();
+            slot->target_clients = store::GetOwnerPushSettings().clients;
         }
         pool = slot;
     }
-    auto client = pool->Reserve(endpoint, transfer_engine_, master_client_);
+    auto client = pool->Reserve(endpoint, transfer_engine_, master_client_,
+                                *gather_prewarm_);
     if (!client) return std::nullopt;
-    return client->submitReservedStagedBatch(targets);
+    if (lifetime)
+        return client->submitReservedGatherReadBatch(targets,
+                                                     std::move(lifetime));
+    return client->submitReservedStagedBatch(targets, *staging);
 }
 
 }  // namespace mooncake

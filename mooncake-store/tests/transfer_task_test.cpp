@@ -803,9 +803,13 @@ TEST_F(TransferTaskTest, WriteReadHookRoutesOffsetsAndBoundsBatches) {
             submitter.submit_batch({replica}, batch, TransferRequest::READ);
         ASSERT_TRUE(future);
         EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
-        EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024, 1}));
-        EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096, 5120}));
-        if (!strict) continue;
+        if (!strict) {
+            EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024, 1}));
+            EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096, 5120}));
+            continue;
+        }
+        EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024}));
+        EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096}));
 
         std::vector<Slice> fragmented{{buffer.data(), 1},
                                       {buffer.data() + 2, 1}};
@@ -830,7 +834,7 @@ TEST_F(TransferTaskTest, WriteReadHookRoutesOffsetsAndBoundsBatches) {
             submitter.submit_batch({replica}, batch, TransferRequest::READ);
         ASSERT_TRUE(unsupported);
         EXPECT_EQ(unsupported->get(), ErrorCode::TRANSFER_FAIL);
-        EXPECT_EQ(counts.size(), 4);
+        EXPECT_EQ(counts.size(), 3);
     }
     EXPECT_EQ(engine.freeEngine(), 0);
 }
