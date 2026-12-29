@@ -601,6 +601,16 @@ class TransferEngineImpl {
         QueueOwnerKind owner_kind, PreparedSubmit& segment,
         size_t start_task_id);
 
+    // Submits requests [begin, end), none of which merges, straight from the
+    // caller's list. routes.boundaries[first_boundary] belongs to `begin`.
+    // False, with nothing published, if one of them needs the general path.
+    bool submitUnmergedSegment(Batch* batch,
+                               const std::vector<Request>& request_list,
+                               size_t begin, size_t end, size_t first_boundary,
+                               const std::unordered_set<SegmentID>& unreachable,
+                               QueueOwnerKind owner_kind,
+                               PreparedSubmit& segment, SubmitRoutes& routes);
+
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
     uint64_t nextBatchToken();

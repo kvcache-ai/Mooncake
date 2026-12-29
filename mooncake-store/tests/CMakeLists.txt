@@ -158,6 +158,14 @@ add_store_test(piece_put_master_test piece_put_master_test.cpp)
 add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(master_service_restore_lifecycle_test
+                        PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(ENABLE_KV_EVENTS)
+  target_compile_definitions(master_service_restore_lifecycle_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+endif()
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
 add_store_test(master_service_weight_management_test
@@ -295,7 +303,7 @@ add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
 if(USE_TENT)
   target_compile_definitions(transfer_task_test PRIVATE USE_TENT)
-  target_link_libraries(transfer_task_test PRIVATE tent)
+  target_link_libraries(transfer_task_test PRIVATE tent_interface)
   add_test(
     NAME transfer_task_tent_completion_test
     COMMAND transfer_task_test
@@ -420,7 +428,7 @@ endif()
 # the general Store integration and hugepage regression suites.
 if(USE_TENT AND USE_UB_MOCK)
   add_store_test(store_tent_ub_mock_test store_tent_ub_mock_test.cpp)
-  target_link_libraries(store_tent_ub_mock_test PRIVATE tent)
+  target_link_libraries(store_tent_ub_mock_test PRIVATE tent_interface)
   target_include_directories(
     store_tent_ub_mock_test
     PRIVATE
@@ -588,6 +596,12 @@ add_test(
   NAME kv_cache_kind_cli_test
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
+add_test(
+  NAME prefix_eviction_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefix_eviction_cli_test.py
     $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 

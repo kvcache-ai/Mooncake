@@ -3,11 +3,18 @@
 
 #include <asio.hpp>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <future>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <thread>
 
 #include "tent/transport/hp_tcp/hp_tcp_client.h"
@@ -172,6 +179,138 @@ TEST(HighPerformanceTcpSocketTest, WriteReadAndReuseConnection) {
     EXPECT_TRUE(SocketOrderedEqual(destination, source));
     EXPECT_EQ(runtime.client.connectionsCreatedForTest(), 1u);
 }
+
+#if defined(__linux__)
+// True once the kernel lists a connection to 127.0.0.1:port in CLOSE_WAIT,
+// i.e. the client end has received the server's FIN. The table lists the
+// sockets of this network namespace; the server port is kernel-assigned, so
+// nothing else dials it.
+bool ClientSawPeerFin(uint16_t port) {
+    std::ifstream table("/proc/net/tcp");
+    std::string line;
+    std::getline(table, line);  // column headers
+    char remote[16];
+    // The kernel prints the address as the raw network-order word.
+    std::snprintf(remote, sizeof(remote), "%08X:%04X", htonl(INADDR_LOOPBACK),
+                  port);
+    while (std::getline(table, line)) {
+        std::istringstream fields(line);
+        std::string slot, local_address, remote_address, state;
+        fields >> slot >> local_address >> remote_address >> state;
+        if (remote_address == remote && state == "08") return true;
+    }
+    return false;
+}
+
+// A lane whose only connection the peer closed while it sat idle.
+struct IdleLaneClosedByPeer {
+    Runtime runtime;
+    std::array<uint8_t, 1024> remote{};
+    std::array<uint8_t, 1024> source{};
+    uint64_t registration{0};
+
+    Status submit(uint8_t* local, uint64_t request_id,
+                  HighPerformanceTcpOpcode opcode, Completion& completion) {
+        return runtime.submit(Operation(
+            local, remote.size(), reinterpret_cast<uint64_t>(remote.data()),
+            registration, request_id, opcode, &completion, runtime.port));
+    }
+
+    // One WRITE completes on the lane's first connection. Then the server end
+    // of that idle connection is closed: by cancelAll() with the server still
+    // listening (the peer dropped the connection but still accepts new ones),
+    // or by stop() (the peer went away). Returns once the client end has seen
+    // the FIN, so the next request finds the stream already dead instead of
+    // racing the close.
+    void warmThenClose(bool keep_listening) {
+        runtime.start();
+        source.fill(0x5a);
+        ASSERT_TRUE(runtime.registry
+                        .add(reinterpret_cast<uint64_t>(remote.data()),
+                             remote.size(), kGlobalReadWrite, &registration)
+                        .ok());
+        Completion warm;
+        ASSERT_TRUE(
+            submit(source.data(), 1, HighPerformanceTcpOpcode::kWrite, warm)
+                .ok());
+        ASSERT_TRUE(warm.wait());
+        ASSERT_EQ(warm.status, COMPLETED);
+        ASSERT_EQ(runtime.client.connectionsCreatedForTest(), 1u);
+        ASSERT_TRUE((keep_listening ? runtime.server.cancelAll()
+                                    : runtime.server.stop())
+                        .ok());
+        ASSERT_TRUE(WaitUntil([&] { return ClientSawPeerFin(runtime.port); }));
+    }
+};
+
+TEST(HighPerformanceTcpSocketTest, ReconnectsWhenPeerClosedIdleConnection) {
+    if (!std::ifstream("/proc/net/tcp")) GTEST_SKIP() << "no /proc/net/tcp";
+    IdleLaneClosedByPeer lane;
+    ASSERT_NO_FATAL_FAILURE(lane.warmThenClose(/*keep_listening=*/true));
+
+    // On the dead stream this WRITE would fail with an unknown outcome.
+    lane.source.fill(0xa5);
+    Completion write;
+    ASSERT_TRUE(lane.submit(lane.source.data(), 2,
+                            HighPerformanceTcpOpcode::kWrite, write)
+                    .ok());
+    ASSERT_TRUE(write.wait());
+    EXPECT_EQ(write.status, COMPLETED);
+    EXPECT_FALSE(write.protocol_status.has_value())
+        << "protocol status "
+        << static_cast<int>(
+               write.protocol_status.value_or(HighPerformanceTcpStatus::kOk));
+    EXPECT_TRUE(SocketOrderedEqual(lane.remote, lane.source));
+
+    std::array<uint8_t, 1024> destination{};
+    Completion read;
+    ASSERT_TRUE(lane.submit(destination.data(), 3,
+                            HighPerformanceTcpOpcode::kRead, read)
+                    .ok());
+    ASSERT_TRUE(read.wait());
+    EXPECT_EQ(read.status, COMPLETED);
+    EXPECT_TRUE(SocketOrderedEqual(destination, lane.source));
+    // One new connection for the closed lane; the READ reuses it.
+    EXPECT_EQ(lane.runtime.client.connectionsCreatedForTest(), 2u);
+}
+
+TEST(HighPerformanceTcpSocketTest, ReadReconnectsWhenPeerClosedIdleConnection) {
+    if (!std::ifstream("/proc/net/tcp")) GTEST_SKIP() << "no /proc/net/tcp";
+    IdleLaneClosedByPeer lane;
+    ASSERT_NO_FATAL_FAILURE(lane.warmThenClose(/*keep_listening=*/true));
+
+    // On the dead stream this READ would hit end of stream and fail.
+    std::array<uint8_t, 1024> destination{};
+    Completion read;
+    ASSERT_TRUE(lane.submit(destination.data(), 2,
+                            HighPerformanceTcpOpcode::kRead, read)
+                    .ok());
+    ASSERT_TRUE(read.wait());
+    EXPECT_EQ(read.status, COMPLETED);
+    EXPECT_FALSE(read.protocol_status.has_value());
+    EXPECT_TRUE(SocketOrderedEqual(destination, lane.source));
+    EXPECT_EQ(lane.runtime.client.connectionsCreatedForTest(), 2u);
+}
+
+TEST(HighPerformanceTcpSocketTest, WriteToExitedPeerFailsAsStaleRegistration) {
+    if (!std::ifstream("/proc/net/tcp")) GTEST_SKIP() << "no /proc/net/tcp";
+    IdleLaneClosedByPeer lane;
+    ASSERT_NO_FATAL_FAILURE(lane.warmThenClose(/*keep_listening=*/false));
+
+    // Nothing listens any more, so the reconnect is refused before a byte of
+    // the WRITE is sent. That is a stale registration, which lets the engine
+    // refresh the peer's metadata, not a WRITE with an unknown outcome.
+    Completion write;
+    ASSERT_TRUE(lane.submit(lane.source.data(), 2,
+                            HighPerformanceTcpOpcode::kWrite, write)
+                    .ok());
+    ASSERT_TRUE(write.wait());
+    EXPECT_EQ(write.status, FAILED);
+    EXPECT_EQ(write.protocol_status,
+              HighPerformanceTcpStatus::kStaleRegistration);
+    EXPECT_EQ(lane.runtime.client.connectionsCreatedForTest(), 1u);
+}
+#endif
 
 TEST(HighPerformanceTcpSocketTest, IdleClientsReleaseCapacityAndReconnect) {
     std::array<uint8_t, 4> remote{};

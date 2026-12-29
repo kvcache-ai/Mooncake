@@ -2608,9 +2608,8 @@ class FileStorageTest : public ::testing::Test {
             object[scoped(key)].push_back(Slice{value.data(), value.size()});
             const std::vector<std::string> notify_keys{key};
             auto bucket_id = backend->BatchOffload(
-                object,
-                [&](const std::vector<std::string>&,
-                    std::vector<StorageObjectMetadata>& metadatas) {
+                object, [&](const std::vector<std::string>&,
+                            std::vector<StorageObjectMetadata>& metadatas) {
                     for (auto& metadata : metadatas) {
                         metadata.transport_endpoint = endpoint;
                     }

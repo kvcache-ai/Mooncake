@@ -8797,6 +8797,50 @@ int64_t DirectoryBytes(const std::string& dir) {
     return bytes;
 }
 
+void CheckFallbackAfterPartialEviction(const std::string& root,
+                                       int bucket_count, ErrorCode refusal) {
+    FileStorageConfig config;
+    config.storage_filepath = root + "/disk0";
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    // Leave room for metadata, but a 12 KiB write still needs two victims.
+    opts.max_total_size = bucket_count * kEvictReadValueSize + 4 * 1024;
+    {
+        BucketStorageBackend first(config, opts);
+        ASSERT_TRUE(first.Init());
+        for (int i = 0; i < bucket_count; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(first, i, nullptr));
+        }
+    }
+
+    config.storage_filepath += "," + root + "/disk1";
+    BucketStorageBackend backend(config, opts);
+    ASSERT_TRUE(backend.Init());
+    int rounds = 0;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(
+            ends.size(), tl::make_unexpected(refusal));
+        if (++rounds == 1) {
+            EXPECT_EQ(keys, (std::vector<std::string>{EvictReadKey(0),
+                                                      EvictReadKey(1)}));
+            results.at(0) = tl::expected<void, ErrorCode>{};
+        }
+        return results;
+    });
+
+    // Try disk0 once more after evicting 0, then use the empty disk1.
+    auto written = OffloadEvictReadKeys(
+        backend, {bucket_count, bucket_count + 1}, nullptr);
+    EXPECT_EQ(rounds, 2);
+    ASSERT_TRUE(written) << written.error();
+    EXPECT_TRUE(
+        fs::exists(root + "/disk1/" + std::to_string(*written) + ".bucket"));
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count + 1));
+}
+
 }  // namespace
 
 TEST_F(StorageBackendTest, MultiDiskSplitAsciiList) {
@@ -9210,6 +9254,138 @@ TEST_F(StorageBackendTest, MultiDiskRoundRobinDoesNotStarveDisksUnderEviction) {
         EXPECT_LE(global_newest - newest[d], static_cast<int64_t>(kDisks))
             << "disk" << d << " stopped receiving recent writes (starvation)";
     }
+}
+
+TEST_F(StorageBackendTest, MultiDiskWriteReusesSpaceAfterPartialEviction) {
+    for (const int disks : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "disks=" << disks);
+        const auto root = data_path + "/case" + std::to_string(disks);
+        FileStorageConfig config;
+        config.storage_filepath = root + "/disk0";
+        if (disks == 2) config.storage_filepath += "," + root + "/disk1";
+        auto opts = EvictReadBucketConfig();
+        opts.bucket_size_limit = 16 * 1024;
+        BucketStorageBackend backend(config, opts);
+        ASSERT_TRUE(backend.Init());
+
+        // Each 20 KiB quota fits three 6 KiB buckets. Round robin puts
+        // 0,1,2 on disk0 and (when present) 3,4,5 on disk1.
+        for (int i = 0; i < 3; ++i) {
+            for (int d = 0; d < disks; ++d) {
+                ASSERT_TRUE(OffloadEvictReadKey(backend, i + 3 * d, nullptr));
+            }
+        }
+        ASSERT_EQ(CountMetaFiles(root + "/disk0"), 3);
+        if (disks == 2) {
+            ASSERT_EQ(CountMetaFiles(root + "/disk1"), 3);
+        }
+
+        std::vector<std::vector<std::string>> rounds;
+        backend.SetBucketEvictionHandler(
+            [&](const auto& keys, const auto& ends) {
+                rounds.push_back(keys);
+                std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+                // Only the single-key bucket holding 0 has a lease.
+                for (size_t i = 0; i < ends.size(); ++i) {
+                    if (keys.at(ends[i] - 1) == EvictReadKey(0)) {
+                        results[i] =
+                            tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                    }
+                }
+                return results;
+            });
+
+        // The incoming 12 KiB bucket needs two victims. After 1 is removed,
+        // evicting just 2 on disk0 suffices even when disk1 is available.
+        auto written = OffloadEvictReadKeys(backend, {6, 7}, nullptr);
+        ASSERT_TRUE(written);
+        EXPECT_EQ(rounds,
+                  (std::vector<std::vector<std::string>>{
+                      {EvictReadKey(0), EvictReadKey(1)}, {EvictReadKey(2)}}));
+        std::vector<int> evicted;
+        for (int i = 0; i < 3 * disks; ++i) {
+            auto exists = backend.IsExist(EvictReadKey(i));
+            ASSERT_TRUE(exists.has_value());
+            if (!*exists) {
+                evicted.push_back(i);
+            } else {
+                EXPECT_TRUE(ReadsBack(backend, i)) << i;
+            }
+        }
+        EXPECT_EQ(evicted, (std::vector<int>{1, 2}));
+        EXPECT_TRUE(ReadsBack(backend, 6));
+        EXPECT_TRUE(ReadsBack(backend, 7));
+        const auto file = "/" + std::to_string(*written) + ".bucket";
+        EXPECT_TRUE(fs::exists(root + "/disk0" + file))
+            << "New bucket on disk1: " << fs::exists(root + "/disk1" + file);
+        EXPECT_EQ(CountMetaFiles(root), 3 * disks - 2 + 1);
+
+        if (disks == 2) {
+            // The retry must not consume disk1's turn.
+            auto next = OffloadOneKey(backend, "next", 512);
+            ASSERT_TRUE(next);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*next) +
+                                   ".bucket"));
+
+            // Back on disk0, even evicting {6,7} cannot fit 15 KiB next
+            // to the leased bucket. The write must fall back to disk1.
+            auto large = OffloadOneKey(backend, "large", 15 * 1024);
+            ASSERT_TRUE(large);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*large) +
+                                   ".bucket"));
+            EXPECT_TRUE(ReadsBack(backend, 0));
+        }
+    }
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterThrottledRetry) {
+    // Staying on disk0 would exhaust both fully throttled passes.
+    CheckFallbackAfterPartialEviction(data_path, 3,
+                                      ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterLeasedRetry) {
+    // Enough leased candidates to exhaust all 64 passes on disk0.
+    CheckFallbackAfterPartialEviction(data_path, 66,
+                                      ErrorCode::OBJECT_HAS_LEASE);
+}
+
+// A disk fenced between two eviction rounds of one write must not be retried.
+TEST_F(StorageBackendTest, MultiDiskFallsBackWhenRetryDiskIsFenced) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/disk0";
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    {
+        BucketStorageBackend first(config, opts);
+        ASSERT_TRUE(first.Init());
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(first, i, nullptr));
+        }
+    }
+
+    config.storage_filepath += "," + data_path + "/disk1";
+    BucketStorageBackend backend(config, opts);
+    ASSERT_TRUE(backend.Init());
+    int rounds = 0;
+    backend.SetBucketEvictionHandler([&](const auto&, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (++rounds == 1) {
+            // Two victims are needed; refusing one forces another round.
+            EXPECT_EQ(ends.size(), 2u);
+            results.back() = tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+            EXPECT_TRUE(backend.FenceDisk(0));
+        }
+        return results;
+    });
+
+    auto written = OffloadEvictReadKeys(backend, {3, 4}, nullptr);
+    EXPECT_EQ(rounds, 1);
+    ASSERT_TRUE(written) << written.error();
+    EXPECT_TRUE(fs::exists(data_path + "/disk1/" + std::to_string(*written) +
+                           ".bucket"));
+    EXPECT_TRUE(ReadsBack(backend, 3));
+    EXPECT_TRUE(ReadsBack(backend, 4));
 }
 
 // Each disk enforces its own quota. A backend that evicted against a single
@@ -9816,6 +9992,82 @@ TEST_F(StorageBackendTest, AlignedDirectWriteFallsBackToPageCache) {
     ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
     ExpectAlignedLayout(storage_backend, objects, data_path);
     ExpectLoadsBack(storage_backend, objects);
+}
+
+// O_DIRECT fails with EFAULT on buffers the kernel cannot pin (Ascend
+// aclrtMallocHost segments). The bucket is copied and written again, and the
+// next bucket copies every value instead of writing from the caller's
+// buffers.
+TEST_F(StorageBackendTest, AlignedDirectWriteCopiesValuesAfterEfault) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectAlignedLayout(storage_backend, objects, data_path);
+    ExpectLoadsBack(storage_backend, objects);
+
+    std::vector<AlignedTestObject> second;
+    second.push_back(MakeAlignedTestObject("ad_after_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    // The key block and the whole aligned value.
+    EXPECT_EQ(storage_backend.GetLastAlignedCopyBytesForTest(), 4096u + 65536u);
+    ExpectLoadsBack(storage_backend, second);
+}
+
+// A bucket whose copy also fails is reported, not retried again.
+TEST_F(StorageBackendTest, AlignedDirectWriteRetriesEfaultOnce) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(2);
+
+    auto offload_result = storage_backend.BatchOffload(
+        BatchOf(MixedAlignedTestObjects()), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+}
+
+// A bucket built after the first EFAULT already holds copies of its values,
+// so an EFAULT on it is returned without another copy and retry.
+TEST_F(StorageBackendTest, AlignedDirectWriteDoesNotRetryCopiedBucket) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+    std::vector<AlignedTestObject> second;
+    second.push_back(
+        MakeAlignedTestObject("ad_copied_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+
+    std::vector<AlignedTestObject> third;
+    third.push_back(MakeAlignedTestObject("ad_after_copied", {{0, 65536}}, 9));
+    offload_result = storage_backend.BatchOffload(BatchOf(third), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectLoadsBack(storage_backend, third);
 }
 
 // A backend with the option off reads aligned direct buckets after a

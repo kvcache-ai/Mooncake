@@ -46,7 +46,8 @@ DEFINE_string(
     op_type, "read",
     "Operation type to benchmark: read|write|mix|write_seed|read_verify");
 DEFINE_bool(check_consistency, false,
-            "Validate data with alternating WRITE/READ transfers; reports "
+            "Check one --write_layout without timing, or validate data "
+            "with alternating WRITE/READ transfers; the latter reports "
             "op_type=mix regardless of --op_type=read|write|mix.");
 DEFINE_uint64(total_buffer_size, 1UL << 30,
               "Total buffer size for testing (in bytes).");
@@ -89,6 +90,9 @@ DEFINE_string(addr_layout, "",
               "uniform:<N>, skewed:<N>, random:<N>[:<seed>], or "
               "comma-separated run lengths summing to batch_size. Adjacent "
               "runs are separated by one empty block.");
+DEFINE_string(write_layout, "",
+              "Initiator CSV file: source_offset,target_offset,length in "
+              "bytes per line, one fixed WRITE batch instead of a sweep.");
 DEFINE_string(
     qos_classes, "",
     "QoS classes as name:threads:slo_us:weight[:isolated_gbps],...; "
@@ -201,6 +205,7 @@ size_t XferBenchConfig::target_range_size = 0;
 std::string XferBenchConfig::target_access;
 size_t XferBenchConfig::target_window_size = 0;
 std::string XferBenchConfig::addr_layout;
+std::string XferBenchConfig::write_layout;
 std::string XferBenchConfig::qos_classes;
 std::string XferBenchConfig::qos_classes_json;
 std::string XferBenchConfig::workload_classes_json;
@@ -298,6 +303,7 @@ void XferBenchConfig::loadFromFlags() {
     target_access = FLAGS_target_access;
     target_window_size = FLAGS_target_window_size;
     addr_layout = FLAGS_addr_layout;
+    write_layout = FLAGS_write_layout;
     qos_classes = FLAGS_qos_classes;
     qos_classes_json = FLAGS_qos_classes_json;
     workload_classes_json = FLAGS_workload_classes_json;
@@ -476,12 +482,15 @@ void printStatsHeader() {
 }
 
 void printStats(size_t block_size, size_t batch_size,
-                const XferBenchStats& stats, int num_threads) {
+                const XferBenchStats& stats, int num_threads,
+                uint64_t layout_payload) {
     size_t total_data_transferred = 0;
     double avg_latency = 0, throughput_gb = 0;
     auto num_ops = stats.transfer_duration.count();
     double total_duration = stats.total_duration.avg();
-    total_data_transferred = ((block_size * batch_size) * num_ops);
+    total_data_transferred =
+        layout_payload ? checkedMul(layout_payload, num_ops, "layout bytes")
+                       : block_size * batch_size * num_ops;
     // An empty run (e.g. --duration=0) keeps its row, with zero rates.
     if (num_ops != 0) avg_latency = (total_duration * num_threads / num_ops);
     if (total_duration > 0)
@@ -493,7 +502,7 @@ void printStats(size_t block_size, size_t batch_size,
     // Tabulate print with fixed width for each string
     // clang-format off
     std::cout << std::left << std::fixed << std::setprecision(6)
-              << std::setw(14) << block_size
+              << std::setw(14) << (layout_payload ? "explicit" : std::to_string(block_size))
               << std::setw(8)  << batch_size
               << std::setw(14) << throughput_gb
               << std::setw(18) << avg_instant_gbps

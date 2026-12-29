@@ -4,10 +4,15 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-*'
+      - 'v*-rc*'
+      - 'v*-alpha*'
+      - 'v*-beta*'
+      - 'v*-pre*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to backfill (e.g. v0.3.12)'
+        description: 'Release or pre-release tag to (re)build (e.g. v0.3.14 or v0.3.15-rc1)'
         required: true
         type: string
 
@@ -17,7 +22,6 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
     runs-on: ubuntu-22.04
     container: registry.mthreads.com/mcconline/inference/pytorch:2.9.1.post1-py3.10-musa5.2.0-mp31-devel-ubuntu22.04-amd64
 
@@ -25,6 +29,7 @@ jobs:
       contents: write
 
     strategy:
+      fail-fast: false
       max-parallel: 2
       matrix:
         python-version: ['3.10', '3.12']
@@ -50,8 +55,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${RELEASE_TAG}" != v* || "${RELEASE_TAG}" == *-* ]]; then
-            echo "::error::Backfill tag must be a stable release tag starting with v"
+          if [[ "${RELEASE_TAG}" != v* || ( "${RELEASE_TAG}" == *-* && ! "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ) ]]; then
+            echo "::error::Tag must be a stable release tag (vX.Y.Z) or pre-release tag (vX.Y.Z-rcN/alphaN/betaN/preN)"
             exit 1
           fi
           git check-ref-format "refs/tags/${RELEASE_TAG}"
@@ -82,6 +87,19 @@ jobs:
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Patch wheel version for pre-release
+        if: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          "${PYTHON_BIN}" -c "import packaging" 2>/dev/null || "${PYTHON_BIN}" -m pip install --quiet packaging
+          VERSION="$("${PYTHON_BIN}" scripts/ci/testpypi_wheel_gate.py normalize-version --tag "${RELEASE_TAG}")"
+          sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+          grep -Fxq "version = \"${VERSION}\"" mooncake-wheel/pyproject.toml
+          echo "Patched mooncake-wheel/pyproject.toml version to: ${VERSION}"
 
       - name: Install dependencies
         shell: bash
@@ -175,7 +193,7 @@ jobs:
           path: mooncake-wheel/dist-musa-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
 
   publish-release:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     needs: build
     runs-on: ubuntu-22.04
     environment: pypi
@@ -216,3 +234,25 @@ jobs:
           packages-dir: mooncake-wheel/dist-release/
           # A backfill can add a wheel to a release that already has others.
           skip-existing: ${{ github.event_name == 'workflow_dispatch' }}
+
+  publish-prerelease:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          needs.build.result != 'skipped' &&
+          startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'v') &&
+          (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-pre')) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-prerelease-hardware.yaml
+    with:
+      tag-name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      label: MUSA
+      artifact-pattern: mooncake-wheel-musa-*
+      expected-count: 2
+      build-result: ${{ needs.build.result }}
+      publish-testpypi: false
+    secrets: inherit

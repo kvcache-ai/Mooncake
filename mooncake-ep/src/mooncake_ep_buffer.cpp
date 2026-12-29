@@ -740,6 +740,7 @@ MooncakeEpBuffer::dispatch(
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
     EP_HOST_ASSERT(num_tokens <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
 
     auto num_scales = hidden / 128;
     int num_local_experts = num_experts / num_ranks;
@@ -889,6 +890,7 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
     EP_HOST_ASSERT(num_combined_tokens <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
     auto* topk_weights = reinterpret_cast<float*>(topk_weights_ptr);
