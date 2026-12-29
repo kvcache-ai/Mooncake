@@ -651,6 +651,11 @@ TEST(ShmTransportTest, BatchRevalidatesReplacementAtSameAddress) {
         auto batch = transport.allocateBatchID(2);
         ASSERT_NE(batch, static_cast<Transport::BatchID>(ERR_MEMORY));
         ASSERT_TRUE(transport.submitTransfer(batch, {req, next}).ok());
+        for (size_t i = 0; i < 2; ++i) {
+            Transport::TransferStatus status;
+            ASSERT_TRUE(transport.getTransferStatus(batch, i, status).ok());
+            ASSERT_EQ(status.s, Transport::TransferStatusEnum::COMPLETED);
+        }
         ASSERT_TRUE(transport.freeBatchID(batch).ok());
         value = 'b';
     }
