@@ -89,9 +89,10 @@ tarball path.
 
 ## Build dependencies
 
-The default feature set has no KVCS dependency. `kvcs-capi` links the public shared C API and uses
-the installed SDK's generated `rust/src/ffi.rs`; Mooncake does not build the vendor C++ sources,
-run bindgen, or add the vendor Rust wrapper to the Cargo graph. SDK 0.6.0 omits
+The default client build has no KVCS dependency. Enabling `kvcs-capi` selects
+`mooncake-store-kvcs-sys`, which validates the installed SDK, links its shared
+library and loads the generated `rust/src/ffi.rs` bindings. The client imports
+the low-level symbols from this crate. SDK 0.6.0 omits
 `kvcs_ll_client_destroy` from that generated Rust file, so Mooncake declares that one function
 from the installed public C header until the SDK binding includes it.
 
@@ -451,7 +452,8 @@ MOONCAKE_SKIP_NATIVE_BUILD=1 \
   client::cold_tier::nof::kvcs::executor::low_level::tests::live_low_level_round_trip_smoke \
   --offline -- --exact --ignored --test-threads=1
 
-MOONCAKE_KVCS_MAX_VALUE_SIZE=8 MOONCAKE_SKIP_NATIVE_BUILD=1 \
+# Exercise the exact size limit for the 15-byte smoke-test payload.
+MOONCAKE_KVCS_MAX_VALUE_SIZE=15 MOONCAKE_SKIP_NATIVE_BUILD=1 \
   cargo test -p mooncake-store-client --features kvcs-capi --lib \
   client::cold_tier::nof::kvcs::executor::low_level::tests::live_low_level_round_trip_smoke \
   --offline -- --exact --ignored --test-threads=1

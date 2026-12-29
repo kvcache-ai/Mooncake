@@ -70,6 +70,15 @@ constexpr uint8_t kRedisDefaultDbIndex = 0;
 // the counter), so only a permanently failing poll or queue retire gets here.
 constexpr size_t kMaxReclaimAttempts = 4096;
 constexpr int kMaxHpTcpMetadataRefreshRetries = 1;
+
+std::chrono::steady_clock::time_point metricsNow() noexcept {
+#if TENT_METRICS_ENABLED
+    if (TentMetrics::isEnabled()) {
+        return std::chrono::steady_clock::now();
+    }
+#endif
+    return {};
+}
 }  // namespace
 
 struct Batch {
@@ -588,8 +597,9 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
          ++transport_index) {
         auto& transport = transport_list_[transport_index];
         if (transport) {
-            auto status = transport->install(local_segment_name_, metadata_,
-                                             topology_, conf_);
+            auto status = transport->installWithConfig(local_segment_name_,
+                                                       metadata_, topology_,
+                                                       conf_, bundle, resolver);
             if (!status.ok()) {
                 const bool required =
                     (mnnvl_config_.require_fabric &&
@@ -631,10 +641,7 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
 
     for (int i = 1; i < kSupportedTransportTypes; ++i) {
         const auto type = static_cast<TransportType>(i);
-        const auto& key = keys.transportEnable(type);
-        const bool installed = transport_list_[i] != nullptr;
-        if (installed || resolver.configured(key))
-            resolver.record(key, installed, "transport_not_installed");
+        resolver.record(type, transport_list_[i] != nullptr);
     }
     resolver.record(keys.force_tcp, transport_selector_->isForceTcp());
     resolver.record(keys.force_fabric, transport_selector_->isForceFabric());
@@ -2574,6 +2581,24 @@ struct DirectRouteCache {
         return false;
     }
 
+    // Whether tryGet() would find for `req` what it just found for `last`.
+    // Sharing the registered source buffer implies the same memory type.
+    bool sharesEntry(const Request& last,
+                     const RequestBoundaryInfo& last_boundary,
+                     const Request& req,
+                     const RequestBoundaryInfo& boundary) const {
+        return req.target_id == last.target_id &&
+               boundary.source_key.has_value() &&
+               boundary.source_key == last_boundary.source_key &&
+               boundary.target_key == last_boundary.target_key &&
+               req.opcode == last.opcode &&
+               req.transport_hint == last.transport_hint &&
+               req.priority == last.priority &&
+               req.intent_type == last.intent_type &&
+               (!key_by_length_ || req.length == last.length) &&
+               req.policy_name == last.policy_name;
+    }
+
     void store(const Request& req, const RequestBoundaryInfo& boundary,
                MemoryType mtype, const SelectionResult& resolved_route,
                bool is_staging,
@@ -3197,7 +3222,7 @@ void TransferEngineImpl::startPreparedSubmit(
         prepared.runtime_policy.max_failover_attempts = 0;
         prepared.runtime_policy.enable_auto_failover_on_poll = false;
     }
-    prepared.submit_time = std::chrono::steady_clock::now();
+    prepared.submit_time = metricsNow();
 }
 
 // Keep the boundary keys and their cache together for the whole submit.
@@ -3594,7 +3619,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 task.staging = false;
                 task.type = UNSPEC;
             } else {
-                task.post_time = std::chrono::steady_clock::now();
+                task.post_time = metricsNow();
             }
             continue;
         }
@@ -3710,7 +3735,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 submit_requests = &requests;
             }
 
-            auto attempt_start = std::chrono::steady_clock::now();
+            auto attempt_start = metricsNow();
             for (const auto task_id : group) {
                 startTransportAttempt(batch->task_list[task_id],
                                       static_cast<TransportType>(type),
@@ -3719,7 +3744,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
             auto status =
                 transport->submitTransferTasks(sub_batch, *submit_requests);
             if (!status.ok()) {
-                auto attempt_end = std::chrono::steady_clock::now();
+                auto attempt_end = metricsNow();
                 // failure_stage must be marked in this first segment, before
                 // any recovery/failover attempt on the failure: a task that
                 // recovers and later fails at poll must still attribute its
@@ -3761,6 +3786,136 @@ Status TransferEngineImpl::commitPreparedSubmit(
     }
 
     return Status::OK();
+}
+
+// commitPreparedSubmit() for a list in which nothing merges, without the
+// owners and task plans in between: such a list needs none of the ownership
+// they record. Nearly all neighbours take the same route, so a request is
+// only compared with the one before it, and the transport reads the requests
+// from the caller's list.
+//
+// The general path keeps everything unusual: unreachable, staged and
+// unroutable requests, routes that must not be cached, a failed sub-batch
+// allocation, and lists that switch policy so often that few requests would
+// go into one transport call. All of that is known before anything is
+// published.
+bool TransferEngineImpl::submitUnmergedSegment(
+    Batch* batch, const std::vector<Request>& request_list, size_t begin,
+    size_t end, size_t first_boundary,
+    const std::unordered_set<SegmentID>& unreachable, QueueOwnerKind owner_kind,
+    PreparedSubmit& segment, SubmitRoutes& routes) {
+    if (!unreachable.empty() || begin >= end ||
+        routes.boundaries.size() < first_boundary + (end - begin))
+        return false;
+
+    // Neighbours that share the policy of a transport call.
+    struct Group {
+        size_t begin;
+        TransportType type;
+        uint64_t device_mask;
+        std::string qp_pool;
+    };
+    constexpr size_t kMaxGroups = 8;
+    std::vector<Group> groups;
+    const RequestBoundaryInfo* boundaries =
+        routes.boundaries.data() + first_boundary;
+    // The previous request, if the route cache holds its route.
+    const Request* last = nullptr;
+    for (size_t i = begin; i < end; ++i) {
+        const Request& request = request_list[i];
+        const RequestBoundaryInfo& boundary = boundaries[i - begin];
+        if (last && routes.cache.sharesEntry(*last, boundaries[i - begin - 1],
+                                             request, boundary)) {
+            last = &request;
+            continue;
+        }
+        if (routes.disabled) return false;
+        SelectionResult route;
+        MemoryType local_mtype = MTYPE_UNKNOWN;
+        if (routes.cache.tryGet(request, boundary, local_mtype, route)) {
+            last = &request;
+        } else {
+            last = nullptr;
+            segment.owners.clear();
+            if (!addPreparedOwner(segment, request, unreachable, routes,
+                                  first_boundary + (i - begin))
+                     .ok())
+                return false;
+            const auto& owner = segment.owners.back();
+            if (owner.staging || !owner.staging_params.empty()) return false;
+            route = owner.route;
+        }
+        if (route.transport == UNSPEC) return false;
+        const std::string qp_pool = route.qp_pool.value_or("");
+        if (!groups.empty() && groups.back().type == route.transport &&
+            groups.back().device_mask == route.device_mask &&
+            groups.back().qp_pool == qp_pool)
+            continue;
+        if (groups.size() == kMaxGroups) return false;
+        groups.push_back({i, route.transport, route.device_mask, qp_pool});
+    }
+    for (const auto& group : groups) {
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (sub_batch) continue;
+        if (!transport_list_[group.type]
+                 ->allocateSubBatch(sub_batch, batch->max_size)
+                 .ok())
+            return false;
+        attachProgressNotifier(batch, sub_batch);
+    }
+
+    size_t task_id = batch->task_list.size();
+    batch->task_list.resize(task_id + (end - begin));
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        const size_t group_end =
+            g + 1 < groups.size() ? groups[g + 1].begin : end;
+        const size_t first_task_id = task_id;
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (group.type == RDMA || group.type == UB) {
+            sub_batch->device_mask = group.device_mask;
+            if (group.type == RDMA) sub_batch->qp_pool = group.qp_pool;
+        }
+        // Resolved only now, as a failed group appends nothing.
+        int sub_task_id = static_cast<int>(sub_batch->size());
+        const auto attempt_start = std::chrono::steady_clock::now();
+        for (size_t i = group.begin; i < group_end; ++i, ++task_id) {
+            auto& task = batch->task_list[task_id];
+            task.type = group.type;
+            task.sub_task_id = sub_task_id++;
+            task.physical_owner_task_id = task_id;
+            task.runtime_policy = segment.runtime_policy;
+            task.device_mask = group.device_mask;
+            if (!group.qp_pool.empty()) task.qp_pool = group.qp_pool;
+            task.request = request_list[i];
+            task.public_length = request_list[i].length;
+            // No queue wait on direct dispatch.
+            task.start_time = segment.submit_time;
+            task.dispatch_time = segment.submit_time;
+            if (owner_kind == QueueOwnerKind::User)
+                startLogicalRequestObservability(task);
+            startTransportAttempt(task, group.type, attempt_start);
+        }
+
+        if (transport_list_[group.type]
+                ->submitTransferRange(
+                    sub_batch,
+                    std::span(request_list)
+                        .subspan(group.begin, group_end - group.begin))
+                .ok())
+            continue;
+        // As in commitPreparedSubmit(): attribute the failure to the submit
+        // before any recovery, then fail over task by task.
+        const auto attempt_end = std::chrono::steady_clock::now();
+        for (size_t id = first_task_id; id < task_id; ++id) {
+            auto& task = batch->task_list[id];
+            if (task.failure_stage < 0) task.failure_stage = 0;
+            finishTransportAttempt(task, FAILED, attempt_end);
+        }
+        for (size_t id = first_task_id; id < task_id; ++id)
+            attemptSubmitStageFailover(batch, id);
+    }
+    return true;
 }
 
 // A submit prepares its whole request list and books every task before its
@@ -3823,6 +3978,9 @@ Status TransferEngineImpl::submitInSegments(
         const size_t count = request_list.size();
         for (size_t begin = 0; begin < count; begin += submit_segment_size_) {
             const size_t end = std::min(count, begin + submit_segment_size_);
+            if (submitUnmergedSegment(batch, request_list, begin, end, begin,
+                                      unreachable, owner_kind, segment, routes))
+                continue;
             segment.owners.clear();
             segment.tasks.clear();
             for (size_t i = begin; i < end; ++i) {
@@ -3911,8 +4069,34 @@ Status TransferEngineImpl::submitMergeOrderedInSegments(
     size_t run = 0;
     constexpr size_t kNone = std::numeric_limits<size_t>::max();
     std::vector<size_t> owner_index;
+    // Whether `b` starts where `a` ends, without which they cannot merge.
+    auto touches = [](const Request& a, const Request& b) {
+        return a.target_offset + a.length == b.target_offset &&
+               requestSourceAddr(a) + a.length == requestSourceAddr(b);
+    };
     size_t begin = 0;
     while (begin < count) {
+        // Requests that touch neither each other nor the one after them are
+        // a segment of their own as they are.
+        size_t apart = begin + 1;
+        while (apart < count && apart - begin < limit &&
+               !touches(request_list[apart - 1], request_list[apart]))
+            ++apart;
+        if (unreachable.empty() &&
+            (apart == count ||
+             (apart - begin == limit &&
+              !touches(request_list[apart - 1], request_list[apart])))) {
+            routes.boundaries = resolveRequestBoundaries(
+                metadata_.get(), request_list.data() + begin, apart - begin,
+                hp_tcp_transport_config_, unreachable);
+            if (submitUnmergedSegment(batch, request_list, begin, apart, 0,
+                                      unreachable, owner_kind, segment,
+                                      routes)) {
+                begin = apart;
+                continue;
+            }
+        }
+
         merged.request_list.clear();
         merged.task_lookup.clear();
         routes.boundaries.clear();
@@ -4236,7 +4420,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     const auto queued = queued_it->second;
     auto* batch = queued.batch;
     auto& task = batch->task_list[queued.owner_task_id];
-    task.dispatch_time = std::chrono::steady_clock::now();
+    task.dispatch_time = metricsNow();
     if (queued.unreachable) return finishQueuedOwner(owner_id, FAILED);
     auto route = resolveRoute(task.request, task.staged_route.get(), 0);
     task.type = route.transport;
@@ -4263,7 +4447,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
                 staging_proxy_->submit(&task, (BatchID)batch, staging_params,
                                        hopRoute(route, task.request));
             if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
-            task.post_time = std::chrono::steady_clock::now();
+            task.post_time = metricsNow();
             return markQueuedOwnerSubmitted(owner_id);
         }
     }
@@ -4287,11 +4471,11 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
         if (task.type == RDMA) sub_batch->qp_pool = task.qp_pool;
     }
     task.sub_task_id = sub_batch->size();
-    startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, task.type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         // Submit-stage failover: walk the remaining candidate transports
         // before giving up (the queued path dispatches one owner task at a
         // time, so there are no derived aliases to mirror here).
@@ -4798,11 +4982,11 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     }
     task.sub_task_id = sub_batch->size();
     task.type = type;
-    startTransportAttempt(task, type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
     }
     return status;
 }
@@ -4873,7 +5057,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     if (task.type == TCP && task_status.s == FAILED &&
         result.IsRpcServiceError()) {
         // Standard TCP reports an uncertain WRITE through this error result.
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
         return Status::OK();
     }
@@ -4882,7 +5066,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     }
 
     if (result.IsNeedsRefreshCache()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         if (task.metadata_refresh_retry_count >=
             kMaxHpTcpMetadataRefreshRetries) {
             task.suppress_failover.store(true, std::memory_order_release);
@@ -4898,13 +5082,12 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
             return Status::OK();
         }
 
-        const auto retry_start = std::chrono::steady_clock::now();
+        const auto retry_start = metricsNow();
         startTransportAttempt(task, HP_TCP, retry_start);
         Status retried = transport->retryTransferTask(
             sub_batch, task.sub_task_id, task.request);
         if (!retried.ok()) {
-            finishTransportAttempt(task, FAILED,
-                                   std::chrono::steady_clock::now());
+            finishTransportAttempt(task, FAILED, metricsNow());
             task.suppress_failover.store(true, std::memory_order_release);
             LOG(WARNING) << "HP TCP metadata refresh retry failed: "
                          << retried.ToString();
@@ -4921,7 +5104,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     // this logical request. ShuttingDown maps to TooManyRequests and remains
     // transient, so the existing failover policy may act on it.
     if (!result.IsTooManyRequests()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
     }
     return Status::OK();
@@ -4948,7 +5131,7 @@ void TransferEngineImpl::updateTaskStatusAfterPoll(Batch* batch, size_t task_id,
     // The current physical transport attempt has failed even if the logical
     // request will recover through failover. Close it before task.type is
     // overwritten by resubmitTransferTask().
-    finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+    finishTransportAttempt(task, FAILED, metricsNow());
     // A synchronous rejection dispatches no work, so keep trying candidates
     // within the original budget. An accepted attempt is polled on the next
     // progress step, rather than spinning here until it completes.
@@ -5601,14 +5784,17 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
     TransferStatusEnum new_status) {
 #if TENT_METRICS_ENABLED
     if (prev_status == PENDING && new_status != PENDING && !task.derived) {
+        if (task.start_time.time_since_epoch().count() == 0 &&
+            !task.logical_observability_active &&
+            !task.attempt_observability_active) {
+            task.attempt_active = false;
+            task.start_time = std::chrono::steady_clock::time_point{};
+            return;
+        }
         // Queue settlement can observe a task that a submit-stage exhaustion
         // path already recorded. The first terminal observation consumes the
         // pairing tokens and clears start_time; treat that existing lifecycle
         // state as the idempotency guard for all metric families.
-        if (task.start_time.time_since_epoch().count() == 0 &&
-            !task.logical_observability_active && !task.attempt_active) {
-            return;
-        }
         auto end_time = std::chrono::steady_clock::now();
         // Close the physical attempt only after the task has transitioned to
         // its terminal state. Consume each pairing token before observing so
@@ -5736,7 +5922,10 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
 
 void TransferEngineImpl::startLogicalRequestObservability(TaskInfo& task) {
 #if TENT_METRICS_ENABLED
-    if (task.derived || task.logical_observability_active) return;
+    if (task.derived || task.logical_observability_active ||
+        !TentMetrics::isEnabled()) {
+        return;
+    }
     task.logical_observability_active =
         TentMetrics::instance().recordLogicalRequestStarted(
             task.request.opcode);
@@ -5758,9 +5947,13 @@ void TransferEngineImpl::startTransportAttempt(
     task.attempt_type = type;
     task.attempt_active = true;
 #if TENT_METRICS_ENABLED
-    task.attempt_observability_active =
-        TentMetrics::instance().recordTransportAttemptStarted(
-            type, task.request.opcode);
+    if (TentMetrics::isEnabled()) {
+        task.attempt_observability_active =
+            TentMetrics::instance().recordTransportAttemptStarted(
+                type, task.request.opcode);
+    } else {
+        task.attempt_observability_active = false;
+    }
 #else
     (void)type;
 #endif
@@ -5777,6 +5970,9 @@ void TransferEngineImpl::finishTransportAttempt(
     auto post_time = task.attempt_post_time;
     double latency_us = -1.0;
     if (post_time.time_since_epoch().count() > 0) {
+        if (end_time.time_since_epoch().count() == 0) {
+            end_time = std::chrono::steady_clock::now();
+        }
         latency_us =
             std::chrono::duration<double, std::micro>(end_time - post_time)
                 .count();

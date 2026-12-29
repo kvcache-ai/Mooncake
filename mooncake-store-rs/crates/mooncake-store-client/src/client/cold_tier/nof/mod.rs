@@ -8,7 +8,7 @@ use mooncake_store_core::{Result, StoreError};
 
 mod backend;
 mod backing;
-pub mod extent_store;
+pub(crate) mod extent_store;
 mod managed;
 pub(in crate::client) mod managed_backend;
 mod object;
@@ -19,9 +19,7 @@ mod runtime;
 #[cfg(feature = "kvcs-capi")]
 mod kvcs;
 
-pub(in crate::client) use super::owner::{
-    upsert_client_lease_preserving_nof_labels, NOF_TARGET_SET_LABEL,
-};
+pub(in crate::client) use super::owner::{NOF_MANAGED_LABELS, NOF_TARGET_SET_LABEL};
 pub use backend::NofBackend;
 pub use backing::NofBacking;
 #[cfg(test)]
@@ -42,8 +40,8 @@ pub use physical::{
 };
 pub use runtime::NofTargetConfig;
 pub(in crate::client) use runtime::{
-    adopt_managed_target_owner, managed_target_cold_backing, mirror_managed_route_index,
-    route_has_payload, route_without_managed_target, target_set_fingerprint, NofTargetManager,
+    adopt_managed_target_owner, managed_target_cold_backing, route_has_payload,
+    route_without_managed_target, target_set_fingerprint, NofTargetManager,
 };
 
 pub use crate::client::cold_tier::layout::{
@@ -56,7 +54,7 @@ pub use kvcs::{
     KvcsLowLevelClient, KvcsMode,
 };
 
-pub(crate) fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
+fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
     if expected == actual {
         Ok(())
     } else {

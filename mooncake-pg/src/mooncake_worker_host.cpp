@@ -2,7 +2,9 @@
 // Compiled by g++ for both CUDA and MUSA builds. Uses kernel launch wrappers
 // from mooncake_worker_kernels.cuh instead of <<<>>> syntax.
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -338,7 +340,8 @@ void MooncakeWorker::putTaskCuda(
     const std::function<void(void* dst, size_t pos, size_t realSize,
                              cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
-                             cudaStream_t)>& copyFromRecvBuffer) {
+                             cudaStream_t)>& copyFromRecvBuffer,
+    char* allGatherOutput) {
     size_t chunkSize = (kBufferSize / meta->maxGroupSize) & ~(size_t)255;
 
     auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
@@ -433,19 +436,50 @@ void MooncakeWorker::putTaskCuda(
             holds_peer_copies, meta.get(), meta->activeRanksDevice,
             meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
             taskId, enq_stream.get());
+        bool local_enqueued = false;
 #if defined(USE_CUDA)
         if (holds_peer_copies) {
             copies.allowed = &tasks_device_[taskId].peerCopyAllowed;
+            // preparePeerCopies visits active slots in rank order. With both
+            // targets present, the local target is unconditional. Only the
+            // remote target needs the worker's permission and version check.
+            bool direct = allGatherOutput && !is_capturing &&
+                          tensorSize > chunkSize &&
+                          opType == OpType::AllGather &&
+                          meta->maxGroupSize == 2 && copies.numTargets == 2;
+            if (direct) {
+                auto* local = allGatherOutput + meta->rank * tensorSize + pos;
+                // Preserve the widest access the staged piece allows, up to
+                // int4. realSize is nonzero; its low bit gives its alignment.
+                const size_t width = std::min<size_t>(16, realSize & -realSize);
+                direct =
+                    (reinterpret_cast<uintptr_t>(local) & (width - 1)) == 0;
+                if (direct) copies.dst[meta->rank] = local;
+            }
             const bool launched = launchPeerCopies(copies, enq_stream.get());
+            local_enqueued = direct && launched;
             launchPeerCopyStoredKernel(launched, meta->activeRanksDevice,
                                        meta->activeRanksMirrorDevice,
                                        meta->maxGroupSize, tasks_device_,
                                        taskId, enq_stream.get());
         }
 #endif
-        copyFromRecvBuffer(
-            (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
+        auto* recv = reinterpret_cast<char*>(
+            meta->segmentInfos[meta->rank].recv_buffer[bufferOffset]);
+        if (local_enqueued) {
+            // The staged tail uses the chunk size as its pitch, whereas the
+            // final output always uses the full per-rank size.
+            const int other = 1 - meta->rank;
+            if (meta->activeRanks[other]) {
+                PG_ASSERT_CUDA(cudaMemcpyAsync(
+                    allGatherOutput + other * tensorSize + pos,
+                    recv + other * realSize, realSize, cudaMemcpyDeviceToDevice,
+                    enq_stream.get()));
+            }
+        } else {
+            // A failed launch sends both pieces through Transfer Engine.
+            copyFromRecvBuffer(recv, pos, realSize, enq_stream.get());
+        }
         launchReadDoneKernel(meta->halfReadsDevice + bufferOffset,
                              enq_stream.get());
 
@@ -469,7 +503,16 @@ void MooncakeWorker::putTaskCuda(
         select_event(return_events_[cudaTaskSlot], capture_return_event,
                      enq_stream.deviceIndex(), "return");
     PG_ASSERT_OK(return_event.record(enq_stream));
-    PG_ASSERT_OK(issue_stream.waitEvent(return_event));
+    const auto caller_waits = issue_stream.waitEvent(return_event);
+#if defined(USE_XPU)
+    // On XPU, the work queued behind the last chunk's gate is submitted only
+    // when the gate returns, and can fail then. The return event would then
+    // not hold the caller's stream back, or never complete, and release builds
+    // do not check these results, so the device library checks the collective.
+    checkEnqueueEndEvent(enq_stream.get(), return_event.get(),
+                         caller_waits.has_value());
+#endif
+    PG_ASSERT_OK(caller_waits);
 }
 
 }  // namespace mooncake

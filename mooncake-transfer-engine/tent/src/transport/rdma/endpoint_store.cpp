@@ -28,6 +28,22 @@
 
 namespace mooncake {
 namespace tent {
+namespace {
+bool isRetired(const RdmaEndPoint& endpoint) {
+    const auto status = endpoint.status();
+    return status == RdmaEndPoint::EP_DESTROYING ||
+           status == RdmaEndPoint::EP_DESTROYED;
+}
+
+std::shared_ptr<RdmaEndPoint> findEndpoint(
+    const std::unordered_set<std::shared_ptr<RdmaEndPoint>>& endpoints,
+    const RdmaEndPoint* wanted) {
+    for (const auto& endpoint : endpoints)
+        if (endpoint.get() == wanted) return endpoint;
+    return nullptr;
+}
+}  // namespace
+
 std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::get(const std::string& key) {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
     auto iter = endpoint_map_.find(key);
@@ -37,91 +53,93 @@ std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::get(const std::string& key) {
 
 std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::getOrInsert(
     const std::string& key) {
-    auto endpoint = get(key);
-    // Endpoints have unidirectional lifecycle - if existing endpoint is
-    // in terminal state (destroying/destroyed), remove it and create new.
-    if (endpoint) {
-        auto status = endpoint->status();
-        if (status == RdmaEndPoint::EP_DESTROYING ||
-            status == RdmaEndPoint::EP_DESTROYED) {
-            remove(endpoint.get());
-            endpoint = nullptr;
-        } else {
-            return endpoint;
-        }
+    if (auto endpoint = get(key); endpoint && !isRetired(*endpoint))
+        return endpoint;
+
+    auto build_lock = build_locks_.lock(key);
+    // Another thread may have built it while this one waited. Endpoints have
+    // unidirectional lifecycle - if the existing one is in terminal state
+    // (destroying/destroyed), remove it and create new.
+    if (auto existing = get(key)) {
+        if (!isRetired(*existing)) return existing;
+        remove(existing.get());
     }
-    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
-    // Double-check after acquiring write lock
-    auto iter = endpoint_map_.find(key);
-    if (iter != endpoint_map_.end()) {
-        auto ep = iter->second;
-        auto status = ep->status();
-        if (status == RdmaEndPoint::EP_DESTROYING ||
-            status == RdmaEndPoint::EP_DESTROYED) {
-            waiting_list_.insert(ep);
-            endpoint_map_.erase(iter);
-            auto fifo_iter = fifo_map_[key];
-            fifo_list_.erase(fifo_iter);
-            fifo_map_.erase(key);
-            // Fall through to create new endpoint
-        } else {
-            return ep;
-        }
-    }
-    endpoint = std::make_shared<RdmaEndPoint>();
+    auto endpoint = std::make_shared<RdmaEndPoint>();
     int ret = endpoint->construct(&context_, &context_.params().endpoint, key);
     if (ret) {
         LOG(ERROR) << "Failed to construct endpoint for key " << key;
         return nullptr;
     }
-    while (this->size() >= max_size_) evictOne();
-    endpoint_map_[key] = endpoint;
-    fifo_list_.push_back(key);
-    auto it = fifo_list_.end();
-    fifo_map_[key] = --it;
+    std::vector<std::shared_ptr<RdmaEndPoint>> victims;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        while (endpoint_map_.size() >= max_size_) {
+            auto victim = detachVictim();
+            if (!victim) break;
+            victims.push_back(std::move(victim));
+        }
+        endpoint_map_[key] = endpoint;
+        fifo_list_.push_back(key);
+        auto it = fifo_list_.end();
+        fifo_map_[key] = --it;
+    }
+    for (auto& victim : victims) victim->beginDestroy();
     return endpoint;
 }
 
 int FIFOEndpointStore::remove(RdmaEndPoint* ep) {
-    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
-    // Search for and remove the endpoint by pointer comparison
-    for (auto iter = endpoint_map_.begin(); iter != endpoint_map_.end();
-         ++iter) {
-        if (iter->second.get() == ep) {
-            waiting_list_.insert(iter->second);
-            iter->second->beginDestroy();
-            auto fifo_iter = fifo_map_[iter->first];
-            fifo_list_.erase(fifo_iter);
-            fifo_map_.erase(iter->first);
-            endpoint_map_.erase(iter);
-            return 0;
+    std::shared_ptr<RdmaEndPoint> removed;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        // Search for and remove the endpoint by pointer comparison
+        for (auto iter = endpoint_map_.begin(); iter != endpoint_map_.end();
+             ++iter) {
+            if (iter->second.get() == ep) {
+                removed = iter->second;
+                waiting_list_.insert(removed);
+                auto fifo_iter = fifo_map_[iter->first];
+                fifo_list_.erase(fifo_iter);
+                fifo_map_.erase(iter->first);
+                endpoint_map_.erase(iter);
+                break;
+            }
         }
+        if (!removed) removed = findEndpoint(waiting_list_, ep);
     }
-    // If not found in endpoint_map, check if it's in waiting_list
-    for (const auto& waiting_ep : waiting_list_) {
-        if (waiting_ep.get() == ep) {
-            // Already in waiting list, no action needed
-            return 0;
-        }
-    }
-    return -1;  // Endpoint not found
+    if (!removed) return -1;  // Endpoint not found
+    // Callers rely on it being retired. If it was in the waiting list already,
+    // whoever put it there may not have got to this point yet.
+    if (!isRetired(*removed)) removed->beginDestroy();
+    return 0;
 }
 
-void FIFOEndpointStore::evictOne() {
-    if (fifo_list_.empty()) return;
+std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::detachVictim() {
+    if (fifo_list_.empty()) return nullptr;
     std::string victim = fifo_list_.front();
     fifo_list_.pop_front();
     fifo_map_.erase(victim);
     auto victim_endpoint = endpoint_map_[victim];
-    victim_endpoint->beginDestroy();
     waiting_list_.insert(victim_endpoint);
     endpoint_map_.erase(victim);
     LOG(INFO) << victim << " evicted from FIFOEndpointStore";
+    return victim_endpoint;
+}
+
+void FIFOEndpointStore::evictOne() {
+    std::shared_ptr<RdmaEndPoint> victim;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        victim = detachVictim();
+    }
+    if (victim) victim->beginDestroy();
 }
 
 void FIFOEndpointStore::evictAll() {
     std::vector<std::shared_ptr<RdmaEndPoint>> to_evict;
     {
+        // An endpoint that is being built is not in the map yet, but already
+        // holds the local address of before this call.
+        auto build_locks = build_locks_.lockAll();
         RWSpinlock::WriteGuard guard(endpoint_map_lock_);
         to_evict.reserve(endpoint_map_.size());
         for (auto& entry : endpoint_map_) {
@@ -152,7 +170,9 @@ void FIFOEndpointStore::reclaim() {
         // store lock has been released.
         RWSpinlock::ReadGuard guard(endpoint_map_lock_);
         candidates.reserve(waiting_list_.size());
-        for (auto& endpoint : waiting_list_) candidates.push_back(endpoint);
+        // Endpoints join the list just before beginDestroy() runs on them.
+        for (auto& endpoint : waiting_list_)
+            if (isRetired(*endpoint)) candidates.push_back(endpoint);
     }
 
     std::vector<std::shared_ptr<RdmaEndPoint>> to_delete;
@@ -174,6 +194,7 @@ int FIFOEndpointStore::clear() {
     // destructor later and access an already-destroyed RdmaContext.
     std::vector<std::shared_ptr<RdmaEndPoint>> endpoints;
     {
+        auto build_locks = build_locks_.lockAll();
         RWSpinlock::WriteGuard guard(endpoint_map_lock_);
         // Detach both published and already-retiring endpoints atomically.
         // After this point no lookup can acquire one of these endpoints.
@@ -218,89 +239,73 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::get(const std::string& key) {
 
 std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::getOrInsert(
     const std::string& key) {
-    auto endpoint = get(key);
-    // Endpoints have unidirectional lifecycle - if existing endpoint is
-    // in terminal state (destroying/destroyed), remove it and create new.
-    if (endpoint) {
-        auto status = endpoint->status();
-        if (status == RdmaEndPoint::EP_DESTROYING ||
-            status == RdmaEndPoint::EP_DESTROYED) {
-            remove(endpoint.get());
-            endpoint = nullptr;
-        } else {
-            return endpoint;
-        }
+    if (auto endpoint = get(key); endpoint && !isRetired(*endpoint))
+        return endpoint;
+
+    auto build_lock = build_locks_.lock(key);
+    // Another thread may have built it while this one waited. Endpoints have
+    // unidirectional lifecycle - if the existing one is in terminal state
+    // (destroying/destroyed), remove it and create new.
+    if (auto existing = get(key)) {
+        if (!isRetired(*existing)) return existing;
+        remove(existing.get());
     }
-    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
-    // Double-check after acquiring write lock
-    auto iter = endpoint_map_.find(key);
-    if (iter != endpoint_map_.end()) {
-        auto ep = iter->second.first;
-        auto status = ep->status();
-        if (status == RdmaEndPoint::EP_DESTROYING ||
-            status == RdmaEndPoint::EP_DESTROYED) {
-            waiting_list_len_++;
-            waiting_list_.insert(ep);
-            auto fifo_iter = fifo_map_[key];
-            if (hand_.has_value() && hand_.value() == fifo_iter) {
-                fifo_iter == fifo_list_.begin() ? hand_ = std::nullopt
-                                                : hand_ = std::prev(fifo_iter);
-            }
-            fifo_list_.erase(fifo_iter);
-            fifo_map_.erase(key);
-            endpoint_map_.erase(iter);
-            // Fall through to create new endpoint
-        } else {
-            return ep;
-        }
-    }
-    endpoint = std::make_shared<RdmaEndPoint>();
+    auto endpoint = std::make_shared<RdmaEndPoint>();
     int ret = endpoint->construct(&context_, &context_.params().endpoint, key);
     if (ret) {
         LOG(ERROR) << "Failed to construct endpoint for key " << key;
         return nullptr;
     }
-    while (this->size() >= max_size_) evictOne();
-    endpoint_map_[key] = std::make_pair(endpoint, false);
-    fifo_list_.push_front(key);
-    fifo_map_[key] = fifo_list_.begin();
+    std::vector<std::shared_ptr<RdmaEndPoint>> victims;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        while (endpoint_map_.size() >= max_size_) {
+            auto victim = detachVictim();
+            if (!victim) break;
+            victims.push_back(std::move(victim));
+        }
+        endpoint_map_[key] = std::make_pair(endpoint, false);
+        fifo_list_.push_front(key);
+        fifo_map_[key] = fifo_list_.begin();
+    }
+    for (auto& victim : victims) victim->beginDestroy();
     return endpoint;
 }
 
 int SIEVEEndpointStore::remove(RdmaEndPoint* ep) {
-    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
-    // Search for and remove the endpoint by pointer comparison
-    for (auto iter = endpoint_map_.begin(); iter != endpoint_map_.end();
-         ++iter) {
-        if (iter->second.first.get() == ep) {
-            waiting_list_len_++;
-            waiting_list_.insert(iter->second.first);
-            iter->second.first->beginDestroy();
-            auto fifo_iter = fifo_map_[iter->first];
-            if (hand_.has_value() && hand_.value() == fifo_iter) {
-                fifo_iter == fifo_list_.begin() ? hand_ = std::nullopt
-                                                : hand_ = std::prev(fifo_iter);
+    std::shared_ptr<RdmaEndPoint> removed;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        // Search for and remove the endpoint by pointer comparison
+        for (auto iter = endpoint_map_.begin(); iter != endpoint_map_.end();
+             ++iter) {
+            if (iter->second.first.get() == ep) {
+                removed = iter->second.first;
+                waiting_list_len_++;
+                waiting_list_.insert(removed);
+                auto fifo_iter = fifo_map_[iter->first];
+                if (hand_.has_value() && hand_.value() == fifo_iter) {
+                    fifo_iter == fifo_list_.begin()
+                        ? hand_ = std::nullopt
+                        : hand_ = std::prev(fifo_iter);
+                }
+                fifo_list_.erase(fifo_iter);
+                fifo_map_.erase(iter->first);
+                endpoint_map_.erase(iter);
+                break;
             }
-            fifo_list_.erase(fifo_iter);
-            fifo_map_.erase(iter->first);
-            endpoint_map_.erase(iter);
-            return 0;
         }
+        if (!removed) removed = findEndpoint(waiting_list_, ep);
     }
-    // If not found in endpoint_map, check if it's in waiting_list
-    for (const auto& waiting_ep : waiting_list_) {
-        if (waiting_ep.get() == ep) {
-            // Already in waiting list, no action needed
-            return 0;
-        }
-    }
-    return -1;  // Endpoint not found
+    if (!removed) return -1;  // Endpoint not found
+    // Callers rely on it being retired. If it was in the waiting list already,
+    // whoever put it there may not have got to this point yet.
+    if (!isRetired(*removed)) removed->beginDestroy();
+    return 0;
 }
 
-void SIEVEEndpointStore::evictOne() {
-    if (fifo_list_.empty()) {
-        return;
-    }
+std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::detachVictim() {
+    if (fifo_list_.empty()) return nullptr;
     auto o = hand_.has_value() ? hand_.value() : --fifo_list_.end();
     std::string victim;
     while (true) {
@@ -317,17 +322,28 @@ void SIEVEEndpointStore::evictOne() {
     fifo_list_.erase(o);
     fifo_map_.erase(victim);
     auto victim_instance = endpoint_map_[victim].first;
-    victim_instance->beginDestroy();
     waiting_list_len_++;
     waiting_list_.insert(victim_instance);
     endpoint_map_.erase(victim);
     LOG(INFO) << "Endpoint " << victim << " has been evicted";
-    return;
+    return victim_instance;
+}
+
+void SIEVEEndpointStore::evictOne() {
+    std::shared_ptr<RdmaEndPoint> victim;
+    {
+        RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+        victim = detachVictim();
+    }
+    if (victim) victim->beginDestroy();
 }
 
 void SIEVEEndpointStore::evictAll() {
     std::vector<std::shared_ptr<RdmaEndPoint>> to_evict;
     {
+        // An endpoint that is being built is not in the map yet, but already
+        // holds the local address of before this call.
+        auto build_locks = build_locks_.lockAll();
         RWSpinlock::WriteGuard guard(endpoint_map_lock_);
         to_evict.reserve(endpoint_map_.size());
         for (auto& entry : endpoint_map_) {
@@ -360,7 +376,9 @@ void SIEVEEndpointStore::reclaim() {
         // store lock has been released.
         RWSpinlock::ReadGuard guard(endpoint_map_lock_);
         candidates.reserve(waiting_list_.size());
-        for (auto& endpoint : waiting_list_) candidates.push_back(endpoint);
+        // Endpoints join the list just before beginDestroy() runs on them.
+        for (auto& endpoint : waiting_list_)
+            if (isRetired(*endpoint)) candidates.push_back(endpoint);
     }
 
     std::vector<std::shared_ptr<RdmaEndPoint>> to_delete;
@@ -384,6 +402,7 @@ int SIEVEEndpointStore::clear() {
     // RdmaContext tears down CQs, PD and the device context.
     std::vector<std::shared_ptr<RdmaEndPoint>> endpoints;
     {
+        auto build_locks = build_locks_.lockAll();
         RWSpinlock::WriteGuard guard(endpoint_map_lock_);
         // Take a strong-reference snapshot and make the Store empty in one
         // critical section. This prevents concurrent lookup from observing a

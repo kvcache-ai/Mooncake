@@ -17,9 +17,17 @@
 
 #include <infiniband/verbs.h>
 
+#include <array>
 #include <atomic>
+#include <functional>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "context.h"
 #include "endpoint.h"
@@ -30,6 +38,32 @@ namespace mooncake {
 namespace tent {
 class EndpointStoreTestAccess;
 
+// Building an endpoint creates its queue pairs and registers a buffer, which
+// takes milliseconds. A store does that outside its map lock, so that lookups
+// of other peers do not wait, and holds one of these locks instead: two
+// threads that need the same peer build one endpoint, not two.
+class EndpointBuildLocks {
+   public:
+    std::unique_lock<std::mutex> lock(const std::string &key) {
+        return std::unique_lock<std::mutex>(
+            locks_[std::hash<std::string>{}(key) % locks_.size()]);
+    }
+
+    // Waits for every build in progress and keeps new ones from starting.
+    std::vector<std::unique_lock<std::mutex>> lockAll() {
+        std::vector<std::unique_lock<std::mutex>> all;
+        all.reserve(locks_.size());
+        for (auto &lock : locks_) all.emplace_back(lock);
+        return all;
+    }
+
+   private:
+    // Peers that share a lock only wait for each other's builds.
+    std::array<std::mutex, 16> locks_;
+};
+
+// The map lock guards the containers only. No endpoint is built, retired or
+// deconstructed under it: that calls verbs and takes the endpoint's own lock.
 class EndpointStore {
    public:
     virtual std::shared_ptr<RdmaEndPoint> get(const std::string &key) = 0;
@@ -47,12 +81,13 @@ class EndpointStore {
 
     virtual size_t size() = 0;
 
+    // Moves one endpoint to the waiting list and begins destroying it.
     virtual void evictOne() = 0;
 
     // Evict all endpoints: move every entry to the waiting list and begin
-    // destroying it.  Called on port recovery so that QPs that entered
-    // IBV_QPS_ERR while the link was down are torn down and rebuilt on the
-    // next getOrInsert().
+    // destroying it, including those that are being built when it is called.
+    // Called on port recovery so that QPs that entered IBV_QPS_ERR while the
+    // link was down are torn down and rebuilt on the next getOrInsert().
     virtual void evictAll() = 0;
 
     virtual void reclaim() = 0;
@@ -81,7 +116,14 @@ class FIFOEndpointStore : public EndpointStore {
    private:
     friend class EndpointStoreTestAccess;
 
+    // Takes the next victim out of the map and puts it on the waiting list.
+    // The caller holds endpoint_map_lock_, and calls beginDestroy() on the
+    // result after releasing it. Null if there is nothing to evict.
+    std::shared_ptr<RdmaEndPoint> detachVictim();
+
     RdmaContext &context_;
+    // Taken before endpoint_map_lock_, never while holding it.
+    EndpointBuildLocks build_locks_;
     RWSpinlock endpoint_map_lock_;
     std::unordered_map<std::string, std::shared_ptr<RdmaEndPoint>>
         endpoint_map_;
@@ -115,7 +157,14 @@ class SIEVEEndpointStore : public EndpointStore {
    private:
     friend class EndpointStoreTestAccess;
 
+    // Takes the next victim out of the map and puts it on the waiting list.
+    // The caller holds endpoint_map_lock_, and calls beginDestroy() on the
+    // result after releasing it. Null if there is nothing to evict.
+    std::shared_ptr<RdmaEndPoint> detachVictim();
+
     RdmaContext &context_;
+    // Taken before endpoint_map_lock_, never while holding it.
+    EndpointBuildLocks build_locks_;
     RWSpinlock endpoint_map_lock_;
     // The bool represents visited
     std::unordered_map<
