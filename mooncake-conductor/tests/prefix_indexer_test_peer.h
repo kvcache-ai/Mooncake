@@ -52,10 +52,56 @@ class PrefixCacheTableTestPeer {
         return table.LoadContextState(context);
     }
 
+    static std::optional<RegistrationResult> TryRegisterInState(
+        PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
+        const EngineRegistration& registration) {
+        return table.TryRegisterInState(state, registration);
+    }
+
+    static std::optional<std::string> TryBindLayoutInState(
+        const PrefixCacheTable& table,
+        const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+        const std::shared_ptr<const CacheLayout>& layout) {
+        return table.TryBindLayoutInState(state, profile, layout);
+    }
+
+    static std::string ActivateDeploymentWithState(
+        PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
+        const HashProfile& profile, const SourceLayout& binding,
+        const std::string& instance, int64_t rank) {
+        return table.ActivateDeploymentWithState(state, profile, binding,
+                                                 instance, rank);
+    }
+
+    static bool GetDeploymentWithState(
+        const PrefixCacheTable& table,
+        const std::shared_ptr<ContextState>& state, SourceLayout* binding) {
+        return table.GetDeploymentWithState(state, binding);
+    }
+
+    static std::string ValidateProfileBindingWithState(
+        const PrefixCacheTable& table,
+        const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+        const std::shared_ptr<const CacheLayout>& layout = nullptr) {
+        return table.ValidateProfileBindingWithState(state, profile, layout);
+    }
+
+    static std::string StoreEngineWithState(
+        PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
+        const EngineMutation& mutation) {
+        return table.StoreEngineWithState(state, mutation);
+    }
+
     static std::string StoreSharedWithState(
         PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
         const SharedMutation& mutation) {
         return table.StoreSharedWithState(state, mutation);
+    }
+
+    static std::string StoreGroupedWithState(
+        PrefixCacheTable& table, const std::shared_ptr<ContextState>& state,
+        const GroupMutation& mutation) {
+        return table.StoreGroupedWithState(state, mutation);
     }
 
     static std::unique_lock<std::shared_mutex> LockContextState(

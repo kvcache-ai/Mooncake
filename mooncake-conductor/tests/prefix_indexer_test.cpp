@@ -604,6 +604,45 @@ TEST(Registration, DiscardUnusedContextRejectsDetachedStoreShared) {
     EXPECT_EQ(table.StoreShared(mutation), "ContextKey is not registered");
 }
 
+// Detached ContextState handles observed across DiscardUnusedContext must be
+// rejected by writers/validators and retried by Register/BindLayout.
+TEST(Registration, DiscardUnusedContextRejectsDetachedOperationsAndRetries) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration("instance-a"));
+    const auto state =
+        PrefixCacheTableTestPeer::LoadContextState(table, TestContext());
+    ASSERT_TRUE(state);
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+    table.DiscardUnusedContext(TestContext());
+    ASSERT_EQ(table.GetGlobalView().context_count, 0);
+
+    // Register/BindLayout hitting a retired state must signal retry without
+    // mutating the discarded ContextState.
+    EXPECT_FALSE(PrefixCacheTableTestPeer::TryRegisterInState(
+                     table, state, Registration("instance-b"))
+                     .has_value());
+    EXPECT_TRUE(state->instance_ranks.empty());
+    EXPECT_FALSE(PrefixCacheTableTestPeer::TryBindLayoutInState(
+                     table, state, TestProfile(), nullptr)
+                     .has_value());
+
+    // Detached writers and profile validators must treat the retired state as
+    // unregistered.
+    EXPECT_EQ(PrefixCacheTableTestPeer::StoreEngineWithState(
+                  table, state, Device({Prefix(7)}, DeviceOwner("instance-a"))),
+              "ContextKey is not registered");
+    EXPECT_EQ(PrefixCacheTableTestPeer::ValidateProfileBindingWithState(
+                  table, state, TestProfile()),
+              "ContextKey is not registered");
+
+    // Re-registering after discard recreates a live context cleanly.
+    const auto recreated = table.Register(Registration("instance-b"));
+    EXPECT_TRUE(recreated.error.empty());
+    EXPECT_TRUE(recreated.inserted);
+    EXPECT_TRUE(recreated.created_context);
+    EXPECT_EQ(table.GetGlobalView().context_count, 1);
+}
+
 TEST(Registration, ForgedSeedRootPairIsRejectedWithoutMutation) {
     PrefixCacheTable table;
     auto forged = Registration();

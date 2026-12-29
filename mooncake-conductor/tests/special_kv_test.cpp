@@ -1423,5 +1423,59 @@ TEST(SpecialKV, ConcurrentTaggedRegistrationNeverProducesCrossFormatSaltedHit) {
     }
 }
 
+TEST(SpecialKVDeployment, DiscardUnusedContextRejectsDetachedHybridOperations) {
+    auto unavailable = std::make_shared<CacheLayout>(*Layout());
+    unavailable->unavailable_reason = "awaiting deployment declaration";
+    const auto complete = Layout();
+
+    PrefixCacheTable table;
+    ASSERT_TRUE(
+        table.Register(Registration(unavailable, "p0", 0)).error.empty());
+
+    SourceLayout deployment;
+    deployment.layout = complete;
+    deployment.storage_domain = "pool";
+    deployment.readable_domains = {"pool"};
+    ASSERT_EQ(
+        table.ActivateDeployment(Context(), Profile(), deployment, "p0", 0),
+        "");
+
+    const auto state =
+        PrefixCacheTableTestPeer::LoadContextState(table, Context());
+    ASSERT_TRUE(state);
+    ASSERT_EQ(table.Unregister(Context(), "p0", 0), "");
+    table.DiscardUnusedContext(Context());
+    ASSERT_EQ(table.GetGlobalView().context_count, 0);
+
+    // Detached grouped writes must fail instead of mutating the dead
+    // HybridIndex.
+    EXPECT_EQ(PrefixCacheTableTestPeer::StoreGroupedWithState(
+                  table, state, Shared(1, 160, 0, "obj-detached")),
+              "special-KV context is not registered");
+    EXPECT_EQ(state->hybrid->RecordCount(), 0U);
+
+    // Detached deployment activation and lookup must treat the retired context
+    // as unregistered rather than succeeding or returning a stale deployment.
+    EXPECT_EQ(PrefixCacheTableTestPeer::ActivateDeploymentWithState(
+                  table, state, Profile(), deployment, "p0", 0),
+              "deployment context is not registered");
+    SourceLayout stale;
+    EXPECT_FALSE(
+        PrefixCacheTableTestPeer::GetDeploymentWithState(table, state, &stale));
+
+    // Detached Register and BindLayout must signal retry on the retired state.
+    EXPECT_FALSE(PrefixCacheTableTestPeer::TryRegisterInState(
+                     table, state, Registration(complete, "p1", 0))
+                     .has_value());
+    EXPECT_FALSE(PrefixCacheTableTestPeer::TryBindLayoutInState(
+                     table, state, Profile(), complete)
+                     .has_value());
+
+    bool created = false;
+    EXPECT_EQ(table.BindLayout(Context(), Profile(), complete, &created), "");
+    EXPECT_TRUE(created);
+    EXPECT_EQ(table.GetGlobalView().context_count, 1);
+}
+
 }  // namespace
 }  // namespace mooncake::conductor

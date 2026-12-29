@@ -271,8 +271,9 @@ struct ContextState {
     int64_t evicted_by_capacity = 0;
     // Allocated only for contexts requiring grouped KV matching.
     std::shared_ptr<HybridIndex> hybrid;
-    // Set before erasing an empty context from the map. Writers holding an old
-    // shared_ptr must treat it as unregistered instead of mutating it.
+    // Set before erasing an empty context from the map. Operations holding an
+    // old shared_ptr must treat it as unregistered or retry instead of using
+    // the detached state.
     bool retired = false;
 };
 
@@ -371,8 +372,27 @@ class PrefixCacheTable {
 
     std::shared_ptr<ContextState> LoadContextState(
         const ContextKey& context) const;
+    std::optional<RegistrationResult> TryRegisterInState(
+        const std::shared_ptr<ContextState>& state,
+        const EngineRegistration& registration);
+    std::optional<std::string> TryBindLayoutInState(
+        const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+        const std::shared_ptr<const CacheLayout>& layout) const;
+    std::string ActivateDeploymentWithState(
+        const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+        const SourceLayout& binding, const std::string& instance, int64_t rank);
+    bool GetDeploymentWithState(const std::shared_ptr<ContextState>& state,
+                                SourceLayout* binding) const;
+    std::string ValidateProfileBindingWithState(
+        const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+        const std::shared_ptr<const CacheLayout>& layout) const;
+    std::string StoreEngineWithState(const std::shared_ptr<ContextState>& state,
+                                     const EngineMutation& mutation);
     std::string StoreSharedWithState(const std::shared_ptr<ContextState>& state,
                                      const SharedMutation& mutation);
+    std::string StoreGroupedWithState(
+        const std::shared_ptr<ContextState>& state,
+        const GroupMutation& mutation);
 
     mutable std::shared_mutex context_map_mutex_;
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;

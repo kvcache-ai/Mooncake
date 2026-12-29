@@ -627,29 +627,42 @@ RegistrationResult PrefixCacheTable::Register(
     AssignEngineSlot(*candidate, registration.instance_id,
                      registration.dp_rank);
 
-    std::shared_ptr<ContextState> state;
-    {
-        std::unique_lock map_lock(context_map_mutex_);
-        auto [it, inserted] =
-            contexts_.try_emplace(registration.context, std::move(candidate));
-        if (inserted) {
-            return {.inserted = true, .created_context = true, .error = ""};
+    for (;;) {
+        std::shared_ptr<ContextState> state;
+        {
+            std::unique_lock map_lock(context_map_mutex_);
+            auto [it, inserted] = contexts_.try_emplace(registration.context,
+                                                        std::move(candidate));
+            if (inserted) {
+                return {.inserted = true, .created_context = true, .error = ""};
+            }
+            state = it->second;
         }
-        state = it->second;
+        if (auto result = TryRegisterInState(state, registration);
+            result.has_value()) {
+            return std::move(*result);
+        }
     }
+}
 
+std::optional<RegistrationResult> PrefixCacheTable::TryRegisterInState(
+    const std::shared_ptr<ContextState>& state,
+    const EngineRegistration& registration) {
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return std::nullopt;
+    }
     if (state->profile != registration.profile) {
-        return {.error =
-                    "registration conflicts with the ContextKey hash profile"};
+        return RegistrationResult{
+            .error = "registration conflicts with the ContextKey hash profile"};
     }
     if (!MatchesLayout(state->hybrid, registration.layout)) {
-        return {.error =
-                    "registration conflicts with the ContextKey cache layout"};
+        return RegistrationResult{
+            .error = "registration conflicts with the ContextKey cache layout"};
     }
     if (state->extra_key_format && registration.extra_key_format &&
         *state->extra_key_format != *registration.extra_key_format) {
-        return {
+        return RegistrationResult{
             .error =
                 "registration conflicts with the ContextKey extra-key format: "
                 "vLLM < v0.31 and >= v0.31 cannot share a context"};
@@ -659,7 +672,7 @@ RegistrationResult PrefixCacheTable::Register(
         auto rank = publisher->second.find(registration.dp_rank);
         if (rank != publisher->second.end() &&
             rank->second != registration.publisher_kind) {
-            return {
+            return RegistrationResult{
                 .error =
                     "registration conflicts with the engine publisher kind"};
         }
@@ -669,7 +682,7 @@ RegistrationResult PrefixCacheTable::Register(
                                                  registration.dp_rank,
                                                  registration.readable_domains);
             !error.empty()) {
-            return {.error = std::move(error)};
+            return RegistrationResult{.error = std::move(error)};
         }
     }
     if (registration.extra_key_format) {
@@ -681,7 +694,7 @@ RegistrationResult PrefixCacheTable::Register(
     state->instance_publishers[registration.instance_id].emplace(
         registration.dp_rank, registration.publisher_kind);
     AssignEngineSlot(*state, registration.instance_id, registration.dp_rank);
-    return {.inserted = inserted, .error = ""};
+    return RegistrationResult{.inserted = inserted, .error = ""};
 }
 
 std::string PrefixCacheTable::BindLayout(
@@ -698,23 +711,37 @@ std::string PrefixCacheTable::BindLayout(
     }
     auto candidate = std::make_shared<ContextState>(profile, block_limit_);
     if (layout) candidate->hybrid = std::make_shared<HybridIndex>(layout);
-    std::shared_ptr<ContextState> state;
-    {
-        std::unique_lock lock(context_map_mutex_);
-        auto [it, inserted] =
-            contexts_.try_emplace(context, std::move(candidate));
-        if (inserted) {
-            if (created_context) *created_context = true;
-            return "";
+    for (;;) {
+        std::shared_ptr<ContextState> state;
+        {
+            std::unique_lock lock(context_map_mutex_);
+            auto [it, inserted] =
+                contexts_.try_emplace(context, std::move(candidate));
+            if (inserted) {
+                if (created_context) *created_context = true;
+                return "";
+            }
+            state = it->second;
         }
-        state = it->second;
+        if (auto result = TryBindLayoutInState(state, profile, layout);
+            result.has_value()) {
+            return std::move(*result);
+        }
     }
+}
+
+std::optional<std::string> PrefixCacheTable::TryBindLayoutInState(
+    const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+    const std::shared_ptr<const CacheLayout>& layout) const {
     std::shared_lock lock(state->mutex);
+    if (state->retired) {
+        return std::nullopt;
+    }
     if (state->profile != profile)
-        return "hash profile conflicts with registered context";
+        return std::string("hash profile conflicts with registered context");
     if (!MatchesLayout(state->hybrid, layout))
-        return "cache layout conflicts with registered context";
-    return "";
+        return std::string("cache layout conflicts with registered context");
+    return std::string();
 }
 
 std::string PrefixCacheTable::ActivateDeployment(const ContextKey& context,
@@ -731,7 +758,14 @@ std::string PrefixCacheTable::ActivateDeployment(const ContextKey& context,
         return error;
     const auto state = LoadContextState(context);
     if (!state) return "deployment context is not registered";
+    return ActivateDeploymentWithState(state, profile, binding, instance, rank);
+}
+
+std::string PrefixCacheTable::ActivateDeploymentWithState(
+    const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+    const SourceLayout& binding, const std::string& instance, int64_t rank) {
     std::unique_lock lock(state->mutex);
+    if (state->retired) return "deployment context is not registered";
     if (state->profile != profile || !state->hybrid)
         return "deployment conflicts with context profile/layout";
     return state->hybrid->ActivateDeployment(binding, instance, rank);
@@ -741,8 +775,13 @@ bool PrefixCacheTable::GetDeployment(const ContextKey& context,
                                      SourceLayout* binding) const {
     const auto state = LoadContextState(context);
     if (!state) return false;
+    return GetDeploymentWithState(state, binding);
+}
+
+bool PrefixCacheTable::GetDeploymentWithState(
+    const std::shared_ptr<ContextState>& state, SourceLayout* binding) const {
     std::shared_lock lock(state->mutex);
-    if (!state->hybrid) return false;
+    if (state->retired || !state->hybrid) return false;
     const auto deployment = state->hybrid->Deployment();
     if (!deployment) return false;
     *binding = *deployment;
@@ -769,8 +808,16 @@ std::string PrefixCacheTable::ValidateProfileBinding(
     if (!state) {
         return "ContextKey is not registered";
     }
+    return ValidateProfileBindingWithState(state, profile, layout);
+}
 
+std::string PrefixCacheTable::ValidateProfileBindingWithState(
+    const std::shared_ptr<ContextState>& state, const HashProfile& profile,
+    const std::shared_ptr<const CacheLayout>& layout) const {
     std::shared_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "ContextKey is not registered";
+    }
     if (state->profile != profile) {
         return "hash profile conflicts with the registered ContextKey profile";
     }
@@ -798,6 +845,9 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "";
+    }
     auto instance = state->instance_ranks.find(instance_id);
     if (instance != state->instance_ranks.end()) {
         instance->second.erase(dp_rank);
@@ -891,8 +941,16 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
     if (!state) {
         return "ContextKey is not registered";
     }
+    return StoreEngineWithState(state, mutation);
+}
 
+std::string PrefixCacheTable::StoreEngineWithState(
+    const std::shared_ptr<ContextState>& state,
+    const EngineMutation& mutation) {
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "ContextKey is not registered";
+    }
     if (state->hybrid) return "special-KV context requires a grouped mutation";
     const auto slot = FindEngineSlot(*state, mutation.owner.instance_id,
                                      mutation.owner.dp_rank);
@@ -945,6 +1003,9 @@ std::string PrefixCacheTable::RemoveEngine(const EngineMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "";
+    }
     if (state->hybrid) return "special-KV context requires a grouped mutation";
     const auto slot = FindEngineSlot(*state, mutation.owner.instance_id,
                                      mutation.owner.dp_rank);
@@ -997,6 +1058,9 @@ std::string PrefixCacheTable::ClearEngine(const EngineClear& clear) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "";
+    }
     if (state->hybrid) {
         state->hybrid->Clear(clear.owner.source_stream, std::nullopt,
                              clear.tier);
@@ -1103,6 +1167,9 @@ std::string PrefixCacheTable::RemoveShared(const SharedMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "";
+    }
     if (state->hybrid) return "special-KV context requires a grouped mutation";
     // Only prefixes in the mutation can become empty, so avoid a full scan.
     for (ProjectedPrefix prefix : mutation.prefixes) {
@@ -1134,6 +1201,9 @@ std::string PrefixCacheTable::ClearShared(const SharedClear& clear) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->retired) {
+        return "";
+    }
     if (state->hybrid) {
         state->hybrid->Clear(clear.owner.source_stream, clear.owner.backend_id,
                              clear.tier);
@@ -1158,8 +1228,15 @@ std::string PrefixCacheTable::StoreGrouped(const GroupMutation& mutation) {
     if (auto error = ValidateContext(mutation.context); !error.empty())
         return error;
     auto state = LoadContextState(mutation.context);
-    if (!state || !state->hybrid) return "special-KV context is not registered";
+    if (!state) return "special-KV context is not registered";
+    return StoreGroupedWithState(state, mutation);
+}
+
+std::string PrefixCacheTable::StoreGroupedWithState(
+    const std::shared_ptr<ContextState>& state, const GroupMutation& mutation) {
     std::unique_lock lock(state->mutex);
+    if (state->retired || !state->hybrid)
+        return "special-KV context is not registered";
     if (auto error = state->hybrid->Validate(mutation); !error.empty())
         return error;
     state->hybrid->Store(mutation);
@@ -1171,8 +1248,9 @@ std::string PrefixCacheTable::RemoveGrouped(const GroupMutation& mutation) {
         return error;
     auto state = LoadContextState(mutation.context);
     if (!state) return "";
-    if (!state->hybrid) return "special-KV context is not registered";
     std::unique_lock lock(state->mutex);
+    if (state->retired) return "";
+    if (!state->hybrid) return "special-KV context is not registered";
     if (auto error = state->hybrid->Validate(mutation); !error.empty())
         return error;
     state->hybrid->Remove(mutation);
@@ -1186,8 +1264,9 @@ std::string PrefixCacheTable::ClearGroupedSource(
     if (source.empty()) return "source must not be empty";
     auto state = LoadContextState(context);
     if (!state) return "";
-    if (!state->hybrid) return "special-KV context is not registered";
     std::unique_lock lock(state->mutex);
+    if (state->retired) return "";
+    if (!state->hybrid) return "special-KV context is not registered";
     state->hybrid->Clear(source, backend);
     return "";
 }
@@ -1214,6 +1293,9 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
     bool blocks_empty = false;
     {
         std::shared_lock select_lock(state->mutex);
+        if (state->retired) {
+            return results;
+        }
         if (instance_filter.has_value()) {
             if (!state->instance_ranks.contains(*instance_filter)) {
                 return results;
@@ -1370,10 +1452,12 @@ GlobalView PrefixCacheTable::GetGlobalView() const {
         }
     }
 
-    view.context_count = static_cast<int32_t>(contexts.size());
     view.contexts.reserve(contexts.size());
     for (const auto& [context, state] : contexts) {
         std::shared_lock state_lock(state->mutex);
+        if (state->retired) {
+            continue;
+        }
         ContextView context_view;
         context_view.context = context;
         context_view.profile = state->profile;
@@ -1382,6 +1466,7 @@ GlobalView PrefixCacheTable::GetGlobalView() const {
             state->hybrid ? state->hybrid->PrefixCount() : state->blocks.size();
         view.contexts.push_back(std::move(context_view));
     }
+    view.context_count = static_cast<int32_t>(view.contexts.size());
     return view;
 }
 
