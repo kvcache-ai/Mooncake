@@ -216,6 +216,75 @@ fn reconcile_does_not_recount_release_deferred_by_offload_pin() {
     assert_eq!(client.allocator.lock().usage_bytes().0, 0);
 }
 
+fn unpin_during_clock_confirmation(name: &str, capacity: usize) -> Result<(StoreClient, u64)> {
+    let metadata = Arc::new(CountingMetadataBackend::new(Arc::new(
+        InMemoryMetadataBackend::new(),
+    )));
+    let client = StoreClientBuilder::new(metadata.clone(), name)
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(Arc::new(TestTransport::new(name)))
+        .local_memory(storage_config_with_bytes(capacity))
+        .build(test_future_expiry_ms())?;
+    client.register_local_memory()?;
+    let route = client.put("victim", &[1; 64])?;
+    wait_for_storage_clock_route(&client, &route, false);
+    let replica = &route.replicas[0];
+    let identity = AllocationIdentity {
+        segment_name: replica.segment_name.clone(),
+        offset_bytes: replica.segment_offset,
+        length_bytes: replica.length,
+        allocation_id: replica.allocation_id.unwrap(),
+    };
+    client.allocator.lock().pin_allocation(&identity)?;
+    assert_eq!(client.debug_evict_all()?.evicted, 1);
+    assert_eq!(client.allocator.lock().usage_bytes().0, 64);
+    client.storage_owner.sync_route(&route);
+
+    // MetadataOnly reads the stale key first to select a victim, then again
+    // to confirm absence. Drop the pin only once the token is in flight.
+    let owner = Arc::downgrade(&client.storage_owner);
+    let backend = Arc::downgrade(&metadata);
+    *metadata.before_route_read.lock() = Some((
+        route.key.clone(),
+        Box::new(move || {
+            *backend.upgrade().unwrap().before_route_read.lock() = Some((
+                route.key,
+                Box::new(move || {
+                    let owner = owner.upgrade().unwrap();
+                    assert!(owner.pending_evictions.lock()[&identity].confirmation_in_progress);
+                    owner.allocator.lock().unpin_allocation(&identity).unwrap();
+                }),
+            ));
+        }),
+    ));
+    Ok((client, replica.segment_offset))
+}
+
+#[test]
+fn eviction_retries_reservation_after_last_pin_drops() -> Result<()> {
+    let (client, freed_offset) = unpin_during_clock_confirmation("reserve-after-unpin", 64)?;
+    let reserved = client.reserve_segment_allocation(client.runtime_id(), None, 64, true)?;
+    assert_eq!(reserved.offset_bytes, freed_offset);
+    assert!(client.storage_owner.pending_evictions.lock().is_empty());
+    Ok(())
+}
+
+#[test]
+fn eviction_reuses_unpinned_space_before_evicting_another_key() -> Result<()> {
+    let (client, freed_offset) = unpin_during_clock_confirmation("keep-after-unpin", 128)?;
+    let keep = client.put("keep", &[2; 64])?;
+    wait_for_storage_clock_route(&client, &keep, false);
+    assert_eq!(client.allocator.lock().usage_bytes().0, 128);
+
+    let new = client.put("new", &[3; 64])?;
+    assert_eq!(client.query_route("keep")?, Some(keep));
+    assert_eq!(new.replicas[0].segment_offset, freed_offset);
+    assert_eq!(client.allocator.lock().usage_bytes().0, 128);
+    Ok(())
+}
+
 fn pending_eviction_after_lost_cas_reply(
     name: &str,
 ) -> Result<(StoreClient, Arc<StorageOwnerState>, AllocationIdentity)> {
