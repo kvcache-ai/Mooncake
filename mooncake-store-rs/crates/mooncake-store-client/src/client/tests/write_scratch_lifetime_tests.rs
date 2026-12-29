@@ -311,9 +311,19 @@ fn ranged_read_rejects_reused_allocations() {
                 s.spawn(|| check_ranges(&reader, None, *b"A\0A"));
                 // Hold A in flight while C takes B's exact slot.
                 assert!(delayed.gate.wait_until_paused());
+                let used = store.allocator.lock().usage_bytes().0;
                 store.remove("B", false).unwrap();
                 store.flush_all_reclaims().unwrap();
-                store.storage_owner.process_pending_deletes(1).unwrap();
+                // The background worker may already have claimed B's deletion.
+                let start = std::time::Instant::now();
+                while store.allocator.lock().usage_bytes().0 == used {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(2),
+                        "B was not reclaimed"
+                    );
+                    store.storage_owner.process_pending_deletes(1).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 if rebuild {
                     let extra = store.expand_local_memory(4096).unwrap().segment_name;
                     for name in [&b.segment_name, &extra] {
@@ -333,6 +343,58 @@ fn ranged_read_rejects_reused_allocations() {
             });
         }
     }
+}
+
+#[test]
+fn ranged_read_unpins_after_last_use_across_buffers() {
+    let (owner, reader, delayed) =
+        clients_with_storage(DelayPoint::Submit, RouteControlMode::EmbeddedWrh, 4096);
+    let put = |client: &StoreClient, key: &str, value: &[u8]| {
+        let policy = crate::ReplicationPolicy::new()
+            .preferred_storage_owner(client.runtime_id().storage_key());
+        let route = client.put_with_policy(key, value, &policy).unwrap();
+        assert_eq!(&route.replicas[0].owner, client.runtime_id());
+    };
+    put(&owner, "B", b"B");
+    put(&reader, "A", b"A");
+    put(&reader, "C", b"C");
+    std::thread::scope(|s| {
+        let read = s.spawn(|| {
+            let mut out = [0u8; 4];
+            let ptr = out.as_mut_ptr();
+            reader.register_buffer(ptr.cast(), 4).unwrap();
+            let zero: &[&[usize]] = &[&[0]];
+            let one: &[&[usize]] = &[&[1]];
+            // SAFETY: Both destinations are disjoint parts of the registered array.
+            let results = unsafe {
+                reader.get_into_ranges_with_query_cache(
+                    "default",
+                    &[ptr, ptr.add(3)],
+                    &[3, 1],
+                    &[&["A", "C", "B"], &["A"]],
+                    &[&[&[0], &[1], &[2]], zero],
+                    &[&[&[0], &[0], &[0]], zero],
+                    &[&[&[1], &[1], &[1]], one],
+                    None,
+                )
+            };
+            reader.unregister_buffer(ptr.cast(), 4).unwrap();
+            assert_eq!(results, [vec![vec![1]; 3], vec![vec![1]]]);
+            assert_eq!(out, *b"ACBA");
+        });
+        assert!(delayed.gate.wait_until_paused());
+        // B is in flight. Only A is still needed by the second buffer.
+        let pins = reader.allocator.lock().allocation_pins.len();
+        reader.remove("A", false).unwrap();
+        reader.flush_all_reclaims().unwrap();
+        reader.storage_owner.process_pending_deletes(1).unwrap();
+        put(&reader, "A", b"Z");
+        delayed.gate.release();
+        read.join().unwrap();
+        assert_eq!(pins, 1);
+    });
+    assert!(reader.allocator.lock().allocation_pins.is_empty());
+    assert_eq!(reader.get("A").unwrap(), b"Z");
 }
 
 fn overlapping_puts(point: DelayPoint, split_transfers: bool, delay_calls_to_skip: usize) {

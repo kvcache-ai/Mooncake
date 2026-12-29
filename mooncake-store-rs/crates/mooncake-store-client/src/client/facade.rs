@@ -1,7 +1,7 @@
 use super::cold_tier_state::LocalAllocationPin;
 use super::deletion::RouteDeleteAction;
 use super::health::{ClientLeasePublisher, HealthChannel, HealthUpdate, HeartbeatLease};
-use super::helpers::{scatter_into_buffers, ResolvedObject};
+use super::helpers::scatter_into_buffers;
 use super::membership_sync::flush_async_delete_pending;
 use super::remote::{ColdDeleteTarget, DeletePendingEntry};
 use super::runtime_io::ReadableRuntimeRefresh;
@@ -25,7 +25,7 @@ use mooncake_store_core::{
     RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
     ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 use tracing::{debug, info, info_span, warn};
@@ -2358,9 +2358,7 @@ impl StoreClient {
         keys: impl Iterator<Item = &'a str>,
         cache: Option<&ReadQueryResultCache>,
     ) -> (u64, HashMap<ObjectKey, Option<ObjectRoute>>) {
-        let mut seen = HashSet::new();
         let pending: Vec<_> = keys
-            .filter(|&key| seen.insert(key))
             .map(|key| ObjectKey::from_scope(scope, key))
             .filter(|key| cache.and_then(|cache| cache.get(key)).is_none())
             .collect();
@@ -2427,7 +2425,7 @@ impl StoreClient {
                 .collect();
         }
 
-        let mut metadata_cache: HashMap<&str, Result<ResolvedObject>> = HashMap::new();
+        let mut metadata_cache = HashMap::new();
         let local_segments = self.local_storage_segments();
         let readable_runtimes = match self.readable_runtime_set(false) {
             Ok(readable) => readable,
@@ -2454,15 +2452,20 @@ impl StoreClient {
         // Both route directories support batches. Only a pinned local allocation
         // can safely reuse a route fetched before its turn.
         let mut prefetched = None;
-        let mut range_pins = Vec::new();
         let load_uncached = || {
+            let mut last_use = HashMap::new();
             let keys = (0..buffer_count).flat_map(|i| {
                 all_keys[i].iter().enumerate().filter_map(move |(j, &key)| {
                     let n = all_dst_offsets[i][j].len();
-                    (n == all_src_offsets[i][j].len() && n == all_sizes[i][j].len()).then_some(key)
+                    (n == all_src_offsets[i][j].len() && n == all_sizes[i][j].len())
+                        .then_some((key, (i, j)))
                 })
             });
-            self.prefetch_range_routes(scope, keys, query_cache)
+            // Deduplicate in first-seen order while recording the last valid use.
+            let unique =
+                keys.filter_map(|(key, pos)| last_use.insert(key, pos).is_none().then_some(key));
+            let (epoch, routes) = self.prefetch_range_routes(scope, unique, query_cache);
+            (epoch, routes, last_use)
         };
         for i in 0..buffer_count {
             let buffer_ptr = buffer_ptrs[i];
@@ -2480,9 +2483,12 @@ impl StoreClient {
                     continue;
                 }
 
-                let resolved = metadata_cache.entry(key).or_insert_with(|| {
+                let (resolved, pin) = metadata_cache.entry(key).or_insert_with(|| {
+                    let mut guard = None;
                     let object_key = ObjectKey::from_scope(scope, key);
-                    if let Some(cached) = query_cache.and_then(|cache| cache.get(&object_key)) {
+                    let resolved = if let Some(cached) =
+                        query_cache.and_then(|cache| cache.get(&object_key))
+                    {
                         self.resolve_readable_route(
                             tenant,
                             key,
@@ -2498,15 +2504,16 @@ impl StoreClient {
                             && (buffer_count > 1 || key_count > 1)
                             && refreshed_readable_runtimes.get().is_none()
                         {
-                            let (epoch, routes) = prefetched.get_or_insert_with(load_uncached);
+                            let (epoch, routes, last_use) =
+                                prefetched.get_or_insert_with(load_uncached);
                             routes
                                 .remove(&object_key)
                                 .flatten()
-                                .map(|route| (*epoch, route))
+                                .map(|route| (*epoch, route, last_use[key]))
                         } else {
                             None
                         };
-                        let guarded = lookup.and_then(|(epoch, route)| {
+                        let guarded = lookup.and_then(|(epoch, route, last)| {
                             if route.state != RouteState::Active {
                                 return None;
                             }
@@ -2524,8 +2531,7 @@ impl StoreClient {
                             let pin =
                                 LocalAllocationPin::acquire(&self.allocator, &replica, Some(epoch))
                                     .ok()?;
-                            // Repeated keys reuse the resolved replica across buffers.
-                            range_pins.push(pin);
+                            guard = Some((last, pin));
                             Some(route)
                         });
                         let route = guarded
@@ -2552,11 +2558,13 @@ impl StoreClient {
                             );
                         }
                         route
-                    }
+                    };
+                    (resolved, guard)
                 });
 
                 let resolved_obj = match resolved {
                     Err(_) => {
+                        *pin = None;
                         key_results.push(vec![RANGE_READ_ERROR; fragment_count.max(1)]);
                         continue;
                     }
@@ -2600,6 +2608,10 @@ impl StoreClient {
                         Ok(n) => fragment_results.push(n as i64),
                         Err(_) => fragment_results.push(RANGE_READ_ERROR),
                     }
+                }
+                // Repeated keys share the guard through their last fragment.
+                if pin.as_ref().is_some_and(|(last, _)| *last == (i, j)) {
+                    *pin = None;
                 }
                 key_results.push(fragment_results);
             }
