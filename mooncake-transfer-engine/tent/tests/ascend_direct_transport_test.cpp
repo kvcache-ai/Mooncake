@@ -72,10 +72,7 @@ bool g_stuck_streams = false;
 bool g_skip_memcpy_copy = false;
 uintptr_t g_next_stream = 0x3000;
 // A record marks a position in the producer queue without taking its copies.
-struct MockEvent {
-    aclrtStream stream;
-    int sequence;
-};
+using MockEvent = std::pair<aclrtStream, int>;
 using CopyQueue = std::deque<std::pair<int, std::function<void()>>>;
 bool g_defer_copies = false;
 std::mutex g_copy_mutex;
@@ -107,6 +104,7 @@ int DeviceForContext(aclrtContext context) {
 }
 
 void RunCopies(aclrtStream stream, int through) {
+    if (!g_defer_copies) return;
     std::lock_guard<std::mutex> lock(g_copy_mutex);
     auto& queue = g_copies[stream];
     while (!queue.empty() && queue.front().first <= through) {
@@ -162,8 +160,8 @@ aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
 
 aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     if (!event) return 1;
-    const auto& record = *static_cast<MockEvent*>(event);
-    if (g_defer_copies) RunCopies(record.stream, record.sequence);
+    const auto& [producer, sequence] = *static_cast<MockEvent*>(event);
+    RunCopies(producer, sequence);
     ++g_event_waits;
     return ACL_ERROR_NONE;
 }
@@ -313,7 +311,6 @@ aclError aclrtStreamQuery(aclrtStream stream, aclrtStreamStatus* status) {
 aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
                                            int32_t timeout) {
     if (timeout <= 0 || g_stuck_streams) return 1;
-    if (!g_defer_copies) return ACL_ERROR_NONE;
     RunCopies(stream, g_memcpy_async_calls.load());
     return ACL_ERROR_NONE;
 }

@@ -2115,7 +2115,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
     const GroupKey group_key{handle, task.local_engine_idx, task.local_copy};
 
-    if (task.start_time_ns > 0 && task.batch_size != 0 &&
+    if (task.start_time_ns > 0 &&
         (now - task.start_time_ns) > transfer_timeout_ns_) {
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);

@@ -103,24 +103,19 @@ void LocalCopyEngine::destroyEvents(std::vector<aclrtEvent>& events) {
 }
 
 void LocalCopyEngine::destroyStreamsLocked() {
-    size_t remaining = 0;
-    for (aclrtStream stream : streams_) {
-        if (stream == nullptr) {
-            continue;
-        }
+    std::erase_if(streams_, [this](aclrtStream stream) {
+        if (!stream) return true;
         // A failed submit or timeout can leave work queued on the old stream.
         // Abort it before destroying the stream so a later device copy cannot
         // observe stale work from the previous generation.
         const auto abort_rc = aclrtStreamAbort(stream);
         const auto destroy_rc = aclrtDestroyStream(stream);
-        if (destroy_rc != ACL_ERROR_NONE) {
-            streams_[remaining++] = stream;
-            LOG(ERROR) << "ACL stream teardown failed on device " << device_id_
-                       << " abort=" << abort_rc << " destroy=" << destroy_rc;
-            acl_disabled_ = true;
-        }
-    }
-    streams_.resize(remaining);
+        if (destroy_rc == ACL_ERROR_NONE) return true;
+        LOG(ERROR) << "ACL stream teardown failed on device " << device_id_
+                   << " abort=" << abort_rc << " destroy=" << destroy_rc;
+        acl_disabled_ = true;
+        return false;
+    });
 }
 
 Status LocalCopyEngine::createStreamsLocked() {
@@ -540,6 +535,12 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         return flag_status;
     }
 
+    auto discard_group = [&](const char* error) {
+        std::erase_if(completion_events, DestroyEventInContext);
+        freeHostFlags(*group);
+        recycleGroupLocked(std::move(group));
+        return Status::InternalError(error);
+    };
     const size_t stream_count = group->stream_count;
     // Reserve all events before issuing DMA so allocation failure stays local.
     completion_events.resize(stream_count);
@@ -547,13 +548,9 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         auto ret = aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC);
         if (ret != ACL_ERROR_NONE) {
             event = nullptr;
-            std::erase_if(completion_events, DestroyEventInContext);
-            freeHostFlags(*group);
-            recycleGroupLocked(std::move(group));
             LOG(ERROR) << "aclrtCreateEventWithFlag failed on device "
                        << device_id_ << ", ret=" << ret;
-            return Status::InternalError(
-                "Create ACL copy event failed" LOC_MARK);
+            return discard_group("Create ACL copy event failed" LOC_MARK);
         }
     }
     auto issue_stream = [&](size_t stream_index) {
@@ -594,10 +591,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         // Drain queued writes before releasing this unpublished group's flags.
         failed_handles = failAndRecreateLocked(nullptr, /*use_ubdma=*/false);
         if (!acl_disabled_ || streams_.empty()) {
-            std::erase_if(completion_events, DestroyEventInContext);
-            freeHostFlags(*group);
-            recycleGroupLocked(std::move(group));
-            return Status::InternalError("ACL copy submission failed" LOC_MARK);
+            return discard_group("ACL copy submission failed" LOC_MARK);
         }
         group->failed = true;
     }
