@@ -13,13 +13,12 @@ namespace jit {
 static constexpr const char *kElasticDispatchJitEntryName =
     "mooncake_ep_jit_elastic_dispatch_kernel";
 
-// Only the scale-up NVLink, no-CPU-sync, alignment-1 modes are supported,
-// matching the instantiations of the prebuilt path.
+// With hybrid mode disabled, the scale-up team can span multiple nodes.
 static std::string elastic_dispatch_jit_source(
-    const char *ops_name, bool reuse_slot_indices, int num_notify_warps,
-    int num_dispatch_warps, int num_sms, int num_scaleup_ranks,
-    int num_hidden_bytes, int num_sf_packs, int num_max_tokens_per_rank,
-    int num_experts, int num_topk) {
+    const char *ops_name, bool is_scaleup_nvlink, bool reuse_slot_indices,
+    int num_notify_warps, int num_dispatch_warps, int num_sms,
+    int num_scaleup_ranks, int num_hidden_bytes, int num_sf_packs,
+    int num_max_tokens_per_rank, int num_experts, int num_topk) {
     std::ostringstream source;
     source << "#include <mooncake_ep_configs.cuh>\n"
            << "#include <elastic/mooncake_ep_elastic_dispatch_official.cuh>\n"
@@ -31,7 +30,8 @@ static std::string elastic_dispatch_jit_source(
            << " * 32, 1)\n"
            << "void " << kElasticDispatchJitEntryName << "(\n"
            << "    const mooncake::elastic::DispatchKernelArgs<Ops> p) {\n"
-           << "    mooncake::elastic::dispatch_kernel_impl<Ops, true, false, "
+           << "    mooncake::elastic::dispatch_kernel_impl<Ops, "
+           << (is_scaleup_nvlink ? "true" : "false") << ", false, "
            << (reuse_slot_indices ? "true" : "false") << ", " << num_sms << ", "
            << num_notify_warps << ", " << num_dispatch_warps << ", "
            << num_scaleup_ranks << ", " << num_hidden_bytes << ", "
@@ -43,6 +43,7 @@ static std::string elastic_dispatch_jit_source(
 }
 
 void launch_elastic_dispatch_jit(ElasticTransportBackend backend,
+                                 bool is_scaleup_nvlink,
                                  bool reuse_slot_indices, int num_notify_warps,
                                  int num_dispatch_warps, int num_sms,
                                  int num_scaleup_ranks, int num_hidden_bytes,
@@ -55,6 +56,7 @@ void launch_elastic_dispatch_jit(ElasticTransportBackend backend,
 
     std::uint64_t key = kRuntimeKeySeed;
     key = runtime_key_mix(key, ops_name);
+    key = runtime_key_mix(key, static_cast<std::uint64_t>(is_scaleup_nvlink));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(reuse_slot_indices));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_notify_warps));
     key = runtime_key_mix(key, static_cast<std::uint64_t>(num_dispatch_warps));
@@ -86,18 +88,19 @@ void launch_elastic_dispatch_jit(ElasticTransportBackend backend,
 
     std::string variant_name;
     std::ostringstream name;
-    name << "elastic_dispatch_" << ops_name << "_reuse" << reuse_slot_indices
-         << "_nw" << num_notify_warps << "_dw" << num_dispatch_warps << "_sm"
-         << num_sms << "_r" << num_scaleup_ranks << "_hb" << num_hidden_bytes
-         << "_sfp" << num_sf_packs << "_t" << num_max_tokens_per_rank << "_e"
-         << num_experts << "_topk" << num_topk;
+    name << "elastic_dispatch_" << ops_name << "_nvlink" << is_scaleup_nvlink
+         << "_reuse" << reuse_slot_indices << "_nw" << num_notify_warps << "_dw"
+         << num_dispatch_warps << "_sm" << num_sms << "_r" << num_scaleup_ranks
+         << "_hb" << num_hidden_bytes << "_sfp" << num_sf_packs << "_t"
+         << num_max_tokens_per_rank << "_e" << num_experts << "_topk"
+         << num_topk;
     variant_name = name.str();
 
     if (status != JitKernelStatus::kLaunchFailed) {
         const std::string source = elastic_dispatch_jit_source(
-            ops_name, reuse_slot_indices, num_notify_warps, num_dispatch_warps,
-            num_sms, num_scaleup_ranks, num_hidden_bytes, num_sf_packs,
-            num_max_tokens_per_rank, num_experts, num_topk);
+            ops_name, is_scaleup_nvlink, reuse_slot_indices, num_notify_warps,
+            num_dispatch_warps, num_sms, num_scaleup_ranks, num_hidden_bytes,
+            num_sf_packs, num_max_tokens_per_rank, num_experts, num_topk);
         variant.variant_name = variant_name;
         variant.source = source;
         status = launch_jit_kernel(variant, const_cast<void *>(args), stream,

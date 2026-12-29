@@ -17,6 +17,10 @@ pub struct MemoryRegistration {
 // ---------------------------------------------------------------------------
 
 pub trait StoreTransport: Send + Sync {
+    fn uses_auto_gid(&self) -> bool {
+        false
+    }
+
     fn segment_name(&self) -> Result<String>;
     fn rpc_server_address(&self) -> Result<(String, u16)>;
     fn open_segment(&self, segment_name: &str) -> Result<u64>;
