@@ -1608,7 +1608,13 @@ fn promote_materialized_cold_backing(
             release_owner_restore_reservation(storage_owner, route, &reservation, "route_race");
             Ok(None)
         }
-        Err(error @ StoreError::RouteCasUnknown(_)) => Err(error),
+        Err(error @ StoreError::RouteCasUnknown(_)) => {
+            storage_owner
+                .allocator
+                .lock()
+                .quarantine_reservation(&reservation, &route.key);
+            Err(error)
+        }
         Err(error) => {
             release_owner_restore_reservation(storage_owner, route, &reservation, "error");
             Err(error)
@@ -2437,6 +2443,10 @@ pub(in super::super) fn execute_owner_cold_restore_cas_phase(
             );
         }
         Err(error @ StoreError::RouteCasUnknown(_)) => {
+            storage_owner
+                .allocator
+                .lock()
+                .quarantine_reservation(&ctx.reservation, &ctx.route.key);
             warn!(
                 runtime = %storage_owner.runtime,
                 route_key = %ctx.route.key.0,

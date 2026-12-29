@@ -1453,6 +1453,29 @@ impl LocalAllocatorState {
         self.unknown_bytes != 0 && self.unknown_bytes > (self.usage_bytes().1 / 100).min(1 << 30)
     }
 
+    fn quarantine_reservation(
+        &mut self,
+        reservation: &mooncake_store_core::SegmentReservation,
+        key: &ObjectKey,
+    ) {
+        let span = AllocationSpan {
+            segment_name: reservation.segment_name.clone(),
+            offset_bytes: reservation.offset_bytes,
+            length_bytes: reservation.length_bytes,
+        };
+        let Some(identity) = self.allocation_identity(&span) else {
+            return;
+        };
+        if identity.allocation_id != reservation.allocation_id
+            || !self.pending_allocations.contains_key(&span)
+        {
+            return;
+        }
+        // A delayed CAS can publish this generation after the reservation expires.
+        self.mark_pending_publication(reservation, now_ms());
+        self.quarantine_publication(&identity, Some(key.clone()));
+    }
+
     fn quarantine_publication(&mut self, identity: &AllocationIdentity, key: Option<ObjectKey>) {
         let span = AllocationSpan {
             segment_name: identity.segment_name.clone(),

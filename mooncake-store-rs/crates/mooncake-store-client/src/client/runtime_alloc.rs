@@ -129,23 +129,7 @@ impl StoreClient {
                 .iter()
                 .filter(|r| r.owner == self.lease.runtime)
             {
-                let span = AllocationSpan {
-                    segment_name: reservation.segment_name.clone(),
-                    offset_bytes: reservation.offset_bytes,
-                    length_bytes: reservation.length_bytes,
-                };
-                let Some(identity) = allocator.allocation_identity(&span) else {
-                    continue;
-                };
-                if identity.allocation_id != reservation.allocation_id
-                    || !allocator.pending_allocations.contains_key(&span)
-                {
-                    continue;
-                }
-                // A timeout does not cancel an in-flight CAS. Keep the exact generation
-                // out of the deadline-based orphan scan until publication is resolved.
-                allocator.mark_pending_publication(reservation, now_ms());
-                allocator.quarantine_publication(&identity, Some(key.clone()));
+                allocator.quarantine_reservation(reservation, key);
             }
             return;
         }

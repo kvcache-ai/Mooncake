@@ -265,6 +265,7 @@ fn offload_waves_retry_all_claims_after_prepare_lookup_failure() {
 struct LostColdCasReply {
     inner: Arc<dyn RouteDirectory>,
     batch_error: bool,
+    delayed: Option<Arc<OnceLock<ObjectRoute>>>,
 }
 
 impl RouteDirectory for LostColdCasReply {
@@ -283,6 +284,18 @@ impl RouteDirectory for LostColdCasReply {
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
     ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+        if let (Some(delayed), Some(route)) = (&self.delayed, next) {
+            if self
+                .inner
+                .get_object_route(observer, key)?
+                .is_some_and(|r| r.replicas.is_empty())
+            {
+                delayed.set(route.clone()).unwrap();
+                return Err(
+                    StoreError::Transport("delayed restore CAS".into()).into_route_cas_unknown()
+                );
+            }
+        }
         let cas = self
             .inner
             .compare_and_swap_object_route(observer, key, expected, next)?;
@@ -316,8 +329,18 @@ impl RouteDirectory for LostColdCasReply {
 
 #[test]
 fn route_cas_unknown_retains_cold_payload_and_owner_restore_allocation() {
+    check_cold_cas_reply(false);
+}
+
+#[test]
+fn route_cas_unknown_delayed_owner_restore_survives_cleanup() {
+    check_cold_cas_reply(true);
+}
+
+fn check_cold_cas_reply(delay_restore: bool) {
     let _guard = enable_cold_tier_for_test();
     for batch_error in [false, true] {
+        let delayed = delay_restore.then(|| Arc::new(OnceLock::new()));
         let name = format!("cold-unknown-{batch_error}");
         let device = format!("{name}-0");
         let client = wave_client(&name, 1, 1, false, false);
@@ -332,6 +355,7 @@ fn route_cas_unknown_retains_cold_payload_and_owner_restore_allocation() {
             Arc::new(LostColdCasReply {
                 inner: client.route_directory.clone(),
                 batch_error,
+                delayed: delayed.clone(),
             }),
             ColdTierOffloadPriorityConfig::default(),
         );
@@ -381,6 +405,32 @@ fn route_cas_unknown_retains_cold_payload_and_owner_restore_allocation() {
                 cold_tier::promote_owned_materialized_route_by_key(&owner, &cold.key),
                 Err(StoreError::RouteCasUnknown(_))
             ));
+        }
+        if let Some(delayed) = delayed {
+            let next = delayed.get().unwrap();
+            let replica = &next.replicas[0];
+            let span = AllocationSpan {
+                segment_name: replica.segment_name.clone(),
+                offset_bytes: replica.segment_offset,
+                length_bytes: replica.length,
+            };
+            // Expire the restore lease before the delayed CAS reaches the directory.
+            if let Some(PendingAllocation::Legacy { deadline_ms }) =
+                owner.allocator.lock().pending_allocations.get_mut(&span)
+            {
+                *deadline_ms = 0;
+            }
+            client
+                .release_stale_local_allocations(&BTreeSet::new())
+                .unwrap();
+            assert!(
+                client
+                    .route_ops()
+                    .compare_and_swap_route(&cold.key, Some(cold.version), Some(next))
+                    .unwrap()
+                    .applied
+            );
+            assert_eq!(client.get("lost-reply").unwrap(), vec![17; 32]);
         }
         let restored = client.query_route("lost-reply").unwrap().unwrap();
         let replica = &restored.replicas[0];
