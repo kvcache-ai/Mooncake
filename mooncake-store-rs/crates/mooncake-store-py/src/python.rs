@@ -1315,13 +1315,27 @@ impl PyMooncakeDistributedStore {
         let values = match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
                 let mut values = Vec::with_capacity(keys.len());
+                let mut any_hit = false;
                 for key in keys {
                     let (status, value) = dummy.get(&key, tenant)?;
-                    if status == 0 {
-                        values.push(value);
-                    } else {
-                        values.push(Vec::new());
+                    match status {
+                        0 => {
+                            any_hit = true;
+                            values.push(value);
+                        }
+                        // Dummy Get reserves -1 for NotFound. Other errors fail the RPC.
+                        -1 => values.push(Vec::new()),
+                        _ => {
+                            return Err(StoreError::InvalidState(format!(
+                                "unexpected dummy get status {status}"
+                            )));
+                        }
                     }
+                }
+                if !any_hit && !values.is_empty() {
+                    return Err(StoreError::NotFound(
+                        "no resolvable objects in batch".into(),
+                    ));
                 }
                 Ok(values)
             })
@@ -2373,9 +2387,19 @@ mod tests {
     }
 
     fn build_dummy_store(name: &str) -> (PyMooncakeDistributedStore, DummyStoreServerHandle) {
+        build_dummy_store_with_metadata(name, Arc::new(InMemoryMetadataBackend::new()))
+    }
+
+    fn build_dummy_store_with_metadata(
+        name: &str,
+        metadata: Arc<dyn MetadataBackend>,
+    ) -> (PyMooncakeDistributedStore, DummyStoreServerHandle) {
         let dispatcher = Arc::new(
-            StoreDispatcher::spawn(build_client(name), format!("dummy-dispatcher-{name}"))
-                .expect("dummy dispatcher should spawn"),
+            StoreDispatcher::spawn(
+                build_client_with_metadata(name, metadata),
+                format!("dummy-dispatcher-{name}"),
+            )
+            .expect("dummy dispatcher should spawn"),
         );
         dispatcher
             .register_local_memory()
@@ -4018,6 +4042,47 @@ mod tests {
     }
 
     #[test]
+    fn dummy_batch_get_distinguishes_all_missing_from_empty_input() {
+        init_python();
+        let (mut store, server) = build_dummy_store("py-dummy-batch-get-missing");
+        Python::with_gil(|py| {
+            assert!(store.batch_get(py, vec![], None).unwrap().is_empty());
+            let err = store
+                .batch_get(py, vec!["a".into(), "b".into()], None)
+                .expect_err("all keys missing must fail");
+            assert!(err.is_instance_of::<PyKeyError>(py));
+            assert!(err.to_string().contains("no resolvable objects in batch"));
+        });
+        store.close();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn dummy_batch_get_propagates_route_lookup_failure() {
+        init_python();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let metadata = BlockingHealthMetadata::new(
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            tx,
+        )
+        .with_fail_route_lookup(Arc::new(AtomicBool::new(true)));
+        let (mut store, server) =
+            build_dummy_store_with_metadata("py-dummy-batch-get-error", Arc::new(metadata));
+        Python::with_gil(|py| {
+            let err = store
+                .batch_get(py, vec!["a".into()], None)
+                .expect_err("route lookup failures must propagate");
+            assert!(err.is_instance_of::<PyRuntimeError>(py));
+            assert!(err.to_string().contains("injected route lookup failure"));
+        });
+        store.close();
+        server.shutdown().unwrap();
+    }
+
+    #[test]
     fn dummy_batch_get_returns_empty_bytes_for_missing_keys() {
         init_python();
         let (mut store, server) = build_dummy_store("py-dummy-batch-get-partial");
@@ -4039,11 +4104,7 @@ mod tests {
 
         Python::with_gil(|py| {
             let batch = store
-                .batch_get(
-                    py,
-                    vec!["alpha".to_string(), "missing".to_string()],
-                    None,
-                )
+                .batch_get(py, vec!["alpha".to_string(), "missing".to_string()], None)
                 .expect("dummy batch_get should succeed with a partial miss");
             assert_eq!(batch.len(), 2);
             assert_eq!(batch[0].bind(py).as_bytes(), b"one");

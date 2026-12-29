@@ -865,7 +865,7 @@ impl StoreDispatcher {
     pub async fn get(&self, request: pb::GetRequest) -> Result<pb::GetReply, StoreError> {
         let hot_cache = self.hot_cache.clone();
         let scope = self.default_scope.rpc_scope(&request.tenant);
-        self.run_async(move |client| Ok(execute_get(client, hot_cache.as_ref(), scope, request)))
+        self.run_async(move |client| execute_get(client, hot_cache.as_ref(), scope, request))
             .await
     }
 
@@ -1238,13 +1238,14 @@ fn execute_get(
     hot_cache: Option<&Arc<LocalHotCache>>,
     scope: CompatObjectScope,
     request: pb::GetRequest,
-) -> pb::GetReply {
+) -> Result<pb::GetReply, StoreError> {
     match execute_get_value(client, hot_cache, scope, request.key) {
-        Ok(value) => pb::GetReply { status: 0, value },
-        Err(_) => pb::GetReply {
+        Ok(value) => Ok(pb::GetReply { status: 0, value }),
+        Err(StoreError::NotFound(_)) => Ok(pb::GetReply {
             status: -1,
             value: Vec::new(),
-        },
+        }),
+        Err(error) => Err(error),
     }
 }
 
