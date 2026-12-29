@@ -131,10 +131,6 @@ pub trait ColdTierControlService: Send + Sync {
         length: u64,
         checksum: Option<u64>,
     ) -> Result<ObjectRoute>;
-
-    fn pin_for_read(&self, _slots: &[(SegmentName, u64)]) -> u64 {
-        0
-    }
 }
 
 pub struct UnsupportedColdTierControlService;
@@ -531,24 +527,5 @@ impl ControlPlaneClient {
                 .await;
             });
         });
-    }
-
-    #[allow(dead_code)]
-    pub fn pin_for_read(
-        &self,
-        lease: &ClientLease,
-        segment_names: Vec<String>,
-        segment_offsets: Vec<u64>,
-    ) -> Result<u64> {
-        let channel = self.channel_for(lease)?;
-        let request = pb::PinForReadRequest {
-            segment_names,
-            segment_offsets,
-        };
-        let reply = self.rpc(
-            move |mut client| async move { client.pin_for_read(Request::new(request)).await },
-            channel,
-        )?;
-        Ok(reply.pinned)
     }
 }

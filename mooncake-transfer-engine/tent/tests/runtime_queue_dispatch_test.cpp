@@ -804,28 +804,49 @@ TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
 
     // The poll runs under the queue lock, so the first poll must return
     // quickly. Otherwise the second waitTransfer cannot link its own
-    // deadline. Once both threads have polled, the next poll sleeps past the
-    // shorter deadline and completes the in-window request.
+    // deadline. Track the two explicit waiter threads (ignoring background
+    // progress_worker_ polls); once both waiters have polled after linking
+    // their deadlines, sleep past the shorter deadline and complete the
+    // in-window request.
     struct SeenWaiters {
         std::mutex mu;
-        std::thread::id ids[2]{};
+        std::thread::id short_id{};
+        std::thread::id long_id{};
+        bool short_polled{false};
+        bool long_polled{false};
         std::atomic<bool> both{false};
         std::atomic<bool> slow_started{false};
 
-        void note() {
+        void registerShort(std::thread::id id) {
+            std::lock_guard<std::mutex> lk(mu);
+            short_id = id;
+        }
+
+        void registerLong(std::thread::id id) {
+            std::lock_guard<std::mutex> lk(mu);
+            long_id = id;
+        }
+
+        bool noteWaiterAndCheckBothReady() {
             std::lock_guard<std::mutex> lk(mu);
             const auto id = std::this_thread::get_id();
-            if (ids[0] == std::thread::id{})
-                ids[0] = id;
-            else if (ids[0] != id && ids[1] == std::thread::id{})
-                ids[1] = id;
-            if (ids[1] != std::thread::id{}) both.store(true);
+            if (id != std::thread::id{} && id == short_id) {
+                short_polled = true;
+            } else if (id != std::thread::id{} && id == long_id) {
+                long_polled = true;
+            } else {
+                return false;
+            }
+            if (short_polled && long_polled) {
+                both.store(true);
+                return true;
+            }
+            return false;
         }
     } seen;
     auto fake_rdma = std::make_shared<FakeTransport>(
         RDMA, [&seen](const Request& request, int) {
-            seen.note();
-            if (!seen.both.load())
+            if (!seen.noteWaiterAndCheckBothReady())
                 return TransferStatus{TransferStatusEnum::PENDING, 0};
             if (!seen.slow_started.exchange(true))
                 std::this_thread::sleep_for(std::chrono::milliseconds(600));
@@ -852,9 +873,11 @@ TEST(RuntimeQueueDispatch, EarlierDeadlineStillCancelsWhenAnotherWaitIsArmed) {
     Status short_status;
     Status long_status;
     std::thread short_wait([&] {
+        seen.registerShort(std::this_thread::get_id());
         short_status = engine.waitTransfer(batch, &short_statuses, 500);
     });
     std::thread long_wait([&] {
+        seen.registerLong(std::this_thread::get_id());
         long_status = engine.waitTransfer(batch, &long_statuses, 5000);
     });
     short_wait.join();

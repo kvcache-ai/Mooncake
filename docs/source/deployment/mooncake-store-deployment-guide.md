@@ -786,7 +786,6 @@ KV Cache Sharing and Isolation<kv-cache-sharing-and-isolation>
 SSD Storage<ssd/index>
 Object Storage Offload<object-storage-offload>
 HF3FS USRBIO Adapter (Experimental)<../getting_started/plugin-usage/3FS-USRBIO-Plugin>
-../getting_started/observability
 :::
 
 ---
@@ -951,6 +950,7 @@ mooncake_master \
 | `--allow_evict_soft_pinned_objects` | `true` | Allow evicting soft-pinned objects |
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
+| `--eviction_age_ms_per_prefix_token` | `16` | Finite, non-negative milliseconds per token for `ReplicateConfig.prefix_positions`. The Master checks the effective value at startup, including on HA standbys. Only affects memory eviction of eligible ungrouped objects. The adjustment is capped at 4,294,967,295 ms per object. Set `0` to disable the adjustment. |
 | `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
@@ -1179,6 +1179,7 @@ is required.
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | Master | `0.7` | Usage ratio targeted by an eviction cycle. |
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
+| `MOONCAKE_DFS_READ_THREADS` | Clients | `16` for `posix`, `1` otherwise | Extra worker threads that run DFS batch reads in parallel with the calling thread. `1` or less keeps reads serial; values above `128` are clamped. Ignored by adapters with batched I/O such as `hf3fs`. |
 
 #### Growing DFS capacity online
 
@@ -1499,6 +1500,7 @@ mooncake_client \
 |------|---------|-------------|
 | `--host` | `0.0.0.0` | Client service bind host. Accepts `ip:port` to specify the data plane port for TransferEngine |
 | `--port` | `50052` | Client RPC listen port (dummy↔real client control plane) |
+| `--ipc_socket_path` | empty | Unix socket that dummy clients use to pass shared-memory fds. A value starting with `/` is a filesystem socket, needed when dummy clients run in another pod (share the parent directory, e.g. via `hostPath`); any other value is a Linux abstract socket. Empty falls back to `$MOONCAKE_IPC_SOCKET_PATH`, then `@mooncake_client_<port>.sock`. Dummy clients must use the same value. A filesystem socket is created with mode `0660`, so dummy clients must run with the real client's uid or in the socket's group: use the same `runAsUser`, or the same `runAsGroup`, in both Pods (`fsGroup` alone is not applied to `hostPath` volumes). The parent directory must not be writable by other users (e.g. `0750`, or `0770` owned by the shared group), since anyone who can write it can replace the socket or its `<path>.lock` file. The lock file ensures only one real client owns the path |
 | `--global_segment_size` | `4 GB` | Global segment size contributed by the client |
 | `--master_server_address` | `127.0.0.1:50051` | Master service address |
 | `--metadata_server` | `http://127.0.0.1:8080/metadata` | Transfer Engine metadata service |

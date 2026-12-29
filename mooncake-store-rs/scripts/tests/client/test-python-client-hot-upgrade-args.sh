@@ -42,9 +42,6 @@ native.MooncakeDistributedStore = lambda: object()
 native.MooncakeHostMemAllocator = lambda *args, **kwargs: None
 native.BufferPool = type("BufferPool", (), {})
 native.ReplicateConfig = type("ReplicateConfig", (), {})
-native.ParallelAxis = type("ParallelAxis", (), {})
-native.TensorParallelism = type("TensorParallelism", (), {})
-native.ReadTarget = type("ReadTarget", (), {})
 trace_state = {"filters": []}
 def init_tracing(trace_filter=None):
     trace_state["filters"].append(trace_filter)
@@ -59,11 +56,6 @@ def start_metrics_server(bind_addr="127.0.0.1:0"):
 native.start_metrics_server = start_metrics_server
 native.stop_metrics_server = lambda: None
 native.metrics_server_address = lambda: metrics_state["address"]
-for name, value in {
-    "AXIS_DP": 1, "AXIS_TP": 2, "AXIS_EP": 3, "AXIS_PP": 4,
-    "READ_MODE_AS_STORED": 1, "READ_MODE_SHARD": 2, "READ_MODE_FULL": 3,
-}.items():
-    setattr(native, name, lambda value=value: value)
 sys.modules["mooncake._store_rs"] = native
 
 module = importlib.import_module("mooncake.store.rs.store")

@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <thread>
 
@@ -43,7 +44,7 @@ class FakeRunner : public BenchRunner {
     }
     double runSingleTransfer(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                              OpCode, uint64_t, IntentType,
-                             const uint64_t* = nullptr) override {
+                             BatchLayout = {}) override {
         return running() ? 1.0 : -1.0;
     }
 
@@ -61,6 +62,55 @@ class FakeRunner : public BenchRunner {
         return targetSlotAddress(base, length, bytes, slot_id);
     }
 };
+
+class MemoryRunner : public FakeRunner {
+   public:
+    enum Fault {
+        None,
+        SwapTargets,
+        WriteGap,
+        SkipRead,
+        FailTransfer
+    } fault = None;
+    double runSingleTransfer(uint64_t local, uint64_t, uint64_t remote,
+                             uint64_t size, uint64_t count, OpCode op, uint64_t,
+                             IntentType, BatchLayout batch) override {
+        if (op == READ && fault == SkipRead) return 1;
+        if (batch.ranges && fault == FailTransfer) return -1;
+        for (size_t i = 0; i < count; ++i) {
+            auto r = batch.at(i, size);
+            if (batch.ranges && fault == SwapTargets && i < 2)
+                r.target_offset = batch.ranges[1 - i].target_offset;
+            auto* src = reinterpret_cast<uint8_t*>(local + r.source_offset);
+            auto* dst = reinterpret_cast<uint8_t*>(remote + r.target_offset);
+            if (op == READ) std::swap(src, dst);
+            std::memcpy(dst, src, r.length);
+        }
+        if (batch.ranges && fault == WriteGap)
+            reinterpret_cast<uint8_t*>(remote)[5] = 7;
+        return 1;
+    }
+};
+
+TEST(BenchRunnerTest, IndependentWriteReadbackChecksMappingGapsAndGuards) {
+    MemoryRunner runner;
+    // A 12-byte scratch region splits the first range across two reads.
+    const WriteLayout layout{{{0, 10, 4}, {8, 1, 4}, {4, 23, 3}}, 12, 26, 11};
+    for (auto fault :
+         {MemoryRunner::None, MemoryRunner::SwapTargets, MemoryRunner::WriteGap,
+          MemoryRunner::SkipRead, MemoryRunner::FailTransfer}) {
+        std::vector<uint8_t> local(14, 123), target(28, 123);
+        runner.fault = fault;
+        int rc = runner.checkWriteLayout(
+            reinterpret_cast<uint64_t>(local.data() + 1), 1,
+            reinterpret_cast<uint64_t>(target.data() + 1), layout);
+        EXPECT_EQ(rc, fault == MemoryRunner::None ? 0 : -1) << fault;
+        EXPECT_EQ(local.front(), 123);
+        EXPECT_EQ(local.back(), 123);
+        EXPECT_EQ(target.front(), 123);
+        EXPECT_EQ(target.back(), 123);
+    }
+}
 
 TEST(BenchRunnerTest, RunsEveryTaskAndReusesThePool) {
     FakeRunner runner;

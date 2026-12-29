@@ -306,6 +306,77 @@ TEST_P(MasterServiceEvictScenarioTest, EvictsExactOldestObjectsAtLowRatio) {
         .Then(IndexedObjects(kExpectedEvicted, kObjectCount).AreReadable());
 }
 
+// Each object is 1 ms newer and 10 tokens deeper than the previous one; at
+// 16 ms per token depth outweighs recency, so the deepest go first.
+TEST_P(MasterServiceEvictScenarioTest, EvictsDeepestPrefixPositionsFirst) {
+    constexpr size_t kObjectCount = 400;
+    constexpr size_t kExpectedEvicted = 20;
+
+    auto config = EvictConfig();
+    config.eviction_age_ms_per_prefix_token = 16.0;
+    MasterScenario scenario("evict deepest prefix positions first", config);
+    scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+        .Given(IndexedObjects(0, kObjectCount)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .AtPrefixPositionsFrom(0, 10)
+                   .ExpiredFrom(ExpiredBase(), std::chrono::milliseconds(1)))
+        .When(EvictMemory(0.05))
+        .Then(ReadableCount(IndexedObjects(0, kObjectCount),
+                            kObjectCount - kExpectedEvicted))
+        .Then(IndexedObjects(0, kObjectCount - kExpectedEvicted).AreReadable())
+        .Then(IndexedObjects(kObjectCount - kExpectedEvicted, kObjectCount)
+                  .DoNotExist());
+}
+
+TEST_P(MasterServiceEvictScenarioTest, AHugePrefixPositionStillRanksOldest) {
+    constexpr size_t kObjectCount = 400;
+    constexpr size_t kExpectedEvicted = 20;
+    constexpr size_t kDeep = kObjectCount - kExpectedEvicted;
+
+    auto config = EvictConfig();
+    config.eviction_age_ms_per_prefix_token = 16.0;
+    MasterScenario scenario("huge prefix position still ranks oldest", config);
+    scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+        .Given(IndexedObjects(0, kDeep)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .ExpiredFrom(ExpiredBase()))
+        .Given(IndexedObjects(kDeep, kObjectCount)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .AtPrefixPositionsFrom(uint64_t{1} << 40, 0)
+                   .ExpiredFrom(ExpiredBase() + std::chrono::minutes(1)))
+        .When(EvictMemory(0.05))
+        .Then(ReadableCount(IndexedObjects(0, kObjectCount), kDeep))
+        .Then(IndexedObjects(0, kDeep).AreReadable())
+        .Then(IndexedObjects(kDeep, kObjectCount).DoNotExist());
+}
+
+TEST_P(MasterServiceEvictScenarioTest, ZeroAgePerPrefixTokenKeepsLeaseOrder) {
+    constexpr size_t kObjectCount = 400;
+    constexpr size_t kExpectedEvicted = 20;
+
+    auto config = EvictConfig();
+    config.eviction_age_ms_per_prefix_token = 0.0;
+    // Give each lease a distinct bucket. Workers can process tied buckets
+    // in any order. A 10-token step would reverse the order at 16 ms/token.
+    MasterScenario scenario("zero age per prefix token keeps lease order",
+                            config);
+    scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+        .Given(IndexedObjects(0, kObjectCount)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .AtPrefixPositionsFrom(0, 10)
+                   .ExpiredFrom(ExpiredBase(),
+                                metadata::LeaseEvictionIndex::kBucketWidth))
+        .When(EvictMemory(0.05))
+        .Then(ReadableCount(IndexedObjects(0, kObjectCount),
+                            kObjectCount - kExpectedEvicted))
+        .Then(IndexedObjects(0, kExpectedEvicted).DoNotExist())
+        .Then(IndexedObjects(kExpectedEvicted, kObjectCount).AreReadable());
+}
+
 // A put of an object the store already holds renews its lease, as a read does:
 // the oldest object, put again, is no longer the first to go.
 TEST_P(MasterServiceEvictScenarioTest, PutOfHeldObjectRenewsItsEvictionRank) {
@@ -963,6 +1034,7 @@ TEST_P(MasterServiceEvictScenarioTest,
     config.default_kv_lease_ttl = 0;
 
     MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     const UUID owner_id = generate_uuid();
     Segment seg;
     seg.id = generate_uuid();
@@ -975,18 +1047,20 @@ TEST_P(MasterServiceEvictScenarioTest,
     ReplicateConfig rep_cfg;
     rep_cfg.replica_num = 1;
     MasterServiceTestPeer peer(service);
+    constexpr auto kIdlePollInterval = std::chrono::milliseconds(1000);
+    peer.SetMemoryEvictionIdleSleepForTesting(kIdlePollInterval);
 
     auto wait_until_idle = [&](const std::string& stage) {
         const auto wait_start = std::chrono::steady_clock::now();
         bool idle = false;
         while (std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - wait_start)
-                   .count() < 200) {
+                   .count() < 2000) {
             if (peer.IsEvictionWaitingForNextCycleForTesting()) {
                 idle = true;
                 break;
             }
-            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         ASSERT_TRUE(idle) << "eviction thread did not park at stage=" << stage;
     };
@@ -996,7 +1070,8 @@ TEST_P(MasterServiceEvictScenarioTest,
     ASSERT_NO_FATAL_FAILURE(wait_until_idle("initial"));
 
     // Warm up one high-watermark wave before timing so worker-pool creation
-    // (when GetParam() == 4) does not skew wake-latency measurements.
+    // (when GetParam() == 4) does not skew wake-latency measurements, and so
+    // the coordinator re-parks with kIdlePollInterval.
     auto trigger_and_wait_wave = [&](const std::string& prefix) {
         size_t seq = 0;
         // Top up to 12/16 MB (75%, strictly below 80% watermark).
@@ -1032,13 +1107,13 @@ TEST_P(MasterServiceEvictScenarioTest,
         bool evicted = false;
         while (std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - wave_start)
-                   .count() < 200) {
+                   .count() < 2000) {
             if (service.GetKeyCount() <= 11 &&
                 peer.IsEvictionWaitingForNextCycleForTesting()) {
                 evicted = true;
                 break;
             }
-            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         ASSERT_TRUE(evicted)
             << "prefix=" << prefix << " keys=" << service.GetKeyCount()
@@ -1047,8 +1122,10 @@ TEST_P(MasterServiceEvictScenarioTest,
 
     ASSERT_NO_FATAL_FAILURE(trigger_and_wait_wave("warmup"));
 
-    // Run 8 separate high-watermark waves; 10ms fallback polling requires
-    // >= 70ms across 8 waves, whereas event-driven wakeup finishes in a few ms.
+    // Run 8 separate high-watermark waves with fallback idle polling set to
+    // 1000ms: even a single missed wakeup would stall for >= 1000ms (and 8
+    // polling waves would take >= 8000ms), while event-driven wakeups finish
+    // all 8 waves well within one poll interval even under CI CPU contention.
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t wave = 0; wave < 8; ++wave) {
         ASSERT_NO_FATAL_FAILURE(
@@ -1057,9 +1134,9 @@ TEST_P(MasterServiceEvictScenarioTest,
     const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-    EXPECT_LT(total_ms, 50)
-        << "8 high-watermark wakeup waves should complete well under 7x10ms "
-           "polling interval";
+    EXPECT_LT(total_ms, kIdlePollInterval.count())
+        << "8 high-watermark wakeup waves should complete within a single "
+        << kIdlePollInterval.count() << "ms idle polling interval";
 }
 
 }  // namespace

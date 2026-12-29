@@ -377,9 +377,8 @@ def main():
                 f"{describe_spread(evicted_spread)}); the two sides served "
                 f"different key populations"
             )
-        verdicts.append(evicted_verdict)
 
-    verdict = worst_verdict(verdicts)
+    verdict = worst_verdict(verdicts) if evicted_verdict == PASS else evicted_verdict
     for reason in reasons:
         print(f"gate: {reason}", file=sys.stderr)
     result = {

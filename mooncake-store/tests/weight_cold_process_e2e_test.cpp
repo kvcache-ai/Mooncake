@@ -36,6 +36,17 @@ constexpr size_t kSessionPayloadBytes = 256 * kMiB;
 constexpr size_t kSessionChunkBytes = 4 * kMiB;
 constexpr size_t kOwnerRssBudgetBytes = 192 * kMiB;
 constexpr size_t kDataPlaneRssBudgetBytes = 224 * kMiB;
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAddressSanitizerEnabled = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kAddressSanitizerEnabled = true;
+#else
+constexpr bool kAddressSanitizerEnabled = false;
+#endif
+#else
+constexpr bool kAddressSanitizerEnabled = false;
+#endif
 
 void Require(bool success, const std::string& message) {
     if (!success) throw std::runtime_error(message);
@@ -620,6 +631,7 @@ class WeightColdProcessE2ETest : public ::testing::Test {
         ASSERT_TRUE(wait_ready(owner_ready));
         const auto first_owner_pid = owner_.pid();
         const auto baseline = ProcessMemoryBytes(first_owner_pid, "VmRSS");
+        const auto baseline_hwm = ProcessMemoryBytes(first_owner_pid, "VmHWM");
 
         const auto producer_ready = directory_ / "producer.report";
         metadata_stop_ = directory_ / "metadata-owner.stop";
@@ -632,7 +644,16 @@ class WeightColdProcessE2ETest : public ::testing::Test {
         const auto import_peak = ProcessMemoryBytes(first_owner_pid, "VmHWM");
         RecordProperty("owner_baseline_rss_bytes", baseline);
         RecordProperty("owner_import_peak_rss_bytes", import_peak);
-        ASSERT_LE(import_peak, owner_rss_budget);
+        if constexpr (kAddressSanitizerEnabled) {
+            // ASan + coverage instrumentation adds ~500 MiB of static shadow /
+            // counter RSS per child process; bound the streaming growth above
+            // the idle child peak while preserving the absolute bound
+            // otherwise.
+            ASSERT_LE(import_peak - std::min(import_peak, baseline_hwm),
+                      owner_rss_budget);
+        } else {
+            ASSERT_LE(import_peak, owner_rss_budget);
+        }
         if (crash) {
             owner_.Stop();
             // Let the original incarnation expire and its ordinary object
@@ -676,6 +697,8 @@ class WeightColdProcessE2ETest : public ::testing::Test {
         ASSERT_TRUE(wait_ready(owner_ready));
         ASSERT_NE(owner_.pid(), first_owner_pid);
         const auto restart_baseline = ProcessMemoryBytes(owner_.pid(), "VmRSS");
+        const auto restart_baseline_hwm =
+            ProcessMemoryBytes(owner_.pid(), "VmHWM");
 
         ExecProcess reader;
         const auto reader_report = directory_ / "reader.report";
@@ -742,8 +765,17 @@ class WeightColdProcessE2ETest : public ::testing::Test {
                        ReadText(reader_report.string() + ".rss"));
         RecordProperty("backend", "bucket");
         RecordProperty("restart_kind", crash ? "crash" : "graceful");
-        ASSERT_LE(read_peak, owner_rss_budget);
-        ASSERT_LE(data_plane_peak_bound, data_plane_rss_budget);
+        if constexpr (kAddressSanitizerEnabled) {
+            ASSERT_LE(read_peak - std::min(read_peak, restart_baseline_hwm),
+                      owner_rss_budget);
+            const size_t sanitizer_child_overhead =
+                3 * std::max(baseline_hwm, restart_baseline_hwm);
+            ASSERT_LE(data_plane_peak_bound,
+                      sanitizer_child_overhead + data_plane_rss_budget);
+        } else {
+            ASSERT_LE(read_peak, owner_rss_budget);
+            ASSERT_LE(data_plane_peak_bound, data_plane_rss_budget);
+        }
     }
 
     void VerifyReattachedOwnerFencing() {

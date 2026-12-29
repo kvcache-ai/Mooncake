@@ -324,6 +324,20 @@ class TestGate(unittest.TestCase):
         self.assertAlmostEqual(out["baseline_read_evicted_pct"], 16.393, places=3)
         self.assertAlmostEqual(out["current_read_evicted_pct"], 36.885, places=3)
 
+    def test_latency_regression_requires_comparable_eviction_shares(self):
+        base = evicted_report(0)
+        current = evicted_report(5)
+        current["put_latency_us"]["p99"] *= 1.3
+
+        proc = run_gate(base, current)
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["verdict"], "inconclusive")
+        self.assertEqual(out["op_metrics"]["put"]["p99_verdict"], "regression")
+
+        comparable = run_gate(base, current, ("--max-read-evicted-pct", "2"))
+        self.assertEqual(comparable.returncode, 1, comparable.stderr)
+
     def test_evicted_shift_stays_inconclusive_however_noisy(self):
         # 1.0% -> 5.1% is a 4.1 point shift; a relative spread of these three
         # samples would be ~33%, and a wide spread must not turn the shift into

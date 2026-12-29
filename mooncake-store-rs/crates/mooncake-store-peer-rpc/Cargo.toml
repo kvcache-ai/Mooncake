@@ -10,6 +10,7 @@ test-support = []
 futures-util = "0.3"
 mooncake-store-core = { path = "../mooncake-store-core" }
 mooncake-store-route = { path = "../mooncake-store-route" }
+mooncake-store-lifecycle = { path = "../mooncake-store-lifecycle" }
 parking_lot.workspace = true
 prost = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

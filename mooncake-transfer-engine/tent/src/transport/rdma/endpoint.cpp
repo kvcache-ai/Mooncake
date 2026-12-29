@@ -155,6 +155,8 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
         slice_queue_.emplace_back(params_->max_qp_wr);
     }
 
+    if (!params_->enable_notifications) return 0;
+
     auto notify_cq = context_->notifyCq()->cq();
     ibv_qp_init_attr notify_attr;
     memset(&notify_attr, 0, sizeof(notify_attr));
@@ -194,24 +196,12 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
     // Allocate one contiguous recv buffer, logically split into
     // kNotifyMaxPendingSends slots. One MR covers every slot so high
     // endpoint counts do not explode ibv_reg_mr.
-    notify_recv_buffer_.resize(kNotifyBufferSize * kNotifyMaxPendingSends);
+    notify_recv_buffer_.reset(new char[kNotifyBufferBytes]);
     notify_recv_mr_ = context_->verbs_.ibv_reg_mr_default(
-        context_->nativePD(), notify_recv_buffer_.data(),
-        notify_recv_buffer_.size(), IBV_ACCESS_LOCAL_WRITE);
+        context_->nativePD(), notify_recv_buffer_.get(), kNotifyBufferBytes,
+        IBV_ACCESS_LOCAL_WRITE);
     if (!notify_recv_mr_) {
         PLOG(ERROR) << "Failed to register notification recv buffer";
-        deconstruct();
-        return -1;
-    }
-
-    // Allocate one contiguous send buffer, logically split into
-    // kNotifyMaxPendingSends slots to avoid DMA-vs-overwrite races.
-    notify_send_buffer_.resize(kNotifyBufferSize * kNotifyMaxPendingSends);
-    notify_send_mr_ = context_->verbs_.ibv_reg_mr_default(
-        context_->nativePD(), notify_send_buffer_.data(),
-        notify_send_buffer_.size(), IBV_ACCESS_LOCAL_WRITE);
-    if (!notify_send_mr_) {
-        PLOG(ERROR) << "Failed to register notification send buffer";
         deconstruct();
         return -1;
     }
@@ -280,7 +270,7 @@ int RdmaEndPoint::deconstructUnlocked() {
                     notify_recv_mr_ = nullptr;
                 }
             }
-            if (!notify_recv_mr_) notify_recv_buffer_.clear();
+            if (!notify_recv_mr_) notify_recv_buffer_.reset();
 
             if (notify_send_mr_) {
                 if (context_->verbs_.ibv_dereg_mr(notify_send_mr_)) {
@@ -290,7 +280,7 @@ int RdmaEndPoint::deconstructUnlocked() {
                     notify_send_mr_ = nullptr;
                 }
             }
-            if (!notify_send_mr_) notify_send_buffer_.clear();
+            if (!notify_send_mr_) notify_send_buffer_.reset();
         } else {
             result = -1;
         }
@@ -802,7 +792,8 @@ static ibv_wr_opcode getOpCode(RdmaSlice* slice) {
 
 int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
                                int qp_index,
-                               const std::function<void(RdmaSlice*)>& on_post) {
+                               const std::function<void(RdmaSlice*)>& on_post,
+                               const std::function<void()>& before_post) {
     const static int kSgeEntries = 1;
     RWSpinlock::ReadGuard guard(lock_);
     if (qp_list_.empty()) return 0;
@@ -826,8 +817,7 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
                    << params_->signal_interval;
         return 0;
     }
-    const int signal_interval =
-        std::min(params_->signal_interval, std::max(1, params_->max_qp_wr / 2));
+    const int signal_interval = params_->effectiveSignalInterval();
     int wr_count = std::min(
         params_->max_qp_wr -
             wr_depth_list_[qp_index].value.load(std::memory_order_relaxed),
@@ -868,7 +858,16 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
     ibv_send_wr* bad_wr = nullptr;
     int sge_idx = 0;
 
+    // The reference this thread currently gives to the slices it posts, and
+    // for how many more slices (see kSlicesPerSharedRef).
+    thread_local SliceEndpointRef tl_ref;
+    thread_local int tl_ref_left = 0;
     auto self = shared_from_this();
+    if (tl_ref_left < wr_count || !tl_ref.refersTo(self)) {
+        tl_ref = SliceEndpointRef(self);
+        tl_ref_left = kSlicesPerSharedRef;
+    }
+    tl_ref_left -= wr_count;
     for (int wr_idx = 0; wr_idx < wr_count; ++wr_idx) {
         auto current = slice_list[wr_idx];
         auto& wr = wr_list[wr_idx];
@@ -879,9 +878,16 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
             sge.length = current->length;
             sge.lkey = current->source_lkey;
         }
-        current->ep_weak_ptr = self;
+        current->ep_weak_ptr = tl_ref;
         current->qp_index = qp_index;
         current->failed = false;
+        // Owed from before the post, as another lane may handle a completion
+        // on a shared queue pair before ibv_post_send() returns. A slice that
+        // owes none has no completion that could change the count meanwhile.
+        if (current->completions_owed.load(std::memory_order_relaxed) == 0)
+            current->completions_owed.store(1, std::memory_order_release);
+        else
+            current->completions_owed.fetch_add(1, std::memory_order_acq_rel);
         if (on_post) on_post(current);
         wr.wr_id = (uint64_t)current;
         wr.opcode = getOpCode(current);
@@ -897,6 +903,7 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
         wr.wr.rdma.rkey = current->target_rkey;
         sge_idx += wr.num_sge;
     }
+    if (before_post) before_post();
 
     int rc = 0;
     {
@@ -919,9 +926,12 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
         auto& queue = slice_queue_[qp_index];
         for (int wr_idx = 0; wr_idx < wr_count; ++wr_idx) {
             auto current = slice_list[wr_idx];
-            if (current->failed) continue;  // never reached the hardware
+            if (current->failed) {  // never reached the hardware
+                current->completions_owed.fetch_sub(1,
+                                                    std::memory_order_acq_rel);
+                continue;
+            }
             queue.push(current);
-            current->completions_owed.fetch_add(1, std::memory_order_acq_rel);
         }
     }
     if (rc) {
@@ -1267,13 +1277,12 @@ bool RdmaEndPoint::decodeNotifyPayload(const char* data, size_t byte_len,
 }
 
 void RdmaEndPoint::postNotifyRecv(size_t idx) {
-    if (!notify_qp_ || !notify_recv_mr_ || idx >= kNotifyMaxPendingSends ||
-        notify_recv_buffer_.size() < (idx + 1) * kNotifyBufferSize)
+    if (!notify_qp_ || !notify_recv_mr_ || idx >= kNotifyMaxPendingSends)
         return;
 
     ibv_sge sge = {};
     sge.addr = reinterpret_cast<uint64_t>(
-        notifySlotPtr(notify_recv_buffer_.data(), idx));
+        notifySlotPtr(notify_recv_buffer_.get(), idx));
     sge.length = kNotifyBufferSize;
     sge.lkey = notify_recv_mr_->lkey;
 
@@ -1401,6 +1410,23 @@ static int setupNotifyQpConnection(ibv_qp* qp, RdmaContext* ctx,
     return 0;
 }
 
+bool RdmaEndPoint::ensureNotifySendBuffer() {
+    if (notify_send_mr_) return true;
+    std::unique_ptr<char[]> buffer(new char[kNotifyBufferBytes]);
+    auto* mr = context_->verbs_.ibv_reg_mr_default(
+        context_->nativePD(), buffer.get(), kNotifyBufferBytes,
+        IBV_ACCESS_LOCAL_WRITE);
+    if (!mr) {
+        PLOG(ERROR) << "Failed to register notification send buffer on "
+                       "endpoint "
+                    << endpoint_name_;
+        return false;
+    }
+    notify_send_buffer_ = std::move(buffer);
+    notify_send_mr_ = mr;
+    return true;
+}
+
 bool RdmaEndPoint::sendNotification(const std::string& name,
                                     const std::string& msg) {
     // Flow control: wait for pending sends to complete
@@ -1417,13 +1443,18 @@ bool RdmaEndPoint::sendNotification(const std::string& name,
             << "Notification QP not connected on endpoint " << endpoint_name_;
         return false;
     }
+    // Not under notify_resource_mutex_: a worker handling a received
+    // notification would wait for the registration. Teardown cannot run
+    // meanwhile, because it first clears notify_connected_ under
+    // notify_send_mutex_.
+    if (!ensureNotifySendBuffer()) return false;
     std::lock_guard<std::mutex> resource_guard(notify_resource_mutex_);
-    if (!notify_qp_ || !notify_send_mr_) return false;
+    if (!notify_qp_) return false;
 
     // Pick the next send slot — flow control guarantees this slot's previous
     // DMA has completed (at most kNotifyMaxPendingSends-1 in-flight).
     size_t slot = notify_send_wr_id_ % kNotifyMaxPendingSends;
-    char* slot_ptr = notifySlotPtr(notify_send_buffer_.data(), slot);
+    char* slot_ptr = notifySlotPtr(notify_send_buffer_.get(), slot);
     uint32_t total_size = 0;
     if (!encodeNotifyPayload(slot_ptr, name, msg, &total_size)) {
         LOG(ERROR) << "Failed to encode notification payload";
@@ -1472,8 +1503,7 @@ bool RdmaEndPoint::handleNotifyRecv(size_t buffer_idx, size_t byte_len) {
             << " was torn down before the completion was handled";
         return false;
     }
-    if (buffer_idx >= kNotifyMaxPendingSends ||
-        notify_recv_buffer_.size() < (buffer_idx + 1) * kNotifyBufferSize) {
+    if (buffer_idx >= kNotifyMaxPendingSends) {
         LOG(ERROR) << "Invalid recv buffer index: " << buffer_idx;
         return false;
     }
@@ -1484,7 +1514,7 @@ bool RdmaEndPoint::handleNotifyRecv(size_t buffer_idx, size_t byte_len) {
         return false;
     }
 
-    char* data = notifySlotPtr(notify_recv_buffer_.data(), buffer_idx);
+    char* data = notifySlotPtr(notify_recv_buffer_.get(), buffer_idx);
     std::string name;
     std::string msg;
     if (!decodeNotifyPayload(data, byte_len, &name, &msg)) {
