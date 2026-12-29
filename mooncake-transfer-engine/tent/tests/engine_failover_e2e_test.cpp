@@ -3054,6 +3054,63 @@ TEST(StreamWaitRuntimeTest, RejectsFailedOverBatchWithoutSealing) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
 }
 
+TEST(StreamWaitRuntimeTest, RejectsUnroutableUnspecTaskWithoutSealing) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    auto tcp = std::make_shared<FakeTransport>(TCP);
+    tcp->stream_wait_supported = true;
+    engine.swapTransportForTest(TCP, tcp);
+
+    std::vector<uint8_t> registered_buf(4096);
+    std::vector<uint8_t> unregistered_buf(4096);
+    ASSERT_TRUE(
+        engine.registerLocalMemory(registered_buf.data(), registered_buf.size())
+            .ok());
+
+    auto valid_req = makeLocalStreamWaitRequest(registered_buf, TCP);
+    auto unroutable_req = makeLocalStreamWaitRequest(unregistered_buf, TCP);
+    int stream = 0;
+
+    // Mixed batch: one valid transport-backed request and one unroutable
+    // request (left with task.type == UNSPEC). waitBatchOnStream must fail
+    // instead of sealing the batch and returning OK while the unroutable task
+    // silently never executes.
+    {
+        auto batch = engine.allocateBatch(3);
+        ASSERT_TRUE(
+            engine.submitTransfer(batch, {valid_req, unroutable_req}).ok());
+        EXPECT_TRUE(engine.waitBatchOnStream(batch, &stream).IsInternalError());
+        EXPECT_EQ(tcp->stream_wait_validate_calls.load(), 0);
+        EXPECT_EQ(tcp->stream_wait_calls.load(), 0);
+
+        // Batch must remain unsealed after preflight rejection.
+        ASSERT_TRUE(engine.submitTransfer(batch, {valid_req}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
+        EXPECT_EQ(pollUntilDone(engine, batch, 1).s, FAILED);
+        EXPECT_EQ(pollUntilDone(engine, batch, 2).s, COMPLETED);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+    }
+
+    // All-unroutable batch must also fail with InternalError without sealing.
+    {
+        auto batch = engine.allocateBatch(2);
+        ASSERT_TRUE(engine.submitTransfer(batch, {unroutable_req}).ok());
+        EXPECT_TRUE(engine.waitBatchOnStream(batch, &stream).IsInternalError());
+        EXPECT_EQ(tcp->stream_wait_validate_calls.load(), 0);
+        EXPECT_EQ(tcp->stream_wait_calls.load(), 0);
+
+        ASSERT_TRUE(engine.submitTransfer(batch, {valid_req}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s, FAILED);
+        EXPECT_EQ(pollUntilDone(engine, batch, 1).s, COMPLETED);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+    }
+
+    EXPECT_TRUE(
+        engine
+            .unregisterLocalMemory(registered_buf.data(), registered_buf.size())
+            .ok());
+}
+
 #ifndef USE_CUDA
 TEST(MnnvlRuntimeTest, StrictInitializationRequiresCuda) {
     auto config = makeMinimalP2PConfig();

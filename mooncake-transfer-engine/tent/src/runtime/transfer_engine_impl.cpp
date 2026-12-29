@@ -5635,6 +5635,12 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
                 "waitBatchOnStream is not supported with runtime queue "
                 "enabled" LOC_MARK);
         }
+        std::array<size_t, kSupportedTransportTypes> sub_batch_sizes{};
+        for (int i = 0; i < kSupportedTransportTypes; ++i) {
+            if (b->sub_batch[i]) {
+                sub_batch_sizes[i] = b->sub_batch[i]->size();
+            }
+        }
         for (const auto& task : b->task_list) {
             if (task.staging) {
                 return Status::NotImplemented(
@@ -5656,6 +5662,20 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
                 return Status::InternalError(
                     "Cannot wait on a failed or timed-out batch" LOC_MARK);
             }
+            if (task.type == UNSPEC) {
+                return Status::InternalError(
+                    "Cannot wait on a batch containing an unroutable or "
+                    "unsubmitted task" LOC_MARK);
+            }
+            const int type_idx = static_cast<int>(task.type);
+            if (type_idx < 0 || type_idx >= kSupportedTransportTypes ||
+                !b->sub_batch[type_idx] || task.sub_task_id < 0 ||
+                static_cast<size_t>(task.sub_task_id) >=
+                    sub_batch_sizes[type_idx]) {
+                return Status::InternalError(
+                    "Cannot wait on a batch containing a task without an "
+                    "active transport sub-batch" LOC_MARK);
+            }
         }
 
         std::array<std::pair<Transport*, Transport::SubBatchRef>,
@@ -5663,7 +5683,7 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             active{};
         size_t active_count = 0;
         for (int i = 0; i < kSupportedTransportTypes; ++i) {
-            if (!b->sub_batch[i] || b->sub_batch[i]->size() == 0) continue;
+            if (!b->sub_batch[i] || sub_batch_sizes[i] == 0) continue;
             auto* transport = transport_list_[i].get();
             if (!transport) {
                 return Status::NotImplemented(
