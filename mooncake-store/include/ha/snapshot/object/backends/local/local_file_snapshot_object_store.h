@@ -38,6 +38,9 @@ class LocalFileSnapshotObjectStore final : public SnapshotObjectStore {
     tl::expected<void, std::string> DownloadString(const std::string& key,
                                                    std::string& data) override;
 
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override;
+
     tl::expected<void, std::string> DeleteObjectsWithPrefix(
         const std::string& prefix) override;
 

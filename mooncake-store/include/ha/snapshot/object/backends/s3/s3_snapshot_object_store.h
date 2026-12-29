@@ -10,7 +10,7 @@
 
 namespace mooncake {
 
-#ifdef HAVE_AWS_SDK
+#if defined(HAVE_AWS_SDK) || defined(HAVE_S3_ADAPTER)
 
 /**
  * @brief S3-backed snapshot object store
@@ -34,6 +34,9 @@ class S3SnapshotObjectStore final : public SnapshotObjectStore {
     tl::expected<void, std::string> DownloadString(const std::string& key,
                                                    std::string& data) override;
 
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override;
+
     tl::expected<void, std::string> DeleteObjectsWithPrefix(
         const std::string& prefix) override;
 
@@ -52,6 +55,6 @@ class S3SnapshotObjectStore final : public SnapshotObjectStore {
     std::unique_ptr<Impl> impl_;
 };
 
-#endif  // HAVE_AWS_SDK
+#endif  // defined(HAVE_AWS_SDK) || defined(HAVE_S3_ADAPTER)
 
 }  // namespace mooncake

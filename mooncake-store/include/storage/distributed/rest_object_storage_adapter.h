@@ -62,6 +62,20 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<void, ErrorCode> Delete(const std::string& logical_key);
     tl::expected<size_t, ErrorCode> GetSize(const std::string& logical_key);
 
+    // Raw hierarchical S3 key operations (slashes preserved verbatim, bypassing
+    // LogicalToPhysicalKey URL-encoding). Used by SnapshotObjectStore and
+    // external OpLog batch body storage.
+    tl::expected<void, ErrorCode> PutObjectRaw(const std::string& raw_key,
+                                               std::span<const char> data);
+    tl::expected<void, ErrorCode> GetObjectRaw(const std::string& raw_key,
+                                               std::string& out);
+    tl::expected<void, ErrorCode> DeleteObjectRaw(const std::string& raw_key);
+    tl::expected<size_t, ErrorCode> GetObjectSizeRaw(
+        const std::string& raw_key);
+    tl::expected<std::vector<std::string>, ErrorCode> ListObjectsRawPrefix(
+        const std::string& raw_prefix);
+    std::string GetConnectionSummary() const;
+
    protected:
     // Returns complete "Name: value" header lines for one request, including
     // Authorization unless the adapter is anonymous. Called when the request

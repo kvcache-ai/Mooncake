@@ -956,4 +956,92 @@ RestObjectStorageAdapter::ListKeys() {
     return keys;
 }
 
+tl::expected<void, ErrorCode> RestObjectStorageAdapter::PutObjectRaw(
+    const std::string& raw_key, std::span<const char> data) {
+    auto response = Request("PUT", raw_key, {}, data.data(), data.size());
+    if (!response) return tl::make_unexpected(response.error());
+    if (!IsSuccess(response->status))
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    return {};
+}
+
+tl::expected<void, ErrorCode> RestObjectStorageAdapter::GetObjectRaw(
+    const std::string& raw_key, std::string& out) {
+    auto response = Request("GET", raw_key);
+    if (!response) return tl::make_unexpected(response.error());
+    if (response->status == 404)
+        return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+    if (!IsSuccess(response->status))
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    out = std::move(response->body);
+    return {};
+}
+
+tl::expected<void, ErrorCode> RestObjectStorageAdapter::DeleteObjectRaw(
+    const std::string& raw_key) {
+    auto response = Request("DELETE", raw_key);
+    if (!response) return tl::make_unexpected(response.error());
+    if (!IsSuccess(response->status) && response->status != 404)
+        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+    return {};
+}
+
+tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetObjectSizeRaw(
+    const std::string& raw_key) {
+    auto response = Request("HEAD", raw_key);
+    if (!response) return tl::make_unexpected(response.error());
+    if (response->status == 404)
+        return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+    if (!IsSuccess(response->status))
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    auto it = response->headers.find("content-length");
+    if (it == response->headers.end())
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    try {
+        const auto value = std::stoull(it->second);
+        if (value > std::numeric_limits<size_t>::max())
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        return static_cast<size_t>(value);
+    } catch (...) {
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+}
+
+tl::expected<std::vector<std::string>, ErrorCode>
+RestObjectStorageAdapter::ListObjectsRawPrefix(const std::string& raw_prefix) {
+    std::vector<std::string> keys;
+    std::string token;
+    do {
+        std::map<std::string, std::string> query{{"encoding-type", "url"},
+                                                 {"list-type", "2"},
+                                                 {"max-keys", "1000"},
+                                                 {"prefix", raw_prefix}};
+        if (!token.empty()) query["continuation-token"] = token;
+        auto response = Request("GET", "", query);
+        if (!response) return tl::make_unexpected(response.error());
+        if (!IsSuccess(response->status))
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        auto page = object_storage_xml::ParseListObjectsV2(response->body);
+        if (!page) {
+            LOG(ERROR) << LogName()
+                       << " LIST response rejected: " << page.error();
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        for (auto& object : page->objects) {
+            keys.push_back(UriDecode(object.key));
+        }
+        token = std::move(page->next_continuation_token);
+        if (ContinuationTokenIsUrlEncoded()) token = UriDecode(token);
+        if (!page->is_truncated) token.clear();
+        if (page->is_truncated && token.empty())
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    } while (!token.empty());
+    return keys;
+}
+
+std::string RestObjectStorageAdapter::GetConnectionSummary() const {
+    return std::string(LogName()) + "RestObjectStore: endpoint=" + endpoint_ +
+           ", bucket=" + bucket_;
+}
+
 }  // namespace mooncake

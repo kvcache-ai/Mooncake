@@ -301,7 +301,7 @@ if(CURL_FOUND AND OpenSSL_FOUND)
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
   list(
     APPEND
-    MOONCAKE_STORE_CLIENT_SOURCES
+    MOONCAKE_STORE_SHARED_SOURCES
     storage/distributed/rest_object_storage_adapter.cpp
     storage/distributed/object_storage_xml.cpp
     config/s3_adapter_config.cpp
@@ -584,8 +584,9 @@ add_library(mooncake_store_shared_objects OBJECT
             ${MOONCAKE_STORE_SHARED_SOURCES})
 set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(mooncake_store_shared_objects
-                           PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS})
+target_include_directories(
+  mooncake_store_shared_objects PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                        ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
   mooncake_store_shared_objects
   PRIVATE Mooncake::boost
@@ -597,6 +598,10 @@ target_link_libraries(
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared
           yalantinglibs::yalantinglibs)
+if(MOONCAKE_S3_ADAPTER_ENABLED)
+  target_link_libraries(mooncake_store_shared_objects PRIVATE CURL::libcurl
+                                                              OpenSSL::Crypto)
+endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_compile_definitions(mooncake_store_shared_objects
                              PRIVATE MOONCAKE_HAVE_KVCS_SDK=1)

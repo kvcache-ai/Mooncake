@@ -25,16 +25,16 @@ struct SnapshotObjectInspection {
 // Convert string to SnapshotObjectStoreType
 inline SnapshotObjectStoreType ParseSnapshotObjectStoreType(
     const std::string& type_str) {
-#ifdef HAVE_AWS_SDK
+#if defined(HAVE_AWS_SDK) || defined(HAVE_S3_ADAPTER)
     if (type_str == "s3" || type_str == "S3") {
         return SnapshotObjectStoreType::S3;
     }
 #else
     if (type_str == "s3" || type_str == "S3") {
         throw std::invalid_argument(
-            "S3 snapshot object store requested but AWS SDK is not "
-            "available. Please rebuild with HAVE_AWS_SDK or use the "
-            "'local' object store.");
+            "S3 snapshot object store requested but neither AWS SDK nor "
+            "S3 REST adapter is available. Please rebuild with HAVE_AWS_SDK "
+            "or CURL/OpenSSL, or use the 'local' object store.");
     }
 #endif
     if (type_str == "local" || type_str == "LOCAL") {
@@ -105,6 +105,14 @@ class SnapshotObjectStore {
      */
     virtual tl::expected<void, std::string> DownloadString(
         const std::string& key, std::string& data) = 0;
+
+    /**
+     * @brief Delete a single exact object key (idempotent when missing)
+     */
+    virtual tl::expected<void, std::string> DeleteObject(
+        const std::string& key) {
+        return DeleteObjectsWithPrefix(key);
+    }
 
     /**
      * @brief Delete all objects with specified prefix

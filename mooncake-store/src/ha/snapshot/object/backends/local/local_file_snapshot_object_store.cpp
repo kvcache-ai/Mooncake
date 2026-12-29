@@ -53,19 +53,18 @@ fs::path LocalFileSnapshotObjectStore::KeyToPath(const std::string& key) const {
 tl::expected<void, std::string>
 LocalFileSnapshotObjectStore::EnsureDirectoryExists(
     const fs::path& dir_path) const {
-    try {
-        if (!fs::exists(dir_path)) {
-            if (!fs::create_directories(dir_path)) {
-                return tl::make_unexpected(fmt::format(
-                    "Failed to create directory: {}", dir_path.string()));
-            }
-        }
-        return {};
-    } catch (const fs::filesystem_error& e) {
+    std::error_code ec;
+    fs::create_directories(dir_path, ec);
+    if (ec) {
         return tl::make_unexpected(
             fmt::format("Filesystem error creating directory {}: {}",
-                        dir_path.string(), e.what()));
+                        dir_path.string(), ec.message()));
     }
+    if (!fs::is_directory(dir_path, ec) || ec) {
+        return tl::make_unexpected(
+            fmt::format("Failed to create directory: {}", dir_path.string()));
+    }
+    return {};
 }
 
 bool LocalFileSnapshotObjectStore::IsPathWithinBase(
@@ -215,6 +214,23 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::DownloadString(
     data = buffer.str();
 
     VLOG(1) << "Successfully downloaded string from: " << full_path;
+    return {};
+}
+
+tl::expected<void, std::string> LocalFileSnapshotObjectStore::DeleteObject(
+    const std::string& key) {
+    fs::path full_path = KeyToPath(key);
+    if (!IsPathWithinBase(full_path)) {
+        return tl::make_unexpected(
+            fmt::format("Security error: Path {} is outside base directory {}",
+                        full_path.string(), base_path_.string()));
+    }
+    std::error_code ec;
+    fs::remove(full_path, ec);
+    if (ec) {
+        return tl::make_unexpected(fmt::format(
+            "Failed to remove file {}: {}", full_path.string(), ec.message()));
+    }
     return {};
 }
 
