@@ -1246,7 +1246,8 @@ class Client {
      * otherwise
      */
     bool RedirectToHotCache(const std::string& key,
-                            Replica::Descriptor& replica);
+                            Replica::Descriptor& replica,
+                            uint64_t touch_epoch = 0, uint32_t prefix_pos = 0);
 
     /**
      * @brief Asynchronously process slices and update hot cache for TE
@@ -1258,7 +1259,8 @@ class Client {
     void ProcessSlicesAsync(const std::string& key,
                             const std::vector<Slice>& slices,
                             const Replica::Descriptor& replica,
-                            HotCachePutToken token);
+                            HotCachePutToken token, uint64_t touch_epoch = 0,
+                            uint32_t prefix_pos = 0);
 
     /**
      * @brief Find the first complete replica from a replica list
