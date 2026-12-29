@@ -84,7 +84,14 @@ bool LocalFileSnapshotObjectStore::IsPathWithinBase(
 
 tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
     const std::string& key, const std::vector<uint8_t>& buffer) {
-    if (buffer.empty()) {
+    return UploadBytes(
+        key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
+                              buffer.size()));
+}
+
+tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBytes(
+    const std::string& key, std::string_view data) {
+    if (data.empty()) {
         return tl::make_unexpected("Error: Buffer is empty");
     }
 
@@ -106,8 +113,7 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
             "Failed to open file for writing: {}", full_path.string()));
     }
 
-    file.write(reinterpret_cast<const char*>(buffer.data()),
-               static_cast<std::streamsize>(buffer.size()));
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
     if (!file) {
         return tl::make_unexpected(fmt::format(
             "Failed to write data to file: {}", full_path.string()));
@@ -115,7 +121,7 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
 
     file.close();
     VLOG(1) << "Successfully uploaded buffer to: " << full_path
-            << ", size: " << buffer.size();
+            << ", size: " << data.size();
     return {};
 }
 

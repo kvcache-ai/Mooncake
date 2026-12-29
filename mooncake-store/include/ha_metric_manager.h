@@ -157,6 +157,11 @@ class HAMetricManager {
     uint64_t activate_writer_runtime(const WriterRuntimeSnapshot& snapshot);
     void update_writer_runtime(uint64_t owner,
                                const WriterRuntimeSnapshot& snapshot);
+    // Lock-free fast path for per-entry queue depth gauges (waiting_slots,
+    // committed_queue_depth, callback_queue_depth) on the hot path.
+    void update_writer_queue_depths(uint64_t owner, uint64_t waiting_slots,
+                                    uint64_t committed_queue_depth,
+                                    uint64_t callback_queue_depth) noexcept;
     WriterRuntimeSnapshot get_writer_runtime() const;
     // --- Singleton Access ---
     static HAMetricManager& instance();
@@ -408,6 +413,10 @@ class HAMetricManager {
     WriterRuntimeSnapshot writer_runtime_;
     uint64_t writer_runtime_owner_{0};
     uint64_t writer_retry_base_{0};
+    std::atomic<uint64_t> writer_runtime_owner_atomic_{0};
+    std::atomic<uint64_t> writer_waiting_slots_atomic_{0};
+    std::atomic<uint64_t> writer_committed_depth_atomic_{0};
+    std::atomic<uint64_t> writer_callback_depth_atomic_{0};
 };
 
 }  // namespace mooncake

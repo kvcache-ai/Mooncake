@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -538,6 +539,324 @@ TEST(HaJournalTest, PruningWorkerMonotonicStopLatch) {
         EXPECT_EQ(journal.StartPruning(16, 100),
                   ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+}
+
+TEST(OrderedOpLogWriterPipelineTest, DecoupledPendingQueueAndByteCapSealing) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool block_writes = true;
+    bool first_blocked = false;
+    std::vector<OpLogBatchRecord> written;
+
+    OrderedOpLogWriterConfig cfg;
+    cfg.max_entries_per_batch = 4;
+    cfg.max_pending_entries = 10;
+    cfg.max_batch_bytes = 200;
+
+    OrderedOpLogWriter writer(
+        cfg,
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) -> ErrorCode {
+            std::unique_lock<std::mutex> lock(mu);
+            EXPECT_EQ(batch.batch_id, expected_prefix.batch_id + 1);
+            EXPECT_EQ(batch.first_seq, expected_prefix.last_seq + 1);
+            first_blocked = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return !block_writes; });
+            written.push_back(batch);
+            cv.notify_all();
+            return ErrorCode::OK;
+        });
+    writer.Start();
+
+    // First entry triggers write 1 and blocks in writer_thread.
+    auto r0 = writer.Reserve();
+    ASSERT_TRUE(r0.has_value());
+    auto p0 = writer.Commit(
+        std::move(*r0),
+        MakeEntry(OpType::PUT_END, "default", "k0", std::string(120, 'a')),
+        nullptr);
+    ASSERT_TRUE(p0.has_value());
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return first_blocked; }));
+    }
+
+    // With max_pending_entries=10 > max_entries_per_batch=4, 10 additional
+    // entries are admitted while write 1 is blocked, and the 11th is rejected.
+    uint64_t last_seq = p0->sequence_id();
+    for (int i = 1; i <= 10; ++i) {
+        auto r = writer.Reserve();
+        ASSERT_TRUE(r.has_value()) << "i=" << i;
+        auto p = writer.Commit(
+            std::move(*r),
+            MakeEntry(OpType::PUT_END, "default", "k" + std::to_string(i),
+                      std::string(120, 'x')),
+            nullptr);
+        ASSERT_TRUE(p.has_value());
+        last_seq = p->sequence_id();
+    }
+    auto overflow = writer.Reserve();
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        block_writes = false;
+    }
+    cv.notify_all();
+
+    auto done = std::make_shared<std::promise<ErrorCode>>();
+    auto fut = done->get_future();
+    [[maybe_unused]] auto w = writer.AwaitDurable(last_seq).thenValue(
+        [done](ErrorCode err) { done->set_value(err); });
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(fut.get(), ErrorCode::OK);
+    writer.Stop();
+
+    // Each 120B payload entry is ~145 estimated bytes, so max_batch_bytes=200
+    // seals 1 entry per batch rather than merging all 10 into 3 batches.
+    EXPECT_EQ(written.size(), 11u);
+}
+
+TEST(OrderedOpLogWriterPipelineTest,
+     LingerCoalescesAndFlushesOnFullOrGracefulDrain) {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<size_t> batch_sizes;
+
+    OrderedOpLogWriterConfig cfg;
+    cfg.max_entries_per_batch = 4;
+    cfg.max_pending_entries = 16;
+    cfg.batch_linger = std::chrono::milliseconds(5000);
+
+    OrderedOpLogWriter writer(
+        cfg,
+        [&](const OpLogBatchRecord& batch, const DurablePrefix&) -> ErrorCode {
+            std::lock_guard<std::mutex> lock(mu);
+            batch_sizes.push_back(batch.entries.size());
+            cv.notify_all();
+            return ErrorCode::OK;
+        });
+    writer.Start();
+
+    // Filling max_entries_per_batch=4 flushes immediately despite 5s linger.
+    uint64_t seq4 = 0;
+    for (int i = 0; i < 4; ++i) {
+        auto r = writer.Reserve();
+        ASSERT_TRUE(r.has_value());
+        auto p = writer.Commit(
+            std::move(*r),
+            MakeEntry(OpType::PUT_END, "default", "full_" + std::to_string(i)),
+            nullptr);
+        ASSERT_TRUE(p.has_value());
+        seq4 = p->sequence_id();
+    }
+    auto p_full = std::make_shared<std::promise<ErrorCode>>();
+    auto f_full = p_full->get_future();
+    [[maybe_unused]] auto w1 = writer.AwaitDurable(seq4).thenValue(
+        [p_full](ErrorCode err) { p_full->set_value(err); });
+    ASSERT_EQ(f_full.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(f_full.get(), ErrorCode::OK);
+
+    // Partial entry waits in linger until RequestGracefulDrain() forces flush.
+    auto r_partial = writer.Reserve();
+    ASSERT_TRUE(r_partial.has_value());
+    auto p_partial =
+        writer.Commit(std::move(*r_partial),
+                      MakeEntry(OpType::PUT_END, "default", "tail"), nullptr);
+    ASSERT_TRUE(p_partial.has_value());
+    auto p_tail = std::make_shared<std::promise<ErrorCode>>();
+    auto f_tail = p_tail->get_future();
+    [[maybe_unused]] auto w2 =
+        writer.AwaitDurable(p_partial->sequence_id())
+            .thenValue([p_tail](ErrorCode err) { p_tail->set_value(err); });
+    writer.RequestGracefulDrain();
+    ASSERT_EQ(f_tail.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(f_tail.get(), ErrorCode::OK);
+    writer.Stop();
+
+    ASSERT_EQ(batch_sizes.size(), 2u);
+    EXPECT_EQ(batch_sizes[0], 4u);
+    EXPECT_EQ(batch_sizes[1], 1u);
+}
+
+TEST(OrderedOpLogWriterPipelineTest,
+     TwoStagePipelineRunsStage1ConcurrentlyAndCommitsStrictlyInOrder) {
+    std::mutex mu;
+    std::condition_variable cv;
+    int active_prepares = 0;
+    int peak_prepares = 0;
+    bool batch1_release = false;
+    int completed_later_batches = 0;
+    std::vector<uint64_t> committed_batch_ids;
+
+    OrderedOpLogWriterConfig cfg;
+    cfg.max_entries_per_batch = 2;
+    cfg.max_pending_entries = 16;
+    cfg.max_inflight_batches = 4;
+
+    OrderedOpLogWriter::PipelineHooks hooks;
+    hooks.prepare_batch = [&](const OpLogBatchRecord& batch)
+        -> tl::expected<std::shared_ptr<void>, ErrorCode> {
+        std::unique_lock<std::mutex> lock(mu);
+        ++active_prepares;
+        peak_prepares = std::max(peak_prepares, active_prepares);
+        cv.notify_all();
+        if (batch.batch_id == 1) {
+            // Hold batch 1 in Stage 1 until batches 2 and 3 finish Stage 1
+            // out-of-order, proving concurrent uploads and ordered Stage-2
+            // commits.
+            cv.wait(lock, [&] { return batch1_release; });
+        } else {
+            ++completed_later_batches;
+            if (completed_later_batches >= 2) {
+                batch1_release = true;
+                cv.notify_all();
+            }
+        }
+        --active_prepares;
+        return std::make_shared<uint64_t>(batch.batch_id);
+    };
+    hooks.commit_prepared = [&](const OpLogBatchRecord& batch,
+                                const std::shared_ptr<void>& token,
+                                const DurablePrefix& expected) -> ErrorCode {
+        const uint64_t token_id = *static_cast<const uint64_t*>(token.get());
+        EXPECT_EQ(token_id, batch.batch_id);
+        EXPECT_EQ(batch.batch_id, expected.batch_id + 1);
+        EXPECT_EQ(batch.first_seq, expected.last_seq + 1);
+        std::lock_guard<std::mutex> lock(mu);
+        committed_batch_ids.push_back(batch.batch_id);
+        return ErrorCode::OK;
+    };
+
+    OrderedOpLogWriter writer(
+        cfg,
+        [](const OpLogBatchRecord&, const DurablePrefix&) {
+            return ErrorCode::INTERNAL_ERROR;
+        },
+        {}, std::move(hooks));
+    writer.Start();
+
+    // Commit 8 entries as four 2-entry groups so batches 1..4 are sealed
+    // immediately into the 4 pipeline slots.
+    uint64_t last_seq = 0;
+    for (int b = 0; b < 4; ++b) {
+        auto r = writer.ReserveBatch(2);
+        ASSERT_TRUE(r.has_value());
+        std::vector<OpLogEntry> entries{
+            MakeEntry(OpType::PUT_END, "default",
+                      "b" + std::to_string(b) + "a"),
+            MakeEntry(OpType::PUT_END, "default",
+                      "b" + std::to_string(b) + "b"),
+        };
+        auto handles =
+            writer.CommitBatch(std::move(*r), std::move(entries), nullptr);
+        ASSERT_TRUE(handles.has_value());
+        last_seq = handles->back().sequence_id();
+    }
+
+    auto done = std::make_shared<std::promise<ErrorCode>>();
+    auto fut = done->get_future();
+    [[maybe_unused]] auto w = writer.AwaitDurable(last_seq).thenValue(
+        [done](ErrorCode err) { done->set_value(err); });
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(fut.get(), ErrorCode::OK);
+    writer.Stop();
+
+    EXPECT_GE(peak_prepares, 2);
+    EXPECT_EQ(committed_batch_ids, (std::vector<uint64_t>{1, 2, 3, 4}));
+}
+
+TEST(OrderedOpLogWriterPipelineTest,
+     PipelineRetriesStage2WithoutReuploadAndCleansOrphansOnFence) {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<uint64_t, int> prepare_counts;
+    int batch1_commit_attempts = 0;
+    bool batch3_prepared = false;
+    std::vector<uint64_t> cleaned_batch_ids;
+
+    OrderedOpLogWriterConfig cfg;
+    cfg.max_entries_per_batch = 1;
+    cfg.max_pending_entries = 8;
+    cfg.max_inflight_batches = 4;
+
+    OrderedOpLogWriter::PipelineHooks hooks;
+    hooks.prepare_batch = [&](const OpLogBatchRecord& batch)
+        -> tl::expected<std::shared_ptr<void>, ErrorCode> {
+        std::lock_guard<std::mutex> lock(mu);
+        ++prepare_counts[batch.batch_id];
+        if (batch.batch_id == 3) {
+            batch3_prepared = true;
+            cv.notify_all();
+        }
+        return std::make_shared<uint64_t>(batch.batch_id);
+    };
+    hooks.commit_prepared = [&](const OpLogBatchRecord& batch,
+                                const std::shared_ptr<void>&,
+                                const DurablePrefix&) -> ErrorCode {
+        std::unique_lock<std::mutex> lock(mu);
+        if (batch.batch_id == 1) {
+            ++batch1_commit_attempts;
+            if (batch1_commit_attempts == 1) {
+                // Retryable Stage-2 error: must retry commit without re-running
+                // Stage-1 prepare_batch.
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            }
+            return ErrorCode::OK;
+        }
+        // Wait for batch 3 to be pre-staged before fencing batch 2 so batch 3
+        // must be cleaned up as an uncommitted orphan.
+        cv.wait_for(lock, std::chrono::seconds(5),
+                    [&] { return batch3_prepared; });
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    };
+    hooks.cleanup_prepared = [&](const std::shared_ptr<void>& token, bool) {
+        std::lock_guard<std::mutex> lock(mu);
+        cleaned_batch_ids.push_back(*static_cast<const uint64_t*>(token.get()));
+    };
+
+    auto terminal_promise =
+        std::make_shared<std::promise<OrderedOpLogWriterTerminalState>>();
+    auto terminal_future = terminal_promise->get_future();
+
+    OrderedOpLogWriter writer(
+        cfg,
+        [](const OpLogBatchRecord&, const DurablePrefix&) {
+            return ErrorCode::INTERNAL_ERROR;
+        },
+        [terminal_promise](const OrderedOpLogWriterTerminalState& state) {
+            terminal_promise->set_value(state);
+        },
+        std::move(hooks));
+    writer.Start();
+
+    for (int i = 1; i <= 3; ++i) {
+        auto r = writer.Reserve();
+        ASSERT_TRUE(r.has_value());
+        ASSERT_TRUE(writer
+                        .Commit(std::move(*r),
+                                MakeEntry(OpType::PUT_END, "default",
+                                          "p" + std::to_string(i)),
+                                nullptr)
+                        .has_value());
+    }
+
+    ASSERT_EQ(terminal_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    const auto terminal = terminal_future.get();
+    EXPECT_EQ(terminal.reason, OrderedOpLogWriterTerminalReason::kFenced);
+    EXPECT_EQ(terminal.durable_prefix.batch_id, 1u);
+    writer.Stop();
+
+    EXPECT_EQ(prepare_counts[1], 1);
+    EXPECT_EQ(batch1_commit_attempts, 2);
+    EXPECT_NE(std::find(cleaned_batch_ids.begin(), cleaned_batch_ids.end(), 3u),
+              cleaned_batch_ids.end());
 }
 
 }  // namespace

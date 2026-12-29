@@ -14,6 +14,18 @@ namespace mooncake {
 
 class SnapshotObjectStore;
 
+// Pre-encoded (and optionally pre-uploaded to external object storage) batch
+// payload produced in Stage 1 of the OpLog write pipeline. Immutable and safe
+// to create concurrently across multiple batches before Stage 2 commits them
+// strictly in batch_id order.
+struct StagedOpLogBatch {
+    uint64_t batch_id{0};
+    uint64_t first_seq{0};
+    uint64_t last_seq{0};
+    std::string kv_value;
+    std::string uploaded_body_key;
+};
+
 class OpLogBatchStorage {
    public:
     // Optional `external_body_store` enables reading and pruning external
@@ -38,6 +50,23 @@ class OpLogBatchStorage {
     ErrorCode WriteBatchAndAdvancePrefix(const OpLogBatchRecord& batch,
                                          const DurablePrefix& expected_prefix,
                                          ViewVersionId producer_view_version);
+    // Two-stage pipelined write API:
+    // 1. PrepareBatchPayload() is stateless and thread-safe: it encodes the
+    //    batch and, when external offload applies, uploads the immutable body
+    //    object without touching the KV backend.
+    // 2. CommitPreparedBatch() atomically commits the staged KV value and
+    //    advances durable_prefix in strict batch_id order, cleaning up the
+    //    staged external body if this attempt did not win.
+    // 3. CleanupStagedBatch() best-effort deletes an uncommitted external body
+    //    when a prepared pipeline slot is abandoned before commit.
+    tl::expected<StagedOpLogBatch, ErrorCode> PrepareBatchPayload(
+        const OpLogBatchRecord& batch) const;
+    ErrorCode CommitPreparedBatch(
+        const OpLogBatchRecord& batch, const StagedOpLogBatch& staged,
+        const DurablePrefix& expected_prefix,
+        std::optional<ViewVersionId> producer_view_version = std::nullopt);
+    void CleanupStagedBatch(const StagedOpLogBatch& staged,
+                            bool check_if_committed = false) const;
     ErrorCode ReadBatch(uint64_t batch_id, OpLogBatchRecord& batch);
     ErrorCode ReadBatchesAfter(uint64_t after_batch_id, size_t limit,
                                std::vector<OpLogBatchRecord>& batches,

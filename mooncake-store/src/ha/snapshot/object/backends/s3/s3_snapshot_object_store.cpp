@@ -38,6 +38,14 @@ tl::expected<void, std::string> S3SnapshotObjectStore::UploadBuffer(
     return impl_->s3_helper_.UploadBufferMultipart(key, buffer);
 }
 
+tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
+    const std::string& key, std::string_view data) {
+    std::vector<uint8_t> buffer(
+        reinterpret_cast<const uint8_t*>(data.data()),
+        reinterpret_cast<const uint8_t*>(data.data()) + data.size());
+    return UploadBuffer(key, buffer);
+}
+
 tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBuffer(
     const std::string& key, std::vector<uint8_t>& buffer) {
     return impl_->s3_helper_.DownloadBufferMultipart(key, buffer);
@@ -125,9 +133,15 @@ S3SnapshotObjectStore::S3SnapshotObjectStore()
 
 tl::expected<void, std::string> S3SnapshotObjectStore::UploadBuffer(
     const std::string& key, const std::vector<uint8_t>& buffer) {
+    return UploadBytes(
+        key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
+                              buffer.size()));
+}
+
+tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
+    const std::string& key, std::string_view data) {
     auto res = impl_->adapter_.PutObjectRaw(
-        key, std::span<const char>(reinterpret_cast<const char*>(buffer.data()),
-                                   buffer.size()));
+        key, std::span<const char>(data.data(), data.size()));
     if (!res) {
         return tl::make_unexpected("S3 PUT failed for key=" + key + ": " +
                                    toString(res.error()));

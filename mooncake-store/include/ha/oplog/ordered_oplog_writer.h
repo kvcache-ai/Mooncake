@@ -19,6 +19,23 @@ namespace mooncake {
 
 struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
+    // 0 preserves the legacy admission cap (= max_entries_per_batch). Setting
+    // a value > max_entries_per_batch decouples queueing headroom from single-
+    // batch size so external object-store latency spikes do not reject
+    // Reserve().
+    size_t max_pending_entries{0};
+    // 0 disables byte-based sealing (entry count only). When > 0, seals a
+    // batch once estimated encoded payload bytes reach this target (always
+    // sealing at least one entry or one indivisible CommitBatch group).
+    size_t max_batch_bytes{0};
+    // 0 flushes immediately whenever a slot is available. When > 0, coalesces
+    // small bursts up to batch_linger before sealing a partial batch.
+    std::chrono::milliseconds batch_linger{0};
+    // 1 runs the single-flight writer loop. Values > 1 (with PipelineHooks
+    // installed) run Stage 1 (encode + external body upload) concurrently
+    // across up to max_inflight_batches slots while Stage 2 commits strictly
+    // in batch_id order.
+    size_t max_inflight_batches{1};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
 };
@@ -43,6 +60,28 @@ class OrderedOpLogWriter {
         std::function<void(const OrderedOpLogWriterTerminalState&)>;
     using WriteBatchFn =
         std::function<ErrorCode(const OpLogBatchRecord&, const DurablePrefix&)>;
+
+    // Optional two-stage pipeline callbacks used when
+    // config.max_inflight_batches > 1. All three hooks must be provided
+    // together (cleanup_prepared may be empty if no external resource needs
+    // reclamation on abandonment).
+    struct PipelineHooks {
+        // Stage 1 (stateless, thread-safe, runs concurrently across slots).
+        std::function<tl::expected<std::shared_ptr<void>, ErrorCode>(
+            const OpLogBatchRecord&)>
+            prepare_batch;
+        // Stage 2 (strictly ordered by batch_id, runs on one committer thread).
+        std::function<ErrorCode(const OpLogBatchRecord&,
+                                const std::shared_ptr<void>&,
+                                const DurablePrefix&)>
+            commit_prepared;
+        // Best-effort cleanup of a staged payload that will never commit.
+        // `commit_attempted` is true iff Stage 2 was already invoked for this
+        // payload (e.g. interrupted mid-retry); implementations must avoid
+        // deleting an object whose pointer already committed.
+        std::function<void(const std::shared_ptr<void>&, bool commit_attempted)>
+            cleanup_prepared;
+    };
 
     class Reservation {
        public:
@@ -76,7 +115,8 @@ class OrderedOpLogWriter {
 
     OrderedOpLogWriter(OrderedOpLogWriterConfig config,
                        WriteBatchFn write_batch,
-                       TerminalCallback terminal_callback = {});
+                       TerminalCallback terminal_callback = {},
+                       PipelineHooks pipeline_hooks = {});
     virtual ~OrderedOpLogWriter();
 
     tl::expected<Reservation, ErrorCode> Reserve();
@@ -87,6 +127,11 @@ class OrderedOpLogWriter {
     tl::expected<Reservation, ErrorCode> ReserveBatch(size_t entry_count);
     virtual tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry, DurableCallback callback);
+    // Single-lock fast path equivalent to Reserve() + Commit() for callers
+    // that do not hold a reservation across external work. Avoids the
+    // intermediate reservation table insert/erase and second mutex acquisition.
+    tl::expected<PendingHandle, ErrorCode> Append(
+        OpLogEntry entry, DurableCallback callback = nullptr);
     // Commit all entries as one indivisible group: they are sealed into a
     // single batch record, so the durable prefix either covers every entry
     // or none of them. Splitting a repair-like set across records would let

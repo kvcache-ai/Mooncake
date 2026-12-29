@@ -1403,6 +1403,40 @@ TEST(OpLogBatchStorageExternalBodyTest,
     EXPECT_EQ(4u, remaining.batch_id);
 }
 
+TEST(OpLogBatchStorageExternalBodyTest,
+     TwoStagePrepareCommitAndSafeCleanupPreserveCommittedWinner) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage storage("clusterA", backend, &object_store,
+                              /*external_body_threshold_bytes=*/0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+
+    const auto batch1 = MakeBatch(/*batch_id=*/1, /*first_seq=*/1, /*count=*/2);
+    const auto batch2 = MakeBatch(/*batch_id=*/2, /*first_seq=*/3, /*count=*/2);
+    auto staged1 = storage.PrepareBatchPayload(batch1);
+    auto staged2 = storage.PrepareBatchPayload(batch2);
+    ASSERT_TRUE(staged1.has_value());
+    ASSERT_TRUE(staged2.has_value());
+    EXPECT_EQ(2u, object_store.ObjectCount());
+
+    // Commit batch 1 cleanly; check_if_committed=true must NOT delete it.
+    ASSERT_EQ(ErrorCode::OK,
+              storage.CommitPreparedBatch(batch1, *staged1, prefix));
+    storage.CleanupStagedBatch(*staged1, /*check_if_committed=*/true);
+    EXPECT_TRUE(object_store.HasObject(staged1->uploaded_body_key));
+
+    // Uncommitted batch 2 is safely cleaned up.
+    storage.CleanupStagedBatch(*staged2, /*check_if_committed=*/true);
+    EXPECT_FALSE(object_store.HasObject(staged2->uploaded_body_key));
+    EXPECT_EQ(1u, object_store.ObjectCount());
+
+    OpLogBatchRecord read_back;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(1, read_back));
+    EXPECT_EQ(2u, read_back.entries.size());
+}
+
+
 #ifdef STORE_USE_ETCD
 TEST(EtcdHaKvBackendDeleteTest, RealEtcdDeleteWhileAppending) {
     const char* endpoints = std::getenv("MOONCAKE_N10_TEST_ETCD_ENDPOINTS");

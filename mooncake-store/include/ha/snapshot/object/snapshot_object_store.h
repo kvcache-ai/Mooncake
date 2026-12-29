@@ -5,6 +5,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
@@ -78,6 +79,18 @@ class SnapshotObjectStore {
      */
     virtual tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) = 0;
+
+    /**
+     * @brief Upload binary bytes directly from a contiguous view without
+     * forcing callers to copy into a std::vector<uint8_t>.
+     */
+    virtual tl::expected<void, std::string> UploadBytes(const std::string& key,
+                                                        std::string_view data) {
+        std::vector<uint8_t> buffer(
+            reinterpret_cast<const uint8_t*>(data.data()),
+            reinterpret_cast<const uint8_t*>(data.data()) + data.size());
+        return UploadBuffer(key, buffer);
+    }
 
     /**
      * @brief Download binary data (supports chunked download for large files)

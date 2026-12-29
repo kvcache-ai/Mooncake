@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -27,7 +28,7 @@ namespace mooncake {
 class RestObjectStorageAdapter : public ObjectStorageAdapter {
    public:
     explicit RestObjectStorageAdapter(std::string key_prefix);
-    ~RestObjectStorageAdapter() override = default;
+    ~RestObjectStorageAdapter() override;
 
     tl::expected<void, ErrorCode> Put(const std::string& logical_key,
                                       std::span<const char> data) override;
@@ -161,6 +162,14 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<std::string, ErrorCode> PhysicalToLogicalKey(
         const std::string& physical_key) const;
     std::string PhysicalPrefix() const;
+
+    // Lightweight CURL* handle pool so sequential/concurrent single-object
+    // requests reuse open HTTP/TLS keep-alive connections across calls.
+    void* AcquireCurlHandle() const;
+    void ReleaseCurlHandle(void* handle, bool reusable) const;
+
+    mutable std::mutex curl_pool_mutex_;
+    mutable std::vector<void*> curl_pool_;
 };
 
 }  // namespace mooncake

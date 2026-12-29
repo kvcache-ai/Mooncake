@@ -283,6 +283,40 @@ RestObjectStorageAdapter::RestObjectStorageAdapter(std::string key_prefix)
         key_prefix_.pop_back();
 }
 
+RestObjectStorageAdapter::~RestObjectStorageAdapter() {
+    std::lock_guard<std::mutex> lock(curl_pool_mutex_);
+    for (void* raw : curl_pool_) {
+        curl_easy_cleanup(static_cast<CURL*>(raw));
+    }
+    curl_pool_.clear();
+}
+
+void* RestObjectStorageAdapter::AcquireCurlHandle() const {
+    {
+        std::lock_guard<std::mutex> lock(curl_pool_mutex_);
+        if (!curl_pool_.empty()) {
+            void* handle = curl_pool_.back();
+            curl_pool_.pop_back();
+            curl_easy_reset(static_cast<CURL*>(handle));
+            return handle;
+        }
+    }
+    return curl_easy_init();
+}
+
+void RestObjectStorageAdapter::ReleaseCurlHandle(void* handle,
+                                                 bool reusable) const {
+    if (!handle) return;
+    if (reusable) {
+        std::lock_guard<std::mutex> lock(curl_pool_mutex_);
+        if (curl_pool_.size() < static_cast<size_t>(max_connections_)) {
+            curl_pool_.push_back(handle);
+            return;
+        }
+    }
+    curl_easy_cleanup(static_cast<CURL*>(handle));
+}
+
 void RestObjectStorageAdapter::FinishInit() {
     std::call_once(curl_init_once,
                    [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
@@ -424,6 +458,7 @@ tl::expected<void, ErrorCode> RestObjectStorageAdapter::PrepareRequest(
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, HeaderCallback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &context.response_headers);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 120000L);
     if (method == "HEAD") curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
@@ -464,8 +499,22 @@ RestObjectStorageAdapter::Request(
         if (attempt > 1) BackoffBeforeAttempt(attempt);
         // Each attempt is signed and sent afresh; uploads restart from the
         // first iovec and downloads from the start of the caller's buffer.
+        // Borrow a pooled CURL* handle to preserve HTTP/TLS keep-alive sockets
+        // across requests, returning it only when the transport succeeded.
         RequestContext context;
-        context.curl = curl_easy_init();
+        CURL* pooled = static_cast<CURL*>(AcquireCurlHandle());
+        bool return_handle = false;
+        struct HandleGuard {
+            const RestObjectStorageAdapter* self;
+            RequestContext* ctx;
+            bool* reusable;
+            ~HandleGuard() {
+                CURL* h = ctx->curl;
+                ctx->curl = nullptr;
+                self->ReleaseCurlHandle(h, *reusable);
+            }
+        } handle_guard{this, &context, &return_handle};
+        context.curl = pooled;
         auto prepared = PrepareRequest(
             context, method, physical_key, query, body, body_size, range,
             upload_iov, upload_iovcnt, download_buffer, download_capacity);
@@ -475,6 +524,7 @@ RestObjectStorageAdapter::Request(
         curl_easy_setopt(context.curl, CURLOPT_HEADERDATA, &response.headers);
 
         const CURLcode result = curl_easy_perform(context.curl);
+        return_handle = (result == CURLE_OK);
         curl_easy_getinfo(context.curl, CURLINFO_RESPONSE_CODE,
                           &response.status);
         response.transferred = context.download_context.transferred;

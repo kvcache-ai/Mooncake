@@ -32,6 +32,10 @@ struct HaJournalConfig {
     bool multi_tenant{false};
     std::string cluster_id;
     uint32_t max_entries_per_batch{1024};
+    size_t max_pending_entries{0};
+    size_t max_batch_bytes{0};
+    uint32_t batch_linger_ms{0};
+    uint32_t max_inflight_uploads{0};
     ViewVersionId view_version{0};
     std::string ha_backend_type;
     std::string ha_backend_connstring;

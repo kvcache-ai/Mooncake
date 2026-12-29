@@ -495,6 +495,21 @@ DEFINE_int32(oplog_poll_interval_ms, 1000,
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
+DEFINE_uint32(oplog_max_pending_entries, 0,
+              "Maximum unsealed reserved/committed entries buffered in "
+              "OrderedOpLogWriter (0 = oplog_batch_max_entries in inline mode, "
+              "or max(65536, 4 * oplog_batch_max_entries) when "
+              "enable_oplog_external_body is true).");
+DEFINE_uint64(oplog_batch_max_bytes, 0,
+              "Target maximum encoded payload size in bytes per OpLog batch "
+              "(0 = entry-count limit only).");
+DEFINE_uint32(oplog_batch_linger_ms, 0,
+              "Maximum milliseconds to coalesce a partial OpLog batch before "
+              "sealing (0 = flush immediately).");
+DEFINE_uint32(oplog_max_inflight_uploads, 0,
+              "Maximum concurrent Stage-1 OpLog batch encode/upload workers "
+              "(0 = auto: 4 when enable_oplog_external_body is true, 1 "
+              "otherwise).");
 DEFINE_bool(enable_oplog_external_body, false,
             "Offload OpLog batch bodies to the configured object store and "
             "store compact pointers in the HA KV backend.");
@@ -856,6 +871,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_max_pending_entries",
+                             &master_config.oplog_max_pending_entries,
+                             FLAGS_oplog_max_pending_entries);
+    default_config.GetUInt64("oplog_batch_max_bytes",
+                             &master_config.oplog_batch_max_bytes,
+                             FLAGS_oplog_batch_max_bytes);
+    default_config.GetUInt32("oplog_batch_linger_ms",
+                             &master_config.oplog_batch_linger_ms,
+                             FLAGS_oplog_batch_linger_ms);
+    default_config.GetUInt32("oplog_max_inflight_uploads",
+                             &master_config.oplog_max_inflight_uploads,
+                             FLAGS_oplog_max_inflight_uploads);
     default_config.GetBool("enable_oplog_external_body",
                            &master_config.enable_oplog_external_body,
                            FLAGS_enable_oplog_external_body);
@@ -1457,6 +1484,28 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
     }
+    if ((google::GetCommandLineFlagInfo("oplog_max_pending_entries", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_max_pending_entries =
+            FLAGS_oplog_max_pending_entries;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_batch_max_bytes", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_batch_max_bytes = FLAGS_oplog_batch_max_bytes;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_batch_linger_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_batch_linger_ms = FLAGS_oplog_batch_linger_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_max_inflight_uploads", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_max_inflight_uploads =
+            FLAGS_oplog_max_inflight_uploads;
+    }
     if ((google::GetCommandLineFlagInfo("enable_oplog_external_body", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1925,6 +1974,12 @@ int main(int argc, char* argv[]) {
         << master_config.enable_oplog_external_body
         << ", oplog_external_body_threshold_bytes="
         << master_config.oplog_external_body_threshold_bytes
+        << ", oplog_max_pending_entries="
+        << master_config.oplog_max_pending_entries
+        << ", oplog_batch_max_bytes=" << master_config.oplog_batch_max_bytes
+        << ", oplog_batch_linger_ms=" << master_config.oplog_batch_linger_ms
+        << ", oplog_max_inflight_uploads="
+        << master_config.oplog_max_inflight_uploads
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
         << ", oplog_prune_chunk_batch_count="

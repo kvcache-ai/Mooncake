@@ -97,7 +97,15 @@ uint64_t HAMetricManager::activate_writer_runtime(
     writer_retry_base_ = writer_runtime_.retry_count;
     writer_runtime_ = snapshot;
     writer_runtime_.retry_count += writer_retry_base_;
-    return ++writer_runtime_owner_;
+    const uint64_t owner = ++writer_runtime_owner_;
+    writer_waiting_slots_atomic_.store(snapshot.waiting_slots,
+                                       std::memory_order_relaxed);
+    writer_committed_depth_atomic_.store(snapshot.committed_queue_depth,
+                                         std::memory_order_relaxed);
+    writer_callback_depth_atomic_.store(snapshot.callback_queue_depth,
+                                        std::memory_order_relaxed);
+    writer_runtime_owner_atomic_.store(owner, std::memory_order_release);
+    return owner;
 }
 
 void HAMetricManager::update_writer_runtime(
@@ -106,12 +114,42 @@ void HAMetricManager::update_writer_runtime(
     if (owner == 0 || owner != writer_runtime_owner_) return;
     writer_runtime_ = snapshot;
     writer_runtime_.retry_count += writer_retry_base_;
+    writer_waiting_slots_atomic_.store(snapshot.waiting_slots,
+                                       std::memory_order_relaxed);
+    writer_committed_depth_atomic_.store(snapshot.committed_queue_depth,
+                                         std::memory_order_relaxed);
+    writer_callback_depth_atomic_.store(snapshot.callback_queue_depth,
+                                        std::memory_order_relaxed);
+}
+
+void HAMetricManager::update_writer_queue_depths(
+    uint64_t owner, uint64_t waiting_slots, uint64_t committed_queue_depth,
+    uint64_t callback_queue_depth) noexcept {
+    if (owner == 0 ||
+        owner != writer_runtime_owner_atomic_.load(std::memory_order_acquire)) {
+        return;
+    }
+    writer_waiting_slots_atomic_.store(waiting_slots,
+                                       std::memory_order_relaxed);
+    writer_committed_depth_atomic_.store(committed_queue_depth,
+                                         std::memory_order_relaxed);
+    writer_callback_depth_atomic_.store(callback_queue_depth,
+                                        std::memory_order_relaxed);
 }
 
 HAMetricManager::WriterRuntimeSnapshot HAMetricManager::get_writer_runtime()
     const {
     std::lock_guard<std::mutex> lock(writer_runtime_mutex_);
-    return writer_runtime_;
+    WriterRuntimeSnapshot snapshot = writer_runtime_;
+    if (writer_runtime_owner_ != 0) {
+        snapshot.waiting_slots =
+            writer_waiting_slots_atomic_.load(std::memory_order_relaxed);
+        snapshot.committed_queue_depth =
+            writer_committed_depth_atomic_.load(std::memory_order_relaxed);
+        snapshot.callback_queue_depth =
+            writer_callback_depth_atomic_.load(std::memory_order_relaxed);
+    }
+    return snapshot;
 }
 
 // --- Constructor ---

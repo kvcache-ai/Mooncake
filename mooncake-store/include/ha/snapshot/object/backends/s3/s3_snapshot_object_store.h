@@ -24,6 +24,8 @@ class S3SnapshotObjectStore final : public SnapshotObjectStore {
 
     tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) override;
+    tl::expected<void, std::string> UploadBytes(const std::string& key,
+                                                std::string_view data) override;
 
     tl::expected<void, std::string> DownloadBuffer(
         const std::string& key, std::vector<uint8_t>& buffer) override;
