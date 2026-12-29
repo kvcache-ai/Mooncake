@@ -17,6 +17,7 @@ ctrlc.workspace = true
 mooncake-store-rs-metadata = { path = "../mooncake-store-rs-metadata" }
 mooncake-store-client = { path = "../mooncake-store-client" }
 mooncake-store-core = { path = "../mooncake-store-core" }
+once_cell = "1"
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

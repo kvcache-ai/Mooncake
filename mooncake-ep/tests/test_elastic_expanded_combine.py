@@ -15,7 +15,7 @@ DEVICE = "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cuda"
 def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     getattr(torch, DEVICE).set_device(local_rank)
-    dist.init_process_group("xccl" if DEVICE == "xpu" else "nccl")
+    dist.init_process_group(dist.get_default_backend_for_device(DEVICE))
     rank = dist.get_rank()
     world = dist.get_world_size()
     n_experts = int(os.environ.get("MOONCAKE_TEST_EXPERTS", 8 * world))
