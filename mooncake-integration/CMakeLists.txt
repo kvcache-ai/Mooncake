@@ -144,7 +144,7 @@ if(WITH_TE)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_first_buffer.py)
     set_tests_properties(tent_python_first_buffer_test PROPERTIES TIMEOUT 60)
     set(_mc_tent_py_test_ld_path
-        "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>"
+        "$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>"
     )
     if(USE_ETCD AND NOT USE_ETCD_LEGACY)
       set(_mc_tent_py_test_ld_path
