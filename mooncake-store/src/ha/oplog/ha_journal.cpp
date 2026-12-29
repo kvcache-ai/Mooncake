@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <exception>
 #include <utility>
 
 #include "ha/ha_types.h"
@@ -107,6 +108,11 @@ HaJournal::HaJournal(HaJournalConfig config, WriterFactory writer_factory)
 HaJournal::~HaJournal() { Stop(); }
 
 ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
+    const auto err = Prepare(std::move(backend));
+    return err == ErrorCode::OK ? Start() : err;
+}
+
+ErrorCode HaJournal::Prepare(std::shared_ptr<HaKvBackend> backend) {
     if (!backend) {
         if (!config_.enabled || config_.cluster_id.empty()) {
             return ErrorCode::OK;
@@ -192,12 +198,28 @@ ErrorCode HaJournal::Initialize(std::shared_ptr<HaKvBackend> backend) {
     if (!writer->IsAccepting()) {
         return writer->LastError();
     }
-    writer->Start();
 
     kv_backend_ = std::move(backend);
     batch_oplog_storage_ = std::move(storage);
     ordered_oplog_writer_ = std::move(writer);
     ordered_oplog_writer_->ActivateRuntimeMetrics();
+    return ErrorCode::OK;
+}
+
+ErrorCode HaJournal::Start() {
+    if (!ordered_oplog_writer_) return ErrorCode::OK;
+    try {
+        ordered_oplog_writer_->Start();
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to start HA journal writer: " << e.what();
+        ordered_oplog_writer_->Stop();
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    if (!ordered_oplog_writer_->IsRunning()) {
+        const auto terminal = ordered_oplog_writer_->GetTerminalState();
+        return terminal ? terminal->error
+                        : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
     return ErrorCode::OK;
 }
 
@@ -225,11 +247,20 @@ ErrorCode HaJournal::StartPruning(uint64_t chunk_batch_count,
     return pruning_worker_->Start();
 }
 
-void HaJournal::RequestStop() {
-    std::lock_guard lock(pruning_mutex_);
-    pruning_stop_requested_ = true;
-    if (pruning_worker_) {
-        pruning_worker_->RequestStop();
+void HaJournal::RequestStop(bool graceful_drain) {
+    {
+        std::lock_guard lock(pruning_mutex_);
+        pruning_stop_requested_ = true;
+        if (pruning_worker_) {
+            pruning_worker_->RequestStop();
+        }
+    }
+    if (ordered_oplog_writer_) {
+        if (graceful_drain) {
+            ordered_oplog_writer_->RequestGracefulDrain();
+        } else {
+            ordered_oplog_writer_->RequestStop();
+        }
     }
 }
 
@@ -279,6 +310,12 @@ tl::expected<HaJournal::Reservation, ErrorCode> HaJournal::Reserve(
     }
     auto inner = count == 1 ? ordered_oplog_writer_->Reserve()
                             : ordered_oplog_writer_->ReserveBatch(count);
+    if (!inner && inner.error() == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+        count > config_.max_entries_per_batch) {
+        LOG_EVERY_N(WARNING, 100) << "HA journal group of " << count
+                                  << " entries exceeds oplog_batch_max_entries="
+                                  << config_.max_entries_per_batch;
+    }
     if (!inner) {
         return tl::unexpected(inner.error());
     }

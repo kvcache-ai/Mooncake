@@ -58,6 +58,7 @@
 //! ```
 
 use super::*;
+use mooncake_store_route::RouteRecoveryIndex;
 
 const COLD_OBJECT_MANIFEST_SCHEMA_VERSION: u16 = 1;
 const COLD_OBJECT_SNAPSHOT_MANIFEST_SCHEMA_VERSION: u16 = 2;
@@ -421,6 +422,20 @@ pub(in crate::client) fn manifest_from_route(
     }
 }
 
+/// Manifest record for a route that is already published. Unlike
+/// `manifest_from_route`, this keeps the current route version: the route was
+/// not published again, and a later clean scan must not treat the rebuilt
+/// index entry as a newer route.
+pub(in crate::client) fn manifest_from_live_route(
+    route: &ObjectRoute,
+    cold_backing: &mooncake_store_core::ColdBackingRoute,
+) -> ColdObjectManifest {
+    ColdObjectManifest {
+        route_version: route.version,
+        ..manifest_from_route(route, cold_backing)
+    }
+}
+
 /// A batched cold tier write request: route (for manifest embedding), backing descriptor, and
 /// the raw payload bytes.
 pub(super) struct ColdObjectWrite<'a> {
@@ -450,7 +465,7 @@ pub(super) struct ColdObjectPinnedRead<'a> {
 
 /// Reference-counted handle to a cold tier payload that avoids copying when the backend can
 /// return a pinned buffer (e.g. memory-mapped extent store segments).
-pub struct ColdPayloadRef {
+pub(super) struct ColdPayloadRef {
     data: Arc<dyn ColdPayloadRefData>,
 }
 
@@ -459,7 +474,7 @@ impl ColdPayloadRef {
         Self { data }
     }
 
-    pub fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         self.data.as_slice()
     }
 }
@@ -483,20 +498,20 @@ pub(super) trait ColdPayloadRefData: Send + Sync {
 }
 
 /// Cold tier read result — either a zero-copy pinned reference or an owned buffer.
-pub enum ColdObjectPayload {
+pub(super) enum ColdObjectPayload {
     Borrowed(ColdPayloadRef),
     Owned(Vec<u8>),
 }
 
 impl ColdObjectPayload {
-    pub fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(payload) => payload.as_slice(),
             Self::Owned(payload) => payload.as_slice(),
         }
     }
 
-    pub fn into_owned(self) -> Vec<u8> {
+    pub(super) fn into_owned(self) -> Vec<u8> {
         match self {
             Self::Borrowed(payload) => payload.as_slice().to_vec(),
             Self::Owned(payload) => payload,
@@ -521,24 +536,24 @@ pub(super) struct PersistentStorageBackendHealth {
 
 /// Result of a compaction pass on a cold tier backend.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BackendCompactionResult {
-    pub(crate) supported: bool,
-    pub(crate) candidate_bytes: u64,
-    pub(crate) reclaimed_bytes: u64,
+pub(super) struct BackendCompactionResult {
+    pub(super) supported: bool,
+    pub(super) candidate_bytes: u64,
+    pub(super) reclaimed_bytes: u64,
 }
 
 /// Aggregate storage statistics collected during a maintenance sweep.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct BackendMaintenanceStats {
-    pub(crate) object_count: u64,
-    pub(crate) object_bytes: u64,
-    pub(crate) pending_source_count: u64,
-    pub(crate) pending_source_bytes: u64,
-    pub(crate) orphan_quarantine_count: u64,
-    pub(crate) orphan_quarantine_bytes: u64,
-    pub(crate) extent_live_bytes: u64,
-    pub(crate) extent_dead_bytes: u64,
-    pub(crate) extent_segment_count: u64,
+pub(super) struct BackendMaintenanceStats {
+    pub(super) object_count: u64,
+    pub(super) object_bytes: u64,
+    pub(super) pending_source_count: u64,
+    pub(super) pending_source_bytes: u64,
+    pub(super) orphan_quarantine_count: u64,
+    pub(super) orphan_quarantine_bytes: u64,
+    pub(super) extent_live_bytes: u64,
+    pub(super) extent_dead_bytes: u64,
+    pub(super) extent_segment_count: u64,
 }
 
 /// Trait for cold tier persistent storage I/O.
@@ -568,6 +583,25 @@ pub(super) trait PersistentStorageBackend: Send + Sync {
 
     fn compact(&self, _max_candidate_bytes: u64) -> Result<BackendCompactionResult> {
         Ok(BackendCompactionResult::default())
+    }
+    /// Whether the orphan sweep does any work. Callers build the live
+    /// locator index only for backends that answer true.
+    fn wants_orphan_sweep(&self) -> bool {
+        false
+    }
+
+    /// Reclaims payload records that no live route references any more.
+    ///
+    /// The live index pins every payload block a route still points at;
+    /// anything else on the device past the grace cutoff may be deleted.
+    /// Backends without an addressable payload index keep the default no-op.
+    fn orphan_sweep(
+        &self,
+        _live: &super::extent_store_format::ExtentStoreLiveIndex,
+        _max_segments: usize,
+        _not_written_after: std::time::SystemTime,
+    ) -> Result<Option<super::extent_store_engine::ExtentStoreOrphanSweepStats>> {
+        Ok(None)
     }
 
     #[allow(dead_code)]
@@ -806,29 +840,29 @@ pub(super) fn cold_tier_backend_from_device_record(
 
 /// A cold tier target after validation and mount resolution (UUID → directory).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedColdTierTarget {
-    pub(crate) cold_tier_id: String,
-    pub(crate) kind: ColdTierKind,
-    pub(crate) target: mooncake_store_core::ColdTierTargetSpec,
-    pub(crate) root_dir: std::path::PathBuf,
-    pub(crate) ssd_engine: ColdTierSsdEngine,
-    pub(crate) capacity_override_bytes: Option<u64>,
-    pub(crate) tags: Vec<String>,
+pub(super) struct ResolvedColdTierTarget {
+    pub(super) cold_tier_id: String,
+    pub(super) kind: ColdTierKind,
+    pub(super) target: mooncake_store_core::ColdTierTargetSpec,
+    pub(super) root_dir: std::path::PathBuf,
+    pub(super) ssd_engine: ColdTierSsdEngine,
+    pub(super) capacity_override_bytes: Option<u64>,
+    pub(super) tags: Vec<String>,
 }
 
 /// One parsed entry from `/proc/self/mountinfo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MountInfoEntry {
-    pub(crate) mount_point: std::path::PathBuf,
-    pub(crate) mount_source: String,
-    pub(crate) fs_type: String,
+struct MountInfoEntry {
+    mount_point: std::path::PathBuf,
+    mount_source: String,
+    fs_type: String,
 }
 
 #[path = "local_dir_cold_backend.rs"]
 mod local_dir_cold_backend;
-pub(crate) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
+pub(super) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
 #[cfg(test)]
-pub(crate) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
+pub(super) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
 use local_dir_cold_backend::{reconcile_cold_tier_startup, RecoveredObjectOutcome};
 #[cfg(test)]
 pub(in crate::client) use local_dir_cold_backend::{
@@ -838,7 +872,7 @@ pub(in crate::client) use local_dir_cold_backend::{
 use local_dir_cold_backend::{try_register_recovered_cold_object, RecoveredBackingKind};
 
 fn reconcile_extent_store_startup(
-    metadata: &dyn MetadataBackend,
+    device_manager: &ColdTierDeviceManager,
     route_directory: &dyn RouteDirectory,
     observer: &ClientLease,
     backend: &ExtentStoreStorageBackend,
@@ -861,7 +895,6 @@ fn reconcile_extent_store_startup(
         if manifest_scan_clean {
             for recovered in &recovered_objects {
                 match try_register_recovered_cold_object(
-                    metadata,
                     route_directory,
                     observer,
                     recovered,
@@ -905,6 +938,19 @@ fn reconcile_extent_store_startup(
                 ..mooncake_store_core::ColdBackingRouteFilter::default()
             },
         )?;
+        match backend.rebuild_missing_manifests(&device.cold_tier_id, &routes) {
+            Ok(0) => {}
+            Ok(rebuilt) => tracing::info!(
+                cold_tier_id = %device.cold_tier_id,
+                rebuilt,
+                "extent store startup recovery: rebuilt missing manifest records"
+            ),
+            Err(error) => tracing::warn!(
+                cold_tier_id = %device.cold_tier_id,
+                %error,
+                "extent store startup recovery: skipped rebuilding missing manifest records"
+            ),
+        }
         let mut routes_used_bytes = 0u64;
         for route in &routes {
             let route_result: Result<()> = (|| {
@@ -951,12 +997,12 @@ fn reconcile_extent_store_startup(
         }
 
         let used_bytes = routes_used_bytes.max(recovered_used_bytes);
-        if let Some(existing) = metadata.get_cold_tier_device(&device.cold_tier_id)? {
+        if let Some(existing) = device_manager.get_device(&device.cold_tier_id)? {
             let mut update = mooncake_store_core::ColdTierDeviceUpdate::new(current_time_ms());
             update.expected_updated_at_ms = Some(existing.updated_at_ms);
             update.used_bytes = Some(used_bytes.max(existing.used_bytes));
             update.reserved_bytes = Some(0);
-            metadata.update_cold_tier_device(&device.cold_tier_id, update)?;
+            device_manager.update_device(&device.cold_tier_id, update)?;
         }
     }
     Ok(())
@@ -964,19 +1010,13 @@ fn reconcile_extent_store_startup(
 
 pub(in crate::client) fn reconcile_nof_managed_startup(
     route_ops: &mooncake_store_route::RouteOperations,
+    index: &RouteRecoveryIndex,
     target_id: &str,
     backend: &cold_tier::nof::NofBackend,
 ) -> Result<()> {
-    let metadata = route_ops.metadata();
     let route_directory = route_ops.directory();
     let observer = route_ops.observer();
-    let recovery = backend.backing.managed_recovery().ok_or_else(|| {
-        StoreError::InvalidState(format!(
-            "managed NoF target {} is missing recovery capability",
-            target_id
-        ))
-    })?;
-    let mut recovered_objects = recovery.scan_recovered_objects(target_id)?;
+    let mut recovered_objects = backend.scan_recovered_objects(target_id)?;
     recovered_objects.sort_by(|a, b| {
         a.manifest
             .key
@@ -991,7 +1031,6 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
             continue;
         }
         match try_register_recovered_cold_object(
-            metadata,
             route_directory.as_ref(),
             observer,
             recovered,
@@ -1010,7 +1049,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
                     },
                 );
                 if let Some(route) = route_ops.load_route(&recovered.manifest.key)? {
-                    cold_tier::nof::mirror_managed_route_index(metadata, &route)?;
+                    index.mirror_nof(&route)?;
                 }
             }
             Ok(RecoveredObjectOutcome::Superseded) => {}
@@ -1019,30 +1058,15 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
     }
     route_directory.flush_pending_route_mirrors();
 
-    let indexed_routes = metadata.list_object_routes_by_nof_backing(
-        &mooncake_store_core::NofBackingRouteFilter {
-            target_id: Some(target_id.to_string()),
-            state: None,
-            limit: None,
-        },
-    )?;
+    let indexed_routes = index.list_nof_routes(target_id)?;
     for indexed in indexed_routes {
         let Some(route) = route_ops.load_route(&indexed.key)? else {
-            let cas = metadata.compare_and_swap_object_route(
-                &indexed.key,
-                Some(indexed.version),
-                None,
-            )?;
-            if !cas.applied {
-                return Err(StoreError::Conflict(format!(
-                    "managed NoF mirror {} changed while removing a stale route",
-                    indexed.key.0
-                )));
-            }
+            index.remove_stale_nof(&indexed)?;
             continue;
         };
         let route = cold_tier::nof::adopt_managed_target_owner(
             route_ops,
+            index,
             route,
             target_id,
             &observer.runtime,
@@ -1050,21 +1074,8 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
         let backing = match cold_tier::nof::managed_target_cold_backing(&route, target_id) {
             Ok(backing) => backing,
             Err(StoreError::NotFound(_)) => {
-                cold_tier::nof::mirror_managed_route_index(metadata, &route)?;
-                let stale = metadata
-                    .get_object_route(&route.key)?
-                    .and_then(|route| route.nof_backing)
-                    .is_some_and(|backing| {
-                        backing
-                            .all_targets()
-                            .any(|(backing_target_id, _, _)| backing_target_id == target_id)
-                    });
-                if stale {
-                    return Err(StoreError::Conflict(format!(
-                        "managed NoF mirror {} still references stale target {}",
-                        route.key.0, target_id
-                    )));
-                }
+                index.mirror_nof(&route)?;
+                index.verify_nof_target_removed(&route.key, target_id)?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -1089,7 +1100,7 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
         let cas = if cold_tier::nof::route_has_payload(&next) {
             route_ops.compare_and_swap_route(&route.key, Some(route.version), Some(&next))?
         } else {
-            route_ops.delete_route_with_version_fence(&route)?
+            route_ops.remove_route(&route)?
         };
         if !cas.applied {
             return Err(StoreError::Conflict(format!(
@@ -1097,15 +1108,10 @@ pub(in crate::client) fn reconcile_nof_managed_startup(
                 route.key.0
             )));
         }
-        cold_tier::nof::mirror_managed_route_index(metadata, &next)?;
+        index.mirror_nof(&next)?;
     }
     let live_records = live_records.into_values().collect::<Vec<_>>();
-    backend
-        .backing
-        .managed_allocator()
-        .expect("managed allocator capability was checked during construction")
-        .recover(&live_records)?;
-    Ok(())
+    backend.recover_allocations(&live_records)
 }
 
 pub(super) enum DeferredColdTierReconcile {
@@ -1118,7 +1124,7 @@ pub(super) enum DeferredColdTierReconcile {
 
 pub(super) fn run_deferred_cold_tier_reconciles(
     deferred: Vec<DeferredColdTierReconcile>,
-    metadata: &dyn MetadataBackend,
+    device_manager: &ColdTierDeviceManager,
     route_directory: &dyn RouteDirectory,
     lease: &ClientLease,
 ) {
@@ -1131,7 +1137,7 @@ pub(super) fn run_deferred_cold_tier_reconciles(
         let result = match &item {
             DeferredColdTierReconcile::ExtentStore(backend, devices) => {
                 reconcile_extent_store_startup(
-                    metadata,
+                    device_manager,
                     route_directory,
                     lease,
                     backend.as_ref(),
@@ -1139,7 +1145,7 @@ pub(super) fn run_deferred_cold_tier_reconciles(
                 )
             }
             DeferredColdTierReconcile::LocalDir(backend, devices) => reconcile_cold_tier_startup(
-                metadata,
+                device_manager,
                 route_directory,
                 lease,
                 backend.as_ref(),
@@ -1211,72 +1217,6 @@ fn validate_cold_tier_id(cold_tier_id: &str) -> Result<()> {
 
 pub(super) fn cold_tier_device_id(cold_backing: &mooncake_store_core::ColdBackingRoute) -> &str {
     cold_backing.cold_tier_id.as_str()
-}
-
-fn cold_tier_kind_name(kind: ColdTierKind) -> &'static str {
-    match kind {
-        ColdTierKind::Ssd => "ssd",
-        ColdTierKind::Nfs => "nfs",
-    }
-}
-
-pub(super) fn find_existing_device_by_target(
-    metadata: &dyn MetadataBackend,
-    resolved: &ResolvedColdTierTarget,
-) -> Result<Option<mooncake_store_core::ColdTierDeviceRecord>> {
-    let devices =
-        metadata.list_cold_tier_devices(&mooncake_store_core::ColdTierDeviceFilter::default())?;
-    Ok(devices
-        .into_iter()
-        .find(|d| d.target == resolved.target && d.device_id != resolved.cold_tier_id))
-}
-
-pub(super) fn bootstrap_cold_tier_device(
-    metadata: &dyn MetadataBackend,
-    runtime: &ClientRuntimeId,
-    resolved: &ResolvedColdTierTarget,
-) -> Result<()> {
-    let device_id = resolved.cold_tier_id.clone();
-    let record = mooncake_store_core::ColdTierDeviceRecord {
-        device_id: device_id.clone(),
-        stable_id: runtime.stable_id.0.clone(),
-        epoch: Some(runtime.epoch.0),
-        cold_tier_id: resolved.cold_tier_id.clone(),
-        kind: cold_tier_kind_name(resolved.kind).to_string(),
-        target: resolved.target.clone(),
-        root_dir: Some(resolved.root_dir.display().to_string()),
-        state: mooncake_store_core::ColdTierDeviceState::Healthy,
-        capacity_bytes: resolved.capacity_override_bytes,
-        used_bytes: 0,
-        reserved_bytes: 0,
-        failure_count: 0,
-        last_error: None,
-        tags: resolved.tags.clone(),
-        updated_at_ms: super::current_time_ms(),
-    };
-    match metadata.put_cold_tier_device_if_absent(&record)? {
-        mooncake_store_core::ColdTierPutDeviceResult::Created(_) => Ok(()),
-        mooncake_store_core::ColdTierPutDeviceResult::Existing(existing) => {
-            if existing.kind != record.kind || existing.target != record.target {
-                return Err(StoreError::Conflict(format!(
-                    "cold tier bootstrap device {} already exists with a different definition",
-                    resolved.cold_tier_id
-                )));
-            }
-            let mut update =
-                mooncake_store_core::ColdTierDeviceUpdate::new(super::current_time_ms());
-            update.expected_updated_at_ms = Some(existing.updated_at_ms);
-            update.stable_id = Some(runtime.stable_id.0.clone());
-            update.epoch = Some(Some(runtime.epoch.0));
-            update.root_dir = Some(Some(resolved.root_dir.display().to_string()));
-            update.state = Some(mooncake_store_core::ColdTierDeviceState::Healthy);
-            update.capacity_bytes = Some(resolved.capacity_override_bytes);
-            update.tags = Some(resolved.tags.clone());
-            update.last_error = Some(None);
-            metadata.update_cold_tier_device(&device_id, update)?;
-            Ok(())
-        }
-    }
 }
 
 /// Returns `(total_capacity_bytes, available_bytes)` for the filesystem containing `directory`.
@@ -1448,7 +1388,7 @@ fn validate_backend_kind_mount(
     )))
 }
 
-pub(crate) fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>> {
+fn parse_mountinfo(contents: &str) -> Result<Vec<MountInfoEntry>> {
     let mut entries = Vec::new();
     for line in contents.lines() {
         if line.trim().is_empty() {
@@ -1511,7 +1451,7 @@ fn decode_mountinfo_field(value: &str) -> String {
     decoded
 }
 
-pub(crate) fn find_mount_point_for_device(
+fn find_mount_point_for_device(
     device: &std::path::Path,
     mounts: &[MountInfoEntry],
 ) -> Option<std::path::PathBuf> {
@@ -1522,7 +1462,7 @@ pub(crate) fn find_mount_point_for_device(
         .map(|entry| entry.mount_point.clone())
 }
 
-pub(crate) fn find_mount_for_path<'a>(
+fn find_mount_for_path<'a>(
     path: &std::path::Path,
     mounts: &'a [MountInfoEntry],
 ) -> Option<&'a MountInfoEntry> {
@@ -1553,38 +1493,38 @@ pub(super) fn encode_backend_component(value: &str) -> String {
 }
 
 #[cfg(test)]
+struct TestTempDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    fn new(name: &str) -> Self {
+        // Use sibling directories. Removing a shared parent can race another
+        // test between mkdir calls in create_dir_all.
+        let path = default_cold_tier_root().with_extension(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod cold_tier_storage_backend_tests {
     use super::*;
 
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
-
     #[test]
     fn write_backend_payload_atomically_creates_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("atomic-write-test"));
+        let root = TestTempDir::new("atomic-write-test");
         let path = root.path().join("subdir").join("payload.bin");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let data = b"atomic payload content";
@@ -1630,7 +1570,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn backend_resolver_returns_backend_for_registered_device() {
-        let root = TestTempDir::new(default_cold_tier_root().join("resolver-registered"));
+        let root = TestTempDir::new("resolver-registered");
         let backend = Arc::new(LocalDirPersistentStorageBackend::new_with_root(root.path()));
         let resolver = ColdTierBackendResolver::single_local_dir("my-device".to_string(), backend);
         let cold_backing = mooncake_store_core::ColdBackingRoute {
@@ -1886,7 +1826,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn filesystem_capacity_bytes_returns_total_and_available() {
-        let root = TestTempDir::new(default_cold_tier_root().join("capacity-smoke"));
+        let root = TestTempDir::new("capacity-smoke");
         let (total, available) = filesystem_capacity_bytes(root.path()).unwrap();
         assert!(total > 0);
         assert!(available <= total);
@@ -1894,7 +1834,7 @@ mod cold_tier_storage_backend_tests {
 
     #[test]
     fn cold_tier_backend_from_device_record_resolves_directory_target() {
-        let root = TestTempDir::new(default_cold_tier_root().join("backend-from-record"));
+        let root = TestTempDir::new("backend-from-record");
         let device = mooncake_store_core::ColdTierDeviceRecord {
             device_id: "test-dir-device".to_string(),
             stable_id: "stable-1".to_string(),

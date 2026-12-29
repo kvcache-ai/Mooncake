@@ -1,4 +1,5 @@
 #include "batch_read_fanout.h"
+#include "remote_buffer_grouping.h"
 
 #include <cstring>
 
@@ -174,6 +175,73 @@ TEST(FanOutDuplicatesTest, CopyFailureRecordsCopyError) {
 
     ASSERT_FALSE(results[1].has_value());
     EXPECT_EQ(results[1].error(), ErrorCode::TRANSFER_FAIL);
+}
+
+TEST(RemoteBufferGroupingTest, ScopesPartitioningToAscendProtocols) {
+    EXPECT_TRUE(ShouldPartitionRemoteBuffers("ascend"));
+    EXPECT_TRUE(ShouldPartitionRemoteBuffers("ascend_direct"));
+    EXPECT_FALSE(ShouldPartitionRemoteBuffers("rdma"));
+    EXPECT_FALSE(ShouldPartitionRemoteBuffers("tcp"));
+    EXPECT_FALSE(ShouldPartitionRemoteBuffers("efa"));
+    EXPECT_FALSE(ShouldPartitionRemoteBuffers("cxi"));
+    EXPECT_FALSE(ShouldPartitionRemoteBuffers(""));
+}
+
+TEST(RemoteBufferGroupingTest, SingleOrDuplicateBufferSkipsSplitting) {
+    std::vector<RemoteBufferRange> single{{0x10000, 0x1000}};
+    EXPECT_TRUE(BuildDisjointRemoteBufferRanges(single).empty());
+
+    // Multi-engine registrations publish identical (addr, length) per engine;
+    // when they all refer to a single physical buffer, splitting is skipped.
+    std::vector<RemoteBufferRange> dup_single{
+        {0x10000, 0x1000},
+        {0x10000, 0x1000},
+    };
+    EXPECT_TRUE(BuildDisjointRemoteBufferRanges(dup_single).empty());
+}
+
+TEST(RemoteBufferGroupingTest, DeduplicatesMultiEngineBuffersAndBuckets) {
+    // Simulate an 8-device standalone segment in dual-engine mode (16 records,
+    // 8 disjoint buffers, inserted out of address order).
+    constexpr uint64_t kBufSize = 22ULL * 1024 * 1024 * 1024;
+    std::vector<RemoteBufferRange> buffers;
+    for (int i = 7; i >= 0; --i) {
+        const uint64_t base = 0x280000000000ULL + i * kBufSize;
+        buffers.push_back({base, kBufSize});
+        buffers.push_back({base, kBufSize});
+    }
+    const auto ranges = BuildDisjointRemoteBufferRanges(buffers);
+    ASSERT_EQ(ranges.size(), 8u);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(ranges[i].addr, 0x280000000000ULL + i * kBufSize);
+        EXPECT_EQ(ranges[i].length, kBufSize);
+        EXPECT_EQ(FindRemoteBufferBucket(ranges, ranges[i].addr, 4096), i);
+        EXPECT_EQ(FindRemoteBufferBucket(
+                      ranges, ranges[i].addr + kBufSize - 4096, 4096),
+                  i);
+    }
+    // Out-of-range or cross-boundary addresses land in the fallback bucket.
+    EXPECT_EQ(FindRemoteBufferBucket(ranges, 0x1000, 64), ranges.size());
+    EXPECT_EQ(
+        FindRemoteBufferBucket(ranges, ranges[0].addr + kBufSize - 64, 128),
+        ranges.size());
+    EXPECT_EQ(FindRemoteBufferBucket(ranges, ranges[7].addr + kBufSize, 64),
+              ranges.size());
+}
+
+TEST(RemoteBufferGroupingTest, RejectsOverlappingAndExcessiveBuffers) {
+    std::vector<RemoteBufferRange> overlapping{
+        {0x1000, 0x2000},
+        {0x2000, 0x2000},
+    };
+    EXPECT_TRUE(BuildDisjointRemoteBufferRanges(overlapping).empty());
+
+    std::vector<RemoteBufferRange> too_many;
+    for (uint64_t i = 0; i < 10; ++i) {
+        too_many.push_back({0x10000 + i * 0x1000, 0x1000});
+    }
+    EXPECT_TRUE(
+        BuildDisjointRemoteBufferRanges(too_many, /*max_buffers=*/8).empty());
 }
 
 }  // namespace

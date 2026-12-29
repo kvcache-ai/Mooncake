@@ -12,7 +12,10 @@
 #include <ylt/coro_http/coro_http_server.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -363,7 +366,12 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
     const auto body = req.get_body();
     msgpack::object_handle handle;
     try {
-        handle = msgpack::unpack(body.data(), body.size());
+        // Borrow STR/BIN views directly from `body` instead of copying up to
+        // megabytes of token_ids into the msgpack zone; every field needed by
+        // `request` is copied out before `body` and `handle` leave scope.
+        handle = msgpack::unpack(body.data(), body.size(),
+                                 [](msgpack::type::object_type, std::size_t,
+                                    void*) { return true; });
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to decode query msgpack err=" << e.what();
         HttpValidationError(resp, "invalid_msgpack", "Invalid msgpack object");
@@ -443,10 +451,17 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
                     return false;
                 }
                 const size_t count = bin.size / sizeof(int32_t);
-                request->token_ids.reserve(count);
-                for (size_t t = 0; t < count; ++t) {
-                    request->token_ids.push_back(
-                        DecodeLeInt32(bin.ptr + t * sizeof(int32_t)));
+                request->token_ids.resize(count);
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (bin.size > 0) {
+                        std::memcpy(request->token_ids.data(), bin.ptr,
+                                    bin.size);
+                    }
+                } else {
+                    for (size_t t = 0; t < count; ++t) {
+                        request->token_ids[t] =
+                            DecodeLeInt32(bin.ptr + t * sizeof(int32_t));
+                    }
                 }
             } else if (value.type == msgpack::type::ARRAY) {
                 const msgpack::object_array& array = value.via.array;
@@ -624,6 +639,18 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
     return true;
 }
 
+void PackRankKey(MsgpackPacker& packer, int64_t rank) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), rank);
+    if (ec == std::errc{}) {
+        const uint32_t len = static_cast<uint32_t>(ptr - buf);
+        packer.pack_str(len);
+        packer.pack_str_body(buf, len);
+        return;
+    }
+    packer.pack(std::to_string(rank));
+}
+
 void PackCacheHitResult(MsgpackPacker& packer,
                         const prefixindex::CacheHitResult& result) {
     packer.pack_map(7);
@@ -634,13 +661,13 @@ void PackCacheHitResult(MsgpackPacker& packer,
     for (const auto& [rank, tokens] : result.dp) {
         // Rank keys keep their decimal-string form from the previous wire
         // contract.
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack(tokens);
     }
     packer.pack("rank_matches");
     packer.pack_map(static_cast<uint32_t>(result.rank_matches.size()));
     for (const auto& [rank, match] : result.rank_matches) {
-        packer.pack(std::to_string(rank));
+        PackRankKey(packer, rank);
         packer.pack_map(4);
         packer.pack("device");
         packer.pack(match.device);
@@ -1004,7 +1031,19 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         return {false, "invalid ZMQ config: " + err};
     }
 
+    // A context can outlive its last engine when a shared publisher in another
+    // context still held blocks; discard it now that it is empty.
+    const auto context = ContextFromService(svc);
+    const bool context_active = std::any_of(
+        active_configs_.begin(), active_configs_.end(), [&](const auto& entry) {
+            return ContextFromService(entry.second) == context;
+        });
+    if (!context_active) {
+        indexer_.DiscardUnusedContext(context);
+    }
+
     bool inserted_registration = false;
+    bool created_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
@@ -1017,11 +1056,12 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
                                registration_result.error};
         }
         inserted_registration = registration_result.inserted;
+        created_context = registration_result.created_context;
     } else {
         if (layout.layout) {
-            if (auto error =
-                    indexer_.BindLayout(ContextFromService(svc),
-                                        ProfileFromService(svc), layout.layout);
+            if (auto error = indexer_.BindLayout(
+                    ContextFromService(svc), ProfileFromService(svc),
+                    layout.layout, &created_context);
                 !error.empty()) {
                 return {false, "failed to bind cache layout: " + error};
             }
@@ -1037,13 +1077,18 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
 
     auto client = std::make_shared<zmq::ZMQClient>(zmq_config, handler);
     if (auto err = client->Start(); !err.empty()) {
+        std::string rollback_error;
         if (inserted_registration) {
-            const std::string rollback_error = indexer_.Unregister(
-                ContextFromService(svc), svc.instance_id, svc.dp_rank);
+            rollback_error = indexer_.Unregister(ContextFromService(svc),
+                                                 svc.instance_id, svc.dp_rank);
             if (!rollback_error.empty()) {
                 LOG(ERROR) << "Registration rollback failed service_key="
                            << svc_key << " error=" << rollback_error;
             }
+        }
+        // A stale context would reject a retry with another profile.
+        if (created_context && rollback_error.empty()) {
+            indexer_.DiscardUnusedContext(ContextFromService(svc));
         }
         return {false, "failed to start ZMQ client: " + err};
     }
@@ -1138,6 +1183,13 @@ std::pair<bool, std::string> EventManager::UnsubscribeFromService(
         }
         unregistering_.erase(svc_key);
         cleanup_quarantined_.erase(svc_key);
+        const auto context = ContextFromService(service);
+        const bool shared =
+            std::any_of(active_configs_.begin(), active_configs_.end(),
+                        [&](const auto& entry) {
+                            return ContextFromService(entry.second) == context;
+                        });
+        if (!shared) indexer_.DiscardUnusedContext(context);
     }
 
     LOG(INFO) << "Successfully unsubscribed from service service_key="

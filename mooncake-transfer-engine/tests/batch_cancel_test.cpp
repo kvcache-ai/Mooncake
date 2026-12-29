@@ -61,6 +61,14 @@ class WorkerPoolTestPeer {
         return pool.failCancelledSlices(list);
     }
 
+    static size_t failLeftoverCancelledSlices(
+        WorkerPool &pool, std::vector<Transport::Slice *> &list,
+        uint64_t worker_cancel_epoch,
+        std::unique_lock<std::mutex> *endpoint_lifecycle_lock = nullptr) {
+        return pool.failLeftoverCancelledSlices(list, worker_cancel_epoch,
+                                                endpoint_lifecycle_lock);
+    }
+
     static bool shouldRetrySlice(Transport::Slice *slice) {
         return WorkerPool::shouldRetrySlice(slice);
     }
@@ -85,6 +93,36 @@ class WorkerPoolTestPeer {
 
     static uint64_t processedSliceCount(WorkerPool &pool) {
         return pool.processed_slice_count_.load();
+    }
+
+    static void enqueueIncoming(WorkerPool &pool, int thread_id,
+                                const std::string &path,
+                                Transport::Slice *slice) {
+        std::lock_guard<std::mutex> lock(
+            pool.worker_slice_queue_lock_[thread_id]);
+        pool.worker_slice_queue_[thread_id][path].push_back(slice);
+    }
+
+    static void enqueueCollective(WorkerPool &pool, int thread_id,
+                                  const std::string &path,
+                                  Transport::Slice *slice) {
+        pool.collective_slice_queue_[thread_id][path].push_back(slice);
+    }
+
+    static void performPostSend(WorkerPool &pool, int thread_id) {
+        pool.performPostSend(thread_id);
+    }
+
+    static uint64_t cleanCancelEpoch(WorkerPool &pool, int thread_id) {
+        return pool.collective_slice_cancel_epoch_[thread_id];
+    }
+
+    static size_t queuedSliceCount(WorkerPool &pool, int thread_id,
+                                   const std::string &path) {
+        auto it = pool.collective_slice_queue_[thread_id].find(path);
+        return it == pool.collective_slice_queue_[thread_id].end()
+                   ? 0u
+                   : it->second.size();
     }
 };
 
@@ -296,6 +334,146 @@ TEST_F(WorkerPoolCancelTest, PendingMetadataOnlyRetainsLiveSlices) {
     WorkerPoolTestPeer::pollPending(pool);
     EXPECT_EQ(second.task().failed_slice_count, 1u);
     EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(pool), 2u);
+}
+
+TEST_F(WorkerPoolCancelTest,
+       CancelEpochAdvancesOncePerCancelAndDropsLateIncoming) {
+    const uint64_t epoch_before = Transport::BatchDesc::cancelEpoch();
+    FakeBatch cancelled(2);
+    cancelled.cancel();
+    // Repeated markCancelled() on the same batch is idempotent.
+    cancelled.cancel();
+    const uint64_t epoch_after = Transport::BatchDesc::cancelEpoch();
+    EXPECT_EQ(epoch_after, epoch_before + 1);
+
+    // First performPostSend advances worker clean epoch to epoch_after.
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0),
+              epoch_after);
+
+    // A late slice from the already-cancelled batch arrives via incoming while
+    // cancel_epoch does not advance further: incoming filter must drop it
+    // before endpoint lookup (retry_cnt stays 0, unlike endpoint-null
+    // fallback).
+    WorkerPoolTestPeer::enqueueIncoming(*worker_pool_, 0, "peer@nic",
+                                        cancelled.slice(0));
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    EXPECT_EQ(
+        WorkerPoolTestPeer::queuedSliceCount(*worker_pool_, 0, "peer@nic"), 0u);
+    EXPECT_EQ(cancelled.slice(0)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(cancelled.slice(0)->rdma.retry_cnt, 0u);
+    EXPECT_EQ(static_cast<uint64_t>(cancelled.task().failed_slice_count), 1u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 1u);
+}
+
+TEST_F(WorkerPoolCancelTest, UnrelatedCancelledBatchAdvancesWatermarkOnce) {
+    FakeBatch unrelated_cancelled(1);
+    unrelated_cancelled.cancel();
+    const uint64_t epoch = Transport::BatchDesc::cancelEpoch();
+
+    FakeBatch live(2);
+    WorkerPoolTestPeer::enqueueIncoming(*worker_pool_, 0, "peer@nic",
+                                        live.slice(0));
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0), epoch);
+    EXPECT_EQ(static_cast<uint64_t>(live.task().failed_slice_count), 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 0u);
+
+    // Cancelling live advances cancel_epoch; next performPostSend drops the
+    // pending-redispatch slice and the late incoming slice (retry_cnt == 0).
+    live.cancel();
+    EXPECT_EQ(Transport::BatchDesc::cancelEpoch(), epoch + 1);
+    WorkerPoolTestPeer::enqueueIncoming(*worker_pool_, 0, "peer@nic",
+                                        live.slice(1));
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0),
+              epoch + 1);
+    EXPECT_EQ(live.slice(0)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(live.slice(1)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(live.slice(1)->rdma.retry_cnt, 0u);
+    EXPECT_EQ(static_cast<uint64_t>(live.task().failed_slice_count), 2u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 2u);
+}
+
+TEST_F(WorkerPoolCancelTest, EpochAdvanceDropsQueuedPeerSlicesBeforePost) {
+    // Sync worker clean epoch first.
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    const uint64_t epoch = Transport::BatchDesc::cancelEpoch();
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0), epoch);
+
+    // Queue slices for two peers directly in collective_slice_queue_, then
+    // cancel only peer A's batch before performPostSend.
+    FakeBatch cancelled_peer(1);
+    FakeBatch live_peer(1);
+    WorkerPoolTestPeer::enqueueCollective(*worker_pool_, 0, "peerA@nic",
+                                          cancelled_peer.slice(0));
+    WorkerPoolTestPeer::enqueueCollective(*worker_pool_, 0, "peerB@nic",
+                                          live_peer.slice(0));
+    cancelled_peer.cancel();
+
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0),
+              epoch + 1);
+    // Peer A slice must be dropped by failCancelledSlices before endpoint
+    // lookup / post (retry_cnt == 0), while peer B stays live (not failed).
+    EXPECT_EQ(cancelled_peer.slice(0)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(cancelled_peer.slice(0)->rdma.retry_cnt, 0u);
+    EXPECT_EQ(static_cast<uint64_t>(cancelled_peer.task().failed_slice_count),
+              1u);
+    EXPECT_EQ(static_cast<uint64_t>(live_peer.task().failed_slice_count), 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 1u);
+}
+
+TEST_F(WorkerPoolCancelTest,
+       FailLeftoverCancelledSlicesChecksEpochAndReleasesLock) {
+    FakeBatch unrelated(1);
+    unrelated.cancel();
+    WorkerPoolTestPeer::performPostSend(*worker_pool_, 0);
+    const uint64_t initial_epoch =
+        WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0);
+
+    FakeBatch live(1);
+    FakeBatch cancelled_dc(1);
+    FakeBatch cancelled_rc(1);
+
+    // Unchanged epoch short-circuits without scanning or unlocking even when
+    // cancelled_batches > 0 and a cancelled slice is present.
+    auto lock = context_->lockEndpointLifecycle("peer@nic");
+    ASSERT_TRUE(lock.owns_lock());
+    std::vector<Transport::Slice *> unchanged = {live.slice(0),
+                                                 unrelated.slice(0)};
+    EXPECT_EQ(WorkerPoolTestPeer::failLeftoverCancelledSlices(
+                  *worker_pool_, unchanged, initial_epoch, &lock),
+              0u);
+    EXPECT_TRUE(lock.owns_lock());
+    EXPECT_EQ(unchanged.size(), 2u);
+
+    // DC path (no lifecycle lock): epoch advance drops cancelled leftovers
+    // without advancing the worker watermark.
+    std::vector<Transport::Slice *> dc_leftovers = {live.slice(0),
+                                                    cancelled_dc.slice(0)};
+    cancelled_dc.cancel();
+    EXPECT_EQ(WorkerPoolTestPeer::failLeftoverCancelledSlices(
+                  *worker_pool_, dc_leftovers, initial_epoch),
+              1u);
+    EXPECT_EQ(dc_leftovers, std::vector<Transport::Slice *>{live.slice(0)});
+    EXPECT_EQ(cancelled_dc.slice(0)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(cancelled_dc.slice(0)->rdma.retry_cnt, 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::cleanCancelEpoch(*worker_pool_, 0),
+              initial_epoch);
+
+    // RC path: unlocks endpoint_lifecycle_lock before failing leftovers.
+    std::vector<Transport::Slice *> rc_leftovers = {live.slice(0),
+                                                    cancelled_rc.slice(0)};
+    cancelled_rc.cancel();
+    EXPECT_EQ(WorkerPoolTestPeer::failLeftoverCancelledSlices(
+                  *worker_pool_, rc_leftovers, initial_epoch, &lock),
+              1u);
+    EXPECT_FALSE(lock.owns_lock());
+    EXPECT_EQ(rc_leftovers, std::vector<Transport::Slice *>{live.slice(0)});
+    EXPECT_EQ(cancelled_rc.slice(0)->status, Transport::Slice::FAILED);
+    EXPECT_EQ(cancelled_rc.slice(0)->rdma.retry_cnt, 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::processedSliceCount(*worker_pool_), 2u);
 }
 
 }  // namespace

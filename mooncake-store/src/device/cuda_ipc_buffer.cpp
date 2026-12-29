@@ -5,8 +5,6 @@
 #include <utility>
 
 #if defined(USE_CUDA)
-#include <dlfcn.h>
-
 #include "cuda_alike.h"
 #endif
 
@@ -34,19 +32,21 @@ tl::expected<int32_t, ErrorCode> ResolveCudaDevice(
         return handle.device_id;
     }
 
-    if (cuInit(0) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuInit)(0) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     int device_count = 0;
-    if (cuDeviceGetCount(&device_count) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetCount)(&device_count) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     for (int device_id = 0; device_id < device_count; ++device_id) {
         CUdevice device = 0;
         CUuuid uuid{};
-        if (cuDeviceGet(&device, device_id) != CUDA_SUCCESS ||
-            cuDeviceGetUuid(&uuid, device) != CUDA_SUCCESS) {
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, device_id) !=
+                CUDA_SUCCESS ||
+            MOONCAKE_CUDA_SYMBOL(cuDeviceGetUuid)(&uuid, device) !=
+                CUDA_SUCCESS) {
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         static_assert(sizeof(uuid.bytes) == kCudaDeviceUuidSize,
@@ -59,34 +59,6 @@ tl::expected<int32_t, ErrorCode> ResolveCudaDevice(
     return tl::unexpected(ErrorCode::INVALID_PARAMS);
 }
 
-using CuMemGetAddressRangeFn = CUresult (*)(CUdeviceptr *, size_t *,
-                                            CUdeviceptr);
-
-CuMemGetAddressRangeFn LoadCuMemGetAddressRange() {
-    static CuMemGetAddressRangeFn fn = [] {
-        void *handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (handle == nullptr) {
-            handle = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
-        }
-        void *symbol = handle != nullptr
-                           ? dlsym(handle, "cuMemGetAddressRange_v2")
-                           : dlsym(RTLD_DEFAULT, "cuMemGetAddressRange_v2");
-        if (symbol == nullptr) {
-            symbol = handle != nullptr
-                         ? dlsym(handle, "cuMemGetAddressRange")
-                         : dlsym(RTLD_DEFAULT, "cuMemGetAddressRange");
-        }
-        return reinterpret_cast<CuMemGetAddressRangeFn>(symbol);
-    }();
-    return fn;
-}
-
-CUresult GetCudaAllocationRange(CUdeviceptr *base, size_t *size,
-                                CUdeviceptr ptr) {
-    auto fn = LoadCuMemGetAddressRange();
-    if (fn == nullptr) return CUDA_ERROR_NOT_FOUND;
-    return fn(base, size, ptr);
-}
 #endif
 
 }  // namespace
@@ -111,8 +83,8 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
     const auto ptr_addr = reinterpret_cast<uintptr_t>(ptr);
     CUdeviceptr base_ptr = 0;
     size_t allocation_size = 0;
-    CUresult cu_ret =
-        GetCudaAllocationRange(&base_ptr, &allocation_size, (CUdeviceptr)ptr);
+    CUresult cu_ret = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+        &base_ptr, &allocation_size, (CUdeviceptr)ptr);
     if (cu_ret != CUDA_SUCCESS || base_ptr == 0 || allocation_size == 0) {
         ClearCudaError();
         return UnsupportedCudaIpc();
@@ -150,8 +122,9 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
     exported.device_id = attr.device;
     CUdevice device = 0;
     CUuuid uuid{};
-    if (cuDeviceGet(&device, attr.device) != CUDA_SUCCESS ||
-        cuDeviceGetUuid(&uuid, device) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, attr.device) !=
+            CUDA_SUCCESS ||
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetUuid)(&uuid, device) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     static_assert(sizeof(uuid.bytes) == kCudaDeviceUuidSize,
@@ -247,7 +220,7 @@ tl::expected<CudaIpcBufferMapping, ErrorCode> CudaIpcBufferMapping::Open(
     CUdeviceptr allocation_base = 0;
     size_t allocation_size = 0;
     if (ret == cudaSuccess && base != nullptr) {
-        CUresult cu_ret = GetCudaAllocationRange(
+        CUresult cu_ret = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
             &allocation_base, &allocation_size, (CUdeviceptr)base);
         if (cu_ret != CUDA_SUCCESS || allocation_base != (CUdeviceptr)base ||
             allocation_size == 0 || AddOverflows(handle.offset, handle.size) ||

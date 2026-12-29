@@ -993,7 +993,7 @@ TEST_P(MluEngineTest, RejectsRegistrationOutsideDeviceAllocation) {
     options.location = "mlu:0";
     ASSERT_TRUE(a_->allocateLocalMemory(&device, kLength, options).ok());
     allocations_.push_back({a_.get(), device});
-    options.type = UNSPEC;
+    EXPECT_EQ(options.type, UNSPEC);
     auto* tail = static_cast<uint8_t*>(device) + kLength - 1;
     EXPECT_FALSE(a_->registerLocalMemory({tail}, {kLength}, options).ok());
     EXPECT_TRUE(a_->registerLocalMemory({device}, {kLength}, options).ok());

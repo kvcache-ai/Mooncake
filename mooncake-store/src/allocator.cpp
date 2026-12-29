@@ -706,8 +706,12 @@ SimpleAllocator::SimpleAllocator(size_t size) {
     LOG(INFO) << "initializing_simple_allocator size=" << size;
 
     try {
-        // Allocate the base memory region
-        base_ = std::aligned_alloc(facebook::cachelib::Slab::kSize, size);
+        // Allocate the base memory region (posix_memalign allows sizes that
+        // are not an exact multiple of Slab::kSize and pairs with std::free).
+        if (posix_memalign(&base_, facebook::cachelib::Slab::kSize, size) !=
+            0) {
+            base_ = nullptr;
+        }
         if (!base_) {
             LOG(ERROR) << "base_memory_allocation_failed size=" << size;
             throw std::bad_alloc();

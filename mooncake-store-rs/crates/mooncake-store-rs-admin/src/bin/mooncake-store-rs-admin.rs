@@ -19,7 +19,7 @@ use mooncake_store_rs_admin::admin::{
     format_policy_scope, format_route_policy_domain, format_tenant_object_accounting_state,
     format_tenant_quota_reservation_state, redact_redis_url, route_policy_domain,
     AdminHttpServerHandle, AdminService, ErrorResponse, PolicyPatchInput, RouteMigrationMode,
-    RouteMigrationTaskListResponse, RouteMigrationTaskState, RouteMigrationTaskStatusResponse,
+    RouteMigrationTaskPage, RouteMigrationTaskState, RouteMigrationTaskStatusResponse,
     RouteMigrationTaskSubmitRequest, TenantQuotaAbortRequest, TenantQuotaReconcileRequest,
     TracingClusterResponse, TracingUpdateRequest,
 };
@@ -162,7 +162,18 @@ enum MigrateCommand {
 
 #[derive(Subcommand, Debug)]
 enum MigrateTaskCommand {
-    List,
+    Cancel {
+        #[arg(long, env = "MC_STORE_ADMIN_TASK_ID")]
+        task_id: String,
+    },
+    List {
+        #[arg(long)]
+        tenant: Option<String>,
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     Get {
         #[arg(long, env = "MC_STORE_ADMIN_TASK_ID")]
         task_id: String,
@@ -522,17 +533,40 @@ fn run_migrate_task_command(
     command: &MigrateTaskCommand,
 ) -> Result<(), Box<dyn Error>> {
     match command {
-        MigrateTaskCommand::List => {
-            let response: RouteMigrationTaskListResponse =
-                admin_http_get_json(args, "/v1/route-migrations")?;
+        MigrateTaskCommand::List {
+            tenant,
+            limit,
+            cursor,
+        } => {
+            let mut path = "/v1/route-migrations".to_owned();
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(tenant) = tenant.as_deref() {
+                query.append_pair("tenant", tenant);
+            }
+            query.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = cursor.as_deref() {
+                query.append_pair("cursor", cursor);
+            }
+            path.push('?');
+            path.push_str(&query.finish());
+            let response: RouteMigrationTaskPage = admin_http_get_json(args, &path)?;
             println!("route migration tasks:");
             println!("  admin_url: {}", admin_base_url(args)?);
             println!("  metadata_url: {}", redact_redis_url(&args.metadata_url));
             println!("  keyspace: {}", current_keyspace(args).prefix());
             println!("  count: {}", response.count);
+            if let Some(cursor) = response.next_cursor.as_deref() {
+                println!("  next_cursor: {cursor}");
+            }
             for task in response.tasks {
                 print_route_migration_task(&task, 2);
             }
+            Ok(())
+        }
+        MigrateTaskCommand::Cancel { task_id } => {
+            let response: RouteMigrationTaskStatusResponse =
+                admin_http_post_json(args, &format!("/v1/route-migrations/{task_id}/cancel"), &())?;
+            print_route_migration_task(&response, 2);
             Ok(())
         }
         MigrateTaskCommand::Get { task_id } => {
@@ -746,6 +780,7 @@ fn route_migration_submit_path(mode: RouteMigrationMode) -> &'static str {
     match mode {
         RouteMigrationMode::Copy => "/v1/route-migrations/copy",
         RouteMigrationMode::Move => "/v1/route-migrations/move",
+        RouteMigrationMode::Drain => unreachable!("device drains have a dedicated endpoint"),
     }
 }
 
@@ -1187,8 +1222,17 @@ fn print_route_migration_task(task: &RouteMigrationTaskStatusResponse, indent: u
         match task.mode {
             RouteMigrationMode::Copy => "copy",
             RouteMigrationMode::Move => "move",
+            RouteMigrationMode::Drain => "drain",
         }
     );
+    if let Some(progress) = &task.drain {
+        println!("{pad}device: {}", progress.device_id);
+        println!("{pad}phase: {:?}", progress.phase);
+        println!(
+            "{pad}scanned: {} migrated: {} reclaimed: {} in_flight: {}",
+            progress.scanned, progress.migrated, progress.reclaimed, progress.in_flight
+        );
+    }
     println!("{pad}source_segment: {}", task.source_segment);
     println!("{pad}target_segments: {}", task.target_segments.join(","));
     println!("{pad}task_executor: {}", task.task_executor);
@@ -1361,7 +1405,7 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
-    use mooncake_store_core::{MetadataBackend, TenantQuotaPolicy, TenantRoutePolicy};
+    use mooncake_store_core::{TenantQuotaPolicy, TenantRoutePolicy};
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 
     use super::*;
@@ -2000,6 +2044,7 @@ mod tests {
     #[test]
     fn route_migration_http_client_submits_task_to_admin_server() {
         let response = serde_json::to_string(&RouteMigrationTaskStatusResponse {
+            drain: None,
             task_id: "task-1".to_string(),
             namespace: "mooncake/routes".to_string(),
             authority: "authority-a".to_string(),
@@ -2055,6 +2100,7 @@ mod tests {
     #[test]
     fn route_migration_http_client_submits_move_task_to_admin_server() {
         let response = serde_json::to_string(&RouteMigrationTaskStatusResponse {
+            drain: None,
             task_id: "task-move-1".to_string(),
             namespace: "mooncake/routes".to_string(),
             authority: "authority-a".to_string(),
@@ -2120,9 +2166,11 @@ mod tests {
 
     #[test]
     fn route_migration_http_client_lists_tasks_from_admin_server() {
-        let response = serde_json::to_string(&RouteMigrationTaskListResponse {
+        let response = serde_json::to_string(&RouteMigrationTaskPage {
+            next_cursor: None,
             count: 1,
             tasks: vec![RouteMigrationTaskStatusResponse {
+                drain: None,
                 task_id: "task-2".to_string(),
                 namespace: "mooncake/routes".to_string(),
                 authority: "authority-a".to_string(),
@@ -2152,7 +2200,7 @@ mod tests {
         ));
         let args = sample_cli_args_with_admin_url(&admin_url);
 
-        let listed: RouteMigrationTaskListResponse =
+        let listed: RouteMigrationTaskPage =
             admin_http_get_json(&args, "/v1/route-migrations").expect("http list should succeed");
         assert_eq!(listed.count, 1);
         assert_eq!(listed.tasks[0].domain.as_deref(), Some("domain-a"));
@@ -2164,6 +2212,7 @@ mod tests {
     #[test]
     fn route_migration_http_client_gets_task_from_admin_server() {
         let response = serde_json::to_string(&RouteMigrationTaskStatusResponse {
+            drain: None,
             task_id: "task-3".to_string(),
             namespace: "mooncake/routes".to_string(),
             authority: "authority-a".to_string(),
@@ -2217,7 +2266,7 @@ mod tests {
 
     #[test]
     fn admin_service_round_trips_policy_and_route_mirror() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         let service = AdminService::new(
             backend.clone(),
             "memory://test",
@@ -2259,7 +2308,7 @@ mod tests {
 
     #[test]
     fn cleanup_stale_segments_rejects_non_redis_metadata() {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         let service = AdminService::new(backend, "memory://test", MetadataKeyspace::default());
         let error = service
             .cleanup_stale_segments()

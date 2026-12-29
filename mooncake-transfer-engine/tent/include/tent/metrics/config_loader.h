@@ -24,7 +24,7 @@ namespace tent {
  * @brief Configuration structure for TENT metrics system
  */
 struct MetricsConfig {
-    bool enabled = true;
+    bool enabled = false;  // Opt-in at runtime
     std::string http_host = "0.0.0.0";
     uint16_t http_port = 9100;
     uint16_t http_server_threads = 2;       // HTTP server thread count
@@ -45,16 +45,15 @@ class MetricsConfigLoader {
     // Priority: Config file > Environment variables > Defaults
     static MetricsConfig loadWithDefaults(const Config* config = nullptr);
 
+    static MetricsConfig loadWithDefaults(const Config* config,
+                                          ConfigResolver& resolver);
+
     // Validate configuration
     static bool validateConfig(const MetricsConfig& config,
                                std::string* error_msg = nullptr);
 
     // Get default configuration
     static MetricsConfig getDefaultConfig();
-
-   private:
-    // Apply environment variable overrides to config
-    static void applyEnvironmentOverrides(MetricsConfig& config);
 };
 
 // Configuration keys used in config files and environment variables
