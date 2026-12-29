@@ -192,6 +192,34 @@ TEST_F(OpLogRouteHookTest, ProcessingReplacementRemovesPreviousGeneration) {
     EXPECT_EQ(records[1].key, "k");
 }
 
+TEST_F(OpLogRouteHookTest, InPlaceUpsertRemovesLastReadableReplica) {
+    route::Generation generation;
+    {
+        auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(created.has_value());
+        PublishProcessing(*created, true);
+        generation = created->generation();
+    }
+    {
+        auto write = ns().objects.Write("k", WriteChange::kNewWrite);
+        ASSERT_TRUE(write.has_value() && write->has_value());
+        auto& guard = write->value();
+        ASSERT_EQ(guard.metadata().VisitReplicas(
+                      Replica::fn_is_completed,
+                      [](Replica& replica) { replica.mark_processing(); }),
+                  1u);
+        EXPECT_EQ(guard.generation(), generation);
+        guard.Commit();
+    }
+    ASSERT_TRUE(ns().objects.Contains("k"));
+    ASSERT_TRUE(backend()->WaitForRecords(2));
+    const auto records = backend()->Records();
+    EXPECT_EQ(records[0].op_type, OpType::PUT_END);
+    EXPECT_EQ(records[1].op_type, OpType::REMOVE);
+    EXPECT_EQ(records[1].key, "k");
+    EXPECT_TRUE(failures_.empty());
+}
+
 TEST_F(OpLogRouteHookTest, LastCompleteReplicaRemovalRunsDurableCallback) {
     {
         auto created = ns().objects.WriteKey("k", WriteChange::kNewWrite);

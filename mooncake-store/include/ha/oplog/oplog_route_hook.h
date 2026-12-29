@@ -29,8 +29,8 @@ namespace mooncake {
 
 class OpLogRouteHook : public metadata::WriteHook {
    public:
-    // Skip suppresses a new write only if no previous generation was lost.
-    // Replica removal or replacement with no readable payload needs REMOVE.
+    // Skip cannot hide a replaced generation or an in-place update that
+    // makes the last complete replica unreadable.
     // A string, including an empty one, records PUT_END.
     struct Skip {};
     struct Remove {};
@@ -109,11 +109,8 @@ class OpLogRouteHook : public metadata::WriteHook {
         if (change != metadata::WriteChange::kKeyRemoved) {
             record = serializer_(guard);
             if (std::holds_alternative<Skip>(record)) {
-                const bool lost_generation =
-                    held->original_ && (!guard.has_object() ||
-                                        guard.generation() != *held->original_);
                 if (change == metadata::WriteChange::kNewWrite &&
-                    !lost_generation) {
+                    !held->NeedsRemove(guard)) {
                     if (held->on_durable_) {
                         on_failure_(guard.key(), ErrorCode::INVALID_PARAMS);
                     }
@@ -149,12 +146,26 @@ class OpLogRouteHook : public metadata::WriteHook {
                     const metadata::WriteGuard& guard,
                     OrderedOpLogWriter::Reservation&& reservation)
             : owner_(owner), reservation_(std::move(reservation)) {
-            if (guard.has_object()) original_ = guard.generation();
+            if (guard.change() == metadata::WriteChange::kNewWrite &&
+                guard.has_object()) {
+                original_ = guard.generation();
+                had_complete_ =
+                    guard.metadata().HasReplica(Replica::fn_is_completed);
+            }
         }
         ~Reservation() override = default;
 
+        bool NeedsRemove(const metadata::WriteGuard& guard) const {
+            if (!original_) return false;
+            if (!guard.has_object() || guard.generation() != *original_)
+                return true;
+            return had_complete_ &&
+                   !guard.metadata().HasReplica(Replica::fn_is_completed);
+        }
+
         const OpLogRouteHook* owner_;
         std::optional<route::Generation> original_;
+        bool had_complete_ = false;
         OrderedOpLogWriter::DurableCallback on_durable_;
         OrderedOpLogWriter::Reservation reservation_;
     };
