@@ -21,18 +21,21 @@
 // answering.
 
 #include <arpa/inet.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <future>
 #include <iterator>
@@ -294,6 +297,39 @@ class FakeRedisServer {
     std::vector<std::string> commands_;
 };
 
+// The log messages of this process while the object exists.
+class LogCollector : public google::LogSink {
+   public:
+    LogCollector() : old_minloglevel_(FLAGS_minloglevel) {
+        FLAGS_minloglevel = google::INFO;
+        google::AddLogSink(this);
+    }
+    ~LogCollector() override {
+        google::RemoveLogSink(this);
+        FLAGS_minloglevel = old_minloglevel_;
+    }
+
+    void send(google::LogSeverity, const char *, const char *, int,
+              const std::tm *, const char *message, size_t length) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        messages_.emplace_back(message, length);
+    }
+
+    // The number of messages that contain text.
+    size_t count(const std::string &text) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::count_if(messages_.begin(), messages_.end(),
+                             [&](const std::string &message) {
+                                 return message.find(text) != std::string::npos;
+                             });
+    }
+
+   private:
+    int old_minloglevel_;
+    std::mutex mutex_;
+    std::vector<std::string> messages_;
+};
+
 class RedisMetaStoreReconnectTest : public ::testing::Test {
    protected:
     using Clock = std::chrono::steady_clock;
@@ -426,6 +462,81 @@ TEST_F(RedisMetaStoreReconnectTest, RejectedConnectionIsNotRetriedAtOnce) {
     EXPECT_TRUE(
         waitFor(std::chrono::seconds(10), [this] { return getSucceeds(); }));
     EXPECT_GE(Seconds(Clock::now() - start).count(), 1);
+}
+
+// A server that stays at its client limit rejects every new connection. The
+// pauses must grow then, and the log must not report a reconnect before a
+// command has succeeded.
+TEST_F(RedisMetaStoreReconnectTest,
+       RejectedConnectionsAreRetriedLessAndLessOften) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    LogCollector log;
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    const auto start = Clock::now();
+    // Two new connections are rejected: one at once, one after a pause of 1 s.
+    ASSERT_TRUE(waitFor(std::chrono::seconds(10), [this] {
+        EXPECT_FALSE(getSucceeds());
+        server_.dropConnections();
+        return server_.acceptedConnections() >= 3;
+    }));
+    EXPECT_EQ(log.count("Reconnected to Redis"), 0u);
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    EXPECT_TRUE(
+        waitFor(std::chrono::seconds(10), [this] { return getSucceeds(); }));
+    // The pauses were 1 s and 2 s. With two equal pauses it would be 2 s.
+    EXPECT_GE(Seconds(Clock::now() - start).count(), 3);
+    EXPECT_EQ(log.count("Reconnected to Redis"), 1u);
+
+    // The reply has ended the backoff: the next pause is 1 s again, not 4 s.
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    EXPECT_FALSE(getSucceeds());
+    EXPECT_EQ(log.count("no reconnect for 1 s"), 2u);
+    EXPECT_EQ(log.count("no reconnect for 2 s"), 1u);
+    EXPECT_EQ(log.count("no reconnect for"), 3u);
+}
+
+// An error reply on a new connection may leave the connection usable. It is
+// kept then, the reconnect is reported once a command has succeeded on it, and
+// that reply ends the pause as well.
+TEST_F(RedisMetaStoreReconnectTest, ErrorOnNewConnectionThenSuccess) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    LogCollector log;
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    EXPECT_FALSE(getSucceeds());  // on a new connection
+    EXPECT_FALSE(getSucceeds());  // on the same one
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+    EXPECT_EQ(log.count("Reconnected to Redis"), 0u);
+
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+    EXPECT_EQ(log.count("Reconnected to Redis"), 1u);
+
+    // The pause of 1 s that the error reply has started is over, too. On a
+    // machine that takes longer than that to get here, this checks nothing.
+    server_.dropConnections();
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 3);
+    EXPECT_EQ(log.count("Reconnected to Redis"), 2u);
+}
+
+// connect() after disconnect() is not a reconnect, whatever the state of the
+// connection before.
+TEST_F(RedisMetaStoreReconnectTest, NoReconnectReportedAfterDisconnect) {
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    LogCollector log;
+    server_.setMode(FakeRedisServer::Mode::kError);
+    server_.dropConnections();
+    EXPECT_FALSE(getSucceeds());  // reconnected, but no command has succeeded
+    ASSERT_TRUE(store_.disconnect().ok());
+    server_.setMode(FakeRedisServer::Mode::kAnswer);
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(log.count("Reconnected to Redis"), 0u);
 }
 
 TEST_F(RedisMetaStoreReconnectTest, RecoversOnceTheServerIsBack) {

@@ -68,19 +68,32 @@ redisReply *RedisMetaStore::command(const char *format, ...) {
         if (!reply) {
             deferReconnect(Status::MetadataError(
                 "Redis sent no reply on the new connection" LOC_MARK));
-        } else {
-            LOG(WARNING) << "Reconnected to Redis after a command got no reply";
+        } else if (reply->type == REDIS_REPLY_ERROR) {
             // A server at its client limit accepts a connection, answers with
-            // an error and closes it. Do not reconnect on every call then.
-            if (reply->type == REDIS_REPLY_ERROR) {
-                next_reconnect_ =
-                    std::chrono::steady_clock::now() + kMinReconnectDelay;
-            }
+            // an error and closes it. That error cannot be told from one that
+            // leaves the connection usable, so the connection is kept: if the
+            // server has closed it, the next command finds out. The next
+            // reconnect has to wait, though, and longer every time this
+            // happens.
+            startPause();
+            LOG(WARNING) << "Redis answered the first command on a new "
+                            "connection with an error, no reconnect for "
+                         << reconnect_delay_.count() << " s";
         }
     }
-    // Being able to connect is not enough to end the backoff: the server may
-    // accept connections and still not answer any command.
-    if (reply) reconnect_delay_ = std::chrono::seconds(0);
+    // Being able to connect is not enough to end the backoff, and neither is an
+    // error reply: the server may accept connections and still not answer any
+    // command, or reject every command.
+    if (reply && reply->type != REDIS_REPLY_ERROR) {
+        if (reconnect_unconfirmed_) {
+            reconnect_unconfirmed_ = false;
+            LOG(WARNING) << "Reconnected to Redis";
+        }
+        // The server is usable. That also ends a pause which an error reply
+        // has started on this connection.
+        reconnect_delay_ = std::chrono::seconds(0);
+        next_reconnect_ = {};
+    }
     return reply;
 }
 
@@ -89,14 +102,19 @@ bool RedisMetaStore::reconnect() {
     if (std::chrono::steady_clock::now() < next_reconnect_) return false;
     const Status status = openConnection(/*reconnecting=*/true);
     if (!status.ok()) deferReconnect(status);
+    reconnect_unconfirmed_ = status.ok();
     return status.ok();
+}
+
+void RedisMetaStore::startPause() {
+    reconnect_delay_ = std::clamp(reconnect_delay_ * 2, kMinReconnectDelay,
+                                  kMaxReconnectDelay);
+    next_reconnect_ = std::chrono::steady_clock::now() + reconnect_delay_;
 }
 
 void RedisMetaStore::deferReconnect(const Status &reason) {
     closeConnection();
-    reconnect_delay_ = std::clamp(reconnect_delay_ * 2, kMinReconnectDelay,
-                                  kMaxReconnectDelay);
-    next_reconnect_ = std::chrono::steady_clock::now() + reconnect_delay_;
+    startPause();
     LOG(WARNING) << "Redis is not usable, next attempt in "
                  << reconnect_delay_.count() << " s: " << reason.ToString();
 }
@@ -245,6 +263,7 @@ Status RedisMetaStore::disconnect() {
 }
 
 void RedisMetaStore::closeConnection() {
+    reconnect_unconfirmed_ = false;
     if (!client_) return;
     // Without REDIS_CONNECTED, fd may not be ours: hiredis 0.14 leaves it at 0
     // if the host name does not resolve.

@@ -78,6 +78,10 @@ class RedisMetaStore : public MetaStore {
     // work or if the pause after the last failure is not over yet.
     bool reconnect();
 
+    // Starts the next pause, which is twice as long as the one before, from
+    // 1 s up to 30 s.
+    void startPause();
+
     // Closes client_ and starts the next pause.
     void deferReconnect(const Status &reason);
 
@@ -97,8 +101,14 @@ class RedisMetaStore : public MetaStore {
 
     // get() runs on the transfer path. Without a pause between reconnects,
     // every caller would wait for the timeouts in turn while Redis is away.
+    // reconnect_delay_ is the length of the last pause and next_reconnect_ its
+    // end. A reply that is not an error ends the pause and sets the length
+    // back to 0, so that the next pause is the shortest one again.
     std::chrono::seconds reconnect_delay_{0};
     std::chrono::steady_clock::time_point next_reconnect_;
+    // A reconnect has replaced client_, and no command has succeeded on the new
+    // connection yet.
+    bool reconnect_unconfirmed_{false};
 
     // Helper function for handling Redis replies
     Status handleRedisReply(redisReply *reply,
