@@ -10,7 +10,7 @@ const MAX_ADMIN_BLOCKING_CONTROLS: usize = 8;
 static ADMIN_BLOCKING_CONTROL: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_ADMIN_BLOCKING_CONTROLS));
 
-async fn run_blocking_control<T: Send + 'static>(
+pub(super) async fn run_blocking_control<T: Send + 'static>(
     operation: &'static str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> std::result::Result<T, Status> {
@@ -364,24 +364,6 @@ pub(super) async fn handle_ack_cold_read_complete(
     })
     .await?;
     Ok(Response::new(pb::AckColdReadCompleteReply {}))
-}
-
-pub(super) async fn handle_pin_for_read(
-    cold_tier: Arc<dyn ColdTierControlService>,
-    request: Request<pb::PinForReadRequest>,
-) -> std::result::Result<Response<pb::PinForReadReply>, Status> {
-    let request = request.into_inner();
-    if request.segment_names.len() != request.segment_offsets.len() {
-        return Err(Status::invalid_argument(
-            "pin_for_read requires equal segment_names and segment_offsets lengths",
-        ));
-    }
-    let pinned = run_blocking_control("pin_for_read", move || {
-        let slots = cold_read_slots_from_pb(request.segment_names, request.segment_offsets);
-        cold_tier.pin_for_read(&slots)
-    })
-    .await?;
-    Ok(Response::new(pb::PinForReadReply { pinned }))
 }
 
 fn spawn_deferred_promote(deferred_promote: Option<Box<dyn FnOnce() + Send>>) {
