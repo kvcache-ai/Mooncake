@@ -395,6 +395,26 @@ int RailMonitor::findBestRemoteDevice(int local_nic, int remote_numa) {
     return -1;
 }
 
+void RailMonitor::noteConnectFailure(int local_nic, int remote_nic) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto it = rail_states_.find(std::make_pair(local_nic, remote_nic));
+    if (it == rail_states_.end()) return;
+    it->second.connect_retry_at =
+        std::chrono::steady_clock::now() + kConnectRetryInterval;
+    connect_retry_until_.store(it->second.connect_retry_at,
+                               std::memory_order_relaxed);
+}
+
+bool RailMonitor::recentlyFailedToConnect(int local_nic, int remote_nic) const {
+    const auto now = std::chrono::steady_clock::now();
+    // Asked for every new slice. No lock while nothing has failed lately.
+    if (now >= connect_retry_until_.load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto it = rail_states_.find(std::make_pair(local_nic, remote_nic));
+    return it != rail_states_.end() && now < it->second.connect_retry_at;
+}
+
 /**
  * {
  *   "all": [

@@ -822,6 +822,12 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
         auto status = endpoint->connect(target_seg_name, target_dev_name,
                                         rpc_server_addr);
         if (!status.ok()) {
+            // Without an RPC connection the peer said nothing about its NICs,
+            // and dest_device_affinity_ keeps slices on their same-name pair.
+            if (!status.IsRpcConnectionError() && !dest_device_affinity_)
+                getOrCreateRail(worker_context_[tl_wid].rails,
+                                hint.segment->machine_id)
+                    ->noteConnectFailure(path.local_device_id, device_id);
             thread_local uint64_t tl_last_output_ts = 0;
             uint64_t current_ts = getCurrentTimeInNano();
             if (current_ts - tl_last_output_ts > 10000000000ull) {
@@ -989,7 +995,9 @@ void Workers::asyncPostSend() {
                 if (dropUnpostableSlice(worker, slice)) {
                     continue;
                 }
-                slice->retry_count++;
+                // An attempt on another pair, made because the slice's own had
+                // just failed, is an extra one and is not counted.
+                if (!returnToOwnPair(slice)) slice->retry_count++;
                 releaseSliceQuota(slice, getCurrentTimeInNano());
                 if (slice->retry_count >=
                     transport_->params_->workers.max_retry_count) {
@@ -2131,6 +2139,23 @@ int Workers::getDeviceRank(const RouteHint& hint, int device_id) {
     return -1;
 }
 
+int Workers::mappedRemoteDevice(const RouteHint& target, RailMonitor& rail,
+                                int source_dev_id) {
+    const int mapped_dev_id =
+        rail.findBestRemoteDevice(source_dev_id, target.topo_entry->numa_node);
+    // A receiver NIC outside the target's closest rank DMAs into GPU
+    // memory across the host bridge; at line rate that triggers PFC.
+    const bool closest_tier_only =
+        device_selector_->getSchedulingParams().closest_tier_only;
+    for (const auto& list : target.topo_entry->device_list) {
+        if (list.empty()) continue;
+        if (std::find(list.begin(), list.end(), mapped_dev_id) != list.end())
+            return mapped_dev_id;
+        if (closest_tier_only) break;
+    }
+    return -1;
+}
+
 Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
                                     RdmaSlice* slice) {
     auto& worker = worker_context_[tl_wid];
@@ -2183,24 +2208,9 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
                             "selection path";
         }
     }
-    if (!affinity_pinned && slice->target_dev_id < 0) {
-        int mapped_dev_id = rail.findBestRemoteDevice(
-            slice->source_dev_id, target.topo_entry->numa_node);
-        // A receiver NIC outside the target's closest rank DMAs into GPU
-        // memory across the host bridge; at line rate that triggers PFC.
-        const bool closest_tier_only =
-            device_selector_->getSchedulingParams().closest_tier_only;
-        for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
-            const auto& list = target.topo_entry->device_list[rank];
-            if (list.empty()) continue;
-            if (std::find(list.begin(), list.end(), mapped_dev_id) !=
-                list.end()) {
-                slice->target_dev_id = mapped_dev_id;
-                break;
-            }
-            if (closest_tier_only) break;
-        }
-    }
+    if (!affinity_pinned && slice->target_dev_id < 0)
+        slice->target_dev_id =
+            mappedRemoteDevice(target, rail, slice->source_dev_id);
 
     if (slice->target_dev_id < 0) {
         for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
@@ -2255,6 +2265,17 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
         gdr_excluded = gdrPairExcluded(source, target, slice->source_dev_id,
                                        slice->target_dev_id, src_gpu, dst_gpu);
     }
+
+    // If this pair just failed to connect, the slice tries another one first,
+    // but only once. If it has a single attempt, it makes it on this pair.
+    if (slice->own_source_dev_id < 0 &&
+        transport_->params_->workers.max_retry_count > 1 &&
+        rail.recentlyFailedToConnect(slice->source_dev_id,
+                                     slice->target_dev_id) &&
+        !gdr_excluded &&
+        rail.isAvailable(slice->source_dev_id, slice->target_dev_id) &&
+        selectAnotherPair(source, target, rail_monitor, slice).ok())
+        return Status::OK();
 
     uint64_t probe_token = 0;
     if (gdr_excluded ||
@@ -2316,6 +2337,68 @@ bool Workers::gdrPairExcluded(const RouteHint& source, const RouteHint& target,
             return true;
     }
     return false;
+}
+
+Status Workers::selectAnotherPair(RouteHint& source, RouteHint& target,
+                                  std::shared_ptr<RailMonitor> rail,
+                                  RdmaSlice* slice) {
+    // Within one host only loopback is safe, and that is where a retry goes.
+    if (source.segment->machine_id == target.segment->machine_id)
+        return Status::DeviceNotFound("No other pair within one host" LOC_MARK);
+    const bool gdr_learned = GdrReachability::hasAnyExclusion();
+    int src_gpu = -1, dst_gpu = -1;
+    if (gdr_learned) {
+        src_gpu = gdrOrdinal(LocationParser(source.location));
+        dst_gpu = gdrOrdinal(LocationParser(target.location));
+    }
+    thread_local std::vector<std::pair<int, int>> tl_pairs;
+    tl_pairs.clear();
+    const auto add = [&](int sdev, int tdev) {
+        // Keys are indexed by NIC, and an older peer publishes fewer of them.
+        // Without one the slice would fail before it gets back to its pair.
+        if (tdev >= 0 && (size_t)sdev < source.buffer->lkey.size() &&
+            (size_t)tdev < target.buffer->rkey.size() &&
+            device_selector_->isDeviceAvailable(sdev) &&
+            rail->isAvailable(sdev, tdev) &&
+            !rail->recentlyFailedToConnect(sdev, tdev) &&
+            !(gdr_learned &&
+              gdrPairExcluded(source, target, sdev, tdev, src_gpu, dst_gpu)))
+            tl_pairs.emplace_back(sdev, tdev);
+    };
+
+    // Another NIC of the same rank, with the peer NIC it normally uses.
+    const int source_dev = slice->source_dev_id;
+    const uint64_t device_mask = slice->task->device_mask;
+    for (const auto& list : source.topo_entry->device_list) {
+        if (std::find(list.begin(), list.end(), source_dev) == list.end())
+            continue;
+        for (int dev : list) {
+            if (dev >= 0 && dev < 64 && (device_mask & (1ULL << dev)) &&
+                !(strictLocalNuma() &&
+                  source.topo->isCrossNuma(*source.topo_entry, dev)))
+                add(dev, mappedRemoteDevice(target, *rail, dev));
+        }
+    }
+    // Or the same NIC with another peer NIC, from the closest rank with one.
+    for (const auto& list : target.topo_entry->device_list) {
+        if (!tl_pairs.empty()) break;
+        for (int dev : list) add(source_dev, dev);
+    }
+    if (tl_pairs.empty())
+        return Status::DeviceNotFound("No other pair" LOC_MARK);
+
+    // If this pair does not connect either, the slice goes back to its own.
+    slice->own_source_dev_id = slice->source_dev_id;
+    slice->own_target_dev_id = slice->target_dev_id;
+    // In turn, so that they share the load of the pair that failed.
+    thread_local size_t tl_next = 0;
+    const auto [sdev, tdev] = tl_pairs[tl_next++ % tl_pairs.size()];
+    rechargeSlice(slice, sdev);
+    slice->source_dev_id = sdev;
+    slice->target_dev_id = tdev;
+    slice->rail_monitor = std::move(rail);
+    slice->rail_probe_token = 0;
+    return Status::OK();
 }
 
 Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,

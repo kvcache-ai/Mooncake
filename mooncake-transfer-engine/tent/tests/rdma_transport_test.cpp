@@ -36,8 +36,10 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -667,6 +669,15 @@ class RdmaSliceMetadataLifetimeTest : public ::testing::Test {
         gpu_memory.numa_node = 0;
         gpu_memory.device_list[0] = {0, 1};
         topology_->mem_list_.push_back(std::move(gpu_memory));
+        setUpRoutes(gpuLocation());
+    }
+
+    void setUpRoutes(const char* location) {
+        std::vector<uint32_t> lkeys, rkeys;
+        for (size_t i = 0; i < topology_->nic_list_.size(); ++i) {
+            lkeys.push_back(101 + i);
+            rkeys.push_back(201 + i);
+        }
         RdmaTransportTestPeer::bindTopology(transport_, topology_);
         metadata_ = std::make_shared<ControlService>("p2p", "", nullptr);
         RdmaTransportTestPeer::bindMetadata(transport_, metadata_);
@@ -685,9 +696,9 @@ class RdmaSliceMetadataLifetimeTest : public ::testing::Test {
                             buffer.addr =
                                 reinterpret_cast<uint64_t>(buffer_.data());
                             buffer.length = buffer_.size();
-                            buffer.location = gpuLocation();
-                            buffer.lkey = {101, 102};
-                            buffer.rkey = {201, 202};
+                            buffer.location = location;
+                            buffer.lkey = lkeys;
+                            buffer.rkey = rkeys;
                             memory.buffers = {buffer};
                             return Status::OK();
                         })
@@ -877,6 +888,341 @@ static void setRouteTestSlice(RdmaSlice& slice, RdmaTask& task,
     slice.source_addr = static_cast<char*>(request.source) + offset;
     slice.target_addr = request.target_offset + offset;
     slice.length = length;
+}
+
+// New slices while one NIC pair just failed to connect.
+class RdmaConnectFailureTest : public RdmaSliceMetadataLifetimeTest {
+   protected:
+    using Pair = std::pair<int, int>;  // local NIC, peer NIC
+
+    void SetUp() override {}
+
+    void setUpHost(int nics) {
+        topology_ = topologyWithRdmaNics(nics);
+        ASSERT_NO_FATAL_FAILURE(setUpRoutes("cpu:0"));
+    }
+
+    // The source is next to `source_nics`, the target to `target_nics`. The
+    // other NICs of either are in the second rank.
+    void setUpGpus(int nics, std::vector<int> source_nics,
+                   std::vector<int> target_nics) {
+        topology_ = topologyWithRdmaNics(nics);
+        for (const auto& closest : {source_nics, target_nics}) {
+            Topology::MemEntry gpu;
+            gpu.name =
+                "cuda:" + std::to_string(topology_->mem_list_.size() - 1);
+            gpu.type = Topology::MEM_CUDA;
+            gpu.numa_node = 0;
+            gpu.device_list[0] = closest;
+            for (int nic = 0; nic < nics; ++nic)
+                if (std::find(closest.begin(), closest.end(), nic) ==
+                    closest.end())
+                    gpu.device_list[1].push_back(nic);
+            topology_->mem_list_.push_back(std::move(gpu));
+        }
+        ASSERT_NO_FATAL_FAILURE(setUpRoutes("cuda:0"));
+        ASSERT_TRUE(peer_->segmentManager()
+                        .updateLocal([](SegmentDesc& segment) {
+                            std::get<MemorySegmentDesc>(segment.detail)
+                                .buffers[0]
+                                .location = "cuda:1";
+                            return Status::OK();
+                        })
+                        .ok());
+        metadata_->segmentManager().invalidateRemote(request_.target_id);
+    }
+
+    void setClosestTierOnly(bool enabled) {
+        auto* selector = workers_->getDeviceSelector();
+        auto params = selector->getSchedulingParams();
+        params.closest_tier_only = enabled;
+        selector->setSchedulingParams(params);
+    }
+
+    // Repeated for every attempt, so a slow run cannot outlast it.
+    void noteFailures() {
+        for (const auto& pair : failed_)
+            RdmaTransportTestPeer::findRail(*workers_, 0, machine_)
+                ->noteConnectFailure(pair.first, pair.second);
+    }
+
+    // The pair `slice` gets for its next attempt.
+    Pair attempt(RdmaSlice& slice) {
+        noteFailures();
+        EXPECT_TRUE(
+            RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+        EXPECT_EQ(slice.charged_dev.load(), slice.source_dev_id);
+        RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+        return {slice.source_dev_id, slice.target_dev_id};
+    }
+
+    // The path of one new slice. `assigned` is the local NIC it got at
+    // submission, -1 if none.
+    Pair route(int assigned = -1, uint64_t device_mask = ~0ULL) {
+        RdmaTask task;
+        task.request = request_;
+        task.device_mask = device_mask;
+        RdmaSlice slice;
+        setRouteTestSlice(slice, task, request_, 0, request_.length);
+        if (assigned >= 0) assign(slice, assigned);
+        return attempt(slice);
+    }
+
+    void assign(RdmaSlice& slice, int nic) {
+        ASSERT_TRUE(workers_->getDeviceSelector()
+                        ->chargeDevice(nic, slice.length)
+                        .ok());
+        slice.source_dev_id = nic;
+        slice.charged_dev = nic;
+    }
+
+    std::string machine_ = "different-machine";
+    std::vector<Pair> failed_;
+};
+
+TEST_F(RdmaConnectFailureTest, OtherNicsShareTheLoad) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(4));
+    route();  // Creates the rail monitor.
+    failed_ = {{0, 0}};
+    for (bool smart : {false, true}) {
+        SCOPED_TRACE(smart ? "smart scheduling" : "round robin");
+        workers_->getDeviceSelector()->setSmartSelection(smart);
+        std::map<Pair, int> seen;
+        for (int i = 0; i < 36; ++i) ++seen[route()];
+        ASSERT_EQ(seen.size(), 3u);
+        for (int nic = 1; nic < 4; ++nic) EXPECT_GT((seen[{nic, nic}]), 0);
+        if (!smart) {
+            for (const auto& [pair, count] : seen) EXPECT_EQ(count, 12);
+        }
+    }
+
+    // Nothing is left out once every pair has failed.
+    workers_->getDeviceSelector()->setSmartSelection(false);
+    for (int i = 0; i < 16; ++i) failed_.emplace_back(i / 4, i % 4);
+    std::set<Pair> seen;
+    for (int i = 0; i < 4; ++i) seen.insert(route());
+    EXPECT_EQ(seen, (std::set<Pair>{{0, 0}, {1, 1}, {2, 2}, {3, 3}}));
+}
+
+TEST_F(RdmaConnectFailureTest, LargeBatchMovesWithItsCharge) {
+    constexpr int kSlices = 32;  // Gets its NICs at submission.
+    buffer_.resize(kSlices * kMetadataLifetimeBlockSize);
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    route();
+    request_.opcode = Request::READ;
+    auto* selector = workers_->getDeviceSelector();
+    selector->setSmartSelection(true);
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {request_}).ok());
+    ASSERT_GT(selector->getInflightBytes(0), 0u);
+    ASSERT_GT(selector->getInflightBytes(1), 0u);
+
+    auto rail =
+        RdmaTransportTestPeer::findRail(*workers_, 0, "different-machine");
+    int count = 0;
+    for (auto* first : static_cast<RdmaSubBatch*>(batch_)->slice_chain) {
+        for (auto* slice = first; slice; slice = slice->next, ++count) {
+            ASSERT_GE(slice->source_dev_id, 0);
+            rail->noteConnectFailure(0, 0);
+            ASSERT_TRUE(
+                RdmaTransportTestPeer::generatePostPath(*workers_, slice).ok());
+            EXPECT_EQ(slice->source_dev_id, 1);
+            EXPECT_EQ(slice->target_dev_id, 1);
+        }
+    }
+    EXPECT_EQ(count, kSlices);
+    EXPECT_EQ(selector->getInflightBytes(0), 0u);
+    EXPECT_EQ(selector->getInflightBytes(1), request_.length);
+}
+
+// A farther local NIC would move every byte through the root complex.
+TEST_F(RdmaConnectFailureTest, GpuMemoryKeepsItsClosestNic) {
+    ASSERT_NO_FATAL_FAILURE(setUpGpus(4, {0}, {0, 1, 2}));
+    ASSERT_EQ(route(), Pair(0, 0));
+    failed_ = {{0, 0}};
+    for (bool closest_tier_only : {false, true}) {
+        setClosestTierOnly(closest_tier_only);
+        for (int assigned : {-1, 0}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "closest_tier_only " << closest_tier_only
+                         << " assigned " << assigned);
+            const std::set<Pair> seen = {route(assigned), route(assigned)};
+            EXPECT_EQ(seen, (std::set<Pair>{{0, 1}, {0, 2}}));
+        }
+    }
+
+    // Peer NIC 1 turned out not to reach the GPU.
+    auto& gdr = GdrReachability::instance();
+    for (int i = 0; i < kGdrFailureThreshold; ++i)
+        gdr.reportRemoteFailure("different-machine", "mlx5_1", /*gpu=*/1);
+    for (int i = 0; i < 2; ++i) EXPECT_EQ(route(), Pair(0, 2));
+    gdr.reportRemoteSuccess("different-machine", "mlx5_1", /*gpu=*/1);
+}
+
+// Peer NIC 1 is the only one next to the target. Local NIC 1 would reach the
+// same peer NIC, so the slice keeps its own and takes a farther peer NIC.
+TEST_F(RdmaConnectFailureTest, FartherPeerNicWithoutAClosestOne) {
+    ASSERT_NO_FATAL_FAILURE(setUpGpus(2, {0}, {1}));
+    setClosestTierOnly(true);
+    ASSERT_EQ(route(), Pair(0, 1));
+    failed_ = {{0, 1}};
+    EXPECT_EQ(route(), Pair(0, 0));
+    EXPECT_EQ(route(/*assigned=*/0), Pair(0, 0));
+}
+
+TEST_F(RdmaConnectFailureTest, UnconfiguredPairIsNoAlternative) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    RdmaTransportTestPeer::setRailTopology(
+        *workers_, R"({"all":[{"local":"mlx5_0","remote":"mlx5_0"},
+                              {"local":"mlx5_1","remote":"mlx5_1"}]})");
+    route();
+    failed_ = {{0, 0}};
+    EXPECT_EQ(route(/*assigned=*/0), Pair(1, 1));
+    EXPECT_EQ(route(/*assigned=*/0, /*device_mask=*/1), Pair(0, 0));
+}
+
+// A peer on an older build publishes no key for some of its NICs. A slice
+// given such a pair fails at once, without getting back to its own.
+TEST_F(RdmaConnectFailureTest, PairWithoutMemoryKeyIsNoAlternative) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    const auto keep_first_key = [](std::vector<uint32_t> BufferDesc::* keys) {
+        return [keys](SegmentDesc& segment) {
+            (std::get<MemorySegmentDesc>(segment.detail).buffers[0].*keys)
+                .resize(1);
+            return Status::OK();
+        };
+    };
+    route();
+    failed_ = {{0, 0}};
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal(keep_first_key(&BufferDesc::lkey))
+                    .ok());
+    EXPECT_EQ(route(/*assigned=*/0), Pair(0, 1));
+    ASSERT_TRUE(peer_->segmentManager()
+                    .updateLocal(keep_first_key(&BufferDesc::rkey))
+                    .ok());
+    metadata_->segmentManager().invalidateRemote(request_.target_id);
+    EXPECT_EQ(route(/*assigned=*/0), Pair(0, 0));
+}
+
+TEST_F(RdmaConnectFailureTest, LocalNicThatIsDownDoesNotStandIn) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    route();
+    auto* selector = workers_->getDeviceSelector();
+    ASSERT_TRUE(selector->setDeviceAvailable(1, false).ok());
+    failed_ = {{0, 0}};
+    EXPECT_EQ(route(), Pair(0, 1));
+    failed_ = {{0, 0}, {0, 1}};
+    EXPECT_EQ(route(), Pair(0, 0));
+}
+
+// No endpoint can be had here, so a slice goes through every pair it would
+// try. A recorded failure of its own pair adds one attempt on another pair in
+// front of them and changes nothing else.
+TEST_F(RdmaConnectFailureTest, RecordedFailureOnlyAddsAnAttempt) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(4));
+    RdmaContextSet contexts;
+    for (int i = 0; i < 4; ++i)
+        contexts.push_back(std::make_shared<RdmaContext>(transport_));
+    RdmaTransportTestPeer::bindContexts(transport_, contexts);
+    route();
+    const auto pairsTried = [&](int max_attempts, bool connected = false) {
+        RdmaTransportTestPeer::params(transport_)->workers.max_retry_count =
+            max_attempts;
+        RdmaTask task;
+        task.request = request_;
+        task.num_slices = 1;
+        RdmaSlice slice;
+        setRouteTestSlice(slice, task, request_, 0, request_.length);
+        assign(slice, 3);
+        if (connected) {
+            attempt(slice);         // It goes to another pair, which connects,
+            slice.retry_count = 1;  // but the transfer fails there.
+        }
+        slice.word = PENDING;
+        EXPECT_TRUE(workers_->submit(&slice).ok());
+        auto& worker = RdmaTransportTestPeer::workerContext(*workers_, 0);
+        std::vector<Pair> pairs;
+        while (slice.word == PENDING) {
+            noteFailures();
+            worker.requests.clear();
+            RdmaTransportTestPeer::postSend(*workers_, 0);
+            for (const auto& [path, slices] : worker.requests)
+                pairs.emplace_back(path.local_device_id, path.remote_device_id);
+        }
+        return pairs;
+    };
+
+    const auto usual = pairsTried(8);
+    ASSERT_EQ(usual.size(), 8u);
+    ASSERT_EQ(usual[0], Pair(3, 3));
+
+    failed_ = {{3, 3}};
+    for (int max_attempts : {2, 8}) {
+        const auto pairs = pairsTried(max_attempts);
+        ASSERT_EQ(pairs.size(), max_attempts + 1u);
+        EXPECT_NE(pairs[0], Pair(3, 3));
+        EXPECT_TRUE(std::equal(pairs.begin() + 1, pairs.end(), usual.begin()));
+    }
+    // A single attempt is made on the slice's own pair.
+    EXPECT_EQ(pairsTried(1), std::vector<Pair>(1, Pair(3, 3)));
+    // Once the other pair connected, its failure counts: there is no way back.
+    EXPECT_EQ(pairsTried(8, /*connected=*/true),
+              std::vector<Pair>(usual.begin() + 1, usual.end()));
+}
+
+// A slice whose own pair cannot be used takes the fallback order already.
+TEST_F(RdmaConnectFailureTest, PausedPairKeepsTheFallbackOrder) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    route();
+    auto rail = RdmaTransportTestPeer::findRail(*workers_, 0, machine_);
+    for (int i = 0; i < 3; ++i) {
+        rail->markFailed(0, 0, /*probe_token=*/0);
+        rail->markFailed(0, 1, /*probe_token=*/0);
+    }
+    failed_ = {{0, 0}};
+    for (int i = 0; i < 2; ++i) EXPECT_EQ(route(/*assigned=*/0), Pair(1, 0));
+}
+
+TEST_F(RdmaConnectFailureTest, PairWithoutGpuDirectKeepsTheFallbackOrder) {
+    ASSERT_NO_FATAL_FAILURE(setUpGpus(3, {0}, {0, 1, 2}));
+    ASSERT_EQ(route(), Pair(0, 0));
+    auto& gdr = GdrReachability::instance();
+    for (int i = 0; i < kGdrFailureThreshold; ++i)
+        gdr.reportRemoteFailure(machine_, "mlx5_0", /*gpu=*/1);
+    failed_ = {{0, 0}};
+    for (int i = 0; i < 2; ++i) EXPECT_EQ(route(), Pair(0, 1));
+    gdr.reportRemoteSuccess(machine_, "mlx5_0", /*gpu=*/1);
+}
+
+TEST_F(RdmaConnectFailureTest, StrictLocalNumaHolds) {
+    topology_ = topologyWithRdmaNics(2);
+    topology_->nic_list_[1].numa_node = 1;
+    ASSERT_NO_FATAL_FAILURE(setUpRoutes("cpu:0"));
+    auto* selector = workers_->getDeviceSelector();
+    auto params = selector->getSchedulingParams();
+    params.strict_local_numa = true;
+    selector->setSchedulingParams(params);
+    ASSERT_EQ(route(), Pair(0, 0));
+    failed_ = {{0, 0}};
+    EXPECT_EQ(route(), Pair(0, 1));
+}
+
+// Within one host the other pairs are loopback ones, which a retry takes
+// anyway.
+TEST_F(RdmaConnectFailureTest, SliceWithinOneHostKeepsItsPair) {
+    ASSERT_NO_FATAL_FAILURE(setUpHost(2));
+    ASSERT_TRUE(peer_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.machine_id =
+                            metadata_->segmentManager().getLocal()->machine_id;
+                        return Status::OK();
+                    })
+                    .ok());
+    metadata_->segmentManager().invalidateRemote(request_.target_id);
+    route();
+    machine_ = metadata_->segmentManager().getLocal()->machine_id;
+    failed_ = {{0, 0}};
+    EXPECT_EQ(route(/*assigned=*/0), Pair(0, 0));
 }
 
 TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoServesSlicesOfTheSameBuffers) {
@@ -5518,6 +5864,70 @@ TEST_F(RdmaWorkersSharedQpTest,
     rail->cancelProbe(kDev, kDev, retry_token);
 }
 
+// The peer's answer tells that its NIC is not usable. A peer that no RPC
+// connection reaches tells nothing about the NIC, which other processes of
+// that host may be using.
+TEST_F(RdmaWorkersSharedQpTest, RefusedConnectionIsNoted) {
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    RdmaTransportTestPeer::bindMetadata(transport_, metadata);
+    auto peer = std::make_shared<ControlService>("p2p", "", nullptr);
+    std::atomic<int> refused{0};
+    peer->setBootstrapRdmaCallback(
+        [&](const BootstrapDesc&, BootstrapDesc& reply) {
+            ++refused;
+            reply.reply_msg = "Device is not ready";
+            return -1;
+        });
+    uint16_t port = 0;
+    ASSERT_TRUE(peer->start(port).ok());
+    const auto name = "127.0.0.1:" + std::to_string(port);
+    ASSERT_TRUE(peer->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.type = SegmentType::Memory;
+                        segment.name = name;
+                        segment.rpc_server_addr = name;
+                        segment.machine_id = "peer-host";
+                        return std::get<MemorySegmentDesc>(segment.detail)
+                            .topology.parse(R"({"nics":[
+                        {"name":"mc-tcp-0","type":1,"numa_node":0},
+                        {"name":"mc-absent-rnic-1","type":0,"numa_node":0}]})");
+                    })
+                    .ok());
+    SegmentID target = 0;
+    ASSERT_TRUE(metadata->segmentManager().openRemote(target, name).ok());
+    auto rail = std::make_shared<RailMonitor>();
+    loadRailMonitor(*rail);
+    RdmaTransportTestPeer::workerContext(*workers_, 0).rails["peer-host"] =
+        rail;
+    const auto connect = [&] {
+        auto* slice = makeSlice();
+        slice->source_dev_id = kDev;
+        slice->target_dev_id = kDev;
+        slice->task->request.target_id = target;
+        slice->rail_monitor = rail;
+        RdmaTransportTestPeer::queuePostPath(*workers_, 0, kDev, target, kDev,
+                                             slice);
+        RdmaTransportTestPeer::postSend(*workers_, 0);
+        return rail->recentlyFailedToConnect(kDev, kDev);
+    };
+
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
+    EXPECT_FALSE(connect());
+    RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, false);
+    EXPECT_TRUE(connect());
+    EXPECT_EQ(refused, 2);
+
+    // The pooled RPC connection to the old process ends in an RPC error, which
+    // is noted like a refusal. After that no connection can be opened.
+    peer.reset();
+    connect();
+    rail = std::make_shared<RailMonitor>();
+    loadRailMonitor(*rail);
+    RdmaTransportTestPeer::workerContext(*workers_, 0).rails["peer-host"] =
+        rail;
+    EXPECT_FALSE(connect());
+}
+
 TEST_F(RdmaWorkersSharedQpTest,
        BoundedPreparationPostsFullCreditAndKeepsTheTail) {
     constexpr int kBudget = 4;
@@ -7814,7 +8224,8 @@ TEST(RdmaTransportIntegrationTest, WriteThenReadAcrossProcesses) {
         char stop = 0;
         const ssize_t stop_result = read(stop_pipe[0], &stop, 1);
         (void)stop_result;
-        (void)server.unregisterLocalMemory(buffer.data(), buffer.size());
+        // Without unregisterLocalMemory(): it would notify the client through
+        // the RPC client inherited from the parent, which still uses it.
         _exit(0);
     }
 

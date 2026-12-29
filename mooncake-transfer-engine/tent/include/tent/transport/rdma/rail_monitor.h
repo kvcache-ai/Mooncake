@@ -15,6 +15,7 @@
 #ifndef TENT_RAIL_MONITOR_H
 #define TENT_RAIL_MONITOR_H
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -33,6 +34,11 @@ class RailMonitor {
     // Upper bound on the exponential-backoff cooldown; prevents the
     // per-rail pause from growing without bound under repeated failure.
     static constexpr std::chrono::seconds kMaxCooldown{300};
+
+    // How long new slices avoid a pair that failed to connect. A NIC that is
+    // back is used again within this time; while it is down, each worker sends
+    // one refused handshake per pair and interval.
+    static constexpr std::chrono::milliseconds kConnectRetryInterval{100};
 
    public:
     // Config keys. Exposed as constants so callers (and docs) reference
@@ -104,6 +110,12 @@ class RailMonitor {
 
     void cancelProbe(int local_nic, int remote_nic, uint64_t probe_token);
 
+    // Remember for a short time that this pair failed to connect. Nothing was
+    // sent, so this neither counts towards a pause nor consumes a probe.
+    void noteConnectFailure(int local_nic, int remote_nic);
+
+    bool recentlyFailedToConnect(int local_nic, int remote_nic) const;
+
     int findBestRemoteDevice(int local_nic, int remote_numa);
 
     // Same-name entry in direct_rails_. Returns -1 when names differ.
@@ -132,6 +144,8 @@ class RailMonitor {
 
    private:
     mutable std::mutex mutex_;
+    // Latest connect_retry_at of all pairs, read without the lock.
+    std::atomic<std::chrono::steady_clock::time_point> connect_retry_until_{};
     bool ready_{false};
     std::shared_ptr<const Topology> local_;
     std::shared_ptr<const Topology> remote_;
@@ -149,6 +163,7 @@ class RailMonitor {
         std::chrono::steady_clock::time_point last_error{};
         std::chrono::steady_clock::time_point resume_time{};
         std::chrono::steady_clock::time_point last_probe_time{};
+        std::chrono::steady_clock::time_point connect_retry_at{};
         bool half_open = false;
         bool probe_in_flight = false;
         uint64_t active_probe_token = 0;
