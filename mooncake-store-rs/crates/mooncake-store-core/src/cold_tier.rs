@@ -12,6 +12,7 @@ pub enum ColdBackingState {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColdBackingRouteFilter {
+    /// Selects routes whose primary or any secondary replica is stored on this device.
     pub device_id: Option<String>,
     pub state: Option<ColdBackingState>,
     pub owner: Option<ClientRuntimeId>,
@@ -70,6 +71,29 @@ impl ColdBackingRoute {
             });
         }
         targets
+    }
+
+    /// Returns true when the primary or a secondary replica is stored on `device_id`.
+    pub fn contains_cold_tier_id(&self, device_id: &str) -> bool {
+        self.cold_tier_id == device_id
+            || self
+                .replicas
+                .iter()
+                .any(|replica| replica.cold_tier_id == device_id)
+    }
+
+    /// Object locators for every copy stored on `device_id`.
+    pub fn locators_on_cold_tier<'a>(&'a self, device_id: &str) -> Vec<&'a str> {
+        let mut locators = Vec::new();
+        if self.cold_tier_id == device_id {
+            locators.push(self.object_locator.as_str());
+        }
+        for replica in &self.replicas {
+            if replica.cold_tier_id == device_id {
+                locators.push(replica.object_locator.as_str());
+            }
+        }
+        locators
     }
 }
 

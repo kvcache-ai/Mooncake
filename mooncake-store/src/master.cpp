@@ -33,6 +33,7 @@
 #include "master_admin_service.h"
 #include "rpc_worker_pool.h"
 #include "rpc_service.h"
+#include "sibling_rpc_services.h"
 #include "shutdown_request.h"
 #include "types.h"
 #include "common/network.h"
@@ -227,6 +228,19 @@ DEFINE_validator(eviction_worker_threads,
                      }
                      return true;
                  });
+DEFINE_double(eviction_age_ms_per_prefix_token,
+              mooncake::DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN,
+              "Memory eviction ranks eligible ungrouped objects this many ms "
+              "older per prefix token. Must be finite and non-negative. "
+              "Set 0 to disable prefix ranking.");
+static bool ValidatePrefixEvictionAge(const char* flagname, double value) {
+    if (!(value >= 0.0) || !std::isfinite(value)) {
+        LOG(ERROR) << flagname << " must be finite and non-negative";
+        return false;
+    }
+    return true;
+}
+DEFINE_validator(eviction_age_ms_per_prefix_token, ValidatePrefixEvictionAge);
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -327,6 +341,25 @@ DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
     }
     return true;
 });
+DEFINE_bool(offload_on_evict_async, false,
+            "Asynchronous offload-on-evict (needs --offload_on_evict=true and "
+            "no OpLog): queued offloads count toward each eviction round, "
+            "each store has at most offloading_queue_limit x "
+            "offload_cap_ratio copies in flight, and memory is freed as its "
+            "copy lands");
+DEFINE_uint64(offload_on_evict_stall_ms, 30000,
+              "Async offload-on-evict: a store with copies in flight that has "
+              "reported none of them (landed or failed) for this long is "
+              "stalled: it gets no new copies and its copies count as used "
+              "memory. Keep it at least 3x the stores' heartbeat interval");
+DEFINE_uint64(offload_on_evict_backoff_ms, 200,
+              "Async offload-on-evict: how long an eviction round that queued "
+              "and freed nothing holds back the next one, unless a copy ends "
+              "sooner");
+DEFINE_bool(offload_ordered_buckets, false,
+            "Hand each client its offload tasks in enqueue order instead of "
+            "hash order; clients pack buckets in the order they get them, so "
+            "objects queued together share a bucket");
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
@@ -650,6 +683,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("eviction_worker_threads",
                              &master_config.eviction_worker_threads,
                              FLAGS_eviction_worker_threads);
+    default_config.GetDouble("eviction_age_ms_per_prefix_token",
+                             &master_config.eviction_age_ms_per_prefix_token,
+                             FLAGS_eviction_age_ms_per_prefix_token);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
@@ -686,6 +722,18 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("offload_cap_ratio",
                              &master_config.offload_cap_ratio,
                              FLAGS_offload_cap_ratio);
+    default_config.GetBool("offload_on_evict_async",
+                           &master_config.offload_on_evict_async,
+                           FLAGS_offload_on_evict_async);
+    default_config.GetUInt64("offload_on_evict_stall_ms",
+                             &master_config.offload_on_evict_stall_ms,
+                             FLAGS_offload_on_evict_stall_ms);
+    default_config.GetUInt64("offload_on_evict_backoff_ms",
+                             &master_config.offload_on_evict_backoff_ms,
+                             FLAGS_offload_on_evict_backoff_ms);
+    default_config.GetBool("offload_ordered_buckets",
+                           &master_config.offload_ordered_buckets,
+                           FLAGS_offload_ordered_buckets);
     default_config.GetBool("promotion_on_hit", &master_config.promotion_on_hit,
                            FLAGS_promotion_on_hit);
     default_config.GetUInt32("promotion_admission_threshold",
@@ -1036,6 +1084,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.eviction_worker_threads = FLAGS_eviction_worker_threads;
     }
+    if ((google::GetCommandLineFlagInfo("eviction_age_ms_per_prefix_token",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.eviction_age_ms_per_prefix_token =
+            FLAGS_eviction_age_ms_per_prefix_token;
+    }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1078,6 +1133,28 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_cap_ratio = FLAGS_offload_cap_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_async", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_async = FLAGS_offload_on_evict_async;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_stall_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_stall_ms =
+            FLAGS_offload_on_evict_stall_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_on_evict_backoff_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_on_evict_backoff_ms =
+            FLAGS_offload_on_evict_backoff_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("offload_ordered_buckets", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.offload_ordered_buckets = FLAGS_offload_ordered_buckets;
     }
     if ((google::GetCommandLineFlagInfo("promotion_on_hit", &info) &&
          !info.is_default) ||
@@ -1645,6 +1722,13 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
         return 1;
     }
+    // HA standbys only construct MasterService on promotion. Check the
+    // effective value from the config file and flag overrides at startup.
+    if (!ValidatePrefixEvictionAge(
+            "eviction_age_ms_per_prefix_token",
+            master_config.eviction_age_ms_per_prefix_token)) {
+        return 1;
+    }
     if (master_config.weight_migration_max_members_per_round == 0 ||
         master_config.weight_migration_max_bytes_per_round == 0) {
         LOG(ERROR) << "weight_migration_max_members_per_round and "
@@ -1795,6 +1879,8 @@ int main(int argc, char* argv[]) {
         << ", tenant_eviction_high_watermark_ratio="
         << master_config.tenant_eviction_high_watermark_ratio
         << ", eviction_worker_threads=" << master_config.eviction_worker_threads
+        << ", eviction_age_ms_per_prefix_token="
+        << master_config.eviction_age_ms_per_prefix_token
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
         << ", weight_management_oplog_capability_confirmed="
@@ -1814,6 +1900,12 @@ int main(int argc, char* argv[]) {
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
+        << ", offload_on_evict_async=" << master_config.offload_on_evict_async
+        << ", offload_on_evict_stall_ms="
+        << master_config.offload_on_evict_stall_ms
+        << ", offload_on_evict_backoff_ms="
+        << master_config.offload_on_evict_backoff_ms
+        << ", offload_ordered_buckets=" << master_config.offload_ordered_buckets
         << ", ha_backend_type=" << master_config.ha_backend_type
         << ", ha_backend_connstring=" << ha_backend_connstring_for_log
         << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
@@ -1937,11 +2029,23 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
+        // Resolve KV publishing and launch workers before exposing the service
+        // to admin/RPC ingress.
+        if (const mooncake::ErrorCode start_err =
+                wrapped_master_service->Start();
+            start_err != mooncake::ErrorCode::OK) {
+            LOG(ERROR) << "MasterService::Start failed to launch workers: "
+                       << mooncake::toString(start_err);
+            wrapped_master_service->Stop();
+            return 1;
+        }
+
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),
             master_config.metrics.enabled, master_config.metrics.host);
         if (!admin_server.Start()) {
             LOG(ERROR) << "Failed to start master admin server";
+            wrapped_master_service->Stop();
             return 1;
         }
         admin_server.SetRuntimeState(
@@ -1949,18 +2053,14 @@ int main(int argc, char* argv[]) {
         admin_server.SetServiceDelegate(wrapped_master_service);
         admin_server.SetServiceAvailable(true);
 
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready ->
-        // Serving explicitly, before the RPC service is registered.
-        wrapped_master_service->MarkReadyForServing();
-        wrapped_master_service->ActivateServing();
-
-        // Declared after the service so that it drains before the service
-        // is destroyed.
-        mooncake::RpcWorkerPool worker_pool(
+        // Both services must outlive the handlers queued on the shared pool.
+        mooncake::SiblingRpcServices sibling_services;
+        auto worker_pool = std::make_unique<mooncake::RpcWorkerPool>(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
+                                     worker_pool.get());
+        mooncake::RegisterSiblingRpcServices(server, sibling_services,
+                                             worker_pool.get());
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
@@ -1980,8 +2080,14 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        // Reject new admin requests before draining the RPC worker pool.
+        admin_server.SetServiceAvailable(false);
+        wrapped_master_service->RequestStop();
         server.stop();
         server_thread.join();
+        worker_pool.reset();
+        admin_server.Stop();
+        wrapped_master_service->Stop();
 
         if (shutdown_requested.load()) {
             LOG(INFO) << "Shutdown signal received, exiting gracefully";

@@ -321,5 +321,12 @@ XPU_EP_INLINE uint8_t float_to_e4m3(float f) {
     return sign | static_cast<uint8_t>(bits > 0x7e ? 0x7e : bits);
 }
 
+// Whether q records into a graph (a torch.xpu graph capture) rather than
+// runs what is submitted to it.
+inline bool is_recording(const sycl::queue& q) {
+    return q.ext_oneapi_get_state() ==
+           sycl::ext::oneapi::experimental::queue_state::recording;
+}
+
 }  // namespace xpu_ep
 }  // namespace mooncake

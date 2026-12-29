@@ -22,8 +22,10 @@
 #include <json/json.h>  // CentOS
 #endif
 #include <netdb.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -56,21 +58,30 @@ enum class GetResult {
 
 #define P2PHANDSHAKE "P2PHANDSHAKE"
 
+class RdmaRegistrationLease;
+
 class TransferMetadata {
+    struct Watch {
+        uint64_t token;
+        std::atomic<bool> invalidated{false};
+    };
+
    public:
     struct DeviceDesc {
         std::string name;
-        uint32_t lid;
+        uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
+        uint32_t dct_num{0};
+        uint64_t dc_key{0};
 
         bool operator==(const DeviceDesc &other) const = default;
     };
 
     struct BufferDesc {
         std::string name;
-        uint64_t addr;
-        uint64_t length;
+        uint64_t addr{0};
+        uint64_t length{0};
         int32_t device_id = -1;  // CUDA device (NCCL) or Ascend engine index
 #ifdef ENABLE_MULTI_PROTOCOL
         std::string protocol;  // for multi-protocol mode (cxl/tcp/rdma)
@@ -86,16 +97,21 @@ class TransferMetadata {
         std::vector<mr_key_t> lkey;  // for rdma/efa
         std::vector<mr_key_t> rkey;  // for rdma/efa
         std::string shm_name;  // nvlink/hip IPC blob, or POSIX shm object name
-        uint64_t offset;       // for cxl
+        uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
+        struct LocalLeaseRef {
+            std::shared_ptr<RdmaRegistrationLease> ptr;
+            bool operator==(const LocalLeaseRef &) const { return true; }
+        };
+        LocalLeaseRef rdma_lease;
 
         bool operator==(const BufferDesc &other) const = default;
     };
 
     struct NVMeoFBufferDesc {
         std::string file_path;
-        uint64_t length;
+        uint64_t length{0};
         std::unordered_map<std::string, std::string> local_path_map;
 
         bool operator==(const NVMeoFBufferDesc &other) const = default;
@@ -104,14 +120,16 @@ class TransferMetadata {
     struct RankInfoDesc {
         uint64_t rankId = 0xFFFFFFFF;  // rank id, user rank
         std::string hostIp;
-        uint64_t hostPort;
-        uint64_t deviceLogicId;
-        uint64_t devicePhyId;
+        uint64_t hostPort{0};
+        uint64_t deviceLogicId{0};
+        uint64_t devicePhyId{0};
         uint64_t deviceType = 5;  // default
         std::string deviceIp;
-        uint64_t devicePort;
-        uint64_t pid;
+        uint64_t devicePort{0};
+        uint64_t pid{0};
         std::vector<std::string> endpoints;
+        std::vector<int32_t> endpoint_physical_ids;
+        std::string boot_id;
 
         bool operator==(const RankInfoDesc &other) const = default;
     };
@@ -148,7 +166,7 @@ class TransferMetadata {
         std::vector<NVMeoFBufferDesc> nvmeof_buffers;
         // this is for cxl.
         std::string cxl_name;
-        uint64_t cxl_base_addr;
+        uint64_t cxl_base_addr{0};
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
@@ -171,6 +189,13 @@ class TransferMetadata {
         // of `name`.
         std::string rdma_server_name;
 
+        // Local only. An invalidation covers the fetch as well as the cached
+        // snapshot, even before a SegmentID has been assigned.
+        std::shared_ptr<const Watch> watch;
+        bool stale() const {
+            return watch && watch->invalidated.load(std::memory_order_relaxed);
+        }
+
         // Returns the server name to use for NIC path construction.
         // Uses rdma_server_name when available, otherwise falls back
         // to name.
@@ -190,9 +215,16 @@ class TransferMetadata {
         uint16_t rpc_port{0};
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port{0};
+        // Holds barex_port bound until barex is about to listen on it, so the
+        // port cannot be stolen while RDMA resources are being set up.
+        int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
+        // Local-only: true when TransferEngineImpl::init() fell back to
+        // findLocalIpAddresses()[0] under the new RPC mapping
+        // (MC_TCP_BIND_ADDRESS unset).
+        bool ip_auto_selected{false};
     };
 
     struct HandShakeDesc {
@@ -205,9 +237,12 @@ class TransferMetadata {
         std::vector<uint32_t> jetty_num;  // for ub/urma
 #endif
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port = 0;
 #endif
         std::vector<uint32_t> qp_num;
+        // Tells the sender's QPs from earlier ones with the same numbers, which
+        // a NIC hands out again. Older peers omit this field.
+        uint64_t qp_generation = 0;
         bool ready_ack = false;
         // Capability marker. Encoded only by transports that opt into
         // ready_ack; decoded from field presence to detect peer support.
@@ -281,7 +316,7 @@ class TransferMetadata {
     SegmentID getCachedSegmentID(const std::string &segment_name) {
         RWSpinlock::ReadGuard guard(segment_lock_);
         auto it = segment_name_to_id_map_.find(segment_name);
-        return it == segment_name_to_id_map_.end() ? static_cast<SegmentID>(-1)
+        return it == segment_name_to_id_map_.end() ? kInvalidSegmentID
                                                    : it->second;
     }
 
@@ -336,6 +371,20 @@ class TransferMetadata {
 
     const RpcMetaDesc &localRpcMeta() const { return local_rpc_meta_; }
 
+    // Releases the socket reserving barex_port, if one is still held. It must
+    // be called right before barex binds that port: the reservation is not
+    // shared via SO_REUSEPORT, so keeping it open would make the bind fail.
+    // Also called on teardown so the port is not held when barex never
+    // starts. Idempotent.
+    void closeTmpFd() {
+#ifdef USE_BAREX
+        if (local_rpc_meta_.tmp_sockfd >= 0) {
+            close(local_rpc_meta_.tmp_sockfd);
+            local_rpc_meta_.tmp_sockfd = -1;
+        }
+#endif
+    }
+
     using OnReceiveHandShake = std::function<int(const HandShakeDesc &peer_desc,
                                                  HandShakeDesc &local_desc)>;
     int startHandshakeDaemon(OnReceiveHandShake on_receive_handshake,
@@ -361,6 +410,33 @@ class TransferMetadata {
     void dumpMetadataContentUnlocked();
 
    private:
+    struct Subscriber {
+        std::string host;
+        uint16_t port{0};
+        uint64_t generation{0};
+    };
+
+    struct PendingInvalidationRetry {
+        std::string host;
+        uint16_t port{0};
+        uint32_t attempts{0};
+        std::chrono::steady_clock::time_point next_retry_at{};
+        uint64_t generation{0};
+    };
+
+    struct InFlightInvalidation {
+        uint64_t latest_generation{0};
+        uint32_t active_rpcs{0};
+    };
+
+    static constexpr SegmentID kInvalidSegmentID = static_cast<SegmentID>(-1);
+    std::shared_ptr<const Watch> watchSegment(const std::string &name);
+    std::shared_ptr<SegmentDesc> fetchAndCache(const std::string &name,
+                                               SegmentID expected_id);
+    void notifySubscribers(bool retries_only = false);
+    void scheduleInvalidationRetry(
+        std::chrono::steady_clock::time_point deadline);
+    void stopInvalidationRetryTimer();
     int syncSegmentCacheImpl(const std::string &segment_name, bool strict);
 
     std::shared_ptr<SegmentDesc> getSegmentDescInternal(
@@ -381,13 +457,18 @@ class TransferMetadata {
     std::string getFullMetadataKey(const std::string &segment_name) const;
     void startMetadataRefreshPollingIfNeeded();
     void stopMetadataRefreshPollingThread();
-    void metadataRefreshPollingLoop(uint64_t refresh_interval_seconds);
 
     bool p2p_handshake_mode_{false};
     std::string common_key_prefix_;
     std::string rpc_meta_prefix_;
     // local cache
     RWSpinlock segment_lock_;
+    std::unordered_map<uint64_t, std::weak_ptr<Watch>> watches_;
+    uint64_t next_subscriber_generation_{0};
+    std::unordered_map<uint64_t, Subscriber> subscribers_;
+    std::unordered_map<uint64_t, PendingInvalidationRetry>
+        pending_invalidation_retries_;
+    std::unordered_map<uint64_t, InFlightInvalidation> in_flight_invalidations_;
     std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>>
         segment_id_to_desc_map_;
     std::unordered_map<std::string, uint64_t> segment_name_to_id_map_;
@@ -413,10 +494,11 @@ class TransferMetadata {
 
     std::shared_ptr<HandShakePlugin> handshake_plugin_;
     std::shared_ptr<MetadataStoragePlugin> storage_plugin_;
-    std::mutex metadata_refresh_mutex_;
-    std::condition_variable metadata_refresh_cv_;
-    std::atomic<bool> should_stop_metadata_refresh_thread_{false};
-    std::thread metadata_refresh_thread_;
+    struct MetadataRefreshPoller;
+    std::unique_ptr<MetadataRefreshPoller> metadata_refresh_poller_;
+    std::mutex invalidation_retry_mutex_;
+    bool invalidation_retry_stopping_{false};
+    std::unique_ptr<MetadataRefreshPoller> invalidation_retry_poller_;
 };
 
 }  // namespace mooncake

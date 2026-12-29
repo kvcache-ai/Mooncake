@@ -14,7 +14,7 @@ pub struct NofManagedLimits {
 }
 
 impl NofManagedLimits {
-    pub(crate) fn validate(self) -> Result<Self> {
+    pub(super) fn validate(self) -> Result<Self> {
         if self.max_batch_items == 0 || self.max_batch_bytes == 0 {
             return Err(StoreError::InvalidState(
                 "managed NoF limits must be non-zero".to_string(),
@@ -80,6 +80,7 @@ fn hex_digit(byte: u8) -> Result<u8> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NofManagedRouteIdentity {
+    pub storage_policy: Option<Box<mooncake_store_core::ObjectStoragePolicy>>,
     pub key: ObjectKey,
     pub namespace: Option<NamespaceScope>,
     pub logical_key: Option<String>,
@@ -98,6 +99,7 @@ impl NofManagedRouteIdentity {
         checksum: Option<u64>,
     ) -> ColdObjectManifest {
         ColdObjectManifest {
+            storage_policy: self.storage_policy.clone(),
             key: self.key.clone(),
             namespace: self.namespace.clone(),
             logical_key: self.logical_key.clone(),

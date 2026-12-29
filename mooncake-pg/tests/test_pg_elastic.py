@@ -832,6 +832,139 @@ def _graph_failure_worker(
     ctx.record_result({"role": "survivor"})
 
 
+_ALLTOALL_GRAPH_WIDTHS = (1, 3, 17, 63, 257)
+
+
+def _alltoall_payload(rank: int, peer: int, width: int, device: str) -> torch.Tensor:
+    offsets = torch.arange(width, device=device)
+    return ((rank * 16 + peer + 1) + (offsets % 11)).to(torch.uint8)
+
+
+def _make_alltoall_buffers(device: str, world_size: int, rank: int):
+    inputs = [
+        torch.stack([_alltoall_payload(rank, p, w, device) for p in range(world_size)])
+        for w in _ALLTOALL_GRAPH_WIDTHS
+    ]
+    outputs = [
+        torch.full((world_size, w), 0x5A, dtype=torch.uint8, device=device)
+        for w in _ALLTOALL_GRAPH_WIDTHS
+    ]
+    return inputs, outputs
+
+
+def _capture_alltoall_graph(device: str, world_size: int, rank: int):
+    inputs, outputs = _make_alltoall_buffers(device, world_size, rank)
+    works = []
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for inp, out in zip(inputs, outputs):
+            work = dist.all_to_all(
+                list(out.unbind(0)), list(inp.unbind(0)), async_op=True
+            )
+            work.wait()
+            works.append(work)
+    return graph, inputs, outputs, works
+
+
+def _verify_alltoall_outputs(outputs, rank: int, active_peers, label: str) -> None:
+    for width, out in zip(_ALLTOALL_GRAPH_WIDTHS, outputs):
+        out_cpu = out.cpu()
+        for peer in active_peers:
+            expected = _alltoall_payload(peer, rank, width, "cpu")
+            assert torch.equal(out_cpu[peer], expected), f"{label} {width=} {peer=}"
+
+
+def _alltoall_graph_membership_worker(
+    ctx: MooncakePGWorkerContext,
+    all_ranks: mp.Barrier,
+) -> None:
+    """Verify AllToAll CUDA Graph replay across deactivation and recovery."""
+    device = ctx.init_group(
+        auto_deactivate_on_failure=False, auto_sync_on_failure=False
+    )
+    backend = ctx.get_backend()
+    ws = ctx.world_size
+
+    # Warm up an even number of chunks so taskCount parity matches post-view resets.
+    warm_in = torch.zeros((ws, 1), dtype=torch.uint8, device=device)
+    warm_out = torch.zeros((ws, 1), dtype=torch.uint8, device=device)
+    for _ in range(2):
+        dist.all_to_all(list(warm_out.unbind(0)), list(warm_in.unbind(0)))
+
+    # 1. Capture while all ranks are active; replay before and after deactivation.
+    g_active, in_active, out_active, works_active = _capture_alltoall_graph(
+        device, ws, ctx.rank
+    )
+    g_active.replay()
+    torch.cuda.synchronize(device)
+    _verify_alltoall_outputs(out_active, ctx.rank, range(ws), "all_active")
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank != BROKEN_RANK:
+        resp = pg.deactivate_ranks(backend, [BROKEN_RANK])
+        assert resp.status == pg.ProposalStatus.Applied, resp.reject_reason
+    deactivated_mask = [0 if r == BROKEN_RANK else 1 for r in range(ws)]
+    wait_until(
+        lambda: pg.get_active_ranks(backend).cpu().tolist() == deactivated_mask,
+        timeout_s=30.0,
+        description="waiting for deactivated view",
+    )
+
+    g_inactive, in_inactive, out_inactive, works_inactive = None, None, None, []
+    if ctx.rank != BROKEN_RANK:
+        for out in out_active:
+            out.fill_(0x5A)
+        g_active.replay()
+        torch.cuda.synchronize(device)
+        survivors = [r for r in range(ws) if r != BROKEN_RANK]
+        _verify_alltoall_outputs(out_active, ctx.rank, survivors, "deactivated")
+
+        # 2. Capture with BROKEN_RANK inactive (interior hole); replay after recovery.
+        g_inactive, in_inactive, out_inactive, works_inactive = _capture_alltoall_graph(
+            device, ws, ctx.rank
+        )
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank == BROKEN_RANK:
+        pg.join_group(backend)
+    else:
+        wait_until(
+            lambda: pg.get_peer_state(backend, [BROKEN_RANK])[0],
+            timeout_s=30.0,
+            description="waiting for rank rejoin readiness",
+        )
+        resp = pg.recover_ranks(backend, [BROKEN_RANK])
+        assert resp.status == pg.ProposalStatus.Applied, resp.reject_reason
+    wait_until(
+        lambda: pg.get_active_ranks(backend).cpu().tolist() == [1] * ws,
+        timeout_s=30.0,
+        description="waiting for recovered view",
+    )
+    all_ranks.wait(timeout=30)
+
+    if ctx.rank != BROKEN_RANK:
+        for out in out_inactive:
+            out.fill_(0x5A)
+        g_inactive.replay()
+        torch.cuda.synchronize(device)
+        _verify_alltoall_outputs(out_inactive, ctx.rank, range(ws), "recovered")
+    else:
+        eager_in, eager_out = _make_alltoall_buffers(device, ws, ctx.rank)
+        for inp, out in zip(eager_in, eager_out):
+            dist.all_to_all(list(out.unbind(0)), list(inp.unbind(0)))
+        torch.cuda.synchronize(device)
+        _verify_alltoall_outputs(eager_out, ctx.rank, range(ws), "rejoined")
+
+    all_ranks.wait(timeout=30)
+    g_active.reset()
+    if g_inactive is not None:
+        g_inactive.reset()
+    del in_active, out_active, works_active, in_inactive, out_inactive, works_inactive
+    torch.cuda.synchronize(device)
+    ctx.record_result({"role": "rejoined" if ctx.rank == BROKEN_RANK else "survivor"})
+
+
 def _fault_detection_worker(
     ctx: MooncakePGWorkerContext,
     broken_exited: mp.Event,
@@ -953,6 +1086,87 @@ def _replacement_recovery_worker(
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
 
         ctx.record_result({"role": "replacement"})
+
+
+def _partial_regrow_worker(
+    ctx: MooncakePGWorkerContext,
+    deactivated: mp.Event,
+    exited_two: mp.Event,
+    exited_three: mp.Event,
+    admitted: mp.Event,
+    first_registered: mp.Event,
+    mixed_extension: bool,
+) -> None:
+    """4→2→3 or 4→2→5, with capacity greater than the initial order."""
+    replacement = ctx.proc_rank >= ctx.world_size
+    rank = 2 + ctx.proc_rank - ctx.world_size if replacement else ctx.proc_rank
+    target_size = 5 if mixed_extension else 3
+    if replacement:
+        if not exited_two.wait(60) or not exited_three.wait(60):
+            raise TimeoutError("retired ranks did not exit")
+        # Ensure a returning rank initiates the extension before the appended
+        # rank is registered; the previous resolver rejected this ordering.
+        if mixed_extension and rank != 2 and not first_registered.wait(60):
+            raise TimeoutError("first replacement did not register")
+        device = ctx.init_group(
+            rank=rank, world_size=target_size, max_group_size=6, is_extension=True
+        )
+        if rank == 2:
+            first_registered.set()
+        backend = ctx.get_backend()
+        local = torch.tensor([rank + 1], dtype=torch.int32, device=device)
+        dist.all_reduce(local)
+        assert local.cpu().item() == rank + 1
+        pg.join_group(backend)
+    else:
+        device = ctx.init_group(rank=rank, max_group_size=6)
+        backend = ctx.get_backend()
+        initial = torch.tensor([rank + 1], dtype=torch.int32, device=device)
+        dist.all_reduce(initial)
+        assert initial.cpu().item() == 10
+        ctx.synchronize()
+        dist.barrier()
+        if rank == 0:
+            response = pg.deactivate_ranks(backend, [2, 3])
+            assert response.status == pg.ProposalStatus.Applied, response.reject_reason
+            deactivated.set()
+        elif not deactivated.wait(60):
+            raise TimeoutError("deactivation did not complete")
+        if rank >= 2:
+            dist.destroy_process_group()
+            ctx.record_result({"role": "retired"})
+            return
+        expected_active = [1] * target_size + [0] * (6 - target_size)
+        if rank == 0:
+            targets = list(range(2, target_size))
+            wait_until(
+                lambda: all(pg.get_peer_state(backend, targets)),
+                timeout_s=60.0,
+                description=f"waiting for joining ranks {targets}",
+            )
+            response = pg.recover_ranks(backend, targets)
+            assert response.status == pg.ProposalStatus.Applied, response.reject_reason
+            admitted.set()
+        elif not admitted.wait(60):
+            raise TimeoutError("rank 2 was not admitted")
+        wait_until(
+            lambda: pg.get_active_ranks(backend).cpu().tolist() == expected_active,
+            timeout_s=60.0,
+            description=f"rank {rank} waiting for regrown active view {expected_active}",
+        )
+
+    final = torch.tensor([rank + 1], dtype=torch.int32, device=device)
+    dist.all_reduce(final)
+    assert final.cpu().item() == target_size * (target_size + 1) // 2
+    assert dist.get_world_size() == target_size
+    gathered = torch.empty(target_size, dtype=torch.int32, device=device)
+    local_rank = torch.tensor([rank], dtype=torch.int32, device=device)
+    dist.all_gather_into_tensor(gathered, local_rank)
+    assert gathered.cpu().tolist() == list(range(target_size))
+    assert pg.get_active_ranks(backend).cpu().tolist() == [1] * target_size + [0] * (
+        6 - target_size
+    )
+    ctx.record_result({"role": "replacement" if replacement else "survivor"})
 
 
 def _run_p2p_ping_pong(
@@ -1185,6 +1399,50 @@ def _inplace_rejoin_worker(
     ctx.record_result({"operation": operation})
 
 
+def _transient_rejection_worker(
+    ctx: MooncakePGWorkerContext,
+    fault_library: str,
+) -> None:
+    """The engine rejects every other batch of writes of every rank."""
+    device = ctx.init_group()
+    fault = TransferFault(fault_library, local_rank=ctx.rank)
+    expected = ctx.world_size * (ctx.world_size + 1) // 2
+    for after_tasks in (False, True):
+        with fault.rejecting_writes(period=2, after_tasks=after_tasks):
+            for _ in range(4):
+                tensor = torch.tensor([ctx.rank + 1], device=device)
+                dist.all_reduce(tensor)
+                assert tensor.item() == expected, f"got {tensor.item()}"
+        # Keeps every rank up until the others have sent their last flags.
+        dist.barrier()
+    ctx.record_result({"rejected": fault.injected_count})
+
+
+def _permanent_rejection_worker(
+    ctx: MooncakePGWorkerContext,
+    fault_library: str,
+    min_writes: int,
+) -> None:
+    """The engine rejects every batch of min_writes writes or more."""
+    pg.set_collective_timeout_us(2_000_000)
+    # Without the sync, the collective ends when the worker has given up.
+    device = ctx.init_group(
+        auto_deactivate_on_failure=False, auto_sync_on_failure=False
+    )
+    fault = TransferFault(fault_library, local_rank=ctx.rank)
+    with fault.rejecting_writes(min_writes=min_writes):
+        tensor = torch.tensor([ctx.rank + 1], device=device)
+        work = dist.all_reduce(tensor, async_op=True)
+        work.wait()
+        # Keeps the fault on to the end: on a GPU this blocks, wait() does not.
+        assert not pg.get_local_success(work), "rejected collective succeeded"
+    if min_writes > 1:
+        # No write to this rank alone was rejected: it is not marked failed.
+        hint = pg.get_failed_ranks_hint(work).cpu().tolist()
+        assert not hint[ctx.rank], f"failed ranks {hint}"
+    ctx.record_result({})
+
+
 def _manual_deactivate_recovery_worker(
     ctx: MooncakePGWorkerContext,
     broken_exited: mp.Event,
@@ -1281,6 +1539,43 @@ def _manual_deactivate_recovery_worker(
             work
         ), f"rank {ctx.rank}: round 3 should succeed after manual deactivate"
 
+        # Verify run-coalesced slice copies with an inactive hole and odd width.
+        ws, w, sentinel = dist.get_world_size(), 17, 0x5A
+
+        def u8(val):
+            return torch.full((w,), val & 0xFF, dtype=torch.uint8, device=device)
+
+        ag_recv = torch.full((ws, w), sentinel, dtype=torch.uint8, device=device)
+        dist.all_gather_into_tensor(ag_recv.view(-1), u8((logical_rank + 1) * 11))
+        ag_cpu = ag_recv.cpu()
+        for p in range(ws):
+            exp = sentinel if p == BROKEN_RANK else (p + 1) * 11
+            assert bool(torch.all(ag_cpu[p] == exp)), f"all_gather slot {p}"
+
+        a2a_out = [u8(sentinel) for _ in range(ws)]
+        dist.all_to_all(a2a_out, [u8(logical_rank * 16 + p + 1) for p in range(ws)])
+        for p in range(ws):
+            if p != BROKEN_RANK:
+                expected = (p * 16 + logical_rank + 1) & 0xFF
+                assert bool(torch.all(a2a_out[p].cpu() == expected))
+
+        g_in = u8((logical_rank + 1) * 13)
+        if logical_rank == 0:
+            g_out = [u8(sentinel) for _ in range(ws)]
+            dist.gather(g_in, g_out, dst=0)
+            for p in range(ws):
+                if p != BROKEN_RANK:
+                    assert bool(torch.all(g_out[p].cpu() == (p + 1) * 13))
+        else:
+            dist.gather(g_in, dst=0)
+
+        s_out = u8(sentinel)
+        if logical_rank == 0:
+            dist.scatter(s_out, [u8((p + 1) * 17) for p in range(ws)], src=0)
+        else:
+            dist.scatter(s_out, src=0)
+        assert bool(torch.all(s_out.cpu() == (logical_rank + 1) * 17))
+
         if logical_rank == 0:
             start_recovery.set()
 
@@ -1323,6 +1618,45 @@ def _manual_deactivate_recovery_worker(
 class _ElasticMixin:
     world_size = 4
     spawn_timeout_s = 30.0
+
+    def _run_partial_regrow(self, mixed_extension: bool) -> None:
+        required_devices = 5 if mixed_extension else 4
+        if self.device_type == "cuda" and torch.cuda.device_count() < required_devices:
+            self.skipTest(f"partial regrow requires {required_devices} devices")
+        spawn = mp.get_context("spawn")
+        deactivated, exited_two, exited_three, admitted, first_registered = (
+            spawn.Event(),
+            spawn.Event(),
+            spawn.Event(),
+            spawn.Event(),
+            spawn.Event(),
+        )
+        rows = self.spawn_backend_and_collect(
+            _partial_regrow_worker,
+            deactivated,
+            exited_two,
+            exited_three,
+            admitted,
+            first_registered,
+            mixed_extension,
+            world_size=4,
+            nprocs=7 if mixed_extension else 5,
+            timeout_s=180.0,
+            process_exit_events={2: exited_two, 3: exited_three},
+        )
+        self.assert_all_ok(rows)
+        self.assertEqual(sum(row["role"] == "survivor" for row in rows), 2)
+        self.assertEqual(sum(row["role"] == "retired" for row in rows), 2)
+        self.assertEqual(
+            sum(row["role"] == "replacement" for row in rows),
+            3 if mixed_extension else 1,
+        )
+
+    def test_partial_regrow_after_graceful_shrink(self) -> None:
+        self._run_partial_regrow(mixed_extension=False)
+
+    def test_regrow_and_extend_returning_rank_first(self) -> None:
+        self._run_partial_regrow(mixed_extension=True)
 
     def test_failed_rank(self) -> None:
         """Test that survivors can continue collective after a rank fails."""
@@ -1444,18 +1778,46 @@ class _ElasticMixin:
             )
             self.assert_all_ok(rows)
 
-    def test_inplace_rejoin_collective(self) -> None:
-        """Collectives recover when the same live process rejoins."""
+    def _require_legacy_collectives(self) -> None:
         if (
             self.device_type == "cuda"
             and os.environ.get("MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND") == "new"
         ):
             self.skipTest("fault injection does not support the new path")
+
+    def test_inplace_rejoin_collective(self) -> None:
+        """Collectives recover when the same live process rejoins."""
+        self._require_legacy_collectives()
         self._run_inplace_rejoin("collective")
 
     def test_inplace_rejoin_p2p(self) -> None:
         """P2P recovers when the same live process rejoins."""
         self._run_inplace_rejoin("p2p")
+
+    def test_rejected_submission_is_sent_again(self) -> None:
+        """Collectives succeed while the engine rejects some submissions."""
+        self._require_legacy_collectives()
+        with preload_transfer_fault() as fault_library:
+            rows = self.spawn_backend_and_collect(
+                _transient_rejection_worker, str(fault_library), timeout_s=75.0
+            )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertGreater(row["rejected"], 0)
+
+    def test_rejected_submission_times_out(self) -> None:
+        """A submission that stays rejected fails the collective, not hangs."""
+        self._require_legacy_collectives()
+        # Every batch, then only the batches that have a remote target.
+        for min_writes in (1, 2):
+            with preload_transfer_fault() as fault_library:
+                rows = self.spawn_backend_and_collect(
+                    _permanent_rejection_worker,
+                    str(fault_library),
+                    min_writes,
+                    timeout_s=75.0,
+                )
+            self.assert_all_ok(rows)
 
     def test_extension(self) -> None:
         """Test extension mode allows new ranks to join existing group."""
@@ -1661,6 +2023,20 @@ class TestMooncakePGElasticCUDA(_ElasticMixin, MooncakePGCUDABackendTestCase):
         self.assert_all_ok(rows)
         self.assertEqual(sum(row["role"] == "survivor" for row in rows), 2)
         self.assertEqual(sum(row["role"] == "broken" for row in rows), 1)
+
+    def test_alltoall_graph_replay_across_membership_changes(self) -> None:
+        if torch.cuda.device_count() < 3:
+            self.skipTest("AllToAll graph membership test requires three CUDA devices")
+        spawn = mp.get_context("spawn")
+        rows = self.spawn_backend_and_collect(
+            _alltoall_graph_membership_worker,
+            spawn.Barrier(3),
+            world_size=3,
+            timeout_s=120,
+        )
+        self.assert_all_ok(rows)
+        self.assertEqual(sum(row["role"] == "survivor" for row in rows), 2)
+        self.assertEqual(sum(row["role"] == "rejoined" for row in rows), 1)
 
     @classmethod
     def configure_for_cuda_device_count(cls, device_count: int) -> None:

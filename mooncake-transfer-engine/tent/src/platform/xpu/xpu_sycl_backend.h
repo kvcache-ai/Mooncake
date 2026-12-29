@@ -57,6 +57,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 #include "xpu_dmabuf_utils.h"
@@ -171,6 +172,8 @@ class ZeLoader {
     CloseIpc close_ipc_ = nullptr;
 };
 
+class XpuSyclBackendTestPeer;
+
 // Minimal USM-device backend with an interior-pointer registry.
 //
 // Two classification paths are combined:
@@ -190,6 +193,32 @@ class ZeLoader {
 // Every method returns 0 on success and non-zero on failure (classification
 // helpers return bool / an ordinal); XpuPlatform maps these to Status.
 class XpuSyclBackend {
+   private:
+    friend class XpuSyclBackendTestPeer;
+
+    // An in-order SYCL queue paired with its own asynchronous-error counter.
+    // Checked out exclusively by one in-flight copy(), copyD2D(), or
+    // submitCopies() CopyFence at a time and returned to idle_copy_queues_
+    // only when no error occurred, isolating concurrent sub-batches on the
+    // same device from each other's queue state and asynchronous errors.
+    struct CopyQueue {
+        sycl::queue queue;
+        std::shared_ptr<std::atomic<uint64_t>> errors;
+    };
+
+    void releaseCopyQueue(int device_index, CopyQueue &&cq) noexcept {
+        try {
+            std::lock_guard<std::mutex> pool_lock(pool_mu_);
+            if (device_index >= 0 &&
+                static_cast<size_t>(device_index) < idle_copy_queues_.size()) {
+                idle_copy_queues_[device_index].push_back(std::move(cq));
+            }
+        } catch (...) {
+            // Destroy the queue if the idle list cannot grow; a later copy
+            // creates a fresh one.
+        }
+    }
+
    public:
     static XpuSyclBackend &instance() {
         // Intentionally leaked: SYCL queues/contexts must not be destroyed
@@ -201,8 +230,9 @@ class XpuSyclBackend {
     // Enumerate devices and build one in-order queue per device on the
     // platform default context. Idempotent.
     int init() {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (initialized_) return 0;
+        if (initialized_.load(std::memory_order_acquire)) return 0;
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (initialized_.load(std::memory_order_relaxed)) return 0;
         try {
             // Only keep devices that support USM device allocations; a device
             // that lacks this aspect would make probe() advertise an XPU memory
@@ -268,16 +298,22 @@ class XpuSyclBackend {
                 }
                 uuids_.push_back(uuid);
             }
-            idle_copy_queues_.assign(queues_.size(), {});
+            {
+                std::lock_guard<std::mutex> pool_lock(pool_mu_);
+                idle_copy_queues_.assign(queues_.size(), {});
+            }
             enablePeerAccessLocked();
-            initialized_ = true;
+            initialized_.store(true, std::memory_order_release);
             return 0;
         } catch (const sycl::exception &) {
             // Leave no partially-built state: a later init() retry must start
             // from an empty queue list, not resume with duplicate ordinals.
             queues_.clear();
             queue_errors_.clear();
-            idle_copy_queues_.clear();
+            {
+                std::lock_guard<std::mutex> pool_lock(pool_mu_);
+                idle_copy_queues_.clear();
+            }
             contexts_.clear();
             uuids_.clear();
             peer_.clear();
@@ -300,8 +336,8 @@ class XpuSyclBackend {
     // usual; it must simply be released with zeMemFree, which freeDevice
     // does. Everything else falls back to sycl::malloc_device.
     int allocDevice(void **pptr, size_t size, int device_index) {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || device_index < 0 ||
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || device_index < 0 ||
             device_index >= static_cast<int>(queues_.size()) || !pptr)
             return 1;
         sycl::queue &q = queues_[device_index];
@@ -344,7 +380,7 @@ class XpuSyclBackend {
     }
 
     int freeDevice(void *ptr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::shared_mutex> lock(mu_);
         if (!ptr) return 1;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         for (size_t i = 0; i < allocs_.size(); ++i) {
@@ -379,8 +415,9 @@ class XpuSyclBackend {
     // one context (one Level Zero platform, the normal case).
     int allocHost(void **pptr, size_t size) {
 #ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || !pptr || size == 0 || contexts_.size() != 1)
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || !pptr ||
+            size == 0 || contexts_.size() != 1)
             return 1;
         void *ptr = nullptr;
         if (posix_memalign(&ptr, 4096, size) != 0) return 1;
@@ -402,8 +439,10 @@ class XpuSyclBackend {
 
     int freeHost(void *ptr) {
 #ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!initialized_ || !ptr || contexts_.size() != 1) return 1;
+        std::unique_lock<std::shared_mutex> lock(mu_);
+        if (!initialized_.load(std::memory_order_relaxed) || !ptr ||
+            contexts_.size() != 1)
+            return 1;
         int rc = 0;
         try {
             sycl::ext::oneapi::experimental::release_from_device_copy(
@@ -420,12 +459,12 @@ class XpuSyclBackend {
     }
 
     bool isDevicePtr(const void *addr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return classifyLocked(addr) >= 0;
     }
 
     int deviceIndex(const void *addr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return classifyLocked(addr);
     }
 
@@ -446,31 +485,60 @@ class XpuSyclBackend {
     // host buffer, so the copy is always correct and callers never need to
     // stage device<->device traffic themselves.
     int copyD2D(void *dst, const void *src, size_t len) {
-        std::optional<sycl::queue> direct, src_q, dst_q;
+        int direct_dev = -1, src_dev = -1, dst_dev = -1;
+        std::optional<sycl::queue> direct_proto, src_proto, dst_proto;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            const int src_dev = resolveLocked(src, len);
-            const int dst_dev = resolveLocked(dst, len);
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            src_dev = resolveLocked(src, len);
+            dst_dev = resolveLocked(dst, len);
             if (src_dev < 0 || dst_dev < 0) return 1;
             if (src_dev == dst_dev || peerLocked(src_dev, dst_dev)) {
-                direct = queues_[src_dev];
+                direct_dev = src_dev;
+                direct_proto = queues_[src_dev];
             } else if (peerLocked(dst_dev, src_dev)) {
-                direct = queues_[dst_dev];
+                direct_dev = dst_dev;
+                direct_proto = queues_[dst_dev];
             } else {
-                src_q = queues_[src_dev];
-                dst_q = queues_[dst_dev];
+                src_proto = queues_[src_dev];
+                dst_proto = queues_[dst_dev];
             }
         }
-        try {
-            if (direct) {
-                direct->memcpy(dst, src, len).wait();
-                return 0;
+        if (direct_proto) {
+            auto cq = acquireCopyQueue(direct_dev, *direct_proto);
+            if (!cq) return 1;
+            const uint64_t before = cq->errors->load(std::memory_order_acquire);
+            try {
+                cq->queue.memcpy(dst, src, len).wait_and_throw();
+            } catch (...) {
+                return 1;
             }
-            bounce(*src_q, *dst_q, dst, src, len);
+            if (cq->errors->load(std::memory_order_acquire) != before) return 1;
+            releaseCopyQueue(direct_dev, std::move(*cq));
             return 0;
-        } catch (const sycl::exception &) {
+        }
+        auto src_cq = acquireCopyQueue(src_dev, *src_proto);
+        auto dst_cq = acquireCopyQueue(dst_dev, *dst_proto);
+        if (!src_cq || !dst_cq) {
+            if (src_cq) releaseCopyQueue(src_dev, std::move(*src_cq));
+            if (dst_cq) releaseCopyQueue(dst_dev, std::move(*dst_cq));
             return 1;
         }
+        const uint64_t src_before =
+            src_cq->errors->load(std::memory_order_acquire);
+        const uint64_t dst_before =
+            dst_cq->errors->load(std::memory_order_acquire);
+        try {
+            bounce(src_cq->queue, dst_cq->queue, dst, src, len);
+        } catch (...) {
+            return 1;
+        }
+        const bool src_ok =
+            src_cq->errors->load(std::memory_order_acquire) == src_before;
+        const bool dst_ok =
+            dst_cq->errors->load(std::memory_order_acquire) == dst_before;
+        if (src_ok) releaseCopyQueue(src_dev, std::move(*src_cq));
+        if (dst_ok) releaseCopyQueue(dst_dev, std::move(*dst_cq));
+        return (src_ok && dst_ok) ? 0 : 1;
     }
 
     // One copy of a submitCopies() batch.
@@ -488,22 +556,22 @@ class XpuSyclBackend {
         kCopyFailed = 2,
     };
 
-    // Completion of a submitCopies() batch: the last event of every queue it
-    // enqueued on. The queues are in-order, so each of those events completes
-    // only after every earlier copy on its queue. Destroying a fence waits for
-    // it, so the memory its copies touch may be released once it is gone.
-    // A fence is done but failed() when waiting threw or its queue reported
-    // an asynchronous error (a copy failing on the device) while the copies
-    // were in flight: they are over, yet their result is not known to be
-    // written. The runtime delivers such errors to the queue's async_handler
-    // only from wait_and_throw(), not from wait() or a status query, so
-    // completion always goes through wait().
+    // Completion of a submitCopies() batch: the last event of every dedicated
+    // CopyQueue it enqueued on. Each in-flight batch checks out its own
+    // in-order CopyQueue (and error counter) per touched device and retains it
+    // until completion, so concurrent sub-batches never share an error counter.
+    // Destroying a fence waits for its copies before returning healthy queues
+    // to idle_copy_queues_. The runtime delivers async errors to the queue's
+    // async_handler only from wait_and_throw(), so completion always goes
+    // through waitLocked().
     class CopyFence {
        public:
         ~CopyFence() { wait(); }
 
         bool done() {
             if (done_.load(std::memory_order_acquire)) return true;
+            std::lock_guard<std::mutex> lock(wait_mu_);
+            if (done_.load(std::memory_order_relaxed)) return true;
             try {
                 for (auto &pending : pending_) {
                     if (pending.event.get_info<
@@ -514,7 +582,7 @@ class XpuSyclBackend {
             } catch (const sycl::exception &) {
                 // Cannot query the status; the copies still end.
             }
-            wait();
+            waitLocked();
             return true;
         }
 
@@ -523,103 +591,174 @@ class XpuSyclBackend {
 
         void wait() noexcept {
             if (done_.load(std::memory_order_acquire)) return;
-            for (auto &pending : pending_) {
-                try {
-                    pending.event.wait_and_throw();
-                } catch (const sycl::exception &) {
-                    failed_.store(true, std::memory_order_release);
-                }
-                if (pending.errors->load(std::memory_order_acquire) !=
-                    pending.errors_before)
-                    failed_.store(true, std::memory_order_release);
-            }
-            done_.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(wait_mu_);
+            waitLocked();
         }
 
        private:
         friend class XpuSyclBackend;
+        friend class XpuSyclBackendTestPeer;
         struct Pending {
+            XpuSyclBackend *backend = nullptr;
+            int device = -1;
+            CopyQueue cq;
             sycl::event event;
-            // Error count of the event's queue, and its value when the
-            // copies were enqueued; the queue is shared, so an error of any
-            // copy on it in that window fails this fence.
-            std::shared_ptr<std::atomic<uint64_t>> errors;
-            uint64_t errors_before;
+            uint64_t errors_before = 0;
+            bool drop_queue = false;
         };
+
+        void waitLocked() noexcept {
+            if (done_.load(std::memory_order_relaxed)) return;
+            for (auto &pending : pending_) {
+                bool async_failed = false;
+                try {
+                    pending.event.wait_and_throw();
+                } catch (const sycl::exception &) {
+                    async_failed = true;
+                }
+                if (pending.cq.errors->load(std::memory_order_acquire) !=
+                    pending.errors_before) {
+                    async_failed = true;
+                }
+                if (async_failed) {
+                    failed_.store(true, std::memory_order_release);
+                } else if (!pending.drop_queue && pending.backend) {
+                    pending.backend->releaseCopyQueue(pending.device,
+                                                      std::move(pending.cq));
+                }
+            }
+            pending_.clear();
+            done_.store(true, std::memory_order_release);
+        }
+
+        std::mutex wait_mu_;
         std::vector<Pending> pending_;
         std::atomic<bool> done_{false};
         std::atomic<bool> failed_{false};
     };
 
     // Enqueue the `n` copies of `ops` without waiting for them. Both sides of
-    // every copy are classified under one lock acquisition, and each copy is
-    // enqueued on the queue copy()/copyD2D() would use: the device side's for
-    // VRAM<->host, the source device's (or, with only the reverse peer access,
-    // the destination's) for VRAM<->VRAM. Pairs of devices without peer
-    // access are bounced through host memory before this returns, as in
-    // copyD2D. results[i] receives the CopyOpResult of copy i. Returns the
-    // fence of the enqueued copies, or null when none is pending.
+    // every copy are classified under one shared lock acquisition, and this
+    // submission checks out its own pooled CopyQueue per touched device: the
+    // device side's for VRAM<->host, the source device's (or, with only the
+    // reverse peer access, the destination's) for VRAM<->VRAM. Pairs of devices
+    // without peer access are bounced through host memory before this returns,
+    // as in copyD2D. results[i] receives the CopyOpResult of copy i. Returns
+    // the fence owning the active CopyQueues, or null when none is pending.
     std::shared_ptr<CopyFence> submitCopies(const CopyOp *ops, size_t n,
                                             int *results) {
         struct Plan {
-            int queue = -1;                  // direct copy on this queue
+            int queue = -1;                  // direct copy on this device
             int src_dev = -1, dst_dev = -1;  // host bounce otherwise
         };
         std::vector<Plan> plans(n);
-        std::vector<sycl::queue> queues;
-        std::vector<std::shared_ptr<std::atomic<uint64_t>>> errors;
+        size_t num_devices = 0;
+        std::vector<bool> need_device;
+        std::vector<std::optional<sycl::queue>> protos;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!initialized_) {
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            if (!initialized_.load(std::memory_order_relaxed)) {
                 std::fill(results, results + n, kCopyFailed);
                 return nullptr;
             }
-            queues = queues_;
-            errors = queue_errors_;
+            num_devices = queues_.size();
+            need_device.assign(num_devices, false);
             for (size_t i = 0; i < n; ++i) {
                 const int src = resolveLocked(ops[i].src, ops[i].len);
                 const int dst = resolveLocked(ops[i].dst, ops[i].len);
                 auto &plan = plans[i];
                 results[i] = kCopySubmitted;
-                if (src == kPastEnd || dst == kPastEnd)
+                if (src == kPastEnd || dst == kPastEnd) {
                     results[i] = kCopyFailed;
-                else if (src < 0 && dst < 0)
+                } else if (src < 0 && dst < 0) {
                     results[i] = kCopyNotDevice;
-                else if (src < 0)
+                } else if (src < 0) {
                     plan.queue = dst;
-                else if (dst < 0 || src == dst || peerLocked(src, dst))
+                    need_device[dst] = true;
+                } else if (dst < 0 || src == dst || peerLocked(src, dst)) {
                     plan.queue = src;
-                else if (peerLocked(dst, src))
+                    need_device[src] = true;
+                } else if (peerLocked(dst, src)) {
                     plan.queue = dst;
-                else {
+                    need_device[dst] = true;
+                } else {
                     plan.src_dev = src;
                     plan.dst_dev = dst;
+                    need_device[src] = true;
+                    need_device[dst] = true;
                 }
             }
+            protos.resize(num_devices);
+            for (size_t d = 0; d < num_devices; ++d) {
+                if (need_device[d]) protos[d] = queues_[d];
+            }
         }
-        std::vector<uint64_t> errors_before(queues.size());
-        for (size_t q = 0; q < queues.size(); ++q)
-            errors_before[q] = errors[q]->load(std::memory_order_acquire);
-        std::vector<std::optional<sycl::event>> last(queues.size());
+        std::vector<std::optional<CopyQueue>> sub_queues(num_devices);
+        std::vector<uint64_t> errors_before(num_devices, 0);
+        std::vector<bool> drop_queue(num_devices, false);
+        for (size_t d = 0; d < num_devices; ++d) {
+            if (!need_device[d]) continue;
+            sub_queues[d] = acquireCopyQueue(static_cast<int>(d), *protos[d]);
+            if (sub_queues[d]) {
+                errors_before[d] =
+                    sub_queues[d]->errors->load(std::memory_order_acquire);
+            }
+        }
+        std::vector<std::optional<sycl::event>> last(num_devices);
         for (size_t i = 0; i < n; ++i) {
             if (results[i] != kCopySubmitted) continue;
             const auto &plan = plans[i];
             try {
-                if (plan.queue >= 0)
-                    last[plan.queue] = queues[plan.queue].memcpy(
+                if (plan.queue >= 0) {
+                    if (!sub_queues[plan.queue]) {
+                        results[i] = kCopyFailed;
+                        continue;
+                    }
+                    last[plan.queue] = sub_queues[plan.queue]->queue.memcpy(
                         ops[i].dst, ops[i].src, ops[i].len);
-                else
-                    bounce(queues[plan.src_dev], queues[plan.dst_dev],
-                           ops[i].dst, ops[i].src, ops[i].len);
+                } else {
+                    if (!sub_queues[plan.src_dev] ||
+                        !sub_queues[plan.dst_dev]) {
+                        results[i] = kCopyFailed;
+                        continue;
+                    }
+                    bounce(sub_queues[plan.src_dev]->queue,
+                           sub_queues[plan.dst_dev]->queue, ops[i].dst,
+                           ops[i].src, ops[i].len);
+                    if (sub_queues[plan.src_dev]->errors->load(
+                            std::memory_order_acquire) !=
+                            errors_before[plan.src_dev] ||
+                        sub_queues[plan.dst_dev]->errors->load(
+                            std::memory_order_acquire) !=
+                            errors_before[plan.dst_dev]) {
+                        drop_queue[plan.src_dev] = true;
+                        drop_queue[plan.dst_dev] = true;
+                        results[i] = kCopyFailed;
+                    }
+                }
             } catch (const sycl::exception &) {
+                if (plan.queue >= 0) {
+                    drop_queue[plan.queue] = true;
+                } else {
+                    drop_queue[plan.src_dev] = true;
+                    drop_queue[plan.dst_dev] = true;
+                }
                 results[i] = kCopyFailed;
             }
         }
         auto fence = std::make_shared<CopyFence>();
-        for (size_t q = 0; q < last.size(); ++q) {
-            if (last[q])
+        for (size_t d = 0; d < num_devices; ++d) {
+            if (!sub_queues[d]) continue;
+            if (last[d]) {
                 fence->pending_.push_back(CopyFence::Pending{
-                    std::move(*last[q]), errors[q], errors_before[q]});
+                    this, static_cast<int>(d), std::move(*sub_queues[d]),
+                    std::move(*last[d]), errors_before[d], drop_queue[d]});
+            } else if (!drop_queue[d] &&
+                       sub_queues[d]->errors->load(std::memory_order_acquire) ==
+                           errors_before[d]) {
+                releaseCopyQueue(static_cast<int>(d),
+                                 std::move(*sub_queues[d]));
+            }
         }
         if (fence->pending_.empty()) return nullptr;
         return fence;
@@ -628,7 +767,7 @@ class XpuSyclBackend {
     // True when device `from` may directly access USM device memory that
     // lives on device `to` (always true for from == to).
     bool canAccessPeer(int from, int to) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return peerLocked(from, to);
     }
 
@@ -639,7 +778,7 @@ class XpuSyclBackend {
     // Local ordinal of the device with hardware UUID `uuid`, or -1 when this
     // process does not see it.
     int deviceByUuid(const DeviceUuid &uuid) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         for (size_t i = 0; i < uuids_.size(); ++i) {
             if (uuids_[i] && *uuids_[i] == uuid) return static_cast<int>(i);
         }
@@ -689,7 +828,7 @@ class XpuSyclBackend {
         std::optional<sycl::context> ctx;
         bool explicitly_exported = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::shared_lock<std::shared_mutex> lock(mu_);
             int device_index = classifyLocked(addr);
             if (device_index < 0) return 1;
             ctx = queues_[device_index].get_context();
@@ -769,7 +908,7 @@ class XpuSyclBackend {
         if (!base || !size || !handle || !owner) return 1;
         std::optional<sycl::context> ctx;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::shared_lock<std::shared_mutex> lock(mu_);
             int device_index = classifyLocked(addr);
             if (device_index < 0 ||
                 device_index >= static_cast<int>(uuids_.size()) ||
@@ -845,8 +984,9 @@ class XpuSyclBackend {
         ze_context_handle_t ze_ctx = nullptr;
         ze_device_handle_t ze_dev = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!initialized_ || device_index < 0 ||
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            if (!initialized_.load(std::memory_order_relaxed) ||
+                device_index < 0 ||
                 device_index >= static_cast<int>(queues_.size()))
                 return 1;
             sycl::queue &q = queues_[device_index];
@@ -894,7 +1034,7 @@ class XpuSyclBackend {
             return 1;
         }
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::unique_lock<std::shared_mutex> lock(mu_);
             imports_.push_back(
                 Import{reinterpret_cast<uintptr_t>(p), size, device_index});
         }
@@ -904,7 +1044,7 @@ class XpuSyclBackend {
 
     // Unmap a range returned by importIpc.
     int closeImport(void *ptr) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::shared_mutex> lock(mu_);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         for (size_t i = 0; i < imports_.size(); ++i) {
             if (imports_[i].base != addr) continue;
@@ -926,7 +1066,7 @@ class XpuSyclBackend {
     }
 
     int deviceCount() {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_lock<std::shared_mutex> lock(mu_);
         return static_cast<int>(queues_.size());
     }
 
@@ -1056,9 +1196,9 @@ class XpuSyclBackend {
             src_q
                 .memcpy(buffer.data(), static_cast<const uint8_t *>(src) + off,
                         n)
-                .wait();
+                .wait_and_throw();
             dst_q.memcpy(static_cast<uint8_t *>(dst) + off, buffer.data(), n)
-                .wait();
+                .wait_and_throw();
         }
     }
 
@@ -1141,71 +1281,72 @@ class XpuSyclBackend {
             sycl::property::queue::in_order());
     }
 
-    int copy(void *dst, const void *src, size_t len, bool to_host) {
-        // Each copy takes a queue of its own from the device's idle list (or
-        // creates one) and runs the blocking memcpy().wait() outside the lock.
-        // Concurrent copies to or from one device then do not queue behind
-        // each other on the device's single in-order queue. The list grows to
-        // the peak number of concurrent copies per device.
-        std::optional<sycl::queue> q;
-        std::optional<sycl::queue> proto;
-        std::shared_ptr<std::atomic<uint64_t>> proto_errors;
-        int device_index;
+    std::optional<CopyQueue> acquireCopyQueue(int device_index,
+                                              const sycl::queue &proto) {
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            device_index = resolveLocked(to_host ? src : dst, len);
-            if (device_index < 0) return 1;  // not device memory / past end
-            auto &idle = idle_copy_queues_[device_index];
-            if (!idle.empty()) {
-                q = std::move(idle.back());
-                idle.pop_back();
-            } else {
-                proto = queues_[device_index];
-                proto_errors = queue_errors_[device_index];
-            }
-        }
-        if (!q) {
-            try {
-                q = makeQueue(proto->get_context(), proto->get_device(),
-                              proto_errors);
-            } catch (...) {
-                // No new queue: run this copy on the device's shared queue,
-                // as all copies did before they had queues of their own.
+            std::lock_guard<std::mutex> pool_lock(pool_mu_);
+            if (device_index >= 0 &&
+                static_cast<size_t>(device_index) < idle_copy_queues_.size()) {
+                auto &idle = idle_copy_queues_[device_index];
+                if (!idle.empty()) {
+                    CopyQueue cq = std::move(idle.back());
+                    idle.pop_back();
+                    return cq;
+                }
             }
         }
         try {
-            (q ? *q : *proto).memcpy(dst, src, len).wait();
+            auto errors = std::make_shared<std::atomic<uint64_t>>(0);
+            sycl::queue q =
+                makeQueue(proto.get_context(), proto.get_device(), errors);
+            return CopyQueue{std::move(q), std::move(errors)};
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    int copy(void *dst, const void *src, size_t len, bool to_host) {
+        // Each copy checks out a CopyQueue of its own from the device's idle
+        // list (or creates one) and runs memcpy().wait_and_throw() outside
+        // mu_. Concurrent copies to or from one device neither queue behind
+        // each other on a shared in-order queue nor share an error counter.
+        std::optional<sycl::queue> proto;
+        int device_index = -1;
+        {
+            std::shared_lock<std::shared_mutex> lock(mu_);
+            device_index = resolveLocked(to_host ? src : dst, len);
+            if (device_index < 0) return 1;  // not device memory / past end
+            proto = queues_[device_index];
+        }
+        auto cq = acquireCopyQueue(device_index, *proto);
+        if (!cq) return 1;
+        const uint64_t errors_before =
+            cq->errors->load(std::memory_order_acquire);
+        try {
+            cq->queue.memcpy(dst, src, len).wait_and_throw();
         } catch (...) {
             // Callers expect a status, not an exception. A queue that saw an
             // error does not go back to the idle list.
             return 1;
         }
-        // The shared queue is still used by copyD2D() and the other
-        // operations, so it never goes into the idle list.
-        if (!q) return 0;
-        try {
-            std::lock_guard<std::mutex> lock(mu_);
-            idle_copy_queues_[device_index].push_back(std::move(*q));
-        } catch (...) {
-            // The copy succeeded; this queue is destroyed instead of being
-            // reused, and a later copy creates another.
-        }
+        if (cq->errors->load(std::memory_order_acquire) != errors_before)
+            return 1;
+        releaseCopyQueue(device_index, std::move(*cq));
         return 0;
     }
 
     // Host bounce granularity for device pairs without peer access.
     static constexpr size_t kBounceChunk = size_t{8} << 20;
 
-    std::mutex mu_;
-    bool initialized_ = false;
+    std::shared_mutex mu_;
+    std::atomic<bool> initialized_{false};
     std::vector<sycl::context> contexts_;
+    // Prototype queues used for device/context queries and USM alloc/free.
+    // Data copies check out isolated CopyQueues from idle_copy_queues_.
     std::vector<sycl::queue> queues_;
-    // Per queues_ entry: asynchronous errors reported by that queue and the
-    // per-copy queues of its device (see makeQueue).
     std::vector<std::shared_ptr<std::atomic<uint64_t>>> queue_errors_;
-    // Per queues_ entry: in-order queues on the same context and device that
-    // no copy() is using.
-    std::vector<std::vector<sycl::queue>> idle_copy_queues_;
+    std::mutex pool_mu_;
+    std::vector<std::vector<CopyQueue>> idle_copy_queues_;
     // Hardware UUID per queues_ entry, when the device reports one.
     std::vector<std::optional<DeviceUuid>> uuids_;
     // Row-major queues_.size() x queues_.size(): peer_[i*n+j] is true when

@@ -8,6 +8,10 @@ else ()
     # Ascend Direct transport. USE_ASCEND selects the same transport (see
     # mooncake-common/common.cmake); the HCCL transport is no longer built.
     file(GLOB ASCEND_SOURCES "ascend_direct_transport/*.cpp" "*.cpp")
+    # host_memory_pin.cpp lives in ascend_allocator.so so both Classic and TENT
+    # share one process-global loader and test hook without duplicate symbols.
+    list(REMOVE_ITEM ASCEND_SOURCES
+         "${CMAKE_CURRENT_SOURCE_DIR}/ascend_direct_transport/host_memory_pin.cpp")
 endif ()
 
 if (USE_ASCEND_DIRECT OR USE_UBSHMEM)
@@ -39,6 +43,9 @@ if (USE_ASCEND_DIRECT OR USE_UBSHMEM)
         target_link_libraries(ascend_transport PRIVATE ascendcl llm_datadist metadef)
     else()
         target_link_libraries(ascend_transport PRIVATE ascendcl llm_datadist graph_base graph)
+    endif()
+    if(USE_ASCEND_DIRECT)
+        target_link_libraries(ascend_transport PRIVATE cann_hixl)
     endif()
     # utils.cpp parses ASCEND_GLOBAL_RESOURCE_CONFIG, and the host allocator
     # calls into it, so the shared transport carries the jsoncpp include dirs

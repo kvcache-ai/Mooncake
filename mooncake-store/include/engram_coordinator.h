@@ -5,10 +5,12 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include <ylt/reflection/user_reflect_macro.hpp>
+#include <ylt/util/magic_names.hpp>
 
 namespace mooncake {
 
@@ -106,6 +108,10 @@ class EngramCoordinator {
     }
 
    public:
+    EngramControlResponse EngramControl(const EngramControlRequest& request) {
+        return Handle(request);
+    }
+
     EngramControlResponse Handle(const EngramControlRequest& request,
                                  Clock::time_point now = Clock::now()) {
         std::lock_guard lock(mutex_);
@@ -265,3 +271,16 @@ class EngramCoordinator {
 };
 
 }  // namespace mooncake
+
+namespace refvalue {
+
+// Preserve the legacy coro_rpc wire route key so mixed-version clients and
+// servers continue to interoperate after moving EngramCoordinator out of
+// WrappedMasterService.
+template <>
+struct qualified_name_of<&::mooncake::EngramCoordinator::EngramControl> {
+    static constexpr std::string_view value =
+        "mooncake::WrappedMasterService::EngramControl";
+};
+
+}  // namespace refvalue

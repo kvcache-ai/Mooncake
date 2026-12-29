@@ -1,5 +1,7 @@
+use super::*;
+
 impl ExtentStoreFixedBufferRegistry {
-    fn new(
+    pub(super) fn new(
         ring: &mut IoUring,
         counters: std::sync::Arc<ExtentStoreIoCounters>,
     ) -> io::Result<Self> {
@@ -13,7 +15,8 @@ impl ExtentStoreFixedBufferRegistry {
             }
             Err(sparse_error) => {
                 counters.record_fixed_buffer_sparse_table_init(false, Some(&sparse_error));
-                let buffers = vec![empty_iovec(); EXTENT_STORE_IO_WORKER_FIXED_BUFFER_SLOTS as usize];
+                let buffers =
+                    vec![empty_iovec(); EXTENT_STORE_IO_WORKER_FIXED_BUFFER_SLOTS as usize];
                 match register_buffers2(ring.as_raw_fd(), &buffers) {
                     Ok(()) => {
                         counters.record_fixed_buffer_array_table_init(true, None);
@@ -44,7 +47,12 @@ impl ExtentStoreFixedBufferRegistry {
         })
     }
 
-    fn register(&mut self, ring: &mut IoUring, buffer: *mut u8, len: usize) -> Option<u16> {
+    pub(super) fn register(
+        &mut self,
+        ring: &mut IoUring,
+        buffer: *mut u8,
+        len: usize,
+    ) -> Option<u16> {
         if self.disabled || len == 0 {
             self.counters.record_fixed_buffer_register(false);
             return None;
@@ -81,7 +89,7 @@ impl ExtentStoreFixedBufferRegistry {
         Some(slot)
     }
 
-    fn release(
+    pub(super) fn release(
         &mut self,
         ring: &mut IoUring,
         slot: u16,
@@ -91,11 +99,8 @@ impl ExtentStoreFixedBufferRegistry {
             register_buffers_update(ring.as_raw_fd(), slot as u32, &[empty_iovec()])
         } else {
             unsafe {
-                ring.submitter().register_buffers_update(
-                    slot as u32,
-                    &[empty_iovec()],
-                    None,
-                )
+                ring.submitter()
+                    .register_buffers_update(slot as u32, &[empty_iovec()], None)
             }
         };
         if let Err(error) = update {
@@ -114,7 +119,7 @@ impl ExtentStoreFixedBufferRegistry {
         true
     }
 
-    fn unregister(mut self, ring: &IoUring) {
+    pub(super) fn unregister(mut self, ring: &IoUring) {
         if ring.submitter().unregister_buffers().is_err() {
             for buffer in self.retired_buffers.drain(..) {
                 std::mem::forget(buffer);
@@ -124,7 +129,7 @@ impl ExtentStoreFixedBufferRegistry {
 }
 
 impl ExtentStoreFixedFileRegistry {
-    fn new(
+    pub(super) fn new(
         ring: &mut IoUring,
         counters: std::sync::Arc<ExtentStoreIoCounters>,
     ) -> io::Result<Self> {
@@ -138,7 +143,10 @@ impl ExtentStoreFixedFileRegistry {
             }
             Err(sparse_error) => {
                 counters.record_fixed_file_sparse_table_init(false, Some(&sparse_error));
-                let files = vec![EXTENT_STORE_FIXED_FILE_SKIP; EXTENT_STORE_IO_WORKER_FIXED_FILE_SLOTS as usize];
+                let files = vec![
+                    EXTENT_STORE_FIXED_FILE_SKIP;
+                    EXTENT_STORE_IO_WORKER_FIXED_FILE_SLOTS as usize
+                ];
                 match register_files2(ring.as_raw_fd(), &files) {
                     Ok(()) => {
                         counters.record_fixed_file_array_table_init(true, None);
@@ -171,7 +179,7 @@ impl ExtentStoreFixedFileRegistry {
         let _ = ring.submitter().unregister_files();
     }
 
-    fn fixed(
+    pub(super) fn fixed(
         &mut self,
         ring: &mut IoUring,
         key: ExtentStoreFixedFileKey,
@@ -211,7 +219,11 @@ impl ExtentStoreFixedFileRegistry {
         }
     }
 
-    fn unregister_key(&mut self, ring: &mut IoUring, key: ExtentStoreFixedFileKey) -> Result<usize> {
+    pub(super) fn unregister_key(
+        &mut self,
+        ring: &mut IoUring,
+        key: ExtentStoreFixedFileKey,
+    ) -> Result<usize> {
         if self.disabled {
             return Ok(0);
         }
@@ -520,72 +532,74 @@ impl ExtentStoreIoOp {
     }
 }
 
-struct ExtentStoreScratchArena {
-    queue: std::sync::Arc<ExtentStoreIoWorkerQueue>,
-    state: Mutex<ExtentStoreScratchArenaState>,
-    counters: std::sync::Arc<ExtentStoreIoCounters>,
-    is_read: bool,
-    max_bytes: usize,
+pub(super) struct ExtentStoreScratchArena {
+    pub(super) queue: std::sync::Arc<ExtentStoreIoWorkerQueue>,
+    pub(super) state: Mutex<ExtentStoreScratchArenaState>,
+    pub(super) counters: std::sync::Arc<ExtentStoreIoCounters>,
+    pub(super) is_read: bool,
+    pub(super) max_bytes: usize,
 }
 
-struct ExtentStoreScratchArenaState {
-    buffers: Vec<ExtentStoreScratchPooledBuffer>,
-    retired_buffers: Vec<AlignedExtentStoreBuffer>,
-    allocated_bytes: usize,
-    leased_bytes: usize,
+pub(super) struct ExtentStoreScratchArenaState {
+    pub(super) buffers: Vec<ExtentStoreScratchPooledBuffer>,
+    pub(super) retired_buffers: Vec<AlignedExtentStoreBuffer>,
+    pub(super) allocated_bytes: usize,
+    pub(super) leased_bytes: usize,
 }
 
-struct ExtentStoreScratchPooledBuffer {
+pub(super) struct ExtentStoreScratchPooledBuffer {
     buffer: AlignedExtentStoreBuffer,
     fixed_slot: Option<u16>,
 }
 
-struct ExtentStoreScratchLease {
-    buffer: Option<AlignedExtentStoreBuffer>,
-    fixed_slot: Option<u16>,
-    arena: std::sync::Arc<ExtentStoreScratchArena>,
+pub(super) struct ExtentStoreScratchLease {
+    pub(super) buffer: Option<AlignedExtentStoreBuffer>,
+    pub(super) fixed_slot: Option<u16>,
+    pub(super) arena: std::sync::Arc<ExtentStoreScratchArena>,
 }
 
-pub(super) struct ExtentStoreBufferPool {
-    state: Mutex<ExtentStoreBufferPoolState>,
-    max_bytes: usize,
-    counters: std::sync::Arc<ExtentStoreIoCounters>,
+pub(in crate::client) struct ExtentStoreBufferPool {
+    pub(super) state: Mutex<ExtentStoreBufferPoolState>,
+    pub(super) max_bytes: usize,
+    pub(super) counters: std::sync::Arc<ExtentStoreIoCounters>,
 }
 
-struct ExtentStoreBufferPoolState {
-    buffers: Vec<AlignedExtentStoreBuffer>,
-    allocated_bytes: usize,
+pub(super) struct ExtentStoreBufferPoolState {
+    pub(super) buffers: Vec<AlignedExtentStoreBuffer>,
+    pub(super) allocated_bytes: usize,
 }
 
-pub(super) struct ExtentStoreBufferLease {
-    buffer: Option<AlignedExtentStoreBuffer>,
-    len: usize,
-    pool: std::sync::Arc<ExtentStoreBufferPool>,
+pub(in crate::client) struct ExtentStoreBufferLease {
+    pub(super) buffer: Option<AlignedExtentStoreBuffer>,
+    pub(super) len: usize,
+    pub(super) pool: std::sync::Arc<ExtentStoreBufferPool>,
 }
 
-struct ExtentStoreIoPriority {
-    state: Mutex<ExtentStoreIoPriorityState>,
-    changed: Condvar,
+pub(super) struct ExtentStoreIoPriority {
+    pub(super) state: Mutex<ExtentStoreIoPriorityState>,
+    pub(super) changed: Condvar,
 }
 
 #[derive(Default)]
-struct ExtentStoreIoPriorityState {
-    active_reads: usize,
-    waiting_reads: usize,
-    waiting_writes: usize,
-    active_write: bool,
+pub(super) struct ExtentStoreIoPriorityState {
+    pub(super) active_reads: usize,
+    pub(super) waiting_reads: usize,
+    pub(super) waiting_writes: usize,
+    pub(super) active_write: bool,
 }
 
-enum ExtentStoreIoPriorityPermit<'a> {
+pub(super) enum ExtentStoreIoPriorityPermit<'a> {
     Read(&'a ExtentStoreIoPriority),
     Write(&'a ExtentStoreIoPriority),
 }
 
 impl ExtentStoreParallelBufferedReadPool {
-    fn from_env() -> Self {
+    pub(super) fn from_env() -> Self {
         let threads = parallel_buffered_read_threads();
         if threads <= 1 {
-            return Self { workers: Vec::new() };
+            return Self {
+                workers: Vec::new(),
+            };
         }
         let workers = (0..threads)
             .map(ExtentStoreParallelBufferedReadWorker::new)
@@ -597,7 +611,7 @@ impl ExtentStoreParallelBufferedReadPool {
         !self.workers.is_empty()
     }
 
-    fn read_batch(
+    pub(super) fn read_batch(
         &self,
         reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
         completed: &[bool],
@@ -755,9 +769,8 @@ fn run_extent_store_parallel_buffered_read_worker(
     }
 }
 
-
 impl ExtentStoreIoWorker {
-    fn new(
+    pub(super) fn new(
         mut ring: IoUring,
         counters: std::sync::Arc<ExtentStoreIoCounters>,
         name: &str,
@@ -794,7 +807,7 @@ impl ExtentStoreIoWorker {
         }
     }
 
-    fn scratch_arena(&self) -> std::sync::Arc<ExtentStoreScratchArena> {
+    pub(super) fn scratch_arena(&self) -> std::sync::Arc<ExtentStoreScratchArena> {
         self.scratch_arena.clone()
     }
 
@@ -813,33 +826,28 @@ impl ExtentStoreIoWorker {
             })
     }
 
-    fn unregister_segment_files(&self, segment_id: u64) -> Result<()> {
-        let results = self.submit_batch(
-            vec![
-                ExtentStoreIoSubmission {
-                    op: ExtentStoreIoOp::UnregisterFile {
-                        key: ExtentStoreFixedFileKey::for_buffered(segment_id),
-                    },
-                    len: 0,
+    pub(super) fn unregister_segment_files(&self, segment_id: u64) -> Result<()> {
+        let results = self.submit_batch(vec![
+            ExtentStoreIoSubmission {
+                op: ExtentStoreIoOp::UnregisterFile {
+                    key: ExtentStoreFixedFileKey::for_buffered(segment_id),
                 },
-                ExtentStoreIoSubmission {
-                    op: ExtentStoreIoOp::UnregisterFile {
-                        key: ExtentStoreFixedFileKey::for_direct(segment_id),
-                    },
-                    len: 0,
+                len: 0,
+            },
+            ExtentStoreIoSubmission {
+                op: ExtentStoreIoOp::UnregisterFile {
+                    key: ExtentStoreFixedFileKey::for_direct(segment_id),
                 },
-            ],
-        );
+                len: 0,
+            },
+        ]);
         for result in results {
             result?;
         }
         Ok(())
     }
 
-    fn submit_batch(
-        &self,
-        entries: Vec<ExtentStoreIoSubmission>,
-    ) -> Vec<Result<usize>> {
+    fn submit_batch(&self, entries: Vec<ExtentStoreIoSubmission>) -> Vec<Result<usize>> {
         if entries.is_empty() {
             return Vec::new();
         }
@@ -896,13 +904,16 @@ impl ExtentStoreIoWorker {
 }
 
 impl ExtentStoreLocalReadLanes {
-    fn from_env(counters: &ExtentStoreIoCounters) -> Self {
+    pub(super) fn from_env(counters: &ExtentStoreIoCounters) -> Self {
         Self {
             gds: ExtentStoreGdsLane::from_env(counters),
         }
     }
 
-    fn choose_read_lane(&self, read: &ReservedExtentStoreRead<'_>) -> ExtentStoreLocalReadLane {
+    pub(super) fn choose_read_lane(
+        &self,
+        read: &ReservedExtentStoreRead<'_>,
+    ) -> ExtentStoreLocalReadLane {
         match self.gds.eligible(read) {
             Ok(()) => ExtentStoreLocalReadLane::GdsCuFile,
             Err(_) => iouring_read_lane(read),
@@ -911,7 +922,7 @@ impl ExtentStoreLocalReadLanes {
 }
 
 impl ExtentStoreGdsLane {
-    fn enabled(&self) -> bool {
+    pub(super) fn enabled(&self) -> bool {
         self.config.enabled && Self::backend_available() && self.driver.is_some()
     }
 
@@ -947,7 +958,10 @@ impl ExtentStoreGdsLane {
         cfg!(feature = "gds")
     }
 
-    fn eligible(&self, read: &ReservedExtentStoreRead<'_>) -> std::result::Result<(), ExtentStoreGdsRejectReason> {
+    pub(super) fn eligible(
+        &self,
+        read: &ReservedExtentStoreRead<'_>,
+    ) -> std::result::Result<(), ExtentStoreGdsRejectReason> {
         let len = read.locator.value_len as usize;
         if !self.config.enabled || !Self::backend_available() || self.driver.is_none() {
             return Err(ExtentStoreGdsRejectReason::Disabled);
@@ -969,7 +983,7 @@ impl ExtentStoreGdsLane {
         Ok(())
     }
 
-    fn try_read(&self, read: ExtentStoreGdsRead<'_>) -> Result<()> {
+    pub(super) fn try_read(&self, read: ExtentStoreGdsRead<'_>) -> Result<()> {
         self.backend.read(read)
     }
 }
@@ -1001,9 +1015,6 @@ impl ExtentStoreCuFileDriver {
         Ok(Self)
     }
 }
-
-#[cfg(not(feature = "gds"))]
-struct ExtentStoreCuFileDriver;
 
 #[cfg(not(feature = "gds"))]
 impl ExtentStoreCuFileDriver {
@@ -1078,8 +1089,9 @@ impl ExtentStoreGdsBackend {
                 *mut ExtentStoreCuFileHandle,
                 *mut ExtentStoreCuFileDescr,
             ) -> ExtentStoreCuFileError = library.symbol("cuFileHandleRegister")?;
-            let handle_deregister: unsafe extern "C" fn(ExtentStoreCuFileHandle) -> ExtentStoreCuFileError =
-                library.symbol("cuFileHandleDeregister")?;
+            let handle_deregister: unsafe extern "C" fn(
+                ExtentStoreCuFileHandle,
+            ) -> ExtentStoreCuFileError = library.symbol("cuFileHandleDeregister")?;
             let read_fn: unsafe extern "C" fn(
                 ExtentStoreCuFileHandle,
                 *mut c_void,
@@ -1143,19 +1155,10 @@ impl ExtentStoreGdsBackend {
     }
 }
 
-fn iouring_read_lane(read: &ReservedExtentStoreRead<'_>) -> ExtentStoreLocalReadLane {
-    if read
-        .direct_file
-        .as_ref()
-        .is_some_and(|_| {
-            direct_read_len(
-                &read.locator,
-                read.dst,
-                read.allow_padded_direct_read,
-            )
-            .is_some()
-        })
-    {
+pub(super) fn iouring_read_lane(read: &ReservedExtentStoreRead<'_>) -> ExtentStoreLocalReadLane {
+    if read.direct_file.as_ref().is_some_and(|_| {
+        direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read).is_some()
+    }) {
         ExtentStoreLocalReadLane::IoUringDirect
     } else if read.allow_intermediate_buffer
         && read.direct_file.is_some()
@@ -1167,7 +1170,7 @@ fn iouring_read_lane(read: &ReservedExtentStoreRead<'_>) -> ExtentStoreLocalRead
     }
 }
 
-fn direct_scratch_read_len(locator: &ExtentStoreLocator) -> Option<usize> {
+pub(super) fn direct_scratch_read_len(locator: &ExtentStoreLocator) -> Option<usize> {
     let value_start = locator.offset.checked_add(locator.value_offset)?;
     if !is_aligned_u64(value_start) || locator.value_len > direct_scratch_max_read_len() {
         return None;
@@ -1180,12 +1183,12 @@ fn direct_scratch_read_len(locator: &ExtentStoreLocator) -> Option<usize> {
     usize::try_from(aligned_len).ok()
 }
 
-fn direct_reads_enabled() -> bool {
+pub(super) fn direct_reads_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| env_bool_default(EXTENT_STORE_DIRECT_READS_ENV, true))
 }
 
-fn iouring_reads_enabled() -> bool {
+pub(super) fn iouring_reads_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| env_bool_default(EXTENT_STORE_IOURING_READS_ENV, true))
 }
@@ -1254,28 +1257,29 @@ fn trace_if_slow(
 
 fn parallel_buffered_read_threads() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| env_u64(EXTENT_STORE_PARALLEL_BUFFERED_READS_ENV, 4).clamp(1, 32) as usize)
+    *CACHED
+        .get_or_init(|| env_u64(EXTENT_STORE_PARALLEL_BUFFERED_READS_ENV, 4).clamp(1, 32) as usize)
 }
 
-fn pinned_prefetch_mode() -> ExtentStorePinnedPrefetchMode {
+pub(super) fn pinned_prefetch_mode() -> ExtentStorePinnedPrefetchMode {
     static CACHED: std::sync::OnceLock<ExtentStorePinnedPrefetchMode> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        match std::env::var(EXTENT_STORE_PINNED_PREFETCH_ENV).as_deref() {
+    *CACHED.get_or_init(
+        || match std::env::var(EXTENT_STORE_PINNED_PREFETCH_ENV).as_deref() {
             Ok("fadvise") | Ok("willneed") => ExtentStorePinnedPrefetchMode::Fadvise,
             Ok("readahead") => ExtentStorePinnedPrefetchMode::Readahead,
             Ok("madvise") => ExtentStorePinnedPrefetchMode::Madvise,
             Ok("touch") => ExtentStorePinnedPrefetchMode::Touch,
             _ => ExtentStorePinnedPrefetchMode::Disabled,
-        }
-    })
+        },
+    )
 }
 
-fn pinned_cold_ordinary_fallback_enabled() -> bool {
+pub(super) fn pinned_cold_ordinary_fallback_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| env_bool_default(EXTENT_STORE_PINNED_COLD_ORDINARY_FALLBACK_ENV, true))
 }
 
-fn segment_preallocate_enabled() -> bool {
+pub(super) fn segment_preallocate_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| env_bool_default(EXTENT_STORE_SEGMENT_PREALLOCATE_ENV, false))
 }
@@ -1284,7 +1288,7 @@ fn env_bool(key: &str) -> bool {
     env_bool_default(key, false)
 }
 
-fn env_bool_default(key: &str, default: bool) -> bool {
+pub(super) fn env_bool_default(key: &str, default: bool) -> bool {
     std::env::var(key)
         .map(|value| match value.as_str() {
             "1" | "true" | "TRUE" | "yes" | "YES" => true,
@@ -1302,7 +1306,7 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
+pub(super) fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1580,10 +1584,7 @@ fn submit_extent_store_io_worker_batch(
     let mut submitted_indices = Vec::new();
     let mut submitted = vec![false; requests.len()];
     for (index, request) in requests.iter_mut().enumerate() {
-        let op = std::mem::replace(
-            &mut request.op,
-            ExtentStoreIoOp::Nop,
-        );
+        let op = std::mem::replace(&mut request.op, ExtentStoreIoOp::Nop);
         if let ExtentStoreIoOp::UnregisterFile { key } = op {
             results[index] = fixed_files
                 .as_deref_mut()
@@ -1684,7 +1685,12 @@ fn submit_extent_store_io_worker_write_pipeline(
         fixed_files,
         fixed_buffers,
         requests,
-        |op| matches!(op, ExtentStoreIoOp::Write { .. } | ExtentStoreIoOp::Writev { .. }),
+        |op| {
+            matches!(
+                op,
+                ExtentStoreIoOp::Write { .. } | ExtentStoreIoOp::Writev { .. }
+            )
+        },
         ExtentStoreIoWorkerPipelineContext {
             counters: &queue.counters,
             #[cfg(test)]
@@ -1807,10 +1813,7 @@ fn submit_extent_store_io_worker_pipeline(
                     <= context.config.max_inflight_bytes)
         {
             let request_len = requests[next_index].len;
-            let op = std::mem::replace(
-                &mut requests[next_index].op,
-                ExtentStoreIoOp::Nop,
-            );
+            let op = std::mem::replace(&mut requests[next_index].op, ExtentStoreIoOp::Nop);
             let Some(entry) = op.build_entry(
                 ring,
                 fixed_files.as_deref_mut(),
@@ -1911,14 +1914,31 @@ fn submit_extent_store_io_worker_pipeline(
             if next_index >= requests.len() {
                 break;
             }
-            if context.preempt_queue.is_some_and(|q| extent_store_io_worker_should_preempt(q, context.read_turn)) {
+            if context
+                .preempt_queue
+                .is_some_and(|q| extent_store_io_worker_should_preempt(q, context.read_turn))
+            {
                 // Record io_uring pipeline metrics (preempted)
-                use crate::observability::registry::{record_io_uring_phase_duration, record_io_uring_ops};
+                use crate::observability::registry::{
+                    record_io_uring_ops, record_io_uring_phase_duration,
+                };
                 record_io_uring_phase_duration("pipeline", pipeline_start.elapsed());
-                record_io_uring_phase_duration("build_sqe", Duration::from_micros(acc_build_sqe_us));
-                record_io_uring_phase_duration("ring_submit", Duration::from_micros(acc_ring_submit_us));
-                record_io_uring_phase_duration("ring_wait", Duration::from_micros(acc_ring_wait_us));
-                record_io_uring_phase_duration("drain_cqe", Duration::from_micros(acc_drain_cqe_us));
+                record_io_uring_phase_duration(
+                    "build_sqe",
+                    Duration::from_micros(acc_build_sqe_us),
+                );
+                record_io_uring_phase_duration(
+                    "ring_submit",
+                    Duration::from_micros(acc_ring_submit_us),
+                );
+                record_io_uring_phase_duration(
+                    "ring_wait",
+                    Duration::from_micros(acc_ring_wait_us),
+                );
+                record_io_uring_phase_duration(
+                    "drain_cqe",
+                    Duration::from_micros(acc_drain_cqe_us),
+                );
                 record_io_uring_ops("preempted", completed_count as u64);
                 return ExtentStoreIoWorkerPipelineOutcome::Preempted {
                     results,
@@ -1966,7 +1986,7 @@ fn submit_extent_store_io_worker_pipeline(
     }
 
     // Record io_uring pipeline metrics (complete)
-    use crate::observability::registry::{record_io_uring_phase_duration, record_io_uring_ops};
+    use crate::observability::registry::{record_io_uring_ops, record_io_uring_phase_duration};
     record_io_uring_phase_duration("pipeline", pipeline_start.elapsed());
     record_io_uring_phase_duration("build_sqe", Duration::from_micros(acc_build_sqe_us));
     record_io_uring_phase_duration("ring_submit", Duration::from_micros(acc_ring_submit_us));
@@ -2010,14 +2030,14 @@ fn complete_extent_store_io_worker_request(
     true
 }
 
-fn io_uring_unavailable(error: &io::Error) -> bool {
+pub(super) fn io_uring_unavailable(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EACCES)
     )
 }
 
-fn submit_write_batch_io_worker(
+pub(super) fn submit_write_batch_io_worker(
     worker: &ExtentStoreIoWorker,
     writes: &mut [(usize, ReservedExtentStoreWrite<'_>)],
 ) -> Vec<Result<()>> {
@@ -2036,8 +2056,7 @@ fn submit_write_batch_io_worker(
                 continue;
             }
             let write = &writes[index].1;
-            let Some((chunk_delta, chunk_len, chunk_skip)) =
-                write.record.chunk_at(written[index])
+            let Some((chunk_delta, chunk_len, chunk_skip)) = write.record.chunk_at(written[index])
             else {
                 continue;
             };
@@ -2103,7 +2122,9 @@ fn submit_write_batch_io_worker(
                     } else {
                         let record = match inflight_buffers[index].as_mut() {
                             Some(ExtentStoreWriteBuffers::Direct(record)) => record,
-                            _ => unreachable!("direct scratch record should be materialized before submission"),
+                            _ => unreachable!(
+                                "direct scratch record should be materialized before submission"
+                            ),
                         };
                         let file = write
                             .direct_file
@@ -2191,9 +2212,12 @@ fn submit_write_batch_io_worker(
         let entry_bytes = entries.iter().map(|entry| entry.len).sum::<usize>();
         let completions = worker.submit_batch(entries);
         let submit_elapsed = submit_started.elapsed();
-        trace_if_slow("write", "submit_write_batch_io_worker", submit_elapsed, || {
-            format!("entries={entry_count},bytes={entry_bytes},remaining={remaining}")
-        });
+        trace_if_slow(
+            "write",
+            "submit_write_batch_io_worker",
+            submit_elapsed,
+            || format!("entries={entry_count},bytes={entry_bytes},remaining={remaining}"),
+        );
         for (index, completion) in batch_indices.into_iter().zip(completions) {
             inflight_buffers[index] = None;
             if results[index].is_err() {
@@ -2207,7 +2231,7 @@ fn submit_write_batch_io_worker(
                     continue;
                 }
             };
-                            if result == 0 {
+            if result == 0 {
                 results[index] = Err(StoreError::Transport(
                     "extent store write completed with zero bytes".to_string(),
                 ));
@@ -2248,7 +2272,7 @@ fn submit_write_batch_io_worker(
     results
 }
 
-fn submit_read_batch_io_worker(
+pub(super) fn submit_read_batch_io_worker(
     worker: &ExtentStoreReadWorker,
     reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
     completed: &[bool],
@@ -2293,7 +2317,9 @@ fn submit_read_batch_io_worker(
             if completed.get(index).copied().unwrap_or(false)
                 || results[index].is_err()
                 || read_offsets[index] >= reads[index].1.locator.value_len as usize
-                || batch_entries.iter().any(|entry| read_batch_entry_contains(entry, index))
+                || batch_entries
+                    .iter()
+                    .any(|entry| read_batch_entry_contains(entry, index))
             {
                 continue;
             }
@@ -2305,22 +2331,14 @@ fn submit_read_batch_io_worker(
                 .saturating_add(read_offsets[index] as u64);
             let value_len = read.locator.value_len as usize;
             let payload_offset = read_offsets[index];
-            let direct_len = read
-                .direct_file
-                .as_ref()
-                .and_then(|_| {
-                    direct_read_len(
-                        &read.locator,
-                        read.dst,
-                        read.allow_padded_direct_read,
-                    )
-                });
+            let direct_len = read.direct_file.as_ref().and_then(|_| {
+                direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read)
+            });
             let use_direct = direct_len.is_some();
-            let mut direct_scratch_len = (read.allow_intermediate_buffer
-                && !use_direct
-                && read.direct_file.is_some())
-                .then(|| direct_scratch_read_len(&read.locator))
-                .flatten();
+            let mut direct_scratch_len =
+                (read.allow_intermediate_buffer && !use_direct && read.direct_file.is_some())
+                    .then(|| direct_scratch_read_len(&read.locator))
+                    .flatten();
             if let Some(aligned_len) = direct_scratch_len {
                 if staged_bytes != 0
                     && staged_bytes.saturating_add(aligned_len)
@@ -2434,12 +2452,17 @@ fn submit_read_batch_io_worker(
         let entry_bytes = entries.iter().map(|entry| entry.len).sum::<usize>();
         let completions = worker.submit_batch(entries);
         let submit_elapsed = submit_started.elapsed();
-        trace_if_slow("read", "submit_read_batch_io_worker", submit_elapsed, || {
-            format!(
+        trace_if_slow(
+            "read",
+            "submit_read_batch_io_worker",
+            submit_elapsed,
+            || {
+                format!(
                 "entries={entry_count},bytes={entry_bytes},remaining={remaining},direct_scratch_max_read_bytes={}",
                 direct_scratch_max_read_len(),
             )
-        });
+            },
+        );
         for (entry, completion) in batch_entries.into_iter().zip(completions) {
             match entry {
                 ExtentStoreReadBatchEntry::Single { index } => {
@@ -2469,12 +2492,14 @@ fn submit_read_batch_io_worker(
     results
 }
 
-fn packed_block_entry_count(
+pub(super) fn packed_block_entry_count(
     reads: &[(usize, ReservedExtentStoreRead<'_>)],
     indices: &[usize],
 ) -> Option<usize> {
     let locator = &reads[*indices.first()?].1.locator;
-    let index_bytes = locator.value_offset.checked_sub(EXTENT_STORE_HEADER_LEN as u64)?;
+    let index_bytes = locator
+        .value_offset
+        .checked_sub(EXTENT_STORE_HEADER_LEN as u64)?;
     Some((index_bytes / EXTENT_STORE_PACKED_ENTRY_INDEX_LEN) as usize)
 }
 
@@ -2494,7 +2519,7 @@ fn generic_span_reads_enabled() -> bool {
 
 type PackedBlockReadGroup = ((u64, u64, u64), Vec<usize>);
 
-fn packed_span_max_read_bytes(
+pub(super) fn packed_span_max_read_bytes(
     reads: &[(usize, ReservedExtentStoreRead<'_>)],
     packed_blocks: &[PackedBlockReadGroup],
 ) -> u64 {
@@ -2607,9 +2632,11 @@ fn coalesce_and_submit_span_reads(
             fixed_file_key: Some(ExtentStoreFixedFileKey::for_direct(segment_id)),
             fixed_buffer: fixed_slot,
         };
-        worker
-            .counters()
-            .record_coalesced_read_group(indices.len(), requested_bytes as usize, span_len);
+        worker.counters().record_coalesced_read_group(
+            indices.len(),
+            requested_bytes as usize,
+            span_len,
+        );
         batch_entries.push(ExtentStoreReadBatchEntry::Coalesced {
             group: ExtentStoreCoalescedReadGroup {
                 span_start,
@@ -2643,12 +2670,7 @@ fn plan_generic_span_reads(
                 || !is_aligned_u64(read.locator.offset + read.locator.value_offset)
                 || !is_aligned_u64(read.locator.value_len)
                 || read.direct_file.is_none()
-                || direct_read_len(
-                    &read.locator,
-                    read.dst,
-                    read.allow_padded_direct_read,
-                )
-                .is_some()
+                || direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read).is_some()
             {
                 return None;
             }
@@ -2708,18 +2730,14 @@ fn plan_coalesced_direct_scratch_reads(
             let aligned_start = is_aligned_u64(payload_start);
             let direct_scratch_sized = read.locator.value_len <= direct_scratch_max_read_len();
             let dense_payload = read.locator.value_len <= EXTENT_STORE_DENSE_COALESCE_MAX_VALUE_LEN;
-            if direct_read_len(
-                &read.locator,
-                read.dst,
-                read.allow_padded_direct_read,
-            )
-            .is_some() {
+            if direct_read_len(&read.locator, read.dst, read.allow_padded_direct_read).is_some() {
                 return None;
             }
             if (!aligned_start && !dense_payload)
                 || (aligned_start && !direct_scratch_sized && !direct_compatible)
                 || (direct_compatible
-                    && read.locator.value_len > EXTENT_STORE_COALESCE_DIRECT_COMPATIBLE_MAX_VALUE_LEN)
+                    && read.locator.value_len
+                        > EXTENT_STORE_COALESCE_DIRECT_COMPATIBLE_MAX_VALUE_LEN)
             {
                 return None;
             }
@@ -2903,7 +2921,10 @@ impl ExtentStoreScratchArena {
         }
     }
 
-    fn lease(self: &std::sync::Arc<Self>, len: usize) -> Result<ExtentStoreScratchLease> {
+    pub(super) fn lease(
+        self: &std::sync::Arc<Self>,
+        len: usize,
+    ) -> Result<ExtentStoreScratchLease> {
         if len > self.max_bytes {
             return Err(StoreError::Backpressure(format!(
                 "extent store scratch request {len} exceeds arena budget {}",
@@ -3070,7 +3091,7 @@ impl ExtentStoreScratchArena {
         }
     }
 
-    fn release(&self, buffer: AlignedExtentStoreBuffer, fixed_slot: Option<u16>) {
+    pub(super) fn release(&self, buffer: AlignedExtentStoreBuffer, fixed_slot: Option<u16>) {
         let mut state = self.state.lock();
         state.leased_bytes = state.leased_bytes.saturating_sub(buffer.len());
         let pool_bytes = state
@@ -3113,7 +3134,7 @@ impl ExtentStoreScratchArena {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl ExtentStoreIoCounters {
-    fn record_segment_rollover(&self, elapsed: std::time::Duration) {
+    pub(super) fn record_segment_rollover(&self, elapsed: std::time::Duration) {
         self.segment_rollover_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
         let elapsed_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
@@ -3132,11 +3153,13 @@ impl ExtentStoreIoCounters {
         }
     }
 
-    fn record_read_lane(&self, lane: ExtentStoreLocalReadLane, bytes: usize) {
+    pub(super) fn record_read_lane(&self, lane: ExtentStoreLocalReadLane, bytes: usize) {
         match lane {
             ExtentStoreLocalReadLane::GdsCuFile => {}
             ExtentStoreLocalReadLane::IoUringDirect => self.record_direct_read(bytes),
-            ExtentStoreLocalReadLane::IoUringDirectScratch => self.record_direct_scratch_read(bytes),
+            ExtentStoreLocalReadLane::IoUringDirectScratch => {
+                self.record_direct_scratch_read(bytes)
+            }
             ExtentStoreLocalReadLane::Buffered => self.record_buffered_read(bytes),
         }
     }
@@ -3154,13 +3177,13 @@ impl ExtentStoreIoCounters {
             .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
     }
 
-    fn record_buffered_read(&self, bytes: usize) {
+    pub(super) fn record_buffered_read(&self, bytes: usize) {
         self.buffered_read_ops.fetch_add(1, AtomicOrdering::Relaxed);
         self.buffered_read_bytes
             .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
     }
 
-    fn record_scratch_alloc(&self, len: usize) {
+    pub(super) fn record_scratch_alloc(&self, len: usize) {
         if len != 0 {
             self.scratch_alloc_ops.fetch_add(1, AtomicOrdering::Relaxed);
             self.scratch_alloc_bytes
@@ -3168,7 +3191,7 @@ impl ExtentStoreIoCounters {
         }
     }
 
-    fn record_scratch_reuse(&self, len: usize) {
+    pub(super) fn record_scratch_reuse(&self, len: usize) {
         if len != 0 {
             self.scratch_reuse_ops.fetch_add(1, AtomicOrdering::Relaxed);
             self.scratch_reuse_bytes
@@ -3355,7 +3378,12 @@ impl ExtentStoreIoCounters {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_coalesced_read_group(&self, logical_reads: usize, requested_bytes: usize, physical_bytes: usize) {
+    pub(super) fn record_coalesced_read_group(
+        &self,
+        logical_reads: usize,
+        requested_bytes: usize,
+        physical_bytes: usize,
+    ) {
         self.coalesced_read_groups
             .fetch_add(1, AtomicOrdering::Relaxed);
         self.coalesced_logical_reads
@@ -3370,18 +3398,18 @@ impl ExtentStoreIoCounters {
         );
     }
 
-    fn record_gds_read(&self, len: usize) {
+    pub(super) fn record_gds_read(&self, len: usize) {
         self.gds_read_ops.fetch_add(1, AtomicOrdering::Relaxed);
         self.gds_read_bytes
             .fetch_add(len as u64, AtomicOrdering::Relaxed);
     }
 
-    fn record_gds_submit_error(&self) {
+    pub(super) fn record_gds_submit_error(&self) {
         self.gds_submit_error_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_gds_reject(&self, reason: ExtentStoreGdsRejectReason) {
+    pub(super) fn record_gds_reject(&self, reason: ExtentStoreGdsRejectReason) {
         match reason {
             ExtentStoreGdsRejectReason::Disabled => &self.gds_disabled_reject_ops,
             ExtentStoreGdsRejectReason::Size => &self.gds_size_reject_ops,
@@ -3391,7 +3419,7 @@ impl ExtentStoreIoCounters {
         .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_gds_fallback_to_iouring(&self) {
+    pub(super) fn record_gds_fallback_to_iouring(&self) {
         self.gds_fallback_to_iouring_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
@@ -3401,42 +3429,52 @@ impl ExtentStoreIoCounters {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_pinned_read(&self, bytes: usize) {
+    pub(super) fn record_pinned_read(&self, bytes: usize) {
         self.pinned_read_ops.fetch_add(1, AtomicOrdering::Relaxed);
         self.pinned_read_bytes
             .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
     }
 
-    fn record_pinned_fallback(&self, reason: ExtentStorePinnedFallbackReason) {
+    pub(super) fn record_pinned_fallback(&self, reason: ExtentStorePinnedFallbackReason) {
         match reason {
             ExtentStorePinnedFallbackReason::Disabled => &self.pinned_fallback_disabled_ops,
-            ExtentStorePinnedFallbackReason::BelowMinValue => &self.pinned_fallback_below_min_value_ops,
-            ExtentStorePinnedFallbackReason::QuotaExceeded => &self.pinned_fallback_quota_exceeded_ops,
-            ExtentStorePinnedFallbackReason::MappingTooShort => &self.pinned_fallback_mapping_too_short_ops,
+            ExtentStorePinnedFallbackReason::BelowMinValue => {
+                &self.pinned_fallback_below_min_value_ops
+            }
+            ExtentStorePinnedFallbackReason::QuotaExceeded => {
+                &self.pinned_fallback_quota_exceeded_ops
+            }
+            ExtentStorePinnedFallbackReason::MappingTooShort => {
+                &self.pinned_fallback_mapping_too_short_ops
+            }
             ExtentStorePinnedFallbackReason::MmapFailed => &self.pinned_fallback_mmap_failed_ops,
-            ExtentStorePinnedFallbackReason::UnsupportedLocator => &self.pinned_fallback_unsupported_locator_ops,
-            ExtentStorePinnedFallbackReason::ColdOrdinary => &self.pinned_fallback_cold_ordinary_ops,
+            ExtentStorePinnedFallbackReason::UnsupportedLocator => {
+                &self.pinned_fallback_unsupported_locator_ops
+            }
+            ExtentStorePinnedFallbackReason::ColdOrdinary => {
+                &self.pinned_fallback_cold_ordinary_ops
+            }
         }
         .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_mmap_cache_hit(&self) {
+    pub(super) fn record_mmap_cache_hit(&self) {
         self.mmap_cache_hit_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_mmap_cache_miss(&self) {
+    pub(super) fn record_mmap_cache_miss(&self) {
         self.mmap_cache_miss_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_mmap_cache_state(&self, segments: usize, bytes: u64) {
+    pub(super) fn record_mmap_cache_state(&self, segments: usize, bytes: u64) {
         self.mmap_active_segments
             .store(segments as u64, AtomicOrdering::Relaxed);
         self.mmap_cache_bytes.store(bytes, AtomicOrdering::Relaxed);
     }
 
-    fn record_mmap_create(&self, success: bool) {
+    pub(super) fn record_mmap_create(&self, success: bool) {
         if success {
             self.mmap_create_ops.fetch_add(1, AtomicOrdering::Relaxed);
         } else {
@@ -3445,7 +3483,7 @@ impl ExtentStoreIoCounters {
         }
     }
 
-    fn record_pinned_payload_create(&self, bytes: usize) {
+    pub(super) fn record_pinned_payload_create(&self, bytes: usize) {
         self.pinned_payload_active_refs
             .fetch_add(1, AtomicOrdering::Relaxed);
         self.pinned_payload_active_bytes
@@ -3454,23 +3492,28 @@ impl ExtentStoreIoCounters {
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn record_pinned_payload_drop(&self, bytes: usize) {
-        let prev_refs = self.pinned_payload_active_refs
+    pub(super) fn record_pinned_payload_drop(&self, bytes: usize) {
+        let prev_refs = self
+            .pinned_payload_active_refs
             .fetch_sub(1, AtomicOrdering::Relaxed);
-        let prev_bytes = self.pinned_payload_active_bytes
+        let prev_bytes = self
+            .pinned_payload_active_bytes
             .fetch_sub(bytes as u64, AtomicOrdering::Relaxed);
         debug_assert!(prev_refs > 0, "pinned_payload_active_refs underflow");
-        debug_assert!(prev_bytes >= bytes as u64, "pinned_payload_active_bytes underflow");
+        debug_assert!(
+            prev_bytes >= bytes as u64,
+            "pinned_payload_active_bytes underflow"
+        );
         self.pinned_payload_ref_dropped_ops
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    fn pinned_payload_active_refs(&self) -> u64 {
+    pub(super) fn pinned_payload_active_refs(&self) -> u64 {
         self.pinned_payload_active_refs
             .load(AtomicOrdering::Relaxed)
     }
 
-    fn pinned_payload_active_bytes(&self) -> u64 {
+    pub(super) fn pinned_payload_active_bytes(&self) -> u64 {
         self.pinned_payload_active_bytes
             .load(AtomicOrdering::Relaxed)
     }
@@ -3487,7 +3530,7 @@ const DEFAULT_EXTENT_STORE_READ_IO_WORKER_THREADS: u64 = 1;
 /// rest.
 const EXTENT_STORE_POOL_MAX_BATCH_PER_THREAD: usize = 32;
 
-fn read_io_worker_thread_count() -> usize {
+pub(super) fn read_io_worker_thread_count() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         env_u64(
@@ -3498,7 +3541,7 @@ fn read_io_worker_thread_count() -> usize {
     })
 }
 
-struct ExtentStoreIoWorkerPool {
+pub(super) struct ExtentStoreIoWorkerPool {
     queue: std::sync::Arc<ExtentStoreIoWorkerQueue>,
     scratch_arena: std::sync::Arc<ExtentStoreScratchArena>,
     counters: std::sync::Arc<ExtentStoreIoCounters>,
@@ -3506,7 +3549,7 @@ struct ExtentStoreIoWorkerPool {
 }
 
 impl ExtentStoreIoWorkerPool {
-    fn new(
+    pub(super) fn new(
         ring_depth: u32,
         num_threads: usize,
         counters: std::sync::Arc<ExtentStoreIoCounters>,
@@ -3616,10 +3659,9 @@ impl ExtentStoreIoWorkerPool {
                 }
                 state.reads.push_back(request);
             }
-            self.queue.counters.record_worker_queue_depths(
-                state.reads.len(),
-                state.writes.len(),
-            );
+            self.queue
+                .counters
+                .record_worker_queue_depths(state.reads.len(), state.writes.len());
             // Wake all idle pool threads so they can share the work.
             self.queue.changed.notify_all();
         }
@@ -3678,7 +3720,10 @@ fn run_pool_read_worker(
             loop {
                 if !state.reads.is_empty() {
                     // Take a bounded batch — leave the rest for sibling threads.
-                    let count = state.reads.len().min(EXTENT_STORE_POOL_MAX_BATCH_PER_THREAD);
+                    let count = state
+                        .reads
+                        .len()
+                        .min(EXTENT_STORE_POOL_MAX_BATCH_PER_THREAD);
                     let requests: Vec<_> = state.reads.drain(..count).collect();
                     if state.reads.is_empty() {
                         state.first_read_wait = None;
@@ -3792,20 +3837,20 @@ fn run_pool_read_worker(
 
 /// Unified read worker abstraction: either a single-thread worker or a
 /// multi-thread pool.  Exposes the same API so call sites don't branch.
-enum ExtentStoreReadWorker {
+pub(super) enum ExtentStoreReadWorker {
     Single(ExtentStoreIoWorker),
     Pool(ExtentStoreIoWorkerPool),
 }
 
 impl ExtentStoreReadWorker {
-    fn scratch_arena(&self) -> std::sync::Arc<ExtentStoreScratchArena> {
+    pub(super) fn scratch_arena(&self) -> std::sync::Arc<ExtentStoreScratchArena> {
         match self {
             Self::Single(w) => w.scratch_arena(),
             Self::Pool(p) => p.scratch_arena(),
         }
     }
 
-    fn submit_read(&self, op: ExtentStoreIoOp, len: usize) -> Result<usize> {
+    pub(super) fn submit_read(&self, op: ExtentStoreIoOp, len: usize) -> Result<usize> {
         match self {
             Self::Single(w) => w.submit_read(op, len),
             Self::Pool(p) => p.submit_read(op, len),
@@ -3819,7 +3864,7 @@ impl ExtentStoreReadWorker {
         }
     }
 
-    fn unregister_segment_files(&self, segment_id: u64) -> Result<()> {
+    pub(super) fn unregister_segment_files(&self, segment_id: u64) -> Result<()> {
         match self {
             Self::Single(w) => w.unregister_segment_files(segment_id),
             Self::Pool(p) => p.unregister_segment_files(segment_id),

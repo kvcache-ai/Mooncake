@@ -1,56 +1,40 @@
-use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use mooncake_store_core::{
-    ClientLease, ClientLifecycleState, ClientRuntimeId, MetadataBackend, Result, StoreError,
+use mooncake_store_core::{ClientLease, ClientRuntimeId, MetadataBackend, Result, StoreError};
+pub use mooncake_store_route::placement::PlacementChoice;
+use mooncake_store_route::placement::{
+    IndexedPlacementBatch, ObjectRef, PlacementPlanner as RoutePlacementPlanner,
 };
 
-use crate::{ObjectRef, StoreClient};
-
-const DEFAULT_SCOPE_LABEL: &str = "pool";
-
-fn is_present_lease(lease: &ClientLease) -> bool {
-    lease.expires_at_ms
-        >= std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time should advance")
-            .as_millis() as u64
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlacementChoice {
-    pub tenant: String,
-    pub domain: String,
-    pub object_set: String,
-    pub qos_tier: String,
-    pub key: String,
-    pub owners: Vec<ClientRuntimeId>,
-}
+use crate::StoreClient;
 
 #[derive(Clone)]
 pub struct PlacementPlanner {
-    metadata: Arc<dyn MetadataBackend>,
-    scope_label_key: String,
-    required_labels: BTreeMap<String, String>,
+    route: RoutePlacementPlanner,
 }
 
 impl PlacementPlanner {
     pub fn new(metadata: Arc<dyn MetadataBackend>) -> Self {
         Self {
-            metadata: crate::observability::observe_metadata_backend(metadata),
-            scope_label_key: DEFAULT_SCOPE_LABEL.to_string(),
-            required_labels: BTreeMap::new(),
+            route: RoutePlacementPlanner::new(crate::observability::observe_metadata_backend(
+                metadata,
+            )),
+        }
+    }
+
+    pub(crate) fn from_registry(nodes: mooncake_store_lifecycle::NodeRegistry) -> Self {
+        Self {
+            route: RoutePlacementPlanner::from_registry(nodes),
         }
     }
 
     pub fn scope_label(mut self, key: impl Into<String>) -> Self {
-        self.scope_label_key = key.into();
+        self.route = self.route.scope_label(key);
         self
     }
 
     pub fn require_label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.required_labels.insert(key.into(), value.into());
+        self.route = self.route.require_label(key, value);
         self
     }
 
@@ -65,8 +49,8 @@ impl PlacementPlanner {
                 "replica_count must be greater than zero".to_string(),
             ));
         }
-        let candidates = self.candidates_for_client(observer, replica_count)?;
-        self.plan_with_candidates(
+        let candidates = self.candidates_for_client(observer)?;
+        self.route.plan_with_candidates(
             observer.default_tenant(),
             objects,
             replica_count,
@@ -79,16 +63,12 @@ impl PlacementPlanner {
         observer: &StoreClient,
         object: &ObjectRef<'_>,
     ) -> Result<Vec<ClientRuntimeId>> {
-        let tenant = object.tenant.unwrap_or(observer.default_tenant());
-        let domain = object.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN);
-        let object_set = object
-            .object_set
-            .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET);
-        let qos_tier = object
-            .qos_tier
-            .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER);
-        let candidates = self.candidates_for_client(observer, 1)?;
-        Ok(self.rank_candidates(object, tenant, domain, object_set, qos_tier, &candidates))
+        let candidates = self.candidates_for_client(observer)?;
+        Ok(self.route.ranked_candidates_with_candidates(
+            observer.default_tenant(),
+            object,
+            &candidates,
+        ))
     }
 
     pub fn rank_many(
@@ -96,8 +76,23 @@ impl PlacementPlanner {
         observer: &StoreClient,
         objects: &[ObjectRef<'_>],
     ) -> Result<Vec<PlacementChoice>> {
-        let candidates = self.candidates_for_client(observer, 1)?;
-        self.rank_many_with_candidates(observer.default_tenant(), objects, &candidates)
+        let candidates = self.candidates_for_client(observer)?;
+        Ok(self
+            .route
+            .rank_many_with_candidates(observer.default_tenant(), objects, &candidates))
+    }
+
+    pub(crate) fn rank_many_indexed(
+        &self,
+        observer: &StoreClient,
+        objects: &[ObjectRef<'_>],
+    ) -> Result<IndexedPlacementBatch> {
+        let candidates = self.candidates_for_client(observer)?;
+        Ok(self.route.rank_many_indexed_with_candidates(
+            observer.default_tenant(),
+            objects,
+            candidates,
+        ))
     }
 
     pub fn plan_from_lease(
@@ -112,46 +107,9 @@ impl PlacementPlanner {
                 "replica_count must be greater than zero".to_string(),
             ));
         }
-        let candidates = self.candidates(observer)?;
-        if candidates.len() < replica_count {
-            return Err(StoreError::InvalidState(format!(
-                "not enough active placement candidates: have={} need={replica_count}",
-                candidates.len()
-            )));
-        }
-        let mut plans = Vec::with_capacity(objects.len());
-        for object in objects {
-            let tenant = object.tenant.unwrap_or(default_tenant).to_string();
-            let domain = object
-                .domain
-                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
-                .to_string();
-            let object_set = object
-                .object_set
-                .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET)
-                .to_string();
-            let qos_tier = object
-                .qos_tier
-                .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
-                .to_string();
-            let scored = self.rank_candidates(
-                object,
-                &tenant,
-                &domain,
-                &object_set,
-                &qos_tier,
-                &candidates,
-            );
-            plans.push(PlacementChoice {
-                tenant,
-                domain,
-                object_set,
-                qos_tier,
-                key: object.key.to_string(),
-                owners: scored.into_iter().take(replica_count).collect(),
-            });
-        }
-        Ok(plans)
+        let candidates = self.route.candidates_from_lease(observer)?;
+        self.route
+            .plan_with_candidates(default_tenant, objects, replica_count, &candidates)
     }
 
     pub fn ranked_candidates_from_lease(
@@ -160,16 +118,10 @@ impl PlacementPlanner {
         default_tenant: &str,
         object: &ObjectRef<'_>,
     ) -> Result<Vec<ClientRuntimeId>> {
-        let tenant = object.tenant.unwrap_or(default_tenant);
-        let domain = object.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN);
-        let object_set = object
-            .object_set
-            .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET);
-        let qos_tier = object
-            .qos_tier
-            .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER);
-        let candidates = self.candidates(observer)?;
-        Ok(self.rank_candidates(object, tenant, domain, object_set, qos_tier, &candidates))
+        let candidates = self.route.candidates_from_lease(observer)?;
+        Ok(self
+            .route
+            .ranked_candidates_with_candidates(default_tenant, object, &candidates))
     }
 
     pub fn rank_many_from_lease(
@@ -178,254 +130,18 @@ impl PlacementPlanner {
         default_tenant: &str,
         objects: &[ObjectRef<'_>],
     ) -> Result<Vec<PlacementChoice>> {
-        let candidates = self.candidates(observer)?;
-        let mut plans = Vec::with_capacity(objects.len());
-        for object in objects {
-            let tenant = object.tenant.unwrap_or(default_tenant).to_string();
-            let domain = object
-                .domain
-                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
-                .to_string();
-            let object_set = object
-                .object_set
-                .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET)
-                .to_string();
-            let qos_tier = object
-                .qos_tier
-                .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
-                .to_string();
-            let owners = self.rank_candidates(
-                object,
-                &tenant,
-                &domain,
-                &object_set,
-                &qos_tier,
-                &candidates,
-            );
-            plans.push(PlacementChoice {
-                tenant,
-                domain,
-                object_set,
-                qos_tier,
-                key: object.key.to_string(),
-                owners,
-            });
-        }
-        Ok(plans)
+        let candidates = self.route.candidates_from_lease(observer)?;
+        Ok(self
+            .route
+            .rank_many_with_candidates(default_tenant, objects, &candidates))
     }
 
-    fn candidates_for_client(
-        &self,
-        observer: &StoreClient,
-        _minimum: usize,
-    ) -> Result<Vec<ClientLease>> {
-        observer.placement_candidates_snapshot(&self.scope_label_key, &self.required_labels, false)
-    }
-
-    fn candidates(&self, observer: &ClientLease) -> Result<Vec<ClientLease>> {
-        let pool = observer
-            .endpoints
-            .labels
-            .get(&self.scope_label_key)
-            .cloned();
-        let mut candidates = self
-            .metadata
-            .list_live_clients()?
-            .into_iter()
-            .filter(is_present_lease)
-            .filter(|lease| lease.state == ClientLifecycleState::Active)
-            .filter(|lease| is_compatible(observer, lease))
-            .filter(|lease| {
-                pool.as_ref().is_none_or(|pool| {
-                    lease
-                        .endpoints
-                        .labels
-                        .get(&self.scope_label_key)
-                        .is_some_and(|value| value == pool)
-                })
-            })
-            .filter(|lease| {
-                self.required_labels.iter().all(|(key, value)| {
-                    lease
-                        .endpoints
-                        .labels
-                        .get(key)
-                        .is_some_and(|candidate| candidate == value)
-                })
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| left.runtime.cmp(&right.runtime));
-        Ok(candidates)
-    }
-
-    fn rank_candidates(
-        &self,
-        object: &ObjectRef<'_>,
-        tenant: &str,
-        domain: &str,
-        object_set: &str,
-        qos_tier: &str,
-        candidates: &[ClientLease],
-    ) -> Vec<ClientRuntimeId> {
-        let mut scored = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    rendezvous_score(
-                        tenant,
-                        domain,
-                        object_set,
-                        qos_tier,
-                        object.key,
-                        &candidate.runtime,
-                    )
-                    .saturating_add(locality_bonus(candidate, object)),
-                    candidate.runtime.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-        scored.into_iter().map(|(_, runtime)| runtime).collect()
-    }
-
-    fn plan_with_candidates(
-        &self,
-        default_tenant: &str,
-        objects: &[ObjectRef<'_>],
-        replica_count: usize,
-        candidates: &[ClientLease],
-    ) -> Result<Vec<PlacementChoice>> {
-        if candidates.len() < replica_count {
-            return Err(StoreError::InvalidState(format!(
-                "not enough active placement candidates: have={} need={replica_count}",
-                candidates.len()
-            )));
-        }
-        let mut plans = Vec::with_capacity(objects.len());
-        for object in objects {
-            let tenant = object.tenant.unwrap_or(default_tenant).to_string();
-            let domain = object
-                .domain
-                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
-                .to_string();
-            let object_set = object
-                .object_set
-                .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET)
-                .to_string();
-            let qos_tier = object
-                .qos_tier
-                .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
-                .to_string();
-            let scored =
-                self.rank_candidates(object, &tenant, &domain, &object_set, &qos_tier, candidates);
-            plans.push(PlacementChoice {
-                tenant,
-                domain,
-                object_set,
-                qos_tier,
-                key: object.key.to_string(),
-                owners: scored.into_iter().take(replica_count).collect(),
-            });
-        }
-        Ok(plans)
-    }
-
-    fn rank_many_with_candidates(
-        &self,
-        default_tenant: &str,
-        objects: &[ObjectRef<'_>],
-        candidates: &[ClientLease],
-    ) -> Result<Vec<PlacementChoice>> {
-        let mut plans = Vec::with_capacity(objects.len());
-        for object in objects {
-            let tenant = object.tenant.unwrap_or(default_tenant).to_string();
-            let domain = object
-                .domain
-                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
-                .to_string();
-            let object_set = object
-                .object_set
-                .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET)
-                .to_string();
-            let qos_tier = object
-                .qos_tier
-                .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
-                .to_string();
-            let owners =
-                self.rank_candidates(object, &tenant, &domain, &object_set, &qos_tier, candidates);
-            plans.push(PlacementChoice {
-                tenant,
-                domain,
-                object_set,
-                qos_tier,
-                key: object.key.to_string(),
-                owners,
-            });
-        }
-        Ok(plans)
+    fn candidates_for_client(&self, observer: &StoreClient) -> Result<Vec<ClientLease>> {
+        observer.placement_candidates_snapshot(&self.route)
     }
 }
 
-fn is_compatible(left: &ClientLease, right: &ClientLease) -> bool {
-    left.compatibility.is_compatible_with(&right.compatibility)
-}
-
-fn rendezvous_score(
-    tenant: &str,
-    domain: &str,
-    object_set: &str,
-    qos_tier: &str,
-    key: &str,
-    runtime: &ClientRuntimeId,
-) -> u64 {
-    stable_rendezvous_score(&[tenant, domain, object_set, qos_tier, key], runtime)
-}
-
-/// Shared deterministic score for stable, minimally disruptive placement.
-///
-/// Callers choose which candidate identity participates in the hash. Object
-/// placement uses the full runtime epoch; long-lived resource ownership may
-/// use only the stable client identity.
-pub(crate) fn stable_rendezvous_score<T: Hash + ?Sized>(parts: &[&str], candidate: &T) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for part in parts {
-        part.hash(&mut hasher);
-    }
-    candidate.hash(&mut hasher);
-    hasher.finish()
-}
-
-fn locality_bonus(candidate: &ClientLease, object: &ObjectRef<'_>) -> u64 {
-    let mut bonus = 0u64;
-    if object.domain.is_some_and(|domain| {
-        candidate
-            .endpoints
-            .labels
-            .get("domain")
-            .is_some_and(|value| value == domain)
-    }) {
-        bonus = bonus.saturating_add(1 << 62);
-    }
-    if object.object_set.is_some_and(|object_set| {
-        candidate
-            .endpoints
-            .labels
-            .get("object_set")
-            .is_some_and(|value| value == object_set)
-    }) {
-        bonus = bonus.saturating_add(1 << 61);
-    }
-    if object.qos_tier.is_some_and(|qos_tier| {
-        candidate
-            .endpoints
-            .labels
-            .get("qos_tier")
-            .is_some_and(|value| value == qos_tier)
-    }) {
-        bonus = bonus.saturating_add(1 << 60);
-    }
-    bonus
-}
+pub(crate) use mooncake_store_route::placement::stable_rendezvous_score;
 
 #[cfg(test)]
 mod tests {
@@ -660,6 +376,220 @@ mod tests {
             )
             .expect("ranking should work");
         assert_eq!(owners[0].stable_id.0, "storage-a");
+    }
+
+    fn reference_locality_bonus(candidate: &ClientLease, object: &ObjectRef<'_>) -> u64 {
+        let mut bonus = 0u64;
+        if object.domain.is_some_and(|domain| {
+            candidate
+                .endpoints
+                .labels
+                .get("domain")
+                .is_some_and(|value| value == domain)
+        }) {
+            bonus = bonus.saturating_add(1 << 62);
+        }
+        if object.object_set.is_some_and(|object_set| {
+            candidate
+                .endpoints
+                .labels
+                .get("object_set")
+                .is_some_and(|value| value == object_set)
+        }) {
+            bonus = bonus.saturating_add(1 << 61);
+        }
+        if object.qos_tier.is_some_and(|qos_tier| {
+            candidate
+                .endpoints
+                .labels
+                .get("qos_tier")
+                .is_some_and(|value| value == qos_tier)
+        }) {
+            bonus = bonus.saturating_add(1 << 60);
+        }
+        bonus
+    }
+
+    fn reference_rank(
+        object: &ObjectRef<'_>,
+        default_tenant: &str,
+        candidates: &[ClientLease],
+    ) -> Vec<ClientRuntimeId> {
+        let tenant = object.tenant.unwrap_or(default_tenant);
+        let domain = object.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN);
+        let object_set = object
+            .object_set
+            .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET);
+        let qos_tier = object
+            .qos_tier
+            .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER);
+        let mut scored = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    super::stable_rendezvous_score(
+                        &[tenant, domain, object_set, qos_tier, object.key],
+                        &candidate.runtime,
+                    )
+                    .saturating_add(reference_locality_bonus(candidate, object)),
+                    candidate.runtime.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        scored.into_iter().map(|(_, runtime)| runtime).collect()
+    }
+
+    #[test]
+    fn optimized_placement_matches_reference_algorithm_bit_for_bit() {
+        let domains = [None, Some("dom-a"), Some("dom-b")];
+        let sets = [None, Some("set-0"), Some("set-1")];
+        let tiers = [None, Some("gold"), Some("silver")];
+
+        for &node_count in &[1usize, 2, 7, 8, 9, 16, 40] {
+            let metadata = Arc::new(InMemoryMetadataBackend::new());
+            publish_client(
+                metadata.as_ref(),
+                "writer",
+                1,
+                ClientLifecycleState::Active,
+                "pool-a",
+                "false",
+            );
+            for i in 0..node_count {
+                publish_labeled_client(
+                    metadata.as_ref(),
+                    &format!("storage-{i:03}"),
+                    (i % 3) as u64 + 1,
+                    ClientLifecycleState::Active,
+                    "pool-a",
+                    "true",
+                    domains[i % domains.len()],
+                    sets[(i / 2) % sets.len()],
+                    tiers[(i / 3) % tiers.len()],
+                );
+            }
+            let observer = metadata
+                .list_live_clients()
+                .expect("list should work")
+                .into_iter()
+                .find(|lease| lease.runtime.stable_id.0 == "writer")
+                .expect("writer should exist");
+            let planner = PlacementPlanner::new(metadata).require_label("storage", "true");
+            let candidates = planner
+                .route
+                .candidates_from_lease(&observer)
+                .expect("candidates");
+
+            let keys: Vec<String> = (0..32)
+                .map(|i| format!("diff-key-{node_count}-{i}"))
+                .collect();
+            let objects: Vec<ObjectRef<'_>> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let mut obj = ObjectRef::new(k.as_str());
+                    if i % 3 == 0 {
+                        obj = obj.tenant("tenant-b");
+                    }
+                    if let Some(d) = domains[(i + 1) % domains.len()] {
+                        obj = obj.domain(d);
+                    }
+                    if let Some(s) = sets[(i + 2) % sets.len()] {
+                        obj = obj.object_set(s);
+                    }
+                    if let Some(t) = tiers[i % tiers.len()] {
+                        obj = obj.qos_tier(t);
+                    }
+                    obj
+                })
+                .collect();
+
+            let expected_full: Vec<Vec<ClientRuntimeId>> = objects
+                .iter()
+                .map(|obj| reference_rank(obj, "tenant-a", &candidates))
+                .collect();
+
+            let indexed = planner.route.rank_many_indexed_with_candidates(
+                "tenant-a",
+                &objects,
+                candidates.clone(),
+            );
+            for (i, expected) in expected_full.iter().enumerate() {
+                let owners = indexed
+                    .row(i)
+                    .iter()
+                    .map(|&idx| indexed.runtimes[idx].clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(&owners, expected);
+            }
+
+            let ranked = planner
+                .rank_many_from_lease(&observer, "tenant-a", &objects)
+                .expect("rank_many should succeed");
+            for (choice, expected) in ranked.iter().zip(expected_full.iter()) {
+                assert_eq!(&choice.owners, expected);
+            }
+
+            for (obj, expected) in objects.iter().take(6).zip(expected_full.iter()) {
+                let single = planner
+                    .ranked_candidates_from_lease(&observer, "tenant-a", obj)
+                    .expect("ranked_candidates should succeed");
+                assert_eq!(&single, expected);
+            }
+
+            for &replica_count in &[1usize, 2, 3, 8, 9, 12, node_count] {
+                if replica_count > node_count {
+                    continue;
+                }
+                let planned = planner
+                    .plan_from_lease(&observer, "tenant-a", &objects, replica_count)
+                    .expect("plan should succeed");
+                for (choice, expected) in planned.iter().zip(expected_full.iter()) {
+                    assert_eq!(
+                        choice.owners.as_slice(),
+                        &expected[..replica_count],
+                        "mismatch for node_count={node_count} replica_count={replica_count} key={}",
+                        choice.key
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_top_k_breaks_ties_identically_for_sorted_and_unsorted_candidates() {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        for (id, epoch) in [("node-c", 1), ("node-a", 1), ("node-a", 2), ("node-b", 1)] {
+            publish_labeled_client(
+                metadata.as_ref(),
+                id,
+                epoch,
+                ClientLifecycleState::Active,
+                "pool-a",
+                "true",
+                Some("dom-a"),
+                Some("set-a"),
+                Some("gold"),
+            );
+        }
+        let mut leases = metadata.list_live_clients().expect("list should work");
+        leases.sort_by(|l, r| r.runtime.cmp(&l.runtime));
+
+        let object = ObjectRef::new("tie-key")
+            .tenant("tenant-a")
+            .domain("dom-a")
+            .object_set("set-a")
+            .qos_tier("gold");
+        let expected = reference_rank(&object, "tenant-a", &leases);
+
+        let planner = mooncake_store_route::placement::PlacementPlanner::new(metadata);
+        for k in 1..=leases.len() {
+            let plan = planner
+                .plan_with_candidates("tenant-a", &[object], k, &leases)
+                .unwrap();
+            assert_eq!(plan[0].owners.as_slice(), &expected[..k], "k={k}");
+        }
     }
 
     fn publish_client(

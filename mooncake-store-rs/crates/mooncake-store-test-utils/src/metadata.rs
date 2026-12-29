@@ -4,15 +4,16 @@ use std::sync::{
 };
 
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
-    ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey,
-    ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain, RouteVersion,
-    SegmentAnnouncement, SegmentLifecycleState, SegmentName, SegmentReservation, StoreError,
-    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
-    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
-    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdTierDeviceFilter,
+    ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult, ColdTierUsageDelta,
+    HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, Result,
+    ReuseIdentity, RoutePolicy, RoutePolicyDomain, RouteVersion, SegmentAnnouncement,
+    SegmentLifecycleState, SegmentName, StoreError, TenantObjectAccounting, TenantPolicy,
+    TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
+    TenantQuotaReservationRequest, TenantQuotaState,
 };
+use mooncake_store_core::{RouteStore, RouteWriteResult};
 
 // ---------------------------------------------------------------------------
 // OperationCounts — per-method call counters
@@ -29,8 +30,6 @@ pub struct OperationCounts {
     pub get_segment: AtomicU64,
     pub list_segments: AtomicU64,
     pub update_segment_state: AtomicU64,
-    pub reserve_segment: AtomicU64,
-    pub release_segment: AtomicU64,
     pub get_object_route: AtomicU64,
     pub list_object_routes: AtomicU64,
     pub compare_and_swap_object_route: AtomicU64,
@@ -66,17 +65,59 @@ impl OperationCounts {
 
 pub struct CountingMetadataBackend {
     inner: Arc<dyn MetadataBackend>,
+    routes: Arc<dyn RouteStore>,
     pub counts: Arc<OperationCounts>,
 }
 
 impl CountingMetadataBackend {
-    pub fn wrap(inner: Arc<dyn MetadataBackend>) -> (Arc<Self>, Arc<OperationCounts>) {
+    pub fn wrap<B: MetadataBackend + RouteStore + 'static>(
+        inner: Arc<B>,
+    ) -> (Arc<Self>, Arc<OperationCounts>) {
         let counts = Arc::new(OperationCounts::default());
         let backend = Arc::new(Self {
+            routes: inner.clone(),
             inner,
             counts: Arc::clone(&counts),
         });
         (backend, counts)
+    }
+}
+
+impl RouteStore for CountingMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> Result<RouteWriteResult> {
+        self.counts
+            .compare_and_swap_object_route
+            .fetch_add(1, Ordering::Relaxed);
+        self.routes.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        self.counts.get_object_route.fetch_add(1, Ordering::Relaxed);
+        self.routes.get_object_route(key)
+    }
+
+    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
+        self.counts
+            .list_object_routes
+            .fetch_add(1, Ordering::Relaxed);
+        self.routes.list_object_routes()
+    }
+
+    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
+        self.routes.list_object_routes_in_scope(scope)
+    }
+
+    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
+        self.routes.get_object_route_by_id(object_id)
+    }
+
+    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+        self.routes.list_reuse_candidates(reuse)
     }
 }
 
@@ -153,65 +194,6 @@ impl MetadataBackend for CountingMetadataBackend {
             .update_segment_state
             .fetch_add(1, Ordering::Relaxed);
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        self.counts.reserve_segment.fetch_add(1, Ordering::Relaxed);
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        self.counts.release_segment.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        self.counts.get_object_route.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        self.counts
-            .list_object_routes
-            .fetch_add(1, Ordering::Relaxed);
-        self.inner.list_object_routes()
-    }
-
-    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
-        self.inner.list_object_routes_in_scope(scope)
-    }
-
-    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
-        self.inner.get_object_route_by_id(object_id)
-    }
-
-    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
-        self.inner.list_reuse_candidates(reuse)
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        self.counts
-            .compare_and_swap_object_route
-            .fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn put_cold_tier_device_if_absent(
@@ -413,6 +395,7 @@ impl MetadataBackend for CountingMetadataBackend {
 
 pub struct FaultyMetadataBackend {
     inner: Arc<dyn MetadataBackend>,
+    routes: Arc<dyn RouteStore>,
     fail_after: u64,
     call_count: AtomicU64,
 }
@@ -421,8 +404,12 @@ impl FaultyMetadataBackend {
     /// Wraps `inner`. After `fail_after` successful calls, every subsequent
     /// call returns `StoreError::Metadata("injected fault")`.
     /// Pass `fail_after = 0` to make every call fail immediately.
-    pub fn wrap(inner: Arc<dyn MetadataBackend>, fail_after: u64) -> Arc<Self> {
+    pub fn wrap<B: MetadataBackend + RouteStore + 'static>(
+        inner: Arc<B>,
+        fail_after: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            routes: inner.clone(),
             inner,
             fail_after,
             call_count: AtomicU64::new(0),
@@ -435,6 +422,43 @@ impl FaultyMetadataBackend {
             return Err(StoreError::Metadata("injected fault".to_string()));
         }
         Ok(())
+    }
+}
+
+impl RouteStore for FaultyMetadataBackend {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> Result<RouteWriteResult> {
+        self.check()?;
+        self.routes.compare_exchange(key, expected, next)
+    }
+
+    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        self.check()?;
+        self.routes.get_object_route(key)
+    }
+
+    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
+        self.check()?;
+        self.routes.list_object_routes()
+    }
+
+    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
+        self.check()?;
+        self.routes.list_object_routes_in_scope(scope)
+    }
+
+    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
+        self.check()?;
+        self.routes.get_object_route_by_id(object_id)
+    }
+
+    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+        self.check()?;
+        self.routes.list_reuse_candidates(reuse)
     }
 }
 
@@ -490,64 +514,6 @@ impl MetadataBackend for FaultyMetadataBackend {
     ) -> Result<()> {
         self.check()?;
         self.inner.update_segment_state(owner, segment, next)
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        self.check()?;
-        self.inner.reserve_segment(owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        self.check()?;
-        self.inner
-            .release_segment(owner, segment, offset_bytes, length_bytes)
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        self.check()?;
-        self.inner.get_object_route(key)
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        self.check()?;
-        self.inner.list_object_routes()
-    }
-
-    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
-        self.check()?;
-        self.inner.list_object_routes_in_scope(scope)
-    }
-
-    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
-        self.check()?;
-        self.inner.get_object_route_by_id(object_id)
-    }
-
-    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
-        self.check()?;
-        self.inner.list_reuse_candidates(reuse)
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        self.check()?;
-        self.inner
-            .compare_and_swap_object_route(key, expected, next)
     }
 
     fn put_cold_tier_device_if_absent(

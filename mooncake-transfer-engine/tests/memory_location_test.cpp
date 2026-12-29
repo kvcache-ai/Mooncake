@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <linux/memfd.h>
 #include <linux/mman.h>
 #include <numa.h>
 #include <numaif.h>
@@ -226,18 +227,52 @@ TEST(MemoryLocationTest, DetectBufferPageSizeHostAndUnknown) {
     EXPECT_EQ(mooncake::detectBufferPageSize(static_cast<char *>(addr) + 1),
               base);
     EXPECT_EQ(munmap(addr, base * 2), 0);
+    EXPECT_EQ(mooncake::detectBufferPageSize(addr), base);
     EXPECT_EQ(mooncake::detectBufferPageSize(nullptr), base);
+
+    void *shared = mmap(nullptr, base * 2, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(shared, MAP_FAILED);
+    EXPECT_EQ(mooncake::detectBufferPageSize(shared), base);
+    EXPECT_EQ(munmap(shared, base * 2), 0);
+
+    // THP-advised anonymous memory still reports the base kernel page size.
+    void *raw = nullptr;
+    size_t raw_size = 0;
+    void *thp = mapAligned(kHugePage, &raw, &raw_size);
+    ASSERT_NE(thp, nullptr);
+    (void)madvise(thp, kHugePage, MADV_HUGEPAGE);
+    EXPECT_EQ(mooncake::detectBufferPageSize(thp), base);
+    EXPECT_EQ(munmap(raw, raw_size), 0);
 }
 
 TEST(MemoryLocationTest, DetectBufferPageSizeHugeTlb) {
-    void *addr =
-        mmap(nullptr, kHugePage, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
-    if (addr == MAP_FAILED) GTEST_SKIP() << "No HugeTLB pages available";
+    // MAP_NORESERVE lets the VMA be inspected without reserving huge pages;
+    // do not touch the mapping so an unbacked huge page cannot SIGBUS.
+    void *addr = mmap(nullptr, kHugePage, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB |
+                          MAP_NORESERVE,
+                      -1, 0);
+    if (addr == MAP_FAILED) GTEST_SKIP() << "No HugeTLB support available";
     EXPECT_EQ(mooncake::detectBufferPageSize(addr), kHugePage);
     EXPECT_EQ(mooncake::detectBufferPageSize(static_cast<char *>(addr) + 1),
               kHugePage);
     EXPECT_EQ(munmap(addr, kHugePage), 0);
+
+    int fd =
+        memfd_create("detect_page_size_hugetlb", MFD_HUGETLB | MFD_HUGE_2MB);
+    if (fd >= 0) {
+        if (ftruncate(fd, kHugePage) == 0) {
+            void *memfd_addr = mmap(nullptr, kHugePage, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_NORESERVE, fd, 0);
+            if (memfd_addr != MAP_FAILED) {
+                EXPECT_EQ(mooncake::detectBufferPageSize(memfd_addr),
+                          kHugePage);
+                EXPECT_EQ(munmap(memfd_addr, kHugePage), 0);
+            }
+        }
+        close(fd);
+    }
 }
 
 #ifdef USE_CUDA

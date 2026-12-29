@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -525,6 +526,13 @@ TEST_F(WeightReconciliationTest, ConfiguredIdleTimeoutControlsAbandonment) {
               observed->metadata.availability);
     config.weight_import_idle_timeout_ms = 0;
     EXPECT_THROW(MasterService rejected(config), std::invalid_argument);
+    config.weight_import_idle_timeout_ms = 50;
+    config.weight_reconciliation_interval_ms = 0;
+    EXPECT_THROW(MasterService rejected_zero(config), std::invalid_argument);
+    config.weight_reconciliation_interval_ms =
+        std::numeric_limits<uint64_t>::max();
+    EXPECT_THROW(MasterService rejected_overflow(config),
+                 std::invalid_argument);
 }
 
 TEST_F(WeightReconciliationTest, AcceptedPutStartRefreshesImportInactivity) {

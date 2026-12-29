@@ -1,4 +1,6 @@
-fn recover_extent_store_segments(
+use super::*;
+
+pub(super) fn recover_extent_store_segments(
     root: &ExtentStorePath,
     segment_size: u64,
 ) -> Result<ExtentStoreEngineInner> {
@@ -37,19 +39,18 @@ fn recover_extent_store_segments(
         generation: 1,
         segments: BTreeMap::new(),
         free_extents: ExtentStoreFreeExtents::default(),
+        pending_deletes: BTreeMap::new(),
         delete_journal: open_delete_journal(root)?,
+        sweeping_segments: BTreeSet::new(),
+        orphan_sweep_cursor: 0,
     };
     let mut empty_segment_ids = Vec::new();
     let max_recovered_segment_id = segment_ids.iter().copied().max().unwrap_or(0);
     for segment_id in segment_ids.iter().copied() {
         let mut segment = open_segment(root, segment_id, segment_size)?;
         let scan_len = segment.allocated_len;
-        let live_bytes = recover_extent_store_segment_live_bytes(
-            &segment.file,
-            segment_id,
-            scan_len,
-            &mut segment.packed_blocks,
-        )?;
+        let live_bytes =
+            recover_extent_store_segment_live_bytes(&mut segment, segment_id, scan_len)?;
         if live_bytes == 0 {
             empty_segment_ids.push(segment_id);
             continue;
@@ -129,10 +130,9 @@ fn recover_extent_store_delete_journal(
             read += bytes;
         }
         let locator = decode_delete_journal_record(&record, offset)?;
-        inner.generation =
-            inner
-                .generation
-                .max(next_extent_store_generation_after(locator.generation)?);
+        inner.generation = inner
+            .generation
+            .max(next_extent_store_generation_after(locator.generation)?);
         apply_recovered_delete_locator(inner, &locator)?;
         offset = offset.saturating_add(record.len() as u64);
     }
@@ -150,7 +150,9 @@ fn apply_recovered_delete_locator(
         || locator.offset >= append_bytes
         || locator.offset.saturating_add(locator.record_len) > append_bytes
         || locator.value_offset.saturating_add(locator.value_len) > locator.record_len
-        || (segment.packed_blocks.contains_key(&(locator.offset, locator.record_len))
+        || (segment
+            .packed_blocks
+            .contains_key(&(locator.offset, locator.record_len))
             && locator.value_offset < EXTENT_STORE_HEADER_LEN as u64)
     {
         return Err(StoreError::InvalidState(format!(
@@ -162,17 +164,19 @@ fn apply_recovered_delete_locator(
         return Ok(());
     };
     if let Some((offset, len)) = delete_result.free_extent {
-        inner.free_extents.insert_exact(locator.segment_id, offset, len);
+        inner
+            .free_extents
+            .insert_exact(locator.segment_id, offset, len);
     }
     Ok(())
 }
 
 fn recover_extent_store_segment_live_bytes(
-    file: &ExtentStoreFile,
+    segment: &mut ExtentStoreSegment,
     segment_id: u64,
     segment_size: u64,
-    packed_blocks: &mut BTreeMap<(u64, u64), PackedBlockLiveState>,
 ) -> Result<u64> {
+    let file = segment.file.clone();
     scan_extent_store_headers(
         0,
         segment_size,
@@ -203,9 +207,11 @@ fn recover_extent_store_segment_live_bytes(
                 checksum: Some(header.checksum),
                 record_kind: header.record_kind,
             };
-            if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED && recovered.key_len > 0 {
+            let validation = if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED
+                && recovered.key_len > 0
+            {
                 validate_recovered_packed_record_payload(RecoveredPackedRecordPayload {
-                    file,
+                    file: &file,
                     segment_id,
                     offset,
                     record_len: recovered.record_len,
@@ -213,23 +219,44 @@ fn recover_extent_store_segment_live_bytes(
                     value_len: recovered.value_len,
                     checksum: recovered.checksum,
                     entry_count: recovered.key_len,
-                })?;
+                })
             } else {
                 validate_extent_store_recovery_record_payload(
-                    file,
+                    &file,
                     segment_id,
                     offset,
                     recovered.value_offset,
                     recovered.value_len,
                     recovered.checksum,
-                )?;
+                )
+            };
+            match validation {
+                Ok(RecoveredPayloadValidation::Valid) => {}
+                Ok(RecoveredPayloadValidation::ChecksumMismatch) => {
+                    warn!(
+                        segment_id,
+                        offset,
+                        record_len = recovered.record_len,
+                        "discarding extent store record after payload checksum mismatch"
+                    );
+                    segment
+                        .corrupt_records
+                        .insert((offset, recovered.record_len));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
             if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED {
-                register_recovered_packed_block(packed_blocks, offset, &recovered)?;
+                register_recovered_packed_block(&mut segment.packed_blocks, offset, &recovered)?;
             }
             Ok(())
         },
     )
+}
+
+enum RecoveredPayloadValidation {
+    Valid,
+    ChecksumMismatch,
 }
 
 struct ExtentStoreRecoveredRecordHeader {
@@ -261,7 +288,9 @@ fn validate_single_record_header(buffer: &[u8], locator: &ExtentStoreLocator) ->
     let value_start = header.value_offset as usize;
     let value_end = value_start
         .checked_add(header.value_len as usize)
-        .ok_or_else(|| StoreError::InvalidState("extent store single payload bounds overflow".to_string()))?;
+        .ok_or_else(|| {
+            StoreError::InvalidState("extent store single payload bounds overflow".to_string())
+        })?;
     if value_end > buffer.len() {
         return Err(StoreError::InvalidState(
             "extent store single payload exceeds record bounds".to_string(),
@@ -270,7 +299,11 @@ fn validate_single_record_header(buffer: &[u8], locator: &ExtentStoreLocator) ->
     Ok(())
 }
 
-fn validate_pinned_record(locator: &ExtentStoreLocator, record: &[u8], packed: bool) -> Result<()> {
+pub(super) fn validate_pinned_record(
+    locator: &ExtentStoreLocator,
+    record: &[u8],
+    packed: bool,
+) -> Result<()> {
     if packed {
         validate_packed_block_buffer(record, locator)?;
         validate_packed_block_entry(record, locator)?;
@@ -289,9 +322,9 @@ fn validate_packed_block_entry(buffer: &[u8], locator: &ExtentStoreLocator) -> R
     let value_offset = locator.value_offset;
     let value_len = locator.value_len;
     let value_start = value_offset as usize;
-    let value_end = value_start
-        .checked_add(value_len as usize)
-        .ok_or_else(|| StoreError::InvalidState("extent store packed entry bounds overflow".to_string()))?;
+    let value_end = value_start.checked_add(value_len as usize).ok_or_else(|| {
+        StoreError::InvalidState("extent store packed entry bounds overflow".to_string())
+    })?;
     if value_end > buffer.len() || value_offset < value_base {
         return Err(StoreError::InvalidState(
             "extent store packed block entry exceeds block bounds".to_string(),
@@ -299,7 +332,8 @@ fn validate_packed_block_entry(buffer: &[u8], locator: &ExtentStoreLocator) -> R
     }
     let relative_offset = value_offset - value_base;
     for entry_index in 0..entry_count {
-        let (entry_offset, entry_len, entry_checksum) = packed_block_index_entry(buffer, entry_index);
+        let (entry_offset, entry_len, entry_checksum) =
+            packed_block_index_entry(buffer, entry_index);
         if (entry_offset, entry_len) != (relative_offset, value_len) {
             continue;
         }
@@ -319,7 +353,10 @@ fn validate_packed_block_entry(buffer: &[u8], locator: &ExtentStoreLocator) -> R
     ))
 }
 
-fn validate_packed_block_buffer(buffer: &[u8], locator: &ExtentStoreLocator) -> Result<()> {
+pub(super) fn validate_packed_block_buffer(
+    buffer: &[u8],
+    locator: &ExtentStoreLocator,
+) -> Result<()> {
     if buffer.len() < EXTENT_STORE_HEADER_LEN {
         return Err(StoreError::InvalidState(
             "extent store packed block is smaller than header".to_string(),
@@ -337,7 +374,7 @@ fn validate_packed_block_buffer(buffer: &[u8], locator: &ExtentStoreLocator) -> 
     Ok(())
 }
 
-fn read_packed_block_entries(
+pub(super) fn read_packed_block_entries(
     buffer: &[u8],
     reads: &mut [(usize, ReservedExtentStoreRead<'_>)],
     indices: &[usize],
@@ -354,9 +391,9 @@ fn read_packed_block_entries(
         let value_offset = read.locator.value_offset;
         let value_len = read.locator.value_len;
         let value_start = value_offset as usize;
-        let value_end = value_start
-            .checked_add(value_len as usize)
-            .ok_or_else(|| StoreError::InvalidState("extent store packed entry bounds overflow".to_string()))?;
+        let value_end = value_start.checked_add(value_len as usize).ok_or_else(|| {
+            StoreError::InvalidState("extent store packed entry bounds overflow".to_string())
+        })?;
         if value_end > buffer.len() || value_offset < value_base {
             return Err(StoreError::InvalidState(
                 "extent store packed block entry exceeds block bounds".to_string(),
@@ -397,16 +434,23 @@ fn read_packed_block_entries(
 }
 
 fn packed_block_entry_count_from_buffer(buffer: &[u8]) -> Result<usize> {
-    let entry_count = u64::from_le_bytes(buffer[8..16].try_into().expect("entry count slice length"));
+    let entry_count =
+        u64::from_le_bytes(buffer[8..16].try_into().expect("entry count slice length"));
     let entry_count = usize::try_from(entry_count).map_err(|_| {
-        StoreError::InvalidState("extent store packed block entry count overflows usize".to_string())
+        StoreError::InvalidState(
+            "extent store packed block entry count overflows usize".to_string(),
+        )
     })?;
     let index_bytes = entry_count
         .checked_mul(EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize)
-        .ok_or_else(|| StoreError::InvalidState("extent store packed index size overflow".to_string()))?;
+        .ok_or_else(|| {
+            StoreError::InvalidState("extent store packed index size overflow".to_string())
+        })?;
     let index_end = EXTENT_STORE_HEADER_LEN
         .checked_add(index_bytes)
-        .ok_or_else(|| StoreError::InvalidState("extent store packed index bounds overflow".to_string()))?;
+        .ok_or_else(|| {
+            StoreError::InvalidState("extent store packed index bounds overflow".to_string())
+        })?;
     if index_end > buffer.len() {
         return Err(StoreError::InvalidState(
             "extent store packed index bounds mismatch".to_string(),
@@ -416,7 +460,8 @@ fn packed_block_entry_count_from_buffer(buffer: &[u8]) -> Result<usize> {
 }
 
 fn packed_block_index_entry(buffer: &[u8], entry_index: usize) -> (u64, u64, u64) {
-    let index_offset = EXTENT_STORE_HEADER_LEN + entry_index * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize;
+    let index_offset =
+        EXTENT_STORE_HEADER_LEN + entry_index * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize;
     let value_offset = u64::from_le_bytes(
         buffer[index_offset..index_offset + 8]
             .try_into()
@@ -435,7 +480,10 @@ fn packed_block_index_entry(buffer: &[u8], entry_index: usize) -> (u64, u64, u64
     (value_offset, value_len, checksum)
 }
 
-fn maybe_validate_packed_block_payload(buffer: &[u8], locator: &ExtentStoreLocator) -> Result<()> {
+pub(super) fn maybe_validate_packed_block_payload(
+    buffer: &[u8],
+    locator: &ExtentStoreLocator,
+) -> Result<()> {
     if locator.record_len > EXTENT_STORE_PACKED_BLOCK_CHECKSUM_MAX_READ_BYTES {
         return Ok(());
     }
@@ -459,9 +507,9 @@ fn validate_packed_block_payload(buffer: &[u8], locator: &ExtentStoreLocator) ->
             .expect("payload checksum slice length"),
     );
     let value_start = value_offset as usize;
-    let value_end = value_start
-        .checked_add(value_len as usize)
-        .ok_or_else(|| StoreError::InvalidState("extent store packed payload bounds overflow".to_string()))?;
+    let value_end = value_start.checked_add(value_len as usize).ok_or_else(|| {
+        StoreError::InvalidState("extent store packed payload bounds overflow".to_string())
+    })?;
     if value_end > buffer.len() || value_offset.saturating_add(value_len) > locator.record_len {
         return Err(StoreError::InvalidState(
             "extent store packed payload exceeds block bounds".to_string(),
@@ -475,14 +523,16 @@ fn validate_packed_block_payload(buffer: &[u8], locator: &ExtentStoreLocator) ->
     }
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for entry_index in 0..entry_count {
-        let (entry_offset, entry_len, entry_checksum) = packed_block_index_entry(buffer, entry_index);
+        let (entry_offset, entry_len, entry_checksum) =
+            packed_block_index_entry(buffer, entry_index);
         if entry_offset.saturating_add(entry_len) > value_len {
             return Err(StoreError::InvalidState(
                 "extent store packed entry exceeds block payload bounds".to_string(),
             ));
         }
         let actual = payload_checksum(
-            &buffer[value_start + entry_offset as usize..value_start + (entry_offset + entry_len) as usize],
+            &buffer[value_start + entry_offset as usize
+                ..value_start + (entry_offset + entry_len) as usize],
         );
         if entry_checksum != 0 && actual != entry_checksum {
             return Err(StoreError::InvalidState(format!(
@@ -516,7 +566,10 @@ fn register_recovered_packed_block(
         EXTENT_STORE_HEADER_LEN as u64 + index_len,
         EXTENT_STORE_ALIGNMENT,
     );
-    if entry_count == 0 || entry_count > u32::MAX as u64 || recovered.value_offset != expected_value_offset {
+    if entry_count == 0
+        || entry_count > u32::MAX as u64
+        || recovered.value_offset != expected_value_offset
+    {
         return Err(StoreError::InvalidState(format!(
             "extent store recovered packed block at {offset} has invalid entry count {entry_count} value_offset {} expected {expected_value_offset}",
             recovered.value_offset
@@ -534,7 +587,9 @@ fn register_recovered_packed_block(
     Ok(())
 }
 
-fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayload<'_>) -> Result<()> {
+fn validate_recovered_packed_record_payload(
+    payload: RecoveredPackedRecordPayload<'_>,
+) -> Result<RecoveredPayloadValidation> {
     let RecoveredPackedRecordPayload {
         file,
         segment_id,
@@ -546,7 +601,7 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
         entry_count,
     } = payload;
     let Some(expected) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     if value_offset.saturating_add(value_len) > record_len {
         return Err(StoreError::InvalidState(format!(
@@ -571,12 +626,13 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
             ))
         })?;
     if packed_entry_checksum_from_index(&index_buffer) == expected {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     }
     let mut actual_hasher = xxhash_rust::xxh3::Xxh3::new();
     for entry_index in 0..entry_count {
         let index_offset = entry_index * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize;
-        let entry = &index_buffer[index_offset..index_offset + EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize];
+        let entry = &index_buffer
+            [index_offset..index_offset + EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize];
         let entry_offset = u64::from_le_bytes(
             entry[0..8]
                 .try_into()
@@ -597,11 +653,10 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
                 "extent store segment {segment_id} packed entry bounds mismatch at offset {offset}"
             )));
         }
-        let actual = payload_checksum(&payload[entry_offset as usize..(entry_offset + entry_len) as usize]);
+        let actual =
+            payload_checksum(&payload[entry_offset as usize..(entry_offset + entry_len) as usize]);
         if entry_checksum != 0 && actual != entry_checksum {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed entry checksum mismatch at offset {offset}: expected {entry_checksum} actual {actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
         actual_hasher.update(&entry_offset.to_le_bytes());
         actual_hasher.update(&entry_len.to_le_bytes());
@@ -611,15 +666,13 @@ fn validate_recovered_packed_record_payload(payload: RecoveredPackedRecordPayloa
     if actual != expected {
         let legacy_actual = payload_checksum(&payload);
         if legacy_actual != expected {
-            return Err(StoreError::InvalidState(format!(
-                "extent store segment {segment_id} packed payload checksum mismatch at offset {offset}: expected {expected} actual {actual} legacy_actual {legacy_actual}"
-            )));
+            return Ok(RecoveredPayloadValidation::ChecksumMismatch);
         }
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
-fn packed_entry_checksum_from_index(index: &[u8]) -> u64 {
+pub(super) fn packed_entry_checksum_from_index(index: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(index)
 }
 
@@ -630,9 +683,9 @@ fn validate_extent_store_recovery_record_payload(
     value_offset: u64,
     value_len: u64,
     checksum: Option<u64>,
-) -> Result<()> {
+) -> Result<RecoveredPayloadValidation> {
     let Some(checksum) = checksum else {
-        return Ok(());
+        return Ok(RecoveredPayloadValidation::Valid);
     };
     let mut remaining = value_len;
     let mut read_offset = offset.saturating_add(value_offset);
@@ -640,11 +693,13 @@ fn validate_extent_store_recovery_record_payload(
     let mut buffer = vec![0u8; EXTENT_STORE_ALIGNMENT as usize * 16];
     while remaining > 0 {
         let read_len = remaining.min(buffer.len() as u64) as usize;
-        let read = file.read_at(&mut buffer[..read_len], read_offset).map_err(|error| {
-            StoreError::Transport(format!(
+        let read = file
+            .read_at(&mut buffer[..read_len], read_offset)
+            .map_err(|error| {
+                StoreError::Transport(format!(
                 "failed to read extent store segment {segment_id} payload at {read_offset}: {error}"
             ))
-        })?;
+            })?;
         if read != read_len {
             return Err(StoreError::InvalidState(format!(
                 "extent store segment {segment_id} has partial payload at offset {read_offset}"
@@ -656,14 +711,12 @@ fn validate_extent_store_recovery_record_payload(
     }
     let actual = hasher.digest();
     if actual != checksum {
-        return Err(StoreError::InvalidState(format!(
-            "extent store segment {segment_id} payload checksum mismatch at offset {offset}: expected {checksum} actual {actual}"
-        )));
+        return Ok(RecoveredPayloadValidation::ChecksumMismatch);
     }
-    Ok(())
+    Ok(RecoveredPayloadValidation::Valid)
 }
 
-fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJournal> {
+fn open_delete_journal(root: &ExtentStorePath) -> Result<Arc<ExtentStoreDeleteJournal>> {
     let meta_dir = root.join("meta");
     std::fs::create_dir_all(&meta_dir).map_err(|error| {
         StoreError::Transport(format!(
@@ -685,28 +738,276 @@ fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJourna
                 path.display()
             ))
         })?;
-    Ok(ExtentStoreDeleteJournal { file })
+    Ok(Arc::new(ExtentStoreDeleteJournal {
+        state: Mutex::new(ExtentStoreDeleteJournalState {
+            file: Some(file),
+            pending: Vec::new(),
+            next_sequence: 1,
+            durable_sequence: 0,
+            failed_through_sequence: 0,
+            last_error: None,
+            terminal_error: None,
+            flushing: false,
+            commit_delay: EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_DELAY,
+            #[cfg(test)]
+            fail_next_persists: 0,
+            #[cfg(test)]
+            committed_batch_sizes: Vec::new(),
+            #[cfg(test)]
+            leader_elections: 0,
+        }),
+        commit_cv: Condvar::new(),
+    }))
 }
 
-fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
+pub(super) fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
     root.join("meta").join("delete-journal-current.log")
 }
 
-fn append_delete_journal_record(
-    journal: &mut ExtentStoreDeleteJournal,
+pub(super) fn append_delete_journal_record(
+    journal: &ExtentStoreDeleteJournal,
     locator: &ExtentStoreLocator,
 ) -> Result<()> {
-    let record = encode_delete_journal_record(locator);
-    journal.file.write_all(&record).map_err(|error| {
-        StoreError::Transport(format!("failed to write extent store delete journal: {error}"))
+    journal.append(locator)
+}
+
+impl ExtentStoreDeleteJournal {
+    fn append(&self, locator: &ExtentStoreLocator) -> Result<()> {
+        let record = encode_delete_journal_record(locator);
+        let mut state = self.state.lock();
+        if let Some(error) = delete_journal_terminal_error(&state) {
+            return Err(error);
+        }
+        // Bound the in-memory backlog while a batch is being collected or
+        // synced. Producers resume when the leader drains a batch.
+        while state.pending.len() >= EXTENT_STORE_DELETE_JOURNAL_MAX_PENDING_RECORDS {
+            self.commit_cv.wait(&mut state);
+        }
+        if let Some(error) = delete_journal_terminal_error(&state) {
+            return Err(error);
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence.checked_add(1).ok_or_else(|| {
+            StoreError::InvalidState("extent store delete journal sequence overflow".to_string())
+        })?;
+        state.pending.push((sequence, record));
+        if state.flushing {
+            self.commit_cv.notify_all();
+        }
+
+        loop {
+            if let Some(result) = delete_journal_commit_result(&state, sequence) {
+                return result;
+            }
+            if !state.flushing {
+                state.flushing = true;
+                #[cfg(test)]
+                {
+                    state.leader_elections = state.leader_elections.saturating_add(1);
+                }
+                break;
+            }
+            self.commit_cv.wait(&mut state);
+        }
+
+        let commit_delay = state.commit_delay;
+        collect_delete_journal_group(self, &mut state, commit_delay);
+
+        loop {
+            if state.pending.is_empty() {
+                state.flushing = false;
+                self.commit_cv.notify_all();
+                return delete_journal_leader_result(&state, sequence, None);
+            }
+            let batch_len = state
+                .pending
+                .len()
+                .min(EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS);
+            let batch = state.pending.drain(..batch_len).collect::<Vec<_>>();
+            let batch_last_sequence = batch
+                .last()
+                .map(|(batch_sequence, _)| *batch_sequence)
+                .expect("delete journal group commit must have a pending batch");
+            #[cfg(test)]
+            if state.fail_next_persists > 0 {
+                state.fail_next_persists -= 1;
+                let failed_through = discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let error = abort_delete_journal_commit(
+                    self,
+                    &mut state,
+                    failed_through,
+                    "injected extent store delete journal persistence failure",
+                );
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            }
+            let Some(mut file) = state.file.take() else {
+                let failed_through = discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let error = abort_delete_journal_commit(
+                    self,
+                    &mut state,
+                    failed_through,
+                    "extent store delete journal file is unavailable",
+                );
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            };
+            drop(state);
+
+            let result = persist_delete_journal_batch(&mut file, &batch);
+            state = self.state.lock();
+            state.file = Some(file);
+
+            if let Err(error) = result {
+                let failed_through = discarded_delete_journal_sequence(&state, batch_last_sequence);
+                let detail = error.to_string();
+                let error = abort_delete_journal_commit(self, &mut state, failed_through, &detail);
+                return delete_journal_leader_result(&state, sequence, Some(error));
+            }
+
+            state.durable_sequence = state.durable_sequence.max(batch_last_sequence);
+            #[cfg(test)]
+            state.committed_batch_sizes.push(batch.len());
+            // This caller is done once its own record is durable. Later deletes
+            // stay queued for the next leader instead of extending this call.
+            let leader_done = sequence <= batch_last_sequence || state.pending.is_empty();
+            if leader_done {
+                state.flushing = false;
+            }
+            self.commit_cv.notify_all();
+            if leader_done {
+                return delete_journal_leader_result(&state, sequence, None);
+            }
+        }
+    }
+}
+
+fn collect_delete_journal_group(
+    journal: &ExtentStoreDeleteJournal,
+    state: &mut parking_lot::MutexGuard<'_, ExtentStoreDeleteJournalState>,
+    commit_delay: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + commit_delay;
+    while state.pending.len() < EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if journal
+            .commit_cv
+            .wait_for(&mut *state, remaining)
+            .timed_out()
+        {
+            break;
+        }
+    }
+}
+
+fn delete_journal_leader_result(
+    state: &ExtentStoreDeleteJournalState,
+    sequence: u64,
+    fallback: Option<StoreError>,
+) -> Result<()> {
+    // A group commit can persist this leader's record and then fail a later
+    // batch. The leader must observe its own sequence: an earlier durable
+    // record stays successful, and a discarded record stays failed.
+    if let Some(result) = delete_journal_commit_result(state, sequence) {
+        return result;
+    }
+    Err(fallback.unwrap_or_else(|| {
+        StoreError::Transport(
+            "extent store delete journal commit ended without a result".to_string(),
+        )
+    }))
+}
+
+fn discarded_delete_journal_sequence(
+    state: &ExtentStoreDeleteJournalState,
+    batch_last_sequence: u64,
+) -> u64 {
+    state
+        .pending
+        .last()
+        .map(|(sequence, _)| *sequence)
+        .unwrap_or(batch_last_sequence)
+        .max(batch_last_sequence)
+}
+
+/// Fail this batch and every record still queued behind it, then refuse later
+/// commits. A newer durable watermark must not acknowledge a record that was
+/// discarded without being written.
+fn abort_delete_journal_commit(
+    journal: &ExtentStoreDeleteJournal,
+    state: &mut ExtentStoreDeleteJournalState,
+    failed_through: u64,
+    error: &str,
+) -> StoreError {
+    state.failed_through_sequence = state.failed_through_sequence.max(failed_through);
+    if state.terminal_error.is_none() {
+        state.terminal_error = Some(error.to_string());
+    }
+    state.last_error = Some(error.to_string());
+    state.pending.clear();
+    state.flushing = false;
+    journal.commit_cv.notify_all();
+    StoreError::Transport(
+        state
+            .terminal_error
+            .clone()
+            .unwrap_or_else(|| error.to_string()),
+    )
+}
+
+fn delete_journal_terminal_error(state: &ExtentStoreDeleteJournalState) -> Option<StoreError> {
+    state
+        .terminal_error
+        .as_deref()
+        .map(|error| StoreError::Transport(error.to_string()))
+}
+
+fn persist_delete_journal_batch(
+    file: &mut ExtentStoreFile,
+    batch: &[(u64, [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN])],
+) -> Result<()> {
+    let mut bytes = Vec::with_capacity(batch.len() * EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN);
+    for (_, record) in batch {
+        bytes.extend_from_slice(record);
+    }
+    file.write_all(&bytes).map_err(|error| {
+        StoreError::Transport(format!(
+            "failed to write extent store delete journal: {error}"
+        ))
     })?;
-    journal.file.sync_data().map_err(|error| {
-        StoreError::Transport(format!("failed to sync extent store delete journal: {error}"))
+    file.sync_data().map_err(|error| {
+        StoreError::Transport(format!(
+            "failed to sync extent store delete journal: {error}"
+        ))
     })?;
     Ok(())
 }
 
-fn encode_delete_journal_record(locator: &ExtentStoreLocator) -> [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN] {
+fn delete_journal_commit_result(
+    state: &ExtentStoreDeleteJournalState,
+    sequence: u64,
+) -> Option<Result<()>> {
+    // Durable wins for this sequence. A terminal journal failure freezes the
+    // watermark, so a discarded sequence cannot later look durable. Checking
+    // the failure watermark first would reject an earlier committed sequence
+    // whose waiter resumes after the failure.
+    if state.durable_sequence >= sequence {
+        return Some(Ok(()));
+    }
+    if state.failed_through_sequence >= sequence {
+        let detail = state
+            .last_error
+            .as_deref()
+            .unwrap_or("extent store delete journal commit failed");
+        return Some(Err(StoreError::Transport(detail.to_string())));
+    }
+    None
+}
+
+pub(super) fn encode_delete_journal_record(
+    locator: &ExtentStoreLocator,
+) -> [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN] {
     let mut record = [0u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN];
     record[0..4].copy_from_slice(&EXTENT_STORE_DELETE_JOURNAL_MAGIC.to_le_bytes());
     record[4..6].copy_from_slice(&(EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN as u16).to_le_bytes());
@@ -732,8 +1033,16 @@ fn decode_delete_journal_record(
             "extent store delete journal has invalid magic at offset {offset}"
         )));
     }
-    let record_len = u16::from_le_bytes(record[4..6].try_into().expect("journal length slice length"));
-    let version = u16::from_le_bytes(record[6..8].try_into().expect("journal version slice length"));
+    let record_len = u16::from_le_bytes(
+        record[4..6]
+            .try_into()
+            .expect("journal length slice length"),
+    );
+    let version = u16::from_le_bytes(
+        record[6..8]
+            .try_into()
+            .expect("journal version slice length"),
+    );
     if record_len as usize != EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN
         || version != EXTENT_STORE_DELETE_JOURNAL_VERSION
     {
@@ -741,7 +1050,11 @@ fn decode_delete_journal_record(
             "extent store delete journal has unsupported record at offset {offset}"
         )));
     }
-    let expected = u64::from_le_bytes(record[56..64].try_into().expect("journal checksum slice length"));
+    let expected = u64::from_le_bytes(
+        record[56..64]
+            .try_into()
+            .expect("journal checksum slice length"),
+    );
     let actual = xxhash_rust::xxh3::xxh3_64(&record[0..56]);
     if expected != actual {
         return Err(StoreError::InvalidState(format!(
@@ -752,7 +1065,11 @@ fn decode_delete_journal_record(
         segment_id: u64::from_le_bytes(record[8..16].try_into().expect("segment id slice length")),
         offset: u64::from_le_bytes(record[16..24].try_into().expect("offset slice length")),
         record_len: u64::from_le_bytes(record[24..32].try_into().expect("record len slice length")),
-        value_offset: u64::from_le_bytes(record[32..40].try_into().expect("value offset slice length")),
+        value_offset: u64::from_le_bytes(
+            record[32..40]
+                .try_into()
+                .expect("value offset slice length"),
+        ),
         value_len: u64::from_le_bytes(record[40..48].try_into().expect("value len slice length")),
         generation: u64::from_le_bytes(record[48..56].try_into().expect("generation slice length")),
     })
@@ -838,12 +1155,15 @@ fn compact_delete_journal(root: &ExtentStorePath, inner: &ExtentStoreEngineInner
                         ))
                     })?;
                     if let Some(parent) = path.parent() {
-                        let dir = OpenOptions::new().read(true).open(parent).map_err(|error| {
-                            StoreError::Transport(format!(
-                                "failed to open extent store delete journal parent {}: {error}",
-                                parent.display()
-                            ))
-                        })?;
+                        let dir = OpenOptions::new()
+                            .read(true)
+                            .open(parent)
+                            .map_err(|error| {
+                                StoreError::Transport(format!(
+                                    "failed to open extent store delete journal parent {}: {error}",
+                                    parent.display()
+                                ))
+                            })?;
                         dir.sync_all().map_err(|error| {
                             StoreError::Transport(format!(
                                 "failed to sync extent store delete journal parent {}: {error}",
@@ -868,7 +1188,7 @@ fn compact_delete_journal(root: &ExtentStorePath, inner: &ExtentStoreEngineInner
     }
 }
 
-fn remove_extent_store_segment_file(path: &ExtentStorePath) -> Result<()> {
+pub(super) fn remove_extent_store_segment_file(path: &ExtentStorePath) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -879,18 +1199,20 @@ fn remove_extent_store_segment_file(path: &ExtentStorePath) -> Result<()> {
     }
 }
 
-fn extent_store_pinned_error_allows_owned_fallback(error: &StoreError) -> bool {
+pub(super) fn extent_store_pinned_error_allows_owned_fallback(error: &StoreError) -> bool {
     match error {
         StoreError::QuotaExceeded { .. } | StoreError::Transport(_) => true,
-        StoreError::InvalidState(message) => message.contains("pinned read not submitted")
-            || message.contains("mmap cache quota exceeded")
-            || message.contains("pinned payload quota exceeded")
-            || message.contains("mmap slice exceeds segment bounds"),
+        StoreError::InvalidState(message) => {
+            message.contains("pinned read not submitted")
+                || message.contains("mmap cache quota exceeded")
+                || message.contains("pinned payload quota exceeded")
+                || message.contains("mmap slice exceeds segment bounds")
+        }
         _ => false,
     }
 }
 
-fn open_segment(
+pub(super) fn open_segment(
     root: &ExtentStorePath,
     segment_id: u64,
     _segment_size: u64,
@@ -928,10 +1250,13 @@ fn open_segment(
         dead_bytes: 0,
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
+        corrupt_records: BTreeSet::new(),
+        allocation_generations: BTreeMap::new(),
+        last_allocated_at: std::time::SystemTime::now(),
     })
 }
 
-fn ensure_segment_allocated(
+pub(super) fn ensure_segment_allocated(
     segment: &mut ExtentStoreSegment,
     required_len: u64,
     segment_size: u64,
@@ -957,10 +1282,16 @@ fn ensure_segment_allocated(
 }
 
 fn extent_store_expansion_chunk(segment_size: u64) -> u64 {
-    segment_size.clamp(EXTENT_STORE_ALIGNMENT, DEFAULT_EXTENT_STORE_EXPANSION_CHUNK_BYTES)
+    segment_size.clamp(
+        EXTENT_STORE_ALIGNMENT,
+        DEFAULT_EXTENT_STORE_EXPANSION_CHUNK_BYTES,
+    )
 }
 
-fn round_up_extent_store_allocation(required_len: u64, segment_size: u64) -> Result<u64> {
+pub(super) fn round_up_extent_store_allocation(
+    required_len: u64,
+    segment_size: u64,
+) -> Result<u64> {
     if required_len == 0 {
         return Ok(0);
     }

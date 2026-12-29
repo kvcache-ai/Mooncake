@@ -20,6 +20,9 @@ pub use dispatcher::{CompatNamespaceScope, CompatObjectScope, StoreDispatcher};
 pub use dummy_client::DummySession;
 pub use dummy_service::{start_dummy_store_server, DummyStoreServerHandle};
 pub use runtime::{finalize_real_dispatcher_setup, CompatRuntime, CompatRuntimeArgs};
-pub use shm::{allocate_shared_region, allocate_shared_region_with_options, free_shared_region};
+pub use shm::{
+    allocate_shared_region, allocate_shared_region_with_mode, allocate_shared_region_with_options,
+    free_shared_region,
+};
 
 pub const DEFAULT_COMPAT_WORKER_SCOPE: &str = "worker-1";

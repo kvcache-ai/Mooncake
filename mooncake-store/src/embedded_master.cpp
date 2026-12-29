@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <exception>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -87,6 +86,20 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wms_cfg.enable_offload = config.enable_offload.has_value()
                                      ? config.enable_offload.value()
                                      : false;
+        if (config.offload_on_evict.has_value()) {
+            wms_cfg.offload_on_evict = config.offload_on_evict.value();
+        }
+        if (config.offload_on_evict_async.has_value()) {
+            wms_cfg.offload_on_evict_async =
+                config.offload_on_evict_async.value();
+        }
+        if (config.offload_ordered_buckets.has_value()) {
+            wms_cfg.offload_ordered_buckets =
+                config.offload_ordered_buckets.value();
+        }
+        if (config.direct_ssd_mode.has_value()) {
+            wms_cfg.direct_ssd_mode = config.direct_ssd_mode.value();
+        }
         wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
         wms_cfg.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()
@@ -113,6 +126,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             wms_cfg.tenant_quota_connector_uri =
                 config.tenant_quota_connector_uri.value();
         }
+        if (config.weight_reconciliation_interval_ms.has_value()) {
+            wms_cfg.weight_reconciliation_interval_ms =
+                config.weight_reconciliation_interval_ms.value();
+        }
 
         wms_cfg.enable_cxl =
             config.enable_cxl.has_value() ? config.enable_cxl.value() : false;
@@ -133,22 +150,25 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         }
 
         wrapped_ = std::make_shared<WrappedMasterService>(wms_cfg);
+
+        // Resolve KV publishing and launch background workers before exposing
+        // the service to admin/RPC ingress.
+        if (const ErrorCode start_err = wrapped_->Start();
+            start_err != ErrorCode::OK) {
+            LOG(ERROR) << "EmbeddedMaster WrappedMasterService::Start failed "
+                          "to launch workers: "
+                       << toString(start_err);
+            Stop();
+            return false;
+        }
+
         admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
         admin_server_->SetServiceDelegate(wrapped_);
         admin_server_->SetServiceAvailable(true);
 
-        // Commit the restore lifecycle before the RPC service is registered,
-        // exactly as the non-HA master path does (RFC #4700, slice 1). The
-        // embedded master runs no restore, so it opens the lifecycle
-        // directly: Constructed -> Ready -> Serving. Leaving it in
-        // Constructed while it served RPCs would make the "Serving means
-        // committed to normal operation" contract depend on which startup
-        // path was taken, which is what the follow-up admission work must
-        // not have to special-case.
-        wrapped_->MarkReadyForServing();
-        wrapped_->ActivateServing();
-
+        sibling_services_ = std::make_unique<SiblingRpcServices>();
         RegisterRpcService(*server_, *wrapped_);
+        RegisterSiblingRpcServices(*server_, *sibling_services_);
 
         auto ec = server_->async_start();
         if (ec.hasResult()) {
@@ -158,7 +178,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             return false;
         }
         rpc_port_ = server_->port();
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         LOG(INFO) << "Embedded master started on " << master_address()
                   << ", metrics_port=" << http_metrics_port_
                   << ", metadata_port=" << http_metadata_port_;
@@ -176,14 +195,24 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
 
 void EmbeddedMaster::Stop() {
     if (admin_server_) {
-        admin_server_->Stop();
-        admin_server_.reset();
+        admin_server_->SetServiceAvailable(false);
+    }
+    if (wrapped_) {
+        wrapped_->RequestStop();
     }
     if (server_) {
         server_->stop();
         server_.reset();
     }
-    wrapped_.reset();
+    if (admin_server_) {
+        admin_server_->Stop();
+        admin_server_.reset();
+    }
+    if (wrapped_) {
+        wrapped_->Stop();
+        wrapped_.reset();
+    }
+    sibling_services_.reset();
     if (meta_server_) {
         meta_server_->stop();
         meta_server_.reset();

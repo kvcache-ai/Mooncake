@@ -31,7 +31,7 @@ class NightlyCITest(unittest.TestCase):
             step for step in self.jobs[job]["steps"] if step.get("name") == name
         )
 
-    def run_step(self, job, name, **environment):
+    def run_step(self, job, name, *, cwd=None, **environment):
         return subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", self.step(job, name)["run"]],
             env={
@@ -39,7 +39,7 @@ class NightlyCITest(unittest.TestCase):
                 "GITHUB_STEP_SUMMARY": str(self.summary),
                 **environment,
             },
-            cwd=self.directory,
+            cwd=cwd or self.directory,
             capture_output=True,
             text=True,
             timeout=10,
@@ -182,14 +182,49 @@ class NightlyCITest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, bool(token))
                 self.assertNotIn("not-a-real-api-token", result.stdout + result.stderr)
 
+    def test_nightly_builds_bound_compiler_memory(self):
+        for job in ("build-musa", "nightly-test", "nightly-coverage"):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                configure = next(
+                    s
+                    for s in steps
+                    if s.get("name", "").startswith("Configure project")
+                )
+                self.assertIn("-DPARALLEL_HEAVY_COMPILE_JOBS=1", configure["run"])
+                self.assertIn("-DENABLE_DEBUG_SYMBOLS=OFF", configure["run"])
+                build = self.step(job, "Build project")["run"]
+                if job == "build-musa":
+                    for language in ("C", "CXX"):
+                        self.assertIn(
+                            f'-DCMAKE_{language}_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG"',
+                            configure["run"],
+                        )
+                    self.assertIn("export MAX_JOBS=2", build)
+                    self.assertIn('cmake --build . --parallel "$MAX_JOBS"', build)
+                else:
+                    self.assertIn("cmake --build . --parallel 3", build)
+                    self.assertIn(
+                        "./.github/actions/setup-swap",
+                        [s.get("uses") for s in steps[: steps.index(configure)]],
+                    )
+
     def test_docker_build_uses_configured_builder_and_preserves_failure(self):
         bin_directory = self.directory / "bin"
         bin_directory.mkdir()
+        pybind11_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD:extern/pybind11"],
+            cwd=REPOSITORY,
+            text=True,
+        ).strip()
         stubs = {
             "free": "exit 0",
             "df": "exit 0",
             "vmstat": "exec sleep 30",
-            "docker": 'printf "%s\\n" "$@" > "$DOCKER_ARGS_FILE"\nexit "$DOCKER_EXIT_CODE"',
+            "docker": """\
+printf '%s\\n' "$@" > "$DOCKER_ARGS_FILE"
+exit "$DOCKER_EXIT_CODE"
+""",
         }
         for name, body in stubs.items():
             stub = bin_directory / name
@@ -201,16 +236,26 @@ class NightlyCITest(unittest.TestCase):
                 result = self.run_step(
                     "build-docker",
                     "Build Docker image",
+                    cwd=REPOSITORY,
                     PATH=f"{bin_directory}:{os.environ['PATH']}",
+                    BUILDX_BUILDER="nightly-builder",
+                    CLEAN_BUILD_ARTIFACTS="1",
                     DOCKER_ARGS_FILE=str(arguments),
                     DOCKER_EXIT_CODE=str(code),
                 )
                 self.assertEqual(result.returncode, code, result.stderr)
                 args = arguments.read_text().splitlines()
-                self.assertEqual(args[:2], ["buildx", "build"])
+                self.assertEqual(
+                    args[:3], ["build", "-f", "docker/mooncake.Dockerfile"]
+                )
+                builder_index = args.index("--builder")
+                self.assertEqual(args[builder_index + 1], "nightly-builder")
                 self.assertIn("--output=type=cacheonly", args)
                 self.assertIn("--progress=plain", args)
+                self.assertIn(f"PYBIND11_COMMIT={pybind11_commit}", args)
                 self.assertIn("BUILD_JOBS=2", args)
+                self.assertIn("ENABLE_DEBUG_SYMBOLS=OFF", args)
+                self.assertIn("CLEAN_BUILD_ARTIFACTS", args)
 
 
 if __name__ == "__main__":

@@ -496,7 +496,7 @@ def batch_put_worker_main(
     replicate = remote_only_replication(config)
     prepare_start = time.perf_counter()
     for batch_keys in build_batch_keys(
-        phase, worker_index, config.warmup_iters, config.batch_size
+        f"{phase}/warmup", worker_index, config.warmup_iters, config.batch_size
     ):
         items = [(key, value) for key in batch_keys]
         ensure_status(
@@ -931,7 +931,8 @@ def payload(seed: str, size: int) -> bytes:
 
 
 def ensure_status(status: Any, context: str) -> None:
-    if int(status) != 0:
+    statuses = status if isinstance(status, (list, tuple)) else [status]
+    if any(int(item) != 0 for item in statuses):
         raise RuntimeError(f"{context} failed with status={status}")
 
 
