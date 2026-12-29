@@ -2011,6 +2011,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     // accepts the replica-removal notification.
     struct PendingEviction {
         std::vector<std::pair<std::string, ObjectEntry>> objects;
+        size_t rotated = 0;
     };
 
     // Returns full path to data file: {storage_path_}/kv_cache.data
@@ -2112,8 +2113,10 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
                          const std::unordered_set<std::string>& batch_keys,
                          PendingEviction& out_pending);
 
-    // Restore prepared victims when the master rejects their removal.
-    void RestorePreparedEviction(PendingEviction&& pending);
+    // Restore prepared victims when the master rejects their removal. Protected
+    // victims rotate behind ordinary entries; failed notifications retain FIFO.
+    void RestorePreparedEviction(PendingEviction&& pending,
+                                 bool rotate_fifo = false);
 
     // Notify the master, then release prepared allocations on success or
     // restore their metadata on failure.

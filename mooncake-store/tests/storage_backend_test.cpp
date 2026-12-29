@@ -4354,6 +4354,39 @@ TEST_F(StorageBackendTest, WatermarkProtectedPrefixRotatesBehindOrdinaryFiles) {
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/newest"));
 }
 
+TEST_F(StorageBackendTest, StoreObjectEvictionSkipsProtectedHeadAcrossPasses) {
+    const auto test_dir = data_path + "/reactive_protected_prefix";
+    std::filesystem::create_directories(test_dir);
+    StorageBackend backend(test_dir, "", true);
+    ASSERT_TRUE(backend.Init(3000));
+
+    const std::string data(1000, 'r');
+    for (const auto& key : {"protected", "ordinary_1", "ordinary_2"}) {
+        ASSERT_TRUE(backend.StoreObject(test_dir + "/" + key, data, key));
+    }
+
+    auto authorize = [](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            if (key == "protected") {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+        }
+        return {};
+    };
+
+    const std::string incoming(2000, 'w');
+    auto res = backend.StoreObject(test_dir + "/incoming", incoming, "incoming",
+                                   authorize);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, (std::vector<std::string>{"ordinary_1", "ordinary_2"}));
+    EXPECT_TRUE(std::filesystem::exists(test_dir + "/protected"));
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/ordinary_1"));
+    EXPECT_FALSE(std::filesystem::exists(test_dir + "/ordinary_2"));
+    EXPECT_TRUE(std::filesystem::exists(test_dir + "/incoming"));
+}
+
 TEST_F(StorageBackendTest, StoreObjectRejectsOverwriteDuringFailedEviction) {
     std::string test_dir = data_path + "/eviction_overwrite_race_test";
     std::filesystem::create_directories(test_dir);
@@ -6419,6 +6452,57 @@ TEST_F(StorageBackendTest,
 }
 
 //-----------------------------------------------------------------------------
+
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Eviction_SkipsProtectedFifoHead) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 20 * 1024;
+    config.total_keys_limit = 100;
+
+    OffsetAllocatorBackendConfig evict_cfg;
+    evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+    evict_cfg.high_watermark_bytes = 16384;
+    evict_cfg.low_watermark_bytes = 10200;
+
+    OffsetAllocatorStorageBackend storage_backend(config, evict_cfg);
+    ASSERT_TRUE(storage_backend.Init());
+    auto complete_handler = [](const std::vector<std::string>&,
+                               std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto allow_all = [](const std::vector<std::string>&) {
+        return tl::expected<void, ErrorCode>{};
+    };
+
+    std::string data(1000, 'x');
+    std::vector<std::unique_ptr<char[]>> buffers;
+    for (const auto& key : {"protected", "ordinary", "newest"}) {
+        auto batch = MakeSingleKeyBatch(key, data, buffers);
+        ASSERT_TRUE(
+            storage_backend.BatchOffload(batch, complete_handler, allow_all));
+    }
+
+    auto authorize = [](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            if (key == "protected") {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+        }
+        return {};
+    };
+    auto batch = MakeSingleKeyBatch("incoming", data, buffers);
+    auto result =
+        storage_backend.BatchOffload(batch, complete_handler, authorize);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(storage_backend.IsExist("protected").value_or(false));
+    EXPECT_FALSE(storage_backend.IsExist("ordinary").value_or(true));
+    EXPECT_TRUE(storage_backend.IsExist("newest").value_or(false));
+    EXPECT_TRUE(storage_backend.IsExist("incoming").value_or(false));
+}
 
 TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Eviction_PostLoopFlush) {
