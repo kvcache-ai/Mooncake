@@ -2881,21 +2881,23 @@ TEST(MnnvlTransportTest, WaitSubBatchOnStreamGuardsAndPreservesContext) {
     // Cross-device stream wait preserves the caller custom CUDA context.
     CUdevice dev1;
     CUcontext custom_ctx = nullptr;
-    ASSERT_EQ(cuDeviceGet(&dev1, 1), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&dev1, 1), CUDA_SUCCESS);
 #if CUDA_VERSION >= 13000
-    ASSERT_EQ(cuCtxCreate(&custom_ctx, nullptr, 0, dev1), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom_ctx, nullptr, 0, dev1),
+              CUDA_SUCCESS);
 #else
-    ASSERT_EQ(cuCtxCreate(&custom_ctx, 0, dev1), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom_ctx, 0, dev1),
+              CUDA_SUCCESS);
 #endif
     CUcontext before = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&before), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before), CUDA_SUCCESS);
     ASSERT_EQ(before, custom_ctx);
 
     const auto wait_status = transport.waitSubBatchOnStream(batch, dev1_stream);
     CUcontext after = nullptr;
-    const auto ctx_query = cuCtxGetCurrent(&after);
+    const auto ctx_query = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after);
 
-    ASSERT_EQ(cuCtxDestroy(custom_ctx), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(custom_ctx), CUDA_SUCCESS);
     ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
     ASSERT_EQ(cudaStreamDestroy(dev1_stream), cudaSuccess);
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);

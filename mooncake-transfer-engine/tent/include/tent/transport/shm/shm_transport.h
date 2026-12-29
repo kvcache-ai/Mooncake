@@ -17,6 +17,7 @@
 
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <queue>
 #include <string>
 
@@ -127,13 +128,16 @@ class ShmTransport : public Transport {
 
     std::string machine_id_;
 
-    struct AllocatedShmEntry {
-        std::string path;
-        size_t length;
+    struct LocalAllocation {
+        std::string path;  // Empty once the backing name has been removed.
+        size_t size;
+        bool releasing = false;
+        bool release_pending = false;
     };
 
+    // Protects the map and each allocation's cleanup state.
     std::mutex shm_path_mutex_;
-    std::unordered_map<void *, AllocatedShmEntry> shm_path_map_;
+    std::unordered_map<void *, std::shared_ptr<LocalAllocation>> shm_path_map_;
 
     std::string cxl_mount_path_;
 

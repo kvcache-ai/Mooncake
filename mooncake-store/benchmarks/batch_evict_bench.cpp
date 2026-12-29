@@ -335,6 +335,7 @@ class BatchEvictBench {
 
     static bool RunOneScale(size_t num_objects) {
         MasterService service(MakeConfig());
+        if (service.Start() != ErrorCode::OK) return false;
         const UUID client_id = generate_uuid();
 
         if (!MountBenchSegment(service, client_id, num_objects) ||
@@ -385,6 +386,7 @@ class BatchEvictBench {
                                   std::chrono::microseconds waiter_delay,
                                   LockProbeTrialResult& result) {
         MasterService service(MakeConfig());
+        if (service.Start() != ErrorCode::OK) return false;
         const UUID client_id = generate_uuid();
 
         if (!MountBenchSegment(service, client_id, num_objects) ||

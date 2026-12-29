@@ -97,7 +97,7 @@ what makes a completion-stage `FAILED` look like a WC error or a dropped
 peer, without a verbs layer.
 
 `FaultProxyTransport` lives under
-`mooncake-transfer-engine/tent/transport/fault_proxy/`. Its policy
+`mooncake-transfer-engine/tent/include/tent/transport/fault_proxy/`. Its policy
 fields are the source of truth; this page does not duplicate them.
 
 ## Installing Fakes Without Bypassing the Runtime
@@ -151,11 +151,12 @@ multi-node hardware CI.
 `findStagingPolicy()` inspects which hardware backends are installed and
 what memory types the request uses, then `ProxyManager` runs the staging
 loop. Swapping FakeTransport into RDMA or TCP does not change that
-decision, and every current trigger is gated on NVLink, MNNVL, or TPU —
-none of which a CPU-only fake replaces. A CPU-only host therefore cannot
-exercise `transferEventLoop` with either real transports or fakes.
-Covering that path is a hardware-runner problem, or a product change to
-the staging policy, not a missing FakeTransport feature.
+decision, and every current trigger is gated on NVLink, MNNVL, TPU, XPU, or
+MLU — none of which a CPU-only fake replaces. On CPU-only Linux hosts,
+`ProxyManager` / `transferEventLoop` can still be exercised by building with
+`USE_TPU=ON`, which runs `tent_tpu_engine_test` and `tent_tpu_staged_route_test`
+against `mock_tpu_pjrt`. Covering the remaining staging paths still requires
+hardware runners.
 
 ## Running
 
@@ -166,15 +167,19 @@ cmake -S . -B build-tent \
   -DBUILD_UNIT_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 
 cmake --build build-tent --target mooncake_common -j
+cmake --build build-tent -j
 ctest --test-dir build-tent/mooncake-transfer-engine/tent/tests \
   --output-on-failure
 ```
 
 `tent_link_group` links `mooncake_common` by archive path, which does
 not create a CMake build-order dependency — build `mooncake_common`
-first. The `tent-ci` `cuda-off` legs in GitHub Actions run the same
-`ctest` directory. The `cuda-on` leg compiles only: runners have no GPU,
-and CUDA stubs would bypass the fakes.
+first, then build the test targets before running `ctest`. The `tent-ci`
+`cuda-off` legs in GitHub Actions run the same `ctest` directory. The `cuda-on`
+leg compiles and runs non-GPU CUDA unit tests
+(`tent_cuda_plugin_context_test`, `tent_cuda_pointer*_test`,
+`tent_nvlink_ipc_attr_test`, `tent_transport_hint_test`) plus Rust lib tests
+(`cargo test --lib`).
 
 Concurrency tests that touch shared runtime maps should also be run
 under ThreadSanitizer (`-fsanitize=thread`). Which binaries those are
@@ -192,6 +197,8 @@ Binaries that are not ctest:
 
 - `tent_metrics_example` — HTTP metrics demo
 - `deadline_promotion_bench` — hot-path microbenchmark
+- `request_submit_bench` — request submission microbenchmark
+- `tent_nvlink_ipc_handle_sharing_test` — built when CUDA is on (not registered with ctest)
 - `tent/benchmark/hip_bandwidth_bench.cpp` — standalone `hipcc` HIP
   bandwidth sweep; CMake does not build it
 

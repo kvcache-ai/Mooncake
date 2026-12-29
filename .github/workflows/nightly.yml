@@ -134,9 +134,9 @@ jobs:
       artifact-prefix: ${{ matrix.artifact-prefix }}
       version-override: ${{ needs.version-stamp.outputs.nightly_version }}
       # Match the release/pre-release wheel matrix (classic stays the default
-      # facade unless MC_USE_TENT=1 is set).
+      # facade unless MC_USE_TENT=1 is set; TENT metrics are compiled in and
+      # stay dormant unless opted in at runtime).
       use-tent: true
-      tent-metrics: ${{ matrix.variant == 'cuda13' && matrix.architecture == 'x86_64' }}
 
   tone-sglang-integration:
     needs: build-wheel-store-rs-tone
@@ -235,16 +235,24 @@ jobs:
         run: |
           mkdir build
           cd build
-          cmake -G Ninja .. -DUSE_MUSA=ON -DUSE_MNNVL=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DUSE_CXL=ON -DUSE_TCP=ON -DWITH_EP=ON -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DENABLE_DEBUG_SYMBOLS=OFF
+          # RelWithDebInfo adds -g even with ENABLE_DEBUG_SYMBOLS disabled.
+          # Keep its optimization and assertion settings without the debug data.
+          cmake -G Ninja .. \
+            -DUSE_MUSA=ON -DUSE_MNNVL=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON \
+            -DUSE_CXL=ON -DUSE_TCP=ON -DWITH_EP=ON \
+            -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DENABLE_DEBUG_SYMBOLS=OFF \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DPARALLEL_HEAVY_COMPILE_JOBS=1
         shell: bash
 
       - name: Build project
         run: |
           cd build
-          # Limit concurrency of Mooncake PG's setup.py build to avoid OOM
+          # The container cannot add swap. Bound both Ninja and PG's setup.py.
           export MAX_JOBS=2
-          # Does not affect the Ninja system
-          cmake --build .
+          cmake --build . --parallel "$MAX_JOBS"
           cmake --install .
         shell: bash
 
@@ -385,6 +393,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android
           df -h
 
+      - name: Set up swap space
+        uses: ./.github/actions/setup-swap
+
       - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@v0.2.24
         with:
@@ -413,12 +424,13 @@ jobs:
             -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DUSE_CUDA=ON \
             -DWITH_P2P_STORE=ON -DWITH_CONDUCTOR=ON \
             -DSTORE_USE_ETCD=ON -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_UNIT_TESTS=ON -DENABLE_SCCACHE=ON
+            -DBUILD_UNIT_TESTS=ON -DENABLE_SCCACHE=ON \
+            -DENABLE_DEBUG_SYMBOLS=OFF -DPARALLEL_HEAVY_COMPILE_JOBS=1
 
       - name: Build project
         run: |
           cd build
-          cmake --build . -j$(nproc)
+          cmake --build . --parallel 3
           sudo -E cmake --install .
 
       - name: Build nvlink_allocator.so
@@ -648,6 +660,9 @@ jobs:
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
 
+      - name: Set up swap space
+        uses: ./.github/actions/setup-swap
+
       - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@v0.2.24
         with:
@@ -676,12 +691,15 @@ jobs:
         run: |
           mkdir build
           cd build
-          cmake -G Ninja .. -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DENABLE_ASAN=ON -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Debug -DENABLE_DEBUG_SYMBOLS=OFF
+          cmake -G Ninja .. \
+            -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON \
+            -DENABLE_ASAN=ON -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Debug \
+            -DENABLE_DEBUG_SYMBOLS=OFF -DPARALLEL_HEAVY_COMPILE_JOBS=1
 
       - name: Build project
         run: |
           cd build
-          cmake --build . --parallel "$(nproc)"
+          cmake --build . --parallel 3
           sudo cmake --install .
 
       - name: Start Metadata Server

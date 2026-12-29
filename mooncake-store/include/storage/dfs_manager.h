@@ -42,6 +42,8 @@ class DfsManager final {
         const DistributedStorageConfig& config, StorageEvictionHost host);
 
     void Start();
+    // Signal the worker without joining it. Call Stop() before restarting.
+    void RequestStop();
     void Stop();
 
     [[nodiscard]] bool IsEnabled() const noexcept {
