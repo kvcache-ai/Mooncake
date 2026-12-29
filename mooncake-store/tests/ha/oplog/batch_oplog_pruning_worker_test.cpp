@@ -13,7 +13,8 @@
 #include <thread>
 #include <vector>
 
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
+#include "metrics/registry.h"
 
 namespace mooncake::test {
 
@@ -436,8 +437,8 @@ TEST(BatchOpLogPruningWorkerTest,
     OpLogBatchStorage storage(cluster, backend);
     BatchOpLogPruningWorker worker(storage, /*chunk_batch_count=*/10,
                                    /*max_batches_per_second=*/50);
-    auto& metrics = HAMetricManager::instance();
-    metrics.reset_batch_oplog_pruner_runtime();
+    auto& metrics = store::metrics::Registry::Default();
+    ResetBatchOpLogPrunerRuntime();
     backend.BlockDelete();
     bool deleted_chunk = false;
     auto run = std::async(std::launch::async,
@@ -453,7 +454,7 @@ TEST(BatchOpLogPruningWorkerTest,
     EXPECT_EQ(1u, backend.delete_calls());
     EXPECT_FALSE(backend.Has(BuildBatchRecordKey(cluster, 1)));
     EXPECT_EQ(1u, backend.get_calls(floor_key));
-    const auto serialized = metrics.serialize_metrics();
+    const auto serialized = metrics.SerializePrometheusText();
     EXPECT_NE(
         std::string::npos,
         serialized.find("mooncake_ha_batch_oplog_pruner_cursor_batch_id 1\n"));
@@ -475,8 +476,8 @@ TEST(BatchOpLogPruningWorkerTest, CountsDeleteRangeFailure) {
               backend.Put(BuildBatchRecordKey(cluster, 1), "record"));
     backend.FailDelete(ErrorCode::ETCD_OPERATION_ERROR);
 
-    auto& metrics = HAMetricManager::instance();
-    metrics.reset_batch_oplog_pruner_runtime();
+    auto& metrics = store::metrics::Registry::Default();
+    ResetBatchOpLogPrunerRuntime();
     OpLogBatchStorage storage(cluster, backend);
     BatchOpLogPruningWorker worker(storage, 10, 50);
     bool deleted_chunk = false;
@@ -485,7 +486,7 @@ TEST(BatchOpLogPruningWorkerTest, CountsDeleteRangeFailure) {
               worker.RunOneChunk(deleted_chunk));
     EXPECT_FALSE(deleted_chunk);
 
-    const auto serialized = metrics.serialize_metrics();
+    const auto serialized = metrics.SerializePrometheusText();
     const std::string metric_name =
         "mooncake_ha_batch_oplog_pruner_errors_total ";
     const auto position = serialized.find("\n" + metric_name);
@@ -507,8 +508,8 @@ TEST(BatchOpLogPruningWorkerTest,
               backend.Put(BuildBatchRecordKey(cluster, 1), "record"));
     backend.FailGetOnCall(floor_key, 2, ErrorCode::ETCD_OPERATION_ERROR);
 
-    auto& metrics = HAMetricManager::instance();
-    metrics.reset_batch_oplog_pruner_runtime();
+    auto& metrics = store::metrics::Registry::Default();
+    ResetBatchOpLogPrunerRuntime();
     OpLogBatchStorage storage(cluster, backend);
     BatchOpLogPruningWorker worker(storage, 10, 50);
     ASSERT_EQ(ErrorCode::OK, worker.Start());
@@ -517,7 +518,7 @@ TEST(BatchOpLogPruningWorkerTest,
         "mooncake_ha_batch_oplog_pruner_errors_total ";
     uint64_t errors = 0;
     for (int i = 0; i < 1000 && errors == 0; ++i) {
-        const auto serialized = metrics.serialize_metrics();
+        const auto serialized = metrics.SerializePrometheusText();
         const auto position = serialized.find("\n" + metric_name);
         ASSERT_NE(std::string::npos, position);
         std::istringstream value(
@@ -527,7 +528,7 @@ TEST(BatchOpLogPruningWorkerTest,
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const auto serialized = metrics.serialize_metrics();
+    const auto serialized = metrics.SerializePrometheusText();
     const auto position = serialized.find("\n" + metric_name);
     ASSERT_NE(std::string::npos, position);
     std::istringstream value(
@@ -547,8 +548,8 @@ TEST(BatchOpLogPruningWorkerTest, StartsAndRetriesWhenInitialFloorReadFails) {
               backend.Put(BuildBatchRecordKey(cluster, 1), "record"));
     backend.FailGetOnCall(floor_key, 1, ErrorCode::ETCD_OPERATION_ERROR);
 
-    auto& metrics = HAMetricManager::instance();
-    metrics.reset_batch_oplog_pruner_runtime();
+    auto& metrics = store::metrics::Registry::Default();
+    ResetBatchOpLogPrunerRuntime();
     OpLogBatchStorage storage(cluster, backend);
     BatchOpLogPruningWorker worker(storage, 10, 50);
     ASSERT_EQ(ErrorCode::OK, worker.Start());
@@ -560,7 +561,7 @@ TEST(BatchOpLogPruningWorkerTest, StartsAndRetriesWhenInitialFloorReadFails) {
 
     EXPECT_EQ(1u, backend.delete_calls());
     EXPECT_FALSE(backend.Has(BuildBatchRecordKey(cluster, 1)));
-    const auto serialized = metrics.serialize_metrics();
+    const auto serialized = metrics.SerializePrometheusText();
     const std::string metric_name =
         "mooncake_ha_batch_oplog_pruner_errors_total ";
     const auto position = serialized.find("\n" + metric_name);

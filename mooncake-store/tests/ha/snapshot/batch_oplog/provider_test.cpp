@@ -1,4 +1,4 @@
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 
 #include <gtest/gtest.h>
@@ -101,7 +101,7 @@ class EmptyBackend final : public HaKvBackend {
 class BatchOpLogSnapshotProviderTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        HAMetricManager::instance().reset_snapshot_runtime(true);
+        ResetSnapshotRuntime(true);
         char pattern[] = "/tmp/mooncake-provider-XXXXXX";
         const char* root = mkdtemp(pattern);
         ASSERT_NE(nullptr, root);
@@ -124,9 +124,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     StandbyMetadataStore metadata;
     StandbySegmentRegistry registry;
     EXPECT_FALSE(provider.RestoreBaseline(metadata, registry));
-    EXPECT_EQ(
-        42u,
-        HAMetricManager::instance().get_snapshot_runtime().compaction_floor);
+    EXPECT_EQ(42u, GetSnapshotRuntime().compaction_floor);
     // A decodable pointer with a missing descriptor/manifest fails before
     // replay too.
     ha::BatchOpLogSnapshotDescriptor descriptor;
@@ -137,11 +135,9 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     descriptor.manifest_size = 1;
     backend.Put(ha::BuildBatchOpLogSnapshotLatestKey("clusterA"),
                 ha::EncodeBatchOpLogSnapshotDescriptor(descriptor));
-    HAMetricManager::instance().reset_snapshot_runtime(true);
+    ResetSnapshotRuntime(true);
     EXPECT_FALSE(provider.RestoreBaseline(metadata, registry));
-    EXPECT_EQ(
-        42u,
-        HAMetricManager::instance().get_snapshot_runtime().compaction_floor);
+    EXPECT_EQ(42u, GetSnapshotRuntime().compaction_floor);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest,
@@ -171,9 +167,7 @@ TEST_F(BatchOpLogSnapshotProviderTest,
     ASSERT_FALSE(result);
     EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, result.error());
     EXPECT_EQ(257u, applier.GetExpectedSequenceId());
-    EXPECT_EQ(
-        256u,
-        HAMetricManager::instance().get_snapshot_runtime().suffix_batches);
+    EXPECT_EQ(256u, GetSnapshotRuntime().suffix_batches);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest, AllAbsentNamespaceIsAnEmptyBaseline) {
@@ -509,10 +503,8 @@ TEST_F(BatchOpLogSnapshotProviderTest, ReturnsFinalCursorAfterSuffixReplay) {
     EXPECT_EQ(1u, result->last_included_batch_id);
     EXPECT_EQ(2u, result->last_applied_seq);
     EXPECT_EQ(2u, result->last_applied_batch_id);
-    EXPECT_EQ(
-        1u, HAMetricManager::instance().get_snapshot_runtime().suffix_batches);
-    EXPECT_EQ(2u,
-              HAMetricManager::instance().get_snapshot_runtime().durable_batch);
+    EXPECT_EQ(1u, GetSnapshotRuntime().suffix_batches);
+    EXPECT_EQ(2u, GetSnapshotRuntime().durable_batch);
 }
 
 TEST_F(BatchOpLogSnapshotProviderTest,

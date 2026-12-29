@@ -12,10 +12,37 @@
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 #endif
 
 namespace mooncake {
+
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+MC_DEFINE_HISTOGRAM(
+    ha_batch_record_batch_bytes, "ha_batch_record_batch_bytes",
+    "Encoded bytes per durable batch-record batch",
+    store::metrics::Histogram::BucketLayout::Pow2(/*min_shift=*/8,
+                                                  /*bucket_count=*/8,
+                                                  /*step_shift=*/2));
+MC_DEFINE_HISTOGRAM(
+    ha_batch_record_encode_latency_us, "ha_batch_record_encode_latency_us",
+    "OpLog batch JSON encoding and checksum latency in microseconds",
+    store::metrics::Histogram::BucketLayout::Explicit(
+        {10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000}));
+MC_DEFINE_HISTOGRAM(
+    ha_batch_record_decode_latency_us, "ha_batch_record_decode_latency_us",
+    "Successful OpLog batch JSON decoding and validation latency in "
+    "microseconds",
+    store::metrics::Histogram::BucketLayout::Explicit(
+        {10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000}));
+MC_DEFINE_HISTOGRAM(ha_batch_record_backend_txn_latency_us,
+                    "ha_batch_record_backend_txn_latency_us",
+                    "HA KV backend Txn attempt latency in microseconds",
+                    store::metrics::Histogram::BucketLayout::Explicit(
+                        {100, 500, 1000, 5000, 10000, 50000, 100000, 500000,
+                         1000000}));
+#endif
+
 namespace {
 
 bool SameBatchRecord(const OpLogBatchRecord& lhs, const OpLogBatchRecord& rhs) {
@@ -374,12 +401,12 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
 #endif
     const std::string encoded_batch = EncodeOpLogBatchRecord(batch);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    HAMetricManager::instance().observe_batch_record_encode_latency_us(
+    ha_batch_record_encode_latency_us.Observe(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - encode_started_at)
             .count());
-    HAMetricManager::instance().observe_batch_record_batch_bytes(
-        encoded_batch.size());
+    ha_batch_record_batch_bytes.Observe(
+        static_cast<int64_t>(encoded_batch.size()));
 #endif
     KvTxn txn;
     if (producer_view_version != nullptr) {
@@ -406,7 +433,7 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
 #endif
         const auto result = backend_.Txn(txn);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        HAMetricManager::instance().observe_batch_record_backend_txn_latency_us(
+        ha_batch_record_backend_txn_latency_us.Observe(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - txn_started_at)
                 .count());
@@ -476,7 +503,7 @@ ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,
         return ErrorCode::INTERNAL_ERROR;
     }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-    HAMetricManager::instance().observe_batch_record_decode_latency_us(
+    ha_batch_record_decode_latency_us.Observe(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - decode_started_at)
             .count());
@@ -525,7 +552,7 @@ ErrorCode OpLogBatchStorage::ReadBatchesAfter(
                 return ErrorCode::INTERNAL_ERROR;
             }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-            HAMetricManager::instance().observe_batch_record_decode_latency_us(
+            ha_batch_record_decode_latency_us.Observe(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - decode_started_at)
                     .count());

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -25,7 +26,9 @@
 #include "ha/ha_types.h"
 #include "master_admin_service.h"
 #include "master_config.h"
-#include "master_metric_manager.h"
+#include "metrics/master_metrics_summary.h"
+#include "metrics/object_metrics.h"
+#include "metrics/registry.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -909,6 +912,132 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminValidationErrors) {
     std::filesystem::remove(policy_path);
 }
 
+TEST_F(MasterAdminServerTest,
+       TenantQuotaMetricsHandleLargeRequestedSumsWithoutOverflow) {
+    const std::string policy_path = WriteTenantQuotaPolicyForTest({});
+    WrappedMasterServiceConfig svc_config;
+    svc_config.default_kv_lease_ttl = 5000;
+    svc_config.enable_metric_reporting = false;
+    svc_config.enable_multi_tenants = true;
+    svc_config.tenant_quota_connector_type = "file";
+    svc_config.tenant_quota_connector_uri = policy_path;
+    auto service = std::make_shared<WrappedMasterService>(svc_config);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "quota_overflow_segment";
+    segment.base = 0x700000000;
+    segment.size = 2000;
+    UUID client_id = generate_uuid();
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    // Second instance with no service delegate verifies per-instance isolation.
+    int isolated_port = getFreeTcpPort();
+    MasterAdminServer isolated_admin(static_cast<uint16_t>(isolated_port),
+                                     false);
+    ASSERT_TRUE(isolated_admin.Start());
+
+    auto extract_metric_value = [](const std::string& body,
+                                   const std::string& metric_name) {
+        const std::string prefix = "\n" + metric_name + " ";
+        size_t pos = body.find(prefix);
+        if (pos == std::string::npos) {
+            return std::string{};
+        }
+        pos += prefix.size();
+        const size_t end = body.find('\n', pos);
+        return body.substr(pos, end == std::string::npos ? end : end - pos);
+    };
+
+    // 1. Two legal 2^62 policies sum to 2^63 (INT64_MAX + 1): must remain
+    // exact unsigned 9223372036854775808, not overflow to -9223372036854775808.
+    constexpr const char* kTwoPow62 = "4611686018427387904";
+    ASSERT_EQ(HttpPutJson(
+                  port, "/api/v1/tenant_quotas?tenant_id=tenant-a",
+                  std::string("{\"requested_quota_bytes\":") + kTwoPow62 + "}")
+                  .http_status,
+              200);
+    ASSERT_EQ(HttpPutJson(
+                  port, "/api/v1/tenant_quotas?tenant_id=tenant-b",
+                  std::string("{\"requested_quota_bytes\":") + kTwoPow62 + "}")
+                  .http_status,
+              200);
+
+    auto metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    EXPECT_NE(metrics.body.find(
+                  "mooncake_tenant_quota_requested_bytes{tenant_id=\"tenant-a\""
+                  "} 4611686018427387904\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.body.find(
+                  "mooncake_tenant_quota_requested_bytes{tenant_id=\"tenant-b\""
+                  "} 4611686018427387904\n"),
+              std::string::npos);
+    EXPECT_EQ(extract_metric_value(metrics.body,
+                                   "mooncake_tenant_quota_requested_bytes_sum"),
+              "9223372036854775808");
+
+    auto isolated_metrics = HttpGet(isolated_port, "/metrics");
+    ASSERT_EQ(isolated_metrics.http_status, 200);
+    EXPECT_EQ(isolated_metrics.body.find("tenant-a"), std::string::npos);
+    EXPECT_EQ(
+        isolated_metrics.body.find("mooncake_tenant_quota_requested_bytes_sum"),
+        std::string::npos);
+
+    // 2. Two INT64_MAX (2^63 - 1) policies sum to 2^64 - 2: exact uint64_t.
+    constexpr const char* kInt64Max = "9223372036854775807";
+    ASSERT_EQ(HttpPutJson(
+                  port, "/api/v1/tenant_quotas?tenant_id=tenant-a",
+                  std::string("{\"requested_quota_bytes\":") + kInt64Max + "}")
+                  .http_status,
+              200);
+    ASSERT_EQ(HttpPutJson(
+                  port, "/api/v1/tenant_quotas?tenant_id=tenant-b",
+                  std::string("{\"requested_quota_bytes\":") + kInt64Max + "}")
+                  .http_status,
+              200);
+
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    EXPECT_NE(metrics.body.find(
+                  "mooncake_tenant_quota_requested_bytes{tenant_id=\"tenant-a\""
+                  "} 9223372036854775807\n"),
+              std::string::npos);
+    EXPECT_EQ(extract_metric_value(metrics.body,
+                                   "mooncake_tenant_quota_requested_bytes_sum"),
+              "18446744073709551614");
+
+    // 3. Three INT64_MAX policies exceed UINT64_MAX (~2.767e19): must emit a
+    // finite positive double gauge without wrapping modulo 2^64.
+    ASSERT_EQ(HttpPutJson(
+                  port, "/api/v1/tenant_quotas?tenant_id=tenant-c",
+                  std::string("{\"requested_quota_bytes\":") + kInt64Max + "}")
+                  .http_status,
+              200);
+
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    const std::string over_u64 = extract_metric_value(
+        metrics.body, "mooncake_tenant_quota_requested_bytes_sum");
+    ASSERT_FALSE(over_u64.empty());
+    EXPECT_NE(over_u64.front(), '-');
+    const double parsed = std::stod(over_u64);
+    EXPECT_TRUE(std::isfinite(parsed));
+    EXPECT_GT(parsed, 2.7e19);
+    EXPECT_LT(parsed, 2.8e19);
+
+    isolated_admin.Stop();
+    admin.Stop();
+    std::filesystem::remove(policy_path);
+}
+
 TEST_F(MasterAdminServerTest, TenantQuotaAdminDisabledModeReturns409) {
     WrappedMasterServiceConfig svc_config;
     svc_config.default_kv_lease_ttl = 5000;
@@ -1056,31 +1185,26 @@ TEST_F(MasterAdminServerWithServiceTest,
         std::string("{\"keys\":[\"") + kDefaultKey + "\"],\"ttl_ms\":60000}";
     const auto unpin = std::string("{\"keys\":[\"") + kDefaultKey + "\"]}";
     ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin).http_status, 200);
-    const auto baseline =
-        MasterMetricManager::instance().get_soft_pin_key_count();
+    const auto baseline = master_soft_pin_key_count.Value();
     const std::vector<std::string> suffixes = {
         " trailing-garbage", " {}", "\n[]", std::string(1, '\0'), "\v"};
     for (const auto& suffix : suffixes) {
         EXPECT_EQ(HttpPostJson("/api/v1/soft_pin", pin + suffix).http_status,
                   400);
-        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-                  baseline);
+        EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
     }
     ASSERT_EQ(HttpPostJson("/api/v1/soft_pin", pin + " \t\r\n").http_status,
               200);
-    ASSERT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline + 1);
+    ASSERT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     for (const auto& suffix : suffixes) {
         EXPECT_EQ(
             HttpPostJson("/api/v1/soft_unpin", unpin + suffix).http_status,
             400);
-        EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-                  baseline + 1);
+        EXPECT_EQ(master_soft_pin_key_count.Value(), baseline + 1);
     }
     ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin", unpin + " \t\r\n").http_status,
               200);
-    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
-              baseline);
+    EXPECT_EQ(master_soft_pin_key_count.Value(), baseline);
 }
 
 TEST_F(MasterAdminServerWithServiceTest, BatchRemoveHttpReturnsPerKeyResults) {
@@ -1165,8 +1289,9 @@ TEST_F(MasterAdminServerWithServiceTest, QueryKeyReturnsDataForExistingKey) {
 
 TEST_F(MasterAdminServerWithServiceTest, QueryKeyDoesNotIncrementReadMetrics) {
     auto read_counter = [](const std::string& name) -> int64_t {
+        EnsureMasterMetricsRegistered();
         std::istringstream metrics(
-            MasterMetricManager::instance().serialize_metrics());
+            store::metrics::Registry::Default().SerializePrometheusText());
         std::string line;
         while (std::getline(metrics, line)) {
             if (line.starts_with(name + " ")) {

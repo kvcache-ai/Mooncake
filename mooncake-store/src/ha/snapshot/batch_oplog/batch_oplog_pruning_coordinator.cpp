@@ -11,7 +11,7 @@
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "ha/snapshot/snapshot_maintenance_lease.h"
 
-#include "ha_metric_manager.h"
+#include "metrics/ha_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -102,8 +102,7 @@ BatchOpLogPruningCoordinator::BatchOpLogPruningCoordinator(
 ErrorCode BatchOpLogPruningCoordinator::Run(
     const SnapshotMaintenanceLease& lease,
     const std::function<bool()>& cancelled) {
-    HAMetricManager::SnapshotOperationTimer metric_timer(
-        HAMetricManager::SnapshotOperation::Prune);
+    SnapshotOperationTimer metric_timer(SnapshotOperation::Prune);
     const auto latest_key = ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
     const auto fallback_key =
         ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
@@ -119,16 +118,14 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     };
     if (stopped()) return ErrorCode::ETCD_TRANSACTION_FAIL;
 
-    HAMetricManager::instance().update_snapshot_runtime(
-        [](auto& metrics) { metrics.candidate_floor = 0; });
+    UpdateSnapshotRuntime([](auto& metrics) { metrics.candidate_floor = 0; });
     std::string latest, fallback, old_floor;
     auto error = backend_.Get(latest_key, latest);
     if (error != ErrorCode::OK) return error;
     error = backend_.Get(fallback_key, fallback);
     // The first publication has no redundant recovery baseline yet.
     if (error == ErrorCode::ETCD_KEY_NOT_EXIST) {
-        HAMetricManager::instance().record_snapshot_skip(
-            HAMetricManager::SnapshotSkipReason::NoFallback);
+        RecordSnapshotSkip(SnapshotSkipReason::NoFallback);
         return metric_timer.Success(ErrorCode::OK);
     }
     if (error != ErrorCode::OK) return error;
@@ -141,12 +138,11 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     const uint64_t candidate = fallback_descriptor->last_included_batch_id;
     if (latest_descriptor->snapshot_id == fallback_descriptor->snapshot_id ||
         latest_descriptor->last_included_batch_id <= candidate) {
-        HAMetricManager::instance().record_snapshot_skip(
-            HAMetricManager::SnapshotSkipReason::InvalidPair);
+        RecordSnapshotSkip(SnapshotSkipReason::InvalidPair);
         return metric_timer.Success(ErrorCode::OK);
     }
 
-    HAMetricManager::instance().update_snapshot_runtime(
+    UpdateSnapshotRuntime(
         [&](auto& metrics) { metrics.candidate_floor = candidate; });
     uint64_t floor = 0;
     error = backend_.Get(floor_key, old_floor);
@@ -158,13 +154,12 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
         if (parsed.ec != std::errc() ||
             parsed.ptr != old_floor.data() + old_floor.size())
             return ErrorCode::INTERNAL_ERROR;
-        HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+        UpdateSnapshotRuntime([&](auto& metrics) {
             metrics.compaction_floor =
                 std::max(metrics.compaction_floor, floor);
         });
         if (candidate < floor) {
-            HAMetricManager::instance().record_snapshot_skip(
-                HAMetricManager::SnapshotSkipReason::FloorAhead);
+            RecordSnapshotSkip(SnapshotSkipReason::FloorAhead);
             return metric_timer.Success(ErrorCode::OK);
         }
     }
@@ -197,7 +192,7 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     txn.puts.push_back({.key = floor_key, .value = std::to_string(candidate)});
     error = backend_.Txn(txn);
     if (error != ErrorCode::OK) return error;
-    HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
+    UpdateSnapshotRuntime([&](auto& metrics) {
         metrics.compaction_floor =
             std::max(metrics.compaction_floor, candidate);
         metrics.floor_advances_total += candidate > floor;

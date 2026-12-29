@@ -21,9 +21,9 @@
 
 #include <xxhash.h>
 
-#include "ha_metric_manager.h"
 #include "master_service.h"
 #include "metadata_store.h"
+#include "metrics/ha_metrics.h"
 #include "ha/common/advancing_suffix_lag_backend.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
@@ -671,8 +671,7 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithLocalState) {
     EXPECT_GE(service_->GetMetadataCount(), 1u);
     service_->Stop();
     EXPECT_EQ(StandbyState::STOPPED, service_->GetState());
-    auto& metrics = HAMetricManager::instance();
-    metrics.set_oplog_applied_sequence_id(0);
+    ha_oplog_applied_sequence_id.Set(0);
 
     ASSERT_EQ(ErrorCode::OK,
               service_->Start("primary", oplog_endpoints_, cluster_id_));
@@ -681,7 +680,7 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithLocalState) {
     EXPECT_GE(service_->GetMetadataCount(), 1u);
     // No new entries after restart, so only the recovered baseline can have
     // restored the gauge.
-    EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
+    EXPECT_EQ(1, ha_oplog_applied_sequence_id.Value());
 }
 
 TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
@@ -694,8 +693,7 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
     config_.enable_snapshot_bootstrap = false;
     config_.oplog_poll_interval_ms = 1;
     service_ = CreateOplogFollowingStandby(config_, cluster_id_, backend);
-    auto& metrics = HAMetricManager::instance();
-    metrics.set_oplog_applied_sequence_id(42);
+    ha_oplog_applied_sequence_id.Set(42);
 
     ASSERT_EQ(ErrorCode::OK,
               service_->Start("primary", oplog_endpoints_, cluster_id_));
@@ -704,7 +702,7 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_WithoutLocalState) {
     EXPECT_EQ(0u, service_->GetMetadataCount());
     // A zero baseline must overwrite a stale gauge value.
     EXPECT_EQ(0u, service_->GetSyncStatus().applied_seq_id);
-    EXPECT_EQ(0, metrics.get_oplog_applied_sequence_id());
+    EXPECT_EQ(0, ha_oplog_applied_sequence_id.Value());
 }
 
 // ========== 6.1.6 Metadata operation tests ==========
@@ -1022,7 +1020,7 @@ TEST_F(HotStandbyServiceTest, TestReplicationLoop_UpdatesMetrics) {
               service_->Start("primary", oplog_endpoints_, cluster_id_));
     ASSERT_TRUE(WaitForAppliedSequence(*service_, 1));
     EXPECT_EQ(static_cast<int64_t>(StandbyState::WATCHING),
-              HAMetricManager::instance().get_standby_state());
+              ha_standby_state.Value());
     EXPECT_GE(service_->GetSyncStatus().applied_seq_id, 1u);
     service_->Stop();
     EXPECT_EQ(StandbyState::STOPPED, service_->GetState());

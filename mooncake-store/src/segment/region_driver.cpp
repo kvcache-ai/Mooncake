@@ -4,7 +4,7 @@
 #include <map>
 #include <utility>
 
-#include "master_metric_manager.h"
+#include "metrics/storage_metrics.h"
 
 namespace mooncake {
 namespace {
@@ -218,16 +218,16 @@ tl::expected<RegionResource*, ErrorCode> MemoryRegionDriver::Adopt(
 CxlRegionDriver::CxlRegionDriver(
     std::shared_ptr<BufferAllocatorBase> global_allocator)
     : global_allocator_(std::move(global_allocator)) {
-    MasterMetricManager::instance().inc_total_mem_capacity(
-        global_allocator_->getSegmentName(), global_allocator_->capacity());
+    IncTotalMemCapacity(global_allocator_->getSegmentName(),
+                        static_cast<int64_t>(global_allocator_->capacity()));
 }
 
 CxlRegionDriver::~CxlRegionDriver() {
     const std::string name = global_allocator_->getSegmentName();
-    auto& metrics = MasterMetricManager::instance();
-    metrics.dec_total_mem_capacity(name, global_allocator_->capacity());
-    if (metrics.get_segment_total_mem_capacity(name) == 0) {
-        metrics.remove_segment_metrics(name);
+    DecTotalMemCapacity(name,
+                        static_cast<int64_t>(global_allocator_->capacity()));
+    if (GetSegmentTotalMemCapacity(name) == 0) {
+        RemoveSegmentMetrics(name);
     }
 }
 

@@ -12,7 +12,7 @@
 #include "common/network.h"
 #include "master_client.h"
 #include "master_config.h"
-#include "master_metric_manager.h"
+#include "metrics/object_metrics.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -77,9 +77,7 @@ class SoftPinRpcTest : public ::testing::Test {
         std::filesystem::remove(policy_path_, ignored);
     }
 
-    int64_t PinCount() {
-        return MasterMetricManager::instance().get_soft_pin_key_count();
-    }
+    int64_t PinCount() { return master_soft_pin_key_count.Value(); }
 
     UUID client_id_ = generate_uuid();
     std::filesystem::path policy_path_;

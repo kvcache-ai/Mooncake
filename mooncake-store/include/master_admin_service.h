@@ -18,6 +18,10 @@
 
 namespace mooncake {
 
+namespace store::metrics {
+class MetricCollector;
+}  // namespace store::metrics
+
 extern const uint64_t kMetricReportIntervalSeconds;
 
 class WrappedMasterService;
@@ -62,7 +66,8 @@ class MasterAdminServer {
 
     std::string BuildMetricsText() const;
 
-    std::string BuildTenantQuotaMetricsText() const;
+    void CollectTenantQuotaMetrics(
+        store::metrics::MetricCollector& collector) const;
 
     std::string BuildMetricsSummaryText() const;
 

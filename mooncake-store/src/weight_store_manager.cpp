@@ -1,20 +1,111 @@
 #include "weight_store_manager.h"
 #include "weight_residency_planner.h"
 
-#include "master_metric_manager.h"
+#include "metrics/weight_metrics.h"
 
+#include <array>
 #include <chrono>
 #include <algorithm>
 #include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_set>
 
 #include <glog/logging.h>
 
 namespace mooncake {
+
+MC_DEFINE_FAMILY(master_weight_revisions, ::mooncake::store::metrics::Gauge,
+                 "master_weight_revisions",
+                 "Current managed weight revisions by availability",
+                 "availability");
+MC_DEFINE_FAMILY(master_weight_revision_residency,
+                 ::mooncake::store::metrics::Gauge,
+                 "master_weight_revision_residency",
+                 "Current managed weight revisions by residency", "residency");
+MC_DEFINE_GAUGE(master_weight_active_leases, "master_weight_active_leases",
+                "Current unexpired managed weight revision leases");
+MC_DEFINE_GAUGE(master_weight_pending_operations,
+                "master_weight_pending_operations",
+                "Current unfinished managed weight residency operations");
+MC_DEFINE_GAUGE(
+    master_weight_oldest_operation_age_ms,
+    "master_weight_oldest_operation_age_ms",
+    "Age in milliseconds of the oldest unfinished weight operation");
+MC_DEFINE_COUNTER(master_weight_reconciliation_failures_total,
+                  "master_weight_reconciliation_failures_total",
+                  "Total managed weight reconciliation failures");
+
+void ProjectWeightMetadata(const WeightMetadataSnapshot& snapshot,
+                           uint64_t now_ms) {
+    static constexpr std::array<std::string_view, 5> kAvailabilityLabels = {
+        "importing", "ready", "degraded", "deleting", "deleted"};
+    static constexpr std::array<std::string_view, 5> kResidencyLabels = {
+        "unknown", "hot", "cold", "mixed", "absent"};
+
+    static std::once_flag init_flag;
+    static std::array<store::metrics::Gauge*, 5> availability_handles{};
+    static std::array<store::metrics::Gauge*, 5> residency_handles{};
+    std::call_once(init_flag, [] {
+        for (size_t i = 0; i < kAvailabilityLabels.size(); ++i) {
+            availability_handles[i] =
+                &master_weight_revisions.Add({kAvailabilityLabels[i]});
+        }
+        for (size_t i = 0; i < kResidencyLabels.size(); ++i) {
+            residency_handles[i] =
+                &master_weight_revision_residency.Add({kResidencyLabels[i]});
+        }
+    });
+
+    // Single pass over snapshot.metadata for both availability and residency.
+    std::array<int64_t, 5> availability_counts{};
+    std::array<int64_t, 5> residency_counts{};
+    for (const auto& metadata : snapshot.metadata) {
+        const auto avail_idx = static_cast<size_t>(metadata.availability);
+        if (avail_idx < availability_counts.size()) {
+            ++availability_counts[avail_idx];
+        }
+        const auto res_idx = static_cast<size_t>(metadata.residency);
+        if (res_idx < residency_counts.size()) {
+            ++residency_counts[res_idx];
+        }
+    }
+    for (size_t i = 0; i < availability_handles.size(); ++i) {
+        availability_handles[i]->Set(availability_counts[i]);
+    }
+    for (size_t i = 0; i < residency_handles.size(); ++i) {
+        residency_handles[i]->Set(residency_counts[i]);
+    }
+
+    int64_t active_leases = 0;
+    for (const auto& lease : snapshot.leases) {
+        if (lease.expires_at_ms > now_ms) {
+            ++active_leases;
+        }
+    }
+    master_weight_active_leases.Set(active_leases);
+
+    int64_t pending_operations = 0;
+    uint64_t oldest_age_ms = 0;
+    for (const auto& operation : snapshot.operations) {
+        if (operation.message == "completed") {
+            continue;
+        }
+        ++pending_operations;
+        if (now_ms >= operation.started_at_ms) {
+            oldest_age_ms =
+                std::max(oldest_age_ms, now_ms - operation.started_at_ms);
+        }
+    }
+    master_weight_pending_operations.Set(pending_operations);
+    master_weight_oldest_operation_age_ms.Set(static_cast<int64_t>(
+        std::min(oldest_age_ms,
+                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
+}
+
 namespace {
 
 uint64_t WeightNowMs() {
@@ -1297,8 +1388,7 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
         }
         ++actions;
         if (!PersistAndPublishWeightLeaseMutation(*current)) {
-            MasterMetricManager::instance()
-                .inc_weight_reconciliation_failures();
+            master_weight_reconciliation_failures_total.Increment(1);
         }
     }
 
@@ -1374,8 +1464,7 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
             if (!mutation || !PersistAndPublishWeightMutation(*mutation)) {
                 std::lock_guard activity_lock(activity->mutex);
                 activity->closing = false;
-                MasterMetricManager::instance()
-                    .inc_weight_reconciliation_failures();
+                master_weight_reconciliation_failures_total.Increment(1);
                 continue;
             }
             continue;
@@ -1387,16 +1476,14 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
         ++actions;
         if (!reconciled &&
             reconciled.error() != WeightManagementError::STALE_GENERATION) {
-            MasterMetricManager::instance()
-                .inc_weight_reconciliation_failures();
+            master_weight_reconciliation_failures_total.Increment(1);
         }
     }
 
     if (examined != 0) {
         weight_reconciliation_offset_ = (start + examined) % revision_count;
     }
-    MasterMetricManager::instance().project_weight_metadata(
-        weight_metadata_.ExportSnapshot(), now_ms);
+    ProjectWeightMetadata(weight_metadata_.ExportSnapshot(), now_ms);
     return actions;
 }
 

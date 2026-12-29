@@ -23,8 +23,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "master_metric_manager.h"
 #include "metadata/lease_eviction_index.h"
+#include "metrics/master_domain_metrics.h"
 #include "random.h"
 #include "types.h"
 
@@ -277,10 +277,6 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
         return 0;
     }
 
-    static MasterMetricManager& Metrics() {
-        return MasterMetricManager::instance();
-    }
-
     // Polls `done` until it holds or `limit` passes.
     static bool WaitFor(const std::function<bool()>& done,
                         std::chrono::milliseconds limit = seconds(30)) {
@@ -299,7 +295,7 @@ class OffloadOnEvictAsyncTest : public ::testing::Test {
     static bool WaitForAStall(MasterServiceTestPeer& peer) {
         return WaitFor([&peer] {
             peer.PublishOffloadGaugesForTesting();
-            return Metrics().get_offload_evict_stalled_bytes() > 0;
+            return master_offload_evict_stalled_bytes.Value() > 0;
         });
     }
 };
@@ -405,11 +401,11 @@ TEST_F(OffloadOnEvictAsyncTest, ALandedCopyFreesTheMemory) {
     MasterServiceTestPeer peer(*service);
     const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
     Put(*service, owner, "k", seconds(10));
-    const int64_t freed = Metrics().get_offload_evict_freed();
-    const int64_t freed_bytes = Metrics().get_offload_evict_freed_bytes();
-    const int64_t writes = Metrics().get_offload_evict_write_latency_count();
-    const int64_t frees = Metrics().get_offload_evict_free_latency_count();
-    const int64_t lease_waits = Metrics().get_offload_evict_lease_wait();
+    const int64_t freed = master_offload_evict_freed_total.Value();
+    const int64_t freed_bytes = master_offload_evict_freed_bytes_total.Value();
+    const int64_t writes = master_offload_evict_write_latency_ms.Count();
+    const int64_t frees = master_offload_evict_free_latency_ms.Count();
+    const int64_t lease_waits = master_offload_evict_lease_wait_total.Value();
 
     peer.RunBatchEvictForTesting(1.0, 1.0);
     ASSERT_EQ(Take(*service, owner), std::vector<std::string>{"k"});
@@ -422,13 +418,13 @@ TEST_F(OffloadOnEvictAsyncTest, ALandedCopyFreesTheMemory) {
     EXPECT_FALSE(held.offloading);
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 0u);
     EXPECT_EQ(peer.OffloadsInFlight().bytes(), 0u);
-    EXPECT_EQ(Metrics().get_offload_evict_freed(), freed + 1);
-    EXPECT_EQ(Metrics().get_offload_evict_freed_bytes(),
+    EXPECT_EQ(master_offload_evict_freed_total.Value(), freed + 1);
+    EXPECT_EQ(master_offload_evict_freed_bytes_total.Value(),
               freed_bytes + static_cast<int64_t>(kObject));
     // One write and one free timed from the queueing; no lease to wait for.
-    EXPECT_EQ(Metrics().get_offload_evict_write_latency_count(), writes + 1);
-    EXPECT_EQ(Metrics().get_offload_evict_free_latency_count(), frees + 1);
-    EXPECT_EQ(Metrics().get_offload_evict_lease_wait(), lease_waits);
+    EXPECT_EQ(master_offload_evict_write_latency_ms.Count(), writes + 1);
+    EXPECT_EQ(master_offload_evict_free_latency_ms.Count(), frees + 1);
+    EXPECT_EQ(master_offload_evict_lease_wait_total.Value(), lease_waits);
     // Written once: a later round has nothing left to queue.
     peer.RunBatchEvictForTesting(1.0, 1.0);
     EXPECT_TRUE(Take(*service, owner).empty());
@@ -448,10 +444,11 @@ TEST_F(OffloadOnEvictAsyncTest, AReaderDuringTheCopyKeepsTheMemoryForItsLease) {
     MasterServiceTestPeer peer(*service);
     const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
     Put(*service, owner, "k", seconds(10));
-    const int64_t kept = Metrics().get_offload_evict_kept("read_again");
-    const int64_t writes = Metrics().get_offload_evict_write_latency_count();
-    const int64_t frees = Metrics().get_offload_evict_free_latency_count();
-    const int64_t lease_waits = Metrics().get_offload_evict_lease_wait();
+    const int64_t kept =
+        master_offload_evict_kept_total.TryRead({"read_again"}).value_or(0);
+    const int64_t writes = master_offload_evict_write_latency_ms.Count();
+    const int64_t frees = master_offload_evict_free_latency_ms.Count();
+    const int64_t lease_waits = master_offload_evict_lease_wait_total.Value();
 
     peer.RunBatchEvictForTesting(1.0, 1.0);
     ASSERT_EQ(Take(*service, owner), std::vector<std::string>{"k"});
@@ -469,11 +466,13 @@ TEST_F(OffloadOnEvictAsyncTest, AReaderDuringTheCopyKeepsTheMemoryForItsLease) {
     EXPECT_EQ(Due(*service, std::chrono::minutes(2)),
               std::vector<std::string>{"k"});
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 0u);
-    EXPECT_EQ(Metrics().get_offload_evict_kept("read_again"), kept + 1);
+    EXPECT_EQ(
+        master_offload_evict_kept_total.TryRead({"read_again"}).value_or(0),
+        kept + 1);
     // The copy was written, but its memory waits for the reader's lease.
-    EXPECT_EQ(Metrics().get_offload_evict_write_latency_count(), writes + 1);
-    EXPECT_EQ(Metrics().get_offload_evict_free_latency_count(), frees);
-    EXPECT_EQ(Metrics().get_offload_evict_lease_wait(), lease_waits + 1);
+    EXPECT_EQ(master_offload_evict_write_latency_ms.Count(), writes + 1);
+    EXPECT_EQ(master_offload_evict_free_latency_ms.Count(), frees);
+    EXPECT_EQ(master_offload_evict_lease_wait_total.Value(), lease_waits + 1);
 
     ExpireLease(*service, "k");
     peer.RunBatchEvictForTesting(1.0, 1.0);
@@ -540,7 +539,7 @@ TEST_F(OffloadOnEvictAsyncTest, AFullOwnerHoldsBackOnlyItsOwnObjects) {
         Put(*service, a, "a" + std::to_string(i), seconds(100 - i));
     }
     Put(*service, b, "b0", seconds(10));
-    const int64_t no_room = Metrics().get_offload_evict_no_room();
+    const int64_t no_room = master_offload_evict_no_room_total.Value();
 
     peer.RunBatchEvictForTesting(1.0, 1.0);
 
@@ -549,7 +548,7 @@ TEST_F(OffloadOnEvictAsyncTest, AFullOwnerHoldsBackOnlyItsOwnObjects) {
     EXPECT_EQ(Take(*service, b), std::vector<std::string>{"b0"});
     EXPECT_EQ(peer.OffloadsInFlight().objects(a.client_id), 2u);
     EXPECT_EQ(peer.OffloadsInFlight().objects(b.client_id), 1u);
-    EXPECT_EQ(Metrics().get_offload_evict_no_room(), no_room + 2);
+    EXPECT_EQ(master_offload_evict_no_room_total.Value(), no_room + 2);
     // Kept, not dropped.
     EXPECT_EQ(Inspect(*service, "a3").memory, 1u);
     EXPECT_FALSE(Inspect(*service, "a3").offloading);
@@ -631,7 +630,8 @@ TEST_F(OffloadOnEvictAsyncTest, PutsOverTheWatermarkDoNotEndTheBackoff) {
     ASSERT_EQ(peer.OffloadsInFlight().objects(owner.client_id), 1u);
 
     const int64_t ticks_before =
-        Metrics().get_offload_evict_round_skipped("no_room");
+        master_offload_evict_round_skipped_total.TryRead({"no_room"})
+            .value_or(0);
     const auto start = std::chrono::steady_clock::now();
     constexpr int kPuts = 300;
     for (int i = 0; i < kPuts; ++i) {
@@ -642,7 +642,9 @@ TEST_F(OffloadOnEvictAsyncTest, PutsOverTheWatermarkDoNotEndTheBackoff) {
                                 std::chrono::steady_clock::now() - start)
                                 .count();
     const int64_t ticks =
-        Metrics().get_offload_evict_round_skipped("no_room") - ticks_before;
+        master_offload_evict_round_skipped_total.TryRead({"no_room"})
+            .value_or(0) -
+        ticks_before;
     // At most one tick per backoff, and one at each edge: not one per put,
     // nor one per idle_sleep (10 ms).
     EXPECT_LE(ticks, elapsed_ms / kBackoffMs + 2)
@@ -661,20 +663,20 @@ TEST_F(OffloadOnEvictAsyncTest, AFailedAllocationWaitsForTheLandingsInFlight) {
     peer.RunBatchEvictForTesting(0.5, 0.5);
     ASSERT_EQ(peer.OffloadsInFlight().objects(), 2u);  // 2 MiB in flight
 
-    const int64_t waits = Metrics().get_offload_evict_waited_for_frees();
+    const int64_t waits = master_offload_evict_waited_for_frees_total.Value();
     MasterServiceTestPeer::NeedMemEviction(*service) = true;
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(),
               Tick::kWaitForLandings);
     EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(*service).load());
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 2u);
-    EXPECT_EQ(Metrics().get_offload_evict_waited_for_frees(), waits + 1);
+    EXPECT_EQ(master_offload_evict_waited_for_frees_total.Value(), waits + 1);
 
     // With less in flight than a round frees, the failed allocation runs one.
     Land(*service, owner, Take(*service, owner));
     MasterServiceTestPeer::NeedMemEviction(*service) = true;
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kRan);
     EXPECT_GT(peer.OffloadsInFlight().objects(), 0u);
-    EXPECT_EQ(Metrics().get_offload_evict_waited_for_frees(), waits + 1);
+    EXPECT_EQ(master_offload_evict_waited_for_frees_total.Value(), waits + 1);
 }
 
 // One owner's store took its copies and hangs. Once it has made no progress
@@ -724,7 +726,7 @@ TEST_F(OffloadOnEvictAsyncTest, AStuckOwnerDoesNotStallThePool) {
     ASSERT_TRUE(WaitForAStall(peer));
     EXPECT_GE(drive(100), 95);
     EXPECT_EQ(peer.OffloadsInFlight().objects(b.client_id), stuck);
-    EXPECT_GT(Metrics().get_offload_evict_freed(), 0);
+    EXPECT_GT(master_offload_evict_freed_total.Value(), 0);
     // A tenant run does not count B's stuck copies either.
     const uint64_t before = peer.OffloadsInFlight().objects(a.client_id);
     peer.EvictNamespaceMemory(TenantId::Default(), kObject);
@@ -756,7 +758,7 @@ TEST_F(OffloadOnEvictAsyncTest, ASlowOwnerCountsUntilItStalls) {
     ASSERT_TRUE(WaitForAStall(peer));
     EXPECT_EQ(peer.RunAsyncOffloadEvictionTickForTesting(), Tick::kNoRoom);
     peer.PublishOffloadGaugesForTesting();
-    EXPECT_EQ(Metrics().get_offload_evict_stalled_bytes(),
+    EXPECT_EQ(master_offload_evict_stalled_bytes.Value(),
               static_cast<int64_t>(2 * kObject));
     // A landing is progress again.
     Land(*service, owner, {taken[2]});
@@ -834,11 +836,11 @@ TEST_F(OffloadOnEvictAsyncTest, ALateReportOfAnEndedCopyIsNotRegistered) {
     ASSERT_NE(tokens_["k"], 0u);
     peer.DiscardExpiredForTesting(std::chrono::system_clock::now() +
                                   std::chrono::hours(1));
-    const int64_t stale = Metrics().get_offload_evict_stale_landing();
+    const int64_t stale = master_offload_evict_stale_landings_total.Value();
 
     Land(*service, owner, {"k"});
 
-    EXPECT_EQ(Metrics().get_offload_evict_stale_landing(), stale + 1);
+    EXPECT_EQ(master_offload_evict_stale_landings_total.Value(), stale + 1);
     const Held held = Inspect(*service, "k");
     EXPECT_EQ(held.memory, 1u);
     EXPECT_EQ(held.disk, 0u);
@@ -929,7 +931,7 @@ TEST_F(OffloadOnEvictAsyncTest, ARemoveCancelsAQueuedCopyAndDetachesATakenOne) {
     EXPECT_EQ(Sorted(Take(*service, owner)),
               (std::vector<std::string>{"k1", "k2"}));
     const uint64_t source = SourceAddress(*service, "k1");
-    const int64_t detached = Metrics().get_offload_evict_detached();
+    const int64_t detached = master_offload_evict_detached_total.Value();
 
     EXPECT_TRUE(service->Remove("k1", TenantId::Default(), true));
     EXPECT_FALSE(Inspect(*service, "k1").exists);
@@ -943,7 +945,7 @@ TEST_F(OffloadOnEvictAsyncTest, ARemoveCancelsAQueuedCopyAndDetachesATakenOne) {
     EXPECT_EQ(upsert.error(), ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     EXPECT_EQ(service->RemoveAll(true), 1);
     EXPECT_FALSE(Inspect(*service, "k2").exists);
-    EXPECT_EQ(Metrics().get_offload_evict_detached(), detached + 2);
+    EXPECT_EQ(master_offload_evict_detached_total.Value(), detached + 2);
     EXPECT_EQ(peer.OffloadsInFlight().detached_sources(), 2u);
 
     // The detached memory is not handed to the next write ...
@@ -984,13 +986,13 @@ TEST_F(OffloadOnEvictAsyncTest, AWeightMoveKeepsItsSourceButTakesNoRoom) {
     EXPECT_NE(tokens_["w0"], 0u);
     EXPECT_NE(tokens_["w1"], tokens_["w0"]);
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 0u);
-    const int64_t detached = Metrics().get_offload_evict_detached();
+    const int64_t detached = master_offload_evict_detached_total.Value();
 
     for (const std::string key : {"w0", "w1", "w2"}) {
         EXPECT_TRUE(service->Remove(key, TenantId::Default(), true));
         EXPECT_FALSE(Inspect(*service, key).exists);
     }
-    EXPECT_EQ(Metrics().get_offload_evict_detached(), detached + 3);
+    EXPECT_EQ(master_offload_evict_detached_total.Value(), detached + 3);
     EXPECT_EQ(peer.OffloadsInFlight().detached_sources(), 3u);
 
     // A report frees its own copy's source only.
@@ -1311,12 +1313,12 @@ TEST_F(OffloadOnEvictAsyncTest, ARoundEndsOnceEveryOwnerIsFull) {
     MasterServiceTestPeer peer(*service);
     const Owner owner = MountOwner(*service, "seg_a", 0x300000000);
     PutAll(*service, owner, "k", 24);
-    const int64_t no_room = Metrics().get_offload_evict_no_room();
+    const int64_t no_room = master_offload_evict_no_room_total.Value();
 
     peer.RunBatchEvictForTesting(1.0, 1.0);
-    EXPECT_EQ(Metrics().get_offload_evict_no_room(), no_room + 1);
+    EXPECT_EQ(master_offload_evict_no_room_total.Value(), no_room + 1);
     peer.RunBatchEvictForTesting(1.0, 1.0);
-    EXPECT_EQ(Metrics().get_offload_evict_no_room(), no_room + 2);
+    EXPECT_EQ(master_offload_evict_no_room_total.Value(), no_room + 2);
     EXPECT_EQ(peer.OffloadsInFlight().objects(), 1u);
     // The room that frees goes to the oldest key left.
     Land(*service, owner, Take(*service, owner));

@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "allocator.h"
-#include "master_metric_manager.h"
 #include "replica.h"
 #include "test_buffer_allocator.h"
 #include "types.h"
