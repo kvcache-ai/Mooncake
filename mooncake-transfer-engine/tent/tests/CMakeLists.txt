@@ -370,6 +370,10 @@ target_link_libraries(tent_shm_transport_test PRIVATE gtest gtest_main
                                                       tent_link_group)
 target_include_directories(tent_shm_transport_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tent_shm_transport_test PRIVATE "-Wl,--wrap=shm_unlink"
+                      "-Wl,--wrap=unlink" "-Wl,--wrap=munmap" "-Wl,--wrap=mmap")
+endif()
 add_test(NAME tent_shm_transport_test COMMAND tent_shm_transport_test)
 
 # io_uring transport tests. No special hardware needed; only built when liburing
@@ -812,6 +816,18 @@ target_include_directories(causal_chain_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME causal_chain_test COMMAND causal_chain_test)
 
+# Segmented submit: a large direct-mode submit reaches the transport segment by
+# segment, with the same rejection and task-id behavior as a single submit.
+add_executable(submit_segment_test submit_segment_test.cpp)
+target_link_libraries(submit_segment_test PRIVATE gtest gtest_main
+                                                  tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(submit_segment_test PRIVATE asio_shared)
+endif()
+target_include_directories(submit_segment_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME submit_segment_test COMMAND submit_segment_test)
+
 # TPU PJRT shim test: exercises the dlopen'd adapter ABI (device-pointer
 # classification, D2H/H2D copy, device topology) against an in-process mock
 # adapter, so it runs on any Linux host without TPU hardware or a PJRT runtime.
@@ -912,6 +928,55 @@ if(USE_TPU)
   add_test(NAME tent_tpu_adapter_process_test
            COMMAND tent_tpu_adapter_process_test)
   set_tests_properties(tent_tpu_adapter_process_test PROPERTIES TIMEOUT 300)
+
+  add_executable(tent_tpu_engine_test tpu/tpu_engine_test.cpp)
+  add_dependencies(tent_tpu_engine_test mock_tpu_pjrt)
+  target_link_libraries(
+    tent_tpu_engine_test PRIVATE gtest gtest_main tent_link_group
+                                 ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_engine_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_compile_definitions(
+    tent_tpu_engine_test
+    PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  add_test(NAME tent_tpu_engine_test COMMAND tent_tpu_engine_test)
+  set_tests_properties(tent_tpu_engine_test PROPERTIES TIMEOUT 300)
+
+  add_executable(tent_tpu_staged_route_test tpu/tpu_staged_route_test.cpp)
+  add_dependencies(tent_tpu_staged_route_test mock_tpu_pjrt)
+  target_link_libraries(
+    tent_tpu_staged_route_test PRIVATE gtest gtest_main tent_link_group
+                                       ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_staged_route_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_compile_definitions(
+    tent_tpu_staged_route_test
+    PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  add_test(NAME tent_tpu_staged_route_test COMMAND tent_tpu_staged_route_test)
+  set_tests_properties(tent_tpu_staged_route_test PROPERTIES TIMEOUT 300)
+endif()
+
+# The TPU peer needs USE_TPU. A USE_TPU build plays both roles; a host-only
+# build runs this only when TENT_TPU_MOCK_PEER names a USE_TPU build of it.
+if(USE_TPU OR TENT_TPU_MOCK_PEER)
+  add_executable(tent_tpu_host_initiator_test tpu/tpu_host_initiator_test.cpp)
+  target_link_libraries(tent_tpu_host_initiator_test
+                        PRIVATE gtest tent_link_group ${CMAKE_DL_LIBS})
+  target_include_directories(tent_tpu_host_initiator_test
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_tpu_host_initiator_test
+           COMMAND tent_tpu_host_initiator_test)
+  set_tests_properties(tent_tpu_host_initiator_test PROPERTIES TIMEOUT 300)
+  if(USE_TPU)
+    add_dependencies(tent_tpu_host_initiator_test mock_tpu_pjrt)
+    target_compile_definitions(
+      tent_tpu_host_initiator_test
+      PRIVATE MOCK_TPU_PJRT_LIB="$<TARGET_FILE:mock_tpu_pjrt>")
+  else()
+    set_tests_properties(
+      tent_tpu_host_initiator_test
+      PROPERTIES ENVIRONMENT "TENT_TPU_MOCK_PEER=${TENT_TPU_MOCK_PEER}")
+  endif()
 endif()
 
 # XPU SYCL platform test: exercises XpuPlatform (device allocation, pointer
@@ -1099,6 +1164,10 @@ if(TARGET tent_xport_fabric)
                                                            tent_link_group)
   target_include_directories(tent_fabric_transport_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_fabric_buffer_lifetime_test
+           COMMAND tent_fabric_transport_test
+                   --gtest_filter=FabricBufferLifetimeTest.*)
+  set_tests_properties(tent_fabric_buffer_lifetime_test PROPERTIES TIMEOUT 60)
   foreach(
     case
     WriteThenRead

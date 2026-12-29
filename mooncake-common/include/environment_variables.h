@@ -174,6 +174,7 @@ struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(double, MOONCAKE_DFS_EVICTION_LOW_WATERMARK);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_DEFERRED_FREE_SECONDS);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_EVICTION_CHECK_INTERVAL);
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_DFS_READ_THREADS);
 };
 
 struct KvcsEnvironmentVariables {
@@ -383,6 +384,18 @@ struct RpcClientIoEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MC_RPC_CLIENT_IO_THREADS);
     MC_DEFINE_ENV_VAR(int, MC_STORE_RPC_CLIENT_IO_THREADS);
     MC_DEFINE_ENV_VAR(int, MC_TE_RPC_CLIENT_IO_THREADS);
+};
+
+struct GatherReadEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE_STRICT);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_GATHER_READ);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_PROTOCOL);
+    // Keep the timeout values as strings so invalid or overflowing values can
+    // be warned about before they reach steady_clock arithmetic.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_FENCE_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_EXEC_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_QUEUE_MS);
 };
 
 #undef MC_DEFINE_ENV_VAR

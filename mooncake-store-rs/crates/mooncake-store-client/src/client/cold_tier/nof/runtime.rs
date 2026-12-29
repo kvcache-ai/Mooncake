@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::Ordering, Arc};
 
+use mooncake_store_core::RouteStore;
 use mooncake_store_core::{
-    ClientRuntimeId, ColdBackingReplica, ColdBackingRoute, ColdBackingState, MetadataBackend,
-    NamespaceScope, NofBackingRoute, ObjectRoute, Result, RouteState, StoreError,
+    ClientRuntimeId, ColdBackingReplica, ColdBackingRoute, ColdBackingState, NamespaceScope,
+    NofBackingRoute, ObjectRoute, Result, RouteState, StoreError,
 };
+use mooncake_store_route::RouteRecoveryIndex;
 
 use crate::client::cold_tier::layout::{derive_physical_key, PhysicalKeyInput};
 use crate::client::cold_tier::owner::{NofHeartbeatMonitor, NofOwnerState, NofRuntimeTarget};
@@ -17,10 +19,11 @@ use crate::client::cold_tier::replica_policy::{
     ReplicaLoadBalanceStrategy, ReplicaWriteCandidate, DEFAULT_REPLICA_LOAD_BALANCE_STRATEGY,
 };
 use crate::client::cold_tier_storage_backend::reconcile_nof_managed_startup;
+use crate::client::remote::RemoteAccess;
 use crate::client::{
     PersistentStorageBackend, PersistentStorageBackendHealth, SharedLiveClientCache,
 };
-use crate::control_plane::{ControlPlaneClient, ManagedNofRouteAction};
+use crate::control_plane::ManagedNofRouteAction;
 
 use super::backing::validate_payload;
 use super::managed::{NofManagedAllocationRequest, NofManagedRouteIdentity};
@@ -35,9 +38,14 @@ pub struct NofTargetConfig {
     target_id: String,
     backend: NofBackend,
     data_plane: ProviderDataPlane,
+    pool_id: Option<String>,
 }
 
 impl NofTargetConfig {
+    pub(in crate::client) fn is_managed(&self) -> bool {
+        self.data_plane == ProviderDataPlane::Managed
+    }
+
     pub fn new(target_id: impl Into<String>, backend: NofBackend) -> Result<Self> {
         let target_id = target_id.into();
         if target_id.is_empty() {
@@ -50,7 +58,28 @@ impl NofTargetConfig {
             target_id,
             backend,
             data_plane,
+            pool_id: None,
         })
+    }
+
+    /// Marks this physical target as one mount of a shared pool.
+    ///
+    /// Every node that mounts the pool can read and write it. Capacity and watermark eviction
+    /// stay with the existing NoF target-set owner, using this pool id as its rendezvous key.
+    pub fn shared(mut self, pool_id: impl Into<String>) -> Result<Self> {
+        let pool_id = pool_id.into();
+        if pool_id.is_empty() {
+            return Err(StoreError::InvalidState(
+                "shared NoF pool id must not be empty".to_string(),
+            ));
+        }
+        if self.data_plane != ProviderDataPlane::Physical {
+            return Err(StoreError::InvalidState(
+                "only a physical NoF target can join a shared pool".to_string(),
+            ));
+        }
+        self.pool_id = Some(pool_id);
+        Ok(self)
     }
 }
 
@@ -63,18 +92,27 @@ pub(in crate::client) fn target_set_fingerprint(
     }
     let mut targets = configs
         .iter()
-        .map(|config| (config.target_id.as_str(), config.data_plane))
+        .map(|config| {
+            (
+                config.target_id.as_str(),
+                config.data_plane,
+                config.pool_id.as_deref().unwrap_or(""),
+            )
+        })
         .collect::<Vec<_>>();
     targets.sort_unstable_by(|left, right| left.0.cmp(right.0));
-    let mut encoded_fields = Vec::<Vec<u8>>::with_capacity(targets.len() * 2 + 1);
+    let mut encoded_fields = Vec::<Vec<u8>>::with_capacity(targets.len() * 3 + 1);
     encoded_fields.push((replica_count as u64).to_le_bytes().to_vec());
-    for (target_id, data_plane) in targets {
+    for (target_id, data_plane, pool_id) in targets {
         encoded_fields.push(match data_plane {
             ProviderDataPlane::Object => b"object".to_vec(),
             ProviderDataPlane::Physical => b"physical".to_vec(),
             ProviderDataPlane::Managed => b"managed".to_vec(),
         });
         encoded_fields.push(target_id.as_bytes().to_vec());
+        if !pool_id.is_empty() {
+            encoded_fields.push(pool_id.as_bytes().to_vec());
+        }
     }
     let fields = encoded_fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let fingerprint = derive_physical_key(PhysicalKeyInput {
@@ -97,8 +135,9 @@ pub(in crate::client) struct NofTargetManager {
     replica_count: usize,
     state: Arc<NofOwnerState>,
     managed_targets: BTreeMap<String, NofBackend>,
+    pool_ids: BTreeMap<String, String>,
     route_ops: Option<mooncake_store_route::RouteOperations>,
-    control_client: Arc<ControlPlaneClient>,
+    remote: Option<RemoteAccess>,
     placement_lock: parking_lot::Mutex<()>,
     _heartbeat: NofHeartbeatMonitor,
 }
@@ -106,30 +145,6 @@ pub(in crate::client) struct NofTargetManager {
 pub(in crate::client) struct ManagedPendingBacking {
     pub(in crate::client) backing: ColdBackingRoute,
     pub(in crate::client) route: ObjectRoute,
-}
-
-pub(in crate::client) fn mirror_managed_route_index(
-    metadata: &dyn MetadataBackend,
-    route: &ObjectRoute,
-) -> Result<()> {
-    let current = metadata.get_object_route(&route.key)?;
-    if current
-        .as_ref()
-        .is_some_and(|current| current.version > route.version)
-    {
-        return Ok(());
-    }
-    let expected = current.as_ref().map(|current| current.version);
-    let next = route.nof_backing.as_ref().map(|_| route);
-    let cas = metadata.compare_and_swap_object_route(&route.key, expected, next)?;
-    if cas.applied {
-        Ok(())
-    } else {
-        Err(StoreError::Conflict(format!(
-            "managed NoF metadata mirror changed for {}",
-            route.key.0
-        )))
-    }
 }
 
 impl NofTargetManager {
@@ -141,13 +156,15 @@ impl NofTargetManager {
         configs: Vec<NofTargetConfig>,
         replica_count: usize,
         local_runtime: ClientRuntimeId,
-        metadata: Arc<dyn MetadataBackend>,
+        metadata: Arc<dyn mooncake_store_core::MetadataBackend>,
+        routes: Option<Arc<dyn RouteStore>>,
         live_clients: SharedLiveClientCache,
         target_set_fingerprint: String,
     ) -> Result<Self> {
         let mut data_plane = None;
         let mut targets = BTreeMap::new();
         let mut managed_targets = BTreeMap::new();
+        let mut pool_ids = BTreeMap::new();
         for config in configs {
             let next_data_plane = config.data_plane;
             if data_plane.is_some_and(|current| current != next_data_plane) {
@@ -158,6 +175,9 @@ impl NofTargetManager {
             }
             data_plane = Some(next_data_plane);
             let target_backend = config.backend.clone();
+            if let Some(pool_id) = config.pool_id.clone() {
+                pool_ids.insert(config.target_id.clone(), pool_id);
+            }
             let backend: Arc<dyn PersistentStorageBackend> = match next_data_plane {
                 ProviderDataPlane::Object => Arc::new(NofObjectAdapter::new(config.backend)),
                 ProviderDataPlane::Physical => {
@@ -186,11 +206,16 @@ impl NofTargetManager {
             metadata,
             live_clients,
             target_set_fingerprint,
-            data_plane == Some(ProviderDataPlane::Managed),
+            if data_plane == Some(ProviderDataPlane::Managed) {
+                routes
+            } else {
+                None
+            },
             targets,
         ));
         // Establish the first owner-scoped health snapshot before this target can be selected.
         // Later requests only read the cached snapshot; the monitor refreshes it in the background.
+        state.set_owner_keys(pool_ids.clone());
         state.heartbeat_owned_targets();
         let heartbeat = if state.targets.is_empty() {
             NofHeartbeatMonitor::disabled()
@@ -202,8 +227,9 @@ impl NofTargetManager {
             replica_count,
             state,
             managed_targets,
+            pool_ids,
             route_ops: None,
-            control_client: Arc::new(ControlPlaneClient::new()?),
+            remote: None,
             placement_lock: parking_lot::Mutex::new(()),
             _heartbeat: heartbeat,
         })
@@ -212,10 +238,10 @@ impl NofTargetManager {
     pub(in crate::client) fn with_route_control(
         mut self,
         route_ops: mooncake_store_route::RouteOperations,
-        control_client: Arc<ControlPlaneClient>,
+        remote: RemoteAccess,
     ) -> Self {
         self.route_ops = Some(route_ops);
-        self.control_client = control_client;
+        self.remote = Some(remote);
         if self.is_managed() {
             self.state.require_recovery_for_locally_owned();
             if let Err(error) = self.recover_owned_managed_targets() {
@@ -243,6 +269,48 @@ impl NofTargetManager {
 
     pub(in crate::client) fn is_managed(&self) -> bool {
         self.data_plane == Some(ProviderDataPlane::Managed)
+    }
+
+    pub(in crate::client) fn is_object(&self) -> bool {
+        self.data_plane == Some(ProviderDataPlane::Object)
+    }
+
+    pub(in crate::client) fn is_physical(&self) -> bool {
+        self.data_plane == Some(ProviderDataPlane::Physical)
+    }
+
+    pub(in crate::client) fn is_physical_target(&self, target_id: &str) -> bool {
+        self.is_physical() && self.contains(target_id)
+    }
+
+    /// Node-local targets are controlled by their existing target owner. A shared pool uses the
+    /// same owner, with the pool id as the rendezvous key, so only one mount evicts.
+    pub(in crate::client) fn controls_physical_target(&self, target_id: &str) -> bool {
+        self.state
+            .locally_owned_target_ids()
+            .iter()
+            .any(|owned| owned == target_id)
+    }
+
+    pub(in crate::client) fn physical_target_ids(&self) -> Vec<String> {
+        if self.data_plane != Some(ProviderDataPlane::Physical) {
+            return Vec::new();
+        }
+        self.state.targets.keys().cloned().collect()
+    }
+
+    pub(in crate::client) fn refresh_physical_target_health(
+        &self,
+        target_id: &str,
+    ) -> Result<Option<PersistentStorageBackendHealth>> {
+        if self.data_plane != Some(ProviderDataPlane::Physical) {
+            return Ok(None);
+        }
+        let target = self.state.targets.get(target_id).ok_or_else(|| {
+            StoreError::NotFound(format!("NoF target {target_id} is not registered"))
+        })?;
+        target.heartbeat(target_id);
+        target.health_snapshot().map(Some)
     }
 
     pub(in crate::client) fn target_ids(&self) -> impl Iterator<Item = &str> {
@@ -568,7 +636,7 @@ impl NofTargetManager {
                         Some(&next),
                     )?
                 } else {
-                    route_ops.delete_route_with_version_fence(&route)?
+                    route_ops.remove_route(&route)?
                 };
                 if !cas.applied {
                     return Err(StoreError::Conflict(format!(
@@ -940,7 +1008,11 @@ impl NofTargetManager {
                 "NoF target {target_id} owner {owner} has no live lease"
             ))
         })?;
-        self.control_client
+        self.remote
+            .as_ref()
+            .ok_or_else(|| {
+                StoreError::InvalidState("managed NoF remote access is not configured".into())
+            })?
             .manage_nof_backing(&lease, target_id, action, &route, length, checksum)
     }
 
@@ -960,7 +1032,7 @@ impl NofTargetManager {
         &self,
         route: &ObjectRoute,
     ) -> Result<Option<ColdBackingRoute>> {
-        if self.is_managed() {
+        if !self.is_object() {
             return Ok(None);
         }
         let locator = self.object_locator(route);
@@ -1064,13 +1136,36 @@ impl NofTargetManager {
                 None => Ok(deleted),
             };
         }
-        let object_locator = self.object_locator(route);
+        if self.is_object() {
+            let object_locator = self.object_locator(route);
+            let mut deleted = false;
+            let mut first_error = None;
+            for target_id in self.target_ids() {
+                let mut request = self.transient_backing(target_id, &object_locator);
+                request.state = ColdBackingState::PendingDelete;
+                match self.backend_for(target_id)?.delete_object(&request) {
+                    Ok(found) => deleted |= found,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(deleted),
+            };
+        }
+        let Some(backing) = route.cold_backing.as_ref() else {
+            return Ok(false);
+        };
         let mut deleted = false;
         let mut first_error = None;
-        for target_id in self.target_ids() {
-            let mut request = self.transient_backing(target_id, &object_locator);
+        for mut request in crate::client::cold_tier::persistent_backing_targets(backing) {
             request.state = ColdBackingState::PendingDelete;
-            match self.backend_for(target_id)?.delete_object(&request) {
+            match self
+                .backend_for(&request.cold_tier_id)?
+                .delete_object(&request)
+            {
                 Ok(found) => deleted |= found,
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -1084,19 +1179,25 @@ impl NofTargetManager {
     }
 
     fn object_locator(&self, route: &ObjectRoute) -> String {
-        route.key.0.clone()
+        if self.is_physical() {
+            // The provider key is stable per logical object, matching the C++ adapter: an upsert
+            // replaces the value under the same key instead of publishing a new generation.
+            route
+                .canonical_key
+                .clone()
+                .unwrap_or_else(|| route.key.0.clone())
+        } else {
+            route.key.0.clone()
+        }
     }
 
-    pub(in crate::client) fn release_ownership_on_shutdown(
-        &self,
-        control_client: &ControlPlaneClient,
-    ) {
+    pub(in crate::client) fn release_ownership_on_shutdown(&self, remote: &RemoteAccess) {
         if !self.is_empty() {
             // Drain in-flight owner operations before taking the handoff snapshot. New operations
             // remain blocked until release withdraws the owner capability.
             let _management = self.state.management_gate.write();
             if self.is_managed() {
-                self.state.handoff_owned_targets(control_client);
+                self.state.handoff_owned_targets(remote);
             }
             self.state.release();
         }
@@ -1222,6 +1323,7 @@ fn recover_managed_owned_targets(
         let handoff = state.take_handoff(&target_id);
         let result = if let Some(snapshot) = handoff.as_ref() {
             recover_managed_routes(
+                state.recovery_index()?,
                 target,
                 &target_id,
                 snapshot.routes.clone(),
@@ -1229,9 +1331,10 @@ fn recover_managed_owned_targets(
                 route_ops,
             )
         } else if target.backing.managed_recovery().is_some() {
-            reconcile_nof_managed_startup(route_ops, &target_id, target)
+            reconcile_nof_managed_startup(route_ops, state.recovery_index()?, &target_id, target)
         } else {
             recover_managed_routes(
+                state.recovery_index()?,
                 target,
                 &target_id,
                 state.list_managed_routes(&target_id)?,
@@ -1260,6 +1363,7 @@ fn recover_managed_owned_targets(
 }
 
 fn recover_managed_routes(
+    index: &RouteRecoveryIndex,
     target: &NofBackend,
     target_id: &str,
     routes: Vec<ObjectRoute>,
@@ -1268,7 +1372,7 @@ fn recover_managed_routes(
 ) -> Result<()> {
     let mut records = Vec::new();
     for route in routes {
-        let route = match adopt_managed_target_owner(route_ops, route, target_id, owner) {
+        let route = match adopt_managed_target_owner(route_ops, index, route, target_id, owner) {
             Ok(route) => route,
             Err(StoreError::NotFound(_)) => continue,
             Err(error) => return Err(error),
@@ -1296,6 +1400,7 @@ fn recover_managed_routes(
 
 pub(in crate::client) fn adopt_managed_target_owner(
     route_ops: &mooncake_store_route::RouteOperations,
+    index: &RouteRecoveryIndex,
     route: ObjectRoute,
     target_id: &str,
     owner: &ClientRuntimeId,
@@ -1333,7 +1438,7 @@ pub(in crate::client) fn adopt_managed_target_owner(
             current.key.0
         )));
     }
-    mirror_managed_route_index(route_ops.metadata(), &current)?;
+    index.mirror_nof(&current)?;
     Ok(current)
 }
 
@@ -1354,7 +1459,6 @@ fn provider_data_plane(backend: &NofBackend) -> Result<ProviderDataPlane> {
         && backend.backing.object_delete().is_some();
     let physical = backend.backing.physical_write().is_some()
         && backend.backing.physical_read().is_some()
-        && backend.backing.physical_query().is_some()
         && backend.backing.physical_delete().is_some();
     let managed = backend.backing.managed_allocator().is_some()
         && backend.backing.managed_read().is_some()
@@ -1584,7 +1688,7 @@ mod tests {
             Arc::new(InMemoryMetadataBackend::new()),
             live_clients,
             "same-target-set".to_string(),
-            false,
+            None,
             targets,
         ));
         state.heartbeat_owned_targets();
@@ -1593,10 +1697,9 @@ mod tests {
             replica_count: 8,
             state: state.clone(),
             managed_targets: BTreeMap::new(),
+            pool_ids: BTreeMap::new(),
             route_ops: None,
-            control_client: Arc::new(
-                ControlPlaneClient::new().expect("test control client should build"),
-            ),
+            remote: None,
             placement_lock: parking_lot::Mutex::new(()),
             _heartbeat: NofHeartbeatMonitor::disabled(),
         };
@@ -1624,7 +1727,7 @@ mod tests {
             Arc::new(InMemoryMetadataBackend::new()),
             Arc::new(parking_lot::Mutex::new(LiveClientCache::default())),
             "same-target-set".to_string(),
-            true,
+            Some(Arc::new(InMemoryMetadataBackend::new())),
             BTreeMap::new(),
         ));
         let manager = Arc::new(NofTargetManager {
@@ -1632,10 +1735,9 @@ mod tests {
             replica_count: 1,
             state: state.clone(),
             managed_targets: BTreeMap::new(),
+            pool_ids: BTreeMap::new(),
             route_ops: None,
-            control_client: Arc::new(
-                ControlPlaneClient::new().expect("test control client should build"),
-            ),
+            remote: None,
             placement_lock: parking_lot::Mutex::new(()),
             _heartbeat: NofHeartbeatMonitor::disabled(),
         });

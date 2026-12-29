@@ -62,7 +62,7 @@ _CACHE_COMPAT_POLICY = {
     "unregister_buffer": _CACHE_STATUS,
     "put": _CACHE_STATUS,
     "put_from": _CACHE_STATUS,
-    "batch_put": _CACHE_STATUS,
+    "batch_put": _CACHE_STATUS_LIST,
     "batch_put_from": _CACHE_STATUS_LIST,
     "batch_put_from_raw": _CACHE_STATUS_LIST,
     "batch_put_from_multi_buffers": _CACHE_STATUS_LIST,
@@ -170,6 +170,11 @@ class _BatchStatusResult(list):
         if isinstance(other, int):
             return self.status_code() == other
         return super().__eq__(other)
+
+    def __ne__(self, other):
+        if isinstance(other, int):
+            return self.status_code() != other
+        return super().__ne__(other)
 
     def __int__(self) -> int:
         return self.status_code()
@@ -379,6 +384,11 @@ class MooncakeDistributedStore:
             return self._worker.call(name, *args, **kwargs)
         return getattr(self._native, name)(*args, **kwargs)
 
+    def _structured_object_backend(self):
+        from ._structured_backend import StoreRSStructuredBackend
+
+        return StoreRSStructuredBackend(self)
+
     def _invoke_cache(
         self,
         name: str,
@@ -535,6 +545,7 @@ class MooncakeDistributedStore:
         result = self._invoke_cache(
             "batch_put",
             normalized,
+            fallback_count=len(normalized),
             tenant=tenant,
             **_replication_kwargs(config),
         )
@@ -774,7 +785,7 @@ class MooncakeDistributedStore:
             result = self._invoke(
                 "get_tensor_into", key, buf_ptr, buf_size, tenant=tenant
             )
-            return _tensor_from_read_result(result)
+            return _tensor_from_read_result(result, owner=tensor)
 
         # Fallback: read raw bytes and reconstruct
         raw = self._invoke("get", key, tenant=tenant)
@@ -1096,7 +1107,7 @@ _DTYPE_MAP = {
 }
 
 
-def _tensor_from_read_result(result):
+def _tensor_from_read_result(result, *, owner):
     """Convert a TensorReadResult into a torch.Tensor view."""
     import torch
     import ctypes as _ctypes
@@ -1108,12 +1119,11 @@ def _tensor_from_read_result(result):
     numel = 1
     for d in result.shape:
         numel *= d
-    # Create tensor from data pointer
-    tensor = torch.frombuffer(
-        (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr),
-        dtype=torch_dtype,
-    ).reshape(result.shape)
-    return tensor
+    # from_address borrows memory. Keep the owner on the buffer that PyTorch
+    # retains for the lifetime of the shared storage, including derived views.
+    buffer = (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr)
+    buffer._owner = owner
+    return torch.frombuffer(buffer, dtype=torch_dtype).reshape(result.shape)
 
 
 def _tensor_from_raw_bytes(raw: bytes):
@@ -1141,6 +1151,8 @@ def _tensor_from_raw_bytes(raw: bytes):
         raise ValueError(f"unsupported dtype code: {dtype_i32}")
     torch_dtype = getattr(torch, dtype_str)
     # Single copy via bytearray from memoryview slice (avoids double-copy).
+    if data_bytes == 0:
+        return torch.empty(shape, dtype=torch_dtype)
     data = bytearray(memoryview(raw)[data_offset : data_offset + data_bytes])
     tensor = torch.frombuffer(data, dtype=torch_dtype).reshape(shape)
     return tensor

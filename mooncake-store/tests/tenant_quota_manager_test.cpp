@@ -115,7 +115,7 @@ TEST_F(TenantQuotaManagerTest, DeleteRefusesTenantThatIsNotEmpty) {
     EXPECT_TRUE(manager->IsTenantRegistered(kTenantA));
     ASSERT_TRUE(account.Release(10).has_value());
 
-    // Nothing charged but an object still there: the policy comes back.
+    // A disk-only object keeps its policy even with no charge.
     bool asked = false;
     auto has_object =
         manager->DeletePolicy(kTenantA, [&](const TenantId& tenant_id) {
@@ -132,6 +132,38 @@ TEST_F(TenantQuotaManagerTest, DeleteRefusesTenantThatIsNotEmpty) {
 
     EXPECT_TRUE(manager->DeletePolicy(kTenantA, kNoObjects).has_value());
     EXPECT_FALSE(manager->IsTenantRegistered(kTenantA));
+}
+
+TEST_F(TenantQuotaManagerTest, NonEmptyCheckNeverUnregistersZeroChargeTenant) {
+    auto manager = NewManager(NewPolicyPath());
+    ASSERT_TRUE(manager->UpsertPolicy(kTenantA, 100));
+    auto& account = manager->AccountFor(kTenantA);
+    auto result = manager->DeletePolicy(kTenantA, [&](const TenantId& tenant) {
+        EXPECT_TRUE(manager->IsTenantRegistered(tenant));
+        auto write = account.BeginWrite();
+        EXPECT_TRUE(write);
+        if (write) account.EndWrite();
+        return true;
+    });
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::TENANT_NOT_EMPTY);
+    EXPECT_TRUE(manager->IsTenantRegistered(kTenantA));
+}
+
+TEST_F(TenantQuotaManagerTest, ZeroChargeWriteInvalidatesEmptyObservation) {
+    auto manager = NewManager(NewPolicyPath());
+    ASSERT_TRUE(manager->UpsertPolicy(kTenantA, 100));
+    auto& account = manager->AccountFor(kTenantA);
+    auto result = manager->DeletePolicy(kTenantA, [&](const TenantId&) {
+        // A disk-only write publishes after the lookup sampled zero objects.
+        auto write = account.BeginWrite();
+        EXPECT_TRUE(write);
+        if (write) account.EndWrite();
+        return false;
+    });
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::TENANT_NOT_EMPTY);
+    EXPECT_TRUE(manager->IsTenantRegistered(kTenantA));
 }
 
 TEST_F(TenantQuotaManagerTest, PoliciesReloadFromTheStore) {

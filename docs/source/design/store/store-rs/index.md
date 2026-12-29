@@ -20,9 +20,9 @@ public language APIs live under the Rust and Python API references.
 
 architecture
 components
-cold-tier-design
-nof
-multi-tenant-admin-control-plane
-tenant-quota-consistency
+Cold Tier <cold-tier-design>
+NoF <nof>
+Tenant Administration <multi-tenant-admin-control-plane>
+Quota Consistency <tenant-quota-consistency>
 features
 :::
