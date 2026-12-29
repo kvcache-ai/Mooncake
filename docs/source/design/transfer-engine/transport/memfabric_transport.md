@@ -11,6 +11,19 @@ MemFabric is a shared memory transport framework developed by Huawei, implementi
 - **TENT Integration**: Participates in transport selection and failover as a TENT transport type
 - **Multi-Protocol**: Supports `device_rdma`、`device_urma`、`device_sdma`, and other underlying operation types
 
+### Batch behavior
+
+Each submit resolves endpoint metadata once per consecutive run of the
+same target. A new submit looks up the endpoint again.
+The existing TENT `merge_requests` setting and TRANS registration
+boundaries continue to determine the request and slice counts.
+
+TENT polls each task through the standard transport interface. For TRANS
+requests, MemFabric stores one completion result per native batch. While
+the batch is pending, a query for any member can check its progress. Once
+the batch finishes, each member reads the shared result and reports its
+own byte count on success.
+
 ### Architecture
 
 ```
@@ -39,7 +52,7 @@ MemFabric is a shared memory transport framework developed by Huawei, implementi
 |-----------|-------------|
 | `MemFabricTransport` | Implements TENT Transport interface; manages smem_trans instance lifecycle |
 | `MemFabricUnderApi` | All-static class wrapping dlopen/dlsym; provides inline forwarding for 13 APIs |
-| `MemFabricSubBatch` | Batch task container with task_list, batch_status_cache, pending_batch_count |
+| `MemFabricSubBatch` | Tracks tasks in `task_list`, native TRANS batch results in `native_groups`, and remaining work in `pending_batch_count` |
 
 ## Prerequisites
 
