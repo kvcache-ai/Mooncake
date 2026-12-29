@@ -417,6 +417,7 @@ struct MockMemFabricState {
     int batch_copy_calls = 0;
     std::vector<smem_trans_opcode_t> batch_opcodes;
     int status_query_calls = 0;
+    std::vector<uint64_t> queried_batches;
     int register_mem_calls = 0;
     int32_t register_mem_ret = 0;
     int fail_register_call = 0;
@@ -581,6 +582,7 @@ int32_t mockSmemTransBatchStatusQuery(smem_trans_t, uint64_t batchId,
                                       int32_t* result, uint32_t) {
     std::lock_guard<std::mutex> lock(g_state->mu);
     g_state->status_query_calls++;
+    g_state->queried_batches.push_back(batchId);
     g_state->cv.notify_all();
     if (!g_state->pending.count(batchId)) return SM_INVALID_PARAM;
     if (g_state->pending_queries > 0) {
@@ -1413,6 +1415,130 @@ TEST_F(MemFabricTransportTest, SubmitAndGetStatusCompleted) {
     EXPECT_EQ(mf_batch->pending_batch_count, 0u);
 }
 
+TEST_F(MemFabricTransportTest, NativeGroupsSurviveAppendsAndReusedBatchIds) {
+    ASSERT_TRUE(Install().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
+    char data[64]{};
+    const auto a = MakeWrite(data, 0x1000, 32);
+    const auto b = MakeWrite(data + 32, 0x2000, 16);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {a, b}).ok());
+    auto* batch = static_cast<MemFabricSubBatch*>(batch_);
+    const auto first = batch->task_list.at(0).native_group_idx;
+    ASSERT_NE(first, MemFabricTask::kNoNativeGroup);
+    EXPECT_EQ(batch->task_list.at(1).native_group_idx, first);
+    TransferStatus status{};
+    EXPECT_FALSE(transport_->getTransferStatus(batch_, 2, status).ok());
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 16u);
+    state_->next_batch_id.store(batch->native_groups.at(first).batch_id);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {a, b}).ok());
+    const auto second = batch->task_list.at(2).native_group_idx;
+    ASSERT_NE(second, MemFabricTask::kNoNativeGroup);
+    EXPECT_NE(first, second);
+    EXPECT_EQ(batch->task_list.at(3).native_group_idx, second);
+    EXPECT_EQ(batch->task_list.at(0).native_group_idx, first);
+    SetQueryResult(SM_OK, SM_TIMEOUT);
+    g_device_id = -1;
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 3, status).ok());
+    EXPECT_EQ(g_device_id, state_->create_device);
+    EXPECT_EQ(status.s, TransferStatusEnum::TIMEOUT);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    // Both groups are terminal. Reading either result must not rebind.
+    g_device_id = -1;
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, 32u);
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 2, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::TIMEOUT);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(g_device_id, -1);
+    EXPECT_EQ(state_->status_query_calls, 2);
+    EXPECT_EQ(batch->pending_batch_count, 0u);
+    EXPECT_EQ(InflightCount(), 0);
+}
+
+TEST_F(MemFabricTransportTest,
+       AnyMemberCanObserveNativeCompletionAfterPending) {
+    ASSERT_TRUE(Install().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    char data[64]{};
+    const auto first = MakeWrite(data, 0x1000, 32);
+    const auto second = MakeWrite(data + 32, 0x2000, 16);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {first, second}).ok());
+    ASSERT_EQ(state_->batch_copy_calls, 1);
+    state_->pending_queries = 1;
+
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(InflightCount(), 1u);
+
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, second.length);
+    EXPECT_EQ(InflightCount(), 0u);
+
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, first.length);
+    EXPECT_EQ(state_->status_query_calls, 2);
+    EXPECT_EQ(InflightCount(), 0u);
+}
+
+TEST_F(MemFabricTransportTest, PollBindFailureLeavesGroupRetryable) {
+    g_device_count = 2;
+    g_device_id = 1;
+    ASSERT_TRUE(Install("device_urma").ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 1).ok());
+    char data[32]{};
+    const auto request = MakeWrite(data, 0x1000, sizeof(data));
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {request}).ok());
+
+    // Simulate a poller on device 0 that cannot bind the owner device.
+    g_device_id = 0;
+    g_device_count = 1;
+    TransferStatus status{TransferStatusEnum::COMPLETED, sizeof(data)};
+    auto result = transport_->getTransferStatus(batch_, 0, status);
+    g_device_count = 2;
+    EXPECT_FALSE(result.ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(state_->status_query_calls, 0);
+    EXPECT_EQ(InflightCount(), 1u);
+
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(g_device_id, 1);
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, sizeof(data));
+    EXPECT_EQ(state_->status_query_calls, 1);
+    EXPECT_EQ(InflightCount(), 0u);
+}
+
+TEST_F(MemFabricTransportTest, DrainPollsEachNativeGroupOncePerPass) {
+    ASSERT_TRUE(Install().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
+    char data[80]{};
+    const auto a = MakeWrite(data, 0x1000, 32);
+    const auto b = MakeWrite(data, 0x2000, 16);
+    const auto c = MakeRead(data + 32, 0x3000, 32);
+    const auto d = MakeRead(data + 64, 0x4000, 16);
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {a, b, c, d}).ok());
+    state_->pending_queries = 2;
+    g_device_id = -1;
+    ASSERT_TRUE(transport_->quiesce().ok());
+    EXPECT_EQ(g_device_id, state_->create_device);
+    const auto& queries = state_->queried_batches;
+    ASSERT_EQ(queries.size(), 4u);
+    EXPECT_NE(queries[0], queries[1]);
+    EXPECT_EQ(queries[0], queries[2]);
+    EXPECT_EQ(queries[1], queries[3]);
+    EXPECT_EQ(InflightCount(), 0);
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_EQ(state_->status_query_calls, 4);
+}
+
 TEST_F(MemFabricTransportTest, SubmitAndGetStatusPending) {
     ASSERT_TRUE(Install().ok());
     ASSERT_TRUE(transport_->allocateSubBatch(batch_, 4).ok());
@@ -1452,7 +1578,7 @@ TEST_F(MemFabricTransportTest, InvalidDestinationLeavesEmptyBatchUnchanged) {
     ASSERT_NE(mf_batch, nullptr);
     EXPECT_EQ(mf_batch->size(), 0u);
     EXPECT_EQ(mf_batch->pending_batch_count, 0u);
-    EXPECT_TRUE(mf_batch->batch_status_cache.empty());
+    EXPECT_TRUE(mf_batch->native_groups.empty());
     EXPECT_EQ(state_->batch_copy_calls, 0);
     EXPECT_EQ(state_->status_query_calls, 0);
 }
@@ -1479,7 +1605,7 @@ TEST_F(MemFabricTransportTest, InvalidDestinationPreservesExistingTasks) {
     auto* mf_batch = dynamic_cast<MemFabricSubBatch*>(batch_);
     ASSERT_NE(mf_batch, nullptr);
     const auto original_tasks = mf_batch->task_list;
-    const auto original_cache = mf_batch->batch_status_cache;
+    const auto original_groups = mf_batch->native_groups;
     const auto original_pending = mf_batch->pending_batch_count;
     const auto original_copy_calls = state_->batch_copy_calls;
     const auto original_query_calls = state_->status_query_calls;
@@ -1492,21 +1618,21 @@ TEST_F(MemFabricTransportTest, InvalidDestinationPreservesExistingTasks) {
 
     ASSERT_EQ(mf_batch->size(), original_tasks.size());
     EXPECT_EQ(mf_batch->pending_batch_count, original_pending);
-    EXPECT_EQ(mf_batch->batch_status_cache, original_cache);
+    ASSERT_EQ(mf_batch->native_groups.size(), original_groups.size());
+    for (size_t i = 0; i < original_groups.size(); ++i) {
+        EXPECT_EQ(mf_batch->native_groups[i].batch_id,
+                  original_groups[i].batch_id);
+        EXPECT_EQ(mf_batch->native_groups[i].status, original_groups[i].status);
+    }
     EXPECT_EQ(state_->batch_copy_calls, original_copy_calls);
     EXPECT_EQ(state_->status_query_calls, original_query_calls);
     for (size_t i = 0; i < original_tasks.size(); ++i) {
         const auto& before = original_tasks[i];
         const auto& after = mf_batch->task_list[i];
-        EXPECT_EQ(after.request.opcode, before.request.opcode);
-        EXPECT_EQ(after.request.source, before.request.source);
-        EXPECT_EQ(after.request.target_id, before.request.target_id);
-        EXPECT_EQ(after.request.target_offset, before.request.target_offset);
-        EXPECT_EQ(after.request.length, before.request.length);
-        EXPECT_EQ(after.batch_id, before.batch_id);
+        EXPECT_EQ(after.native_group_idx, before.native_group_idx);
+        EXPECT_EQ(after.gva_completion, before.gva_completion);
         EXPECT_EQ(after.status_word, before.status_word);
         EXPECT_EQ(after.length, before.length);
-        EXPECT_EQ(after.transferred_bytes, before.transferred_bytes);
     }
 
     // A subsequent valid append must use the next slot without a gap.
@@ -1601,7 +1727,8 @@ TEST_F(MemFabricTransportTest, FreeSubBatchTimeoutRetainsBatchForRetry) {
     EXPECT_GE(elapsed, 90);
     ASSERT_EQ(batch_, mf_batch);
     EXPECT_EQ(mf_batch->pending_batch_count, 1u);
-    EXPECT_EQ(mf_batch->task_list[0].status_word, TransferStatusEnum::PENDING);
+    EXPECT_EQ(mf_batch->native_groups.at(0).status,
+              TransferStatusEnum::PENDING);
     EXPECT_EQ(InflightCount(), 1);
 
     SetQueryResult(SM_OK);
@@ -1664,7 +1791,7 @@ TEST_F(MemFabricTransportTest, QuiesceTimeoutWithPendingBatches) {
     EXPECT_EQ(InflightCount(), 1);
     auto* batch = static_cast<MemFabricSubBatch*>(batch_);
     EXPECT_EQ(batch->pending_batch_count, 1u);
-    EXPECT_EQ(batch->task_list[0].status_word, TransferStatusEnum::PENDING);
+    EXPECT_EQ(batch->native_groups.at(0).status, TransferStatusEnum::PENDING);
     EXPECT_FALSE(
         transport_->submitTransferTasks(batch_, {MakeWrite(src, 0x2000, 32)})
             .ok());
@@ -1718,11 +1845,14 @@ TEST_F(MemFabricTransportTest, QuiescePollsAllBatchesAndExecutionFailures) {
     for (auto* sub_batch : {batch_, extra}) {
         auto* batch = static_cast<MemFabricSubBatch*>(sub_batch);
         EXPECT_EQ(batch->pending_batch_count, 0u);
-        for (const auto& task : batch->task_list) {
-            EXPECT_EQ(task.status_word, TransferStatusEnum::FAILED);
-            EXPECT_EQ(task.transferred_bytes, 0u);
+        for (size_t i = 0; i < batch->size(); ++i) {
+            TransferStatus status{};
+            EXPECT_TRUE(transport_->getTransferStatus(batch, i, status).ok());
+            EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+            EXPECT_EQ(status.transferred_bytes, 0u);
         }
     }
+    EXPECT_EQ(state_->status_query_calls, 2);
     EXPECT_TRUE(transport_->freeSubBatch(extra).ok());
 }
 
@@ -1736,14 +1866,16 @@ TEST_F(MemFabricTransportTest, QuiesceRetainsQueryErrorsUntilTimeout) {
                                                    MakeRead(src, 0x2000, 32)})
                     .ok());
     auto* batch = static_cast<MemFabricSubBatch*>(batch_);
-    state_->results[batch->task_list[0].batch_id] = {SM_OK, SM_ERROR};
-    state_->results[batch->task_list[1].batch_id] = {SM_INVALID_PARAM, SM_OK};
+    auto& write = batch->native_groups.at(batch->task_list[0].native_group_idx);
+    auto& read = batch->native_groups.at(batch->task_list[1].native_group_idx);
+    state_->results[write.batch_id] = {SM_OK, SM_ERROR};
+    state_->results[read.batch_id] = {SM_INVALID_PARAM, SM_OK};
     EXPECT_FALSE(transport_->quiesce().ok());
-    EXPECT_EQ(batch->task_list[0].status_word, TransferStatusEnum::FAILED);
-    EXPECT_EQ(batch->task_list[1].status_word, TransferStatusEnum::PENDING);
+    EXPECT_EQ(write.status, TransferStatusEnum::FAILED);
+    EXPECT_EQ(read.status, TransferStatusEnum::PENDING);
     EXPECT_EQ(batch->pending_batch_count, 1u);
     EXPECT_EQ(InflightCount(), 1);
-    state_->results[batch->task_list[1].batch_id] = {SM_OK, SM_OK};
+    state_->results[read.batch_id] = {SM_OK, SM_OK};
     EXPECT_TRUE(transport_->quiesce().ok());
     EXPECT_EQ(InflightCount(), 0);
 }
@@ -1867,8 +1999,10 @@ TEST_F(MemFabricTransportTest, MixedGroupsKeepIndependentResultsAndBytes) {
                           32)})
             .ok());
     auto* batch = static_cast<MemFabricSubBatch*>(batch_);
-    state_->results[batch->task_list[0].batch_id] = {SM_OK, -777};
-    state_->results[batch->task_list[1].batch_id] = {SM_NEED_RETRY, SM_ERROR};
+    auto& write = batch->native_groups.at(batch->task_list[0].native_group_idx);
+    auto& read = batch->native_groups.at(batch->task_list[1].native_group_idx);
+    state_->results[write.batch_id] = {SM_OK, -777};
+    state_->results[read.batch_id] = {SM_NEED_RETRY, SM_ERROR};
     TransferStatus status{};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
@@ -1880,14 +2014,14 @@ TEST_F(MemFabricTransportTest, MixedGroupsKeepIndependentResultsAndBytes) {
     EXPECT_EQ(status.transferred_bytes, 0u);
     EXPECT_EQ(read_destination, (std::array<char, 32>{}));
     EXPECT_EQ(batch->pending_batch_count, 1u);
-    state_->results[batch->task_list[1].batch_id] = {SM_OK, SM_OK};
+    state_->results[read.batch_id] = {SM_OK, SM_OK};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(status.transferred_bytes, 32u);
     EXPECT_EQ(read_destination, remote_read_source);
     EXPECT_EQ(batch->pending_batch_count, 0u);
-    EXPECT_EQ(batch->batch_status_cache.at(batch->task_list[0].batch_id),
-              TransferStatusEnum::FAILED);
+    EXPECT_EQ(write.status, TransferStatusEnum::FAILED);
+    EXPECT_EQ(read.status, TransferStatusEnum::COMPLETED);
 }
 
 TEST_F(MemFabricTransportTest, TimeoutBatchMapsToTimeout) {
@@ -2037,6 +2171,14 @@ TEST_F(MemFabricTransportTest, SubmitFailsWhenBatchCopyFails) {
     auto* mf_batch = dynamic_cast<MemFabricSubBatch*>(batch_);
     ASSERT_EQ(mf_batch->task_list.size(), 1u);
     EXPECT_EQ(mf_batch->task_list[0].status_word, TransferStatusEnum::FAILED);
+    EXPECT_EQ(mf_batch->task_list[0].native_group_idx,
+              MemFabricTask::kNoNativeGroup);
+    EXPECT_TRUE(mf_batch->native_groups.empty());
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_EQ(state_->status_query_calls, 0);
     EXPECT_EQ(mf_batch->pending_batch_count, 0u);
 }
 
@@ -2545,6 +2687,11 @@ TEST_F(MemFabricTransportTest, HbmBatchAdmissionEnforcesCapacityAndPinsMemory) {
     fake.blocked = true;
     ASSERT_TRUE(transport_->submitTransferTasks(batch_, {write, second}).ok());
     ASSERT_TRUE(fake.awaitEntry());
+    auto* batch = static_cast<MemFabricSubBatch*>(batch_);
+    EXPECT_EQ(batch->task_list[0].native_group_idx,
+              MemFabricTask::kNoNativeGroup);
+    EXPECT_EQ(batch->task_list[1].native_group_idx,
+              MemFabricTask::kNoNativeGroup);
     ExpectHbmStatus(0, TransferStatusEnum::PENDING, 0);
     EXPECT_TRUE(
         transport_->submitTransferTasks(batch_, {write}).IsTooManyRequests());

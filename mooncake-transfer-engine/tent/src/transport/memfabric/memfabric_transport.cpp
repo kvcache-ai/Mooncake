@@ -64,9 +64,7 @@ std::optional<smem_bm_data_op_type> parseDataOpType(const std::string& str) {
     return std::nullopt;
 }
 
-TransferStatusEnum mapBatchStatus(int32_t query_ret, int32_t batch_result) {
-    if (query_ret == SM_NEED_RETRY) return TransferStatusEnum::PENDING;
-    if (query_ret != SM_OK) return TransferStatusEnum::FAILED;
+TransferStatusEnum mapBatchStatus(int32_t batch_result) {
     switch (static_cast<SMErrorCode>(batch_result)) {
         case SM_OK:
             return TransferStatusEnum::COMPLETED;
@@ -571,15 +569,7 @@ Status MemFabricTransport::freeSubBatch(SubBatchRef& batch) {
             return Status::InternalError(
                 "MemFabric sub-batch free timed out" LOC_MARK);
         }
-        for (size_t i = 0; i < mf_batch->task_list.size(); ++i) {
-            if (std::chrono::steady_clock::now() >= deadline) break;
-            if (mf_batch->task_list[i].status_word !=
-                TransferStatusEnum::PENDING)
-                continue;
-            TransferStatus status{};
-            // Query errors leave the task pending; retry until the deadline.
-            (void)getTransferStatusLocked(batch, static_cast<int>(i), status);
-        }
+        pollPendingLocked(*mf_batch, deadline);
         if (mf_batch->pending_batch_count == 0) break;
         inflight_cv_.wait_until(
             lock, std::min(deadline, std::chrono::steady_clock::now() +
@@ -645,32 +635,57 @@ Status MemFabricTransport::submitTransferTasks(
 
     // Resolve every destination before changing the sub-batch so an error
     // leaves existing tasks untouched and dispatches no new work.
-    std::vector<std::string> dest_urls(request_list.size());
-    for (size_t i = 0; i < request_list.size(); ++i) {
-        CHECK_STATUS(resolveDestUrl(request_list[i], dest_urls[i]));
-    }
-
     using GroupKey = std::pair<std::string, bool>;  // {dest_url, is_write}
     std::map<GroupKey, std::vector<size_t>> groups;
+    std::string url;
+    // Map entries remain stable while grouping consecutive requests.
+    std::vector<size_t>* current[2] = {};
     for (size_t i = 0; i < request_list.size(); ++i) {
-        bool write = (request_list[i].opcode == Request::WRITE);
-        groups[{dest_urls[i], write}].push_back(i);
+        const auto& req = request_list[i];
+        if (!i || req.target_id != request_list[i - 1].target_id) {
+            CHECK_STATUS(resolveDestUrl(req, url));
+            current[0] = current[1] = nullptr;
+        }
+        const bool write = req.opcode == Request::WRITE;
+        auto*& indices = current[write];
+        if (!indices) indices = &groups[{url, write}];
+        indices->push_back(i);
     }
 
+    // Prepare scratch space once for the largest group. No allocations
+    // should be needed to record completions after dispatch starts.
+    size_t max_group_slices = 0;
+    for (const auto& [key, indices] : groups) {
+        size_t count = 0;
+        for (size_t index : indices) count += slice_counts[index];
+        max_group_slices = std::max(max_group_slices, count);
+    }
+    std::vector<void*> src_list;
+    std::vector<void*> dest_list;
+    std::vector<size_t> size_list;
     const size_t start = mf_batch->task_list.size();
-    mf_batch->task_list.resize(start + request_list.size());
+    auto& native_groups = mf_batch->native_groups;
+    try {
+        src_list.reserve(max_group_slices);
+        dest_list.reserve(max_group_slices);
+        size_list.reserve(max_group_slices);
+        const auto needed = native_groups.size() + groups.size();
+        if (needed > native_groups.capacity()) {
+            native_groups.reserve(
+                std::max(needed, 2 * native_groups.capacity()));
+        }
+        mf_batch->task_list.resize(start + request_list.size());
+    } catch (const std::exception&) {
+        return Status::InternalError(
+            "Cannot allocate MemFabric batch buffers" LOC_MARK);
+    }
 
     for (auto& [key, indices] : groups) {
         const auto& dest_url = key.first;
-        bool is_write = key.second;
-        std::vector<void*> src_list;
-        std::vector<void*> dest_list;
-        std::vector<size_t> size_list;
-        size_t group_slice_count = 0;
-        for (size_t index : indices) group_slice_count += slice_counts[index];
-        src_list.reserve(group_slice_count);
-        dest_list.reserve(group_slice_count);
-        size_list.reserve(group_slice_count);
+        const bool is_write = key.second;
+        src_list.clear();
+        dest_list.clear();
+        size_list.clear();
         for (size_t index : indices) {
             const auto& req = request_list[index];
             auto source = reinterpret_cast<uint64_t>(req.source);
@@ -719,12 +734,12 @@ Status MemFabricTransport::submitTransferTasks(
             continue;
         }
 
+        const auto new_group_idx = native_groups.size();
+        native_groups.push_back({batch_id});
         for (size_t idx : indices) {
             auto& task = mf_batch->task_list[start + idx];
-            task.request = request_list[idx];
-            task.batch_id = batch_id;
+            task.native_group_idx = new_group_idx;
             task.length = request_list[idx].length;
-            task.status_word = TransferStatusEnum::PENDING;
         }
         inflight_.fetch_add(1, std::memory_order_acq_rel);
         mf_batch->pending_batch_count++;
@@ -783,7 +798,6 @@ Status MemFabricTransport::buildGvaCopyGroups(
             auto& group = *groups.back();
             group.copies.push_back(copy);
             MemFabricTask task;
-            task.request = request;
             task.length = request.length;
             task.gva_completion = group.completion;
             batch->task_list.push_back(task);
@@ -858,75 +872,81 @@ Status MemFabricTransport::getTransferStatusLocked(SubBatchRef batch,
     }
 
     auto& task = mf_batch->task_list[task_id];
-    if (task.status_word != TransferStatusEnum::PENDING) {
-        status = TransferStatus{task.status_word, task.transferred_bytes};
-        return Status::OK();
-    }
-
-    if (task.gva_completion) {
-        task.status_word =
-            task.gva_completion->status.load(std::memory_order_acquire);
-        if (task.status_word != TransferStatusEnum::PENDING) {
-            if (mf_batch->pending_batch_count) --mf_batch->pending_batch_count;
-            if (task.status_word == TransferStatusEnum::COMPLETED) {
-                task.transferred_bytes = task.length;
-            }
+    auto outcome = task.status_word;
+    if (task.native_group_idx != MemFabricTask::kNoNativeGroup) {
+        auto& group = mf_batch->native_groups[task.native_group_idx];
+        // A caller may poll any member independently. Only terminal results
+        // can be reused across calls to the per-task transport interface.
+        if (group.status == TransferStatusEnum::PENDING) {
+            status = TransferStatus{TransferStatusEnum::PENDING, 0};
+            CHECK_STATUS(pollNativeGroupLocked(*mf_batch, group));
         }
-        status = TransferStatus{task.status_word, task.transferred_bytes};
-        return Status::OK();
+        outcome = group.status;
+    } else if (outcome == TransferStatusEnum::PENDING) {
+        if (!task.gva_completion) {
+            return Status::InternalError("GVA task has no copy completion");
+        }
+        outcome = task.gva_completion->status.load(std::memory_order_acquire);
+        if (outcome != TransferStatusEnum::PENDING) {
+            task.status_word = outcome;
+            --mf_batch->pending_batch_count;
+        }
     }
-    if (gva_config_.enabled) {
-        return Status::InternalError("GVA task has no copy completion");
-    }
-    auto cache_it = mf_batch->batch_status_cache.find(task.batch_id);
-    if (cache_it != mf_batch->batch_status_cache.end() &&
-        cache_it->second != TransferStatusEnum::PENDING) {
-        task.status_word = cache_it->second;
-        if (task.status_word == TransferStatusEnum::COMPLETED)
-            task.transferred_bytes = task.length;
-        status = TransferStatus{task.status_word, task.transferred_bytes};
-        return Status::OK();
-    }
+    status = {outcome,
+              outcome == TransferStatusEnum::COMPLETED ? task.length : 0};
+    return Status::OK();
+}
 
+Status MemFabricTransport::pollNativeGroupLocked(MemFabricSubBatch& batch,
+                                                 MemFabricNativeGroup& group) {
+    if (!handle_) {
+        return Status::InternalError("MemFabric handle unavailable" LOC_MARK);
+    }
+    // Polling may run on a different thread from registration.
     CHECK_STATUS(bindDevice());
     int32_t batch_result = 0;
     auto query_ret = MemFabricUnderApi::SmemTransBatchStatusQuery(
-        handle_, task.batch_id, &batch_result, 0);
-    VLOG(1) << "batch_status_query: batch_id=" << task.batch_id
+        handle_, group.batch_id, &batch_result, 0);
+    VLOG(1) << "batch_status_query: batch_id=" << group.batch_id
             << ", query_ret=" << query_ret << ", batch_result=" << batch_result;
 
-    if (query_ret != SM_OK && query_ret != SM_NEED_RETRY) {
-        status = TransferStatus{TransferStatusEnum::PENDING, 0};
+    if (query_ret == SM_NEED_RETRY) return Status::OK();
+    if (query_ret != SM_OK) {
         return Status::InternalError("MemFabric completion unknown" LOC_MARK);
     }
 
-    TransferStatusEnum batch_status = mapBatchStatus(query_ret, batch_result);
-    if (batch_status != TransferStatusEnum::PENDING &&
-        batch_status != TransferStatusEnum::COMPLETED) {
+    group.status = mapBatchStatus(batch_result);
+    if (group.status != TransferStatusEnum::COMPLETED) {
         LOG(WARNING) << "smem_trans_batch_status_query: query_ret=" << query_ret
                      << ", batch_result=" << batch_result
-                     << ", batch_id=" << task.batch_id
-                     << ", mapped=" << static_cast<int>(batch_status);
+                     << ", batch_id=" << group.batch_id
+                     << ", mapped=" << static_cast<int>(group.status);
     }
-
-    if (batch_status != TransferStatusEnum::PENDING) {
-        if (mf_batch->pending_batch_count > 0) mf_batch->pending_batch_count--;
-        if (inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            inflight_cv_.notify_all();
-        }
-        mf_batch->batch_status_cache[task.batch_id] = batch_status;
-        for (auto& t : mf_batch->task_list) {
-            if (!t.gva_completion && t.batch_id == task.batch_id &&
-                t.status_word == TransferStatusEnum::PENDING) {
-                t.status_word = batch_status;
-                if (t.status_word == TransferStatusEnum::COMPLETED)
-                    t.transferred_bytes = t.length;
-            }
-        }
+    --batch.pending_batch_count;
+    if (inflight_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        inflight_cv_.notify_all();
     }
-
-    status = TransferStatus{task.status_word, task.transferred_bytes};
     return Status::OK();
+}
+
+void MemFabricTransport::pollPendingLocked(
+    MemFabricSubBatch& batch, std::chrono::steady_clock::time_point deadline) {
+    // Query errors leave the group pending for the next drain pass.
+    if (!batch.native_groups.empty()) {
+        for (auto& group : batch.native_groups) {
+            if (group.status != TransferStatusEnum::PENDING) continue;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            (void)pollNativeGroupLocked(batch, group);
+        }
+        return;
+    }
+    for (size_t i = 0; i < batch.task_list.size(); ++i) {
+        if (batch.task_list[i].status_word != TransferStatusEnum::PENDING)
+            continue;
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        TransferStatus status{};
+        (void)getTransferStatusLocked(&batch, static_cast<int>(i), status);
+    }
 }
 
 Status MemFabricTransport::addMemoryBuffer(BufferDesc& desc,
@@ -1086,17 +1106,7 @@ Status MemFabricTransport::quiesce() {
         for (auto* batch : batches_) {
             if (std::chrono::steady_clock::now() >= deadline) break;
             if (batch->pending_batch_count == 0) continue;
-            for (size_t i = 0; i < batch->task_list.size(); ++i) {
-                if (std::chrono::steady_clock::now() >= deadline) break;
-                if (batch->task_list[i].status_word !=
-                    TransferStatusEnum::PENDING)
-                    continue;
-                TransferStatus status{};
-                // Query errors leave the task pending; retry until the
-                // deadline.
-                (void)getTransferStatusLocked(batch, static_cast<int>(i),
-                                              status);
-            }
+            pollPendingLocked(*batch, deadline);
         }
         if (inflight_.load(std::memory_order_acquire) == 0 &&
             gva_pending_->load(std::memory_order_acquire) == 0) {
