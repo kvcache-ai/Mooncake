@@ -37,9 +37,9 @@ ErrorCode EtcdHelper::Get(const char*, size_t, std::string&, EtcdRevisionId&) {
     return ErrorCode::ETCD_KEY_NOT_EXIST;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char*, size_t, const char*, size_t,
-                                     size_t, std::string&, EtcdRevisionId&,
-                                     bool) {
+ErrorCode EtcdHelper::GetRange(
+    const char*, size_t, const char*, size_t, size_t,
+    std::vector<std::pair<std::string, std::string>>&, EtcdRevisionId&, bool) {
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 

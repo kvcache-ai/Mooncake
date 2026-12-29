@@ -96,9 +96,11 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
         free(err_msg);
         return ErrorCode::ETCD_OPERATION_ERROR;
     }
-    value = std::string(value_ptr, value_size);
+    value = value_size > 0 ? std::string(value_ptr, value_size) : std::string();
     revision_id = static_cast<EtcdRevisionId>(go_revision_id);
-    free(value_ptr);
+    if (value_ptr != nullptr) {
+        free(value_ptr);
+    }
     return ErrorCode::OK;
 }
 
@@ -453,6 +455,93 @@ ErrorCode EtcdHelper::GetRangeAsJson(
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::GetRange(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit,
+    std::vector<std::pair<std::string, std::string>>& kvs,
+    EtcdRevisionId& revision_id, bool serializable) {
+    kvs.clear();
+    char* err_msg = nullptr;
+    char* buf_ptr = nullptr;
+    int buf_size = 0;
+    GoInt64 go_revision_id = 0;
+    int ret = EtcdStoreGetRangeBinaryWrapper(
+        const_cast<char*>(start_key), (int)start_key_size,
+        const_cast<char*>(end_key), (int)end_key_size, (int)limit,
+        static_cast<int>(serializable), &buf_ptr, &buf_size, &go_revision_id,
+        &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "start_key=" << std::string(start_key, start_key_size)
+                   << ", end_key=" << std::string(end_key, end_key_size)
+                   << ", error=" << (err_msg == nullptr ? "" : err_msg);
+        if (err_msg != nullptr) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+
+    struct FreeGuard {
+        char* ptr;
+        ~FreeGuard() {
+            if (ptr != nullptr) {
+                free(ptr);
+            }
+        }
+    } guard{buf_ptr};
+
+    auto read_le32 = [](const unsigned char* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+
+    if (buf_size < 4 || buf_ptr == nullptr) {
+        LOG(ERROR) << "Malformed binary etcd range response: size=" << buf_size;
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    const auto* data = reinterpret_cast<const unsigned char*>(buf_ptr);
+    const size_t total = static_cast<size_t>(buf_size);
+    const uint32_t count = read_le32(data);
+    size_t pos = 4;
+    kvs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (total - pos < 4) {
+            kvs.clear();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const uint32_t klen = read_le32(data + pos);
+        pos += 4;
+        if (klen > total - pos) {
+            kvs.clear();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        std::string key(reinterpret_cast<const char*>(data + pos), klen);
+        pos += klen;
+
+        if (total - pos < 4) {
+            kvs.clear();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const uint32_t vlen = read_le32(data + pos);
+        pos += 4;
+        if (vlen > total - pos) {
+            kvs.clear();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        std::string val(reinterpret_cast<const char*>(data + pos), vlen);
+        pos += vlen;
+
+        kvs.emplace_back(std::move(key), std::move(val));
+    }
+    if (pos != total) {
+        kvs.clear();
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    revision_id = static_cast<EtcdRevisionId>(go_revision_id);
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::GetFirstKeyWithPrefix(const char* prefix,
                                             const size_t prefix_size,
                                             std::string& first_key) {
@@ -734,6 +823,22 @@ ErrorCode EtcdHelper::GetRangeAsJson(
     (void)serializable;
     (void)json;
     (void)revision_id;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+ErrorCode EtcdHelper::GetRange(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit,
+    std::vector<std::pair<std::string, std::string>>& kvs,
+    EtcdRevisionId& revision_id, bool serializable) {
+    (void)start_key;
+    (void)start_key_size;
+    (void)end_key;
+    (void)end_key_size;
+    (void)limit;
+    (void)kvs;
+    (void)revision_id;
+    (void)serializable;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

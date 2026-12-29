@@ -270,10 +270,11 @@ TEST(OpLogBatchRecordCodecTest, RoundTripsSingleEntryBatch) {
     EXPECT_TRUE(reason.empty());
 }
 
-TEST(OpLogBatchRecordCodecTest, EncodesCompactArraySchema) {
-    const auto encoded = EncodeOpLogBatchRecord(MakeBatch(
-        3,
-        {MakeEntry(10, OpType::PUT_END, "key", std::string("\0binary", 7))}));
+TEST(OpLogBatchRecordCodecTest, EncodesCompactArraySchemaInJsonV1) {
+    const auto encoded = EncodeOpLogBatchRecord(
+        MakeBatch(3, {MakeEntry(10, OpType::PUT_END, "key",
+                                std::string("\0binary", 7))}),
+        OpLogBatchEncoding::kJsonV1);
     const auto root = ParseJson(encoded);
 
     ASSERT_TRUE(root.isArray());
@@ -293,6 +294,37 @@ TEST(OpLogBatchRecordCodecTest, EncodesCompactArraySchema) {
     EXPECT_EQ(std::string::npos, encoded.find("timestamp_ms"));
     EXPECT_EQ(std::string::npos, encoded.find("prefix_hash"));
     EXPECT_EQ(std::string::npos, encoded.find("sequence_id"));
+
+    // Decoder still reads legacy v1 JSON records seamlessly.
+    OpLogBatchRecord out;
+    std::string reason;
+    ASSERT_TRUE(DecodeOpLogBatchRecord(encoded, &out, &reason));
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ(std::string("\0binary", 7), out.entries[0].payload);
+}
+
+TEST(OpLogBatchRecordCodecTest, EncodesBinaryV2FrameByDefault) {
+    const std::string raw_payload("\0binary\xFF\x01payload", 16);
+    const auto batch =
+        MakeBatch(3, {MakeEntry(10, OpType::PUT_END, "key", raw_payload)});
+    const auto encoded = EncodeOpLogBatchRecord(batch);
+
+    ASSERT_GE(encoded.size(), 14u);
+    EXPECT_EQ("MCOB", encoded.substr(0, 4));
+    EXPECT_EQ(2, static_cast<uint8_t>(encoded[4]));
+    EXPECT_EQ(0, static_cast<uint8_t>(encoded[5]));
+    // Binary format stores raw payload bytes without base64 inflation.
+    EXPECT_NE(std::string::npos, encoded.find(raw_payload));
+
+    OpLogBatchRecord out;
+    std::string reason;
+    ASSERT_TRUE(DecodeOpLogBatchRecord(encoded, &out, &reason));
+    EXPECT_EQ(3u, out.batch_id);
+    EXPECT_EQ(10u, out.first_seq);
+    EXPECT_EQ(10u, out.last_seq);
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ(raw_payload, out.entries[0].payload);
+    EXPECT_TRUE(VerifyOpLogChecksum(out.entries[0]));
 }
 
 TEST(OpLogBatchRecordCodecTest, RebuildsNonPersistedEntryFields) {
@@ -327,9 +359,140 @@ TEST(OpLogBatchRecordCodecTest, RoundTripsMultiEntryBatch) {
     EXPECT_EQ(in.entries[1].payload, out.entries[1].payload);
 }
 
+TEST(OpLogBatchRecordCodecTest, RejectsCorruptedBinaryV2ChecksumAndHeader) {
+    auto encoded = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}));
+
+    // Flip a payload byte without updating checksum.
+    auto bad_payload = encoded;
+    bad_payload[bad_payload.size() - 5] ^= 0x01;
+    OpLogBatchRecord out;
+    std::string reason;
+    EXPECT_FALSE(DecodeOpLogBatchRecord(bad_payload, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("checksum"));
+
+    // Unsupported format version.
+    auto bad_ver = encoded;
+    bad_ver[4] = 3;
+    EXPECT_FALSE(DecodeOpLogBatchRecord(bad_ver, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("version"));
+
+    // Unsupported non-zero flags.
+    auto bad_flags = encoded;
+    bad_flags[5] = 1;
+    EXPECT_FALSE(DecodeOpLogBatchRecord(bad_flags, &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("flags"));
+
+    // Truncated frame.
+    EXPECT_FALSE(DecodeOpLogBatchRecord(encoded.substr(0, 12), &out, &reason));
+}
+
+TEST(OpLogBatchRecordCodecTest,
+     BinaryV2SkipsOptionalTlvAndRejectsCriticalTlvExtensions) {
+    auto base = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}));
+    // Strip 4-byte checksum trailer so we can append a TLV extension into the
+    // batch header (offset 10 is header_len = 30, body starts at 10).
+    auto build_with_header_tlv = [&](uint8_t tag, std::string ext_val) {
+        std::string frame = base.substr(0, base.size() - 4);
+        const size_t tlv_bytes = 5 + ext_val.size();
+        std::string tlv(tlv_bytes, '\0');
+        tlv[0] = static_cast<char>(tag);
+        const uint32_t vlen = static_cast<uint32_t>(ext_val.size());
+        tlv[1] = static_cast<char>(vlen & 0xFFu);
+        tlv[2] = static_cast<char>((vlen >> 8) & 0xFFu);
+        tlv[3] = static_cast<char>((vlen >> 16) & 0xFFu);
+        tlv[4] = static_cast<char>((vlen >> 24) & 0xFFu);
+        std::copy(ext_val.begin(), ext_val.end(), tlv.begin() + 5);
+
+        // Insert TLV right after the 30-byte batch header (offset 10 + 30 =
+        // 40).
+        frame.insert(40, tlv);
+        // Bump outer body_len (offset 6..9) and header_len (offset 10..11).
+        const uint32_t new_body_len = static_cast<uint32_t>(frame.size() - 10);
+        frame[6] = static_cast<char>(new_body_len & 0xFFu);
+        frame[7] = static_cast<char>((new_body_len >> 8) & 0xFFu);
+        frame[8] = static_cast<char>((new_body_len >> 16) & 0xFFu);
+        frame[9] = static_cast<char>((new_body_len >> 24) & 0xFFu);
+        const uint16_t new_hdr_len = static_cast<uint16_t>(30 + tlv_bytes);
+        frame[10] = static_cast<char>(new_hdr_len & 0xFFu);
+        frame[11] = static_cast<char>((new_hdr_len >> 8) & 0xFFu);
+        const uint32_t csum =
+            static_cast<uint32_t>(XXH32(frame.data(), frame.size(), 0));
+        frame.push_back(static_cast<char>(csum & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 8) & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 16) & 0xFFu));
+        frame.push_back(static_cast<char>((csum >> 24) & 0xFFu));
+        return frame;
+    };
+
+    OpLogBatchRecord out;
+    std::string reason;
+    // Optional tag (bit7 = 0) must be skipped safely.
+    ASSERT_TRUE(DecodeOpLogBatchRecord(build_with_header_tlv(0x01, "future"),
+                                       &out, &reason))
+        << reason;
+    ASSERT_EQ(1u, out.entries.size());
+    EXPECT_EQ("value", out.entries[0].payload);
+
+    // Critical tag (bit7 = 1) must fail closed.
+    EXPECT_FALSE(DecodeOpLogBatchRecord(build_with_header_tlv(0x81, "must"),
+                                        &out, &reason));
+    EXPECT_NE(std::string::npos, reason.find("critical"));
+}
+
+TEST(OpLogBatchRecordCodecTest, DecodesImmutableV1AndV2GoldenVectors) {
+    // Frozen wire vectors (do NOT mutate): verify both v1 JSON and v2 binary
+    // wire stability and cross-implementation spec conformance.
+    static constexpr const char* kGoldenV1Json =
+        R"([1,1,1,1,[[1,"t","k","AP8="]],821890367])";
+    static constexpr unsigned char kGoldenV2Bytes[] = {
+        0x4D, 0x43, 0x4F, 0x42, 0x02, 0x00, 0x32, 0x00, 0x00, 0x00, 0x1E,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x74, 0x6B, 0x00, 0xFF, 0xCE, 0x45, 0x82, 0x78};
+    const std::string golden_v2(reinterpret_cast<const char*>(kGoldenV2Bytes),
+                                sizeof(kGoldenV2Bytes));
+
+    OpLogEntry expected_entry;
+    expected_entry.sequence_id = 1;
+    expected_entry.op_type = OpType::PUT_END;
+    expected_entry.tenant_id = "t";
+    expected_entry.object_key = "k";
+    expected_entry.payload = std::string("\x00\xFF", 2);
+    const auto batch = MakeBatch(1, {expected_entry});
+
+    EXPECT_EQ(kGoldenV1Json,
+              EncodeOpLogBatchRecord(batch, OpLogBatchEncoding::kJsonV1));
+    EXPECT_EQ(golden_v2,
+              EncodeOpLogBatchRecord(batch, OpLogBatchEncoding::kBinaryV2));
+
+    for (const std::string& wire : {std::string(kGoldenV1Json), golden_v2}) {
+        OpLogBatchRecord out;
+        std::string reason;
+        ASSERT_TRUE(DecodeOpLogBatchRecord(wire, &out, &reason)) << reason;
+        EXPECT_EQ(1u, out.batch_id);
+        EXPECT_EQ(1u, out.first_seq);
+        EXPECT_EQ(1u, out.last_seq);
+        ASSERT_EQ(1u, out.entries.size());
+        EXPECT_EQ(OpType::PUT_END, out.entries[0].op_type);
+        EXPECT_EQ("t", out.entries[0].tenant_id);
+        EXPECT_EQ("k", out.entries[0].object_key);
+        EXPECT_EQ(expected_entry.payload, out.entries[0].payload);
+    }
+
+    // Every strict prefix truncation of v2 must fail cleanly without throwing.
+    for (size_t cut = 0; cut < golden_v2.size(); ++cut) {
+        OpLogBatchRecord out;
+        std::string reason;
+        EXPECT_NO_THROW(EXPECT_FALSE(
+            DecodeOpLogBatchRecord(golden_v2.substr(0, cut), &out, &reason)));
+    }
+}
+
 TEST(OpLogBatchRecordCodecTest, RejectsCorruptedChecksum) {
-    auto root =
-        ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)})));
+    auto root = ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}),
+                                                 OpLogBatchEncoding::kJsonV1));
     ASSERT_TRUE(root.isArray());
     ASSERT_EQ(6u, root.size());
     root[5] = root[5].asUInt() + 1;
@@ -357,7 +520,8 @@ TEST(OpLogBatchRecordCodecTest, RejectsWrongElementCount) {
 
 TEST(OpLogBatchRecordCodecTest, RejectsCorruptedSequenceContinuity) {
     auto in = MakeBatch(3, {MakeEntry(10), MakeEntry(11)});
-    auto root = ParseJson(EncodeOpLogBatchRecord(in));
+    auto root =
+        ParseJson(EncodeOpLogBatchRecord(in, OpLogBatchEncoding::kJsonV1));
     ASSERT_TRUE(root.isArray());
     root[3] = Json::UInt64(12);
 
@@ -368,8 +532,8 @@ TEST(OpLogBatchRecordCodecTest, RejectsCorruptedSequenceContinuity) {
 }
 
 TEST(OpLogBatchRecordCodecTest, RejectsUnsupportedSchemaVersion) {
-    auto root =
-        ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)})));
+    auto root = ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}),
+                                                 OpLogBatchEncoding::kJsonV1));
     ASSERT_TRUE(root.isArray());
     root[0] = kOpLogBatchRecordSchemaVersion + 1;
 
@@ -380,8 +544,8 @@ TEST(OpLogBatchRecordCodecTest, RejectsUnsupportedSchemaVersion) {
 }
 
 TEST(OpLogBatchRecordCodecTest, RejectsInvalidBase64Payload) {
-    auto root =
-        ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)})));
+    auto root = ParseJson(EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}),
+                                                 OpLogBatchEncoding::kJsonV1));
     ASSERT_TRUE(root.isArray());
     root[4][0][3] = "%%%";
     Json::Value checksum_payload(Json::arrayValue);

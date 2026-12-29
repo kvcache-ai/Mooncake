@@ -1,5 +1,7 @@
 #include "ha/oplog/oplog_batch_codec.h"
 
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -17,10 +19,295 @@ namespace mooncake {
 
 namespace {
 
+constexpr char kBinaryMagic[4] = {'M', 'C', 'O', 'B'};
+constexpr uint8_t kBinaryFormatVersion = 2;
+constexpr uint8_t kBinaryFlagsNone = 0;
+constexpr size_t kBinaryOuterHeaderSize =
+    10;                                   // magic(4)+ver(1)+flags(1)+len(4)
+constexpr size_t kBinaryTrailerSize = 4;  // xxh32(4)
+constexpr size_t kBinaryMinFrameSize =
+    kBinaryOuterHeaderSize + kBinaryTrailerSize;
+constexpr uint16_t kBinaryBatchHeaderMinLen =
+    30;  // header_len(2)+batch_id(8)+first_seq(8)+last_seq(8)+entry_count(4)
+constexpr size_t kBinaryEntryFixedSize =
+    12;  // op_type(1)+flags(1)+tenant_len(2)+key_len(4)+payload_len(4)
+constexpr uint8_t kEntryFlagHasTlvExt = 0x01;
+constexpr uint8_t kTlvCriticalBit = 0x80;
+
 void SetReason(std::string* reason, const std::string& value) {
     if (reason != nullptr) {
         *reason = value;
     }
+}
+
+inline void WriteLe16(char* dst, uint16_t v) noexcept {
+    dst[0] = static_cast<char>(v & 0xFFu);
+    dst[1] = static_cast<char>((v >> 8) & 0xFFu);
+}
+
+inline void WriteLe32(char* dst, uint32_t v) noexcept {
+    dst[0] = static_cast<char>(v & 0xFFu);
+    dst[1] = static_cast<char>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<char>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<char>((v >> 24) & 0xFFu);
+}
+
+inline void WriteLe64(char* dst, uint64_t v) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        dst[i] = static_cast<char>((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+inline uint16_t ReadLe16(const char* src) noexcept {
+    const auto* p = reinterpret_cast<const unsigned char*>(src);
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t ReadLe32(const char* src) noexcept {
+    const auto* p = reinterpret_cast<const unsigned char*>(src);
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t ReadLe64(const char* src) noexcept {
+    const auto* p = reinterpret_cast<const unsigned char*>(src);
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(p[i]) << (i * 8);
+    }
+    return v;
+}
+
+bool SkipUnknownTlvExtensions(const char* data, size_t pos, size_t end,
+                              std::string* reason) {
+    while (pos < end) {
+        if (end - pos < 5) {
+            SetReason(reason, "truncated binary TLV extension header");
+            return false;
+        }
+        const uint8_t tag = static_cast<uint8_t>(data[pos]);
+        const uint32_t len = ReadLe32(data + pos + 1);
+        pos += 5;
+        if (len > end - pos) {
+            SetReason(reason, "truncated binary TLV extension value");
+            return false;
+        }
+        if ((tag & kTlvCriticalBit) != 0) {
+            SetReason(reason, "unsupported critical binary TLV extension");
+            return false;
+        }
+        pos += len;
+    }
+    return true;
+}
+
+std::string EncodeOpLogBatchRecordBinaryV2(const OpLogBatchRecord& batch) {
+    size_t body_len = kBinaryBatchHeaderMinLen;
+    for (const auto& entry : batch.entries) {
+        body_len += 4 + kBinaryEntryFixedSize + entry.tenant_id.size() +
+                    entry.object_key.size() + entry.payload.size();
+    }
+    const size_t total_len =
+        kBinaryOuterHeaderSize + body_len + kBinaryTrailerSize;
+
+    std::string out(total_len, '\0');
+    char* p = out.data();
+
+    // Outer frame header (10 bytes): magic(4) + version(1) + flags(1) +
+    // body_len(4).
+    std::memcpy(p, kBinaryMagic, sizeof(kBinaryMagic));
+    p[4] = static_cast<char>(kBinaryFormatVersion);
+    p[5] = static_cast<char>(kBinaryFlagsNone);
+    WriteLe32(p + 6, static_cast<uint32_t>(body_len));
+    p += kBinaryOuterHeaderSize;
+
+    // Batch header (30 bytes): header_len(2) + batch_id(8) + first_seq(8) +
+    // last_seq(8) + entry_count(4).
+    WriteLe16(p, kBinaryBatchHeaderMinLen);
+    WriteLe64(p + 2, batch.batch_id);
+    WriteLe64(p + 10, batch.first_seq);
+    WriteLe64(p + 18, batch.last_seq);
+    WriteLe32(p + 26, static_cast<uint32_t>(batch.entries.size()));
+    p += kBinaryBatchHeaderMinLen;
+
+    for (const auto& entry : batch.entries) {
+        const size_t tenant_len = entry.tenant_id.size();
+        const size_t key_len = entry.object_key.size();
+        const size_t payload_len = entry.payload.size();
+        const uint32_t entry_len = static_cast<uint32_t>(
+            kBinaryEntryFixedSize + tenant_len + key_len + payload_len);
+        WriteLe32(p, entry_len);
+        p[4] = static_cast<char>(static_cast<uint8_t>(entry.op_type));
+        p[5] = 0;  // entry_flags
+        WriteLe16(p + 6, static_cast<uint16_t>(tenant_len));
+        WriteLe32(p + 8, static_cast<uint32_t>(key_len));
+        WriteLe32(p + 12, static_cast<uint32_t>(payload_len));
+        p += 4 + kBinaryEntryFixedSize;
+
+        if (tenant_len > 0) {
+            std::memcpy(p, entry.tenant_id.data(), tenant_len);
+            p += tenant_len;
+        }
+        if (key_len > 0) {
+            std::memcpy(p, entry.object_key.data(), key_len);
+            p += key_len;
+        }
+        if (payload_len > 0) {
+            std::memcpy(p, entry.payload.data(), payload_len);
+            p += payload_len;
+        }
+    }
+
+    const uint32_t checksum = static_cast<uint32_t>(
+        XXH32(out.data(), total_len - kBinaryTrailerSize, 0));
+    WriteLe32(p, checksum);
+    return out;
+}
+
+bool DecodeOpLogBatchRecordBinaryV2(const std::string& value,
+                                    OpLogBatchRecord* batch,
+                                    std::string* reason) {
+    if (value.size() < kBinaryMinFrameSize) {
+        SetReason(reason, "binary batch record is truncated");
+        return false;
+    }
+    const char* data = value.data();
+    const uint8_t version = static_cast<uint8_t>(data[4]);
+    if (version != kBinaryFormatVersion) {
+        SetReason(reason, "unsupported binary batch record format version");
+        return false;
+    }
+    const uint8_t flags = static_cast<uint8_t>(data[5]);
+    if (flags != kBinaryFlagsNone) {
+        SetReason(reason, "unsupported binary batch record flags");
+        return false;
+    }
+    const uint32_t body_len = ReadLe32(data + 6);
+    if (static_cast<size_t>(body_len) != value.size() - kBinaryMinFrameSize) {
+        SetReason(reason, "binary batch record length mismatch");
+        return false;
+    }
+
+    const uint32_t stored_checksum =
+        ReadLe32(data + value.size() - kBinaryTrailerSize);
+    const uint32_t computed_checksum = static_cast<uint32_t>(
+        XXH32(data, value.size() - kBinaryTrailerSize, 0));
+    if (stored_checksum != computed_checksum) {
+        SetReason(reason, "batch record checksum mismatch");
+        return false;
+    }
+
+    const size_t body_begin = kBinaryOuterHeaderSize;
+    const size_t body_end = body_begin + body_len;
+    if (body_len < kBinaryBatchHeaderMinLen) {
+        SetReason(reason, "binary batch header is truncated");
+        return false;
+    }
+    const uint16_t header_len = ReadLe16(data + body_begin);
+    if (header_len < kBinaryBatchHeaderMinLen || header_len > body_len) {
+        SetReason(reason, "invalid binary batch header_len");
+        return false;
+    }
+
+    OpLogBatchRecord decoded;
+    decoded.schema_version = kOpLogBatchRecordSchemaVersion;
+    decoded.batch_id = ReadLe64(data + body_begin + 2);
+    decoded.first_seq = ReadLe64(data + body_begin + 10);
+    decoded.last_seq = ReadLe64(data + body_begin + 18);
+    const uint32_t entry_count = ReadLe32(data + body_begin + 26);
+    decoded.checksum = stored_checksum;
+
+    if (entry_count == 0 || decoded.first_seq == 0 ||
+        decoded.last_seq < decoded.first_seq ||
+        decoded.last_seq - decoded.first_seq !=
+            static_cast<uint64_t>(entry_count) - 1) {
+        SetReason(reason, "batch sequence range does not match entry count");
+        return false;
+    }
+
+    if (header_len > kBinaryBatchHeaderMinLen &&
+        !SkipUnknownTlvExtensions(data, body_begin + kBinaryBatchHeaderMinLen,
+                                  body_begin + header_len, reason)) {
+        return false;
+    }
+
+    size_t pos = body_begin + header_len;
+    decoded.entries.reserve(entry_count);
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        if (body_end - pos < 4) {
+            SetReason(reason, "truncated binary batch entry length");
+            return false;
+        }
+        const uint32_t entry_len = ReadLe32(data + pos);
+        pos += 4;
+        if (entry_len < kBinaryEntryFixedSize || entry_len > body_end - pos) {
+            SetReason(reason, "truncated binary batch entry");
+            return false;
+        }
+        const size_t entry_end = pos + entry_len;
+        const uint8_t op_type = static_cast<uint8_t>(data[pos]);
+        const uint8_t entry_flags = static_cast<uint8_t>(data[pos + 1]);
+        if (op_type == 0 ||
+            op_type >= static_cast<uint8_t>(OpType::OP_TYPE_MAX)) {
+            SetReason(reason, "oplog entry op_type is outside the enum range");
+            return false;
+        }
+        if ((entry_flags & ~kEntryFlagHasTlvExt) != 0) {
+            SetReason(reason, "unsupported binary batch entry flags");
+            return false;
+        }
+        const uint16_t tenant_len = ReadLe16(data + pos + 2);
+        const uint32_t key_len = ReadLe32(data + pos + 4);
+        const uint32_t payload_len = ReadLe32(data + pos + 8);
+        pos += kBinaryEntryFixedSize;
+
+        const size_t rem = entry_end - pos;
+        if (static_cast<size_t>(tenant_len) > rem ||
+            static_cast<size_t>(key_len) > rem - tenant_len ||
+            static_cast<size_t>(payload_len) > rem - tenant_len - key_len) {
+            SetReason(reason, "binary batch entry field length out of bounds");
+            return false;
+        }
+
+        OpLogEntry entry;
+        entry.sequence_id = decoded.first_seq + i;
+        entry.timestamp_ms = 0;
+        entry.op_type = static_cast<OpType>(op_type);
+        entry.tenant_id.assign(data + pos, tenant_len);
+        pos += tenant_len;
+        entry.object_key.assign(data + pos, key_len);
+        pos += key_len;
+        entry.payload.assign(data + pos, payload_len);
+        pos += payload_len;
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        entry.prefix_hash = 0;
+
+        if ((entry_flags & kEntryFlagHasTlvExt) != 0) {
+            if (!SkipUnknownTlvExtensions(data, pos, entry_end, reason)) {
+                return false;
+            }
+        } else if (pos != entry_end) {
+            SetReason(reason, "unexpected trailing bytes in binary entry");
+            return false;
+        }
+        pos = entry_end;
+
+        if (!ValidateOpLogBatchEntry(entry, reason)) {
+            return false;
+        }
+        decoded.entries.push_back(std::move(entry));
+    }
+
+    if (pos != body_end) {
+        SetReason(reason, "unexpected trailing bytes in binary batch record");
+        return false;
+    }
+    if (!ValidateOpLogBatchRecordShape(decoded, reason)) {
+        return false;
+    }
+    *batch = std::move(decoded);
+    return true;
 }
 
 std::string WriteJson(const Json::Value& root) {
@@ -138,68 +425,9 @@ bool JsonEntryToOpLogEntry(const Json::Value& root, uint64_t sequence_id,
     return true;
 }
 
-}  // namespace
-
-std::string EncodeDurablePrefix(const DurablePrefix& prefix) {
-    Json::Value root;
-    root["schema_version"] =
-        static_cast<Json::UInt>(kDurablePrefixSchemaVersion);
-    root["batch_id"] = static_cast<Json::UInt64>(prefix.batch_id);
-    root["last_seq"] = static_cast<Json::UInt64>(prefix.last_seq);
-    return WriteJson(root);
-}
-
-bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
-                         std::string* reason) {
-    if (reason != nullptr) {
-        reason->clear();
-    }
-    if (prefix == nullptr) {
-        SetReason(reason, "prefix output is null");
-        return false;
-    }
-
-    Json::Value root;
-    if (!ParseJson(value, &root, reason)) {
-        return false;
-    }
-    if (!root.isObject()) {
-        SetReason(reason, "durable prefix must be a JSON object");
-        return false;
-    }
-    uint32_t schema_version = 0;
-    if (!GetUIntField(root, "schema_version", &schema_version, reason)) {
-        return false;
-    }
-    if (schema_version != kDurablePrefixSchemaVersion) {
-        SetReason(reason, "unsupported durable prefix schema_version");
-        return false;
-    }
-    DurablePrefix decoded;
-    if (!GetUInt64Field(root, "batch_id", &decoded.batch_id, reason)) {
-        return false;
-    }
-    if (!GetUInt64Field(root, "last_seq", &decoded.last_seq, reason)) {
-        return false;
-    }
-    *prefix = decoded;
-    return true;
-}
-
-std::string EncodeOpLogBatchRecord(const OpLogBatchRecord& batch) {
-    return WriteJson(BatchRecordToJson(batch));
-}
-
-bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
-                            std::string* reason) {
-    if (reason != nullptr) {
-        reason->clear();
-    }
-    if (batch == nullptr) {
-        SetReason(reason, "batch output is null");
-        return false;
-    }
-
+bool DecodeOpLogBatchRecordJsonV1(const std::string& value,
+                                  OpLogBatchRecord* batch,
+                                  std::string* reason) {
     Json::Value root;
     if (!ParseJson(value, &root, reason)) {
         return false;
@@ -258,6 +486,78 @@ bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
     }
     *batch = std::move(decoded);
     return true;
+}
+
+}  // namespace
+
+std::string EncodeDurablePrefix(const DurablePrefix& prefix) {
+    Json::Value root;
+    root["schema_version"] =
+        static_cast<Json::UInt>(kDurablePrefixSchemaVersion);
+    root["batch_id"] = static_cast<Json::UInt64>(prefix.batch_id);
+    root["last_seq"] = static_cast<Json::UInt64>(prefix.last_seq);
+    return WriteJson(root);
+}
+
+bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
+                         std::string* reason) {
+    if (reason != nullptr) {
+        reason->clear();
+    }
+    if (prefix == nullptr) {
+        SetReason(reason, "prefix output is null");
+        return false;
+    }
+
+    Json::Value root;
+    if (!ParseJson(value, &root, reason)) {
+        return false;
+    }
+    if (!root.isObject()) {
+        SetReason(reason, "durable prefix must be a JSON object");
+        return false;
+    }
+    uint32_t schema_version = 0;
+    if (!GetUIntField(root, "schema_version", &schema_version, reason)) {
+        return false;
+    }
+    if (schema_version != kDurablePrefixSchemaVersion) {
+        SetReason(reason, "unsupported durable prefix schema_version");
+        return false;
+    }
+    DurablePrefix decoded;
+    if (!GetUInt64Field(root, "batch_id", &decoded.batch_id, reason)) {
+        return false;
+    }
+    if (!GetUInt64Field(root, "last_seq", &decoded.last_seq, reason)) {
+        return false;
+    }
+    *prefix = decoded;
+    return true;
+}
+
+std::string EncodeOpLogBatchRecord(const OpLogBatchRecord& batch,
+                                   OpLogBatchEncoding encoding) {
+    if (encoding == OpLogBatchEncoding::kJsonV1) {
+        return WriteJson(BatchRecordToJson(batch));
+    }
+    return EncodeOpLogBatchRecordBinaryV2(batch);
+}
+
+bool DecodeOpLogBatchRecord(const std::string& value, OpLogBatchRecord* batch,
+                            std::string* reason) {
+    if (reason != nullptr) {
+        reason->clear();
+    }
+    if (batch == nullptr) {
+        SetReason(reason, "batch output is null");
+        return false;
+    }
+    if (value.size() >= sizeof(kBinaryMagic) &&
+        std::memcmp(value.data(), kBinaryMagic, sizeof(kBinaryMagic)) == 0) {
+        return DecodeOpLogBatchRecordBinaryV2(value, batch, reason);
+    }
+    return DecodeOpLogBatchRecordJsonV1(value, batch, reason);
 }
 
 }  // namespace mooncake

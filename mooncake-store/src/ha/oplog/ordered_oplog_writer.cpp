@@ -913,10 +913,13 @@ void OrderedOpLogWriter::Start() {
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
                         for (size_t i = 0; i < entries.size(); ++i) {
+                            if (!entries[i].callback) {
+                                continue;
+                            }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                             entries[i].durable_at = durable_at;
 #endif
-                            entries[i].entry = batch.entries[i];
+                            entries[i].entry = std::move(batch.entries[i]);
                             impl_->callback_entries.push_back(
                                 std::move(entries[i]));
                         }

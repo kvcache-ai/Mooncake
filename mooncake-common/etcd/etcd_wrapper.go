@@ -35,9 +35,11 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -604,7 +606,11 @@ func EtcdStoreGetWrapper(key *C.char, keySize C.int, value **C.char,
 		return -2
 	} else {
 		kv := resp.Kvs[0]
-		*value = C.CString(string(kv.Value))
+		if len(kv.Value) > 0 {
+			*value = (*C.char)(C.CBytes(kv.Value))
+		} else {
+			*value = nil
+		}
 		*valueSize = C.int(len(kv.Value))
 		*revisionId = kv.CreateRevision
 		return 0
@@ -1299,6 +1305,73 @@ func EtcdStoreGetRangeAsJsonWrapper(startKey *C.char, startKeySize C.int, endKey
 
 	*outJson = C.CString(string(b))
 	*outJsonSize = C.int(len(b))
+	return 0
+}
+
+// Binary-safe range get encoding:
+//
+//	[count: u32 LE] followed by count * ([key_len: u32 LE][key][val_len: u32 LE][val]).
+//
+//export EtcdStoreGetRangeBinaryWrapper
+func EtcdStoreGetRangeBinaryWrapper(startKey *C.char, startKeySize C.int, endKey *C.char, endKeySize C.int, limit C.int, serializable C.int, outBuf **C.char, outBufSize *C.int, revisionId *C.longlong, errMsg **C.char) int {
+	cli := getStoreClient()
+	if cli == nil {
+		*errMsg = C.CString("etcd client not initialized")
+		return -1
+	}
+	start := C.GoStringN(startKey, startKeySize)
+	end := C.GoStringN(endKey, endKeySize)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	opts := []clientv3.OpOption{
+		clientv3.WithRange(end),
+		clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend),
+	}
+	if limit > 0 {
+		opts = append(opts, clientv3.WithLimit(int64(limit)))
+	}
+	if serializable != 0 {
+		opts = append(opts, clientv3.WithSerializable())
+	}
+	resp, err := cli.Get(ctx, start, opts...)
+	if err != nil {
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+
+	if resp != nil && resp.Header != nil {
+		*revisionId = C.longlong(resp.Header.Revision)
+	} else {
+		*revisionId = 0
+	}
+
+	totalSize := uint64(4)
+	for _, kv := range resp.Kvs {
+		totalSize += 8 + uint64(len(kv.Key)) + uint64(len(kv.Value))
+	}
+	if totalSize > math.MaxInt32 {
+		*errMsg = C.CString("range response exceeds int32 buffer limit")
+		return -1
+	}
+
+	buf := make([]byte, totalSize)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(resp.Kvs)))
+	pos := 4
+	for _, kv := range resp.Kvs {
+		binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(kv.Key)))
+		pos += 4
+		copy(buf[pos:pos+len(kv.Key)], kv.Key)
+		pos += len(kv.Key)
+		binary.LittleEndian.PutUint32(buf[pos:pos+4], uint32(len(kv.Value)))
+		pos += 4
+		copy(buf[pos:pos+len(kv.Value)], kv.Value)
+		pos += len(kv.Value)
+	}
+
+	*outBuf = (*C.char)(C.CBytes(buf))
+	*outBufSize = C.int(len(buf))
 	return 0
 }
 

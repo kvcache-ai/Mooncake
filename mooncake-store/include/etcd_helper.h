@@ -211,6 +211,16 @@ class EtcdHelper {
         EtcdRevisionId& revision_id, bool serializable = false);
 
     /*
+     * @brief Binary-safe range get in etcd returning raw key/value pairs
+     *        without UTF-8 JSON mangling.
+     */
+    static ErrorCode GetRange(
+        const char* start_key, const size_t start_key_size, const char* end_key,
+        const size_t end_key_size, size_t limit,
+        std::vector<std::pair<std::string, std::string>>& kvs,
+        EtcdRevisionId& revision_id, bool serializable = false);
+
+    /*
      * @brief Get the first key with a given prefix (sorted by key).
      * @param prefix: The prefix to search for.
      * @param prefix_size: The size of the prefix in bytes.
