@@ -463,6 +463,8 @@ def test_lifecycle_and_health_check_release_gil(conductor_server):
     client = ConductorClient()
     assert client.setup(addr) == 0
     stop = threading.Event()
+    succeeded = threading.Event()
+    unavailable = threading.Event()
     errors = []
 
     def reader():
@@ -472,21 +474,29 @@ def test_lifecycle_and_health_check_release_gil(conductor_server):
                 assert hc in (0, 1, 2)
                 res = client.query(model_name="m", block_size=16, token_ids=[1, 2])
                 assert res["ret"] in (0, -2000, -900, -901)
+                if res["ret"] == 0:
+                    succeeded.set()
+                elif res["ret"] == -2000:
+                    unavailable.set()
             except Exception as exc:  # pragma: no cover
                 errors.append(exc)
+                return
 
-    threads = [threading.Thread(target=reader) for _ in range(4)]
+    threads = [threading.Thread(target=reader, daemon=True) for _ in range(4)]
     for t in threads:
         t.start()
     try:
         for _ in range(6):
-            time.sleep(0.005)
+            succeeded.clear()
+            assert succeeded.wait(timeout=5)
             assert client.close() == 0
+            unavailable.clear()
+            assert unavailable.wait(timeout=5)
             assert client.setup(addr) == 0
     finally:
         stop.set()
+        client.close()
         for t in threads:
             t.join(timeout=2.0)
-        client.close()
     assert all(not t.is_alive() for t in threads)
     assert not errors

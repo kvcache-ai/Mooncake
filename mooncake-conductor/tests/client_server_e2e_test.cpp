@@ -6,17 +6,22 @@
 #include <gtest/gtest.h>
 #include <json/json.h>
 #include <msgpack.hpp>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <ylt/coro_http/coro_http_client.hpp>
 
 #include <atomic>
 #include <array>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -763,7 +768,21 @@ TEST(ClientServerE2ETest, PooledClientConcurrencyLifecycleAndReconnect) {
 
     // Repeated Close/Setup transitions under concurrent queries.
     std::atomic<bool> stop{false};
-    std::atomic<int> ok_lifecycle{0}, bad_payload{0}, bad_err{0};
+    std::atomic<int> bad_payload{0}, bad_err{0};
+    std::mutex progress_mu;
+    std::condition_variable progress;
+    size_t successes = 0, unavailable = 0;
+    auto record = [&](size_t& count) {
+        std::lock_guard lock(progress_mu);
+        ++count;
+        progress.notify_one();
+    };
+    auto wait_for_next = [&](const size_t& count) {
+        std::unique_lock lock(progress_mu);
+        const size_t before = count;
+        return progress.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return count > before; });
+    };
     struct JoinGuard {
         std::atomic<bool>& flag;
         std::vector<std::thread>& ws;
@@ -782,12 +801,13 @@ TEST(ClientServerE2ETest, PooledClientConcurrencyLifecycleAndReconnect) {
                     auto it = r->instances.find("e2e-engine");
                     if (it != r->instances.end() &&
                         it->second.longest_match_tokens == 48) {
-                        ok_lifecycle.fetch_add(1, std::memory_order_relaxed);
+                        record(successes);
                     } else {
                         bad_payload.fetch_add(1, std::memory_order_relaxed);
                     }
-                } else if (r.error() != ErrorCode::CONDUCTOR_UNAVAILABLE &&
-                           r.error() != ErrorCode::RPC_FAIL &&
+                } else if (r.error() == ErrorCode::CONDUCTOR_UNAVAILABLE) {
+                    record(unavailable);
+                } else if (r.error() != ErrorCode::RPC_FAIL &&
                            r.error() != ErrorCode::RPC_TIMEOUT) {
                     bad_err.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -795,14 +815,14 @@ TEST(ClientServerE2ETest, PooledClientConcurrencyLifecycleAndReconnect) {
         });
     }
     for (int cycle = 0; cycle < 10; ++cycle) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_TRUE(wait_for_next(successes));
         client.Close();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_TRUE(wait_for_next(unavailable));
         ASSERT_TRUE(client.Setup({addr1, 1000, 3000}).has_value());
     }
     stop.store(true, std::memory_order_relaxed);
     for (auto& t : workers) t.join();
-    EXPECT_GT(ok_lifecycle.load(), 0);
+    EXPECT_GE(successes, 10u);
     EXPECT_EQ(bad_payload.load(), 0);
     EXPECT_EQ(bad_err.load(), 0);
 

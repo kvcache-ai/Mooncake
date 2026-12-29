@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <set>
 #include <type_traits>
 #include <vector>
@@ -145,88 +146,82 @@ bool IsExactBufferFastPathType(PyObject* raw) {
     return false;
 }
 
-std::vector<int32_t> ExtractTokenIds(py::handle obj) {
-    PyObject* raw = obj.ptr();
+std::optional<std::vector<int32_t>> TryExtractContiguousBuffer(PyObject* raw) {
+    if (!IsExactBufferFastPathType(raw) || !PyObject_CheckBuffer(raw)) {
+        return std::nullopt;
+    }
     Py_buffer view{};
-    if (IsExactBufferFastPathType(raw) && PyObject_CheckBuffer(raw)) {
-        if (PyObject_GetBuffer(raw, &view, PyBUF_FORMAT | PyBUF_STRIDES) == 0) {
-            struct BufferGuard {
-                Py_buffer* buf;
-                ~BufferGuard() { PyBuffer_Release(buf); }
-            } guard{&view};
+    if (PyObject_GetBuffer(raw, &view, PyBUF_FORMAT | PyBUF_STRIDES) != 0) {
+        PyErr_Clear();
+        return std::nullopt;
+    }
+    struct BufferGuard {
+        Py_buffer* buf;
+        ~BufferGuard() { PyBuffer_Release(buf); }
+    } guard{&view};
 
-            const char* fmt = view.format;
-            constexpr char kNativeEndian =
-                std::endian::native == std::endian::little ? '<' : '>';
-            if (fmt && (*fmt == '@' || *fmt == '=' || *fmt == kNativeEndian)) {
-                ++fmt;
-            }
-            const bool valid_1d = view.ndim == 1 && view.shape != nullptr &&
-                                  view.shape[0] >= 0 && fmt != nullptr &&
-                                  fmt[0] != '\0' && fmt[1] == '\0';
-            const bool has_buf =
-                valid_1d && (view.shape[0] == 0 || view.buf != nullptr);
-            const size_t n = has_buf ? static_cast<size_t>(view.shape[0]) : 0;
-            const Py_ssize_t stride = (has_buf && view.strides != nullptr)
-                                          ? view.strides[0]
-                                          : view.itemsize;
-            const bool contig =
-                has_buf && (stride == view.itemsize || view.shape[0] <= 1);
-
-            // Hold the GIL while reading the buffer so another Python thread
-            // cannot mutate or resize a writable object concurrently.
-            // Concurrent native in-place mutation during copy is unsupported.
-            if (contig && view.itemsize == 4 && (*fmt == 'i' || *fmt == 'l')) {
-                std::vector<int32_t> out(n);
-                if (n > 0) {
-                    std::memcpy(out.data(), view.buf, n * sizeof(int32_t));
-                }
-                return out;
-            }
-
-            if (contig && view.itemsize == 8 && (*fmt == 'q' || *fmt == 'l')) {
-                std::vector<int32_t> out(n);
-                const auto* base = static_cast<const char*>(view.buf);
-                for (size_t i = 0; i < n; ++i) {
-                    int64_t v = 0;
-                    std::memcpy(&v, base + static_cast<ptrdiff_t>(i) * stride,
-                                sizeof(int64_t));
-                    if (v < std::numeric_limits<int32_t>::min() ||
-                        v > std::numeric_limits<int32_t>::max()) {
-                        throw py::type_error("token_ids out of int32 range");
-                    }
-                    out[i] = static_cast<int32_t>(v);
-                }
-                return out;
-            }
-        } else {
-            PyErr_Clear();
-        }
+    if (view.ndim != 1 || !view.shape || view.shape[0] < 0 || !view.format) {
+        return std::nullopt;
+    }
+    const size_t n = static_cast<size_t>(view.shape[0]);
+    if ((n && !view.buf) ||
+        (n > 1 && view.strides && view.strides[0] != view.itemsize)) {
+        return std::nullopt;
     }
 
-    if (PyList_CheckExact(raw) || PyTuple_CheckExact(raw)) {
-        const Py_ssize_t n = PySequence_Fast_GET_SIZE(raw);
-        PyObject** items = PySequence_Fast_ITEMS(raw);
-        std::vector<int32_t> out(static_cast<size_t>(n));
-        Py_ssize_t i = 0;
-        for (; i < n; ++i) {
-            PyObject* item = items[i];
-            if (!PyLong_CheckExact(item)) {
-                break;
-            }
-            int overflow = 0;
-            const long v = PyLong_AsLongAndOverflow(item, &overflow);
-            if (overflow != 0 || v < std::numeric_limits<int32_t>::min() ||
-                v > std::numeric_limits<int32_t>::max()) {
-                break;
-            }
-            out[static_cast<size_t>(i)] = static_cast<int32_t>(v);
-        }
-        if (i == n) {
-            return out;
-        }
-    }
+    const char* fmt = view.format;
+    constexpr char kNativeEndian =
+        std::endian::native == std::endian::little ? '<' : '>';
+    if (*fmt == '@' || *fmt == '=' || *fmt == kNativeEndian) ++fmt;
+    if (!*fmt || fmt[1]) return std::nullopt;
 
+    // Hold the GIL through the copy. Concurrent native mutation is unsupported.
+    if (view.itemsize == 4 && (*fmt == 'i' || *fmt == 'l')) {
+        std::vector<int32_t> out(n);
+        if (n) std::memcpy(out.data(), view.buf, n * sizeof(int32_t));
+        return out;
+    }
+    if (view.itemsize != 8 || (*fmt != 'q' && *fmt != 'l')) {
+        return std::nullopt;
+    }
+    std::vector<int32_t> out(n);
+    const auto* base = static_cast<const char*>(view.buf);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t v;
+        std::memcpy(&v, base + i * sizeof(v), sizeof(v));
+        if (v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            throw py::type_error("token_ids out of int32 range");
+        }
+        out[i] = static_cast<int32_t>(v);
+    }
+    return out;
+}
+
+std::optional<std::vector<int32_t>> TryExtractFastSequence(PyObject* raw) {
+    if (!PyList_CheckExact(raw) && !PyTuple_CheckExact(raw)) {
+        return std::nullopt;
+    }
+    const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(raw));
+    PyObject** items = PySequence_Fast_ITEMS(raw);
+    std::vector<int32_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!PyLong_CheckExact(items[i])) return std::nullopt;
+        int overflow = 0;
+        const long v = PyLong_AsLongAndOverflow(items[i], &overflow);
+        if (overflow || v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            return std::nullopt;
+        }
+        out[i] = static_cast<int32_t>(v);
+    }
+    return out;
+}
+
+std::vector<int32_t> ExtractTokenIds(py::handle obj) {
+    if (auto out = TryExtractContiguousBuffer(obj.ptr()))
+        return std::move(*out);
+    if (auto out = TryExtractFastSequence(obj.ptr())) return std::move(*out);
     try {
         return py::cast<std::vector<int32_t>>(obj);
     } catch (const py::cast_error&) {

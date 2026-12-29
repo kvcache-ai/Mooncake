@@ -17,10 +17,13 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "conductor/kvevent/conductor_service.h"
+#include "integer_parser.h"
 
 namespace mooncake::conductor {
 
@@ -39,12 +42,19 @@ auto RunOnClientExecutor(coro_rpc::coro_rpc_client& c, LazyType&& lazy) {
     return async_simple::coro::syncAwait(std::forward<LazyType>(lazy), &ex);
 }
 
-coro_rpc::err_code ConnectFresh(coro_rpc::coro_rpc_client& client,
-                                const std::string& host,
-                                const std::string& port,
-                                std::chrono::milliseconds timeout) {
+using Tcp = asio::ip::tcp;
+using RpcClient = coro_rpc::coro_rpc_client;
+
+ErrorCode TransportError(coro_rpc::errc ec) {
+    return ec == coro_rpc::errc::timed_out ? ErrorCode::RPC_TIMEOUT
+                                           : ErrorCode::RPC_FAIL;
+}
+
+coro_rpc::err_code ResolveHost(RpcClient& client, const std::string& host,
+                               const std::string& port,
+                               std::chrono::milliseconds& remaining,
+                               std::vector<Tcp::endpoint>& endpoints) {
     using namespace std::chrono;
-    using Tcp = asio::ip::tcp;
     // Resolve every attempt, including retries. A running getaddrinfo may
     // outlive cancellation, so its completion owns only the result promise.
     const auto start = steady_clock::now();
@@ -53,7 +63,7 @@ coro_rpc::err_code ConnectFresh(coro_rpc::coro_rpc_client& client,
         host, port,
         asio::bind_executor(resolver.get_executor(),
                             asio::as_tuple(asio::use_future)));
-    auto remaining = timeout;
+    const auto timeout = remaining;
     constexpr auto slice = milliseconds(20);
     for (;;) {
         if (client.has_closed()) return coro_rpc::errc::not_connected;
@@ -68,8 +78,21 @@ coro_rpc::err_code ConnectFresh(coro_rpc::coro_rpc_client& client,
     }
     auto [ec, addresses] = result.get();
     if (ec || addresses.empty()) return coro_rpc::errc::not_connected;
-    std::vector<Tcp::endpoint> endpoints;
     for (const auto& entry : addresses) endpoints.push_back(entry.endpoint());
+    return {};
+}
+
+coro_rpc::err_code ConnectFresh(RpcClient& client, const std::string& host,
+                                const std::string& port,
+                                const std::optional<Tcp::endpoint>& literal,
+                                std::chrono::milliseconds remaining) {
+    std::vector<Tcp::endpoint> endpoints;
+    if (literal) {
+        endpoints.push_back(*literal);
+    } else if (auto ec =
+                   ResolveHost(client, host, port, remaining, endpoints)) {
+        return ec;
+    }
 
     // YLT clears has_closed on entry and can reopen a closed socket after
     // its own async_resolve. Check and start connect on the close executor
@@ -91,27 +114,12 @@ bool WaitWithTimeoutMs(std::condition_variable& cv,
         cv.wait(lock, pred);
         return true;
     }
-    // Chunk waits to <= 10 years so steady_clock::now() + chunk never
-    // overflows steady_clock::duration (int64_t nanoseconds, ~292 years).
-    constexpr int64_t kMaxChunkMs = int64_t{10} * 365 * 24 * 3600 * 1000;
-    int64_t remaining_ms = timeout_ms;
-    while (!pred()) {
-        if (remaining_ms <= 0) {
-            return false;
-        }
-        const int64_t chunk_ms = std::min(remaining_ms, kMaxChunkMs);
-        const auto start = std::chrono::steady_clock::now();
-        if (cv.wait_until(lock, start + std::chrono::milliseconds(chunk_ms),
-                          pred)) {
-            return true;
-        }
-        const auto elapsed_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start)
-                .count();
-        remaining_ms -= std::max<int64_t>(elapsed_ms, chunk_ms);
-    }
-    return true;
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const auto limit = steady_clock::time_point::max() - now;
+    const auto budget =
+        std::min(milliseconds(timeout_ms), duration_cast<milliseconds>(limit));
+    return cv.wait_until(lock, now + budget, pred);
 }
 }  // namespace
 
@@ -120,7 +128,7 @@ struct ConductorClient::Impl {
     static constexpr size_t kMaxActiveClients = 64;
 
     struct PooledClient {
-        std::shared_ptr<coro_rpc::coro_rpc_client> client;
+        std::shared_ptr<RpcClient> client;
         uint64_t epoch = 0;
     };
 
@@ -128,9 +136,11 @@ struct ConductorClient::Impl {
     std::mutex mu;            // guards pool state and active call tracking
     std::condition_variable cv;
     std::vector<PooledClient> idle_clients;
-    std::vector<std::shared_ptr<coro_rpc::coro_rpc_client>> active_clients;
+    std::vector<std::shared_ptr<RpcClient>> active_clients;
+    // Setup replaces these only after all active calls drain.
     std::string host;
     std::string port;
+    std::optional<Tcp::endpoint> literal;
     int64_t connect_timeout_ms = 1000;
     int64_t request_timeout_ms = 3000;
     uint64_t generation = 0;
@@ -164,50 +174,103 @@ struct ConductorClient::Impl {
         }
     }
 
-    void RemoveActiveClientLocked(
-        const coro_rpc::coro_rpc_client* ptr) noexcept {
-        for (size_t i = 0; i < active_clients.size(); ++i) {
-            if (active_clients[i].get() == ptr) {
-                if (i + 1 < active_clients.size()) {
-                    active_clients[i] = std::move(active_clients.back());
-                }
-                active_clients.pop_back();
-                return;
-            }
-        }
-    }
+    struct Call {
+        Impl& pool;
+        std::shared_ptr<RpcClient> client;
+        uint64_t generation = 0;
+        uint64_t epoch = 0;
+        bool admitted = false;
+        bool borrowed = false;
+        bool reusable = false;
 
-    void InvalidateIdleEpoch(uint64_t gen, uint64_t stale_epoch) {
-        std::vector<PooledClient> evicted;
-        evicted.reserve(kMaxIdleClients);
+        explicit Call(Impl& pool) : pool(pool) {}
+        Call(const Call&) = delete;
+        ~Call() {
+            if (admitted) pool.FinishCall(*this);
+        }
+    };
+
+    ErrorCode ConnectTracked(Call& call) {
+        auto fresh = std::make_shared<RpcClient>();
         {
             std::lock_guard lock(mu);
-            if (!connected || generation != gen) return;
-            if (pool_epoch == stale_epoch) {
+            if (!connected || generation != call.generation) {
+                return ErrorCode::CONDUCTOR_UNAVAILABLE;
+            }
+            call.epoch = pool_epoch;
+            call.client = std::move(fresh);
+            active_clients.push_back(call.client);
+        }
+        auto ec = ConnectFresh(*call.client, host, port, literal,
+                               std::chrono::milliseconds(connect_timeout_ms));
+        return ec ? TransportError(ec) : ErrorCode::OK;
+    }
+
+    ErrorCode Acquire(Call& call) {
+        std::vector<PooledClient> stale;
+        std::unique_lock lock(mu);
+        if (!connected) return ErrorCode::CONDUCTOR_UNAVAILABLE;
+        call.generation = generation;
+        if (active_calls >= kMaxActiveClients) {
+            ++waiting_calls;
+            struct WaitGuard {
+                size_t& count;
+                ~WaitGuard() { --count; }
+            } guard{waiting_calls};
+            if (!WaitWithTimeoutMs(cv, lock, request_timeout_ms, [&] {
+                    return !connected || generation != call.generation ||
+                           active_calls < kMaxActiveClients;
+                })) {
+                return ErrorCode::RPC_TIMEOUT;
+            }
+            if (!connected || generation != call.generation) {
+                return ErrorCode::CONDUCTOR_UNAVAILABLE;
+            }
+        }
+
+        ++active_calls;
+        call.admitted = true;
+        while (!idle_clients.empty()) {
+            auto entry = std::move(idle_clients.back());
+            idle_clients.pop_back();
+            if (!entry.client->has_closed()) {
+                call.client = std::move(entry.client);
+                call.epoch = entry.epoch;
+                call.borrowed = true;
+                active_clients.push_back(call.client);
+                break;
+            }
+            stale.push_back(std::move(entry));
+        }
+        lock.unlock();
+        for (auto& entry : stale) DrainClientNoexcept(*entry.client);
+        return call.client ? ErrorCode::OK : ConnectTracked(call);
+    }
+
+    ErrorCode HandleDisconnect(Call& call, bool retry) {
+        std::vector<PooledClient> stale;
+        stale.reserve(kMaxIdleClients);
+        {
+            std::lock_guard lock(mu);
+            if (connected && generation == call.generation &&
+                pool_epoch == call.epoch) {
+                // Only clients from the current epoch can return to idle.
                 ++pool_epoch;
+                stale.swap(idle_clients);
             }
-            for (size_t i = 0; i < idle_clients.size();) {
-                if (idle_clients[i].epoch <= stale_epoch) {
-                    evicted.push_back(std::move(idle_clients[i]));
-                    if (i + 1 < idle_clients.size()) {
-                        idle_clients[i] = std::move(idle_clients.back());
-                    }
-                    idle_clients.pop_back();
-                } else {
-                    ++i;
-                }
-            }
+            if (retry) std::erase(active_clients, call.client);
         }
-        for (auto& entry : evicted) {
-            if (entry.client) DrainClientNoexcept(*entry.client);
-        }
+        for (auto& entry : stale) DrainClientNoexcept(*entry.client);
+        if (!retry) return ErrorCode::OK;
+        DrainClientNoexcept(*call.client);
+        call.client.reset();
+        return ConnectTracked(call);
     }
 
     // Caller holds lifecycle_mu.
     void CloseLocked() {
         std::vector<PooledClient> idle_to_close;
-        std::vector<std::shared_ptr<coro_rpc::coro_rpc_client>>
-            active_to_cancel;
+        std::vector<std::shared_ptr<RpcClient>> active_to_cancel;
         {
             std::lock_guard lock(mu);
             connected = false;
@@ -226,31 +289,23 @@ struct ConductorClient::Impl {
         cv.wait(lock, [this] { return active_calls == 0; });
     }
 
-    void FinishCall(std::shared_ptr<coro_rpc::coro_rpc_client> c, uint64_t gen,
-                    uint64_t conn_epoch, bool reusable) noexcept {
+    void FinishCall(Call& call) noexcept {
+        std::unique_lock lock(mu);
+        auto& c = call.client;
         if (c) {
-            std::lock_guard lock(mu);
-            RemoveActiveClientLocked(c.get());
-            if (reusable && !c->has_closed() && connected &&
-                generation == gen && conn_epoch == pool_epoch &&
+            std::erase(active_clients, c);
+            if (call.reusable && !c->has_closed() && connected &&
+                generation == call.generation && call.epoch == pool_epoch &&
                 idle_clients.size() < kMaxIdleClients) {
-                idle_clients.push_back(PooledClient{std::move(c), conn_epoch});
-                --active_calls;
-                if (active_calls == 0) {
-                    cv.notify_all();
-                } else if (waiting_calls > 0) {
-                    cv.notify_one();
-                }
-                return;
+                idle_clients.push_back({std::move(c), call.epoch});
+            } else {
+                lock.unlock();
+                DrainClientNoexcept(*c);
+                c.reset();
+                lock.lock();
             }
         }
-        if (c) {
-            DrainClientNoexcept(*c);
-            c.reset();
-        }
-        std::lock_guard lock(mu);
-        --active_calls;
-        if (active_calls == 0) {
+        if (--active_calls == 0) {
             cv.notify_all();
         } else if (waiting_calls > 0) {
             cv.notify_one();
@@ -300,11 +355,24 @@ tl::expected<void, ErrorCode> ConductorClient::Setup(
     // allocation-free and noexcept for the entire generation.
     std::vector<Impl::PooledClient> seeded;
     seeded.reserve(Impl::kMaxIdleClients);
-    auto primary = std::make_shared<coro_rpc::coro_rpc_client>();
+    auto primary = std::make_shared<RpcClient>();
+    // Parse literals once per setup. A named service still needs its initial
+    // port lookup, but subsequent literal connects can reuse the endpoint.
+    std::string_view ip = host;
+    if (ip.starts_with('[') && ip.ends_with(']')) {
+        ip = ip.substr(1, ip.size() - 2);
+    }
+    std::error_code address_error;
+    auto address = asio::ip::make_address(ip, address_error);
+    std::vector<Tcp::endpoint> endpoints;
+    if (auto number = TryParseInteger<uint16_t>(port);
+        number && !address_error) {
+        endpoints.emplace_back(address, *number);
+    }
     auto ec = RunOnClientExecutor(
-        *primary,
-        primary->connect(host, port,
-                         std::chrono::milliseconds(connect_timeout_ms)));
+        *primary, primary->connect(
+                      host, port, std::chrono::milliseconds(connect_timeout_ms),
+                      &endpoints));
     if (ec) {
         Impl::DrainClientNoexcept(*primary);
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -316,6 +384,8 @@ tl::expected<void, ErrorCode> ConductorClient::Setup(
         // Use YLT's normalized host (notably for bracketed IPv6).
         impl_->host = seeded.front().client->get_host();
         impl_->port = std::move(port);
+        impl_->literal =
+            address_error ? std::nullopt : std::optional{endpoints.front()};
         impl_->connect_timeout_ms = connect_timeout_ms;
         impl_->request_timeout_ms = request_timeout_ms;
         impl_->pool_epoch = 0;
@@ -343,146 +413,24 @@ namespace {
 template <auto Method, typename Ret, bool kIdempotent, typename ImplT,
           typename... Args>
 tl::expected<Ret, ErrorCode> Invoke(ImplT& impl, const Args&... args) {
-    std::shared_ptr<coro_rpc::coro_rpc_client> client;
-    std::vector<typename ImplT::PooledClient> stale_idle;
-    std::string host;
-    std::string port;
-    int64_t connect_timeout_ms = 0;
-    int64_t request_timeout_ms = 0;
-    uint64_t gen = 0;
-    uint64_t conn_epoch = 0;
-    bool borrowed_from_pool = false;
-    {
-        std::unique_lock lock(impl.mu);
-        if (!impl.connected) {
-            return tl::make_unexpected(ErrorCode::CONDUCTOR_UNAVAILABLE);
-        }
-        gen = impl.generation;
-        if (impl.active_calls >= ImplT::kMaxActiveClients) {
-            ++impl.waiting_calls;
-            struct WaitGuard {
-                size_t& count;
-                ~WaitGuard() { --count; }
-            } wait_guard{impl.waiting_calls};
-            auto can_proceed = [&] {
-                return !impl.connected || impl.generation != gen ||
-                       impl.active_calls < ImplT::kMaxActiveClients;
-            };
-            if (!WaitWithTimeoutMs(impl.cv, lock, impl.request_timeout_ms,
-                                   can_proceed)) {
-                return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-            }
-            if (!impl.connected || impl.generation != gen) {
-                return tl::make_unexpected(ErrorCode::CONDUCTOR_UNAVAILABLE);
-            }
-        }
+    typename ImplT::Call call(impl);
+    auto ec = impl.Acquire(call);
+    if (ec != ErrorCode::OK) return tl::make_unexpected(ec);
 
-        request_timeout_ms = impl.request_timeout_ms;
-        host = impl.host;
-        port = impl.port;
-        connect_timeout_ms = impl.connect_timeout_ms;
-
-        while (!impl.idle_clients.empty()) {
-            auto entry = std::move(impl.idle_clients.back());
-            impl.idle_clients.pop_back();
-            if (entry.client && !entry.client->has_closed()) {
-                client = std::move(entry.client);
-                conn_epoch = entry.epoch;
-                borrowed_from_pool = true;
-                break;
-            }
-            if (entry.client) {
-                stale_idle.push_back(std::move(entry));
-            }
-        }
-        if (client) {
-            impl.active_clients.push_back(client);
-        } else {
-            conn_epoch = impl.pool_epoch;
-        }
-        ++impl.active_calls;
-    }
-
-    bool reusable = false;
-    struct CallGuard {
-        ImplT& impl_ref;
-        std::shared_ptr<coro_rpc::coro_rpc_client>& client_ref;
-        uint64_t call_gen;
-        uint64_t& epoch_ref;
-        bool& reusable_ref;
-        ~CallGuard() {
-            impl_ref.FinishCall(std::move(client_ref), call_gen, epoch_ref,
-                                reusable_ref);
-        }
-    } guard{impl, client, gen, conn_epoch, reusable};
-
-    for (auto& entry : stale_idle) {
-        if (entry.client) ImplT::DrainClientNoexcept(*entry.client);
-    }
-    stale_idle.clear();
-
-    auto connect_fresh = [&]() -> tl::expected<void, ErrorCode> {
-        auto fresh = std::make_shared<coro_rpc::coro_rpc_client>();
-        {
-            std::lock_guard lock(impl.mu);
-            if (!impl.connected || impl.generation != gen) {
-                return tl::make_unexpected(ErrorCode::CONDUCTOR_UNAVAILABLE);
-            }
-            conn_epoch = impl.pool_epoch;
-            client = std::move(fresh);
-            impl.active_clients.push_back(client);
-        }
-        auto ec = ConnectFresh(*client, host, port,
-                               std::chrono::milliseconds(connect_timeout_ms));
-        if (ec) {
-            return tl::make_unexpected(ec == coro_rpc::errc::timed_out
-                                           ? ErrorCode::RPC_TIMEOUT
-                                           : ErrorCode::RPC_FAIL);
-        }
-        return {};
-    };
-
-    if (!client) {
-        auto connected_res = connect_fresh();
-        if (!connected_res) {
-            return tl::make_unexpected(connected_res.error());
-        }
-    }
-
-    auto call_rpc = [&](coro_rpc::coro_rpc_client& c) {
+    auto invoke = [&] {
         return RunOnClientExecutor(
-            c, c.template call_for<Method>(
-                   std::chrono::milliseconds(request_timeout_ms), args...));
+            *call.client,
+            call.client->template call_for<Method>(
+                std::chrono::milliseconds(impl.request_timeout_ms), args...));
     };
-
-    auto rpc = call_rpc(*client);
-    if (!rpc && borrowed_from_pool && IsTransportDisconnect(rpc.error().code)) {
-        impl.InvalidateIdleEpoch(gen, conn_epoch);
-        if constexpr (kIdempotent) {
-            {
-                std::lock_guard lock(impl.mu);
-                impl.RemoveActiveClientLocked(client.get());
-                if (!impl.connected || impl.generation != gen) {
-                    return tl::make_unexpected(
-                        ErrorCode::CONDUCTOR_UNAVAILABLE);
-                }
-            }
-            ImplT::DrainClientNoexcept(*client);
-            client.reset();
-
-            auto connected_res = connect_fresh();
-            if (!connected_res) {
-                return tl::make_unexpected(connected_res.error());
-            }
-            rpc = call_rpc(*client);
-        }
+    auto rpc = invoke();
+    if (!rpc && call.borrowed && IsTransportDisconnect(rpc.error().code)) {
+        ec = impl.HandleDisconnect(call, kIdempotent);
+        if (ec != ErrorCode::OK) return tl::make_unexpected(ec);
+        if constexpr (kIdempotent) rpc = invoke();
     }
-    if (!rpc) {
-        return tl::make_unexpected(rpc.error().code == coro_rpc::errc::timed_out
-                                       ? ErrorCode::RPC_TIMEOUT
-                                       : ErrorCode::RPC_FAIL);
-    }
-    reusable = true;
+    if (!rpc) return tl::make_unexpected(TransportError(rpc.error().code));
+    call.reusable = true;
     return std::move(rpc.value());
 }
 }  // namespace
