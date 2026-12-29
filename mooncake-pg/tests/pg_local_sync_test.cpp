@@ -273,8 +273,14 @@ TEST_F(LocalSyncTest, ActiveReplacementCannotReuseFoundersFlag) {
     EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run + 1), 0u);
     EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run), word);
 
+    // Snapshot unreplaced founders as a pending run does in IDLE.
+    const uint64_t pending_recv_mask = ~receiver.replacedPeersMask();
+    ASSERT_NE(pending_recv_mask & (uint64_t{1} << 1), 0u);
+
     // An actual replacement communicator publishes a different instance_id
-    // and recv_sync, rejecting any stale founder flag in the memfd inbox.
+    // and recv_sync. New runs started after replacement ignore the founding
+    // inbox for slot 1, while a pending run that started before replacement
+    // preserves the founding peer's already-delivered flag.
     CollectiveLocalSync replacement;
     replacement.initialize(1);
     ASSERT_TRUE(replacement.localEndpoint());
@@ -288,8 +294,10 @@ TEST_F(LocalSyncTest, ActiveReplacementCannotReuseFoundersFlag) {
     EXPECT_TRUE(receiver.canPublish(kReceiver));
     EXPECT_FALSE(receiver.canPublish(1));
     EXPECT_TRUE(receiver.peerReplaced(1));
+    EXPECT_EQ((~receiver.replacedPeersMask()) & (uint64_t{1} << 1), 0u);
     ASSERT_TRUE(syncFlagTagIsRun(old_tag, run));
     EXPECT_EQ(receiver.loadRunFlag(1, 1, 1, run), 0u);
+    EXPECT_EQ(receiver.loadPendingRunFlag(1, 1, 1, run), word);
 }
 
 TEST_F(LocalSyncTest, OneWayImportStillReceivesInFlightFlags) {

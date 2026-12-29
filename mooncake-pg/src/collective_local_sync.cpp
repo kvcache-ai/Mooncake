@@ -173,7 +173,8 @@ void CollectiveLocalSync::updatePeers(
                     : 0;
             if (current_id != peer.founding_instance_id ||
                 ep->recv_sync[0] != peer.founding_recv_sync) {
-                peer.replaced.store(true, std::memory_order_release);
+                replaced_mask_.fetch_or(uint64_t{1} << slot,
+                                        std::memory_order_release);
             }
         }
         if (!member.isActive() || !ep || !ep->collective_local_sync) {

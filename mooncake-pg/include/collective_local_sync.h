@@ -18,8 +18,9 @@ namespace mooncake {
 // per half. A word holds the count in its low 32 bits and the sender's tag (see
 // syncFlagTag) in its high 32 bits. The flag word is the word of the flag's own
 // half. Both Transfer Engine and the founding inbox match the run number even
-// across a same-process view update; once a different communicator replaces a
-// peer slot, loadRunFlag ignores the founding inbox for that slot.
+// across a same-process view update; runs started before a peer is replaced
+// retain that founding peer's inbox receipt via a per-run replacement mask,
+// while runs started after replacement ignore the founding inbox for that slot.
 //
 // A reader reads each word with one aligned 8-byte load and trusts a count
 // only next to the tag it expects: its run's number and the process now in the
@@ -179,16 +180,25 @@ class CollectiveLocalSync {
             .load(std::memory_order_acquire);
     }
     // Receiving is independent of whether we could import the reverse route.
+    // Read a founding peer's flag for a run whose replacement mask was
+    // snapshotted before that peer was replaced.
+    uint64_t loadPendingRunFlag(int half, int flag_set, InGroupRank sender,
+                                uint32_t run) const {
+        const auto word = loadFlagWord(half, flag_set, sender, half);
+        return syncFlagTagIsRun(syncFlagWordTag(word), run) ? word : 0;
+    }
     // Ignore the founding inbox once a different communicator replaces
     // `sender`.
     uint64_t loadRunFlag(int half, int flag_set, InGroupRank sender,
                          uint32_t run) const {
-        if (peers_[sender].replaced.load(std::memory_order_acquire)) return 0;
-        const auto word = loadFlagWord(half, flag_set, sender, half);
-        return syncFlagTagIsRun(syncFlagWordTag(word), run) ? word : 0;
+        if (peerReplaced(sender)) return 0;
+        return loadPendingRunFlag(half, flag_set, sender, run);
+    }
+    uint64_t replacedPeersMask() const {
+        return replaced_mask_.load(std::memory_order_acquire);
     }
     bool peerReplaced(InGroupRank sender) const {
-        return peers_[sender].replaced.load(std::memory_order_acquire);
+        return (replacedPeersMask() & (uint64_t{1} << sender)) != 0;
     }
     void clearFlagWord(int half, int flag_set, InGroupRank sender) {
         auto& flag = inbox_->flags[half][flag_set][sender].flag;
@@ -219,10 +229,9 @@ class CollectiveLocalSync {
         uint64_t founding_recv_sync = 0;
         // Publishes the immutable fields above to the worker.
         std::atomic<bool> active{false};
-        // Set once a different communicator publishes in this slot.
-        std::atomic<bool> replaced{false};
     };
 
+    static_assert(kMaxNumRanks <= 64);
     InGroupRank self_ = kInvalidInGroupRank;
     std::optional<CollectiveLocalSyncEndpoint> endpoint_;
     std::unique_ptr<Mapping> owner_;
@@ -230,6 +239,8 @@ class CollectiveLocalSync {
     std::array<Peer, kMaxNumRanks> peers_;
     bool bound_ = false;  // Agent thread only.
     std::atomic<bool> retired_{false};
+    // Bit j is set once a different communicator publishes in slot j.
+    std::atomic<uint64_t> replaced_mask_{0};
     Counters counters_;
 };
 

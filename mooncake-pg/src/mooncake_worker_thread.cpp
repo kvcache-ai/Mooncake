@@ -238,6 +238,7 @@ void MooncakeWorker::startWorker() {
         uint64_t teDataSent[kNumTasks_]{};
         uint64_t expectedFlags[kNumTasks_]{};
         uint64_t localFlagSent[kNumTasks_]{};
+        uint64_t localRecvMask[kNumTasks_]{};
         CollectiveLocalSync* localInbox[kNumTasks_]{};
         // A task that waits for its targets to read asks them for their read
         // counts with a batch of its own, and asks again later while a target
@@ -431,6 +432,8 @@ void MooncakeWorker::startWorker() {
                         group->localSync && !claimed.local_sync_retired
                             ? group->localSync
                             : nullptr;
+                    localRecvMask[i] =
+                        localInbox[i] ? ~localInbox[i]->replacedPeersMask() : 0;
                     // Once admitted, this rank waits for each peer to read
                     // what it had started before the admission (see
                     // PeerReads::admissionAwaited).
@@ -943,12 +946,14 @@ void MooncakeWorker::startWorker() {
                             continue;
                         }
                         // Accept a founding peer's local flag by run number
-                        // across same-process re-registration; loadRunFlag
-                        // ignores the inbox once a new communicator replaces j.
+                        // across same-process re-registration and mid-run peer
+                        // replacement; localRecvMask snapshots unreplaced
+                        // founders at run start so later runs ignore replaced
+                        // slots.
                         uint64_t flag_word = 0;
-                        if (inbox) {
-                            flag_word = inbox->loadRunFlag(half, set, j,
-                                                           syncFlagRun[i]);
+                        if (inbox && (localRecvMask[i] & bit)) {
+                            flag_word = inbox->loadPendingRunFlag(
+                                half, set, j, syncFlagRun[i]);
                         }
                         const bool from_local = flag_word != 0;
                         if (!from_local) {
@@ -1040,8 +1045,9 @@ void MooncakeWorker::startWorker() {
                                 const uint32_t tag = syncFlagTag(
                                     reads.rankEpoch, syncFlagRun[i]);
                                 uint64_t words[2] = {};
-                                if (inbox) {
-                                    words[half] = inbox->loadRunFlag(
+                                if (inbox &&
+                                    (localRecvMask[i] & (uint64_t{1} << j))) {
+                                    words[half] = inbox->loadPendingRunFlag(
                                         half, set, j, syncFlagRun[i]);
                                 }
                                 const bool local = words[half] != 0;
