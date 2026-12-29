@@ -2581,6 +2581,24 @@ struct DirectRouteCache {
         return false;
     }
 
+    // Whether tryGet() would find for `req` what it just found for `last`.
+    // Sharing the registered source buffer implies the same memory type.
+    bool sharesEntry(const Request& last,
+                     const RequestBoundaryInfo& last_boundary,
+                     const Request& req,
+                     const RequestBoundaryInfo& boundary) const {
+        return req.target_id == last.target_id &&
+               boundary.source_key.has_value() &&
+               boundary.source_key == last_boundary.source_key &&
+               boundary.target_key == last_boundary.target_key &&
+               req.opcode == last.opcode &&
+               req.transport_hint == last.transport_hint &&
+               req.priority == last.priority &&
+               req.intent_type == last.intent_type &&
+               (!key_by_length_ || req.length == last.length) &&
+               req.policy_name == last.policy_name;
+    }
+
     void store(const Request& req, const RequestBoundaryInfo& boundary,
                MemoryType mtype, const SelectionResult& resolved_route,
                bool is_staging,
@@ -3770,6 +3788,136 @@ Status TransferEngineImpl::commitPreparedSubmit(
     return Status::OK();
 }
 
+// commitPreparedSubmit() for a list in which nothing merges, without the
+// owners and task plans in between: such a list needs none of the ownership
+// they record. Nearly all neighbours take the same route, so a request is
+// only compared with the one before it, and the transport reads the requests
+// from the caller's list.
+//
+// The general path keeps everything unusual: unreachable, staged and
+// unroutable requests, routes that must not be cached, a failed sub-batch
+// allocation, and lists that switch policy so often that few requests would
+// go into one transport call. All of that is known before anything is
+// published.
+bool TransferEngineImpl::submitUnmergedSegment(
+    Batch* batch, const std::vector<Request>& request_list, size_t begin,
+    size_t end, size_t first_boundary,
+    const std::unordered_set<SegmentID>& unreachable, QueueOwnerKind owner_kind,
+    PreparedSubmit& segment, SubmitRoutes& routes) {
+    if (!unreachable.empty() || begin >= end ||
+        routes.boundaries.size() < first_boundary + (end - begin))
+        return false;
+
+    // Neighbours that share the policy of a transport call.
+    struct Group {
+        size_t begin;
+        TransportType type;
+        uint64_t device_mask;
+        std::string qp_pool;
+    };
+    constexpr size_t kMaxGroups = 8;
+    std::vector<Group> groups;
+    const RequestBoundaryInfo* boundaries =
+        routes.boundaries.data() + first_boundary;
+    // The previous request, if the route cache holds its route.
+    const Request* last = nullptr;
+    for (size_t i = begin; i < end; ++i) {
+        const Request& request = request_list[i];
+        const RequestBoundaryInfo& boundary = boundaries[i - begin];
+        if (last && routes.cache.sharesEntry(*last, boundaries[i - begin - 1],
+                                             request, boundary)) {
+            last = &request;
+            continue;
+        }
+        if (routes.disabled) return false;
+        SelectionResult route;
+        MemoryType local_mtype = MTYPE_UNKNOWN;
+        if (routes.cache.tryGet(request, boundary, local_mtype, route)) {
+            last = &request;
+        } else {
+            last = nullptr;
+            segment.owners.clear();
+            if (!addPreparedOwner(segment, request, unreachable, routes,
+                                  first_boundary + (i - begin))
+                     .ok())
+                return false;
+            const auto& owner = segment.owners.back();
+            if (owner.staging || !owner.staging_params.empty()) return false;
+            route = owner.route;
+        }
+        if (route.transport == UNSPEC) return false;
+        const std::string qp_pool = route.qp_pool.value_or("");
+        if (!groups.empty() && groups.back().type == route.transport &&
+            groups.back().device_mask == route.device_mask &&
+            groups.back().qp_pool == qp_pool)
+            continue;
+        if (groups.size() == kMaxGroups) return false;
+        groups.push_back({i, route.transport, route.device_mask, qp_pool});
+    }
+    for (const auto& group : groups) {
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (sub_batch) continue;
+        if (!transport_list_[group.type]
+                 ->allocateSubBatch(sub_batch, batch->max_size)
+                 .ok())
+            return false;
+        attachProgressNotifier(batch, sub_batch);
+    }
+
+    size_t task_id = batch->task_list.size();
+    batch->task_list.resize(task_id + (end - begin));
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        const size_t group_end =
+            g + 1 < groups.size() ? groups[g + 1].begin : end;
+        const size_t first_task_id = task_id;
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (group.type == RDMA || group.type == UB) {
+            sub_batch->device_mask = group.device_mask;
+            if (group.type == RDMA) sub_batch->qp_pool = group.qp_pool;
+        }
+        // Resolved only now, as a failed group appends nothing.
+        int sub_task_id = static_cast<int>(sub_batch->size());
+        const auto attempt_start = std::chrono::steady_clock::now();
+        for (size_t i = group.begin; i < group_end; ++i, ++task_id) {
+            auto& task = batch->task_list[task_id];
+            task.type = group.type;
+            task.sub_task_id = sub_task_id++;
+            task.physical_owner_task_id = task_id;
+            task.runtime_policy = segment.runtime_policy;
+            task.device_mask = group.device_mask;
+            if (!group.qp_pool.empty()) task.qp_pool = group.qp_pool;
+            task.request = request_list[i];
+            task.public_length = request_list[i].length;
+            // No queue wait on direct dispatch.
+            task.start_time = segment.submit_time;
+            task.dispatch_time = segment.submit_time;
+            if (owner_kind == QueueOwnerKind::User)
+                startLogicalRequestObservability(task);
+            startTransportAttempt(task, group.type, attempt_start);
+        }
+
+        if (transport_list_[group.type]
+                ->submitTransferRange(
+                    sub_batch,
+                    std::span(request_list)
+                        .subspan(group.begin, group_end - group.begin))
+                .ok())
+            continue;
+        // As in commitPreparedSubmit(): attribute the failure to the submit
+        // before any recovery, then fail over task by task.
+        const auto attempt_end = std::chrono::steady_clock::now();
+        for (size_t id = first_task_id; id < task_id; ++id) {
+            auto& task = batch->task_list[id];
+            if (task.failure_stage < 0) task.failure_stage = 0;
+            finishTransportAttempt(task, FAILED, attempt_end);
+        }
+        for (size_t id = first_task_id; id < task_id; ++id)
+            attemptSubmitStageFailover(batch, id);
+    }
+    return true;
+}
+
 // A submit prepares its whole request list and books every task before its
 // first request reaches a transport, so for a large list the NIC idles until
 // all of that is done. A segmented submit validates and merges the whole list
@@ -3830,6 +3978,9 @@ Status TransferEngineImpl::submitInSegments(
         const size_t count = request_list.size();
         for (size_t begin = 0; begin < count; begin += submit_segment_size_) {
             const size_t end = std::min(count, begin + submit_segment_size_);
+            if (submitUnmergedSegment(batch, request_list, begin, end, begin,
+                                      unreachable, owner_kind, segment, routes))
+                continue;
             segment.owners.clear();
             segment.tasks.clear();
             for (size_t i = begin; i < end; ++i) {
@@ -3918,8 +4069,34 @@ Status TransferEngineImpl::submitMergeOrderedInSegments(
     size_t run = 0;
     constexpr size_t kNone = std::numeric_limits<size_t>::max();
     std::vector<size_t> owner_index;
+    // Whether `b` starts where `a` ends, without which they cannot merge.
+    auto touches = [](const Request& a, const Request& b) {
+        return a.target_offset + a.length == b.target_offset &&
+               requestSourceAddr(a) + a.length == requestSourceAddr(b);
+    };
     size_t begin = 0;
     while (begin < count) {
+        // Requests that touch neither each other nor the one after them are
+        // a segment of their own as they are.
+        size_t apart = begin + 1;
+        while (apart < count && apart - begin < limit &&
+               !touches(request_list[apart - 1], request_list[apart]))
+            ++apart;
+        if (unreachable.empty() &&
+            (apart == count ||
+             (apart - begin == limit &&
+              !touches(request_list[apart - 1], request_list[apart])))) {
+            routes.boundaries = resolveRequestBoundaries(
+                metadata_.get(), request_list.data() + begin, apart - begin,
+                hp_tcp_transport_config_, unreachable);
+            if (submitUnmergedSegment(batch, request_list, begin, apart, 0,
+                                      unreachable, owner_kind, segment,
+                                      routes)) {
+                begin = apart;
+                continue;
+            }
+        }
+
         merged.request_list.clear();
         merged.task_lookup.clear();
         routes.boundaries.clear();
