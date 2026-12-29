@@ -1760,4 +1760,41 @@ TEST(VllmObjectKeyParser, RejectsMalformedNumericMetadata) {
     }
 }
 
+TEST(VllmObjectKeyParser, AcceptsPcpLessAscendLayouts) {
+    const std::string hash = "0123456789abcdef000000000000002e";
+    struct Case {
+        std::string key;
+        std::string namespace_prefix;
+    };
+    const Case cases[] = {
+        {"model-a@dcp:0@head_or_tp_rank:0@" + hash, "model-a"},
+        {"model-a@dcp:0@head_or_tp_rank:0@pp_rank:0@" + hash, "model-a"},
+        {"model-a@dcp:0@head_or_tp_rank:0@layer_id:0@" + hash, "model-a"},
+        {"model-a@dcp:0@head_or_tp_rank:0@" + hash + "@0", "model-a"},
+        {"tenant@model@dcp:0@head_or_tp_rank:0@" + hash, "tenant@model"},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.key);
+        ParsedSglangObjectKey parsed;
+        ASSERT_TRUE(ParseVllmObjectKey(test.key, &parsed).empty());
+        EXPECT_EQ(parsed.namespace_prefix, test.namespace_prefix);
+        EXPECT_EQ(parsed.full_hash, hash);
+        EXPECT_EQ(parsed.logical_key, test.key);
+        EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
+    }
+}
+
+TEST(VllmObjectKeyParser, RejectsMalformedPcpLessAscendLayouts) {
+    const std::string hash = "0123456789abcdef000000000000002e";
+    for (const auto& key : {
+             std::string("model-a@dcp:0@") + hash,
+             std::string("model-a@dcp:0@head_or_tp_rank:0"),
+             std::string("model-a@dcp:0@head_or_tp_rank:0@not-a-hash"),
+         }) {
+        SCOPED_TRACE(key);
+        ParsedSglangObjectKey parsed;
+        EXPECT_FALSE(ParseVllmObjectKey(key, &parsed).empty());
+    }
+}
+
 }  // namespace
