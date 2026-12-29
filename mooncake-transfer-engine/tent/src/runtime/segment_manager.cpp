@@ -77,15 +77,22 @@ Status SegmentManager::updateLocal(
     // reading local_desc_ without local_desc_lock_ is safe here.
     auto next = std::make_shared<SegmentDesc>(*local_desc_);
     CHECK_STATUS(mutator(*next));
-    // MLU installs this transport attribute once. Carry a publication number
-    // even when an update removes the last MLU buffer, so importers can retire
-    // its mapping. local_update_mu_ serializes the counter and the snapshot.
+    // Opted-in transports need a publication even when the last buffer
+    // disappears. Keep the existing numeric MLU version.
     if (next->type == SegmentType::Memory) {
         auto &attrs = std::get<MemorySegmentDesc>(next->detail).transport_attrs;
-        auto it = attrs.find(MLU);
-        if (it != attrs.end())
-            it->second = std::to_string(
-                local_desc_version_.load(std::memory_order_relaxed) + 1);
+        const auto version =
+            local_desc_version_.load(std::memory_order_relaxed) + 1;
+        if (auto it = attrs.find(MLU); it != attrs.end())
+            it->second = std::to_string(version);
+        if (auto it = attrs.find(NVLINK); it != attrs.end()) {
+            // A new exporter can reuse the segment name, PID, fd, VA and
+            // version. Distinguish process restarts and manager instances
+            // within the process. Readers only compare tokens for equality.
+            static const auto start = std::to_string(getCurrentTimeInNano());
+            it->second = start + ":" + std::to_string(manager_id_) + ":" +
+                         std::to_string(version);
+        }
     }
     {
         std::unique_lock<std::shared_mutex> guard(local_desc_lock_);

@@ -63,6 +63,9 @@ struct MockCudaState {
     std::unordered_map<int, uint64_t> last_mapped_by_dev;
     std::set<void*> opened_ptrs;
     std::set<void*> closed_ptrs;
+    std::unordered_map<void*, int> opened_on;
+    size_t close_calls = 0;
+    size_t fail_close_on = 0;
     size_t vmm_import_calls = 0;
     size_t vmm_map_calls = 0;
     size_t vmm_unmap_calls = 0;
@@ -301,12 +304,17 @@ cudaError_t CUDARTAPI __wrap_cudaIpcOpenMemHandle(void** dev_ptr,
     *dev_ptr = reinterpret_cast<void*>(mapped);
     state.last_mapped_by_dev[state.current_device] = mapped;
     state.opened_ptrs.insert(*dev_ptr);
+    state.opened_on[*dev_ptr] = state.current_device;
     return cudaSuccess;
 }
 
 cudaError_t CUDARTAPI __wrap_cudaIpcCloseMemHandle(void* dev_ptr) {
     std::lock_guard<std::mutex> lock(mockCudaMutex());
-    mockCuda().closed_ptrs.insert(dev_ptr);
+    auto& state = mockCuda();
+    if (++state.close_calls == state.fail_close_on)
+        return cudaErrorInvalidResourceHandle;
+    EXPECT_EQ(state.opened_on.at(dev_ptr), state.current_device);
+    EXPECT_TRUE(state.closed_ptrs.insert(dev_ptr).second);
     return cudaSuccess;
 }
 }
@@ -318,9 +326,10 @@ class NVLinkTransportTestPeer {
    public:
     static Status relocateOnDevice(NVLinkTransport& transport,
                                    uint64_t& address, uint64_t length,
-                                   SegmentID target_id, int src_device) {
+                                   SegmentID target_id, int src_device,
+                                   std::shared_ptr<void>* mapping = nullptr) {
         return transport.relocateSharedMemoryAddress(address, length, target_id,
-                                                     src_device);
+                                                     src_device, mapping);
     }
 
     static size_t mappingCount(NVLinkTransport& transport,
@@ -809,14 +818,15 @@ TEST_F(NVLinkIpcAttrTest,
     EXPECT_EQ(mappings(), 1u);
     EXPECT_EQ(devMappings(), 1u);
 
-    // Unregistration removes the active entry while retaining its mapping.
+    // Idle thread caches cannot keep retired allocations alive.
+    EXPECT_EQ(mockCuda().closed_ptrs.size(), 4u);
     ASSERT_TRUE(publish(*metadata_, {}).ok());
     uint64_t unreg_addr = off_v3;
     EXPECT_TRUE(relocate(unreg_addr, 4096, 0).IsNeedsRefreshCache());
 
     const auto opened = mockCuda().opened_ptrs;
     ASSERT_EQ(opened.size(), 5u);
-    EXPECT_TRUE(mockCuda().closed_ptrs.empty());
+    EXPECT_EQ(mockCuda().closed_ptrs, opened);
     EXPECT_EQ(mappings(), 0u);
     ASSERT_TRUE(transport_.uninstall().ok());
     EXPECT_EQ(mockCuda().closed_ptrs, opened);
@@ -950,8 +960,52 @@ TEST_F(NVLinkIpcAttrTest, ConcurrentReadersShareOneMappingPerPublication) {
         EXPECT_NE(previous, results.front());
         previous = results.front();
         EXPECT_EQ(mockCuda().open_handle_calls, round + 1u);
+        EXPECT_EQ(mockCuda().closed_ptrs.size(), static_cast<size_t>(round));
     }
     for (auto& worker : workers) worker.join();
+}
+
+TEST_F(NVLinkIpcAttrTest, OnlyOutstandingTasksKeepRetiredIpcMappingsAlive) {
+    ASSERT_TRUE(publishIpc(*metadata_, kSeg1Base, kSeg1Base, kSegSize, 1).ok());
+    uint64_t warm = kSeg1Base;
+    ASSERT_TRUE(relocate(warm, 4096, 1).ok());
+    NVLinkTask first{}, second{};
+    for (auto* task : {&first, &second}) {
+        uint64_t addr = kSeg1Base;
+        ASSERT_TRUE(
+            NVLinkTransportTestPeer::relocateOnDevice(
+                transport_, addr, 4096, LOCAL_SEGMENT_ID, 1, &task->mapping)
+                .ok());
+        EXPECT_EQ(addr, warm);
+    }
+    for (int tag = 2; tag <= 64; ++tag) {
+        ASSERT_TRUE(
+            publishIpc(*metadata_, kSeg1Base, kSeg1Base, kSegSize, tag).ok());
+        uint64_t addr = kSeg1Base;
+        ASSERT_TRUE(relocate(addr, 4096, 1).ok());
+        EXPECT_EQ(mockCuda().open_handle_calls - mockCuda().closed_ptrs.size(),
+                  2u);
+    }
+    auto old = reinterpret_cast<void*>(warm);
+    first.mapping.reset();
+    EXPECT_FALSE(mockCuda().closed_ptrs.count(old));
+    second.mapping.reset();
+    EXPECT_TRUE(mockCuda().closed_ptrs.count(old));
+    EXPECT_EQ(mockCuda().current_device, 0);
+}
+
+TEST_F(NVLinkIpcAttrTest, FailedUninstallDoesNotCloseSuccessfulEntriesTwice) {
+    ASSERT_TRUE(publishIpc(*metadata_, kSeg1Base, kSeg1Base, kSegSize, 1).ok());
+    for (int dev : {0, 1}) {
+        uint64_t addr = kSeg1Base;
+        ASSERT_TRUE(relocate(addr, 4096, dev).ok());
+    }
+    mockCuda().fail_close_on = 2;
+    EXPECT_FALSE(transport_.uninstall().ok());
+    EXPECT_EQ(mockCuda().closed_ptrs.size(), 1u);
+    ASSERT_TRUE(transport_.uninstall().ok());
+    EXPECT_EQ(mockCuda().closed_ptrs, mockCuda().opened_ptrs);
+    EXPECT_EQ(mockCuda().close_calls, 3u);
 }
 
 TEST_F(NVLinkIpcAttrTest, StaleRemoteVmmSnapshotCannotReplaceFreshMapping) {
@@ -984,7 +1038,41 @@ TEST_F(NVLinkIpcAttrTest, StaleRemoteVmmSnapshotCannotReplaceFreshMapping) {
     EXPECT_TRUE(relocate(again, 4096, 0, id).ok());
     EXPECT_EQ(again, fresh);
     EXPECT_EQ(mockCuda().vmm_import_calls, 2u);
-    EXPECT_EQ(mockCuda().vmm_unmap_calls, 0u);
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 1u);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST_F(NVLinkIpcAttrTest, RecreatedPublisherDoesNotRepeatNvlinkVersion) {
+    auto firstPublication = [] {
+        ControlService publisher("p2p", "", nullptr);
+        auto& manager = publisher.segmentManager();
+        auto status = manager.updateLocal([](SegmentDesc& segment) {
+            segment.name = "same-peer";
+            segment.type = SegmentType::Memory;
+            std::get<MemorySegmentDesc>(segment.detail)
+                .transport_attrs.try_emplace(NVLINK);
+            return Status::OK();
+        });
+        EXPECT_TRUE(status.ok());
+        return manager.getLocal()->getMemory().transport_attrs.at(NVLINK);
+    };
+    const auto before = firstPublication();
+    EXPECT_FALSE(before.empty());
+    EXPECT_NE(before, firstPublication());
+}
+
+TEST_F(NVLinkIpcAttrTest, ReusedVmmFdRequiresFreshImportAfterPublication) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    const auto handle = std::to_string(getpid()) + "-" + std::to_string(fds[0]);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_TRUE(publishVmm(handle).ok());
+        uint64_t addr = kSeg1Base;
+        EXPECT_TRUE(relocate(addr, 4096).ok());
+    }
+    EXPECT_EQ(mockCuda().vmm_import_calls, 2u);
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 1u);
     close(fds[0]);
     close(fds[1]);
 }
@@ -1007,7 +1095,11 @@ TEST_F(NVLinkIpcAttrTest, VmmReallocationAndUnregistrationUpdateMappings) {
     ASSERT_TRUE(publishVmm(h1).ok());
     uint64_t addr1 = kSeg1Base + 128, addr1_hit = kSeg1Base + 128;
     ASSERT_TRUE(relocate(addr1, 4096, 0).ok());
-    ASSERT_TRUE(relocate(addr1_hit, 4096, 0).ok());
+    NVLinkTask task{};
+    ASSERT_TRUE(
+        NVLinkTransportTestPeer::relocateOnDevice(
+            transport_, addr1_hit, 4096, LOCAL_SEGMENT_ID, 0, &task.mapping)
+            .ok());
     EXPECT_EQ(addr1_hit, addr1);
     EXPECT_EQ(mockCuda().vmm_import_calls, 1u);
     EXPECT_EQ(mockCuda().vmm_map_calls, 1u);
@@ -1022,13 +1114,22 @@ TEST_F(NVLinkIpcAttrTest, VmmReallocationAndUnregistrationUpdateMappings) {
     EXPECT_EQ(mockCuda().vmm_map_calls, 2u);
     EXPECT_EQ(mockCuda().vmm_unmap_calls, 0u);
 
-    // Explicit unmapRemoteMemory releases active mapping and bumps generation.
+    task.mapping.reset();
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 1u);
+
+    // Explicit unmap must defer release while another task owns the region.
+    uint64_t hit = kSeg1Base + 128;
+    ASSERT_TRUE(NVLinkTransportTestPeer::relocateOnDevice(
+                    transport_, hit, 4096, LOCAL_SEGMENT_ID, 0, &task.mapping)
+                    .ok());
     ASSERT_TRUE(transport_
                     .unmapRemoteMemory(LOCAL_SEGMENT_ID,
                                        reinterpret_cast<void*>(kSeg1Base))
                     .ok());
     EXPECT_EQ(mockCuda().vmm_unmap_calls, 1u);
 
+    task.mapping.reset();
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 2u);
     uint64_t addr3 = kSeg1Base + 128;
     ASSERT_TRUE(relocate(addr3, 4096, 0).ok());
     EXPECT_NE(addr3, addr2);
@@ -1041,6 +1142,7 @@ TEST_F(NVLinkIpcAttrTest, VmmReallocationAndUnregistrationUpdateMappings) {
     uint64_t unreg = kSeg1Base + 128;
     EXPECT_TRUE(relocate(unreg, 4096, 0).IsNeedsRefreshCache());
 
+    EXPECT_EQ(mockCuda().vmm_unmap_calls, 3u);
     ASSERT_TRUE(transport_.uninstall().ok());
     EXPECT_EQ(mockCuda().vmm_unmap_calls, mockCuda().vmm_map_calls);
     EXPECT_EQ(mockCuda().vmm_free_calls, mockCuda().vmm_map_calls);

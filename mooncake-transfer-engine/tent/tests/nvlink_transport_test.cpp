@@ -669,6 +669,10 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     ASSERT_NE(nv_batch, nullptr);
     nv_batch->stream_device_id = 0;
     nv_batch->async_stream = std::move(stream);
+    auto& task = nv_batch->task_list.emplace_back();
+    task.mapping = std::make_shared<int>(0);
+    std::weak_ptr<void> mapping = task.mapping;
+
     struct CallbackBarrier {
         std::mutex mutex;
         std::condition_variable cv;
@@ -719,6 +723,7 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool prematurely_freed = finished.load(std::memory_order_acquire);
+    EXPECT_FALSE(mapping.expired());
 
     {
         std::lock_guard<std::mutex> lock(barrier.mutex);
@@ -730,6 +735,7 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     EXPECT_FALSE(prematurely_freed)
         << "A CUDA stream still using batch resources was released";
     EXPECT_TRUE(succeeded.load(std::memory_order_acquire));
+    EXPECT_TRUE(mapping.expired());
     EXPECT_EQ(batch, nullptr);
 }
 
