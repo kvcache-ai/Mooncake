@@ -3,13 +3,10 @@
 
 #include <cstdint>
 
+#include "common_types.h"
+
 // These value types and layout calculations are shared by the host planner
 // and CUDA C++17 kernels. Do not include CUDA or host planning dependencies.
-#if defined(__CUDACC__)
-#define MOONCAKE_PG_TREE_HOST_DEVICE __host__ __device__
-#else
-#define MOONCAKE_PG_TREE_HOST_DEVICE
-#endif
 
 namespace mooncake {
 
@@ -51,7 +48,7 @@ struct TreeBufferLayout {
     uint32_t channel_count = 0;
     uint64_t chunk_bytes = 0;
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr TreeBufferLayout
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE static constexpr TreeBufferLayout
     make(uint64_t workspace_bytes, uint32_t channels,
          uint64_t max_chunk_bytes = kMaxTreeChunkBytes) noexcept {
         if (channels == 0) return {};
@@ -65,23 +62,23 @@ struct TreeBufferLayout {
         return {channels, chunk};
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr uint64_t
     connectionBytes() const noexcept {
         return chunk_bytes * kTreePipelineDepth;
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t channelBytes()
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr uint64_t channelBytes()
         const noexcept {
         return connectionBytes() * kTreeReceiveRoleCount;
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t bufferBytes()
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr uint64_t bufferBytes()
         const noexcept {
         return uint64_t{channel_count} * channelBytes();
     }
 
     // Invalid indices produce an empty region, never an out-of-bounds offset.
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr TreeBufferRegion
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr TreeBufferRegion
     connection(uint32_t channel, TreeReceiveRole role) const noexcept {
         const auto role_index = static_cast<uint32_t>(role);
         if (channel >= channel_count || role_index >= kTreeReceiveRoleCount)
@@ -91,7 +88,7 @@ struct TreeBufferLayout {
                 connectionBytes()};
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr TreeBufferRegion slot(
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr TreeBufferRegion slot(
         uint32_t channel, TreeReceiveRole role,
         uint32_t pipeline_slot) const noexcept {
         if (pipeline_slot >= kTreePipelineDepth) return {};
@@ -118,7 +115,7 @@ struct TreeChannelPartition {
     // Deterministic on request parameters and the common plan capacity. The
     // runtime supplies its fixed launch capacity as max_channels. Zero means
     // the request or workspace cannot support a communicating channel.
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr uint32_t
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE static constexpr uint32_t
     chooseChannelCount(uint64_t element_count, uint64_t element_bytes,
                        uint64_t workspace_bytes,
                        uint32_t max_channels) noexcept {
@@ -143,7 +140,7 @@ struct TreeChannelPartition {
                    : 0;
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE static constexpr TreeChannelPartition
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE static constexpr TreeChannelPartition
     make(uint64_t count, uint32_t channel, uint32_t channel_count) noexcept {
         if (channel_count == 0 || channel >= channel_count) return {};
         const uint64_t per_channel = count / channel_count;
@@ -154,13 +151,13 @@ struct TreeChannelPartition {
                 per_channel + (channel < remainder ? 1 : 0)};
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr uint64_t chunkCount(
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr uint64_t chunkCount(
         uint64_t chunk_elements) const noexcept {
         if (tree_id == kInvalidTreeId || chunk_elements == 0) return 0;
         return count / chunk_elements + (count % chunk_elements != 0 ? 1 : 0);
     }
 
-    [[nodiscard]] MOONCAKE_PG_TREE_HOST_DEVICE constexpr TreeChunk chunk(
+    [[nodiscard]] MOONCAKE_PG_HOST_DEVICE constexpr TreeChunk chunk(
         uint64_t chunk_index, uint64_t chunk_elements) const noexcept {
         if (chunk_index >= chunkCount(chunk_elements)) return {};
         const uint64_t local_offset = chunk_index * chunk_elements;
@@ -171,7 +168,5 @@ struct TreeChannelPartition {
 };
 
 }  // namespace mooncake
-
-#undef MOONCAKE_PG_TREE_HOST_DEVICE
 
 #endif  // MOONCAKE_PG_DEVICE_COMM_DEVICE_COLLECTIVE_ALGORITHMS_TREE_GEOMETRY_H

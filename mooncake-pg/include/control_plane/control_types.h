@@ -168,6 +168,7 @@ enum class DeviceCollectiveAlgorithm : uint8_t {
     TwoShot = 4,
     Pairwise = 5,
     Star = 6,
+    RecursiveDoubling = 7,
 };
 
 // Runtime, protocol and algorithm endpoints owned by one communicator.

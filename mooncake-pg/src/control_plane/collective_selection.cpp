@@ -19,6 +19,7 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
         {"pairwise", DeviceCollectiveAlgorithm::Pairwise},
         {"star", DeviceCollectiveAlgorithm::Star},
+        {"recursive_doubling", DeviceCollectiveAlgorithm::RecursiveDoubling},
     };
 
 std::string_view algorithmName(DeviceCollectiveAlgorithm algorithm) {
@@ -44,6 +45,8 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
             return operation == OpType::AllReduce;
+        case DeviceCollectiveAlgorithm::RecursiveDoubling:
+            return operation == OpType::AllGather;
         case DeviceCollectiveAlgorithm::Pairwise:
             return operation == OpType::AllToAll;
         case DeviceCollectiveAlgorithm::Star:

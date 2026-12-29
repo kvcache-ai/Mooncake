@@ -7,6 +7,7 @@
 
 #include "device_comm/device_collective/algorithms/one_shot/one_shot_algorithm.h"
 #include "device_comm/device_collective/algorithms/pairwise/pairwise_algorithm.h"
+#include "device_comm/device_collective/algorithms/recursive_doubling/recursive_doubling_algorithm.h"
 #include "device_comm/device_collective/algorithms/ring/ring_algorithm.h"
 #include "device_comm/device_collective/algorithms/star/star_algorithm.h"
 #include "device_comm/device_collective/algorithms/tree/tree_algorithm.h"
@@ -78,6 +79,8 @@ DeviceCollectiveDispatcher::create(DeviceTransferService& transfer_service,
     if (simple) {
         dispatcher->tryLoadAlgorithm<RingAlgorithm>(device_index, collective,
                                                     workspace, *simple);
+        dispatcher->tryLoadAlgorithm<RecursiveDoublingAlgorithm>(
+            device_index, collective, workspace, *simple);
         dispatcher->tryLoadAlgorithm<TreeAlgorithm>(device_index, collective,
                                                     workspace, *simple);
         dispatcher->tryLoadAlgorithm<TwoShotAlgorithm>(
