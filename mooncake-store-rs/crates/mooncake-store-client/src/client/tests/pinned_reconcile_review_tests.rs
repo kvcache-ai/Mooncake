@@ -215,3 +215,105 @@ fn reconcile_does_not_recount_release_deferred_by_offload_pin() {
     assert!(!client.allocator.lock().allocation_is_pinned(&identity));
     assert_eq!(client.allocator.lock().usage_bytes().0, 0);
 }
+
+fn pending_eviction_after_lost_cas_reply(
+    name: &str,
+) -> Result<(StoreClient, Arc<StorageOwnerState>, AllocationIdentity)> {
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), name)
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::MetadataOnly)
+        .transport(Arc::new(TestTransport::new(name)))
+        .local_memory(storage_config_with_bytes(32))
+        .build(test_future_expiry_ms())?;
+    client.register_local_memory()?;
+    let route = client.put("victim", &[1; 16])?;
+    let owner = test_storage_owner_state_with_route_directory(
+        &client,
+        Arc::new(ApplyThenFailRouteDirectory {
+            inner: client.route_directory.clone(),
+            fail_once: AtomicBool::new(true),
+            confirmation_fails: AtomicBool::new(false),
+        }),
+        ColdTierOffloadPriorityConfig::default(),
+    );
+    owner.track_route(&route);
+    assert!(!owner.evict_one_blocking(None)?);
+    assert!(client.query_route("victim")?.is_none());
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 16);
+    let identity = {
+        let mut pending = owner.pending_evictions.lock();
+        assert_eq!(pending.len(), 1);
+        let entry = pending.values_mut().next().unwrap();
+        assert_eq!(entry.phase, PendingEvictionPhase::PendingConfirmation);
+        entry.next_attempt_at_ms = 0;
+        entry.token.identity.clone()
+    };
+    Ok((client, owner, identity))
+}
+
+#[test]
+fn eviction_claim_survives_lost_cas_reply_until_commit_finishes() -> Result<()> {
+    let (_client, owner, _) = pending_eviction_after_lost_cas_reply("cas-concurrent-commit")?;
+    std::thread::scope(|scope| -> Result<()> {
+        // Stop the first worker after local release but before CLOCK and token removal.
+        let clock = owner.hot_replicas.clock.lock();
+        let first = scope.spawn(|| owner.process_pending_evictions(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !owner
+            .allocator
+            .try_lock()
+            .is_some_and(|a| a.usage_bytes().0 == 0)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "first worker did not release the span"
+            );
+            std::thread::yield_now();
+        }
+
+        // A competing pass must skip this token without waiting for CLOCK.
+        let second = scope.spawn(|| owner.process_pending_evictions(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !second.is_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let skipped = second.is_finished();
+        drop(clock);
+        let counts = (first.join().unwrap()?, second.join().unwrap()?);
+        assert_eq!(counts, (1, 0), "one applied CAS must count exactly once");
+        assert!(skipped, "competing worker waited for CLOCK");
+        Ok(())
+    })?;
+    assert!(owner.pending_evictions.lock().is_empty());
+    assert_eq!(owner.process_pending_evictions(1)?, 0);
+    Ok(())
+}
+
+#[test]
+fn eviction_claim_is_released_when_a_reader_defers_commit() -> Result<()> {
+    let (_client, owner, identity) = pending_eviction_after_lost_cas_reply("cas-deferred-commit")?;
+    owner
+        .read_pin_registry
+        .pin(&identity.segment_name, identity.offset_bytes);
+    let before = now_ms();
+    assert_eq!(owner.process_pending_evictions(1)?, 0);
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 16);
+    {
+        let mut pending = owner.pending_evictions.lock();
+        let entry = pending.get_mut(&identity).unwrap();
+        assert_eq!(entry.phase, PendingEvictionPhase::ReadyToCommit);
+        assert!(!entry.confirmation_in_progress);
+        assert!(entry.next_attempt_at_ms > before);
+        entry.next_attempt_at_ms = 0;
+    }
+
+    owner
+        .read_pin_registry
+        .unpin(&identity.segment_name, identity.offset_bytes);
+    assert_eq!(owner.process_pending_evictions(1)?, 1);
+    assert_eq!(owner.process_pending_evictions(1)?, 0);
+    assert!(owner.pending_evictions.lock().is_empty());
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 0);
+    Ok(())
+}

@@ -2367,6 +2367,8 @@ impl StorageOwnerState {
                 })
                 .take(limit.max(1))
                 .map(|entry| {
+                    // Keep the claim through local commit. Only a deferred
+                    // commit or confirmation should requeue the token.
                     entry.confirmation_in_progress = true;
                     (entry.token.clone(), entry.phase)
                 })
@@ -2429,14 +2431,6 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "exact route confirmation permits local commit"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
                             if self.commit_eviction(&token)? {
                                 committed = committed.saturating_add(1);
                             }
@@ -2493,14 +2487,6 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "allocator candidate is absent from every authority; committing release"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
                             if self.commit_eviction(&token)? {
                                 committed = committed.saturating_add(1);
                             }
