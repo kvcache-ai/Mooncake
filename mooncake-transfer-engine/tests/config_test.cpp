@@ -1015,6 +1015,37 @@ TEST_F(ContextPauseTtlEnvTest, NumericSuffixKeepsDefault) {
     EXPECT_EQ(config.context_pause_ttl_ms, 15);
 }
 
+class HandshakeRecvTimeoutTest : public ::testing::Test {
+   protected:
+    void TearDown() override { ::unsetenv("MC_HANDSHAKE_RECV_TIMEOUT"); }
+};
+
+TEST_F(HandshakeRecvTimeoutTest, AcceptsWholeSecondsInRange) {
+    ::unsetenv("MC_HANDSHAKE_RECV_TIMEOUT");
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.handshake_recv_timeout, 60);
+    for (int timeout : {1, 3599}) {
+        ASSERT_EQ(::setenv("MC_HANDSHAKE_RECV_TIMEOUT",
+                           std::to_string(timeout).c_str(), 1),
+                  0);
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_recv_timeout, timeout);
+    }
+}
+
+TEST_F(HandshakeRecvTimeoutTest, InvalidValuesKeepCurrentTimeout) {
+    for (const char* value :
+         {"", "0", "3600", "-1", "10s", "1.5", " 2", "3 ", "4294967297"}) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(::setenv("MC_HANDSHAKE_RECV_TIMEOUT", value, 1), 0);
+        GlobalConfig config;
+        config.handshake_recv_timeout = 17;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_recv_timeout, 17);
+    }
+}
+
 // MC_RDMA_WORKER_IDLE_SPIN_US sets how long an RDMA transfer worker keeps
 // busy-polling after its device instance goes idle before it parks. The
 // default keeps the historical 100 ms; 0 parks immediately; the range is

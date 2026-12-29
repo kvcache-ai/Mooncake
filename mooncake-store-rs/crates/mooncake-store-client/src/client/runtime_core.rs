@@ -18,27 +18,24 @@ impl StoreClient {
     }
 
     fn pin_draining_lease_for_evacuation(&self) -> Result<()> {
-        if self.lifecycle_state() != ClientLifecycleState::Draining {
-            return Ok(());
-        }
-        let min_expires_at_ms = Self::current_time_ms().saturating_add(
-            self.drain_lease_guard_timeout()
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64,
-        );
-        let mut lease = self.lease();
-        if lease.expires_at_ms >= min_expires_at_ms {
-            return Ok(());
-        }
-        lease.expires_at_ms = min_expires_at_ms;
-        cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-            self.metadata.as_ref(),
-            &mut lease,
+        mooncake_store_lifecycle::renew_draining_lease(
+            &self.lifecycle_state,
+            || self.lease(),
+            || {
+                Self::current_time_ms().saturating_add(
+                    self.drain_lease_guard_timeout()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                )
+            },
+            |lease| {
+                cold_tier::nof::upsert_client_lease_preserving_nof_labels(self.metadata.as_ref(), lease)
+            },
         )
     }
 
     pub fn lifecycle_state(&self) -> ClientLifecycleState {
-        decode_lifecycle_state(self.lifecycle_state.load(Ordering::SeqCst))
+        self.lifecycle_state.get()
     }
 
     fn pending_publish_deadline_ms(&self, length_bytes: u64) -> u64 {
@@ -84,44 +81,33 @@ impl StoreClient {
     }
 
     fn set_lifecycle_state(&self, next_state: ClientLifecycleState) {
-        self.lifecycle_state
-            .store(encode_lifecycle_state(next_state), Ordering::SeqCst);
+        self.lifecycle_state.set(next_state);
     }
 
-    fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
-        if self.lifecycle_state() != ClientLifecycleState::Standby {
-            return Ok(());
-        }
-        if self
-            .startup_activation_pending
-            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Ok(());
-        }
-        let mut lease = self.lease();
-        lease.state = ClientLifecycleState::Active;
-        if let Err(error) = cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-            self.metadata.as_ref(),
-            &mut lease,
-        ) {
-            self.startup_activation_pending.store(true, Ordering::SeqCst);
-            return Err(error);
-        }
+    fn run_cold_tier_startup_after_local_memory_registration(&self, lease: &ClientLease) {
         let deferred = std::mem::take(&mut *self.deferred_cold_tier_reconciles.lock());
         if !deferred.is_empty() {
             run_deferred_cold_tier_reconciles(
                 deferred,
                 self.metadata.as_ref(),
                 self.route_directory.as_ref(),
-                &lease,
+                lease,
             );
         }
-        if let Err(error) = self.cold_tier.run_startup(self.storage_owner.clone(), &lease) {
+        if let Err(error) = self.cold_tier.run_startup(self.storage_owner.clone(), lease) {
             tracing::warn!(error = %error, "cold tier startup deferred to background tick");
         }
-        self.set_lifecycle_state(ClientLifecycleState::Active);
-        Ok(())
+    }
+
+    fn complete_startup_activation_after_local_memory_registration(&self) -> Result<()> {
+        self.startup_activation.complete(
+            &self.lifecycle_state,
+            || self.lease(),
+            |lease| {
+                cold_tier::nof::upsert_client_lease_preserving_nof_labels(self.metadata.as_ref(), lease)
+            },
+            |lease| self.run_cold_tier_startup_after_local_memory_registration(lease),
+        )
     }
 
     pub fn runtime_id(&self) -> &ClientRuntimeId {
@@ -129,46 +115,22 @@ impl StoreClient {
     }
 
     pub fn find_hot_upgrade_successor(&self) -> Result<Option<ClientLease>> {
-        Ok(self
-            .compatible_live_clients(true)?
-            .into_iter()
-            .filter(|lease| lease.runtime.stable_id == self.lease.runtime.stable_id)
-            .filter(|lease| lease.runtime.epoch > self.lease.runtime.epoch)
-            .filter(|lease| {
-                matches!(
-                    lease.state,
-                    ClientLifecycleState::Standby | ClientLifecycleState::Active
-                )
-            })
-            .max_by_key(|lease| lease.runtime.epoch))
+        Ok(mooncake_store_lifecycle::hot_upgrade_successor(
+            &self.lease.runtime,
+            self.compatible_live_clients(true)?,
+        ))
     }
 
     pub fn targeted_handoff_plan_for_state(
         &self,
         current_state: ClientLifecycleState,
     ) -> Result<Option<HandoffPlan>> {
-        if current_state != ClientLifecycleState::Standby {
-            return Ok(None);
-        }
-        let Some(handoff) = self.metadata.get_handoff(&self.lease.runtime.stable_id)? else {
-            return Ok(None);
-        };
-        if handoff.to != self.lease.runtime {
-            return Ok(None);
-        }
-        if !matches!(
-            handoff.kind,
-            HandoffKind::HotUpgrade | HandoffKind::HotStandbyPromotion
-        ) {
-            return Ok(None);
-        }
-        if handoff
-            .deadline_ms
-            .is_some_and(|deadline_ms| Self::current_time_ms() > deadline_ms)
-        {
-            return Ok(None);
-        }
-        Ok(Some(handoff))
+        mooncake_store_lifecycle::targeted_handoff(
+            self.metadata.as_ref(),
+            &self.lease.runtime,
+            current_state,
+            Self::current_time_ms,
+        )
     }
 
     pub fn activate_if_targeted_handoff(&mut self) -> Result<Option<HandoffPlan>> {
@@ -492,12 +454,7 @@ impl StoreClient {
 
     fn available_compatible_live_clients(&self, force_refresh: bool) -> Result<Vec<ClientLease>> {
         let leases = self.compatible_live_clients(force_refresh)?;
-        let mut suspect_cache = self.suspect_runtime_cache.lock();
-        suspect_cache.reconcile_with_leases(&leases);
-        Ok(leases
-            .into_iter()
-            .filter(|lease| !suspect_cache.contains(&lease.runtime))
-            .collect())
+        Ok(self.suspect_runtime_cache.available_leases(leases))
     }
 
     pub(crate) fn placement_candidates_snapshot(
@@ -552,7 +509,6 @@ impl StoreClient {
             .snapshot()
             .and_then(|leases| leases.into_iter().find(|lease| lease.runtime == *runtime));
         self.suspect_runtime_cache
-            .lock()
             .mark(runtime.clone(), deadline, observed.as_ref());
         debug!(
             runtime = %self.lease.runtime,
@@ -564,11 +520,11 @@ impl StoreClient {
     }
 
     fn runtime_is_suspect(&self, runtime: &ClientRuntimeId) -> bool {
-        self.suspect_runtime_cache.lock().contains(runtime)
+        self.suspect_runtime_cache.contains(runtime)
     }
 
     fn suspect_runtime_snapshot(&self) -> BTreeSet<ClientRuntimeId> {
-        self.suspect_runtime_cache.lock().snapshot()
+        self.suspect_runtime_cache.snapshot()
     }
 
     fn readable_runtime_set(&self, force_refresh: bool) -> Result<BTreeSet<ClientRuntimeId>> {
@@ -792,8 +748,25 @@ impl StoreClient {
         length_bytes: u64,
         require_local_memory: bool,
     ) -> Result<mooncake_store_core::SegmentReservation> {
+        self.reserve_segment_allocation_with_protected_keys(
+            owner,
+            segment_name,
+            length_bytes,
+            require_local_memory,
+            &[],
+        )
+    }
+
+    fn reserve_segment_allocation_with_protected_keys(
+        &self,
+        owner: &ClientRuntimeId,
+        segment_name: Option<&SegmentName>,
+        length_bytes: u64,
+        require_local_memory: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Result<mooncake_store_core::SegmentReservation> {
         if *owner == self.lease.runtime {
-            lifecycle_accepts_writes(&self.lifecycle_state, "local storage allocator")?;
+            self.lifecycle_state.ensure_accepting_writes("local storage allocator")?;
             let _ = self
                 .storage_owner
                 .process_due_delete_pending_for_reserve()?;
@@ -840,13 +813,22 @@ impl StoreClient {
                         self.storage_owner.as_ref(),
                     );
                 }
-                if !self.storage_owner.evict_one_for_reservation(segment_name)? {
+                if !self
+                    .storage_owner
+                    .evict_one_for_reservation(segment_name, protected_keys)?
+                {
                     break;
                 }
             }
             return Err(StoreError::Allocator(last_error.unwrap_or_else(|| {
                 format!("no writable active segment available for {}", owner)
             })));
+        }
+
+        if !protected_keys.is_empty() {
+            return Err(StoreError::Unsupported(
+                "protected create reservation requires batch allocator RPC".to_string(),
+            ));
         }
 
         let owner_lease = self.lookup_runtime_lease(owner)?;
@@ -1063,11 +1045,59 @@ impl StoreClient {
         }
     }
 
+    fn reserve_candidate_with_protected_keys(
+        &self,
+        candidate: &ReplicaPlacementTarget,
+        length_bytes: usize,
+        protected_keys: &[ObjectKey],
+    ) -> Result<(ReplicaWriteTarget, mooncake_store_core::SegmentReservation)> {
+        if protected_keys.is_empty() {
+            return self.reserve_candidate(candidate, length_bytes);
+        }
+        let owner = candidate.storage_runtime();
+        let segment_name = match candidate {
+            ReplicaPlacementTarget::StorageRuntime(_) => None,
+            ReplicaPlacementTarget::Segment { segment_name, .. } => Some(segment_name),
+        };
+        if owner == &self.lease.runtime {
+            let reservation = self.reserve_segment_allocation_with_protected_keys(
+                owner,
+                segment_name,
+                length_bytes as u64,
+                true,
+                protected_keys,
+            )?;
+            return self.resolve_reserved_replica_write_target(owner, reservation);
+        }
+        let request = StorageRuntimeReservationRequest {
+            storage_runtime: owner.clone(),
+            segment_name: segment_name.cloned(),
+            length_bytes: length_bytes as u64,
+            require_local_memory: false,
+        };
+        self.reserve_storage_runtime_segments_batch_for_create(&[request], protected_keys)?
+            .pop()
+            .expect("one reservation per request")
+    }
+
     fn reserve_replica_targets(
         &self,
         object: &ObjectRef<'_>,
         length_bytes: usize,
         policy: &ResolvedReplicationPolicy,
+    ) -> Result<(
+        Vec<ReplicaWriteTarget>,
+        Vec<mooncake_store_core::SegmentReservation>,
+    )> {
+        self.reserve_replica_targets_with_protected_keys(object, length_bytes, policy, &[])
+    }
+
+    fn reserve_replica_targets_with_protected_keys(
+        &self,
+        object: &ObjectRef<'_>,
+        length_bytes: usize,
+        policy: &ResolvedReplicationPolicy,
+        protected_keys: &[ObjectKey],
     ) -> Result<(
         Vec<ReplicaWriteTarget>,
         Vec<mooncake_store_core::SegmentReservation>,
@@ -1100,6 +1130,7 @@ impl StoreClient {
                 &policy.required_preferred_segments,
                 PreferredSegmentSource::Request,
                 false,
+                protected_keys,
             ) {
                 Ok(error) => error,
                 Err(error) => {
@@ -1117,6 +1148,7 @@ impl StoreClient {
                     &policy.hint_preferred_segments,
                     PreferredSegmentSource::TenantPolicy,
                     true,
+                    protected_keys,
                 ) {
                     Ok(Some(error)) => last_backpressure = Some(error),
                     Ok(None) => {}
@@ -1148,7 +1180,11 @@ impl StoreClient {
             if excluded.contains(storage_runtime) {
                 continue;
             }
-            match self.reserve_candidate(&candidate.target, length_bytes) {
+            match self.reserve_candidate_with_protected_keys(
+                &candidate.target,
+                length_bytes,
+                protected_keys,
+            ) {
                 Ok((target, reservation)) => {
                     excluded.insert(storage_runtime.clone());
                     targets.push(target);
@@ -1184,7 +1220,11 @@ impl StoreClient {
                 target: ReplicaPlacementTarget::StorageRuntime(self.lease.runtime.clone()),
                 soft: true,
             };
-            match self.reserve_candidate(&candidate.target, length_bytes) {
+            match self.reserve_candidate_with_protected_keys(
+                &candidate.target,
+                length_bytes,
+                protected_keys,
+            ) {
                 Ok((target, reservation)) => {
                     excluded.insert(self.lease.runtime.clone());
                     targets.push(target);
@@ -1231,7 +1271,11 @@ impl StoreClient {
                 soft: true,
             };
             let storage_runtime = candidate.target.storage_runtime().clone();
-            match self.reserve_candidate(&candidate.target, length_bytes) {
+            match self.reserve_candidate_with_protected_keys(
+                &candidate.target,
+                length_bytes,
+                protected_keys,
+            ) {
                 Ok((target, reservation)) => {
                     excluded.insert(storage_runtime);
                     targets.push(target);
@@ -1269,7 +1313,11 @@ impl StoreClient {
                 target: ReplicaPlacementTarget::StorageRuntime(self.lease.runtime.clone()),
                 soft: true,
             };
-            match self.reserve_candidate(&candidate.target, length_bytes) {
+            match self.reserve_candidate_with_protected_keys(
+                &candidate.target,
+                length_bytes,
+                protected_keys,
+            ) {
                 Ok((target, reservation)) => {
                     excluded.insert(self.lease.runtime.clone());
                     targets.push(target);
@@ -1313,6 +1361,7 @@ impl StoreClient {
         segments: &[SegmentName],
         source: PreferredSegmentSource,
         soft: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<Option<StoreError>> {
         let mut last_backpressure = None;
         for segment in segments {
@@ -1340,7 +1389,11 @@ impl StoreClient {
                     if preferred.excluded.contains(&storage_runtime) {
                         continue;
                     }
-                    match self.reserve_candidate(&candidate.target, preferred.length_bytes) {
+                    match self.reserve_candidate_with_protected_keys(
+                        &candidate.target,
+                        preferred.length_bytes,
+                        protected_keys,
+                    ) {
                         Ok((target, reservation)) => {
                             preferred.excluded.insert(storage_runtime);
                             preferred.targets.push(target);

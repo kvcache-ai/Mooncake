@@ -205,7 +205,6 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     --mount=type=bind,from=boost-deps,source=${BOOST_ARCHIVE},target=${BOOST_ARCHIVE} \
     --mount=type=bind,from=ylt-deps,source=${YLT_ARCHIVE},target=${YLT_ARCHIVE} \
     unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY && \
-    CUDA_STUB_DIR="${CUDA_HOME:-/usr/local/cuda}/lib64/stubs" && \
     export PIP_FIND_LINKS="${PYTHON_WHEEL_DIR}/build ${PYTHON_WHEEL_DIR}/runtime ${TORCH_WHEEL_DIR}" && \
     mkdir -p build && \
     cd build && \
@@ -222,12 +221,9 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
         -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
         -DENABLE_DEBUG_SYMBOLS="${ENABLE_DEBUG_SYMBOLS}" && \
-    export LIBRARY_PATH="$CUDA_STUB_DIR:$LIBRARY_PATH" && \
     cmake --build . --parallel "${BUILD_JOBS}" && \
     cd "$MOONCAKE_WORK_DIR" && \
     export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH && \
-    export LD_LIBRARY_PATH="$CUDA_STUB_DIR:$LD_LIBRARY_PATH" && \
-    export LIBRARY_PATH="$CUDA_STUB_DIR:$LIBRARY_PATH" && \
     mkdir -p build/mooncake-transfer-engine/nvlink-allocator && \
     cd mooncake-transfer-engine/nvlink-allocator && \
     bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
@@ -236,7 +232,6 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     FREE_BUILD_DIR="${CLEAN_BUILD_ARTIFACTS}" OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then rm -rf mooncake-wheel/build; fi && \
     python${PYTHON_VERSION} -m pip install mooncake-wheel/dist/*.whl && \
-    ln -sf "$CUDA_STUB_DIR/libcuda.so" "$CUDA_STUB_DIR/libcuda.so.1" && \
     python${PYTHON_VERSION} -m mooncake.pg --prebuild
 
 # Verify that the installed wheel really links the KVCS library. auditwheel

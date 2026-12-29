@@ -1054,7 +1054,14 @@ fn count_cold_tier_backing_objects(
             device_id: Some(device_id.to_string()),
             ..mooncake_store_core::ColdBackingRouteFilter::default()
         })?
-        .len() as u64)
+        .into_iter()
+        .filter(|route| {
+            route
+                .cold_backing
+                .as_ref()
+                .is_some_and(|backing| backing.cold_tier_id == device_id)
+        })
+        .count() as u64)
 }
 
 fn cold_tier_blocker_summary(

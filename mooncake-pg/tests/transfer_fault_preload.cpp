@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,8 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +70,21 @@ constexpr size_t kAdmissionReadBytes = kReadCountsBytes + 2 * sizeof(uint64_t);
 std::atomic<uint64_t> count_read_count{0};
 std::atomic<uint64_t> admission_read_count{0};
 
+// The location of every registerLocalMemory call, so that a test can check
+// which locations PG gives the transfer engine.
+std::mutex registration_mutex;
+std::vector<std::string> registration_locations;
+
+// While reject_period is set, submitTransfer fails for every reject_period-th
+// batch of at least reject_min_writes writes. The engine creates no task for
+// it or, with reject_after_tasks, takes it and reports its requests FAILED, as
+// when a transport fails a whole submission.
+std::atomic<int> reject_period{0};
+std::atomic<size_t> reject_min_writes{1};
+std::atomic<bool> reject_after_tasks{false};
+std::atomic<uint64_t> write_batch_count{0};
+std::set<mooncake::BatchID> rejected_batches;
+
 constexpr char kGetTransferStatusSymbol[] =
     "_ZN8mooncake14TransferEngine17getTransferStatusEmmRNS_"
     "9Transport14TransferStatusE";
@@ -75,6 +93,9 @@ constexpr char kSubmitTransferSymbol[] =
     "9Transport15TransferRequestESaIS3_EE";
 constexpr char kResolvePeerSymbol[] =
     "_ZNK8mooncake11LinkManager11resolvePeerEi";
+constexpr char kRegisterLocalMemorySymbol[] =
+    "_ZN8mooncake14TransferEngine19registerLocalMemoryEPvmRKNSt7__cxx1112basic_"
+    "stringIcSt11char_traitsIcESaIcEEEbb";
 
 using GetTransferStatus = mooncake::Status (*)(mooncake::TransferEngine*,
                                                mooncake::BatchID, size_t,
@@ -84,6 +105,8 @@ using SubmitTransfer =
                          const std::vector<mooncake::TransferRequest>&);
 using ResolvePeer = std::optional<mooncake::SegmentID> (*)(
     const mooncake::LinkManager*, mooncake::GlobalRank);
+using RegisterLocalMemory = int (*)(mooncake::TransferEngine*, void*, size_t,
+                                    const std::string&, bool, bool);
 
 void* findRealSymbol(const char* name) {
     if (auto symbol = dlsym(RTLD_NEXT, name)) return symbol;
@@ -114,6 +137,12 @@ ResolvePeer findRealResolvePeer() {
     return real;
 }
 
+RegisterLocalMemory findRealRegisterLocalMemory() {
+    static auto real = reinterpret_cast<RegisterLocalMemory>(
+        findRealSymbol(kRegisterLocalMemorySymbol));
+    return real;
+}
+
 bool shouldInjectFailure(mooncake::GlobalRank target_rank) {
     if (!fault_enabled.load(std::memory_order_acquire)) return false;
 
@@ -141,6 +170,25 @@ Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     auto real = findRealSubmitTransfer();
     if (!real) std::abort();
+    {
+        std::lock_guard<std::mutex> lock(mapping_mutex);
+        rejected_batches.erase(batch_id);
+    }
+    const int period = reject_period.load(std::memory_order_acquire);
+    if (period > 0 &&
+        entries.size() >= reject_min_writes.load(std::memory_order_acquire) &&
+        entries[0].opcode == TransferRequest::WRITE &&
+        write_batch_count.fetch_add(1, std::memory_order_relaxed) % period ==
+            0) {
+        injected_failure_count.fetch_add(1, std::memory_order_relaxed);
+        if (reject_after_tasks.load(std::memory_order_acquire) &&
+            real(this, batch_id, entries).ok()) {
+            std::lock_guard<std::mutex> lock(mapping_mutex);
+            rejected_batches.insert(batch_id);
+        }
+        // The engine's own error for a batch that it cannot take.
+        return real(this, INVALID_BATCH_ID, entries);
+    }
     auto result = real(this, batch_id, entries);
     if (result.ok()) {
         std::vector<GlobalRank> target_ranks(entries.size(),
@@ -188,6 +236,20 @@ Status TransferEngine::submitTransfer(
     return result;
 }
 
+int TransferEngine::registerLocalMemory(void* addr, size_t length,
+                                        const std::string& location,
+                                        bool remote_accessible,
+                                        bool update_metadata) {
+    auto real = findRealRegisterLocalMemory();
+    if (!real) std::abort();
+    {
+        std::lock_guard<std::mutex> lock(registration_mutex);
+        registration_locations.push_back(location);
+    }
+    return real(this, addr, length, location, remote_accessible,
+                update_metadata);
+}
+
 Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
                                          TransferStatus& status) {
     auto real = findRealGetTransferStatus();
@@ -195,6 +257,10 @@ Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
     auto result = real(this, batch_id, task_id, status);
     if (result.ok() && status.s == TransferStatusEnum::COMPLETED) {
         std::lock_guard<std::mutex> lock(mapping_mutex);
+        if (rejected_batches.contains(batch_id)) {
+            status.s = TransferStatusEnum::FAILED;
+            return result;
+        }
         auto held = held_flag_batches.find(batch_id);
         if (held != held_flag_batches.end() &&
             std::chrono::steady_clock::now() < held->second) {
@@ -225,7 +291,8 @@ Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
 extern "C" int mooncakePgTestFaultAvailable() {
     return findRealGetTransferStatus() != nullptr &&
            findRealSubmitTransfer() != nullptr &&
-           findRealResolvePeer() != nullptr;
+           findRealResolvePeer() != nullptr &&
+           findRealRegisterLocalMemory() != nullptr;
 }
 
 extern "C" void mooncakePgTestClearFailedTargets() {
@@ -248,6 +315,13 @@ extern "C" void mooncakePgTestResetFailureCount() {
 
 extern "C" void mooncakePgTestDelayFlagCompletion(int64_t delay_us) {
     flag_completion_delay_us.store(delay_us, std::memory_order_release);
+}
+
+extern "C" void mooncakePgTestRejectWrites(int period, int after_tasks,
+                                           int min_writes) {
+    reject_min_writes.store(min_writes, std::memory_order_release);
+    reject_after_tasks.store(after_tasks != 0, std::memory_order_release);
+    reject_period.store(period, std::memory_order_release);
 }
 
 extern "C" uint64_t mooncakePgTestGetFailureCount() {
@@ -275,4 +349,17 @@ extern "C" uint64_t mooncakePgTestGetCountReadCount() {
 
 extern "C" uint64_t mooncakePgTestGetAdmissionReadCount() {
     return admission_read_count.load(std::memory_order_acquire);
+}
+
+// The registerLocalMemory calls so far whose location starts with
+// `location_prefix`; "" counts them all.
+extern "C" uint64_t mooncakePgTestCountRegistrations(
+    const char* location_prefix) {
+    const std::string_view prefix(location_prefix);
+    std::lock_guard<std::mutex> lock(registration_mutex);
+    return std::count_if(registration_locations.begin(),
+                         registration_locations.end(),
+                         [&](const std::string& location) {
+                             return location.starts_with(prefix);
+                         });
 }

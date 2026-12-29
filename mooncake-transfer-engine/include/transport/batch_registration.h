@@ -14,13 +14,10 @@
 
 #pragma once
 
-#include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <limits>
-#include <thread>
-#include <vector>
 
+#include "common/bounded_batch.h"
 #include "config.h"
 
 namespace mooncake {
@@ -35,29 +32,7 @@ inline size_t maxConcurrentRegMr() {
 // the historical one-worker-per-buffer behavior.
 template <typename Function>
 int runBoundedRegMrBatch(size_t count, Function &&function) {
-    if (count == 0) return 0;
-
-    const size_t workers = std::min(count, maxConcurrentRegMr());
-    std::atomic<size_t> next{0};
-    std::atomic<int> first_error{0};
-
-    auto worker = [&]() {
-        for (size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
-            int ret = function(i);
-            if (ret) {
-                int expected = 0;
-                first_error.compare_exchange_strong(expected, ret);
-            }
-        }
-    };
-
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    for (size_t i = 1; i < workers; ++i) threads.emplace_back(worker);
-    worker();
-    for (auto &thread : threads) thread.join();
-
-    return first_error.load();
+    return runBoundedBatch(count, maxConcurrentRegMr(), function);
 }
 
 }  // namespace mooncake

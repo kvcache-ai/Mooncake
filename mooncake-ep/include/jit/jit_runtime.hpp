@@ -42,13 +42,16 @@ struct JitKernelVariant {
     int dynamic_smem_bytes = 0;
     int min_sm = -1;
     std::string_view target_arch;
-    // All the kernel in mooncake-ep are launched with cooperative launch.
-    // Cooperative launch enables cg::this_grid().sync() inside the kernel.
+    // Most kernels in mooncake-ep use cooperative launch to enable
+    // cg::this_grid().sync() inside the kernel. Independent epilogue kernels
+    // may set cooperative = false and programmatic_stream_serialization = true
+    // to avoid full-chip gang-scheduling and enable SM90+ PDL overlap.
     // Cluster dim > 1 enables distributed shared memory across the cluster.
     bool cooperative = true;
     int cluster_dim_x = 1;
     int cluster_dim_y = 1;
     int cluster_dim_z = 1;
+    bool programmatic_stream_serialization = false;
 };
 
 // Allocation-free FNV-1a folding used to derive JitKernelVariant::runtime_key

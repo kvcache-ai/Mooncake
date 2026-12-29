@@ -17,9 +17,15 @@
 #include "common.h"
 #include "bench_config.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <fstream>
 #include <limits>
+#include <numeric>
+#include <random>
 #include <sstream>
+#include <string_view>
 
 namespace mooncake {
 namespace tent {
@@ -27,8 +33,102 @@ namespace tent {
 namespace {
 
 bool fail(std::string* error, std::string message) {
-    *error = std::move(message);
+    if (error) *error = std::move(message);
     return false;
+}
+
+bool parseUint64(std::string_view text, uint64_t* value) {
+    const auto begin = text.find_first_not_of(" \t");
+    if (begin == std::string_view::npos) return false;
+    text = text.substr(begin, text.find_last_not_of(" \t") - begin + 1);
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, *value);
+    return ec == std::errc{} && ptr == end;
+}
+
+std::vector<std::string_view> split(std::string_view text, char delim) {
+    std::vector<std::string_view> parts;
+    size_t pos = 0;
+    while (true) {
+        const size_t next = text.find(delim, pos);
+        parts.push_back(text.substr(pos, next - pos));
+        if (next == std::string_view::npos) return parts;
+        pos = next + 1;
+    }
+}
+
+bool parseRunLengths(std::string_view spec, uint64_t batch_size,
+                     std::vector<uint64_t>* lengths, std::string* error) {
+    uint64_t sum = 0;
+    for (std::string_view token : split(spec, ',')) {
+        uint64_t len = 0;
+        if (!parseUint64(token, &len) || len == 0)
+            return fail(error, "invalid --addr_layout run length '" +
+                                   std::string(token) + "'");
+        if (len > batch_size - sum)
+            return fail(error, "--addr_layout run lengths exceed batch_size " +
+                                   std::to_string(batch_size));
+        sum += len;
+        lengths->push_back(len);
+    }
+    if (sum != batch_size)
+        return fail(error, "--addr_layout run lengths must sum to batch_size " +
+                               std::to_string(batch_size));
+    return true;
+}
+
+std::vector<uint64_t> randomRuns(uint64_t batch_size, uint64_t runs,
+                                 uint64_t seed) {
+    std::vector<uint64_t> cuts(batch_size - 1);
+    std::iota(cuts.begin(), cuts.end(), 1);
+    std::mt19937_64 rng(seed);
+    for (uint64_t i = 0; i + 1 < runs; ++i)
+        std::swap(cuts[i], cuts[i + rng() % (cuts.size() - i)]);
+    cuts.resize(runs - 1);
+    std::sort(cuts.begin(), cuts.end());
+    cuts.push_back(batch_size);
+    std::vector<uint64_t> lengths;
+    uint64_t prev = 0;
+    for (uint64_t cut : cuts) {
+        lengths.push_back(cut - prev);
+        prev = cut;
+    }
+    return lengths;
+}
+
+bool parseRuns(std::string_view spec, uint64_t batch_size,
+               std::vector<uint64_t>* lengths, std::string* error) {
+    if (spec.empty() || spec == "contiguous") {
+        lengths->assign(1, batch_size);
+        return true;
+    }
+    if (spec.find(',') != std::string_view::npos)
+        return parseRunLengths(spec, batch_size, lengths, error);
+    const auto parts = split(spec, ':');
+    uint64_t runs = 0;
+    uint64_t seed = 0;
+    const bool ok_arity =
+        (parts.size() == 2) || (parts.size() == 3 && parts[0] == "random" &&
+                                parseUint64(parts[2], &seed));
+    if (!ok_arity || !parseUint64(parts[1], &runs) || runs == 0 ||
+        runs > batch_size) {
+        return fail(error, "invalid --addr_layout '" + std::string(spec) +
+                               "' for batch_size " +
+                               std::to_string(batch_size));
+    }
+    if (parts[0] == "uniform") {
+        lengths->assign(runs, batch_size / runs);
+        for (uint64_t i = 0; i < batch_size % runs; ++i) ++(*lengths)[i];
+    } else if (parts[0] == "skewed") {
+        lengths->assign(runs, 1);
+        (*lengths)[0] = batch_size - (runs - 1);
+    } else if (parts[0] == "random") {
+        *lengths = randomRuns(batch_size, runs, seed);
+    } else {
+        return fail(error, "unknown --addr_layout shape '" +
+                               std::string(parts[0]) + "'");
+    }
+    return true;
 }
 
 template <typename T>
@@ -178,6 +278,39 @@ bool validateDeadlineAndIntent(const BenchConfig& config, std::string* error) {
     return true;
 }
 
+bool validateColdPath(const BenchConfig& config, std::string* error) {
+    if (!XferBenchConfig::cold_path) return true;
+    const std::string& op_type = XferBenchConfig::op_type;
+    if ((op_type != "read" && op_type != "write") ||
+        XferBenchConfig::check_consistency ||
+        XferBenchConfig::target_access != "fixed") {
+        return fail(error,
+                    "--cold_path requires --op_type=read or write and "
+                    "--target_access=fixed without --check_consistency");
+    }
+    if (!config.qos_classes.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with QoS or workload "
+                    "classes");
+    }
+    if (XferBenchConfig::deadline_us != 0 ||
+        XferBenchConfig::deadline_tight_threads != 0 ||
+        XferBenchConfig::request_interval_us != 0 ||
+        XferBenchConfig::tent_intent_type != "unspec") {
+        return fail(error,
+                    "--cold_path cannot be combined with --deadline_us, "
+                    "--deadline_tight_threads, --request_interval_us or "
+                    "--tent_intent_type");
+    }
+    if (!XferBenchConfig::result_output_jsonl.empty() ||
+        !XferBenchConfig::qos_output_jsonl.empty()) {
+        return fail(error,
+                    "--cold_path cannot be combined with "
+                    "--result_output_jsonl or --qos_output_jsonl");
+    }
+    return true;
+}
+
 bool validateSweep(std::string* error) {
     if (!validateSweepBounds("num_threads", XferBenchConfig::start_num_threads,
                              XferBenchConfig::max_num_threads, error) ||
@@ -204,7 +337,160 @@ bool validateSweep(std::string* error) {
     return true;
 }
 
+bool loadWriteLayout(BenchConfig* config, std::string* error) {
+    using Flags = XferBenchConfig;
+    if (Flags::op_type != "write" || Flags::target_access != "fixed" ||
+        splitCommaSeparated(Flags::target_seg_name).size() != 1 ||
+        Flags::start_num_threads != 1 || Flags::max_num_threads != 1 ||
+        !Flags::seg_type_mix.empty()) {
+        return fail(error,
+                    "--write_layout requires --op_type=write, one "
+                    "thread, one segment type and one fixed target");
+    }
+    if (!Flags::addr_layout.empty() || Flags::cold_path ||
+        !config->qos_classes.empty() || Flags::deadline_us != 0 ||
+        !Flags::qos_output_jsonl.empty() ||
+        !Flags::result_output_jsonl.empty() ||
+        !Flags::split_output_jsonl.empty()) {
+        return fail(
+            error,
+            "--write_layout cannot be combined with --addr_layout, "
+            "cold path, workload/QoS classes, deadlines or JSONL output");
+    }
+    if (Flags::check_consistency && Flags::seg_type != "DRAM") {
+        return fail(error,
+                    "--write_layout with --check_consistency requires DRAM");
+    }
+    std::ifstream file(Flags::write_layout);
+    if (!file)
+        return fail(error,
+                    "Cannot open --write_layout: " + Flags::write_layout);
+    if (!parseWriteLayout(file, &config->write_layout, error)) return false;
+    const auto& layout = config->write_layout;
+    if (layout.source_span > Flags::total_buffer_size)
+        return fail(error, "--write_layout source exceeds --total_buffer_size");
+    if (Flags::target_range_size &&
+        layout.target_span > Flags::target_range_size)
+        return fail(error, "--write_layout target exceeds --target_range_size");
+    config->op_mode.opcode = WRITE;
+    config->op_mode.mixed_opcode = false;
+    return true;
+}
+
+bool validateLayouts(const BenchConfig& config, std::string* error) {
+    AddressLayout layout;
+    if (!config.workload_classes.empty()) {
+        for (const auto& workload : config.workload_classes) {
+            if (!buildAddressLayout(XferBenchConfig::addr_layout,
+                                    workload.block_size, workload.batch_size,
+                                    &layout, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (size_t batch = XferBenchConfig::start_batch_size;
+         batch <= XferBenchConfig::max_batch_size; batch *= 2) {
+        if (!buildAddressLayout(XferBenchConfig::addr_layout,
+                                XferBenchConfig::max_block_size, batch, &layout,
+                                error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+bool parseWriteLayout(std::istream& input, WriteLayout* result,
+                      std::string* error) {
+    WriteLayout layout;
+    std::string line;
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const auto fields = split(line, ',');
+        WriteRange r;
+        if (fields.size() != 3 || !parseUint64(fields[0], &r.source_offset) ||
+            !parseUint64(fields[1], &r.target_offset) ||
+            !parseUint64(fields[2], &r.length) || !r.length ||
+            r.length > max - r.source_offset ||
+            r.length > max - r.target_offset ||
+            r.length > max - layout.payload_bytes) {
+            return fail(error, "Invalid or overflowing --write_layout row " +
+                                   std::to_string(layout.ranges.size() + 1));
+        }
+        layout.source_span =
+            std::max(layout.source_span, r.source_offset + r.length);
+        layout.target_span =
+            std::max(layout.target_span, r.target_offset + r.length);
+        layout.payload_bytes += r.length;
+        layout.ranges.push_back(r);
+    }
+    if (input.bad() || !input.eof() || layout.ranges.empty())
+        return fail(error, "Empty or unreadable --write_layout");
+
+    // Sort a copy: the submission order is part of the workload.
+    auto sorted = layout.ranges;
+    auto overlaps = [&](uint64_t WriteRange::* offset) {
+        std::sort(sorted.begin(), sorted.end(),
+                  [offset](const auto& a, const auto& b) {
+                      return a.*offset < b.*offset;
+                  });
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            if (sorted[i - 1].*offset + sorted[i - 1].length >
+                sorted[i].*offset)
+                return true;
+        }
+        return false;
+    };
+    if (overlaps(&WriteRange::source_offset))
+        return fail(error, "Overlapping --write_layout source ranges");
+    if (overlaps(&WriteRange::target_offset))
+        return fail(error, "Overlapping --write_layout target ranges");
+    *result = std::move(layout);
+    return true;
+}
+
+bool buildAddressLayout(const std::string& spec, uint64_t block_size,
+                        uint64_t batch_size, AddressLayout* layout,
+                        std::string* error) {
+    if (block_size == 0 || batch_size == 0)
+        return fail(error, "block_size and batch_size must be positive");
+    AddressLayout result;
+    if (!parseRuns(spec, batch_size, &result.run_lengths, error)) return false;
+    const uint64_t runs = result.run_lengths.size();
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    if (runs - 1 > max - batch_size ||
+        batch_size + (runs - 1) > max / block_size)
+        return fail(error, "address span overflows");
+    result.span_bytes = (batch_size + (runs - 1)) * block_size;
+    if (runs > 1) {
+        result.offsets.reserve(batch_size);
+        uint64_t block = 0;
+        for (uint64_t run = 0; run < runs; ++run) {
+            for (uint64_t i = 0; i < result.run_lengths[run]; ++i, ++block)
+                result.offsets.push_back((block + run) * block_size);
+        }
+    }
+    *layout = std::move(result);
+    return true;
+}
+
+uint64_t sweepSpanBytes() {
+    uint64_t span =
+        XferBenchConfig::max_block_size * XferBenchConfig::max_batch_size;
+    AddressLayout layout;
+    for (size_t batch = XferBenchConfig::start_batch_size;
+         batch <= XferBenchConfig::max_batch_size; batch *= 2) {
+        if (buildAddressLayout(XferBenchConfig::addr_layout,
+                               XferBenchConfig::max_block_size, batch, &layout,
+                               nullptr)) {
+            span = std::max(span, layout.span_bytes);
+        }
+    }
+    return span;
+}
 
 bool parseOpMode(OpMode* mode, std::string* error) {
     *mode = OpMode{};
@@ -271,9 +557,17 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (!parseClasses(config, error)) return false;
     if (!validateDeadlineAndIntent(*config, error)) return false;
     // The target ignores the operation and sweep flags.
-    if (XferBenchConfig::target_seg_name.empty()) return true;
+    if (XferBenchConfig::target_seg_name.empty()) {
+        if (!XferBenchConfig::write_layout.empty())
+            return fail(error, "--write_layout requires --target_seg_name");
+        return true;
+    }
+    if (!validateColdPath(*config, error)) return false;
     if (!parseOpMode(&config->op_mode, error)) return false;
-    return validateSweep(error);
+    if (!validateSweep(error)) return false;
+    if (!XferBenchConfig::write_layout.empty())
+        return loadWriteLayout(config, error);
+    return validateLayouts(*config, error);
 }
 
 }  // namespace tent

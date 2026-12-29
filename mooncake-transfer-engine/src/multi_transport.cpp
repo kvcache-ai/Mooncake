@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <typeinfo>
+#include <unordered_set>
 #ifdef __linux__
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -102,11 +103,18 @@ namespace {
 // letting MultiTransport skip redundant per-task unseal/seal passes without
 // extending Transport's public vtable. Match exact types so a future subclass
 // overriding submitTransferTask() keeps the default unseal/seal bracketing.
-bool sealsTasksDuringSubmit(Transport* transport) {
+bool isClassicRdma(Transport* transport) {
     if (transport == nullptr) return false;
     const auto& ti = typeid(*transport);
     return ti == typeid(RdmaTransport) || ti == typeid(RdmaTwoSidedTransport);
 }
+
+#ifdef USE_ASCEND_DIRECT
+bool isAscendDirect(Transport* transport) {
+    if (transport == nullptr) return false;
+    return typeid(*transport) == typeid(AscendDirectTransport);
+}
+#endif
 }  // namespace
 
 MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
@@ -287,6 +295,22 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         "BatchID is invalid because cleanup has been deferred");
 }
 
+Status MultiTransport::cancelBatch(BatchID batch_id) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
+    auto& batch = Transport::toBatchDesc(batch_id);
+    batch.markCancelled();
+    // A mixed batch can also have tasks on transports that ignore cancellation.
+    std::unordered_set<RdmaTransport*> transports;
+    for (const auto& task : batch.task_list) {
+        if (isClassicRdma(task.transport_))
+            transports.insert(static_cast<RdmaTransport*>(task.transport_));
+    }
+    for (auto* transport : transports) transport->synchronizePosts();
+    return Status::OK();
+}
+
 Status MultiTransport::tryFreeBatchID(
     BatchID batch_id, const std::function<void()>& before_delete,
     bool* pin_pending) {
@@ -348,25 +372,42 @@ Status MultiTransport::tryFreeBatchID(
     // id out of a later drain.
     if (batch_desc.event_enabled) suppressCompletion(&batch_desc);
     if (before_delete) before_delete();
-    // Recycle RDMA slices into the larger internal pool before ~TransferTask()
-    // runs, keeping Transport::ThreadLocalSliceCache in public transport.h
-    // untouched.
+    // Recycle RDMA and Ascend slices/slice_list buffers into internal pools
+    // before ~TransferTask() runs, keeping Transport::ThreadLocalSliceCache
+    // and TransferTask layout in public transport.h untouched.
     Transport* last_transport = nullptr;
     bool last_is_rdma = false;
     RdmaSlicePool* rdma_pool = nullptr;
+#ifdef USE_ASCEND_DIRECT
+    bool last_is_ascend = false;
+    AscendSlicePool* ascend_pool = nullptr;
+#endif
     for (auto& task : batch_desc.task_list) {
         if (task.slice_list.empty()) continue;
         if (task.transport_ != last_transport) {
             last_transport = task.transport_;
-            last_is_rdma = sealsTasksDuringSubmit(last_transport);
+            last_is_rdma = isClassicRdma(last_transport);
             if (last_is_rdma && rdma_pool == nullptr) {
                 rdma_pool = &RdmaSlicePool::get();
             }
+#ifdef USE_ASCEND_DIRECT
+            last_is_ascend = !last_is_rdma && isAscendDirect(last_transport);
+            if (last_is_ascend && ascend_pool == nullptr) {
+                ascend_pool = &AscendSlicePool::get();
+            }
+#endif
         }
         if (last_is_rdma) {
             for (auto* slice : task.slice_list) rdma_pool->deallocate(slice);
             rdma_pool->recycleSliceList(task.slice_list);
         }
+#ifdef USE_ASCEND_DIRECT
+        else if (last_is_ascend) {
+            auto& slice_cache = Transport::getSliceCache();
+            for (auto* slice : task.slice_list) slice_cache.deallocate(slice);
+            ascend_pool->recycleSliceList(task.slice_list);
+        }
+#endif
     }
     delete &batch_desc;
 #ifdef CONFIG_USE_BATCH_DESC_SET
@@ -735,6 +776,9 @@ Status MultiTransport::submitTransfer(
         return Status::InvalidArgument("Invalid batch ID");
     }
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    if (batch_desc.cancelled.load(std::memory_order_acquire)) {
+        return Status::InvalidArgument("Cannot submit to a cancelled batch");
+    }
     if (!task_sizes &&
         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
@@ -786,7 +830,7 @@ Status MultiTransport::submitTransfer(
         Transport* transport = transports[i];
         if (transport != last_transport) {
             last_transport = transport;
-            last_seals_during_submit = sealsTasksDuringSubmit(transport);
+            last_seals_during_submit = isClassicRdma(transport);
             last_needs_unseal = transport->supportsBatchCompletionCounter() &&
                                 !last_seals_during_submit;
             auto& vec = submit_tasks[transport];
@@ -833,7 +877,7 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        if (!sealsTasksDuringSubmit(entry.first) || !status.ok()) {
+        if (!isClassicRdma(entry.first) || !status.ok()) {
             for (auto* task : entry.second) {
                 if ((__atomic_load_n(&task->completion_state,
                                      __ATOMIC_RELAXED) &
@@ -885,6 +929,9 @@ Status MultiTransport::mp_submitTransfer(
         return Status::InvalidArgument("Invalid batch ID");
     }
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    if (batch_desc.cancelled.load(std::memory_order_acquire)) {
+        return Status::InvalidArgument("Cannot submit to a cancelled batch");
+    }
     if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
             "Exceed the limitation of batch capacity");
@@ -932,7 +979,7 @@ Status MultiTransport::mp_submitTransfer(
         task.request = &request;
 #endif
         if (transport->supportsBatchCompletionCounter() &&
-            !sealsTasksDuringSubmit(transport))
+            !isClassicRdma(transport))
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
         submit_tasks[transport].push_back(&task);
@@ -940,7 +987,7 @@ Status MultiTransport::mp_submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        if (!sealsTasksDuringSubmit(entry.first) || !status.ok()) {
+        if (!isClassicRdma(entry.first) || !status.ok()) {
             for (auto* task : entry.second) {
                 if ((__atomic_load_n(&task->completion_state,
                                      __ATOMIC_RELAXED) &

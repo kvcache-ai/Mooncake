@@ -199,6 +199,110 @@ PGResult<void> checkReduction(DataType datatype, ReduceOp op, bool is_cpu) {
     return {};
 }
 
+// Cap coalesced host memcpy below glibc's non-temporal streaming threshold so
+// multi-MiB staging keeps temporal L2/L3 cache locality.
+constexpr size_t kMaxCoalescedCpuMemcpyBytes = 256 * 1024;
+#ifdef USE_CUDA
+// CUDA caps cudaMemcpy2DAsync pitches at cudaDeviceProp::memPitch (2 GiB - 1).
+constexpr size_t kMaxCudaMemcpy2DPitch =
+    static_cast<size_t>(std::numeric_limits<int32_t>::max());
+#endif
+
+void copyPeerSlicesCpu(void* dst, size_t dst_pitch, const void* src,
+                       size_t src_pitch, size_t slice_bytes, int active_size,
+                       const bool* active_ranks) {
+    if (slice_bytes == 0 || active_size <= 0) return;
+
+    auto* dst_bytes = static_cast<char*>(dst);
+    const auto* src_bytes = static_cast<const char*>(src);
+    int peer = 0;
+    while (peer < active_size) {
+        while (peer < active_size && active_ranks && !active_ranks[peer]) {
+            ++peer;
+        }
+        if (peer >= active_size) break;
+
+        const int run_start = peer;
+        while (peer < active_size && (!active_ranks || active_ranks[peer])) {
+            ++peer;
+        }
+        const size_t start = static_cast<size_t>(run_start);
+        const size_t run_len = static_cast<size_t>(peer - run_start);
+        if (dst_pitch == slice_bytes && src_pitch == slice_bytes &&
+            run_len <= kMaxCoalescedCpuMemcpyBytes / slice_bytes) {
+            std::memcpy(dst_bytes + start * slice_bytes,
+                        src_bytes + start * slice_bytes, run_len * slice_bytes);
+        } else {
+            for (int r = run_start; r < peer; ++r) {
+                const size_t idx = static_cast<size_t>(r);
+                std::memcpy(dst_bytes + idx * dst_pitch,
+                            src_bytes + idx * src_pitch, slice_bytes);
+            }
+        }
+    }
+}
+
+void copyPeerSlicesDevice(void* dst, size_t dst_pitch, const void* src,
+                          size_t src_pitch, size_t slice_bytes, int active_size,
+                          const bool* active_ranks, cudaStream_t stream) {
+    if (slice_bytes == 0 || active_size <= 0) return;
+
+    // During stream capture, recorded copy nodes replay across later
+    // membership changes without re-running this host callback. Copy the full
+    // [0, active_size) slot range so ranks inactive at capture time and
+    // recovered before replay are not dropped.
+    if (active_ranks) {
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        PG_ASSERT_CUDA(cudaStreamIsCapturing(stream, &capture_status));
+        if (capture_status != cudaStreamCaptureStatusNone) {
+            active_ranks = nullptr;
+        }
+    }
+
+    auto* dst_bytes = static_cast<char*>(dst);
+    const auto* src_bytes = static_cast<const char*>(src);
+    int peer = 0;
+    while (peer < active_size) {
+        while (peer < active_size && active_ranks && !active_ranks[peer]) {
+            ++peer;
+        }
+        if (peer >= active_size) break;
+
+        const int run_start = peer;
+        while (peer < active_size && (!active_ranks || active_ranks[peer])) {
+            ++peer;
+        }
+        const size_t start = static_cast<size_t>(run_start);
+        const size_t run_len = static_cast<size_t>(peer - run_start);
+        if (dst_pitch == slice_bytes && src_pitch == slice_bytes) {
+            copyDeviceToDevice(dst_bytes + start * slice_bytes,
+                               src_bytes + start * slice_bytes,
+                               run_len * slice_bytes, stream);
+        } else if (run_len == 1) {
+            copyDeviceToDevice(dst_bytes + start * dst_pitch,
+                               src_bytes + start * src_pitch, slice_bytes,
+                               stream);
+        } else {
+#ifdef USE_CUDA
+            if (dst_pitch <= kMaxCudaMemcpy2DPitch &&
+                src_pitch <= kMaxCudaMemcpy2DPitch) {
+                PG_ASSERT_CUDA(cudaMemcpy2DAsync(
+                    dst_bytes + start * dst_pitch, dst_pitch,
+                    src_bytes + start * src_pitch, src_pitch, slice_bytes,
+                    run_len, cudaMemcpyDeviceToDevice, stream));
+                continue;
+            }
+#endif
+            for (int r = run_start; r < peer; ++r) {
+                const size_t idx = static_cast<size_t>(r);
+                copyDeviceToDevice(dst_bytes + idx * dst_pitch,
+                                   src_bytes + idx * src_pitch, slice_bytes,
+                                   stream);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 MooncakePGContext::MooncakePGContext() = default;
@@ -583,15 +687,39 @@ PGResult<void> MooncakeCommunicator::initialize(
 #endif
 
     // Memory location for device-specific buffers. Always kWildcardLocation for
-    // a CPU communicator.
+    // a CPU communicator, and for an XPU one (see below).
     std::optional<GpuDeviceGuard> device_guard;
     std::string location = kWildcardLocation;
     if (!is_cpu_) {
+#ifdef USE_XPU
+        // Only TENT has an Intel XPU transport.
+        PG_VALIDATE_STATE(context_.engine->isUsingTent(),
+                          "Mooncake PG on Intel XPU moves device memory "
+                          "through TENT; set MC_USE_TENT=1");
+        // Each held task of the XPU worker keeps a SYCL host-task thread busy.
+        const char* host_task_threads = std::getenv(kPgXpuHostTaskPoolEnv);
+        PG_VALIDATE_STATE(
+            host_task_threads &&
+                std::atoi(host_task_threads) >= kPgXpuMinHostTaskThreads,
+            std::string("Mooncake PG on Intel XPU needs ") +
+                kPgXpuHostTaskPoolEnv +
+                " >= " + std::to_string(kPgXpuMinHostTaskThreads) +
+                ", set before the process runs its first SYCL host task; it "
+                "is " +
+                (host_task_threads ? host_task_threads : "unset"));
+#endif
         if (device_index_ < 0) {
             PG_TRY_CUDA(cudaGetDevice(&device_index_));
         }
         PG_TRY(device_guard, GpuDeviceGuard::create(device_index_));
+#ifndef USE_XPU
         location = GPU_PREFIX + std::to_string(device_index_);
+#else
+        // TENT finds the device of XPU memory from its pointer, in TENT's
+        // numbering of every Level Zero GPU. device_index_ is PyTorch's number,
+        // which leaves out integrated GPUs when a discrete one is present, and
+        // an "xpu:N" from PG would replace the device TENT found.
+#endif
     }
     if (active_ranks_mirror_ && active_ranks_mirror_is_device_) {
         PG_TRY(active_ranks_mirror_stream_,
@@ -678,7 +806,7 @@ PGResult<void> MooncakeCommunicator::initialize(
         worker_ = context_.worker_manager.GetCPUWorker();
     } else {
         p2p_device_worker_ = context_.p2p_device_worker_manager.getCUDAWorker(
-            device_index_, context_.engine);
+            device_index_, location, context_.engine);
         worker_ = context_.worker_manager.GetCUDAWorker(device_index_);
         preloadReduceKernels();
     }
@@ -1149,12 +1277,8 @@ PGResult<std::unique_ptr<WorkCompletion>> MooncakeCommunicator::allGatherCpu(
             std::memcpy(dst, static_cast<const char*>(send_buffer) + pos, size);
         },
         [=, this](void* src, size_t pos, size_t size) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                if (!meta_->activeRanks[peer]) continue;
-                std::memcpy(
-                    static_cast<char*>(recv_buffer) + peer * send_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size);
-            }
+            copyPeerSlicesCpu(static_cast<char*>(recv_buffer) + pos, send_bytes,
+                              src, size, size, active_size, meta_->activeRanks);
         });
 }
 
@@ -1178,13 +1302,9 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
         },
         [=, this](void* src, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                if (!meta_->activeRanks[peer]) continue;
-                copyDeviceToDevice(
-                    static_cast<char*>(recv_buffer) + peer * send_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size,
-                    enqueue_stream);
-            }
+            copyPeerSlicesDevice(static_cast<char*>(recv_buffer) + pos,
+                                 send_bytes, src, size, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         });
     return {};
 }
@@ -1207,13 +1327,9 @@ MooncakeCommunicator::reduceScatterCpu(const void* send_buffer,
     return worker_->putTaskCpu(
         OpType::ReduceScatter, recv_bytes, 0, meta_, failed_ranks_hint,
         [=, this](void* dst, size_t pos, size_t size) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                if (!meta_->activeRanks[peer]) continue;
-                std::memcpy(static_cast<char*>(dst) + peer * size,
-                            static_cast<const char*>(send_buffer) +
-                                peer * recv_bytes + pos,
-                            size);
-            }
+            copyPeerSlicesCpu(
+                dst, size, static_cast<const char*>(send_buffer) + pos,
+                recv_bytes, size, active_size, meta_->activeRanks);
         },
         [=, this](void* src, size_t pos, size_t size) {
             std::memset(static_cast<char*>(recv_buffer) + pos, 0, size);
@@ -1239,13 +1355,10 @@ PGResult<void> MooncakeCommunicator::reduceScatterGpu(
         OpType::ReduceScatter, recv_bytes, 0, meta_, stream, failed_ranks_hint,
         [=, this](void* dst, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                if (!meta_->activeRanks[peer]) continue;
-                copyDeviceToDevice(static_cast<char*>(dst) + peer * size,
-                                   static_cast<const char*>(send_buffer) +
-                                       peer * recv_bytes + pos,
-                                   size, enqueue_stream);
-            }
+            copyPeerSlicesDevice(dst, size,
+                                 static_cast<const char*>(send_buffer) + pos,
+                                 recv_bytes, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         },
         [=, this](void* src, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
@@ -1273,19 +1386,13 @@ PGResult<std::unique_ptr<WorkCompletion>> MooncakeCommunicator::allToAllCpu(
     return worker_->putTaskCpu(
         OpType::AllToAll, peer_bytes, 0, meta_, failed_ranks_hint,
         [=, this](void* dst, size_t pos, size_t size) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                std::memcpy(static_cast<char*>(dst) + peer * size,
-                            static_cast<const char*>(send_buffer) +
-                                peer * peer_bytes + pos,
-                            size);
-            }
+            copyPeerSlicesCpu(
+                dst, size, static_cast<const char*>(send_buffer) + pos,
+                peer_bytes, size, active_size, meta_->activeRanks);
         },
         [=, this](void* src, size_t pos, size_t size) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                std::memcpy(
-                    static_cast<char*>(recv_buffer) + peer * peer_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size);
-            }
+            copyPeerSlicesCpu(static_cast<char*>(recv_buffer) + pos, peer_bytes,
+                              src, size, size, active_size, meta_->activeRanks);
         });
 }
 
@@ -1305,21 +1412,16 @@ PGResult<void> MooncakeCommunicator::allToAllGpu(
         OpType::AllToAll, peer_bytes, 0, meta_, stream, failed_ranks_hint,
         [=, this](void* dst, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                copyDeviceToDevice(static_cast<char*>(dst) + peer * size,
-                                   static_cast<const char*>(send_buffer) +
-                                       peer * peer_bytes + pos,
-                                   size, enqueue_stream);
-            }
+            copyPeerSlicesDevice(dst, size,
+                                 static_cast<const char*>(send_buffer) + pos,
+                                 peer_bytes, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         },
         [=, this](void* src, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
-            for (int peer = 0; peer < active_size; ++peer) {
-                copyDeviceToDevice(
-                    static_cast<char*>(recv_buffer) + peer * peer_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size,
-                    enqueue_stream);
-            }
+            copyPeerSlicesDevice(static_cast<char*>(recv_buffer) + pos,
+                                 peer_bytes, src, size, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         });
     return {};
 }
@@ -1439,11 +1541,8 @@ PGResult<std::unique_ptr<WorkCompletion>> MooncakeCommunicator::gatherCpu(
         },
         [=, this](void* src, size_t pos, size_t size) {
             if (!is_root) return;
-            for (int peer = 0; peer < active_size; ++peer) {
-                std::memcpy(
-                    static_cast<char*>(recv_buffer) + peer * send_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size);
-            }
+            copyPeerSlicesCpu(static_cast<char*>(recv_buffer) + pos, send_bytes,
+                              src, size, size, active_size, meta_->activeRanks);
         });
 }
 
@@ -1474,12 +1573,9 @@ PGResult<void> MooncakeCommunicator::gatherGpu(const void* send_buffer,
         [=, this](void* src, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
             if (!is_root) return;
-            for (int peer = 0; peer < active_size; ++peer) {
-                copyDeviceToDevice(
-                    static_cast<char*>(recv_buffer) + peer * send_bytes + pos,
-                    static_cast<char*>(src) + peer * size, size,
-                    enqueue_stream);
-            }
+            copyPeerSlicesDevice(static_cast<char*>(recv_buffer) + pos,
+                                 send_bytes, src, size, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         });
     return {};
 }
@@ -1503,12 +1599,9 @@ PGResult<std::unique_ptr<WorkCompletion>> MooncakeCommunicator::scatterCpu(
         OpType::Scatter, recv_bytes, root, meta_, failed_ranks_hint,
         [=, this](void* dst, size_t pos, size_t size) {
             if (!is_root) return;
-            for (int peer = 0; peer < active_size; ++peer) {
-                std::memcpy(static_cast<char*>(dst) + peer * size,
-                            static_cast<const char*>(send_buffer) +
-                                peer * recv_bytes + pos,
-                            size);
-            }
+            copyPeerSlicesCpu(
+                dst, size, static_cast<const char*>(send_buffer) + pos,
+                recv_bytes, size, active_size, meta_->activeRanks);
         },
         [=](void* src, size_t pos, size_t size) {
             std::memcpy(static_cast<char*>(recv_buffer) + pos, src, size);
@@ -1536,12 +1629,10 @@ PGResult<void> MooncakeCommunicator::scatterGpu(
         [=, this](void* dst, size_t pos, size_t size,
                   cudaStream_t enqueue_stream) {
             if (!is_root) return;
-            for (int peer = 0; peer < active_size; ++peer) {
-                copyDeviceToDevice(static_cast<char*>(dst) + peer * size,
-                                   static_cast<const char*>(send_buffer) +
-                                       peer * recv_bytes + pos,
-                                   size, enqueue_stream);
-            }
+            copyPeerSlicesDevice(dst, size,
+                                 static_cast<const char*>(send_buffer) + pos,
+                                 recv_bytes, size, active_size,
+                                 meta_->activeRanks, enqueue_stream);
         },
         [=](void* src, size_t pos, size_t size, cudaStream_t enqueue_stream) {
             copyDeviceToDevice(static_cast<char*>(recv_buffer) + pos, src, size,

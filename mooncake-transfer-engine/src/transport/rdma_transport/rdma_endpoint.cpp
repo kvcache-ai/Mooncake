@@ -1407,6 +1407,15 @@ int RdmaEndPoint::submitPostSend(
         wr_count = std::min(wr_count, cq_remaining);
         if (wr_count <= 0) continue;
 
+        // A cancellation can arrive between QPs. Leave the entire chain
+        // untouched so the worker can fail just its cancelled entries after
+        // releasing the endpoint locks.
+        auto first = slice_list.begin() + start;
+        if (Transport::BatchDesc::cancelled_batches.load(
+                std::memory_order_relaxed) &&
+            std::any_of(first, first + wr_count, Transport::isSliceCancelled))
+            break;
+
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
         const int64_t post_ts = getCurrentTimeInNano();

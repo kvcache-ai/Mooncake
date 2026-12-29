@@ -49,6 +49,11 @@ enum class HipKfdPinFix {
     FORCE = 2,  // hold anchors without probing
 };
 
+enum class RdmaDcDciSelection {
+    PEER_HASH = 0,
+    ROUND_ROBIN = 1,
+};
+
 struct GlobalConfig {
     size_t num_cq_per_ctx = 1;
     size_t num_comp_channels_per_ctx = 1;
@@ -109,6 +114,9 @@ struct GlobalConfig {
     // via MC_RDMA_WORKER_IDLE_SPIN_US.
     uint64_t rdma_worker_idle_spin_us = 100000;
     bool metacache = true;
+    // MC_HANDSHAKE_RECV_TIMEOUT, seconds per receive (1..3599).
+    // Use existing padding before the refresh interval to keep field offsets.
+    uint16_t handshake_recv_timeout = 60;
     // Periodically refresh Transfer Engine metadata-derived local caches. 0
     // disables the background poller and preserves the manual
     // syncSegmentCache() behavior. Currently refreshes cached remote segment
@@ -276,6 +284,11 @@ struct GlobalConfig {
     uint64_t max_seg_size = 0x10000000000;
     size_t max_jfc_e = 4096;  // urma is temporarily using this default value.
     size_t num_jetty_per_ep = 1;
+
+    // Experimental RDMA Dynamically Connected (DC) prototype parameters
+    bool use_rdma_dc = false;
+    size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
+    RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
 };
 
 struct RpcCommunicatorConfig {
