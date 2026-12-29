@@ -127,6 +127,15 @@ class Topology {
 
     const std::vector<std::string> &getHcaList() const { return hca_list_; }
 
+    // False when first attempts pick at random (MC_PATH_ROUNDROBIN=0).
+    bool isRoundRobin() const { return use_round_robin_; }
+
+    // For a refetched peer descriptor, whose newly parsed topology would
+    // otherwise start from its first HCA again.
+    void continueRoundRobinFrom(const Topology &previous) {
+        round_robin_counter_ = previous.round_robin_counter_;
+    }
+
    private:
     int resolve();
 
@@ -134,6 +143,28 @@ class Topology {
     TopologyMatrix matrix_;
     std::vector<std::string> hca_list_;
     bool use_round_robin_;
+
+    // Counts first-attempt picks. Every topology has its own counter because a
+    // submission picks from two, the local one and the peer's. If both advanced
+    // one counter, each pick would only reach part of the HCAs whenever the
+    // number of advances per submission shares a factor with the HCA count.
+    struct RoundRobinCounter {
+        std::atomic<uint32_t> value{0};
+        RoundRobinCounter() = default;
+        RoundRobinCounter(const RoundRobinCounter &other)
+            : value(other.value.load(std::memory_order_relaxed)) {}
+        RoundRobinCounter &operator=(const RoundRobinCounter &other) {
+            value.store(other.value.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+            return *this;
+        }
+        // The next index among `count` equally ranked HCAs.
+        size_t next(size_t count) {
+            if (count == 1) return 0;
+            return value.fetch_add(1, std::memory_order_relaxed) % count;
+        }
+    };
+    RoundRobinCounter round_robin_counter_;
 
     struct ResolvedTopologyEntry {
         std::vector<int> preferred_hca;

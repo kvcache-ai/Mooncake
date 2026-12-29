@@ -114,11 +114,17 @@ impl StoreClient {
         }
     }
 
-    fn release_only_legacy_reservations_after_unknown_route_publish(
+    fn handle_route_publish_error(
         &self,
+        error: &StoreError,
         reservations: &[mooncake_store_core::SegmentReservation],
+        quota: Option<&TenantQuotaReservationRequest>,
         reason: &str,
     ) {
+        // The route may own even legacy spans and the corresponding quota.
+        if matches!(error, StoreError::RouteCasUnknown(_)) {
+            return;
+        }
         let mut legacy = Vec::new();
         for reservation in reservations {
             match self.allocation_lifecycle_owner_mode(&reservation.owner) {
@@ -146,6 +152,7 @@ impl StoreClient {
             }
         }
         self.release_reservations_or_enqueue(&legacy, reason);
+        let _ = self.abort_tenant_quota_reservation(quota, reason);
     }
 
     fn release_reservation_or_enqueue(
@@ -259,9 +266,18 @@ impl StoreClient {
         self.resolve_reserved_replica_write_target(storage_runtime, reservation)
     }
 
+    #[cfg(test)]
     fn reserve_storage_runtime_segments_batch(
         &self,
         requests: &[StorageRuntimeReservationRequest],
+    ) -> Result<Vec<Result<(ReplicaWriteTarget, mooncake_store_core::SegmentReservation)>>> {
+        self.reserve_storage_runtime_segments_batch_for_create(requests, &[])
+    }
+
+    fn reserve_storage_runtime_segments_batch_for_create(
+        &self,
+        requests: &[StorageRuntimeReservationRequest],
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<(ReplicaWriteTarget, mooncake_store_core::SegmentReservation)>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -315,11 +331,12 @@ impl StoreClient {
         for (index, request) in requests.iter().enumerate() {
             if request.storage_runtime == self.lease.runtime {
                 resolved[index] = Some(
-                    self.reserve_segment_allocation(
+                    self.reserve_segment_allocation_with_protected_keys(
                         &request.storage_runtime,
                         request.segment_name.as_ref(),
                         request.length_bytes,
                         request.require_local_memory,
+                        protected_keys,
                     )
                     .and_then(|reservation| {
                         self.resolve_reserved_replica_write_target(
@@ -341,6 +358,17 @@ impl StoreClient {
                 ))));
                 continue;
             };
+            if !protected_keys.is_empty()
+                && !lease
+                    .compatibility
+                    .supports(mooncake_store_core::BATCH_CREATE_PROTECTION_CAPABILITY)
+            {
+                resolved[index] = Some(Err(StoreError::Unsupported(format!(
+                    "storage runtime {} does not support protected create reservations",
+                    request.storage_runtime
+                ))));
+                continue;
+            }
             remote_groups
                 .entry(request.storage_runtime.clone())
                 .or_insert_with(|| RemoteReservationGroup {
@@ -393,36 +421,24 @@ impl StoreClient {
             })
             .collect::<Vec<_>>();
         let remote_results = run_bounded_parallel_jobs(remote_jobs, 8, move |job| {
-            let any_results = if job.any_lengths.is_empty() {
-                None
-            } else if job.pending_publication {
-                Some(control_client.batch_reserve_any_with_pending_publication(
+            let any_results = (!job.any_lengths.is_empty()).then(|| {
+                control_client.batch_reserve_any_for_create(
                     &job.lease,
                     &job.storage_runtime,
                     &job.any_lengths,
-                ))
-            } else {
-                Some(control_client.batch_reserve_any(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.any_lengths,
-                ))
-            };
-            let specific_results = if job.specific_ops.is_empty() {
-                None
-            } else if job.pending_publication {
-                Some(control_client.batch_reserve_specific_with_pending_publication(
+                    job.pending_publication,
+                    protected_keys,
+                )
+            });
+            let specific_results = (!job.specific_ops.is_empty()).then(|| {
+                control_client.batch_reserve_specific_for_create(
                     &job.lease,
                     &job.storage_runtime,
                     &job.specific_ops,
-                ))
-            } else {
-                Some(control_client.batch_reserve_specific(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.specific_ops,
-                ))
-            };
+                    job.pending_publication,
+                    protected_keys,
+                )
+            });
             RemoteReservationJobResult {
                 storage_runtime: job.storage_runtime,
                 any_indices: job.any_indices,

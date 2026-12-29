@@ -265,7 +265,7 @@ Unregisters the region.
 
 - `addr`: The starting address of the registration space;
 - `update_metadata`: Whether to publish the unregistration to the metadata service.
-- Return value: If successful, returns 0; otherwise, returns a negative value.
+- Return value: If successful, returns 0; otherwise, returns a negative value. For RDMA, `unregisterLocalMemory` waits for in-flight local slices referencing the region to complete (up to 5 s) before deregistering the MR, and returns `ERR_BATCH_BUSY` without deregistering if transfers remain in flight or another unregister for the same address is already draining.
 
 #### TransferEngine::allocateSharedMemory
 
@@ -550,7 +550,9 @@ Notifications are sent only when requested through the APIs below. For classic T
   to the Store follows the variable.
 - Ordinary `rdma` supports up to 65528 combined bytes of `name` and `msg`. Unsupported
   peers or larger messages fall back to TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`
-  (default); set it to `0` to return an error instead.
+  (default); set it to `0` to return an error instead. When `MC_USE_RDMA_DC` is
+  enabled, native RDMA notifications are disabled and follow the same OOB TCP
+  fallback.
 - A successful ordinary RDMA send indicates local submission, without confirming
   remote receipt. Connection setup or backpressure may block; applications must
   ensure delivery before shutting down either engine.

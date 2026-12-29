@@ -65,17 +65,18 @@ class ScopedPrimaryContext {
    public:
     explicit ScopedPrimaryContext(int ordinal) {
         CUcontext primary = nullptr;
-        if (!ensureCudaDriverInit() || cuCtxGetCurrent(&previous_) ||
-            cuDeviceGet(&device_, ordinal) ||
-            cuDevicePrimaryCtxRetain(&primary, device_))
+        if (!ensureCudaDriverInit() ||
+            MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&previous_) ||
+            MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device_, ordinal) ||
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&primary, device_))
             return;
         retained_ = true;
-        ok_ = cuCtxSetCurrent(primary) == CUDA_SUCCESS;
+        ok_ = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(primary) == CUDA_SUCCESS;
     }
     ~ScopedPrimaryContext() {
         if (!retained_) return;
-        cuCtxSetCurrent(previous_);
-        cuDevicePrimaryCtxRelease(device_);
+        MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(previous_);
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(device_);
     }
     ScopedPrimaryContext(const ScopedPrimaryContext&) = delete;
     ScopedPrimaryContext& operator=(const ScopedPrimaryContext&) = delete;
@@ -144,6 +145,10 @@ void FabricTask::opDone(bool ok, size_t bytes) {
         failed.store(true, std::memory_order_relaxed);
     }
     if (pending.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (local_active) {
+        local_active->fetch_sub(1, std::memory_order_acq_rel);
+        local_active = nullptr;
+    }
     // Store bytes before status: a reader who acquires the terminal status
     // also sees the final transferred value.
     if (failed.load(std::memory_order_relaxed)) {
@@ -152,7 +157,6 @@ void FabricTask::opDone(bool ok, size_t bytes) {
         transferred.store(length, std::memory_order_release);
         status.store(TransferStatusEnum::COMPLETED, std::memory_order_release);
     }
-    if (local_active) local_active->fetch_sub(1, std::memory_order_acq_rel);
     if (notify_progress) notify_progress(progress_batch_id);
 }
 

@@ -33,6 +33,8 @@ pub(super) struct ExtentStoreManifestLog {
     log_path: std::path::PathBuf,
     snapshot_path: std::path::PathBuf,
     read_lock: std::sync::Arc<Mutex<()>>,
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
 }
 
 struct ManifestCommit {
@@ -124,6 +126,8 @@ impl ExtentStoreManifestLog {
             log_path,
             snapshot_path,
             read_lock,
+            #[cfg(test)]
+            fail_next_append: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -137,6 +141,15 @@ impl ExtentStoreManifestLog {
     pub(super) fn append_all(&self, manifests: &[ColdObjectManifest], deleted: bool) -> Result<()> {
         if manifests.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_append
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Transport(
+                "injected extent store manifest append failure".to_string(),
+            ));
         }
         let mut encoded = Vec::new();
         for manifest in manifests {
@@ -162,6 +175,12 @@ impl ExtentStoreManifestLog {
                 "extent store manifest sync thread has stopped".to_string(),
             )),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_append(&self) {
+        self.fail_next_append
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn mark_deleted(&self, object_locator: &str) -> Result<()> {
