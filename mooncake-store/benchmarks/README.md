@@ -2,6 +2,61 @@
 
 This directory contains benchmark tools for Mooncake Store internals.
 
+## Prefix recovery after eviction
+
+`prefix_eviction_bench` measures which prefixes a client could restore after one
+synchronous memory eviction. It uses a real in-process Master, one synthetic
+OFFSET segment, one replica and one eviction worker. No GPU, payload transfers
+or RPCs are involved. Probes use `BatchProbeKey` without granting a lease.
+
+```bash
+# Configure with BUILD_BENCHMARK=ON and BUILD_UNIT_TESTS=ON.
+cmake --build build --target prefix_eviction_bench prefix_eviction_workload_test
+ctest --test-dir build -R '^prefix_eviction_workload_test$' --output-on-failure
+for policy in lease position defer both; do
+  ./build/mooncake-store/benchmarks/prefix_eviction_bench --policy="$policy"
+done
+# Probe the case where dense pages outlive their checkpoints.
+./build/mooncake-store/benchmarks/prefix_eviction_bench \
+  --dense_newer --eviction_ratio=0.025
+```
+
+Each family has two 96-page paths (256 tokens per page) sharing 32 pages.
+`--noshared_root` makes them independent. `--families` defaults to 32 and
+accepts even counts from 2 to 128. Layouts use synthetic component sizes.
+
+| `--layout` | Objects on each page | Valid recovery endpoints |
+|---|---|---|
+| `dense` | KV (2,883,584 B) | Any contiguous page |
+| `indexed` | KV and index (92,928 B) | Both present on every page through the endpoint |
+| `hybrid` (default) | Indexed layout plus two Mamba objects every 32 pages (142,606,336 B and 5,013,504 B) | Contiguous KV and index plus both states at the same endpoint |
+
+The benchmark assigns expired leases in family, branch and page order. Each
+page reserves four 100 ms slots, even for absent components. Shared pages use
+the first branch's slots. `--dense_newer` moves KV and index deadlines six
+hours later, still in the past. These synthetic ages isolate eviction choices.
+
+`--policy=lease` (benchmark baseline) sets the position weight to zero.
+`position` uses 16 ms per token of page offset. `defer` uses zero weight and
+`MAMBA=DEFER`. `both` combines the weight and deferral. `--eviction_ratio`
+defaults to 0.25 and accepts [0, 1]. Zero skips eviction. The run checks the
+number evicted against the requested fraction rounded up. Equal object counts
+can release different payload bytes, reported as `evicted_payload_bytes`.
+
+`eviction_us` times only the synchronous eviction call. Each result scores
+the same post-eviction inventory. `all` covers both branches of every family,
+`recent` the newer half of families, and `shifted` the older half.
+`ancestor` asks for just the first 64 pages of the recent branches.
+
+- Object and byte percentages count unique live objects over all objects in
+  the cohort's paths, including intermediate states. Bytes are logical sizes.
+- `dense_complete` counts paths with all required KV and index pages.
+  `full_pct` also requires a valid endpoint. `recoverable_pct` credits each
+  request's longest valid prefix, divided in aggregate by requested tokens.
+- `stranded_bytes` counts live bytes that cannot participate in any valid
+  prefix for this cohort. A reachable shorter checkpoint still counts as
+  useful. These are snapshot estimates, not serving hit rates or latency.
+
 ## Allocation Strategy Benchmark
 
 `allocation_strategy_bench` evaluates Store allocation behavior across segment
