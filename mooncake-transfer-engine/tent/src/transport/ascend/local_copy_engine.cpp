@@ -56,19 +56,11 @@ LocalCopyScratch& GetLocalCopyScratch() {
 }
 
 bool DestroyEventInContext(aclrtEvent event) {
+    if (!event) return true;
     auto ret = aclrtDestroyEvent(event);
     if (ret == ACL_ERROR_NONE) return true;
     LOG(ERROR) << "aclrtDestroyEvent failed, ret=" << ret;
     return false;
-}
-
-// Keep only failed handles for retry under the same ACL context.
-void DestroyEventsInContext(std::vector<aclrtEvent>& events) {
-    size_t remaining = 0;
-    for (auto event : events) {
-        if (event && !DestroyEventInContext(event)) events[remaining++] = event;
-    }
-    events.resize(remaining);
 }
 }  // namespace
 
@@ -102,7 +94,7 @@ LocalCopyEngine::~LocalCopyEngine() { finalize(); }
 
 void LocalCopyEngine::destroyEvents(std::vector<aclrtEvent>& events) {
     ContextGuard guard(context_);
-    if (guard.ok()) DestroyEventsInContext(events);
+    if (guard.ok()) std::erase_if(events, DestroyEventInContext);
     if (events.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
     deferred_events_.insert(deferred_events_.end(), events.begin(),
@@ -250,7 +242,7 @@ void LocalCopyEngine::finalize() {
     initialized_ = false;
     // Keep both ends of outstanding flag writes until teardown succeeds.
     if (!streams_.empty()) return;
-    if (guard.ok()) DestroyEventsInContext(deferred_events_);
+    if (guard.ok()) std::erase_if(deferred_events_, DestroyEventInContext);
     retried_events_ = 0;
     for (auto* flags : deferred_flags_) (void)aclrtFreeHost(flags);
     deferred_flags_.clear();
@@ -591,7 +583,7 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
         // Drain queued writes before releasing this unpublished group's flags.
         failed_handles = failAndRecreateLocked(nullptr, /*use_ubdma=*/false);
         if (!acl_disabled_ || streams_.empty()) {
-            DestroyEventsInContext(completion_events);
+            std::erase_if(completion_events, DestroyEventInContext);
             freeHostFlags(*group);
             recycleGroupLocked(std::move(group));
             return Status::InternalError("ACL copy submission failed" LOC_MARK);

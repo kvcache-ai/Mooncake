@@ -1607,14 +1607,14 @@ void AscendDirectTransport::markGroupHandles(size_t engine_idx,
     releaseInflight(inflight_dec);
 }
 
-void AscendDirectTransport::failLocalCopyStream(size_t engine_idx, void* handle,
-                                                TransferStatusEnum status) {
+void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
+                                                void* handle) {
     if (engine_idx >= local_copies_.size() || !local_copies_[engine_idx]) {
         return;
     }
     std::lock_guard<std::mutex> recovery(local_copy_mutexes_[engine_idx]);
     auto handles = local_copies_[engine_idx]->failAndRecreate(handle);
-    markGroupHandles(engine_idx, handles, status);
+    markGroupHandles(engine_idx, handles, TransferStatusEnum::TIMEOUT);
 }
 
 void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
@@ -1694,8 +1694,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     }
     // Coalesce contiguous adjacent (remote_addr, local_addr) copies to match
     // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
-    // Sorting by remote_addr also orders SHMEM host virtual addresses for
-    // A5 UBDMA.
+    // Sorting by remote_addr also keeps SHMEM host addresses sorted for A5
+    // UBDMA.
     if (op_descs.size() > 1) {
         if (!already_sorted) {
             std::sort(op_descs.begin(), op_descs.end(),
@@ -2120,8 +2120,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         t_poll_cache.invalidate(transport_id_, task.local_engine_idx, handle,
                                 task.local_copy);
         if (task.local_copy) {
-            failLocalCopyStream(task.local_engine_idx, handle,
-                                TransferStatusEnum::TIMEOUT);
+            failLocalCopyStream(task.local_engine_idx, handle);
         } else {
             // A caller-judged HIXL timeout must disconnect the peer: no cancel
             // API exists, and Disconnect aborts the request's device DMA.
@@ -2163,8 +2162,6 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
             !local_copies_[task.local_engine_idx]) {
             t_poll_cache.invalidate(transport_id_, task.local_engine_idx,
                                     handle, /*local_copy=*/true);
-            failLocalCopyStream(task.local_engine_idx, handle,
-                                TransferStatusEnum::FAILED);
             if (LoadTaskStatus(task) == TransferStatusEnum::PENDING) {
                 StoreTaskStatus(task, TransferStatusEnum::FAILED);
             }

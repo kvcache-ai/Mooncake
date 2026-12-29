@@ -269,8 +269,7 @@ class AscendDirectTransport : public Transport {
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
                         bool write, std::vector<HixlTask*> tasks,
                         bool use_mapped_remote = false);
-    void failLocalCopyStream(size_t engine_idx, void* handle,
-                             TransferStatusEnum status);
+    void failLocalCopyStream(size_t engine_idx, void* handle);
     void markGroupHandles(size_t engine_idx, const std::vector<void*>& handles,
                           TransferStatusEnum status);
     bool finalizeGroupLocked(const GroupKey& key,
