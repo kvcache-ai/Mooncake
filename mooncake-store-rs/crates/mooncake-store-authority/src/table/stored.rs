@@ -223,6 +223,16 @@ pub(super) struct StoredRoute {
 }
 
 impl StoredRoute {
+    pub(super) fn cold_devices(&self) -> impl Iterator<Item = &str> {
+        self.cold.iter().flat_map(|cold| {
+            std::iter::once(cold.cold_tier_id.as_str()).chain(
+                cold.replicas
+                    .iter()
+                    .map(|replica| replica.cold_tier_id.as_str()),
+            )
+        })
+    }
+
     /// One write captures the resident bytes and the keys later updates use.
     pub(super) fn commit(intern: &mut Interner, map_key: &Arc<str>, route: &ObjectRoute) -> Self {
         let mut flags = 0u32;
@@ -373,7 +383,18 @@ impl StoredRoute {
         intern: &Interner,
         readable: &ReadableOwners,
     ) -> bool {
+        if self.state != RouteState::Active {
+            return false;
+        }
         if self.has_readable_owner(intern, readable) {
+            return true;
+        }
+        // Materialized NoF backings are readable independent of the descriptor owner's lease.
+        if self
+            .nof
+            .as_ref()
+            .is_some_and(|nof| nof.state == ColdBackingState::Materialized)
+        {
             return true;
         }
         let Some(cold) = self.cold.as_ref() else {

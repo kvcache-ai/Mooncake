@@ -23,7 +23,7 @@ namespace tent {
 
 class CpuPlatform : public Platform {
    public:
-    CpuPlatform(std::shared_ptr<Config> config) : conf(std::move(config)) {}
+    CpuPlatform(std::shared_ptr<Config> config) : Platform(std::move(config)) {}
 
     virtual ~CpuPlatform() {}
 
@@ -42,9 +42,6 @@ class CpuPlatform : public Platform {
         void *start, size_t len, bool skip_prefault = false);
 
     virtual const std::string type() const { return "cpu"; }
-
-   private:
-    std::shared_ptr<Config> conf;
 };
 
 }  // namespace tent

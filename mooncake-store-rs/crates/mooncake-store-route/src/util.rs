@@ -1,6 +1,4 @@
-use std::fmt::Write as _;
-
-use mooncake_store_core::{ClientLease, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState};
+use mooncake_store_core::ClientLease;
 
 const PER_KEY_DEBUG_SAMPLE_MODULUS: u64 = 128;
 
@@ -54,72 +52,6 @@ pub(crate) fn route_read_source(rank: usize, route_topk: usize) -> &'static str 
     } else {
         "fallback"
     }
-}
-
-fn route_state_rank(state: RouteState) -> u8 {
-    match state {
-        RouteState::Active => 0,
-        RouteState::Deleting => 1,
-        RouteState::Tombstone => 2,
-    }
-}
-
-fn replica_tier_rank(tier: ReplicaTier) -> u8 {
-    match tier {
-        ReplicaTier::Dram => 0,
-        ReplicaTier::Nvme => 1,
-        ReplicaTier::File => 2,
-        ReplicaTier::Unknown => 3,
-    }
-}
-
-pub(crate) fn canonical_route_key(route: &ObjectRoute) -> String {
-    let mut key = String::new();
-    let _ = write!(
-        key,
-        "{}|{}|{}|{}|{}|{}|{}|",
-        route.key.0,
-        route.version.0,
-        route_state_rank(route.state),
-        route.compatibility.store_api_version,
-        route.compatibility.store_api_minor_version,
-        route.compatibility.metadata_schema_version,
-        route.compatibility.transport_api_version,
-    );
-    for capability in &route.compatibility.capabilities {
-        key.push_str(capability);
-        key.push(',');
-    }
-    key.push('|');
-    for replica in &route.replicas {
-        append_replica_key(&mut key, replica);
-    }
-    key
-}
-
-fn append_replica_key(key: &mut String, replica: &ReplicaRoute) {
-    let offset = replica
-        .offset
-        .map(|offset| offset.to_string())
-        .unwrap_or_else(|| "legacy".to_string());
-    let allocation_id = replica
-        .allocation_id
-        .filter(|allocation_id| *allocation_id != 0)
-        .map(|allocation_id| format!("0:{allocation_id:020}"))
-        .unwrap_or_else(|| "1:legacy".to_string());
-    let _ = write!(
-        key,
-        "{}|{}|{}|{}|{}|{}|{}|{}|{};",
-        replica.owner,
-        replica.segment_name.0,
-        allocation_id,
-        offset,
-        replica.segment_offset,
-        replica.length,
-        replica.checksum.unwrap_or_default(),
-        replica_tier_rank(replica.tier),
-        replica.priority,
-    );
 }
 
 pub(crate) fn weighted_rendezvous_score(

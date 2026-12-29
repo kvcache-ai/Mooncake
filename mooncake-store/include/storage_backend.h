@@ -63,6 +63,10 @@ struct BucketMetadata {
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
+    // Monotonic per-disk FIFO sequence; guarded by
+    // BucketStorageBackend::mutex_ and not serialized. Advanced when eviction
+    // is refused for a protected bucket so it rotates behind cold buckets.
+    uint64_t fifo_seq_ = 0;
     // Guarded by BucketStorageBackend::mutex_; not serialized.
     bool offload_notification_pending_ = false;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
@@ -969,10 +973,11 @@ struct DiskState {
     uint64_t physical_block_size = 0;
     std::unordered_map<std::string, PendingPhysicalWrite>
         pending_physical_writes;
-    // FIFO eviction index: bucket ids on this disk, ascending = oldest first.
-    // buckets_ alone is not enough once buckets live on several disks, since
-    // its begin() may point at a bucket on a different disk.
-    std::set<int64_t> fifo_index;
+    // FIFO eviction index: {fifo_seq, bucket_id} on this disk, ascending =
+    // oldest first. Protected buckets advance fifo_seq when refused by master;
+    // guarded by BucketStorageBackend::mutex_.
+    std::set<std::pair<uint64_t, int64_t>> fifo_index;
+    uint64_t next_fifo_seq = 0;
     // LRU eviction index: {last_access_ns, bucket_id} for buckets on this
     // disk. Maintained lazily; SelectEvictionCandidate() repairs stale entries.
     std::set<std::pair<int64_t, int64_t>> lru_index;
@@ -1048,6 +1053,13 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
+
+    // Reserve an aligned span for the guarded read plan and return object
+    // views into it. The caller owns the span for the lifetime of the views.
+    using ReserveReadStaging = std::function<void*(size_t)>;
+    tl::expected<void, ErrorCode> BatchLoadWithStaging(
+        std::unordered_map<std::string, Slice>& batch_object,
+        const ReserveReadStaging& reserve);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
@@ -1251,33 +1263,36 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
-        bool require_exact_size);
+        bool require_exact_size, const ReserveReadStaging& reserve = {});
 
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
-        bool streaming = false);
+        bool streaming = false, bool* values_copied = nullptr);
 
     // BuildBucket for bucket_backend_config_.aligned_direct_write: every
     // iovec starts and ends on a 4 KiB boundary of the file. The copied
     // bytes live in a per-thread buffer that stays valid until the next
-    // call on the same thread.
+    // call on the same thread. values_copied, if given, is set to whether
+    // every value was copied into that buffer, so that no iovec points at
+    // the caller's memory.
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
     BuildAlignedDirectBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
-        std::vector<iovec>& iovs,
-        std::vector<StorageObjectMetadata>& metadatas);
+        std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+        bool* values_copied = nullptr);
 
     // serialized_meta: the bucket's encoded metadata, as reserved by
     // BatchOffload (bucket_metadata->meta_size); written to the .meta file as
-    // is.
+    // is. values_copied: BuildBucket copied every value of an aligned direct
+    // bucket, so an EFAULT is not retried from another copy.
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
         std::vector<iovec>& iovs, int disk_index,
         const std::string& serialized_meta,
-        const StreamWriter* writer = nullptr);
+        const StreamWriter* writer = nullptr, bool values_copied = false);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
         int64_t bucket_id, int disk_index, const std::string& serialized_meta);
@@ -1363,6 +1378,10 @@ class BucketStorageBackend : public StorageBackendInterface {
             buckets;  // (bucket_id, metadata) for file deletion
         std::vector<uint32_t> bucket_ends;  // Exclusive ends in matched keys.
         std::vector<int64_t> bucket_bytes;  // Matched bytes plus metadata.
+        // Protected buckets (OBJECT_HAS_LEASE / UNAVAILABLE_IN_CURRENT_STATUS)
+        // whose fifo_seq_ advances on restore, leaving throttled and failed
+        // buckets at their original FIFO positions.
+        std::unordered_set<int64_t> rotated_buckets;
         std::vector<std::string> write_keys;
         // Duplicates bypassed instead of failing the batch: already
         // persisted, or being persisted by a concurrent offload. The
@@ -1544,6 +1563,12 @@ class BucketStorageBackend : public StorageBackendInterface {
                                           std::memory_order_relaxed);
     }
 
+    // Test-only: make the next count aligned direct bucket writes fail with
+    // EFAULT, as O_DIRECT does on value buffers the kernel cannot pin.
+    void SetDirectWriteEfaultsForTest(int count) {
+        test_direct_write_efaults_.store(count, std::memory_order_relaxed);
+    }
+
    private:
     void NotifyDiskError(int err, const char* op) const {
         if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
@@ -1573,6 +1598,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     std::atomic<bool> test_datasync_failure_{false};
     std::atomic<size_t> last_aligned_copy_bytes_{0};
     std::atomic<bool> test_direct_io_unavailable_{false};
+    std::atomic<int> test_direct_write_efaults_{0};
+    // Set once an aligned direct write fails with EFAULT; from then on
+    // BuildAlignedDirectBucket copies every value instead of writing from
+    // the caller's buffers.
+    std::atomic<bool> aligned_direct_copy_values_{false};
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 

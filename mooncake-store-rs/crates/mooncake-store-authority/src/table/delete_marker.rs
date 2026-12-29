@@ -3,7 +3,8 @@ use std::mem::size_of;
 use hashlink::LinkedHashMap;
 use mooncake_store_core::{ObjectKey, RouteVersion};
 
-pub const DEFAULT_DELETE_MARKER_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+use crate::RouteTable;
+
 const MIN_ACCOUNTED_ENTRY_BYTES: usize = 256;
 const ACCOUNTING_ALIGNMENT: usize = 64;
 
@@ -28,7 +29,7 @@ pub(crate) struct DeleteMarkerStore {
 
 impl Default for DeleteMarkerStore {
     fn default() -> Self {
-        Self::new(DEFAULT_DELETE_MARKER_BUDGET_BYTES)
+        Self::new(<dyn RouteTable>::DEFAULT_DELETE_MARKER_BUDGET_BYTES)
     }
 }
 

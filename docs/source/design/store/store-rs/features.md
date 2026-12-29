@@ -61,7 +61,7 @@ Main capabilities:
 Remote read behavior:
 
 - when a `batch_get_into` destination range is already registered, the runtime issues direct remote batch reads into that buffer instead of staging through local scratch first
-- unregistered destination buffers still use the existing scratch-window planner and direct single-object fallback path when needed
+- unregistered destinations use the full scratch window when uncontended. With other reservations or waiters, the planner targets half the remaining free bytes per chunk, rounding up to a whole object. If no object fits temporarily, reads wait for a release within the original request deadline. Objects too large for any single scratch region still use direct single-object reads
 - `put_from` and `batch_put_from` now preserve the same registered-buffer zero-copy contract for remote writes: the transport request sources point at the caller-registered buffer ranges instead of a scratch copy
 - non-host-readable registered sources such as CUDA buffers are never exposed as CPU slices; routed writes use the registered transfer source directly, reject local/staged fallback placement, and publish replicas without a CPU payload checksum
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
@@ -169,12 +169,18 @@ scan or a retention timeout.
 
 Reads prefer readable hot replicas. When hot replicas are unavailable, an
 owner-routed materialized SSD backing can serve single and batch reads while
-the route retains its hot replica records and version. These mixed-route SSD
-reads use staging without promoting another hot copy; existing reader pins and
-acknowledgements protect and release the staging buffers. Reads resume using
-the retained hot replicas after their owners become readable and republish
-their segment metadata through the existing recovery flow. Cold-only routes
-keep their existing restore promotion behavior.
+the route retains its hot replica records. If no hot replica is readable, the
+existing restore promotion path attempts to append a DRAM replica, subject to
+its queue and memory limits. Promotion preserves the old records and cold
+backing, rechecks hot availability using the reader's membership and suspect
+state, and publishes with a versioned CAS. For mixed routes, the reader queues
+promotion after receiving and validating the SSD payload; the SSD owner does
+not need to observe the hot owner's failure. A
+concurrent replica update prevents the stale promotion from replacing it.
+Reader pins and acknowledgements protect and release staging buffers. Reads
+prefer hot copies again after promotion or recovery of the original owner.
+Cold-only routes keep their existing restore promotion behavior; NoF reads do
+not trigger this promotion.
 
 ### Metadata-only routing
 
@@ -182,29 +188,15 @@ For simpler bring-up or debugging, the runtime can store and resolve routes dire
 
 ### Explicit route migration tasks
 
-The current implementation also exposes admin-driven explicit route migration tasks for key-level `copy` and `move`.
+A Store runtime coordinates key-level `copy` and `move` tasks for a tenant,
+domain and object set. A copy can target multiple segments with all-or-nothing
+publication. A move has one target. Rust callers can submit and query tasks on
+`StoreClient` directly. Operators can use Admin HTTP or the CLI.
 
-See [Route Migration Guide](../../../deployment/store-rs/route-migration.md) for the current
-operator workflow, task semantics, and request examples.
-
-What it provides:
-
-- explicit `source_segment -> target_segment(s)` selection
-- namespace-aware `tenant/domain/object_set/key` selection
-- multi-target `copy`, including multiple explicit target segments on the same storage runtime
-- single-target `move`
-- admin HTTP queue plus `mooncake-store-rs-admin migrate ...` operator commands
-- a task-executor model where admin submits control-plane RPC and the executor runtime performs the transfer
-- in-memory admin task queue with `pending`, `dispatching`, `running`, `retry_wait`, `succeeded`, and `failed` states
-- admin-side retry with configurable backoff and a default retry budget of `5`
-- route-based completion checks so admin can mark a task successful after executor loss when the final route is already authoritative
-
-Design boundary:
-
-- the admin queue is runtime memory only and does not recover across admin restart
-- the CLI is only an HTTP client for this queue; `migrate ...` commands must talk to a long-lived `mooncake-store-rs-admin server`
-- the authoritative durable state remains the object route, not the admin task record
-- retry is for executor loss or transient RPC failure, not for preserving a persistent migration backlog
+The coordinator polls the executor and verifies route visibility on failure.
+A transient status failure retries the same execution. The task record survives
+an Admin restart and expires when the coordinating Store runtime exits or
+evicts the completed record. See the [Route Migration Guide](../../../deployment/store-rs/route-migration.md).
 
 ## Placement and Replication
 

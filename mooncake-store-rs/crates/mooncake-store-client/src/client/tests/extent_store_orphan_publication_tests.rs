@@ -213,8 +213,7 @@ fn extent_store_orphan_sweep_keeps_replicated_payloads() {
         ExtentStoreStorageBackend::new_with_segment_size_for_test(&secondary_root, 64 * 1024)
             .expect("secondary extent store should build"),
     );
-    let metadata: Arc<dyn mooncake_store_core::MetadataBackend> =
-        Arc::new(InMemoryMetadataBackend::new());
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
     let client = StoreClientBuilder::new(metadata.clone(), "extent-replica-sweep")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
@@ -292,7 +291,7 @@ fn extent_store_orphan_sweep_keeps_replicated_payloads() {
             });
     }
     assert!(
-        mooncake_store_core::MetadataBackend::compare_and_swap_object_route(
+        mooncake_store_core::RouteStore::compare_exchange(
             metadata.as_ref(),
             &route.key,
             Some(route.version),

@@ -25,9 +25,10 @@ class InMemoryHaKvBackend : public HaKvBackend {
         forced_txn_error_ = error;
     }
 
-    void BlockWrites() {
+    void BlockWrites(bool fail_first = false) {
         std::lock_guard lock(block_mu_);
         block_writes_ = true;
+        fail_first_ = fail_first;
     }
 
     void ReleaseWrites() {
@@ -36,9 +37,10 @@ class InMemoryHaKvBackend : public HaKvBackend {
         block_cv_.notify_all();
     }
 
-    void WaitUntilWriteEntered() {
+    bool WaitUntilWriteEntered() {
         std::unique_lock lock(block_mu_);
-        entered_cv_.wait(lock, [this] { return write_entered_; });
+        return entered_cv_.wait_for(lock, std::chrono::seconds(5),
+                                    [this] { return write_entered_; });
     }
 
     ErrorCode Get(std::string_view key, std::string& value) override {
@@ -85,6 +87,10 @@ class InMemoryHaKvBackend : public HaKvBackend {
     ErrorCode Txn(const KvTxn& txn) override {
         {
             std::unique_lock lock(block_mu_);
+            if (fail_first_) {
+                fail_first_ = false;
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            }
             if (block_writes_) {
                 write_entered_ = true;
                 entered_cv_.notify_all();
@@ -123,6 +129,7 @@ class InMemoryHaKvBackend : public HaKvBackend {
     std::condition_variable block_cv_;
     std::condition_variable entered_cv_;
     bool block_writes_{false};
+    bool fail_first_{false};
     bool write_entered_{false};
 };
 
@@ -404,7 +411,7 @@ TEST(HaJournalTest, AwaitDurableUnblocksOnStopWhileWriteBlocked) {
             });
 
     // Synchronize unambiguously on the in-flight backend write before stopping.
-    backend->WaitUntilWriteEntered();
+    ASSERT_TRUE(backend->WaitUntilWriteEntered());
 
     // Stop() fails pending durability waiters with
     // UNAVAILABLE_IN_CURRENT_STATUS before joining the writer thread, so
@@ -414,6 +421,52 @@ TEST(HaJournalTest, AwaitDurableUnblocksOnStopWhileWriteBlocked) {
     ASSERT_EQ(wait_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
     EXPECT_EQ(wait_future.get(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST(HaJournalTest, RequestStopCancelsWaitButDrainsLateDurableCallback) {
+    using namespace std::chrono_literals;
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    HaJournalConfig cfg;
+    cfg.enabled = true;
+    cfg.cluster_id = "test_cluster";
+    HaJournal journal(cfg);
+    ASSERT_EQ(journal.Prepare(backend), ErrorCode::OK);
+    backend->BlockWrites(/*fail_first=*/true);
+    std::promise<void> signaled;
+    auto signal = signaled.get_future();
+    std::thread stopper;
+    BlockedWriteGuard guard{.backend = backend, .thread_to_join = &stopper};
+
+    auto durable = std::make_shared<std::promise<uint64_t>>();
+    auto callback = durable->get_future();
+    auto seq = journal.Append(MakeEntry(OpType::PUT_END, "default", "late"),
+                              [durable](const OpLogEntry& entry) {
+                                  durable->set_value(entry.sequence_id);
+                              });
+    ASSERT_TRUE(seq.has_value());
+    ASSERT_EQ(journal.Start(), ErrorCode::OK);
+    ASSERT_TRUE(backend->WaitUntilWriteEntered());
+    // A retry pauses admission but the writer is already running.
+    ASSERT_EQ(journal.Start(), ErrorCode::OK);
+    auto result = std::make_shared<std::promise<ErrorCode>>();
+    auto waiter = result->get_future();
+    [[maybe_unused]] auto handle = journal.AwaitDurable(*seq).thenValue(
+        [result](ErrorCode error) { result->set_value(error); });
+
+    // Neither signaling nor cancelling the wait can depend on backend I/O.
+    stopper = std::thread([&] {
+        journal.RequestStop();
+        signaled.set_value();
+    });
+    ASSERT_EQ(signal.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(waiter.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(waiter.get(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_EQ(callback.wait_for(0s), std::future_status::timeout);
+    backend->ReleaseWrites();
+    journal.Stop();
+    ASSERT_EQ(callback.wait_for(0s), std::future_status::ready);
+    EXPECT_EQ(callback.get(), *seq);
+    EXPECT_EQ(journal.Start(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
 TEST(HaJournalTest, TerminalCallbackCachedBeforeInitAndUnblocksAwaitDurable) {

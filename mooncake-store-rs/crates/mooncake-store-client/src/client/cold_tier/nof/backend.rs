@@ -3,11 +3,11 @@ use std::sync::Arc;
 use mooncake_store_core::{NamespaceScope, Result, StoreError};
 
 use crate::client::cold_tier::layout::ValueChunkPlan;
-use crate::client::PersistentStorageBackendHealth;
+use crate::client::{PersistentStorageBackendHealth, RecoveredColdObject};
 
 use super::backing::NofBacking;
 use super::ensure_batch_len;
-use super::managed::NofManagedLimits;
+use super::managed::{NofManagedLimits, NofManagedReadRequest};
 use super::object::{NofObjectLimits, NofObjectShardWrite, NofObjectState};
 
 /// Unified NoF facade and capability container.
@@ -16,8 +16,8 @@ use super::object::{NofObjectLimits, NofObjectShardWrite, NofObjectState};
 /// independently. The facade never infers one capability from another.
 #[derive(Clone)]
 pub struct NofBackend {
-    pub(crate) backing: Arc<dyn NofBacking>,
-    pub(crate) object_limits: Option<NofObjectLimits>,
+    pub(super) backing: Arc<dyn NofBacking>,
+    object_limits: Option<NofObjectLimits>,
 }
 
 impl NofBackend {
@@ -68,6 +68,30 @@ impl NofBackend {
             backing,
             object_limits,
         })
+    }
+
+    pub(in crate::client) fn scan_recovered_objects(
+        &self,
+        target_id: &str,
+    ) -> Result<Vec<RecoveredColdObject>> {
+        self.backing
+            .managed_recovery()
+            .ok_or_else(|| {
+                StoreError::InvalidState(format!(
+                    "managed NoF target {target_id} is missing recovery capability"
+                ))
+            })?
+            .scan_recovered_objects(target_id)
+    }
+
+    pub(in crate::client) fn recover_allocations(
+        &self,
+        records: &[NofManagedReadRequest],
+    ) -> Result<()> {
+        self.backing
+            .managed_allocator()
+            .expect("managed allocator capability was checked during construction")
+            .recover(records)
     }
 
     pub(in crate::client) fn health_snapshot(&self) -> Result<PersistentStorageBackendHealth> {
@@ -150,7 +174,7 @@ impl NofBackend {
             .get_object(namespace, key, None)
     }
 
-    pub(crate) fn get_object_with_known_length(
+    pub(super) fn get_object_with_known_length(
         &self,
         namespace: &NamespaceScope,
         key: &str,
@@ -197,7 +221,7 @@ fn unsupported(capability: &str) -> StoreError {
 
 /// Collision-free namespace projection for string-based provider APIs.
 #[cfg(any(feature = "kvcs-capi", test))]
-pub(crate) fn encode_namespace(namespace: &NamespaceScope) -> Result<String> {
+pub(super) fn encode_namespace(namespace: &NamespaceScope) -> Result<String> {
     let fields = [
         namespace.tenant.as_str(),
         namespace.domain.as_str(),

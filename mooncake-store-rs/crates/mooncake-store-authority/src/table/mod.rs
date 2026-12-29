@@ -3,11 +3,8 @@
 mod delete_marker;
 mod gauges;
 mod local;
-mod readable;
 mod stored;
 
 pub(crate) use delete_marker::DeleteMarkerStore;
-pub use delete_marker::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
-pub use gauges::RouteGaugeSnapshot;
-pub use local::{route_has_readable_replicas, LocalRouteTable};
-pub use readable::ReadableOwners;
+pub(crate) use local::LocalRouteTable;
+use mooncake_store_core::ReadableOwners;
