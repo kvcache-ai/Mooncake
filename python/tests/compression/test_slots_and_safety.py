@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import gc
-import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 import weakref
 
 import pytest
@@ -53,10 +52,16 @@ def test_slot_pool_drain_credits_slicer_and_traceback() -> None:
     with pytest.raises(TimeoutError):
         pool.acquire(timeout=0.02)
 
-    t = threading.Thread(target=lambda: (time.sleep(0.03), pool.release(s0)))
-    t.start()
-    pool.begin_close(drain_timeout=2.0)
-    t.join()
+    with ThreadPoolExecutor(1) as executor:
+        closing = executor.submit(pool.begin_close, drain_timeout=3)
+        try:
+            # begin_close wakes pending acquisitions before it waits for leases.
+            with pytest.raises(RuntimeError, match="closing"):
+                pool.acquire(timeout=2)
+            assert not closing.done()
+        finally:
+            pool.release(s0)
+        closing.result()
     with pytest.raises(RuntimeError, match="closing"):
         pool.acquire()
 
@@ -92,3 +97,43 @@ def test_slot_pool_drain_credits_slicer_and_traceback() -> None:
     assert err.__traceback__ is None
     gc.collect()
     assert sentinel_ref() is None
+
+
+def test_wave_lease_is_atomic_and_drains_every_slot():
+    pool = BoundedSlotPool(2)
+    with pool.lease():
+        with pytest.raises(TimeoutError):
+            with pool.lease_many(2, timeout=0):
+                pytest.fail("partial lease")
+        assert pool.active_count == 1
+    drained = []
+
+    def drain(sid):
+        drained.append(sid)
+        if sid == 0:
+            raise RuntimeError("unsettled")
+
+    with pytest.raises(RuntimeError, match="unsettled"):
+        with pool.lease_many(2, on_error_drain=drain):
+            raise ValueError("failed")
+    assert sorted(drained) == [0, 1] and pool.active_count == 0
+    assert list(pool.quarantined_slots()) == [0]
+
+
+def test_interrupted_drain_waits_for_completion():
+    from concurrent.futures import Future
+    from unittest.mock import patch
+    from mooncake.compression.store_adapter import _drain
+
+    fut = Future()
+    fut.set_running_or_notify_cancel()
+
+    def interrupted():
+        yield KeyboardInterrupt()
+        fut.set_result(None)
+        yield None
+
+    with patch.object(fut, "exception", side_effect=interrupted()):
+        with pytest.raises(KeyboardInterrupt):
+            _drain(fut)
+    assert fut.done()

@@ -1,22 +1,24 @@
-"""Canonical Store key namespacing and 76-byte MCKVHDR1 manifest header."""
+"""Canonical Store key namespacing and 64-byte inline paged header."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import struct
+from zlib import crc32
 
 from .errors import FormatMismatchError
 
 MC_CODEC_PREFIX = "__mc_codec__"
 DEFLATE_RAW_FORMAT_ID = "deflate-raw-v1"
-KV_CODEC_FORMAT_ID = "kv-codec-v1"
+KV_CODEC_FORMAT_ID = "kv-codec-v2"
 CPU_INT4_G64_FORMAT_ID = "cpu-int4-g64-v1"
 
 COMPONENT_K = 0
 COMPONENT_V = 1
-_MANIFEST_MAGIC = b"MCKVHDR1"
+_MANIFEST_MAGIC = b"MCSG"
 _MANIFEST_VERSION = 1
-_MANIFEST_STRUCT = struct.Struct(">8sBBHQQQQ32s")
+_MANIFEST_STRUCT = struct.Struct("<4sBBBBI4II32s")
+_HEADER_CRC = 1
 MANIFEST_HEADER_BYTES = _MANIFEST_STRUCT.size
 
 
@@ -66,73 +68,75 @@ def format_partition_key(
     *,
     profile_tag: str = "",
     part: int | str | None = None,
-    manifest: bool = False,
 ) -> str:
-    """Build ``__mc_codec__/<format_id>[/<profile>]/<key>[:<component>][:manifest]``."""
+    """Build ``__mc_codec__/<format_id>[/<profile>]/<key>[:<component>]``."""
     fmt = _token(format_id, "format_id")
     if not isinstance(logical_key, str) or not logical_key:
         raise ValueError("Compressed logical key must be a non-empty string")
     scoped = f"{MC_CODEC_PREFIX}/{fmt}" + (
         f"/{_token(profile_tag, 'profile_tag')}" if profile_tag else ""
     )
-    key = f"{scoped}/{logical_key}" + (
+    return f"{scoped}/{logical_key}" + (
         f":{normalize_component(part)[1]}" if part is not None else ""
     )
-    return f"{key}:manifest" if manifest else key
 
 
 @dataclass(frozen=True)
 class StoreManifest:
-    """Versioned ``MCKVHDR1`` header for manifest-split payloads (0=K, 1=V, 2..255 reserved)."""
+    """Little-endian client header. Only the provider interprets segment order."""
 
     component_id: int
-    codec_bytes: int
+    lengths: tuple[int, ...]
     decoded_bytes: int
-    aux_bytes: int
-    raw_tail_bytes: int
     profile: bytes
 
     def __post_init__(self) -> None:
-        if isinstance(self.component_id, bool) or not 0 <= self.component_id <= 255:
-            raise FormatMismatchError("component_id must be in uint8 range [0, 255]")
-        if any(
-            not 0 <= n < (1 << 64)
-            for n in (
-                self.codec_bytes,
-                self.decoded_bytes,
-                self.aux_bytes,
-                self.raw_tail_bytes,
-            )
+        if type(self.component_id) is not int or not 0 <= self.component_id <= 255:
+            raise FormatMismatchError("Invalid component id")
+        if not 1 <= len(self.lengths) <= 4 or any(
+            type(n) is not int or not 0 <= n < 1 << 32
+            for n in (*self.lengths, self.decoded_bytes)
         ):
-            raise FormatMismatchError("Manifest length out of uint64 range")
-        if len(self.profile) != 32:
-            raise FormatMismatchError("profile must be a 32-byte SHA-256 digest")
+            raise FormatMismatchError("Expected 1–4 segments and uint32 lengths")
+        if not isinstance(self.profile, bytes) or len(self.profile) != 32:
+            raise FormatMismatchError("Expected a 32-byte profile digest")
 
-    @property
-    def lengths(self) -> tuple[int, int, int]:
-        return self.codec_bytes, self.aux_bytes, self.raw_tail_bytes
-
-    def to_bytes(self) -> bytes:
-        return _MANIFEST_STRUCT.pack(
+    def to_bytes(self, *, checksum: bool = True) -> bytes:
+        count = len(self.lengths)
+        raw = _MANIFEST_STRUCT.pack(
             _MANIFEST_MAGIC,
             _MANIFEST_VERSION,
             self.component_id,
-            0,
-            self.codec_bytes,
+            count,
+            _HEADER_CRC if checksum else 0,
             self.decoded_bytes,
-            self.aux_bytes,
-            self.raw_tail_bytes,
+            *self.lengths,
+            *([0] * (4 - count)),
+            0,
             self.profile,
         )
+        if not checksum:
+            return raw
+        # Cover the header, including the profile, with a zeroed CRC field.
+        return raw[:28] + struct.pack("<I", crc32(raw)) + raw[32:]
 
     @classmethod
     def from_bytes(cls, value: bytes | bytearray | memoryview) -> StoreManifest:
-        raw = memoryview(value)
+        raw = bytes(value)
         if len(raw) != MANIFEST_HEADER_BYTES:
-            raise FormatMismatchError(f"Invalid manifest header length: {len(raw)}")
-        magic, ver, comp_id, flags, codec, decoded, aux, tail, profile = (
+            raise FormatMismatchError("Invalid inline header length")
+        magic, version, part, count, flags, decoded, *lengths, crc, profile = (
             _MANIFEST_STRUCT.unpack(raw)
         )
-        if magic != _MANIFEST_MAGIC or ver != _MANIFEST_VERSION or flags != 0:
-            raise FormatMismatchError("Corrupt or unsupported Store manifest header")
-        return cls(comp_id, codec, decoded, aux, tail, profile)
+        if (
+            magic != _MANIFEST_MAGIC
+            or version != _MANIFEST_VERSION
+            or flags & ~_HEADER_CRC
+            or not 1 <= count <= 4
+            or any(lengths[count:])
+        ):
+            raise FormatMismatchError("Invalid inline header")
+        expected = crc32(raw[:28] + bytes(4) + raw[32:]) if flags & _HEADER_CRC else 0
+        if crc != expected:
+            raise FormatMismatchError("Header checksum mismatch")
+        return cls(part, tuple(lengths[:count]), decoded, profile)

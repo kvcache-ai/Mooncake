@@ -63,13 +63,6 @@ class CodecRegistry:
                 source="builtin",
                 description="Built-in transform-free SIMD Group64 INT4 host codec",
             )
-            self.register(
-                "kvserve",
-                lambda **kw: _load_kvserve(**kw),
-                aliases=("kvserve-v1",),
-                source="optional-lazy",
-                description="Optional external KVServe GPU/composite runtime adapter",
-            )
 
     def register(
         self,
@@ -157,23 +150,15 @@ class CodecRegistry:
 
 
 def _load_deflate(**config: Any) -> Any:
-    from .store_adapter import HostDeflateProvider
+    from .host_adapter import HostDeflateProvider
 
-    return HostDeflateProvider(
-        level=int(config.get("level", 1)), backend=str(config.get("backend", "cpu"))
-    )
+    return HostDeflateProvider(**config)
 
 
 def _load_cpu_int4(**config: Any) -> Any:
     from .providers.cpu_int4 import CpuInt4HostProvider
 
     return CpuInt4HostProvider(**config)
-
-
-def _load_kvserve(**config: Any) -> Any:
-    from .providers.kvserve import create_kvserve_provider
-
-    return create_kvserve_provider(**config)
 
 
 _DEFAULT_REGISTRY = CodecRegistry()

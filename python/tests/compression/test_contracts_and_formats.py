@@ -1,4 +1,4 @@
-"""Unit tests for compression contracts, key namespacing, and MCKVHDR1 manifest."""
+"""Unit tests for compression contracts, key namespacing, and inline headers."""
 
 from __future__ import annotations
 
@@ -80,16 +80,15 @@ def test_key_namespacing_hybrid_components_and_manifest() -> None:
     with pytest.raises(FormatMismatchError):
         parse_storage_key("__mc_codec__/only-one")
 
-    assert KV_CODEC_FORMAT_ID == "kv-codec-v1"
+    assert KV_CODEC_FORMAT_ID == "kv-codec-v2"
     assert (
         format_partition_key(
             KV_CODEC_FORMAT_ID,
             "blk42",
             profile_tag="0123456789abcdef",
             part=COMPONENT_K,
-            manifest=True,
         )
-        == "__mc_codec__/kv-codec-v1/0123456789abcdef/blk42:k:manifest"
+        == "__mc_codec__/kv-codec-v2/0123456789abcdef/blk42:k"
     )
     assert (
         format_partition_key(
@@ -97,13 +96,12 @@ def test_key_namespacing_hybrid_components_and_manifest() -> None:
             "blk42",
             profile_tag="0123456789abcdef",
             part="linear",
-            manifest=True,
         )
-        == "__mc_codec__/kv-codec-v1/0123456789abcdef/blk42:linear:manifest"
+        == "__mc_codec__/kv-codec-v2/0123456789abcdef/blk42:linear"
     )
     assert (
         format_partition_key(KV_CODEC_FORMAT_ID, "blk42", part="recurrent")
-        == "__mc_codec__/kv-codec-v1/blk42:recurrent"
+        == "__mc_codec__/kv-codec-v2/blk42:recurrent"
     )
     assert normalize_component("V") == (COMPONENT_V, "v")
     assert normalize_component(3) == (3, "3")
@@ -111,16 +109,27 @@ def test_key_namespacing_hybrid_components_and_manifest() -> None:
         format_partition_key(KV_CODEC_FORMAT_ID, "blk42", part="bad:name")
 
     digest = bytes(range(32))
-    for comp_id in (COMPONENT_K, COMPONENT_V, 2):
-        m1 = StoreManifest(comp_id, 1024, 4096, 128, 64, digest)
-        raw = m1.to_bytes()
-        assert raw[:8] == b"MCKVHDR1"
-        assert len(raw) == MANIFEST_HEADER_BYTES == 76
-        assert StoreManifest.from_bytes(raw) == m1
-
+    for comp in (COMPONENT_K, COMPONENT_V, 2):
+        for lengths in ((1,), (1024, 64), (3, 0, 7), (1, 2, 3, 4)):
+            m = StoreManifest(comp, lengths, 4096, digest)
+            raw = m.to_bytes()
+            assert raw[:4] == b"MCSG" and raw[6] == len(lengths)
+            assert len(raw) == MANIFEST_HEADER_BYTES == 64
+            assert raw[8:12] == (4096).to_bytes(4, "little") and raw[32:] == digest
+            assert (
+                StoreManifest.from_bytes(raw)
+                == StoreManifest.from_bytes(m.to_bytes(checksum=False))
+                == m
+            )
+            for offset in (0, 8, 12, 28, 32, 63):
+                bad = bytearray(raw)
+                bad[offset] ^= 1
+                with pytest.raises(FormatMismatchError):
+                    StoreManifest.from_bytes(bad)
     with pytest.raises(FormatMismatchError):
-        StoreManifest(256, 1, 2, 0, 0, digest)
-    bad = bytearray(StoreManifest(0, 1, 2, 0, 0, digest).to_bytes())
-    bad[0:8] = b"MCKVMF01"
+        StoreManifest(256, (1,), 2, digest)
+    for lengths in ((), (0,) * 5, (-1,), (1 << 32,)):
+        with pytest.raises(FormatMismatchError):
+            StoreManifest(0, lengths, 2, digest)
     with pytest.raises(FormatMismatchError):
-        StoreManifest.from_bytes(bad)
+        StoreManifest.from_bytes(b"MCKVHDR1" + bytes(68))
