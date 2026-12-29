@@ -240,6 +240,9 @@ class TransferMetadata {
         uint16_t barex_port = 0;
 #endif
         std::vector<uint32_t> qp_num;
+        // Tells the sender's QPs from earlier ones with the same numbers, which
+        // a NIC hands out again. Older peers omit this field.
+        uint64_t qp_generation = 0;
         bool ready_ack = false;
         // Capability marker. Encoded only by transports that opt into
         // ready_ack; decoded from field presence to detect peer support.
