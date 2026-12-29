@@ -1381,6 +1381,21 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                       "instead";
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
+    {
+        std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        for (const auto &[addr, record] : registered_buffer_sizes_) {
+            (void)addr;
+            const bool te_done =
+                record.cleanup &&
+                record.cleanup->stage != BufferCleanup::Stage::kTransferEngine;
+            if (!te_done) {
+                LOG(ERROR) << "Cannot re-initialize: a previous teardown left "
+                              "un-released transfer engine registrations; "
+                              "create a new client instead";
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+        }
+    }
     // Likewise refuse when a previous teardown quarantined a mapping (a
     // failed TE or NoF unregister): it stays pinned because its registration
     // state is uncertain, and a re-initialized client's teardown could
@@ -1436,6 +1451,19 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // Validate required parameters
     if (local_hostname.empty()) {
         LOG(ERROR) << "local_hostname is empty";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (protocol == "rpc_only" &&
+        (local_buffer_size > 0 || global_segment_size > 0 ||
+         enable_ssd_offload)) {
+        LOG(ERROR) << "protocol=rpc_only requires local_buffer_size=0, "
+                      "global_segment_size=0, and enable_ssd_offload=false";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (protocol != "rpc_only" && transfer_engine &&
+        !transfer_engine->available()) {
+        LOG(ERROR) << "Provided transfer engine is not initialized or "
+                      "available";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -2199,6 +2227,12 @@ inline std::optional<int> get_config_int(const ConfigDict &config,
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const ConfigDict &config) {
+    return setup_internal(config, nullptr);
+}
+
+tl::expected<void, ErrorCode> RealClient::setup_internal(
+    const ConfigDict &config,
+    const std::shared_ptr<TransferEngine> &transfer_engine) {
     // Extract required parameters (no defaults)
     std::string local_hostname = get_config(config, CONFIG_KEY_LOCAL_HOSTNAME);
     std::string metadata_server =
@@ -2216,7 +2250,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "Missing required config: " << CONFIG_KEY_LOCAL_HOSTNAME;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (metadata_server.empty()) {
+    if (metadata_server.empty() && !transfer_engine) {
         if (enable_embedded_master) {
             metadata_server = "P2PHANDSHAKE";
         } else {
@@ -2311,7 +2345,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         auto result = setup_internal(
             *egm_config, local_hostname, metadata_server, global_segment_size,
             local_buffer_size, protocol, rdma_devices, master_server_addr,
-            nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
+            transfer_engine, ipc_socket_path, 50052, enable_ssd_offload, true,
             ssd_offload_path, tenant_id, enable_client_http_server,
             client_http_port, enable_embedded_master, enable_ssd_prefetch,
             static_cast<int64_t>(*prefetch_cooldown_opt),
@@ -2382,6 +2416,9 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_ipc_server();
     stop_dummy_client_monitor();
     stop_http_server();
+    // Drain Store submissions before unregistering any range. A caller may
+    // retain the Client or the native TENT engine past this teardown.
+    if (client_) client_->StopStoreWorkers();
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     {
         std::lock_guard<std::mutex> heartbeat_lock(dummy_heartbeat_mutex_);
@@ -2394,6 +2431,12 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
 
     ErrorCode cleanup_error = storage_shutdown_error_;
+    {
+        const ErrorCode te_buf_rc = CleanupTeRegisteredBuffers();
+        if (te_buf_rc != ErrorCode::OK && cleanup_error == ErrorCode::OK) {
+            cleanup_error = te_buf_rc;
+        }
+    }
     if (client_) {
         for (auto it = egm_segments_.rbegin(); it != egm_segments_.rend();
              ++it) {
@@ -2427,7 +2470,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
             protocol != "cxl") {
             auto unregister_result = client_->unregisterLocalMemory(
-                client_buffer_allocator_->getBase(), true);
+                client_buffer_allocator_->getBase(),
+                client_buffer_allocator_->size(), true);
             if (!unregister_result) {
                 LOG(WARNING)
                     << "Failed to unregister client local buffer on tear down: "
@@ -2436,12 +2480,57 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
             local_buffer_region_.reset();
         }
-        // Keep EGM Release separate from UnmountSegment above. Unmount only
-        // removes Master metadata and TE registration; replica copy/move
-        // workers may still hold local source slices. If reset drops the last
-        // Client reference, its destructor stops and joins those workers before
-        // we release backing memory. This is not a GPU completion barrier:
-        // transfers that timed out may still require deferred cleanup.
+        for (auto &[dummy_id, context] : shm_contexts_) {
+            (void)dummy_id;
+            for (auto &seg : context.mapped_shms) {
+                if (seg.shm_buffer == nullptr || seg.shm_size == 0) {
+                    continue;
+                }
+                if (seg.is_ascend) {
+#ifdef USE_ASCEND_DIRECT
+                    if (!seg.is_ipc || !globalConfig().ascend_use_fabric_mem) {
+                        (void)ContextManager::getInstance()
+                            .setCurrentContextByPhysicalId(seg.device_id);
+                        auto res = client_->unregisterLocalMemory(
+                            seg.shm_buffer, seg.shm_size, true);
+                        if (!res && res.error() != ErrorCode::NOT_REGISTERED) {
+                            LOG(ERROR)
+                                << "Failed to unregister local memory for "
+                                   "Ascend shm "
+                                << seg.shm_name
+                                << " on tear down: " << toString(res.error())
+                                << "; quarantining mapping";
+                            seg.te_unregister_pending = true;
+                            quarantine_shms_.push_back(std::move(seg));
+                            seg.shm_buffer = nullptr;
+                            if (cleanup_error == ErrorCode::OK) {
+                                cleanup_error = ErrorCode::INTERNAL_ERROR;
+                            }
+                        }
+                    }
+#endif
+                    continue;
+                }
+                auto res = client_->unregisterLocalMemory(seg.shm_buffer,
+                                                          seg.shm_size, true);
+                if (!res && res.error() != ErrorCode::NOT_REGISTERED) {
+                    LOG(ERROR)
+                        << "Failed to unregister local memory for POSIX shm "
+                        << seg.shm_name
+                        << " on tear down: " << toString(res.error())
+                        << "; quarantining mapping (never munmap)";
+                    seg.te_unregister_pending = true;
+                    quarantine_shms_.push_back(std::move(seg));
+                    seg.shm_buffer = nullptr;
+                    if (cleanup_error == ErrorCode::OK) {
+                        cleanup_error = ErrorCode::INTERNAL_ERROR;
+                    }
+                }
+            }
+        }
+        client_->ShutdownForTeardown();
+        // Keep EGM Release separate from unmount and worker shutdown. Neither
+        // is a GPU completion barrier for transfers that timed out.
         client_.reset();
     }
     // Free staging arenas only after the last storage-owned Client/TE owner.
@@ -2558,6 +2647,53 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     return {};
 }
 
+ErrorCode RealClient::CleanupTeRegisteredBuffers() {
+    std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+    if (!client_) {
+        for (const auto &[addr, record] : registered_buffer_sizes_) {
+            (void)addr;
+            const bool te_done =
+                record.cleanup &&
+                record.cleanup->stage != BufferCleanup::Stage::kTransferEngine;
+            if (!te_done) return ErrorCode::INTERNAL_ERROR;
+        }
+        return ErrorCode::OK;
+    }
+    ErrorCode rc = ErrorCode::OK;
+    auto &hook = TeUnregisterHookForTestingSlot();
+    for (auto it = registered_buffer_sizes_.begin();
+         it != registered_buffer_sizes_.end();) {
+        auto &record = it->second;
+        const bool te_done =
+            record.cleanup &&
+            record.cleanup->stage != BufferCleanup::Stage::kTransferEngine;
+        bool te_released = te_done;
+        if (!te_done) {
+            auto result = hook ? hook(it->first)
+                               : client_->unregisterLocalMemory(
+                                     it->first, record.registered_size, true);
+            if (!result && result.error() != ErrorCode::NOT_REGISTERED) {
+                LOG(ERROR) << "Failed to unregister registered buffer "
+                           << it->first
+                           << " on tear down: " << toString(result.error());
+                rc = ErrorCode::INTERNAL_ERROR;
+            } else {
+                te_released = true;
+                if (!record.cleanup) {
+                    record.cleanup = std::make_shared<BufferCleanup>();
+                }
+                record.cleanup->stage = BufferCleanup::Stage::kNof;
+            }
+        }
+        if (te_released && !nof_runtime_.initiator) {
+            it = registered_buffer_sizes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return rc;
+}
+
 ErrorCode RealClient::CleanupNofRegisteredBuffers() {
     if (!nof_runtime_.initiator) {
         nof_buffer_cleanup_failed_.store(false, std::memory_order_release);
@@ -2567,6 +2703,13 @@ ErrorCode RealClient::CleanupNofRegisteredBuffers() {
     std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
     for (auto it = registered_buffer_sizes_.begin();
          it != registered_buffer_sizes_.end();) {
+        const bool te_done =
+            it->second.cleanup &&
+            it->second.cleanup->stage != BufferCleanup::Stage::kTransferEngine;
+        if (!te_done) {
+            ++it;
+            continue;
+        }
         const ErrorCode rc =
             nof_runtime_.initiator->UnregisterMemory(it->first);
         if (rc != ErrorCode::OK) {
@@ -2601,7 +2744,8 @@ ErrorCode RealClient::RetryQuarantinedShmsLocked() {
                 ++it;
                 continue;
             }
-            if (!client_->unregisterLocalMemory(it->shm_buffer, true)) {
+            if (!client_->unregisterLocalMemory(it->shm_buffer, it->shm_size,
+                                                true)) {
                 ++it;
                 continue;
             }
@@ -3998,7 +4142,7 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
         // for an address a later mmap can reuse (ERR_ADDRESS_OVERLAPPED, or DMA
         // to unmapped memory).
         const bool te_ok = static_cast<bool>(
-            client_->unregisterLocalMemory(shm.shm_buffer, true));
+            client_->unregisterLocalMemory(shm.shm_buffer, shm.shm_size, true));
 #ifdef USE_NOF
         // Unregister the NoF registration BEFORE munmap, mirroring
         // ShmHelper::free()/cleanup(). munmap is only safe once the DMA
@@ -4232,7 +4376,8 @@ void RealClient::teardown_ascend_shm_buffer(MappedShm &shm) {
     (void)ContextManager::getInstance().setCurrentContextByPhysicalId(
         shm.device_id);
     if (shm.shm_size > 0 && client_) {
-        auto res = client_->unregisterLocalMemory(shm.shm_buffer, true);
+        auto res =
+            client_->unregisterLocalMemory(shm.shm_buffer, shm.shm_size, true);
         if (!res) {
             LOG(WARNING)
                 << "Failed to unregister local memory for shared memory: "
@@ -4313,8 +4458,8 @@ tl::expected<void, ErrorCode> RealClient::ascend_unmap_shm_locked(
                 // Host POSIX shm mapped via map_shm_internal (memfd); not
                 // Ascend VMM/IPC.
                 if (shm.shm_size > 0 && client_) {
-                    const auto res =
-                        client_->unregisterLocalMemory(shm.shm_buffer, true);
+                    const auto res = client_->unregisterLocalMemory(
+                        shm.shm_buffer, shm.shm_size, true);
                     if (!res) {
                         te_ok = false;
                         LOG(ERROR) << "Failed to unregister local memory for "
@@ -4461,8 +4606,8 @@ tl::expected<void, ErrorCode> RealClient::unregister_shm_buffer_internal(
             // record when unregisterLocalMemory() fails (see
             // unmap_shm_internal), so munmapping here would leave TE registered
             // for an address a later mmap can reuse.
-            const bool te_ok = static_cast<bool>(
-                client_->unregisterLocalMemory(shm_it->shm_buffer, true));
+            const bool te_ok = static_cast<bool>(client_->unregisterLocalMemory(
+                shm_it->shm_buffer, shm_it->shm_size, true));
             if (!te_ok) {
                 LOG(ERROR) << "Failed to unregister memory: "
                            << shm_it->shm_name
@@ -5464,7 +5609,9 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         registering_buffers_.erase(buffer);
         // The record keeps the logical size: writable-region resolution must
         // not expose the physical segment beyond what the caller registered.
-        if (result) registered_buffer_sizes_[buffer] = {size};
+        if (result) {
+            registered_buffer_sizes_[buffer] = {size, registration_size};
+        }
     }
     return result;
 }
@@ -5481,12 +5628,14 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     std::shared_ptr<BufferCleanup> cleanup;
+    size_t registered_size = 0;
     {
         std::unique_lock lock(registered_buffer_mutex_);
         auto it = registered_buffer_sizes_.find(buffer);
         if (it == registered_buffer_sizes_.end()) {
             return tl::unexpected(ErrorCode::NOT_REGISTERED);
         }
+        registered_size = it->second.registered_size;
         auto &pending = it->second.cleanup;
         if (!pending) pending = std::make_shared<BufferCleanup>();
         cleanup = pending;
@@ -5498,8 +5647,9 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     }
     if (cleanup->stage == BufferCleanup::Stage::kTransferEngine) {
         auto &hook = TeUnregisterHookForTestingSlot();
-        auto result =
-            hook ? hook(buffer) : client_->unregisterLocalMemory(buffer, true);
+        auto result = hook ? hook(buffer)
+                           : client_->unregisterLocalMemory(
+                                 buffer, registered_size, true);
         if (!result && result.error() != ErrorCode::NOT_REGISTERED) {
             LOG(ERROR) << "Unregister buffer failed with error: "
                        << toString(result.error());
@@ -10701,7 +10851,8 @@ tl::expected<void, ErrorCode> WriteColdLocalSlices(
                 }
                 slot.buffer =
                     std::shared_ptr<void>(buffer, [](void *ptr) { free(ptr); });
-                slot.release_registration = client->WeightMemoryRelease(buffer);
+                slot.release_registration =
+                    client->WeightMemoryRelease(buffer, kColdWriteChunkBytes);
                 slot.client_id = client->getClientId();
             }
             slot.busy = true;
@@ -11013,8 +11164,8 @@ RealClient::cold_write_chunk(const ColdWriteChunk &chunk) {
                     }
                     slot.buffer = std::shared_ptr<void>(
                         buffer, [](void *ptr) { free(ptr); });
-                    slot.release_registration =
-                        client->WeightMemoryRelease(buffer);
+                    slot.release_registration = client->WeightMemoryRelease(
+                        buffer, kColdWriteChunkBytes);
                     slot.client_id = client->getClientId();
                 }
                 slot.busy = true;
@@ -11311,7 +11462,8 @@ tl::expected<void, ErrorCode> RealClient::TransferColdRanges(
         }
         slot.buffer =
             std::shared_ptr<void>(buffer, [](void *ptr) { free(ptr); });
-        slot.release_registration = client_->WeightMemoryRelease(buffer);
+        slot.release_registration =
+            client_->WeightMemoryRelease(buffer, kColdWriteChunkBytes);
         slot.client_id = client_->getClientId();
     }
     for (size_t i = 0; i < slices.size(); ++i) {

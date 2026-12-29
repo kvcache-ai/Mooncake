@@ -612,9 +612,14 @@ void Client::StopStoreWorkers() {
         storage_heartbeat_state_.reset();
     }
     // The heartbeat thread has drained any in-flight gather refresh.
-    if (!gather_endpoint_.empty()) {
+    std::string gather_endpoint;
+    {
+        std::lock_guard<std::mutex> endpoint_lock(gather_endpoint_mutex_);
+        gather_endpoint.swap(gather_endpoint_);
+    }
+    if (!gather_endpoint.empty()) {
         (void)master_client_.PublishGatherEndpoint(GetSegmentEndpoint(),
-                                                   gather_endpoint_, true);
+                                                   gather_endpoint, true);
     }
 
     leader_monitor_running_ = false;
@@ -635,7 +640,9 @@ void Client::StopStoreWorkers() {
     hot_cache_handler_.reset();
 }
 
-Client::~Client() {
+Client::~Client() { ShutdownForTeardown(); }
+
+void Client::ShutdownForTeardown() {
     StopStoreWorkers();
 
     // Unmount callbacks must finish before the service and sources are drained.
@@ -667,10 +674,17 @@ Client::~Client() {
 
     // Unmount mounted segments: notify master + local cleanup
     for (auto& segment : mounted_segments_copy) {
-        auto result =
-            UnmountSegment(reinterpret_cast<void*>(segment.base), segment.size);
+        tl::expected<void, ErrorCode> result;
+        {
+            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            auto it = mounted_segments_.find(segment.id);
+            if (it == mounted_segments_.end()) {
+                continue;
+            }
+            result = UnmountSegmentImpl(it, /*force_local_unregister=*/true);
+        }
         if (!result) {
-            LOG(ERROR) << "Failed to unmount segment in destructor: "
+            LOG(ERROR) << "Failed to unmount segment during teardown: "
                        << toString(result.error());
         }
     }
@@ -684,11 +698,14 @@ Client::~Client() {
             if (!result) failed_mnnvl_cleanup.insert(segment.id);
             continue;
         }
-        int rc = transfer_engine_->unregisterLocalMemory(
-            reinterpret_cast<void*>(segment.base));
-        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
-            LOG(ERROR) << "Failed to unregister transfer buffer in destructor: "
-                       << rc;
+        if (transfer_engine_) {
+            int rc = transfer_engine_->unregisterLocalMemory(
+                reinterpret_cast<void*>(segment.base), segment.size, true);
+            if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
+                LOG(ERROR)
+                    << "Failed to unregister transfer buffer during teardown: "
+                    << rc;
+            }
         }
     }
 
@@ -1480,6 +1497,13 @@ Client::CreateWithError(const std::string& local_hostname,
                 CreateFailure{ErrorCode::INVALID_PARAMS});
         }
     }
+    if (normalized_protocol != "rpc_only" && transfer_engine != nullptr &&
+        !transfer_engine->available()) {
+        LOG(ERROR) << "Provided transfer engine is not initialized or "
+                      "available";
+        return tl::make_unexpected(CreateFailure{ErrorCode::INVALID_PARAMS});
+    }
+
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
@@ -2457,9 +2481,7 @@ bool Client::RedirectToHotCache(const std::string& key,
         return false;
     }
 
-    mem_desc.buffer_descriptor.transport_endpoint_ =
-        (metadata_connstring_ == P2PHANDSHAKE) ? GetTransportEndpoint()
-                                               : local_hostname_;
+    mem_desc.buffer_descriptor.transport_endpoint_ = GetSegmentEndpoint();
     mem_desc.buffer_descriptor.buffer_address_ =
         reinterpret_cast<uintptr_t>(blk->addr);
     return true;
@@ -4662,7 +4684,8 @@ tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
                      ? mnnvl_ops_for_test_->unregister_memory(
                            reinterpret_cast<void*>(segment.base))
                      : transfer_engine_->unregisterLocalMemory(
-                           reinterpret_cast<void*>(segment.base));
+                           reinterpret_cast<void*>(segment.base), segment.size,
+                           true);
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED)
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         state.registration_pending = false;
@@ -4683,7 +4706,8 @@ tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
 }
 
 tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
-    std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it) {
+    std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it,
+    bool force_local_unregister) {
     if (protocol_ == "mnnvl") {
         auto result = CleanupMnnvlMount(it->second);
         if (!result) return result;
@@ -4695,18 +4719,23 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
         ErrorCode err = unmount_result.error();
         LOG(ERROR) << "Failed to unmount segment from master: "
                    << toString(err);
-        return tl::unexpected(err);
+        if (!force_local_unregister) {
+            return tl::unexpected(err);
+        }
     }
 
     if (gather_service_)
         gather_service_->removeSource(reinterpret_cast<void*>(it->second.base));
     int rc = transfer_engine_->unregisterLocalMemory(
-        reinterpret_cast<void*>(it->second.base));
+        reinterpret_cast<void*>(it->second.base), it->second.size, true);
     if (rc != 0) {
         LOG(ERROR) << "Failed to unregister transfer buffer with transfer "
                       "engine ret is "
                    << rc;
         if (rc != ERR_ADDRESS_NOT_REGISTERED) {
+            if (force_local_unregister) {
+                mounted_segments_.erase(it);
+            }
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         // Otherwise, the segment is already unregistered from transfer
@@ -4714,7 +4743,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
     }
 
     mounted_segments_.erase(it);
-    return {};
+    return unmount_result;
 }
 
 tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
@@ -4763,6 +4792,10 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     const void* buffer, size_t size, const std::string& protocol,
     const std::string& location,
     std::shared_ptr<MnnvlMountState> cleanup_state) {
+    if (!transfer_engine_) {
+        LOG(ERROR) << "Cannot mount segment without a transfer engine";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const auto normalized_protocol = NormalizeEgmStoreProtocol(protocol);
     const bool strict = protocol_ == "mnnvl";
     if (strict && (!physical_placement_ || !physical_placement_->Valid()))
@@ -4922,11 +4955,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                            std::to_string(placement.physical_gpu) + "/numa" +
                            std::to_string(placement.numa_node);
         }
-        if (metadata_connstring_ == P2PHANDSHAKE) {
-            segment.te_endpoint = transfer_engine_->getLocalIpAndPort();
-        } else {
-            segment.te_endpoint = local_hostname_;
-        }
+        segment.te_endpoint = GetSegmentEndpoint();
 
         // Only CPU memory on classic RDMA owners enables gather.
         // Service setup failure leaves the existing direct path available.
@@ -4982,6 +5011,15 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                                << ", size=" << size
                                << ", error=" << toString(rollback.error())
                                << "; segment state retained";
+                }
+            } else {
+                int unreg_rc = transfer_engine_->unregisterLocalMemory(
+                    const_cast<void*>(buffer), size, true);
+                if (unreg_rc != 0 && unreg_rc != ERR_ADDRESS_NOT_REGISTERED) {
+                    LOG(ERROR)
+                        << "Failed to rollback transfer engine registration "
+                           "after mount failure base="
+                        << buffer << " size=" << size << ", error=" << unreg_rc;
                 }
             }
             return tl::unexpected(err);
@@ -5151,7 +5189,8 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
                     }
                 } else {
                     rc = transfer_engine_->unregisterLocalMemory(
-                        reinterpret_cast<void*>(it->second.base));
+                        reinterpret_cast<void*>(it->second.base),
+                        it->second.size, true);
                 }
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(ERROR)
@@ -5203,10 +5242,17 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
 
 std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
     void* address) const {
+    return WeightMemoryRelease(address, 0);
+}
+
+std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
+    void* address, size_t length) const {
     // Quarantine retains transport registration, not Client worker threads.
-    return [engine = transfer_engine_,
-            address]() -> tl::expected<void, ErrorCode> {
-        const int result = engine->unregisterLocalMemory(address, true);
+    return [engine = transfer_engine_, address,
+            length]() -> tl::expected<void, ErrorCode> {
+        const int result =
+            length > 0 ? engine->unregisterLocalMemory(address, length, true)
+                       : engine->unregisterLocalMemory(address, true);
         if (result != 0 && result != ERR_ADDRESS_NOT_REGISTERED) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
@@ -5217,6 +5263,9 @@ std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
 tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
+    if (!transfer_engine_) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto check_result = CheckRegisterMemoryParams(addr, length, protocol_);
     if (!check_result) {
         return tl::unexpected(check_result.error());
@@ -5230,12 +5279,30 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
 
 tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     void* addr, bool update_metadata) {
+    if (!transfer_engine_) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const int rc =
         transfer_engine_->unregisterLocalMemory(addr, update_metadata);
     if (rc != 0) {
         // Distinguish "not registered" from real failures so callers can
         // tell an already-cleaned buffer apart from a live registration
         // whose deregistration failed.
+        return tl::unexpected(rc == ERR_ADDRESS_NOT_REGISTERED
+                                  ? ErrorCode::NOT_REGISTERED
+                                  : ErrorCode::INVALID_PARAMS);
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
+    void* addr, size_t length, bool update_metadata) {
+    if (!transfer_engine_) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const int rc =
+        transfer_engine_->unregisterLocalMemory(addr, length, update_metadata);
+    if (rc != 0) {
         return tl::unexpected(rc == ERR_ADDRESS_NOT_REGISTERED
                                   ? ErrorCode::NOT_REGISTERED
                                   : ErrorCode::INVALID_PARAMS);
@@ -7453,8 +7520,12 @@ void Client::UnregisterLocalHotCacheMemory() {
         return;
     }
 
+    size_t hot_cache_reg_size = hot_cache_->GetTotalSize();
+    if (auto shm_seg = hot_cache_->GetShmSegment()) {
+        hot_cache_reg_size = shm_seg->size;
+    }
     int rc = transfer_engine_->unregisterLocalMemory(
-        hot_cache_->GetBaseAddress(), true);
+        hot_cache_->GetBaseAddress(), hot_cache_reg_size, true);
     if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
         LOG(ERROR)
             << "Failed to unregister local hot cache memory from transfer "
@@ -7517,11 +7588,7 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
         replica.get_memory_descriptor().buffer_descriptor.transport_endpoint_;
     // Fast paths first: lock-free comparisons against this client's own
     // endpoint/hostname.
-    if (metadata_connstring_ == P2PHANDSHAKE) {
-        if (replica_transfer_endpoint == GetTransportEndpoint()) {
-            return true;
-        }
-    } else if (local_hostname_ == replica_transfer_endpoint) {
+    if (replica_transfer_endpoint == GetSegmentEndpoint()) {
         return true;
     }
     // Fallback: the replica's endpoint may address one of this client's

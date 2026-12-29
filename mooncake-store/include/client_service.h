@@ -328,8 +328,8 @@ class Client {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     bool SupportsGatherRead() const {
-        return !transfer_engine_->isUsingTent() && protocol_ == "rdma" &&
-               transfer_engine_->getTransport("rdma");
+        return transfer_engine_ && !transfer_engine_->isUsingTent() &&
+               protocol_ == "rdma" && transfer_engine_->getTransport("rdma");
     }
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
@@ -650,6 +650,10 @@ class Client {
      */
     tl::expected<void, ErrorCode> unregisterLocalMemory(
         void* addr, bool update_metadata = true);
+
+    tl::expected<void, ErrorCode> unregisterLocalMemory(void* addr,
+                                                        size_t length,
+                                                        bool update_metadata);
 
     /**
      * @brief Checks if an object exists
@@ -983,6 +987,14 @@ class Client {
     std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
         void* address) const;
 
+    std::function<tl::expected<void, ErrorCode>()> WeightMemoryRelease(
+        void* address, size_t length) const;
+
+    // Idempotently stop background workers/timers, unmount mounted segments,
+    // and unregister client-owned transfer engine registrations before the
+    // owner releases segment backing memory.
+    void ShutdownForTeardown();
+
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
     [[nodiscard]] bool SupportsStrictDirectRead() const {
@@ -1010,13 +1022,15 @@ class Client {
 
     /**
      * @brief Get the endpoint address for segment operations.
-     * @return For P2PHANDSHAKE mode, returns the actual RPC endpoint (IP:Port).
-     *         For other modes, returns the logical local hostname used for
-     * segment registration.
+     * @return The advertised TENT segment name or classic P2PHANDSHAKE
+     * endpoint, otherwise the logical local hostname.
      */
     [[nodiscard]] std::string GetSegmentEndpoint() {
-        return (metadata_connstring_ == P2PHANDSHAKE) ? GetTransportEndpoint()
-                                                      : local_hostname_;
+        if (transfer_engine_ && (metadata_connstring_ == P2PHANDSHAKE ||
+                                 transfer_engine_->isUsingTent())) {
+            return GetTransportEndpoint();
+        }
+        return local_hostname_;
     }
 
     // Return sorted NUMA node IDs that have at least one RDMA NIC.
@@ -1429,7 +1443,8 @@ class Client {
      *        Caller must hold mounted_segments_mutex_.
      */
     tl::expected<void, ErrorCode> UnmountSegmentImpl(
-        std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it);
+        std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it,
+        bool force_local_unregister = false);
 
     void StartGracefulUnmountTimer(const UUID& segment_id,
                                    uint64_t grace_period_ms);

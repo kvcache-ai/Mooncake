@@ -758,8 +758,12 @@ class RealClient : public PyClient {
         int64_t ssd_prefetch_dedup_ttl_sec =
             DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
 
-    // Overload that accepts a configuration dictionary
+    // Overloads that accept a configuration dictionary
     tl::expected<void, ErrorCode> setup_internal(const ConfigDict &config);
+
+    tl::expected<void, ErrorCode> setup_internal(
+        const ConfigDict &config,
+        const std::shared_ptr<TransferEngine> &transfer_engine);
 
     tl::expected<void, ErrorCode> initAll_internal(
         const std::string &protocol, const std::string &device_name,
@@ -927,6 +931,10 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys, bool force = false);
 
     tl::expected<void, ErrorCode> tearDownAll_internal();
+
+    // Release only Store's registration length on a shared engine. A failed
+    // unregister keeps the record pending and blocks reinitialization.
+    ErrorCode CleanupTeRegisteredBuffers();
 
     // Idempotently releases this client's NoF registrations for all recorded
     // user buffers; failures keep their records and latch
@@ -1380,6 +1388,7 @@ class RealClient : public PyClient {
     };
     struct BufferRegistrationRecord {
         size_t size;
+        size_t registered_size = 0;
         // A cleanup attempt hides this range from readers. Queued unregisters
         // keep the same cleanup state across retries and address reuse.
         std::shared_ptr<BufferCleanup> cleanup = nullptr;

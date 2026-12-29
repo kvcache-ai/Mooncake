@@ -110,6 +110,14 @@ TransferEngine::TransferEngine(bool auto_discover,
     : impl_(std::make_shared<TransferEngineImpl>(auto_discover, filter)),
       batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
 
+TransferEngine::TransferEngine(
+    TentTag, std::shared_ptr<mooncake::tent::TransferEngine>) {}
+
+std::shared_ptr<TransferEngine> TransferEngine::FromTent(
+    std::shared_ptr<mooncake::tent::TransferEngine>) {
+    return nullptr;
+}
+
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
       batch_submit_executor_(std::move(other.batch_submit_executor_)),
@@ -148,9 +156,14 @@ int TransferEngine::init(const std::string& metadata_conn_string,
                          const std::string& local_server_name,
                          const std::string& ip_or_host_name,
                          uint64_t rpc_port) {
+    impl_->markInitialized(false);
+    metadata_conn_string_.clear();
     const int result = impl_->init(metadata_conn_string, local_server_name,
                                    ip_or_host_name, rpc_port);
-    if (result == 0) metadata_conn_string_ = metadata_conn_string;
+    if (result == 0) {
+        metadata_conn_string_ = metadata_conn_string;
+        impl_->markInitialized(true);
+    }
     return result;
 }
 
@@ -163,6 +176,10 @@ int TransferEngine::init(const std::string& metadata_conn_string,
     impl_->applyProtocolHint(protocol);
     return init(metadata_conn_string, local_server_name, ip_or_host_name,
                 rpc_port);
+}
+
+bool TransferEngine::available() const {
+    return impl_ != nullptr && impl_->isInitialized();
 }
 
 int TransferEngine::freeEngine() {
@@ -233,6 +250,11 @@ int TransferEngine::registerLocalMemory(
 }
 
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
+    return impl_->unregisterLocalMemory(addr, update_metadata);
+}
+
+int TransferEngine::unregisterLocalMemory(void* addr, size_t /*length*/,
+                                          bool update_metadata) {
     return impl_->unregisterLocalMemory(addr, update_metadata);
 }
 
@@ -773,10 +795,15 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         return ERR_NOT_IMPLEMENTED;
     }
     if (!use_tent_) {
+        impl_->markInitialized(false);
+        metadata_conn_string_.clear();
         impl_->applyProtocolHint(protocol);
         const int result = impl_->init(metadata_conn_string, local_server_name,
                                        ip_or_host_name, rpc_port);
-        if (result == 0) metadata_conn_string_ = metadata_conn_string;
+        if (result == 0) {
+            metadata_conn_string_ = metadata_conn_string;
+            impl_->markInitialized(true);
+        }
         return result;
     } else {
         auto config = buildTentConfig(metadata_conn_string, local_server_name);
@@ -842,6 +869,24 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         metadata_conn_string_ = metadata_conn_string;
         return 0;
     }
+}
+
+TransferEngine::TransferEngine(
+    TentTag, std::shared_ptr<mooncake::tent::TransferEngine> engine)
+    : impl_tent_(std::move(engine)), use_tent_(true) {}
+
+std::shared_ptr<TransferEngine> TransferEngine::FromTent(
+    std::shared_ptr<mooncake::tent::TransferEngine> engine) {
+    if (!engine) return nullptr;
+    return std::shared_ptr<TransferEngine>(
+        new TransferEngine(TentTag{}, std::move(engine)));
+}
+
+bool TransferEngine::available() const {
+    if (use_tent_) {
+        return impl_tent_ != nullptr && impl_tent_->available();
+    }
+    return impl_ != nullptr && impl_->isInitialized();
 }
 
 int TransferEngine::freeEngine() {
@@ -1001,6 +1046,15 @@ int TransferEngine::registerLocalMemory(
 int TransferEngine::unregisterLocalMemory(void* addr, bool update_metadata) {
     if (use_tent_) {
         auto status = impl_tent_->unregisterLocalMemory(addr);
+        return tentToClassicError(status.code());
+    } else
+        return impl_->unregisterLocalMemory(addr, update_metadata);
+}
+
+int TransferEngine::unregisterLocalMemory(void* addr, size_t length,
+                                          bool update_metadata) {
+    if (use_tent_) {
+        auto status = impl_tent_->unregisterLocalMemory(addr, length);
         return tentToClassicError(status.code());
     } else
         return impl_->unregisterLocalMemory(addr, update_metadata);

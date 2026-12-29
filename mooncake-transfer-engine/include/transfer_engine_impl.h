@@ -430,6 +430,13 @@ class TransferEngineImpl {
 
     std::shared_ptr<TransferMetadata> getMetadata() { return metadata_; }
 
+    bool isInitialized() const {
+        return initialized_ && metadata_ != nullptr &&
+               multi_transports_ != nullptr;
+    }
+
+    void markInitialized(bool initialized) { initialized_ = initialized; }
+
     bool checkOverlap(void* addr, uint64_t length);
 
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -592,6 +599,7 @@ class TransferEngineImpl {
     std::optional<bool> rdma_notify_enabled_;
     std::vector<std::string> filter_;
     bool use_barex_ = false;
+    bool initialized_{false};
 
 #if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
     !defined(USE_CXI)
