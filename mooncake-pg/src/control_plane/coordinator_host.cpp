@@ -260,12 +260,10 @@ void CoordinatorHost::postSyncAfterFailure(
 }
 
 void CoordinatorHost::postViewUpdateAck(GroupId group_id, GlobalRank rank,
-                                        uint64_t epoch, bool applied,
-                                        std::string error_msg) {
-    executor_.post([this, group_id, rank, epoch, applied,
-                    error_msg = std::move(error_msg)]() mutable {
-        auto result = state_machine_.handleViewUpdateAck(
-            group_id, rank, epoch, applied, std::move(error_msg));
+                                        uint64_t epoch, bool applied) {
+    executor_.post([this, group_id, rank, epoch, applied]() {
+        auto result =
+            state_machine_.handleViewUpdateAck(group_id, rank, epoch, applied);
         runEffects(result.effects);
     });
 }
@@ -348,8 +346,7 @@ void CoordinatorHost::pushViewUpdate(const PushViewUpdate& effect) {
             [this, group_id, rank = i](PGResult<ViewUpdateAck> result) {
                 if (!result.has_value()) return;
                 auto ack = std::move(result).value();
-                postViewUpdateAck(group_id, rank, ack.epoch, ack.applied,
-                                  std::move(ack.error_msg));
+                postViewUpdateAck(group_id, rank, ack.epoch, ack.applied);
             });
     }
 }

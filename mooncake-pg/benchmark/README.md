@@ -52,7 +52,7 @@ policy. Recursive doubling uses one CTA below 16 KiB per rank. For larger
 messages, it partitions each rank's contribution across channels based on
 message size and the shared workspace available to the active group. All
 participating ranks must advertise the same recursive-doubling endpoint
-version. The multi-channel layout uses endpoint version 2. Choose a bound from
+version. The multi-channel layout uses endpoint version 1. Choose a bound from
 measurements on your workload.
 
 `MOONCAKE_PG_COLLECTIVE_ALGORITHM` applies only to groups that select the new

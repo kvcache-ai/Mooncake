@@ -21,8 +21,7 @@ class SimpleProtocol;
 class RecursiveDoublingAlgorithm final : public AlgorithmProvider {
    public:
     static constexpr std::string_view kAlgorithmKey = "recursive_doubling";
-    // Channel partitioning changes the peer signal and staging layout.
-    static constexpr uint32_t kEndpointVersion = 2;
+    static constexpr uint32_t kEndpointVersion = 1;
 
     static PGResult<std::unique_ptr<RecursiveDoublingAlgorithm>> create(
         int device_index, CollectiveRuntimeBindings collective,
