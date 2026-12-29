@@ -785,7 +785,7 @@ class MooncakeDistributedStore:
             result = self._invoke(
                 "get_tensor_into", key, buf_ptr, buf_size, tenant=tenant
             )
-            return _tensor_from_read_result(result)
+            return _tensor_from_read_result(result, owner=tensor)
 
         # Fallback: read raw bytes and reconstruct
         raw = self._invoke("get", key, tenant=tenant)
@@ -1107,7 +1107,7 @@ _DTYPE_MAP = {
 }
 
 
-def _tensor_from_read_result(result):
+def _tensor_from_read_result(result, *, owner):
     """Convert a TensorReadResult into a torch.Tensor view."""
     import torch
     import ctypes as _ctypes
@@ -1119,12 +1119,11 @@ def _tensor_from_read_result(result):
     numel = 1
     for d in result.shape:
         numel *= d
-    # Create tensor from data pointer
-    tensor = torch.frombuffer(
-        (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr),
-        dtype=torch_dtype,
-    ).reshape(result.shape)
-    return tensor
+    # from_address borrows memory. Keep the owner on the buffer that PyTorch
+    # retains for the lifetime of the shared storage, including derived views.
+    buffer = (_ctypes.c_char * result.data_bytes).from_address(result.data_ptr)
+    buffer._owner = owner
+    return torch.frombuffer(buffer, dtype=torch_dtype).reshape(result.shape)
 
 
 def _tensor_from_raw_bytes(raw: bytes):

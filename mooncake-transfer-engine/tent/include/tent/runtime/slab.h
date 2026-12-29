@@ -15,6 +15,7 @@
 #ifndef SLAB_H_
 #define SLAB_H_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -48,10 +49,6 @@ class SlabBase {
 
     SlabBase(const SlabBase &) = delete;
     SlabBase &operator=(const SlabBase &) = delete;
-
-    void *allocate();
-
-    void deallocate(void *object);
 
     // constexpr so ODR-use (for example gtest binding a const reference) does
     // not need an out-of-line definition.
@@ -103,6 +100,11 @@ class SlabBase {
             return true;
         }
 
+        // What dequeue() returns after `n` more calls, null if unknown.
+        void *peek(size_t n) const {
+            return n < count ? buffer[(head + n) & kMask] : nullptr;
+        }
+
         bool empty() const { return count == 0; }
         bool full() const { return count == kMaxFreeListSizeInThread; }
         size_t size() const { return count; }
@@ -117,9 +119,48 @@ class SlabBase {
         size_t head = 0, tail = 0, count = 0;
     };
 
-   private:
+    // This thread's cache of free blocks. Valid while the thread runs.
     ThreadLocal &getThreadLocal();
+
+    void *allocate() { return allocate(getThreadLocal()); }
+    void deallocate(void *object) {
+        if (!object) return;
+        if (auto *local = findThreadLocal()) deallocate(object, *local);
+    }
+    // getThreadLocal() for a caller that must not throw. Null when a new cache
+    // cannot be allocated: deallocation may run from destructors and never
+    // terminates on OOM, and an unreturned block stays tracked in alloc_list.
+    ThreadLocal *findThreadLocal() noexcept;
+
+    // For a caller with many blocks to go, which looks its cache up once.
+    void *allocate(ThreadLocal &local) {
+        void *object = nullptr;
+        if (!local.dequeue(object)) return refill(local);
+        // Another thread may have used the free blocks last (RDMA slices and
+        // tasks go through a worker). The caller is about to construct an
+        // object in each, so fetch one a few calls ahead for writing.
+        constexpr size_t kPrefetchAhead = 4;
+        constexpr size_t kPrefetchBytes = 256;
+        if (const char *ahead =
+                static_cast<const char *>(local.peek(kPrefetchAhead))) {
+            const size_t bytes = std::min(block_size_, kPrefetchBytes);
+            for (size_t line = 0; line < bytes; line += 64)
+                __builtin_prefetch(ahead + line, 1);
+        }
+        return object;
+    }
+    void deallocate(void *object, ThreadLocal &local) {
+        if (local.full())
+            spill(object, local);
+        else
+            local.enqueue(object);
+    }
+
+   private:
     ThreadLocal &getThreadLocalSlow();
+    // The parts of allocate() and deallocate() that take the shared lock.
+    void *refill(ThreadLocal &local);
+    void spill(void *object, ThreadLocal &local);
 
     const size_t block_size_;
     size_t slab_index_;
@@ -153,6 +194,32 @@ class Slab {
             base.deallocate(object);
         }
     }
+
+    // allocate() and deallocate() for a loop over many objects. Not to be
+    // kept: it is this thread's, and only while the thread runs.
+    class Local {
+       public:
+        explicit Local(SlabBase &base)
+            : base_(base), local_(base.findThreadLocal()) {}
+
+        template <typename... Args>
+        T *allocate(Args &&...args) {
+            void *memory = local_ ? base_.allocate(*local_) : nullptr;
+            if (!memory) return nullptr;
+            return new (memory) T(std::forward<Args>(args)...);
+        }
+
+        void deallocate(T *object) {
+            if (!object) return;
+            object->~T();
+            if (local_) base_.deallocate(object, *local_);
+        }
+
+       private:
+        SlabBase &base_;
+        SlabBase::ThreadLocal *local_;
+    };
+    Local local() { return Local(base); }
 
    private:
     SlabBase base;
