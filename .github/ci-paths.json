@@ -31,7 +31,7 @@
     "scripts/ci/run_store_api_smoke.sh",
     "scripts/ci/services.sh",
     "scripts/e2e/python/verify_rocm_wheel.py",
-    "scripts/e2e/python/verify_xpu_wheel.py",
+    "scripts/e2e/python/verify_xpu_ci.py",
     ".github/actions/**",
     ".github/workflows/ci.yml",
     ".github/workflows/_ci-heavy.yml",

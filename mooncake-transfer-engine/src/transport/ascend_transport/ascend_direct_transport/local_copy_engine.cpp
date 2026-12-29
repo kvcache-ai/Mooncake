@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -38,6 +39,42 @@ constexpr size_t kFlagBytes = sizeof(uint32_t);
 constexpr size_t kFlagStride = 64;
 constexpr size_t kCopyStreamCount = 6;
 constexpr uint32_t kDoneFlag = 1;
+constexpr int64_t kFastPollThrottleNs = 750;
+constexpr int64_t kSlowPollThrottleNs = 2500;
+constexpr int64_t kFastPollWindowNs = 100000;
+constexpr size_t kMaxScratchCapacity = 131072U;
+constexpr size_t kMaxFreeGroups = 64U;
+
+struct MergedOp {
+    void* local = nullptr;
+    void* remote = nullptr;
+    size_t length = 0;
+};
+
+struct LocalCopyScratch {
+    std::vector<MergedOp> ops;
+    std::vector<UbDmaCopyOp> ubdma_ops;
+    std::vector<UbDmaSlotTarget> ubdma_targets;
+};
+
+template <typename T>
+void BoundVectorCapacity(std::vector<T>& vec, size_t max_cap) {
+    vec.clear();
+    if (vec.capacity() > max_cap) {
+        std::vector<T>().swap(vec);
+    }
+}
+
+LocalCopyScratch& GetLocalCopyScratch() {
+    thread_local LocalCopyScratch scratch;
+    return scratch;
+}
+
+int64_t SteadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // Only ACL_MEM_LOCATION_TYPE_DEVICE is device memory.
 // ACL_MEM_LOCATION_TYPE_HOST is reserved in current CANN; imported memfd
@@ -55,18 +92,23 @@ LocalCopyEngine::ContextGuard::ContextGuard(aclrtContext target) {
     if (aclrtGetCurrentContext(&saved_) != ACL_ERROR_NONE) {
         saved_ = nullptr;
     }
-    if (target != nullptr && aclrtSetCurrentContext(target) != ACL_ERROR_NONE) {
+    if (target == nullptr || saved_ == target) {
+        // Already bound to target (or no target requested); avoid redundant
+        // aclrtSetCurrentContext calls on the fast inline-submit path.
+        ok_ = (target != nullptr || saved_ != nullptr);
+        return;
+    }
+    if (aclrtSetCurrentContext(target) != ACL_ERROR_NONE) {
         LOG(ERROR) << "Local copy cannot bind the device context, errmsg:"
                    << aclGetRecentErrMsg();
         return;
     }
-    // A thread with no context of its own still works under target; a thread
-    // that already had one keeps it for the restore below.
-    ok_ = target != nullptr || saved_ != nullptr;
+    changed_ = true;
+    ok_ = true;
 }
 
 LocalCopyEngine::ContextGuard::~ContextGuard() {
-    if (ok_ && saved_ != nullptr) {
+    if (ok_ && changed_ && saved_ != nullptr) {
         (void)aclrtSetCurrentContext(saved_);
     }
 }
@@ -119,32 +161,41 @@ void LocalCopyEngine::DestroyStreamsLocked() {
     streams_.clear();
 }
 
-void LocalCopyEngine::ReleaseGroupLocked(void* handle, bool success) {
-    auto it = groups_.find(handle);
-    if (it == groups_.end()) {
+std::unique_ptr<LocalCopyEngine::Group> LocalCopyEngine::AcquireGroupLocked() {
+    std::unique_ptr<Group> group;
+    if (!free_groups_.empty()) {
+        group = std::move(free_groups_.back());
+        free_groups_.pop_back();
+    } else {
+        group = std::make_unique<Group>();
+    }
+    group->host_flags = nullptr;
+    group->stream_count = 0;
+    group->use_ubdma = false;
+    group->ubdma_targets.clear();
+    group->slices.clear();
+    return group;
+}
+
+void LocalCopyEngine::RecycleGroupLocked(std::unique_ptr<Group> group) {
+    if (!group) {
         return;
     }
-    Group& group = *it->second;
-    for (auto* slice : group.slices) {
-        if (success) {
-            slice->markSuccess();
-        } else {
-            slice->markFailed();
-        }
+    group->host_flags = nullptr;
+    group->stream_count = 0;
+    group->use_ubdma = false;
+    BoundVectorCapacity(group->ubdma_targets, kMaxScratchCapacity);
+    BoundVectorCapacity(group->slices, kMaxScratchCapacity);
+    if (free_groups_.size() < kMaxFreeGroups) {
+        free_groups_.push_back(std::move(group));
     }
-    if (group.host_flags != nullptr) {
-        // The caller either saw every flag done or aborted the streams first,
-        // so ACL can no longer be writing this buffer. Free it under the device
-        // context, like every other ACL call.
-        (void)aclrtFreeHost(group.host_flags);
-        group.host_flags = nullptr;
-    }
-    groups_.erase(it);
 }
 
 void LocalCopyEngine::FailAllGroupsLocked() {
-    for (auto& [handle, group] : groups_) {
-        (void)handle;
+    for (auto& group : active_groups_) {
+        if (!group) {
+            continue;
+        }
         for (auto* slice : group->slices) {
             slice->markFailed();
         }
@@ -152,8 +203,10 @@ void LocalCopyEngine::FailAllGroupsLocked() {
             (void)aclrtFreeHost(group->host_flags);
             group->host_flags = nullptr;
         }
+        RecycleGroupLocked(std::move(group));
     }
-    groups_.clear();
+    active_groups_.clear();
+    has_pending_.store(false, std::memory_order_release);
 }
 
 void LocalCopyEngine::FailAndRecreateLocked() {
@@ -162,25 +215,31 @@ void LocalCopyEngine::FailAndRecreateLocked() {
     // queued copies of every pending group are canceled with them, so those
     // groups can never complete and are failed here instead of being reported
     // as successes that never happened.
+    const bool had_streams = !streams_.empty();
     DestroyStreamsLocked();
+    if (ubdma_engine_) {
+        ubdma_engine_->ResetOnError();
+    }
     FailAllGroupsLocked();
-    if (!CreateStreamsLocked()) {
+    last_poll_ns_.store(0, std::memory_order_relaxed);
+    if (had_streams && !CreateStreamsLocked()) {
         LOG(ERROR) << "Local copy cannot recreate its streams; later copies "
                       "will fail";
     }
 }
 
 int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
-                                size_t local_engine_count) {
+                                size_t local_engine_count, int32_t device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
-    context_ = context;
+    context_.store(context, std::memory_order_release);
     transfer_timeout_ = transfer_timeout;
+    device_id_ = device_id;
     // One engine keeps its streams ready for the first copy. A process with
     // several engines copies locally only on the devices it serves, so each of
     // those engines creates its six streams on the first copy instead of
     // leaving them unused from install on.
     const bool lazy_streams = local_engine_count > 1;
-    ContextGuard guard(context_);
+    ContextGuard guard(context);
     if (!guard.ok()) {
         return -1;
     }
@@ -213,13 +272,23 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
 
 void LocalCopyEngine::Finalize() {
     std::lock_guard<std::mutex> lock(mutex_);
-    ContextGuard guard(context_);
+    ContextGuard guard(context_.load(std::memory_order_acquire));
     task_runner_ = nullptr;
+    task_runner_concurrency_ = 0;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
     DestroyStreamsLocked();
+    if (ubdma_engine_) {
+        ubdma_engine_->Finalize();
+        ubdma_engine_.reset();
+    }
+    ubdma_probed_ = false;
+    device_id_ = -1;
     FailAllGroupsLocked();
+    free_groups_.clear();
+    last_poll_ns_.store(0, std::memory_order_relaxed);
+    last_submit_ns_.store(0, std::memory_order_relaxed);
     if (device_one_ != nullptr) {
         (void)aclrtFree(device_one_);
         device_one_ = nullptr;
@@ -227,54 +296,105 @@ void LocalCopyEngine::Finalize() {
     initialized_ = false;
 }
 
-void LocalCopyEngine::SetTaskRunner(TaskRunner runner) {
+void LocalCopyEngine::SetTaskRunner(TaskRunner runner,
+                                    size_t worker_concurrency) {
     std::lock_guard<std::mutex> lock(mutex_);
     task_runner_ = std::move(runner);
+    task_runner_concurrency_ = task_runner_ ? worker_concurrency : 0;
 }
 
 bool LocalCopyEngine::HasPending() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return !groups_.empty();
+    return has_pending_.load(std::memory_order_acquire);
 }
 
 void LocalCopyEngine::Poll() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || groups_.empty()) {
+    if (!has_pending_.load(std::memory_order_acquire)) {
         return;
     }
-    ContextGuard guard(context_);
+    const int64_t now_ns = SteadyNowNs();
+    const int64_t prev_ns = last_poll_ns_.load(std::memory_order_relaxed);
+    const int64_t submit_ns = last_submit_ns_.load(std::memory_order_relaxed);
+    const int64_t throttle_ns =
+        (submit_ns != 0 && now_ns - submit_ns < kFastPollWindowNs)
+            ? kFastPollThrottleNs
+            : kSlowPollThrottleNs;
+    if (prev_ns != 0 && now_ns - prev_ns < throttle_ns) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || active_groups_.empty()) {
+        return;
+    }
+    last_poll_ns_.store(now_ns, std::memory_order_relaxed);
+    std::unique_ptr<ContextGuard> guard;
+    auto ensure_context = [&]() {
+        if (!guard) {
+            guard = std::make_unique<ContextGuard>(
+                context_.load(std::memory_order_acquire));
+        }
+    };
     const auto now = std::chrono::steady_clock::now();
     bool expired = false;
-    for (auto it = groups_.begin(); it != groups_.end();) {
-        Group& group = *it->second;
+    bool ubdma_failed = false;
+    for (size_t i = 0; i < active_groups_.size();) {
+        Group& group = *active_groups_[i];
         bool done = true;
-        for (size_t i = 0; i < group.stream_count; ++i) {
-            if (*FlagAt(group.host_flags, i) != kDoneFlag) {
-                done = false;
+        if (group.use_ubdma) {
+            const auto pr = ubdma_engine_
+                                ? ubdma_engine_->Poll(group.ubdma_targets)
+                                : UbDmaPollResult::kFailed;
+            if (pr == UbDmaPollResult::kFailed) {
+                ubdma_failed = true;
                 break;
+            }
+            done = (pr == UbDmaPollResult::kCompleted);
+        } else {
+            for (size_t s = 0; s < group.stream_count; ++s) {
+                if (*FlagAt(group.host_flags, s) != kDoneFlag) {
+                    done = false;
+                    break;
+                }
             }
         }
         if (done) {
             // The flag writes have landed, so ACL is no longer touching this
-            // group's buffers.
-            void* handle = it->first;
-            ReleaseGroupLocked(handle, true);
-            it = groups_.begin();
+            // group's buffers. Only bind ACL context when releasing ACL flags.
+            if (group.host_flags != nullptr) {
+                ensure_context();
+                (void)aclrtFreeHost(group.host_flags);
+                group.host_flags = nullptr;
+            }
+            Transport::Slice::markSuccessBatch(group.slices);
+            auto completed = std::move(active_groups_[i]);
+            if (i + 1 < active_groups_.size()) {
+                active_groups_[i] = std::move(active_groups_.back());
+            }
+            active_groups_.pop_back();
+            RecycleGroupLocked(std::move(completed));
+            if (active_groups_.empty()) {
+                has_pending_.store(false, std::memory_order_release);
+            }
             continue;
         }
         if (now >= group.deadline) {
             expired = true;
             break;
         }
-        ++it;
+        ++i;
     }
-    if (expired) {
-        // A group missed its deadline. Recreating the streams drops whatever is
-        // still queued on them; every group that shared those streams loses its
-        // completion flags, so they all fail together instead of hanging until
-        // their own deadline.
-        LOG(ERROR) << "Local copy timed out after " << transfer_timeout_
-                   << " ms, aborting and recreating the copy streams";
+    if (ubdma_failed || expired) {
+        // A group failed or missed its deadline. Resetting UBDMA / recreating
+        // the streams drops whatever is still queued on them; every group that
+        // shared them loses its completion signals, so they all fail together
+        // instead of hanging until their own deadline.
+        ensure_context();
+        if (ubdma_failed) {
+            LOG(ERROR) << "Local copy UBDMA poll failed, resetting UBDMA "
+                          "engine and aborting copy streams";
+        } else {
+            LOG(ERROR) << "Local copy timed out after " << transfer_timeout_
+                       << " ms, aborting and recreating the copy streams";
+        }
         FailAndRecreateLocked();
     }
 }
@@ -357,7 +477,8 @@ bool LocalCopyEngine::IssueGroupLocked(
             // engine's context, not whatever the pool thread last had.
             bool ok = false;
             try {
-                ContextGuard worker_guard(context_);
+                ContextGuard worker_guard(
+                    context_.load(std::memory_order_acquire));
                 ok = worker_guard.ok() && issue_stream(i);
             } catch (...) {
                 // The submitter waits on this counter, so a thrown task must
@@ -394,8 +515,18 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         return;
     }
 
-    // Classify and coalesce outside the engine lock: this is pure CPU work on
-    // the caller's slice list, and holding the lock here would stall Poll().
+    // Bind the owning device context before querying ACL pointer attributes or
+    // running synchronous copies (inline dispatch callers may have no context
+    // or another device's context bound), while keeping classification and
+    // coalescing outside mutex_ so Poll() is not stalled.
+    const aclrtContext ctx = context_.load(std::memory_order_acquire);
+    ContextGuard guard(ctx);
+    if (!guard.ok()) {
+        for (auto* slice : slice_list) {
+            slice->markFailed();
+        }
+        return;
+    }
     aclrtPtrAttributes src_attrs;
     if (aclrtPointerGetAttributes(slice_list[0]->source_addr, &src_attrs) !=
         ACL_ERROR_NONE) {
@@ -415,52 +546,95 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         return;
     }
     const auto kind = GetMemcpyKind(opcode, src_attrs, dst_attrs);
-    struct MergedOp {
-        void* local;
-        void* remote;
-        size_t length;
-    };
-    std::vector<MergedOp> sorted_ops;
-    sorted_ops.reserve(slice_list.size());
-    for (size_t i = 0; i < slice_list.size(); ++i) {
-        sorted_ops.push_back({slice_list[i]->source_addr,
-                              DestAddr(slice_list, dest_addrs, i),
-                              slice_list[i]->length});
+    LocalCopyScratch& scratch = GetLocalCopyScratch();
+    std::vector<MergedOp>& ops = scratch.ops;
+    ops.clear();
+    if (ops.capacity() < slice_list.size()) {
+        ops.reserve(slice_list.size());
     }
-    // TENT sorts merged candidates by target offset before merging. Do the same
-    // so slices that arrive interleaved (for example K/V pairs) still coalesce.
-    std::sort(sorted_ops.begin(), sorted_ops.end(),
-              [](const MergedOp& a, const MergedOp& b) {
-                  if (a.remote != b.remote) {
-                      return reinterpret_cast<uintptr_t>(a.remote) <
-                             reinterpret_cast<uintptr_t>(b.remote);
-                  }
-                  return reinterpret_cast<uintptr_t>(a.local) <
-                         reinterpret_cast<uintptr_t>(b.local);
-              });
-    std::vector<MergedOp> merged_ops;
-    merged_ops.reserve(sorted_ops.size());
-    for (const auto& op : sorted_ops) {
-        if (!merged_ops.empty()) {
-            auto& last = merged_ops.back();
-            if (reinterpret_cast<uintptr_t>(last.local) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.local) &&
-                reinterpret_cast<uintptr_t>(last.remote) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.remote)) {
-                last.length += op.length;
-                continue;
+    struct ScratchGuard {
+        LocalCopyScratch& s;
+        ~ScratchGuard() {
+            BoundVectorCapacity(s.ops, kMaxScratchCapacity);
+            BoundVectorCapacity(s.ubdma_ops, kMaxScratchCapacity);
+            BoundVectorCapacity(s.ubdma_targets, kMaxScratchCapacity);
+        }
+    } scratch_guard{scratch};
+    bool already_sorted = true;
+    uintptr_t prev_remote = 0;
+    uintptr_t prev_local = 0;
+    const bool has_dest_addrs = !dest_addrs.empty();
+    for (size_t i = 0; i < slice_list.size(); ++i) {
+        const size_t len = slice_list[i]->length;
+        if (len == 0) {
+            continue;
+        }
+        void* local_ptr = slice_list[i]->source_addr;
+        void* remote_ptr = has_dest_addrs
+                               ? dest_addrs[i]
+                               : reinterpret_cast<void*>(
+                                     slice_list[i]->ascend_direct.dest_addr);
+        const auto remote_addr = reinterpret_cast<uintptr_t>(remote_ptr);
+        const auto local_addr = reinterpret_cast<uintptr_t>(local_ptr);
+        if (!ops.empty() && already_sorted &&
+            (remote_addr < prev_remote ||
+             (remote_addr == prev_remote && local_addr < prev_local))) {
+            already_sorted = false;
+        }
+        prev_remote = remote_addr;
+        prev_local = local_addr;
+        ops.push_back(MergedOp{local_ptr, remote_ptr, len});
+    }
+    if (!ops.empty()) {
+        if (!already_sorted) {
+            // TENT sorts merged candidates by target offset before merging. Do
+            // the same so slices that arrive interleaved (for example K/V
+            // pairs) still coalesce.
+            std::sort(ops.begin(), ops.end(),
+                      [](const MergedOp& a, const MergedOp& b) {
+                          if (a.remote != b.remote) {
+                              return reinterpret_cast<uintptr_t>(a.remote) <
+                                     reinterpret_cast<uintptr_t>(b.remote);
+                          }
+                          return reinterpret_cast<uintptr_t>(a.local) <
+                                 reinterpret_cast<uintptr_t>(b.local);
+                      });
+        }
+        size_t write_idx = 0;
+        for (size_t i = 1; i < ops.size(); ++i) {
+            auto& last = ops[write_idx];
+            const auto& cur = ops[i];
+            const auto last_local = reinterpret_cast<uintptr_t>(last.local);
+            const auto last_remote = reinterpret_cast<uintptr_t>(last.remote);
+            const auto cur_local = reinterpret_cast<uintptr_t>(cur.local);
+            const auto cur_remote = reinterpret_cast<uintptr_t>(cur.remote);
+            if (cur.length > 0 &&
+                last.length <=
+                    std::numeric_limits<size_t>::max() - cur.length &&
+                last_local <=
+                    std::numeric_limits<uintptr_t>::max() - last.length &&
+                last_remote <=
+                    std::numeric_limits<uintptr_t>::max() - last.length &&
+                last_local + last.length == cur_local &&
+                last_remote + last.length == cur_remote) {
+                last.length += cur.length;
+            } else {
+                ++write_idx;
+                if (write_idx != i) {
+                    ops[write_idx] = cur;
+                }
             }
         }
-        merged_ops.push_back(op);
+        ops.resize(write_idx + 1);
     }
     if (VLOG_IS_ON(1)) {
         size_t total_bytes = 0;
-        for (auto* slice : slice_list) {
-            total_bytes += slice->length;
+        for (const auto& op : ops) {
+            total_bytes += op.length;
         }
         VLOG(1) << "LocalCopy kind=" << static_cast<int>(kind)
-                << " slices=" << slice_list.size()
-                << " ops=" << merged_ops.size() << " bytes=" << total_bytes
+                << " slices=" << slice_list.size() << " ops=" << ops.size()
+                << " bytes=" << total_bytes
                 << " src_type=" << src_attrs.location.type
                 << " dst_type=" << dst_attrs.location.type
                 << " opcode=" << static_cast<int>(opcode);
@@ -478,13 +652,70 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         }
         return;
     }
-    ContextGuard guard(context_);
-    if (!guard.ok()) {
-        for (auto* slice : slice_list) {
-            slice->markFailed();
+    // Ascend A5 (950) special path: use Host HAL UB DMA directly for batched
+    // H2D/D2H transfers instead of per-slice aclrtMemcpyAsync. Falls back
+    // seamlessly to ACL stream copy on unregistered memory or small batches.
+    if ((kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+         kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
+        ops.size() >= UbDmaCopyEngine::MinOpsForUbDma()) {
+        if (!ubdma_probed_) {
+            ubdma_probed_ = true;
+            if (device_id_ < 0) {
+                int32_t resolved_dev = -1;
+                if (aclrtGetDevice(&resolved_dev) == ACL_ERROR_NONE) {
+                    device_id_ = resolved_dev;
+                }
+            }
+            if (device_id_ >= 0 && UbDmaCopyEngine::IsEnabledForCurrentSoc()) {
+                auto eng = std::make_unique<UbDmaCopyEngine>();
+                if (eng->Initialize(device_id_, transfer_timeout_)) {
+                    ubdma_engine_ = std::move(eng);
+                }
+            }
         }
-        return;
+        if (ubdma_engine_) {
+            std::vector<UbDmaCopyOp>& ubdma_ops = scratch.ubdma_ops;
+            ubdma_ops.clear();
+            if (ubdma_ops.capacity() < ops.size()) {
+                ubdma_ops.reserve(ops.size());
+            }
+            const bool is_write = (opcode == TransferRequest::WRITE);
+            for (const auto& op : ops) {
+                ubdma_ops.push_back(UbDmaCopyOp{
+                    reinterpret_cast<uintptr_t>(is_write ? op.local
+                                                         : op.remote),
+                    reinterpret_cast<uintptr_t>(is_write ? op.remote
+                                                         : op.local),
+                    op.length});
+            }
+            std::vector<UbDmaSlotTarget>& targets = scratch.ubdma_targets;
+            targets.clear();
+            const auto ures = ubdma_engine_->Submit(
+                kind == ACL_MEMCPY_HOST_TO_DEVICE, ubdma_ops, task_runner_,
+                targets, task_runner_concurrency_);
+            if (ures == UbDmaSubmitResult::kSubmitted) {
+                auto group = AcquireGroupLocked();
+                group->use_ubdma = true;
+                group->ubdma_targets.assign(targets.begin(), targets.end());
+                group->slices.assign(slice_list.begin(), slice_list.end());
+                group->deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(transfer_timeout_);
+                active_groups_.push_back(std::move(group));
+                last_submit_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+                last_poll_ns_.store(0, std::memory_order_relaxed);
+                has_pending_.store(true, std::memory_order_release);
+                return;
+            }
+            if (ures == UbDmaSubmitResult::kFailed) {
+                FailAndRecreateLocked();
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
+        }
     }
+
     // An engine of a multi-engine process creates its six streams on its first
     // copy, under the lock and with the device context already bound.
     if (streams_.empty() && !CreateStreamsLocked()) {
@@ -495,18 +726,19 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         return;
     }
 
-    auto group = std::make_unique<Group>();
+    auto group = AcquireGroupLocked();
     // An empty group still takes one stream, so that its flag reports the
     // copies that preceded it on that stream.
     group->stream_count =
-        std::min(streams_.size(), std::max<size_t>(merged_ops.size(), 1));
-    group->slices = slice_list;
+        std::min(streams_.size(), std::max<size_t>(ops.size(), 1));
+    group->slices.assign(slice_list.begin(), slice_list.end());
     group->deadline = std::chrono::steady_clock::now() +
                       std::chrono::milliseconds(transfer_timeout_);
     if (aclrtMallocHost(&group->host_flags,
                         group->stream_count * kFlagStride) != ACL_ERROR_NONE ||
         group->host_flags == nullptr) {
         LOG(ERROR) << "Alloc local copy host flags failed";
+        RecycleGroupLocked(std::move(group));
         for (auto* slice : slice_list) {
             slice->markFailed();
         }
@@ -519,9 +751,9 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     const size_t stream_count = group->stream_count;
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
-        for (size_t index = stream_index; index < merged_ops.size();
+        for (size_t index = stream_index; index < ops.size();
              index += stream_count) {
-            const auto& op = merged_ops[index];
+            const auto& op = ops[index];
             aclError ret;
             if (opcode == TransferRequest::WRITE) {
                 ret = aclrtMemcpyAsync(op.remote, op.length, op.local,
@@ -552,17 +784,21 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     if (!IssueGroupLocked(stream_count, issue_stream)) {
         // The group has work queued on the streams; the abort in
         // FailAndRecreateLocked cancels it, so it is safe to release the flags
-        // and fail the slices after it. This group is not in groups_ yet, so
-        // FailAllGroupsLocked does not touch it.
+        // and fail the slices after it. This group is not in active_groups_
+        // yet, so FailAllGroupsLocked does not touch it.
         FailAndRecreateLocked();
         for (auto* slice : slice_list) {
             slice->markFailed();
         }
         (void)aclrtFreeHost(group->host_flags);
+        group->host_flags = nullptr;
+        RecycleGroupLocked(std::move(group));
         return;
     }
-    void* handle = group.get();
-    groups_[handle] = std::move(group);
+    active_groups_.push_back(std::move(group));
+    last_submit_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+    last_poll_ns_.store(0, std::memory_order_relaxed);
+    has_pending_.store(true, std::memory_order_release);
 }
 
 }  // namespace mooncake

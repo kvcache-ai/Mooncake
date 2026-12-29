@@ -28,7 +28,7 @@ pub struct NofStorageHealth {
 }
 
 impl NofStorageHealth {
-    pub(crate) fn validate(self) -> Result<Self> {
+    pub(super) fn validate(self) -> Result<Self> {
         if self.capacity_bytes.is_some() != self.available_bytes.is_some() {
             return Err(StoreError::InvalidState(
                 "NoF storage health must report capacity and available bytes together".to_string(),
@@ -57,6 +57,14 @@ pub trait NofHealth: Send + Sync {
 /// The executor derives its persistent layout from the opaque object key. A value may be one
 /// record or multiple executor-private records.
 pub trait NofPhysicalWrite: Send + Sync {
+    /// Rejects a write before provider I/O.
+    ///
+    /// Replacement deletes the current value first. A deterministic rejection has to happen
+    /// before that delete, or the old value is lost even though the new value was never stored.
+    fn validate_request(&self, _request: &NofPhysicalWriteRequest<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>>;
 }
 

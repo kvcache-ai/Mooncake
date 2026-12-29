@@ -100,6 +100,8 @@ class DataProtoCatalog:
         *,
         previous_handle: Mapping[str, Any],
         handle: Mapping[str, Any],
+        expected_field_locations: Mapping[str, Sequence[Sequence[str | int]]]
+        | None = None,
     ) -> dict[str, Any]:
         """Idempotently replace a managed fragment with its appended handle."""
         operation_id = _nonempty_string(operation_id, "operation_id")
@@ -152,13 +154,38 @@ class DataProtoCatalog:
                 operation_id,
                 f"keys not found in partition {partition!r}: {missing}",
             )
+        if expected_field_locations is not None and (
+            expected_field_locations.keys() != previous_fields.keys()
+            or any(
+                len(locations) != len(keys)
+                for locations in expected_field_locations.values()
+            )
+        ):
+            return self._reject_append(
+                operation_id, "invalid DataProto append field snapshot"
+            )
+        # Validate every row before publishing any field or changing refcounts.
+        for row, key in enumerate(keys):
+            entry_fields = entries[key]["fields"]
+            if (fragment_id, row) not in entry_fields.values() or (
+                expected_field_locations is not None
+                and any(
+                    entry_fields.get(field) != tuple(locations[row])
+                    for field, locations in expected_field_locations.items()
+                )
+            ):
+                return self._reject_append(
+                    operation_id, f"stale DataProto append row for key {key!r}"
+                )
+            for field in new_fields:
+                if field in entry_fields:
+                    return self._reject_append(
+                        operation_id,
+                        f"DataProto append field {field!r} already exists for key {key!r}",
+                    )
         for row, key in enumerate(keys):
             for field in new_fields:
-                location = (fragment_id, row)
-                old_location = entries[key]["fields"].get(field)
-                if old_location is not None:
-                    self._drop_fragment_reference(old_location[0])
-                entries[key]["fields"][field] = location
+                entries[key]["fields"][field] = (fragment_id, row)
                 self._fragment_refcounts[fragment_id] += 1
         self._fragments[fragment_id] = normalized
         result = {
@@ -557,6 +584,11 @@ class DataProtoCatalogTransfer:
         )
         if plan["handles"].get(fragment_id) != previous_handle:
             raise ValueError(f"stale DataProto append handle: {fragment_id!r}")
+        expected_field_locations = {
+            field: group["locations"]
+            for group in plan["field_groups"]
+            for field in group["fields"]
+        }
         from mooncake.structured_object_store import export_dataproto_ref
 
         appended_handle = export_dataproto_ref(
@@ -571,6 +603,7 @@ class DataProtoCatalogTransfer:
             "kwargs": {
                 "previous_handle": previous_handle,
                 "handle": appended_handle,
+                "expected_field_locations": expected_field_locations,
             },
         }
         result = self._publish_with_retry(publication)
@@ -992,10 +1025,6 @@ def _concat_field(parts: Sequence[Any]) -> Any:
     if len(parts) == 1:
         return parts[0]
     if isinstance(parts[0], np.ndarray):
-        if parts[0].dtype == object:
-            return np.array(
-                [_owned_row(row) for part in parts for row in part], dtype=object
-            )
         return np.concatenate(parts, axis=0)
     if _is_nested_tensor(parts[0]):
         return _concat_nested(parts)
@@ -1015,7 +1044,11 @@ def _owned_copy(value: Any) -> Any:
     """Return a copy that does not alias a pool-backed source buffer."""
     if isinstance(value, np.ndarray):
         if value.dtype == object:
-            return np.array([_owned_row(row) for row in value], dtype=object)
+            # Reconstructing from a list expands equal-length rows into axes.
+            owned = np.empty(value.shape, dtype=object)
+            for index, row in np.ndenumerate(value):
+                owned[index] = _owned_row(row)
+            return owned
         return np.array(value, copy=True)
     if _is_nested_tensor(value):
         return _concat_nested((value,))

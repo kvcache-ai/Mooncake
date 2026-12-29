@@ -2,8 +2,10 @@ mod cold_tier_exporter;
 mod cold_tier_registry;
 mod exporter;
 mod metadata;
+mod peer_rpc;
 mod process;
 mod profiling;
+pub(crate) use peer_rpc::install_peer_rpc_metrics;
 pub(crate) mod registry;
 
 use is_terminal::IsTerminal;
@@ -26,7 +28,7 @@ use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::{fmt, EnvFilter};
 
-pub(crate) use metadata::observe_metadata_backend;
+pub(crate) use metadata::{observe_metadata_backend, observe_route_store};
 pub(crate) use profiling::{record_api_items, ApiItemTrace, ApiItemsTraceRecord, ProfilingSpan};
 pub use registry::{MetricsSnapshot, OperationMetricSnapshot};
 
@@ -231,6 +233,7 @@ impl Drop for InflightGuard {
 }
 
 pub fn init_tracing(filter: Option<&str>) -> Result<()> {
+    install_peer_rpc_metrics();
     if TRACING_STATE.get().is_some() {
         return Ok(());
     }
@@ -1348,9 +1351,12 @@ mod tests {
             .get_client_lease(&lease.runtime)
             .expect("lease lookup should succeed");
 
-        let routes = metadata
-            .get_object_routes(&[ObjectKey::new("first"), ObjectKey::new("second")])
-            .expect("batch lookup should succeed");
+        let routes = metadata::observe_route_store_with_registry(
+            Arc::new(InMemoryMetadataBackend::new()),
+            registry.clone(),
+        )
+        .get_object_routes(&[ObjectKey::new("first"), ObjectKey::new("second")])
+        .expect("batch lookup should succeed");
         assert_eq!(routes, vec![None, None]);
         assert!(fetched.is_some());
         let metrics = render_prometheus_metrics_with_registry(&registry);

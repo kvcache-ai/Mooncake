@@ -95,7 +95,13 @@ class BenchRunner {
                                      uint64_t target_addr, uint64_t block_size,
                                      uint64_t batch_size, OpCode opcode,
                                      uint64_t deadline_ns,
-                                     IntentType intent_type) = 0;
+                                     IntentType intent_type,
+                                     BatchLayout layout = {}) = 0;
+
+    // One untimed DRAM WRITE, with independent contiguous readback of the
+    // entire target span. The caller has checked both buffer capacities.
+    int checkWriteLayout(uint64_t local_addr, uint64_t target_id,
+                         uint64_t target_addr, const WriteLayout& layout);
 
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;

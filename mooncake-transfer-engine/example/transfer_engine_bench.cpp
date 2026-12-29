@@ -130,7 +130,7 @@ DEFINE_uint32(report_precision, 2, "Report precision");
 DEFINE_string(backend, "classic", "Backend to use: classic|tent");
 DEFINE_string(nic_hint, "",
               "Preferred local RNIC for each request, e.g. mlx5_3 "
-              "(classic RDMA only)");
+              "(honoured by the classic RDMA and barex transports)");
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||    \
     defined(USE_MACA) || defined(USE_HYGON) || defined(USE_COREX) || \

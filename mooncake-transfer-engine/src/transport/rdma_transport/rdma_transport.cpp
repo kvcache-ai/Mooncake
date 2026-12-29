@@ -15,6 +15,8 @@
 #include "transport/rdma_transport/rdma_transport.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -344,8 +347,8 @@ void RdmaTransport::recordClassicCongestionControlMode(
 #endif
 
 RdmaTransport::~RdmaTransport() {
-    notify_running_.store(false, std::memory_order_release);
-    if (notify_worker_.joinable()) notify_worker_.join();
+    stopNotifyWorker();
+    if (notify_wakeup_fd_ >= 0) close(notify_wakeup_fd_);
 #ifdef CONFIG_USE_BATCH_DESC_SET
     for (auto &entry : batch_desc_set_) delete entry.second;
     batch_desc_set_.clear();
@@ -414,19 +417,75 @@ int RdmaTransport::install(std::string &local_server_name,
                     [](const auto &context) {
                         return context->nativeNotifyEnabled();
                     })) {
+        // Without it the worker stops when its wait times out.
+        notify_wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         notify_running_.store(true, std::memory_order_release);
         notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
     }
     return 0;
 }
 
+void RdmaTransport::stopNotifyWorker() {
+    notify_running_.store(false, std::memory_order_release);
+    const uint64_t one = 1;
+    if (notify_wakeup_fd_ >= 0 &&
+        write(notify_wakeup_fd_, &one, sizeof(one)) < 0)
+        PLOG(WARNING) << "Failed to wake the notification worker";
+    if (notify_worker_.joinable()) notify_worker_.join();
+}
+
+bool RdmaTransport::waitForNotifyEvents(pollfd *fds, size_t count) {
+    const int ready = poll(fds, count, kNotifyWaitTimeoutMs);
+    // A signal only ends this wait early.
+    if (ready < 0) return errno == EINTR;
+    for (size_t i = 0; ready && i < count; ++i)
+        if (fds[i].revents & ~POLLIN) return false;
+    return true;
+}
+
 void RdmaTransport::notifyWorkerThread() {
+    std::vector<RdmaContext *> contexts;
+    std::vector<pollfd> fds{{notify_wakeup_fd_, POLLIN, 0}};
+    bool event_wait = true;
+    for (const auto &context : context_list_) {
+        if (!context->nativeNotifyEnabled()) continue;
+        contexts.push_back(context.get());
+        // Without a channel on every context the worker polls, as before.
+        auto *channel = context->notifyChannel();
+        event_wait = event_wait && channel;
+        if (channel) fds.push_back({channel->fd, POLLIN, 0});
+    }
+    bool armed = false;
+    // Starts asleep: the window opens with the first completion.
+    auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
     while (notify_running_.load(std::memory_order_acquire)) {
         int completed = 0;
-        for (const auto &context : context_list_)
+        for (auto *context : contexts)
             completed += std::max(0, context->pollNotificationCq());
-        if (!completed)
+        const auto now = std::chrono::steady_clock::now();
+        if (completed) {
+            last_completion = now;
+            armed = false;
+        } else if (!event_wait || now - last_completion < kNotifyPollWindow) {
             std::this_thread::sleep_for(std::chrono::microseconds(10));
+        } else {
+            bool ok = true;
+            if (!armed) {
+                // The loop polls once more before it sleeps: a completion
+                // queued before its CQ was armed raises no event.
+                for (auto *context : contexts)
+                    ok &= context->armNotificationCq();
+            } else {
+                ok = waitForNotifyEvents(fds.data(), fds.size());
+            }
+            armed = !armed;
+            if (!ok) {
+                // A CQ that cannot be armed, or a wait that failed.
+                LOG(WARNING) << "RDMA notification worker cannot wait for CQ "
+                                "events and polls";
+                event_wait = false;
+            }
+        }
     }
 }
 
@@ -928,7 +987,10 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         context_list_.size() > 0 && std::thread::hardware_concurrency() >= 4 &&
         length >= (size_t)4 * 1024 * 1024 * 1024;
 
-    auto runChunks = [&](const RegisteredPlan &plan, int &err) {
+    std::shared_ptr<RdmaRegistrationLease> active_lease;
+    auto runChunks = [&](const RegisteredPlan &plan,
+                         const std::shared_ptr<RdmaRegistrationLease> &lease,
+                         int &err) {
         err = 0;
         auto &chunks = plan.chunks;
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
@@ -1092,6 +1154,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
 #ifdef ENABLE_MULTI_PROTOCOL
             buffer_desc.protocol = "rdma";
 #endif
+            buffer_desc.rdma_lease.ptr = lease;
             // Add to the LOCAL segment desc only (update_metadata=false); a
             // chunked buffer otherwise publishes to the metadata server once
             // PER CHUNK. The single publish happens below, after a successful
@@ -1130,8 +1193,12 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                 }
                 claimLocked(plan);
             }
-            runChunks(plan, err);
-            if (err == 0) return;
+            auto attempt_lease = RdmaRegistrationLease::create();
+            runChunks(plan, attempt_lease, err);
+            if (err == 0) {
+                active_lease = std::move(attempt_lease);
+                return;
+            }
             if (hugetlb_backed) {
                 releaseClaimsLocked(plan.chunks.size());
                 recordOrphanBookkeepingLocked(plan);
@@ -1237,6 +1304,10 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // A successful registration supersedes any half-finished unregister of an
     // earlier registration at this address.
     clearPending((uint64_t)addr);
+    {
+        std::lock_guard<std::mutex> lock(registration_leases_mutex_);
+        registration_leases_[(uint64_t)addr].push_back(std::move(active_lease));
+    }
     kfd_pin_anchor.held = false;
     return 0;
 }
@@ -1250,6 +1321,25 @@ void RdmaTransport::clearSkipRegistration(void *addr) {
 
 int RdmaTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
     return unregisterLocalMemoryInternal(addr, update_metadata, false, false);
+}
+
+void RdmaTransport::releaseSliceRegistrationLease(Slice *slice) {
+    if (!slice) return;
+    auto *lease = slice->rdma.registration_lease;
+    slice->rdma.registration_lease = nullptr;
+    if (lease) lease->release();
+}
+
+bool RdmaTransport::acquireSliceRegistrationLease(
+    Slice *slice, RdmaRegistrationLease *lease) {
+    // Synthetic BufferDescs in unit tests bypass registerLocalMemory and carry
+    // no lease.
+    if (!slice || !lease) return true;
+    if (!lease->tryAcquire()) return false;
+    slice->rdma.registration_lease = lease;
+    slice->cleanup_callback = &RdmaTransport::releaseSliceRegistrationLease;
+    slice->cleanup_on_terminal = true;
+    return true;
 }
 
 int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
@@ -1313,6 +1403,65 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         }
     }
 #endif
+
+    const uint64_t lease_base = reinterpret_cast<uint64_t>(addr);
+    std::vector<std::shared_ptr<RdmaRegistrationLease>> leases;
+    {
+        std::lock_guard<std::mutex> lock(registration_leases_mutex_);
+        auto it = registration_leases_.find(lease_base);
+        if (it != registration_leases_.end()) {
+            leases = it->second;
+        }
+    }
+    std::vector<bool> was_draining(leases.size(), false);
+    for (size_t i = 0; i < leases.size(); ++i) {
+        bool preexisting = false;
+        int busy = leases[i]->drain(unregister_drain_timeout_ms_, &preexisting);
+        if (busy) {
+            for (size_t j = 0; j < i; ++j) {
+                leases[j]->abandonDrain(was_draining[j]);
+            }
+            LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                          "refusing deregister addr="
+                       << addr;
+            return busy;
+        }
+        was_draining[i] = preexisting;
+    }
+    struct LeaseDrainGuard {
+        RdmaTransport *self;
+        uint64_t base;
+        std::vector<std::shared_ptr<RdmaRegistrationLease>> leases;
+        std::vector<bool> was_draining;
+        bool verbs_touched = false;
+        bool completed = false;
+        void markCompleted() {
+            if (leases.empty() || completed) return;
+            completed = true;
+            std::lock_guard<std::mutex> lock(self->registration_leases_mutex_);
+            auto it = self->registration_leases_.find(base);
+            if (it == self->registration_leases_.end()) return;
+            auto &vec = it->second;
+            vec.erase(std::remove_if(
+                          vec.begin(), vec.end(),
+                          [&](const auto &entry) {
+                              return std::find(leases.begin(), leases.end(),
+                                               entry) != leases.end();
+                          }),
+                      vec.end());
+            if (vec.empty()) self->registration_leases_.erase(it);
+        }
+        ~LeaseDrainGuard() {
+            if (leases.empty() || completed) return;
+            for (size_t i = 0; i < leases.size(); ++i) {
+                if (verbs_touched) {
+                    leases[i]->releaseDrainOwnership();
+                } else {
+                    leases[i]->abandonDrain(was_draining[i]);
+                }
+            }
+        }
+    } lease_guard{this, lease_base, std::move(leases), std::move(was_draining)};
 
     // Mooncake#2017: if this base buffer was split into chunks at registration,
     // unregister each chunk's MR + metadata entry (unregisterLocalMemory only
@@ -1378,6 +1527,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                 use_parallel_unreg = context_list_.size() > 1;
         }
         int mr_err = 0;
+        lease_guard.verbs_touched = true;
         if (use_parallel_unreg) {
             std::vector<std::thread> threads;
             threads.reserve(context_list_.size());
@@ -1406,7 +1556,10 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                     }
                 }
         }
-        if (!mr_err) releaseKfdPinAnchor(addr);
+        if (!mr_err) {
+            releaseKfdPinAnchor(addr);
+            lease_guard.markCompleted();
+        }
         if (!first_err) first_err = mr_err;
 
         // The chunk addresses are the MR bases (a chunked registration is
@@ -1494,6 +1647,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
     void *mr_addr = widened ? reinterpret_cast<void *>(widened_base) : addr;
 
     int dereg_err = 0;
+    lease_guard.verbs_touched = true;
     if (use_parallel_unreg) {
         std::vector<std::thread> unreg_threads;
         unreg_threads.reserve(context_list_.size());
@@ -1528,6 +1682,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         return dereg_err;
     }
     releaseKfdPinAnchor(addr);
+    lease_guard.markCompleted();
 
     {
         // Every MR is gone at this point, so the registry entries describing
@@ -1656,6 +1811,8 @@ int RdmaTransport::allocateLocalSegmentID() {
         device_desc.name = entry->deviceName();
         device_desc.lid = entry->lid();
         device_desc.gid = entry->gid();
+        device_desc.dct_num = entry->dctNum();
+        device_desc.dc_key = entry->dcKey();
         desc->devices.push_back(device_desc);
     }
     desc->topology = *(local_topology_.get());
@@ -1665,8 +1822,8 @@ int RdmaTransport::allocateLocalSegmentID() {
 }
 
 int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
-                                          uint32_t lid,
-                                          const std::string &gid) {
+                                          uint32_t lid, const std::string &gid,
+                                          uint32_t dct_num, uint64_t dc_key) {
     std::lock_guard<std::mutex> guard(local_desc_lock_);
     auto original_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!original_desc) {
@@ -1678,6 +1835,8 @@ int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
         if (device.name != device_name) continue;
         device.lid = lid;
         device.gid = gid;
+        device.dct_num = dct_num;
+        device.dc_key = dc_key;
         metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                    std::move(updated_desc));
         int ret = metadata_->updateLocalSegmentDesc();
@@ -1876,6 +2035,8 @@ Status RdmaTransport::submitTransferTask(
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc.get());
+    // One per local device, only for a submission that takes several flushes.
+    std::vector<LastPeerDevice> last_peer_devices;
     const auto &local_hca_list = local_segment_desc->topology.getHcaList();
     auto nic_hint_name = [&local_hca_list](int nic_hint) -> std::string_view {
         if (nic_hint < 0 ||
@@ -1894,7 +2055,9 @@ Status RdmaTransport::submitTransferTask(
         for (size_t dev = 0; dev < slices_by_device.size(); ++dev) {
             auto &bucket = slices_by_device[dev];
             if (bucket.empty()) continue;
-            context_list_[dev]->submitPostSend(bucket);
+            context_list_[dev]->submitPostSend(
+                bucket,
+                last_peer_devices.empty() ? nullptr : &last_peer_devices[dev]);
             bucket.clear();
         }
         pending_slice_count = 0;
@@ -2091,6 +2254,10 @@ Status RdmaTransport::submitTransferTask(
             slice->rdma.dest_addr = request.target_offset + offset;
             slice->rdma.retry_cnt = request.advise_retry_cnt;
             slice->rdma.max_retry_cnt = kMaxRetryCount;
+            slice->rdma.endpoint = nullptr;
+            slice->rdma.dc_target = nullptr;
+            slice->rdma.auto_gid_token = {};
+            slice->rdma.registration_lease = nullptr;
             slice->task = &task;
             slice->target_id = request.target_id;
             slice->status = Slice::PENDING;
@@ -2194,11 +2361,21 @@ Status RdmaTransport::submitTransferTask(
                                                    std::to_string(device_id) +
                                                    " is not active");
                 }
-                slice->rdma.source_lkey =
-                    local_segment_desc->buffers[buffer_id].lkey[device_id];
+                const auto &local_buffer =
+                    local_segment_desc->buffers[buffer_id];
+                slice->rdma.source_lkey = local_buffer.lkey[device_id];
+                if (!acquireSliceRegistrationLease(
+                        slice, local_buffer.rdma_lease.ptr.get())) {
+                    fail_task_and_cleanup(task, slice, current_task_index);
+                    LOG(ERROR) << "unregisterLocalMemory in progress; refusing "
+                                  "submit for buffer still draining addr="
+                               << slice->source_addr;
+                    return Status::BatchBusy(
+                        "RdmaTransport: local MR is draining for unregister");
+                }
                 if (globalConfig().log_rdma_slice_affinity) {
                     slice->source_location = resolveBufferLocation(
-                        local_segment_desc->buffers[buffer_id],
+                        local_buffer,
                         reinterpret_cast<uint64_t>(slice->source_addr));
                 }
                 auto &dev_bucket =
@@ -2230,13 +2407,31 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark)
+            if (++pending_slice_count >= kSubmitWatermark) {
+                // Picking a peer HCA again at every flush would advance the
+                // peer's round-robin counter several times per submission.
+                if (local_segment_desc->topology.isRoundRobin())
+                    last_peer_devices.resize(context_list_.size());
                 flush_pending_slices();
+            }
         }
     }
 
     flush_pending_slices();
     return Status::OK();
+}
+
+void RdmaTransport::synchronizePosts() const {
+    // The worker holds its lifecycle lock from the final cancellation check
+    // through ibv_post_send. An earlier post has left by the time we acquire
+    // the lock. A later one observes cancellation via the same lock. Cover
+    // every source RNIC because a retry can move between workers.
+    for (const auto &context : context_list_) {
+        if (!context) continue;
+        for (const auto &gate : context->endpoint_lifecycle_locks_) {
+            std::lock_guard<std::mutex> lock(*gate);
+        }
+    }
 }
 
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
@@ -2367,6 +2562,15 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
         local_desc.reply_msg =
             "Local RDMA context not found for handshake NIC: " + local_nic_name;
         return ERR_INVALID_ARGUMENT;
+    }
+
+    if (context->dcEnabled() && !peer_desc.ctrl_channel) {
+        local_desc.reply_msg =
+            "Local RDMA context " + local_nic_name +
+            " is running in RDMA DC mode and rejects RC connection handshake";
+        LOG(WARNING) << "[Handshake] " << local_desc.reply_msg << " from "
+                     << peer_desc.local_nic_path;
+        return ERR_NOT_IMPLEMENTED;
     }
 
     // Use existing endpoint or create new one.

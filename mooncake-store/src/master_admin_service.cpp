@@ -291,9 +291,8 @@ bool MasterAdminServer::Start() {
 
     started_.store(true);
     if (enable_metric_reporting_) {
-        metric_report_running_.store(true);
-        metric_report_thread_ = std::thread([this]() {
-            while (metric_report_running_.load()) {
+        metric_report_timer_ = metric_report_scheduler_.CreateTimer(
+            [this](TimerScheduler::Timer& self) {
                 RefreshStorageMetrics();
                 const auto snapshot = SnapshotState();
                 std::ostringstream log_stream;
@@ -317,12 +316,10 @@ bool MasterAdminServer::Start() {
                         << snapshot.leader_view->view_version;
                 }
                 LOG(INFO) << log_stream.str();
-                if (metric_report_stop_sem_.try_acquire_for(
-                        std::chrono::seconds(kMetricReportIntervalSeconds))) {
-                    break;
-                }
-            }
-        });
+                self.Enable(std::chrono::seconds(kMetricReportIntervalSeconds));
+            });
+        metric_report_timer_->Enable();
+        metric_report_scheduler_.Start();
     }
 
     LOG(INFO) << "Master admin server started on port " << http_server_.port();
@@ -330,19 +327,45 @@ bool MasterAdminServer::Start() {
 }
 
 void MasterAdminServer::Stop() {
-    metric_report_running_.store(false, std::memory_order_relaxed);
+    SetServiceDelegate(nullptr);
     if (started_.exchange(false)) {
         http_server_.stop();
     }
-    if (metric_report_thread_.joinable()) {
-        metric_report_stop_sem_.release();
-        metric_report_thread_.join();
+    metric_report_scheduler_.Stop();
+    metric_report_timer_.reset();
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
     }
+    WaitForActiveServiceRequests();
+}
+
+void MasterAdminServer::WaitForActiveServiceRequests() {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    active_service_cv_.wait(lock,
+                            [this] { return active_service_users_ == 0; });
 }
 
 void MasterAdminServer::SetRuntimeState(ha::MasterRuntimeState state) {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    state_ = state;
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = {};
+        state_ = state;
+    }
+}
+
+void MasterAdminServer::SetRuntimeStateProvider(
+    std::function<ha::MasterRuntimeState()> provider) {
+    std::function<ha::MasterRuntimeState()> prev_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prev_provider = std::move(runtime_state_provider_);
+        runtime_state_provider_ = std::move(provider);
+    }
 }
 
 void MasterAdminServer::SetObservedLeader(
@@ -382,13 +405,21 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
 }
 
 MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    return RuntimeSnapshot{
-        .state = state_,
-        .leader_view = leader_view_,
-        .service = service_,
-        .service_available = service_available_,
-    };
+    RuntimeSnapshot snapshot;
+    std::function<ha::MasterRuntimeState()> state_provider;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        snapshot = RuntimeSnapshot{
+            .state = state_,
+            .leader_view = leader_view_,
+            .service_available = service_available_,
+        };
+        state_provider = runtime_state_provider_;
+    }
+    if (state_provider) {
+        snapshot.state = state_provider();
+    }
+    return snapshot;
 }
 
 std::string MasterAdminServer::BuildMetricsText() const {
@@ -404,12 +435,12 @@ std::string MasterAdminServer::BuildMetricsText() const {
 }
 
 std::string MasterAdminServer::BuildTenantQuotaMetricsText() const {
-    auto service = GetActiveService();
-    if (!service) {
+    auto lease = AcquireActiveService();
+    if (!lease) {
         return "";
     }
-    auto snapshots_result = service->ListTenantQuotaSnapshots();
-    auto capacity_result = service->GetTenantQuotaAllocatableCapacityBytes();
+    auto snapshots_result = lease->ListTenantQuotaSnapshots();
+    auto capacity_result = lease->GetTenantQuotaAllocatableCapacityBytes();
     if (!snapshots_result || !capacity_result) {
         return "";
     }
@@ -552,33 +583,56 @@ void MasterAdminServer::HandleLeader(coro_http::coro_http_request&,
     WriteJsonResponse(resp, coro_http::status_type::ok, payload);
 }
 
-std::shared_ptr<WrappedMasterService> MasterAdminServer::GetActiveService()
+std::shared_ptr<WrappedMasterService> MasterAdminServer::AcquireActiveService()
     const {
-    const auto snapshot = SnapshotState();
-    if (!snapshot.service_available) {
-        return nullptr;
+    std::shared_ptr<WrappedMasterService> service;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!service_available_ || !service_) {
+            return {};
+        }
+        service = service_;
+        ++active_service_users_;
     }
-    return snapshot.service;
+    // Per [util.smartptr.shared.const], if control-block allocation throws,
+    // the deleter is still invoked before propagating, keeping
+    // active_service_users_ balanced.
+    WrappedMasterService* raw = service.get();
+    return std::shared_ptr<WrappedMasterService>(
+        raw, [this, owner = std::move(service)](
+                 WrappedMasterService*) mutable noexcept {
+            owner.reset();
+            ReleaseActiveServiceUser();
+        });
+}
+
+void MasterAdminServer::ReleaseActiveServiceUser() const noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (active_service_users_ > 0) {
+        --active_service_users_;
+    }
+    if (active_service_users_ == 0) {
+        active_service_cv_.notify_all();
+    }
 }
 
 void MasterAdminServer::RefreshStorageMetrics() const {
     std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    const auto runtime = SnapshotState();
-    const auto storage = runtime.service_available && runtime.service
-                             ? runtime.service->GetStorageUsageSnapshot()
-                             : TieredStorageUsageSnapshot{};
+    const auto service = AcquireActiveService();
+    const auto storage = service ? service->GetStorageUsageSnapshot()
+                                 : TieredStorageUsageSnapshot{};
     MasterMetricManager::instance().project_storage_usage(storage);
 }
 
 template <typename Handler>
 void MasterAdminServer::WithActiveService(coro_http::coro_http_response& resp,
                                           Handler&& handler) const {
-    auto service = GetActiveService();
+    auto service = AcquireActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "service plane is not active");
         return;
     }
-    std::forward<Handler>(handler)(service);
+    std::forward<Handler>(handler)(std::move(service));
 }
 
 void MasterAdminServer::HandleMetrics(coro_http::coro_http_request&,
@@ -857,7 +911,7 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
         co_return;
     }
     const int shard_count = body["shard_count"].asInt();
-    auto service = GetActiveService();
+    auto service = AcquireActiveService();
     if (!service) {
         SetServiceUnavailable(resp, "Master service is not available");
         co_return;
@@ -879,15 +933,16 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
     const auto io_executor =
         req.get_conn()->get_executor()->get_asio_executor();
     auto work = asio::make_work_guard(io_executor);
-    // Keep the owning callable and pending operation in the coroutine frame.
+    // Keep the leased service alive until the blocking worker and post-hop
+    // resume finish.
     auto expand = [service, shard_count]() {
         return service->ExpandDfsShards(shard_count);
     };
-    auto pending = coro_io::post(expand);
-    auto completion = co_await std::move(pending);
+    auto completion = co_await coro_io::post(std::move(expand));
     // post() resumes on the worker. Response/socket handling must return to
     // the connection's executor before releasing its outstanding work.
     co_await coro_io::dispatch(io_executor);
+    service.reset();
     if (completion.hasError()) {
         WriteErrorResponse(resp, coro_http::status_type::internal_server_error,
                            ErrorCode::INTERNAL_ERROR);

@@ -504,6 +504,11 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
     }
 
     bool set(const std::string &key, const Json::Value &value) override {
+        return setWithStatus(key, value) == MetadataSetResult::kSuccess;
+    }
+
+    MetadataSetResult setWithStatus(const std::string &key,
+                                    const Json::Value &value) override {
         CURL *h = tl_easy();
         curl_easy_reset(h);
 
@@ -534,7 +539,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         auto *without_expect = curl_slist_append(headers, "Expect:");
         if (!without_expect) {
             curl_slist_free_all(headers);
-            return false;
+            return MetadataSetResult::kFailure;
         }
         headers = appendAuthHeader(without_expect);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
@@ -545,17 +550,24 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         if (rc != CURLE_OK) {
             LOG(ERROR) << "PUT " << url << " curl: " << curl_easy_strerror(rc)
                        << " err: " << errbuf;
-            return false;
+            return MetadataSetResult::kFailure;
         }
 
         long code = 0;
         curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
         if (!is_200(code)) {
+            if (code == 400 && key.find("rpc_meta") != std::string::npos &&
+                readBody == "Duplicate rpc_meta key not allowed") {
+                LOG(WARNING) << "PUT " << url
+                             << " rejected because the rpc_meta key already "
+                                "contains a different value";
+                return MetadataSetResult::kRpcMetaConflict;
+            }
             LOG(ERROR) << "PUT " << url << " http=" << code
                        << " body: " << readBody;
-            return false;
+            return MetadataSetResult::kFailure;
         }
-        return true;
+        return MetadataSetResult::kSuccess;
     }
 
     // ---- DELETE ----
@@ -893,11 +905,26 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
     }
 
+    void closeWakePipe() {
+        for (int &fd : wake_pipe_) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+    }
+
     virtual ~SocketHandShakePlugin() {
         if (listener_running_) {
             listener_running_ = false;
+            if (wake_pipe_[1] >= 0) {
+                char byte = 1;
+                ssize_t ignored = write(wake_pipe_[1], &byte, 1);
+                (void)ignored;
+            }
             listener_.join();
         }
+        closeWakePipe();
         closeListen();
     }
 
@@ -992,11 +1019,56 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             return ERR_SOCKET;
         }
 
+        closeWakePipe();
+        if (pipe(wake_pipe_) == 0) {
+            for (int fd : wake_pipe_) {
+                int fd_flags = fcntl(fd, F_GETFD);
+                if (fd_flags >= 0) {
+                    (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+                }
+                int fl_flags = fcntl(fd, F_GETFL);
+                if (fl_flags >= 0) {
+                    (void)fcntl(fd, F_SETFL, fl_flags | O_NONBLOCK);
+                }
+            }
+        } else {
+            PLOG(WARNING) << "SocketHandShakePlugin: pipe() failed, falling "
+                             "back to accept() timeout";
+            wake_pipe_[0] = -1;
+            wake_pipe_[1] = -1;
+        }
+
         listener_running_ = true;
         listener_ = std::thread([this]() {
             while (listener_running_) {
-                sockaddr_in addr;
-                socklen_t addr_len = sizeof(sockaddr_in);
+                if (wake_pipe_[0] >= 0) {
+                    struct pollfd fds[2];
+                    fds[0] = {listen_fd_, POLLIN, 0};
+                    fds[1] = {wake_pipe_[0], POLLIN, 0};
+                    int rc = poll(fds, 2, -1);
+                    if (rc < 0) {
+                        if (errno != EINTR) {
+                            PLOG(ERROR) << "SocketHandShakePlugin: poll()";
+                        }
+                        continue;
+                    }
+                    if (!listener_running_ ||
+                        (fds[1].revents &
+                         (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+                        break;
+                    }
+                    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        LOG(ERROR) << "SocketHandShakePlugin: listen_fd poll "
+                                      "error, revents="
+                                   << fds[0].revents;
+                        break;
+                    }
+                    if (!(fds[0].revents & POLLIN)) {
+                        continue;
+                    }
+                }
+                sockaddr_storage addr;
+                socklen_t addr_len = sizeof(addr);
                 int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
                 if (conn_fd < 0) {
                     if (errno != EWOULDBLOCK && errno != EINTR)
@@ -1004,7 +1076,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                if (addr.sin_family != AF_INET && addr.sin_family != AF_INET6) {
+                if (addr.ss_family != AF_INET && addr.ss_family != AF_INET6) {
                     LOG(ERROR) << "SocketHandShakePlugin: unsupported socket "
                                   "type, should be AF_INET or AF_INET6";
                     close(conn_fd);
@@ -1058,6 +1130,12 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     if (on_connection_callback_)
                         on_connection_callback_(peer, local);
                 } else if (type == HandShakeRequestType::Metadata) {
+                    // A callback can only go back to the TCP peer. Never
+                    // accept a host supplied in the JSON request.
+                    if (peer.isObject() && peer.isMember("watch_token")) {
+                        peer["watch_host"] =
+                            peer_hostname.substr(0, peer_hostname.rfind(':'));
+                    }
                     if (on_metadata_callback_)
                         on_metadata_callback_(peer, local);
                 } else if (type == HandShakeRequestType::Notify) {
@@ -1217,7 +1295,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return ret;
     }
 
-    int doConnect(struct addrinfo *addr, int &conn_fd) {
+    int doConnect(struct addrinfo *addr, int &conn_fd,
+                  bool invalidation = false) {
         int on = 1;
         conn_fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
         if (conn_fd == -1) {
@@ -1231,10 +1310,13 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         }
 
         struct timeval timeout;
-        timeout.tv_sec = 60;
-        timeout.tv_usec = 0;
+        timeout.tv_sec =
+            invalidation ? 0 : globalConfig().handshake_recv_timeout;
+        timeout.tv_usec = invalidation ? 250000 : 0;
         if (setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                       sizeof(timeout))) {
+                       sizeof(timeout)) ||
+            (invalidation && setsockopt(conn_fd, SOL_SOCKET, SO_SNDTIMEO,
+                                        &timeout, sizeof(timeout)))) {
             PLOG(ERROR) << "SocketHandShakePlugin: setsockopt(SO_RCVTIMEO)";
             close(conn_fd);
             return ERR_SOCKET;
@@ -1262,7 +1344,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 
             const int64_t deadline_ms =
                 getCurrentTimeInMilli() +
-                globalConfig().handshake_connect_timeout * 1000;
+                (invalidation
+                     ? 250
+                     : globalConfig().handshake_connect_timeout * 1000);
             struct pollfd pfd;
             pfd.fd = conn_fd;
             pfd.events = POLLOUT;
@@ -1478,7 +1562,9 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     int doSendMetadata(struct addrinfo *addr, const Json::Value &local_metadata,
                        Json::Value &peer_metadata) {
         int conn_fd = -1;
-        int ret = doConnect(addr, conn_fd);
+        int ret = doConnect(addr, conn_fd,
+                            local_metadata.isObject() &&
+                                local_metadata.isMember("invalidate_watch"));
         if (ret) {
             return ret;
         }
@@ -1520,6 +1606,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     std::atomic<bool> listener_running_;
     std::thread listener_;
     int listen_fd_;
+    int wake_pipe_[2]{-1, -1};
     int listen_backlog_;
 
     OnReceiveCallBack on_connection_callback_;

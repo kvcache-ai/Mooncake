@@ -3,16 +3,17 @@
 `hp_tcp` is a standalone TENT transport for CPU DRAM transfers over
 data-center TCP. Standard `tcp` remains the RPC-based compatibility path.
 The first version intentionally excludes GPU memory, TLS, WRITE striping, rail
-failover, transparent replay after an ambiguous WRITE and dynamic lane
-scheduling.
+failover, and transparent replay after an ambiguous WRITE.
 
 ## Architecture
 
 Each worker owns one `asio::io_context` and one thread. Each peer has a
-configured number of persistent lanes. A separate sequence for each peer
-rotates operations across them, so interleaved traffic to other peers cannot
-pin a peer to one lane. Each sequence starts at that peer's first request ID
-to preserve its initial lane choice. Request IDs remain globally unique.
+configured number of persistent lanes. For single-slice operations, `planTask()`
+selects the least-loaded lane using per-peer in-flight counts (`lane_load_`),
+with a per-peer sequence (`lane_sequence`) providing the tie-breaking starting
+offset so interleaved traffic to other peers cannot pin a peer to one lane.
+Multi-rail sliced READs still use static per-rail round-robin. Request IDs
+remain globally unique.
 A stable hash of peer and lane selects the owner; socket state
 never moves between workers, and operations on a lane are FIFO. ASIO provides
 the event queue; process-wide task and byte admission limits bound all accepted
@@ -178,10 +179,9 @@ Entries pair by index, and both hosts need working source-address routes for
 those pairs. Reused sockets retain that mapping; failed sockets are closed
 before later requests reconnect.
 
-`MC_TENT_CONF` loads a complete configuration, so include the transport enable
-flags even when using tebench's `--xport_type=hp_tcp`. To check data with the
-existing benchmark, start its target, then run an initiator with its advertised
-segment name:
+`MC_TENT_CONF` preserves unrelated caller settings. To check data with
+`tebench`, start the target and pass its advertised segment name to the
+initiator.
 
 ```bash
 MC_TENT_CONF=client.json tebench --backend=tent --xport_type=hp_tcp \

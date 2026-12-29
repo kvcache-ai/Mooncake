@@ -27,6 +27,10 @@
 #include <thread>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #ifdef MOONCAKE_TEST_CUDA_H2D
 #include <cuda_runtime_api.h>
 #endif
@@ -1680,7 +1684,7 @@ TEST_F(RealClientTest, PinnedSsdRestoreReadsNonTailRangeIntoGpu) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -4212,13 +4216,37 @@ TEST_F(RealClientTest, ErrSetupWithInvalidConfigDictSize) {
 
 TEST_F(RealClientTest, ErrSetupWithInvalidArgument) {
     GLogMuter muter;
-    // Case 1: Setup with unreachable master address
+    // Case 1: Setup with unreachable master address. Reserve a loopback port
+    // without listening on it so connect() is refused immediately instead of
+    // waiting out four 30-second connect timeouts against a black-hole IP.
     const std::string rdma_devices = (FLAGS_protocol == std::string("rdma"))
                                          ? FLAGS_device_name
                                          : std::string("");
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() {
+            if (fd >= 0) ::close(fd);
+        }
+    } probe;
+    probe.fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(probe.fd, 0) << "failed to create probe socket";
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+    addr.sin_port = 0;
+    ASSERT_EQ(
+        ::bind(probe.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0)
+        << "failed to reserve loopback port";
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(::getsockname(probe.fd, reinterpret_cast<sockaddr*>(&addr), &len),
+              0)
+        << "failed to query reserved loopback port";
+    const auto port = ntohs(addr.sin_port);
+    ASSERT_GT(port, 0);
+    const std::string refused_master = "127.0.0.1:" + std::to_string(port);
     int result = py_client_->setup_real(
         "localhost:17813", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
-        FLAGS_protocol, rdma_devices, "192.0.2.1:1");
+        FLAGS_protocol, rdma_devices, refused_master);
     EXPECT_NE(result, 0) << "Setup with unreachable master should fail";
 
     // Case 2: Setup with invalid protocol
@@ -5520,7 +5548,7 @@ TEST_F(RealClientTest, BatchGetBufferHealsDanglingLocalDiskReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5611,7 +5639,7 @@ TEST_F(RealClientTest, ConditionalEvictLeavesReplacedReplicaUntouched) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5743,7 +5771,7 @@ TEST_F(RealClientTest, BatchGetBufferWipedSiblingPreservesHealthyReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5845,7 +5873,7 @@ TEST_F(RealClientTest, BatchGetBufferHealedKeyFeedsDuplicateFanOut) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -5940,7 +5968,7 @@ TEST_F(RealClientTest, BatchGetBufferTruncatedBucketFileSurfacesMiss) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6027,7 +6055,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     // The owner holds the SSD offload; the reader has no disk of its own
@@ -6114,7 +6142,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6222,7 +6250,7 @@ TEST_F(RealClientTest, GetBufferHealUsesReaderTenantForCrossTenantReplica) {
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .set_enable_multi_tenants(true)
                                   .set_tenant_quota_connector_uri(quota_path)
                                   .build()));
@@ -6319,7 +6347,7 @@ TEST_F(RealClientTest,
     // No enable_multi_tenants: the master resolves everything to "default".
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .build()));
     master_address_ = master_.master_address();
     ASSERT_EQ(
@@ -6391,6 +6419,10 @@ TEST_F(RealClientTest,
 // advertised. The master now stamps the query's resolved tenant on
 // GetReplicaListResponse, the reader forwards it in the verify request, and
 // the owner probes and evicts under that exact scope instead of guessing.
+// The lease has to outlive the local-disk read RPC. CI measured that
+// RPC at 25ms, so the previous 10ms TTL expired after a successful
+// read and get_buffer returned null. 1000ms still expires inside the
+// 2s replica-clear wait used by these tests.
 TEST_F(RealClientTest,
        GetBufferHealEvictsTenantReplicaDespiteHealthyDefaultScope) {
     ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
@@ -6417,7 +6449,7 @@ TEST_F(RealClientTest,
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_enable_offload(true)
-                                  .set_default_kv_lease_ttl(10)
+                                  .set_default_kv_lease_ttl(1000)
                                   .set_enable_multi_tenants(true)
                                   .set_tenant_quota_connector_uri(quota_path)
                                   .build()));
@@ -6499,6 +6531,33 @@ TEST_F(RealClientTest,
     tenant_caller->tearDownAll();
     default_caller->tearDownAll();
     std::remove(quota_path);
+}
+
+TEST_F(RealClientTest, ExternalPoolCapabilityRejectsSharedEngine) {
+    ScopedEnvVar nof_backend("MC_NOF_BACKEND", "none");
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto engine = std::make_shared<TransferEngine>(false);
+    ASSERT_EQ(engine->init("P2PHANDSHAKE", "localhost:17957"), 0);
+    ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+    ASSERT_EQ(py_client_->setup_real("localhost:17957", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+                                     "", master_address_, engine),
+              0);
+    EXPECT_FALSE(py_client_->supports_external_buffer_registration());
+}
+
+TEST_F(RealClientTest, ExternalPoolCapabilityRejectsNof) {
+    NofFactoryGuard factory_guard;
+    auto initiator = std::make_shared<RecordingNofInitiator>();
+    RealClient::SetNofRuntimeFactoryForTesting([initiator]() {
+        return NofRuntime{initiator, std::make_shared<SystemDmaAllocator>()};
+    });
+    StartMasterAndSetupClient();
+    EXPECT_FALSE(py_client_->supports_external_buffer_registration());
+    std::vector<char> backing(4096);
+    EXPECT_EQ(py_client_->register_buffer(backing.data(), backing.size()), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(backing.data()), 0);
 }
 
 }  // namespace testing

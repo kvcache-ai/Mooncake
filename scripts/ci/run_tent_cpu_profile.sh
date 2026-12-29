@@ -42,7 +42,7 @@ if [[ "$profile" == "build-flags" ]]; then
     "-DCMAKE_C_FLAGS_RELWITHDEBINFO=${relwithdebinfo_flags}" \
     "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=${relwithdebinfo_flags}" \
     -DENABLE_DEBUG_SYMBOLS=OFF
-  cmake --build "$build_dir"
+  cmake --build "$build_dir" --parallel "$(nproc)"
   DESTDIR="$install_dir" cmake --install "$build_dir"
   rm -rf "$build_dir" "$install_dir"
   df -h
@@ -75,7 +75,7 @@ case "$profile" in
     build_targets=(mooncake-transfer-engine/all transfer_task_test standalone_client_test)
     ;;
   cuda-off-metrics-on)
-    extra_flags=(-DUSE_CUDA=OFF -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DTENT_METRICS_ENABLED=ON)
+    extra_flags=(-DUSE_CUDA=OFF -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DTENT_METRICS_ENABLED=ON -DWITH_RUST_EXAMPLE=ON)
     ;;
   ub-mock)
     extra_flags=(-DUSE_CUDA=OFF -DUSE_UB=ON -DUSE_UB_MOCK=ON -DCMAKE_BUILD_TYPE=Debug -DWITH_STORE_RUST=OFF)
@@ -96,16 +96,17 @@ esac
 rm -rf "$build_dir" "$install_dir"
 cmake -S "$GITHUB_WORKSPACE" -B "$build_dir" "${common_flags[@]}" "${extra_flags[@]}"
 
-build_args=()
-if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-  # Limit optimized Store compiles to fit GitHub-hosted runner memory.
-  build_args=(--parallel 2)
+# Link the Rust example before the TENT unit tests build libtent.a. A full
+# build can mask missing shared-library dependencies with leftover archives.
+if [[ "$profile" == "cuda-off-metrics-on" ]]; then
+  cmake --build "$build_dir" --parallel "$(nproc)" --target build_transfer_engine_rust_example
 fi
 
+
 if [[ ${#build_targets[@]} -gt 0 ]]; then
-  cmake --build "$build_dir" ${build_args[@]+"${build_args[@]}"} --target "${build_targets[@]}"
+  cmake --build "$build_dir" --parallel "$(nproc)" --target "${build_targets[@]}"
 else
-  cmake --build "$build_dir" ${build_args[@]+"${build_args[@]}"}
+  cmake --build "$build_dir" --parallel "$(nproc)"
   DESTDIR="$install_dir" cmake --install "$build_dir"
 fi
 

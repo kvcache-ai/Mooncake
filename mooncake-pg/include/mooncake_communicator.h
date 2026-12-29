@@ -13,6 +13,7 @@
 
 #include <transfer_engine.h>
 
+#include "collective_peer_mappings.h"
 #include "common_types.h"
 #include "control_plane/agent_host.h"
 #include "control_plane/coordinator_host.h"
@@ -338,6 +339,7 @@ class MooncakeCommunicator {
     // host worker counts a run as it starts, a replayed one too, and every
     // run is read once.
     std::array<uint32_t, 2> admission_half_runs_{};
+    CollectivePeerMappings peer_mappings_;
     std::shared_ptr<TransferGroupMeta> meta_;
 
     // P2P async infrastructure. p2p_proxy_ is created by this communicator but
