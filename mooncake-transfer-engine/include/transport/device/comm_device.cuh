@@ -83,14 +83,14 @@ __device__ __forceinline__ void mc_rdma_put(
     const CommCtx& ctx, int channel, int dst_rank, int qps_per_rank,
     const void* send_ptr,
     void* recv_ptr,  // local VA of the recv slot (for raddr computation)
-    uint32_t nbytes, int lane_id) {
+    uint32_t nbytes, int lane_id, bool aggregate = false) {
     if (lane_id == 0) {
         uint64_t recv_raddr =
             ctx.ibgda.raddrs[dst_rank] +
             (reinterpret_cast<const char*>(recv_ptr) -
              reinterpret_cast<const char*>(ctx.p2p.local_base));
         mc_ibgda_put(ctx.ibgda, channel, dst_rank, ctx.rank, qps_per_rank,
-                     send_ptr, recv_raddr, nbytes);
+                     send_ptr, recv_raddr, nbytes, aggregate);
     }
 }
 
