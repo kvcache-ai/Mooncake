@@ -3,6 +3,8 @@
 // MIT License (see file: LICENSE)
 
 #include <atomic>
+#include <cstddef>
+#include <new>
 #include <memory>
 #include <optional>
 #include <string>
@@ -155,7 +157,9 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     // Destructor
     ~OffsetAllocator() = default;
 
-    // Allocate memory and return a Handle (thread-safe)
+    // Allocate memory and return a Handle (thread-safe). Both allocation
+    // methods may throw std::bad_alloc if a new metadata page cannot be
+    // allocated. The allocator remains unchanged in that case.
     [[nodiscard]]
     std::optional<OffsetAllocationHandle> allocate(size_t size);
 
@@ -205,8 +209,8 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
    private:
     friend class OffsetAllocationHandle;
-    std::optional<OffsetAllocationHandle> allocateImpl(size_t size,
-                                                       bool round_up);
+    inline std::optional<OffsetAllocationHandle> allocateImpl(size_t size,
+                                                              bool round_up);
 
     // Internal method for Handle to free allocation (thread-safe)
     void freeAllocation(const OffsetAllocation& allocation, uint64_t size);
@@ -250,14 +254,16 @@ class __Allocator {
     template <typename T>
         requires(!std::is_same_v<std::remove_cvref_t<T>, __Allocator>)
     __Allocator(T& serializer) noexcept(false);
-    __Allocator(__Allocator&& other);
+    __Allocator(const __Allocator&) = delete;
+    __Allocator& operator=(const __Allocator&) = delete;
+    __Allocator(__Allocator&& other) noexcept;
     ~__Allocator() = default;
-    void reset();
+    void reset() noexcept;
 
     OffsetAllocation allocate(uint32 size, bool round_up = true);
     // Returns the size of the newly merged free region, or zero if allocator
     // metadata capacity still prevents another allocation.
-    uint32 free(OffsetAllocation allocation);
+    uint32 free(OffsetAllocation allocation) noexcept;
 
     uint32 allocationSize(OffsetAllocation allocation) const;
     OffsetAllocStorageReport storageReport() const;
@@ -268,9 +274,6 @@ class __Allocator {
     void serialize_to(T& serializer) const;
 
    private:
-    uint32 insertNodeIntoBin(uint32 size, uint32 dataOffset);
-    void removeNodeFromBin(uint32 nodeIndex);
-
     struct Node {
         static constexpr NodeIndex unused = 0xffffffff;
 
@@ -281,7 +284,79 @@ class __Allocator {
         NodeIndex neighborPrev = unused;
         NodeIndex neighborNext = unused;
         bool used = false;  // TODO: Merge as bit flag
+        uint8 padding[3]{};  // Serialized in the legacy Node representation.
     };
+    static_assert(sizeof(Node) == 28 && alignof(Node) == 4);
+    static_assert(std::is_trivially_copyable_v<Node> && sizeof(NodeIndex) == 4);
+    static_assert(sizeof(Node) % alignof(NodeIndex) == 0);
+
+    static constexpr uint32 kPageShift = 16;
+    static constexpr uint32 kPageSize = 1u << kPageShift;
+    static constexpr uint32 kPageMask = kPageSize - 1;
+    static constexpr uint32 kWarmTailPages = 2;
+
+    // A full page stores Node[65536] then NodeIndex[65536] in one 2 MiB
+    // allocation. C++20 byte arrays provide storage for both implicit-lifetime
+    // types without touching the unexposed slots of a new page.
+    using Page = std::unique_ptr<std::byte[]>;
+    using Pages = std::vector<Page>;
+    struct PageView {
+        Node* nodes;
+        NodeIndex* freeNodes;
+    };
+
+    uint32 pageSlots(uint32 index) const noexcept {
+        return std::min(kPageSize, m_max_capacity - (index & ~kPageMask));
+    }
+
+    static PageView view(const Page& page, uint32 slots) noexcept {
+        auto* freeList = page.get() + slots * sizeof(Node);
+        return {reinterpret_cast<Node*>(page.get()),
+                reinterpret_cast<NodeIndex*>(freeList)};
+    }
+
+    uint32 lastPageIndex() const noexcept {
+        return (m_current_capacity - 1) >> kPageShift;
+    }
+
+    PageView pageAt(uint32 index) const noexcept {
+        if (index < kPageSize) [[likely]]
+            return m_first;
+        if ((index & ~kPageMask) == m_lastBase) [[likely]]
+            return m_last;
+        // Only the last page can have fewer than kPageSize physical slots.
+        return view(m_extraPages[(index >> kPageShift) - 1], kPageSize);
+    }
+
+    Node& nodeAt(uint32 index) noexcept {
+        return pageAt(index).nodes[index & kPageMask];
+    }
+    const Node& nodeAt(uint32 index) const noexcept {
+        return pageAt(index).nodes[index & kPageMask];
+    }
+    NodeIndex& freeNodeAt(uint32 index) noexcept {
+        return pageAt(index).freeNodes[index & kPageMask];
+    }
+    const NodeIndex& freeNodeAt(uint32 index) const noexcept {
+        return pageAt(index).freeNodes[index & kPageMask];
+    }
+
+    template <typename Func>
+    void forEachPage(Func&& fn) const {
+        for (uint32 base = 0; base < m_current_capacity;) {
+            const uint32 count = std::min(kPageSize, m_current_capacity - base);
+            fn(base, count);
+            base += count;
+        }
+    }
+
+    inline void insertNodeIntoBin(NodeIndex index, Node& node) noexcept;
+    inline void removeNodeFromBin(NodeIndex index, const Node& node) noexcept;
+    Page makePage(uint32 index) const;
+    void appendPage(uint32 base);
+    void allocatePages();
+    void resetBins() noexcept;
+    inline uint32 free(OffsetAllocation allocation, Pages& retired) noexcept;
 
     uint32 m_size;
     uint32 m_current_capacity;
@@ -292,8 +367,15 @@ class __Allocator {
     uint8 m_usedBins[NUM_TOP_BINS];
     NodeIndex m_binIndices[NUM_LEAF_BINS];
 
-    std::vector<Node> m_nodes;
-    std::vector<NodeIndex> m_freeNodes;
+    // Non-owning views avoid a directory lookup for small allocators and
+    // the newest splits. Directory growth only moves the owning pointers.
+    PageView m_first;
+    PageView m_last;
+    uint32 m_lastBase = 0;
+
+    // Separate ownership lets a drain detach all extra pages in one swap.
+    Page m_firstPage;
+    Pages m_extraPages;
     uint32 m_freeOffset;
 
     friend class OffsetAllocatorTest;  // for unit tests
@@ -355,6 +437,8 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
             static_cast<uint64_t>(m_allocator->m_size) << m_multiplier_bits;
         m_largest_free_region_tightened =
             largest_free_region < allocator_capacity;
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing OffsetAllocator failed, error="
                    << e.what();
@@ -364,7 +448,8 @@ OffsetAllocator::OffsetAllocator(T& serializer) {
 
 template <typename T>
 void __Allocator::serialize_to(T& serializer) const {
-    if (m_nodes.empty() || m_freeNodes.empty()) {
+    if (!m_firstPage || m_current_capacity == 0 ||
+        m_extraPages.size() != lastPageIndex()) {
         serializer.set_error("Allocator is not initialized");
         return;
     }
@@ -377,9 +462,15 @@ void __Allocator::serialize_to(T& serializer) const {
     serializer.write(&m_usedBins, sizeof(m_usedBins));
     serializer.write(&m_binIndices, sizeof(m_binIndices));
     serializer.write(&m_freeOffset, sizeof(m_freeOffset));
-    serializer.write(m_nodes.data(), m_current_capacity * sizeof(Node));
-    serializer.write(m_freeNodes.data(),
-                     m_current_capacity * sizeof(NodeIndex));
+
+    // Checkpoints contain all nodes followed by the complete free list,
+    // independent of the in-memory page boundaries.
+    forEachPage([&](uint32 base, uint32 count) {
+        serializer.write(pageAt(base).nodes, count * sizeof(Node));
+    });
+    forEachPage([&](uint32 base, uint32 count) {
+        serializer.write(pageAt(base).freeNodes, count * sizeof(NodeIndex));
+    });
 }
 
 template <typename T>
@@ -401,11 +492,10 @@ __Allocator::__Allocator(T& serializer) {
         // corrupt-but-parseable meta could otherwise request billions of
         // nodes and trigger the OOM killer before bad_alloc is ever
         // thrown, defeating the "corrupt meta -> fresh start" fallback.
-        // 1<<24 (16.7M) stays above every legitimate configuration (the
-        // storage backend clamps node capacity to ~9.6M).
-        static constexpr uint32 kMaxSerializedNodes = 1u << 24;
+        // DRAM segments can have up to 64 Mi slots.
+        static constexpr uint32 kMaxSerializedNodes = 1u << 26;
         if (m_max_capacity == 0 || m_max_capacity > kMaxSerializedNodes ||
-            m_current_capacity > m_max_capacity ||
+            m_current_capacity == 0 || m_current_capacity > m_max_capacity ||
             m_freeOffset > m_current_capacity || m_size == 0) {
             LOG(ERROR) << "Deserializing __Allocator failed: corrupt "
                           "capacity fields (max_capacity="
@@ -417,25 +507,30 @@ __Allocator::__Allocator(T& serializer) {
                 "Deserializing __Allocator failed: corrupt capacities");
         }
 
-        // Allocate memory for nodes and freeNodes
-        m_nodes.reserve(m_max_capacity);
-        m_freeNodes.reserve(m_max_capacity);
+        if constexpr (requires { serializer.remaining(); }) {
+            const auto bytes = static_cast<uint64_t>(m_current_capacity) *
+                               (sizeof(Node) + sizeof(NodeIndex));
+            if (bytes > serializer.remaining()) {
+                throw std::runtime_error("Truncated allocator tables");
+            }
+        }
 
-        m_nodes.resize(m_current_capacity);
-        m_freeNodes.resize(m_current_capacity);
-
-        // Deserialize the arrays
-        serializer.read(m_nodes.data(), m_current_capacity * sizeof(Node));
-        serializer.read(m_freeNodes.data(),
-                        m_current_capacity * sizeof(NodeIndex));
+        allocatePages();
+        forEachPage([&](uint32 base, uint32 count) {
+            serializer.read(pageAt(base).nodes, count * sizeof(Node));
+        });
+        forEachPage([&](uint32 base, uint32 count) {
+            serializer.read(pageAt(base).freeNodes, count * sizeof(NodeIndex));
+        });
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Deserializing __Allocator failed, error=" << e.what();
         throw std::runtime_error("Deserializing __Allocator failed");
     }
 }
 
-// Out-of-line template definition for visit_used_nodes (must be
-// after __Allocator is fully defined to access m_nodes etc.)
+// Requires the complete __Allocator definition to access nodeAt().
 template <typename Func>
 void OffsetAllocator::visit_used_nodes(Func&& callback) const {
     struct NodeInfo {
@@ -451,7 +546,7 @@ void OffsetAllocator::visit_used_nodes(Func&& callback) const {
             static_cast<uint64_t>(m_allocator->m_current_capacity) / 4,
             m_allocated_num * 2ULL + 16));
         for (uint32_t i = 0; i < m_allocator->m_current_capacity; ++i) {
-            const auto& node = m_allocator->m_nodes[i];
+            const auto& node = m_allocator->nodeAt(i);
             if (node.used) {
                 infos.push_back(
                     {m_base + (static_cast<uint64_t>(node.dataOffset)

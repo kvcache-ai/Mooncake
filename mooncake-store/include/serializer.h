@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <new>
 #include <string>
 #include <cstring>
 #include <cstdint>
@@ -263,7 +264,7 @@ class SerializerReader {
      * bounds
      */
     void read(void* data, const size_t data_size) {
-        if (offset_ + data_size > size_) {
+        if (data_size > remaining()) {
             throw std::runtime_error("buffer_overflow");
         }
         std::memcpy(data, static_cast<const uint8_t*>(buffer_) + offset_,
@@ -282,6 +283,9 @@ class SerializerReader {
      * otherwise
      */
     bool finish_read() const { return offset_ == size_; }
+
+    // Deserializers can check variable-length payloads before allocating.
+    size_t remaining() const noexcept { return size_ - offset_; }
 
    private:
     const void*
@@ -347,7 +351,8 @@ template <typename T>
  * @brief Deserializes an object from a byte buffer.
  * @tparam T Type that implements static deserialize_from(SerializerReader&)
  * @param buffer Buffer containing serialized data
- * @return Shared pointer to deserialized object, or nullptr on failure
+ * @return Shared pointer to deserialized object, or nullptr on invalid data
+ * @throws std::bad_alloc if memory is exhausted during recovery
  */
 template <typename T>
 [[nodiscard]] std::shared_ptr<T> deserialize_from(
@@ -367,6 +372,9 @@ template <typename T>
             return nullptr;
         }
         return ret;
+    } catch (const std::bad_alloc&) {
+        // A transient failure must not invalidate a persisted checkpoint.
+        throw;
     } catch (const std::exception& e) {
         // The deserialization method may throw an exception if it fails.
         LOG(ERROR) << "Deserializing failed, error=" << e.what();

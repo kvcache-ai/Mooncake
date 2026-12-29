@@ -1,11 +1,14 @@
 #include "offset_allocator/offset_allocator.h"
 #include "mutex.h"
+#include "random.h"
 #include "serializer.h"
 #include "types.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <map>
@@ -286,11 +289,46 @@ class OffsetAllocatorTest : public ::testing::Test {
 
     void TearDown() override {}
 
-    void lockAllocator(const std::shared_ptr<OffsetAllocator>& allocator) {
+    static constexpr uint32 kPage = __Allocator::kPageSize;
+
+    static void checkPages(const __Allocator& a, size_t pages, uint32 slots) {
+        ASSERT_NE(a.m_firstPage, nullptr);
+        ASSERT_EQ(1 + a.m_extraPages.size(), pages);
+        ASSERT_EQ(a.m_current_capacity, slots);
+        // The cached views and intermediate lookups must all refer to the
+        // original page allocations, including after a move, drain or reset.
+        for (uint32 i = 0; i < pages; ++i) {
+            const auto& page = i == 0 ? a.m_firstPage : a.m_extraPages[i - 1];
+            const uint32 base = i * kPage;
+            ASSERT_NE(page, nullptr);
+            EXPECT_EQ(static_cast<const void*>(&a.nodeAt(base)), page.get());
+            EXPECT_EQ(
+                static_cast<const void*>(&a.freeNodeAt(base)),
+                page.get() + a.pageSlots(base) * sizeof(__Allocator::Node));
+        }
+    }
+
+    static void checkPages(const std::shared_ptr<OffsetAllocator>& a,
+                           size_t pages, uint32 slots) {
+        MutexLocker lock(&a->m_mutex);
+        checkPages(*a->m_allocator, pages, slots);
+    }
+
+    static uint32 lastPageSlots(const std::shared_ptr<OffsetAllocator>& a) {
+        MutexLocker lock(&a->m_mutex);
+        return a->m_allocator->pageSlots(a->m_allocator->m_current_capacity -
+                                         1);
+    }
+
+    static const void* firstNode(const __Allocator& a) { return &a.nodeAt(0); }
+
+    void lockAllocator(const std::shared_ptr<OffsetAllocator>& allocator)
+        ACQUIRE(allocator->m_mutex) {
         allocator->m_mutex.lock();
     }
 
-    void unlockAllocator(const std::shared_ptr<OffsetAllocator>& allocator) {
+    void unlockAllocator(const std::shared_ptr<OffsetAllocator>& allocator)
+        RELEASE(allocator->m_mutex) {
         allocator->m_mutex.unlock();
     }
 
@@ -383,28 +421,18 @@ class OffsetAllocatorTest : public ::testing::Test {
                       b->m_allocator->m_binIndices[i]);
         }
 
-        // Compare Node arrays
         for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataOffset,
-                      b->m_allocator->m_nodes[i].dataOffset);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].dataSize,
-                      b->m_allocator->m_nodes[i].dataSize);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListPrev,
-                      b->m_allocator->m_nodes[i].binListPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].binListNext,
-                      b->m_allocator->m_nodes[i].binListNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborPrev,
-                      b->m_allocator->m_nodes[i].neighborPrev);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].neighborNext,
-                      b->m_allocator->m_nodes[i].neighborNext);
-            ASSERT_EQ(a->m_allocator->m_nodes[i].used,
-                      b->m_allocator->m_nodes[i].used);
-        }
-
-        // Compare freeNodes array
-        for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
-            ASSERT_EQ(a->m_allocator->m_freeNodes[i],
-                      b->m_allocator->m_freeNodes[i]);
+            const auto& lhs = a->m_allocator->nodeAt(i);
+            const auto& rhs = b->m_allocator->nodeAt(i);
+            ASSERT_EQ(lhs.dataOffset, rhs.dataOffset);
+            ASSERT_EQ(lhs.dataSize, rhs.dataSize);
+            ASSERT_EQ(lhs.binListPrev, rhs.binListPrev);
+            ASSERT_EQ(lhs.binListNext, rhs.binListNext);
+            ASSERT_EQ(lhs.neighborPrev, rhs.neighborPrev);
+            ASSERT_EQ(lhs.neighborNext, rhs.neighborNext);
+            ASSERT_EQ(lhs.used, rhs.used);
+            ASSERT_EQ(a->m_allocator->freeNodeAt(i),
+                      b->m_allocator->freeNodeAt(i));
         }
     }
 
@@ -462,19 +490,12 @@ class OffsetAllocatorTest : public ::testing::Test {
             0)
             return false;
 
-        // Compare Node arrays
-        if (memcmp(a->m_allocator->m_nodes.data(),
-                   b->m_allocator->m_nodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_nodes[0])) != 0)
-            return false;
-
-        // Compare freeNodes array
-        if (memcmp(a->m_allocator->m_freeNodes.data(),
-                   b->m_allocator->m_freeNodes.data(),
-                   a->m_allocator->m_current_capacity *
-                       sizeof(a->m_allocator->m_freeNodes[0])) != 0)
-            return false;
+        for (uint32 i = 0; i < a->m_allocator->m_current_capacity; ++i) {
+            if (memcmp(&a->m_allocator->nodeAt(i), &b->m_allocator->nodeAt(i),
+                       sizeof(__Allocator::Node)) != 0 ||
+                a->m_allocator->freeNodeAt(i) != b->m_allocator->freeNodeAt(i))
+                return false;
+        }
 
         // All comparisons passed, allocators are equal
         return true;
@@ -531,6 +552,240 @@ class OffsetAllocatorTest : public ::testing::Test {
         }
     }
 };
+
+TEST_F(OffsetAllocatorTest, EmptyLargeSegmentOnlyAllocatesInitialPage) {
+    constexpr uint64_t size = 64ull << 30;
+    auto a = OffsetAllocator::create(0, size, kPage, 1u << 26);
+    checkPages(a, 1, kPage);
+    EXPECT_EQ(a->storageReport().totalFreeSpace, size);
+    testSerializeAllocator(a, {});
+
+    auto tiny = OffsetAllocator::create(0, 4096, 1, 4);
+    checkPages(tiny, 1, 1);
+    EXPECT_EQ(lastPageSlots(tiny), 4u);
+}
+
+TEST_F(OffsetAllocatorTest, GrowOnlyForSplitsAndKeepReferencesStable) {
+    constexpr uint32 size = 4 * kPage;
+    __Allocator a(size, 1, kPage + 2);
+    static_assert(noexcept(a.reset()));
+    static_assert(noexcept(a.free(std::declval<OffsetAllocation>())));
+    static_assert(!std::is_copy_constructible_v<__Allocator>);
+    static_assert(std::is_nothrow_move_constructible_v<__Allocator>);
+    const auto* first = firstNode(a);
+    std::vector<OffsetAllocation> live;
+    for (uint32 i = 0; i < kPage - 1; ++i) {
+        auto block = a.allocate(1);
+        ASSERT_EQ(block.getOffset(), i);
+        live.push_back(block);
+    }
+    EXPECT_TRUE(a.allocate(size).isNoSpace());
+    auto exact = a.allocate(size - kPage + 1, false);
+    ASSERT_FALSE(exact.isNoSpace());
+    checkPages(a, 1, kPage);
+    a.free(exact);
+    auto split = a.allocate(1);
+    ASSERT_FALSE(split.isNoSpace());
+    checkPages(a, 2, kPage + 1);
+    EXPECT_EQ(firstNode(a), first);
+    auto last = a.allocate(1);
+    ASSERT_FALSE(last.isNoSpace());
+    checkPages(a, 2, kPage + 2);
+    EXPECT_TRUE(a.allocate(1).isNoSpace());
+    a.free(last);
+
+    __Allocator moved(std::move(a));
+    EXPECT_EQ(firstNode(moved), first);
+    moved.free(split);
+    for (auto block : live) moved.free(block);
+    EXPECT_EQ(moved.storageReport().totalFreeSpace, size);
+    checkPages(moved, 2, kPage + 2);  // Small bursts retain warm pages.
+    moved.reset();
+    checkPages(moved, 1, 1);
+    EXPECT_EQ(firstNode(moved), first);
+    EXPECT_FALSE(moved.allocate(size).isNoSpace());
+}
+
+TEST_F(OffsetAllocatorTest, DrainKeepsFullFirstPageAfterShortLastPage) {
+    // The final page has just one physical slot. Keeping it instead of
+    // page zero would leave no space for a split after the drain.
+    constexpr uint32 slots = 3 * kPage + 1;
+    __Allocator a(1u << 30, slots, slots);
+    const auto* first = firstNode(a);
+    auto block = a.allocate(4096);
+    ASSERT_FALSE(block.isNoSpace());
+    checkPages(a, 4, slots);
+    a.free(block);
+    checkPages(a, 1, 1);
+    ASSERT_EQ(firstNode(a), first);
+    block = a.allocate(4096);
+    ASSERT_FALSE(block.isNoSpace());
+    checkPages(a, 1, 2);
+    a.free(block);
+    EXPECT_EQ(a.storageReport().totalFreeSpace, 1u << 30);
+}
+
+TEST_F(OffsetAllocatorTest, RandomizedMultiPageDrainAndRegrowth) {
+    constexpr uint32 size = 1u << 30;
+    auto wrapper = AllocatorWrapper::create(0, size, 1, 4 * kPage + 7);
+    auto a = wrapper->getAllocator();
+    RandomEngine rng(5923);
+    std::vector<AllocationHandleWrapper> handles;
+    for (uint32 i = 0; i < 3 * kPage; ++i) {
+        auto h = wrapper->allocate(randomUniform(1u, 1024u, rng));
+        ASSERT_TRUE(h);
+        handles.push_back(std::move(*h));
+    }
+    checkPages(a, 4, 3 * kPage + 1);
+    for (uint32 i = 0; i < kPage; ++i) {
+        std::swap(handles[randomIndex(handles.size(), rng)], handles.back());
+        handles.pop_back();
+        auto h = wrapper->allocate(randomUniform(1u, 1024u, rng));
+        ASSERT_TRUE(h);
+        handles.push_back(std::move(*h));
+    }
+    std::shuffle(handles.begin(), handles.end(), rng);
+    handles.clear();
+    checkPages(a, 1, 1);
+    EXPECT_EQ(a->get_metrics().allocated_num_, 0u);
+    EXPECT_EQ(a->storageReport().totalFreeSpace, size);
+    EXPECT_TRUE(a->allocate(size));
+    for (uint32 i = 0; i < kPage + 1; ++i) {
+        auto h = wrapper->allocate(1);
+        ASSERT_TRUE(h);
+        handles.push_back(std::move(*h));
+    }
+    checkPages(a, 2, kPage + 2);
+    std::vector<SerializedByte> checkpoint;
+    ASSERT_EQ(serialize_to(a, checkpoint), ErrorCode::OK);
+    auto restored = deserialize_from<OffsetAllocator>(checkpoint);
+    ASSERT_NE(restored, nullptr);
+    uint32 count = 0;
+    restored->visit_used_nodes(
+        [&](uint64_t address, uint64_t bytes, uint32 index) {
+            EXPECT_EQ(address, index);
+            EXPECT_EQ(bytes, 1u);
+            // Each adopted handle releases its node at the end of the callback.
+            auto h = restored->createHandleAtNode(index, address, bytes);
+            ASSERT_TRUE(h);
+            ++count;
+        });
+    EXPECT_EQ(count, handles.size());
+    EXPECT_EQ(restored->get_metrics().allocated_num_, 0u);
+    EXPECT_EQ(restored->storageReport().totalFreeSpace, size);
+}
+
+// Construct the original contiguous format independently of the page code.
+// A 1024-byte free root belongs to bin 64 (top 8, leaf 0).
+static std::vector<SerializedByte> legacyCheckpoint(uint32 slots) {
+    std::vector<SerializedByte> bytes;
+    const auto append = [&](const auto& value) {
+        const auto* p = reinterpret_cast<const SerializedByte*>(&value);
+        bytes.insert(bytes.end(), p, p + sizeof(value));
+    };
+    for (uint64_t field : {0u, 0u, 1024u, 0u, 0u}) append(field);
+    for (uint32 field : {1024u, slots, slots, 1024u, 1u << 8}) append(field);
+    for (uint32 i = 0; i < 32; ++i) append(static_cast<uint8>(i == 8));
+    constexpr uint32 unused = 0xffffffff;
+    for (uint32 i = 0; i < 256; ++i) append(i == 64 ? 0u : unused);
+    append(1u);  // freeOffset
+    for (uint32 i = 0; i < slots; ++i) {
+        const uint32 node[] = {
+            0, i == 0 ? 1024u : 0u, unused, unused, unused, unused, 0};
+        append(node);
+    }
+    for (uint32 i = 0; i < slots; ++i) append(i);
+    return bytes;
+}
+
+TEST_F(OffsetAllocatorTest, LegacyCheckpointBytesAcrossPageBoundary) {
+    for (uint32 slots : {1u, 2u, 1000u, kPage, kPage + 1}) {
+        SCOPED_TRACE(slots);
+        auto expected = legacyCheckpoint(slots);
+        auto a = OffsetAllocator::create(0, 1024, slots, slots);
+        std::vector<SerializedByte> bytes;
+        ASSERT_EQ(serialize_to(a, bytes), ErrorCode::OK);
+        ASSERT_EQ(bytes, expected);
+
+        // Old checkpoints may have nonzero padding in the last node.
+        expected[expected.size() - slots * sizeof(NodeIndex) - 1] = 0x5a;
+        auto restored = deserialize_from<OffsetAllocator>(expected);
+        ASSERT_NE(restored, nullptr);
+        ASSERT_EQ(serialize_to(restored, bytes), ErrorCode::OK);
+        EXPECT_EQ(bytes, expected);
+    }
+}
+
+TEST_F(OffsetAllocatorTest, RejectInvalidPageCountsBeforeAllocation) {
+    auto bytes = legacyCheckpoint(0);
+    auto setCapacity = [&](uint32 current, uint32 maximum) {
+        const uint32 fields[] = {current, maximum};
+        std::memcpy(bytes.data() + 5 * sizeof(uint64_t) + sizeof(uint32),
+                    fields, sizeof(fields));
+    };
+    // A zero current capacity is invalid even with a matching free offset
+    // and no trailing data.
+    setCapacity(0, 1);
+    std::fill_n(bytes.end() - sizeof(uint32), sizeof(uint32), 0);
+    EXPECT_EQ(deserialize_from<OffsetAllocator>(bytes), nullptr);
+    bytes = legacyCheckpoint(1);
+    setCapacity(1, (1u << 26) + 1);
+    EXPECT_EQ(deserialize_from<OffsetAllocator>(bytes), nullptr);
+    setCapacity(1u << 26, 1u << 26);
+    EXPECT_EQ(deserialize_from<OffsetAllocator>(bytes), nullptr);
+}
+
+TEST_F(OffsetAllocatorTest, RecoveryPropagatesAllocationFailure) {
+    struct FailingReader {
+        SerializerReader& input;
+        void read(void* dst, size_t size) {
+            if (size == kPage * 28) throw std::bad_alloc();
+            input.read(dst, size);
+        }
+    };
+    // Exercise the generic entry point and both allocator constructors
+    // without overriding allocation functions for the entire test binary.
+    struct Recovery {
+        static std::shared_ptr<Recovery> deserialize_from(
+            SerializerReader& input) {
+            FailingReader reader{input};
+            OffsetAllocator::deserialize_from(reader);
+            return nullptr;
+        }
+    };
+    auto bytes = legacyCheckpoint(kPage + 1);
+    EXPECT_THROW((void)deserialize_from<Recovery>(bytes), std::bad_alloc);
+}
+
+// Record a reproducible A/B measurement without a machine-specific CI limit.
+TEST(OffsetAllocatorBenchmark, HotPathMicrobenchmark) {
+    constexpr int iterations = 500000;
+    for (uint32 live : {0u, 65536u}) {
+        auto allocator = OffsetAllocator::create(0, 1ull << 30);
+        std::vector<OffsetAllocationHandle> anchors;
+        anchors.reserve(live);
+        for (uint32 i = 0; i < live; ++i) {
+            auto h = allocator->allocate(4096);
+            ASSERT_TRUE(h);
+            anchors.push_back(std::move(*h));
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        int successes = 0;
+        for (int i = 0; i < iterations; ++i) {
+            auto h = allocator->allocate(4096);
+            successes += h.has_value();
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        ASSERT_EQ(successes, iterations);
+        EXPECT_EQ(allocator->get_metrics().allocated_num_, live);
+        RecordProperty(
+            live ? "second_page_ns_per_pair" : "first_page_ns_per_pair",
+            std::to_string(
+                std::chrono::duration<double, std::nano>(elapsed).count() /
+                iterations));
+    }
+}
 
 // Test basic allocation and deallocation
 TEST_F(OffsetAllocatorTest, BasicAllocation) {
