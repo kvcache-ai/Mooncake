@@ -1251,7 +1251,9 @@ StorageBackend::EnsureDiskSpace(
                 RestoreFileToWriteQueue(file, false);
             }
             rotated = protected_files.size();
-            if (rotated > 0) ++protected_passes;
+            if (rotated > 0) {
+                protected_passes = approved.empty() ? protected_passes + 1 : 0;
+            }
             pending_evictions = std::move(approved);
             if (pending_evictions.empty()) {
                 const auto error =

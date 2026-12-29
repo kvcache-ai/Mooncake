@@ -4383,17 +4383,25 @@ TEST_F(StorageBackendTest, StoreObjectEvictionSkipsProtectedHeadAcrossPasses) {
     const auto test_dir = data_path + "/reactive_protected_prefix";
     std::filesystem::create_directories(test_dir);
     StorageBackend backend(test_dir, "", true);
-    ASSERT_TRUE(backend.Init(3000));
+    ASSERT_TRUE(backend.Init(81000));
 
     const std::string data(1000, 'r');
-    for (const auto& key : {"protected", "ordinary_1", "ordinary_2"}) {
-        ASSERT_TRUE(backend.StoreObject(test_dir + "/" + key, data, key));
+    std::vector<std::string> keys, ordinary_keys;
+    for (int pass = 0; pass < 9; ++pass) {
+        for (int index = 0; index < 9; ++index) {
+            const std::string prefix = index == 8 ? "ordinary_" : "protected_";
+            const std::string key =
+                prefix + std::to_string(pass) + "_" + std::to_string(index);
+            ASSERT_TRUE(backend.StoreObject(test_dir + "/" + key, data, key));
+            keys.push_back(key);
+            if (index == 8) ordinary_keys.push_back(key);
+        }
     }
 
     auto authorize = [](const std::vector<std::string>& keys)
         -> tl::expected<void, ErrorCode> {
         for (const auto& key : keys) {
-            if (key == "protected") {
+            if (key.starts_with("protected_")) {
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
@@ -4401,14 +4409,15 @@ TEST_F(StorageBackendTest, StoreObjectEvictionSkipsProtectedHeadAcrossPasses) {
         return {};
     };
 
-    const std::string incoming(2000, 'w');
+    const std::string incoming(9000, 'w');
     auto res = backend.StoreObject(test_dir + "/incoming", incoming, "incoming",
                                    authorize);
     ASSERT_TRUE(res.has_value());
-    EXPECT_EQ(*res, (std::vector<std::string>{"ordinary_1", "ordinary_2"}));
-    EXPECT_TRUE(std::filesystem::exists(test_dir + "/protected"));
-    EXPECT_FALSE(std::filesystem::exists(test_dir + "/ordinary_1"));
-    EXPECT_FALSE(std::filesystem::exists(test_dir + "/ordinary_2"));
+    EXPECT_EQ(*res, ordinary_keys);
+    for (const auto& key : keys) {
+        EXPECT_EQ(std::filesystem::exists(test_dir + "/" + key),
+                  key.starts_with("protected_"));
+    }
     EXPECT_TRUE(std::filesystem::exists(test_dir + "/incoming"));
 }
 
