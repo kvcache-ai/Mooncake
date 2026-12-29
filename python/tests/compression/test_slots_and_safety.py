@@ -123,7 +123,7 @@ def test_wave_lease_is_atomic_and_drains_every_slot():
 def test_interrupted_drain_waits_for_completion():
     from concurrent.futures import Future
     from unittest.mock import patch
-    from mooncake.compression.store_adapter import _drain
+    from mooncake.compression.store_base import _drain
 
     fut = Future()
     fut.set_running_or_notify_cancel()

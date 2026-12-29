@@ -29,8 +29,8 @@ from .formats import (
     DEFLATE_RAW_FORMAT_ID,
     format_storage_key,
 )
-from .store_adapter import (
-    StoreCompressionAdapter,
+from .store_base import (
+    StoreAdapterBase,
     _admitted,
     _drain,
     _write_config,
@@ -125,7 +125,7 @@ def _read_ok(key: str, val: bytes | None, target: Any) -> BatchItemResult:
         return _fail(key, exc)
 
 
-class HostStoreAdapter(StoreCompressionAdapter):
+class HostStoreAdapter(StoreAdapterBase):
     def __init__(
         self,
         store,
@@ -150,15 +150,6 @@ class HostStoreAdapter(StoreCompressionAdapter):
         if self._native:
             return str(self.store.compressed_storage_key(logical_key))
         return format_storage_key(self.capabilities.format_id, logical_key)
-
-    def key_for_part(
-        self,
-        logical_key: str,
-        part: int | str,
-        *,
-        profile_tag: str | None = None,
-    ) -> str:
-        return self.storage_key(logical_key)
 
     @_admitted
     def batch_is_exist(

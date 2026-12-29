@@ -21,8 +21,8 @@ from .formats import (
     normalize_component,
 )
 from .slots import BoundedSlotPool
-from .store_adapter import (
-    StoreCompressionAdapter,
+from .store_base import (
+    StoreAdapterBase,
     _admitted,
     _drain,
     _write_config,
@@ -39,7 +39,7 @@ def _sync_all(evs: list[tuple[int, Any]], paged: Any) -> None:
             paged.synchronize_slot(sid)
 
 
-class PagedStoreAdapter(StoreCompressionAdapter):
+class PagedStoreAdapter(StoreAdapterBase):
     def __init__(
         self,
         store,
@@ -64,10 +64,11 @@ class PagedStoreAdapter(StoreCompressionAdapter):
             ctypes.c_char.from_buffer(self._header_arena)
         )
         self._hdr_addr = None
-        self._cleanup[:0] = [self._close_slots, self._unregister]
 
-    def _close_slots(self):
-        self._slot_pool.begin_close(drain_timeout=self._drain_timeout)
+    def _close_resources(self, run, drain_timeout):
+        run("slots", self._slot_pool.begin_close, drain_timeout=drain_timeout)
+        run("headers", self._unregister)
+        super()._close_resources(run, drain_timeout)
 
     @contextmanager
     def _registration(self):

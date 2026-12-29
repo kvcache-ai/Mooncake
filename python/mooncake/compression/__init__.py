@@ -62,11 +62,10 @@ from .registry import (
     register_provider,
 )
 from .slots import BatchSlicer, BoundedSlotPool, ReceiveCredits
-from .host_adapter import HostDeflateProvider, plan_host_views
-from .store_adapter import (
-    StoreCompressionAdapter,
-    ensure_store_supports_codec,
-)
+from .host_adapter import HostDeflateProvider, HostStoreAdapter, plan_host_views
+from .paged_adapter import PagedStoreAdapter
+from .store_adapter import StoreCompressionAdapter
+from .store_base import ensure_store_supports_codec
 
 __all__ = [
     "BatchItemResult",
@@ -88,6 +87,7 @@ __all__ = [
     "HostBufferView",
     "HostCodecProvider",
     "HostDeflateProvider",
+    "HostStoreAdapter",
     "KV_CODEC_FORMAT_ID",
     "LayoutMode",
     "MANIFEST_HEADER_BYTES",
@@ -96,6 +96,7 @@ __all__ = [
     "PDNegotiatedPeer",
     "PD_PROTOCOL_VERSION",
     "PagedKVCodecProvider",
+    "PagedStoreAdapter",
     "PartialBatchError",
     "ProviderRegistration",
     "QuarantinedSlotError",
