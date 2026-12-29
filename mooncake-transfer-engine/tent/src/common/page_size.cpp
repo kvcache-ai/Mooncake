@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -32,6 +33,8 @@ namespace {
 
 // struct procmap_query and PROCMAP_QUERY (Linux 6.11) from <linux/fs.h>,
 // spelled out so the build does not depend on the installed kernel headers.
+// They are only used if the running kernel is new enough, see
+// runningKernelHasProcmapQuery().
 struct ProcmapQuery {
     uint64_t size;
     uint64_t query_flags;
@@ -52,10 +55,19 @@ struct ProcmapQuery {
 static_assert(sizeof(ProcmapQuery) == 104, "must match struct procmap_query");
 constexpr unsigned long kProcmapQuery = _IOWR('f', 17, ProcmapQuery);
 
+bool runningKernelHasProcmapQuery() {
+    static const bool supported = [] {
+        utsname name{};
+        return uname(&name) == 0 && kernelReleaseHasProcmapQuery(name.release);
+    }();
+    return supported;
+}
+
 // Asks the kernel about the one mapping that contains addr. Returns 0 if there
-// is none, and nullopt if the query fails, for example because the kernel does
-// not support it.
+// is none, and nullopt if the kernel is too old for the query or the query
+// fails.
 std::optional<uint64_t> queryPageSize(uint64_t addr) {
+    if (!runningKernelHasProcmapQuery()) return std::nullopt;
     const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return std::nullopt;
     ProcmapQuery query{};
@@ -119,6 +131,12 @@ uint64_t readPageSizeFromSmaps(uint64_t addr) {
 }
 
 }  // namespace
+
+bool kernelReleaseHasProcmapQuery(const char *release) {
+    unsigned int major = 0, minor = 0;
+    if (std::sscanf(release, "%u.%u", &major, &minor) != 2) return false;
+    return major > 6 || (major == 6 && minor >= 11);
+}
 
 uint64_t detectPageSize(uint64_t addr) {
     uint64_t page_size = 0;

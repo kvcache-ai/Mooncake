@@ -138,6 +138,18 @@ TEST(PageSizeTest, SharedHugePages) {
     EXPECT_EQ(memory.pageSizeAt(kBasePage + 1), kHugePage);
 }
 
+TEST(PageSizeTest, KernelReleasesWithProcmapQuery) {
+    for (const char *release :
+         {"6.11.0", "6.11", "6.11.0-rc1", "6.18.44-generic", "7.0.1", "10.2"}) {
+        EXPECT_TRUE(kernelReleaseHasProcmapQuery(release)) << release;
+    }
+    for (const char *release :
+         {"6.10.14", "6.9.12", "6.1.0-18-amd64", "5.15.0-131-generic",
+          "4.18.0-553.el8.x86_64", "6", "", "linux"}) {
+        EXPECT_FALSE(kernelReleaseHasProcmapQuery(release)) << release;
+    }
+}
+
 TEST(PageSizeTest, ProcessWithManyMappings) {
     const Mapping huge(kHugePage, PROT_READ | PROT_WRITE, kAnonymousHugePages);
     constexpr size_t kPages = 2048;

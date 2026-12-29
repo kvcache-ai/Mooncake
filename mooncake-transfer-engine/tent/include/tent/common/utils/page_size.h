@@ -25,6 +25,12 @@ namespace tent {
 // be found out. Transparent huge pages count as base pages.
 uint64_t detectPageSize(uint64_t addr);
 
+// Whether a kernel release, as uname reports it ("6.11.0-rc3"), is new enough
+// for the PROCMAP_QUERY ioctl, which Linux 6.11 added. detectPageSize() tries
+// that ioctl only if the release of the running kernel is. Declared here for
+// the test.
+bool kernelReleaseHasProcmapQuery(const char *release);
+
 }  // namespace tent
 }  // namespace mooncake
 
