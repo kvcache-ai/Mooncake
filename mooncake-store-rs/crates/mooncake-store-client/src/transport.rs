@@ -574,8 +574,10 @@ impl ClassicTeTransport {
             return Ok(());
         }
         let location = self.registration_location(entries[0].addr, entries[0].size);
-        // The classic RDMA transport pre-touches host memory >= 4 GiB itself before
-        // ibv_reg_mr, so faulting every page again here only doubles startup cost.
+        // Leave pre-touch to Classic RDMA to avoid walking the same pages twice.
+        // It requires at least four hardware threads and checks the 4 GiB
+        // threshold per host buffer, so smaller buffers can skip pre-touch
+        // even when the batch totals 4 GiB or more.
         let chunks = registration_chunks_for_entries(entries, self.max_registration_bytes)?;
         if let [single] = chunks.as_slice() {
             return engine.register_local_memory(single.0, single.1, &location, true);
