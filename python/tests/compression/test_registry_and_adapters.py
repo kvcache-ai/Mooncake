@@ -32,6 +32,8 @@ from mooncake.compression import (
     FormatMismatchError,
     HostBufferView,
     HostDeflateProvider,
+    HostStoreAdapter,
+    PagedStoreAdapter,
     PartialBatchError,
     StoreCompressionAdapter,
     StoreManifest,
@@ -174,6 +176,7 @@ def test_native_deflate_bridge_and_refusal() -> None:
 
     store = _NativeStore()
     adapter = StoreCompressionAdapter(store)
+    assert isinstance(adapter, HostStoreAdapter)
     assert all(r.ok for r in adapter.put_batch(["a", "b"], [b"hello-a", b"hello-b"]))
     store.data[store.compressed_storage_key("b")] = b"CORRUPT"
     dst_a = bytearray(16)
@@ -987,6 +990,7 @@ def test_header_capacity_and_retryable_cleanup():
     stopped = []
     provider.shutdown = lambda: stopped.append(True)
     a = StoreCompressionAdapter(store, provider, slicer=BatchSlicer(1))
+    assert isinstance(a, PagedStoreAdapter)
     [(base, size)] = a.register_header_buffers()
     a.slicer.max_items = 32
     assert a.get_paged_blocks(
@@ -995,12 +999,18 @@ def test_header_capacity_and_retryable_cleanup():
     with pytest.raises(IndexError):
         a._hdr_span(1)
     with patch.object(
-        a._slot_pool, "begin_close", side_effect=RuntimeError("slot drain")
-    ):
+        a._slot_pool,
+        "begin_close",
+        wraps=a._slot_pool.begin_close,
+        side_effect=RuntimeError("slot drain"),
+    ) as drain:
         with pytest.raises(CompressionError, match="slot drain.*unregister_buffer"):
-            a.close()
-    assert stopped == [True] and released == [base]
-    a.close()
+            a.close(drain_timeout=1)
+        drain.assert_called_once_with(drain_timeout=1)
+        assert stopped == [True] and released == [base]
+        drain.side_effect = None
+        a.close(drain_timeout=2)
+        drain.assert_called_with(drain_timeout=2)
     a.close()
     assert stopped == [True] and released == [base, base]
 
