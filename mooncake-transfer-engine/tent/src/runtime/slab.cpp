@@ -15,18 +15,41 @@
 #include "tent/runtime/slab.h"
 
 #include <atomic>
-#include <unordered_map>
+#include <memory>
 
 namespace mooncake {
 namespace tent {
 
-static std::atomic<uint64_t> g_next_slab_index(1);
-thread_local std::unordered_map<uint64_t, SlabBase::ThreadLocal> tl_slice_set;
+namespace {
+struct SlotRegistry {
+    std::mutex mutex;
+    std::vector<size_t> free_slots;
+    size_t next_slot = 0;
+    std::atomic<uint64_t> next_gen{1};
+};
+
+// Intentionally leaked to avoid static destruction order fiasco when
+// function-local static Slab<T> singletons are destroyed at process exit.
+SlotRegistry &getSlotRegistry() {
+    static auto *registry = new SlotRegistry();
+    return *registry;
+}
+
+thread_local std::vector<std::unique_ptr<SlabBase::ThreadLocal>> tl_slabs;
+}  // namespace
 
 SlabBase::SlabBase(size_t block_size)
-    : block_size_(block_size),
-      slab_index_(g_next_slab_index.fetch_add(1, std::memory_order_relaxed)),
-      state_(std::make_shared<SharedState>()) {}
+    : block_size_(block_size), state_(std::make_shared<SharedState>()) {
+    auto &reg = getSlotRegistry();
+    generation_ = reg.next_gen.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    if (!reg.free_slots.empty()) {
+        slab_index_ = reg.free_slots.back();
+        reg.free_slots.pop_back();
+    } else {
+        slab_index_ = reg.next_slot++;
+    }
+}
 
 SlabBase::~SlabBase() {
     {
@@ -34,63 +57,79 @@ SlabBase::~SlabBase() {
         state_->alive.store(false, std::memory_order_release);
         state_->free_list.clear();
     }
-    for (auto entry : alloc_list_) free(entry);
-    alloc_list_.clear();
+    state_.reset();
+    auto &reg = getSlotRegistry();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.free_slots.push_back(slab_index_);
 }
 
 SlabBase::ThreadLocal &SlabBase::getThreadLocal() {
-    auto it = tl_slice_set.find(slab_index_);
-    if (it != tl_slice_set.end()) return it->second;
-
-    // Cold path: opportunistically sweep entries whose owning SlabBase is gone.
-    for (auto cur = tl_slice_set.begin(); cur != tl_slice_set.end();) {
-        if (!cur->second.state ||
-            !cur->second.state->alive.load(std::memory_order_acquire)) {
-            cur = tl_slice_set.erase(cur);
-        } else {
-            ++cur;
+    if (slab_index_ < tl_slabs.size()) {
+        auto *slot = tl_slabs[slab_index_].get();
+        if (slot && slot->generation == generation_) {
+            return *slot;
         }
     }
-
-    auto &tl_slice = tl_slice_set.try_emplace(slab_index_).first->second;
-    tl_slice.state = state_;
-    return tl_slice;
+    return getThreadLocalSlow();
 }
 
-void *SlabBase::allocate() {
-    auto &tl_slice = getThreadLocal();
-    void *object = nullptr;
-    if (tl_slice.dequeue(object)) return object;
+SlabBase::ThreadLocal &SlabBase::getThreadLocalSlow() {
+    for (auto &entry : tl_slabs) {
+        if (entry && entry->expired()) {
+            entry.reset();
+        }
+    }
+    if (slab_index_ >= tl_slabs.size()) {
+        tl_slabs.resize(slab_index_ + 1);
+    }
+    tl_slabs[slab_index_] =
+        std::make_unique<SlabBase::ThreadLocal>(generation_, state_);
+    return *tl_slabs[slab_index_];
+}
 
+SlabBase::ThreadLocal *SlabBase::findThreadLocal() noexcept {
+    try {
+        return &getThreadLocal();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void *SlabBase::refill(ThreadLocal &local) {
     std::lock_guard<std::mutex> global_lock(state_->mutex);
-    while (!tl_slice.full() && !state_->free_list.empty()) {
-        tl_slice.enqueue(state_->free_list.front());
-        state_->free_list.pop_front();
+    while (local.size() < kTransferBatchSize && !state_->free_list.empty()) {
+        local.enqueue(state_->free_list.back());
+        state_->free_list.pop_back();
     }
 
-    if (tl_slice.empty()) {
+    if (local.empty()) {
         void *slab = malloc(kAllocateBatchSize * block_size_);
         if (!slab) return nullptr;
-        alloc_list_.push_back(slab);
+        state_->alloc_list.push_back(slab);
         for (size_t i = 0; i < kAllocateBatchSize; ++i)
-            tl_slice.enqueue((char *)slab + i * block_size_);
+            local.enqueue(static_cast<char *>(slab) + i * block_size_);
     }
 
-    tl_slice.dequeue(object);
+    void *object = nullptr;
+    local.dequeue(object);
     return object;
 }
 
-void SlabBase::deallocate(void *object) {
-    auto &tl_slice = getThreadLocal();
-    if (tl_slice.full()) {
+void SlabBase::spill(void *object, ThreadLocal &local) {
+    try {
         std::lock_guard<std::mutex> global_lock(state_->mutex);
-        while (!tl_slice.empty()) {
+        state_->free_list.reserve(state_->free_list.size() +
+                                  kTransferBatchSize);
+        for (size_t i = 0; i < kTransferBatchSize; ++i) {
             void *item = nullptr;
-            tl_slice.dequeue(item);
+            if (!local.dequeue(item)) break;
             state_->free_list.push_back(item);
         }
+        local.enqueue(object);
+    } catch (...) {
+        // Deallocation may run from destructors; never terminate on OOM.
+        // The underlying slab chunk remains tracked in state_->alloc_list.
     }
-    tl_slice.enqueue(object);
 }
 
 }  // namespace tent

@@ -95,6 +95,16 @@ struct RpcNameTraits<&MasterRpcContract::BatchGetReplicaList> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutStart> {
+    static constexpr const char* value = "BatchPiecePutStart";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPiecePutFinish> {
+    static constexpr const char* value = "BatchPiecePutFinish";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutStart> {
     static constexpr const char* value = "PutStart";
 };
@@ -430,6 +440,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchRevokeSharedKv> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchFinishLocalDiskPut> {
+    static constexpr const char* value = "BatchFinishLocalDiskPut";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::InvalidateSharedKv> {
     static constexpr const char* value = "InvalidateSharedKv";
 };
@@ -447,6 +462,11 @@ struct RpcNameTraits<&MasterRpcContract::EvictDiskReplicaIfCurrent> {
 template <>
 struct RpcNameTraits<&MasterRpcContract::BatchEvictDiskReplica> {
     static constexpr const char* value = "BatchEvictDiskReplica";
+};
+
+template <>
+struct RpcNameTraits<&MasterRpcContract::BatchEvictLocalDiskBuckets> {
+    static constexpr const char* value = "BatchEvictLocalDiskBuckets";
 };
 
 template <>
@@ -524,7 +544,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -594,7 +614,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                 metrics_->rpc_latency.observe(
                     {RpcNameTraits<ServiceMethod>::value}, latency.count());
             }
-            co_return result->result();
+            co_return std::move(result->result());
         }());
 }
 
@@ -873,6 +893,31 @@ MasterClient::BatchGetReplicaListReadOnly(
     return result;
 }
 
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                                 const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result = invoke_batch_rpc<&MasterRpcContract::BatchPiecePutStart,
+                                   PiecePutStartResponse>(
+        items.size(), client_id_, tenant_id_.value(), items, config);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPiecePutFinish(
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutFinish");
+    timer.LogRequest("items_count=", items.size());
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchPiecePutFinish, void>(
+            items.size(), client_id_, tenant_id_.value(), items);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 MasterClient::PutStart(const std::string& key,
                        const std::vector<size_t>& slice_lengths,
@@ -1001,6 +1046,22 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchFinishLocalDiskPut(
+    const std::vector<LocalDiskObjectRef>& objects, bool commit) {
+    if (objects.empty()) {
+        return {};
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchFinishLocalDiskPut");
+    timer.LogRequest("keys_count=", objects.size(), ", commit=", commit);
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchFinishLocalDiskPut, void>(
+            objects.size(), client_id_, objects, commit, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1827,6 +1888,15 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchEvictLocalDiskBuckets(
+    const std::vector<std::string>& scoped_keys,
+    const std::vector<uint32_t>& bucket_ends) {
+    return invoke_batch_rpc<&MasterRpcContract::BatchEvictLocalDiskBuckets,
+                            void>(bucket_ends.size(), client_id_, scoped_keys,
+                                  bucket_ends);
 }
 
 tl::expected<void, ErrorCode> MasterClient::PublishGatherEndpoint(

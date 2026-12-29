@@ -167,7 +167,7 @@ struct OrderedOpLogWriter::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             timed_out = weak_waiter.lock();
-            if (!timed_out || !timed_out->pending) return;
+            if (stop_requested || !timed_out || !timed_out->pending) return;
             timed_out->pending = false;
             timed_out->timer.reset();
             timed_waiters.erase(timed_out->position);
@@ -199,6 +199,18 @@ struct OrderedOpLogWriter::Impl {
             HAMetricManager::instance().update_writer_runtime(runtime_owner,
                                                               snapshot);
         }
+    }
+
+    // The stop signal owns all still-pending waits. A later backend success
+    // can advance the prefix and drain callbacks, but cannot win those waits.
+    // Called under mutex, as is TakeCoveredWaiters.
+    void RequestStopLocked() {
+        if (stop_requested) return;
+        accepting = false;
+        stop_requested = true;
+        stop_cv.notify_one();
+        retry_delay_ms = 0;
+        PublishRuntime();
     }
 
     void SealCommittedEntriesIfIdle() {
@@ -233,6 +245,7 @@ struct OrderedOpLogWriter::Impl {
     // advancing the prefix and leaves later waiters untouched.
     TakenWaiters TakeCoveredWaiters() {
         TakenWaiters covered;
+        if (stop_requested) return covered;
         auto untimed_end = untimed_waiters.upper_bound(durable_prefix.last_seq);
         for (auto it = untimed_waiters.begin(); it != untimed_end;) {
             covered.untimed.insert(untimed_waiters.extract(it++));
@@ -328,9 +341,12 @@ struct OrderedOpLogWriter::Impl {
     std::optional<OrderedOpLogWriterTerminalState> terminal_state;
     mutable std::mutex mutex;
     std::condition_variable cv;
+    std::condition_variable stop_cv;  // Same mutex, only signaled at shutdown.
     bool accepting{true};
     bool running{false};
     bool stop_requested{false};
+    bool graceful_drain{false};
+    bool in_retry{false};
     bool callback_stop_requested{false};
     bool joining{false};
     bool joined{false};
@@ -355,6 +371,7 @@ struct OrderedOpLogWriter::Impl {
     std::deque<PendingEntry> callback_entries;
     std::thread writer_thread;
     std::thread callback_thread;
+    std::thread cancellation_thread;
     // Lock order: timer_pool_init_mutex -> mutex. Serializes first-time lazy
     // creation of timer_pool without holding mutex across thread startup.
     std::mutex timer_pool_init_mutex;
@@ -669,6 +686,11 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
     return future;
 }
 
+bool OrderedOpLogWriter::IsRunning() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->running && !impl_->stop_requested && !impl_->terminal_state;
+}
+
 bool OrderedOpLogWriter::IsAccepting() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->accepting;
@@ -700,12 +722,37 @@ void OrderedOpLogWriter::SetTerminalCallback(TerminalCallback callback) {
 }
 
 void OrderedOpLogWriter::Start() {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
     if (impl_->running || impl_->stop_requested) {
         return;
     }
     impl_->callback_stop_requested = false;
     impl_->running = true;
+    // No writes start until all workers have been launched successfully.
+    struct StartRollback {
+        Impl* impl;
+        std::unique_lock<std::mutex>* lock;
+        bool committed{false};
+        ~StartRollback() {
+            if (committed) {
+                return;
+            }
+            impl->callback_stop_requested = true;
+            impl->running = false;
+            std::thread callback_thread = std::move(impl->callback_thread);
+            std::thread cancellation_thread =
+                std::move(impl->cancellation_thread);
+            lock->unlock();
+            impl->cv.notify_all();
+            impl->stop_cv.notify_one();
+            if (callback_thread.joinable()) {
+                callback_thread.join();
+            }
+            if (cancellation_thread.joinable()) {
+                cancellation_thread.join();
+            }
+        }
+    } rollback{impl_.get(), &lock};
     impl_->callback_thread = std::thread([this] {
         current_writer_worker = impl_.get();
         while (true) {
@@ -742,6 +789,21 @@ void OrderedOpLogWriter::Start() {
                 callback_entry.callback(callback_entry.entry);
             }
         }
+    });
+    // Both the backend and a prior durable callback may be blocked during
+    // RPC drain. Reserve a worker at Start so cancellation depends on neither
+    // and never runs continuations on the thread signaling step-down.
+    impl_->cancellation_thread = std::thread([this] {
+        WriterWorkerScope worker_scope(impl_.get());
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        impl_->stop_cv.wait(lock, [this] {
+            return impl_->stop_requested || impl_->callback_stop_requested;
+        });
+        if (!impl_->stop_requested) return;  // Startup rolled back.
+        auto waiters = impl_->TakeAllWaiters();
+        lock.unlock();
+        Impl::CompleteWaiters(std::move(waiters),
+                              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     });
     impl_->writer_thread = std::thread([this] {
         current_writer_worker = impl_.get();
@@ -791,8 +853,14 @@ void OrderedOpLogWriter::Start() {
                 if (retry_attempt) {
                     std::optional<ErrorCode> timeout_error;
                     {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
+                        std::unique_lock<std::mutex> lock(impl_->mutex);
                         if (impl_->stop_requested) {
+                            return;
+                        }
+                        if (impl_->graceful_drain) {
+                            impl_->RequestStopLocked();
+                            lock.unlock();
+                            impl_->cv.notify_all();
                             return;
                         }
                         if (retry_deadline.has_value() &&
@@ -840,6 +908,7 @@ void OrderedOpLogWriter::Start() {
                                                  .last_seq = batch.last_seq};
                         waiters = impl_->TakeCoveredWaiters();
                         impl_->last_error = ErrorCode::OK;
+                        impl_->in_retry = false;
                         impl_->accepting = !impl_->stop_requested;
                         impl_->retry_delay_ms = 0;
                         impl_->stuck_range.reset();
@@ -887,10 +956,17 @@ void OrderedOpLogWriter::Start() {
                     if (impl_->stop_requested) {
                         return;
                     }
+                    if (impl_->graceful_drain) {
+                        impl_->RequestStopLocked();
+                        lock.unlock();
+                        impl_->cv.notify_all();
+                        return;
+                    }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                     HAMetricManager::instance().inc_batch_record_retries();
 #endif
                     ++impl_->retry_count;
+                    impl_->in_retry = true;
                     impl_->last_error = err;
                     impl_->accepting = false;
                     impl_->retry_delay_ms = retry_delay.count();
@@ -900,10 +976,16 @@ void OrderedOpLogWriter::Start() {
                         retry_deadline = std::chrono::steady_clock::now() +
                                          impl_->config.retry_timeout;
                     }
-                    if (impl_->stop_requested ||
+                    if (impl_->stop_requested || impl_->graceful_drain ||
                         impl_->cv.wait_for(lock, retry_delay, [this] {
-                            return impl_->stop_requested;
+                            return impl_->stop_requested ||
+                                   impl_->graceful_drain;
                         })) {
+                        if (!impl_->stop_requested) {
+                            impl_->RequestStopLocked();
+                            lock.unlock();
+                            impl_->cv.notify_all();
+                        }
                         return;
                     }
                 }
@@ -912,6 +994,26 @@ void OrderedOpLogWriter::Start() {
             }
         }
     });
+    rollback.committed = true;
+}
+
+void OrderedOpLogWriter::RequestStop() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->RequestStopLocked();
+    }
+    impl_->cv.notify_all();
+}
+
+void OrderedOpLogWriter::RequestGracefulDrain() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->graceful_drain = true;
+        if (impl_->in_retry) {
+            impl_->RequestStopLocked();
+        }
+    }
+    impl_->cv.notify_all();
 }
 
 void OrderedOpLogWriter::Stop() {
@@ -922,10 +1024,7 @@ void OrderedOpLogWriter::Stop() {
     ErrorCode waiter_error;
     {
         std::unique_lock<std::mutex> lock(impl_->mutex);
-        impl_->accepting = false;
-        impl_->stop_requested = true;
-        impl_->retry_delay_ms = 0;
-        impl_->PublishRuntime();
+        impl_->RequestStopLocked();
         const auto caller = std::this_thread::get_id();
         // Worker callbacks can request shutdown, but cannot wait for a joiner
         // that may itself be joining this worker. The owner completes Stop.
@@ -950,6 +1049,9 @@ void OrderedOpLogWriter::Stop() {
     impl_->cv.notify_all();
     Impl::CompleteWaiters(std::move(waiters), waiter_error);
     if (worker) return;
+    if (impl_->cancellation_thread.joinable()) {
+        impl_->cancellation_thread.join();
+    }
     if (pool_to_stop) {
         pool_to_stop->Stop();
         pool_to_stop.reset();

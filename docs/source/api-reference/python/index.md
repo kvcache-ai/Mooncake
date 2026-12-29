@@ -13,10 +13,10 @@
 :maxdepth: 1
 :hidden:
 
-store-rs
-mooncake-store
-dataproto-structured-object-transfer
-transfer-engine
-conductor
-ep-backend
+Store-RS <store-rs>
+Mooncake Store <mooncake-store>
+DataProto <dataproto-structured-object-transfer>
+Transfer Engine <transfer-engine>
+Conductor <conductor>
+Mooncake EP and PG <ep-backend>
 :::

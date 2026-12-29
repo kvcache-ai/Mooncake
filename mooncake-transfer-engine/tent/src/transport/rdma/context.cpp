@@ -34,7 +34,7 @@
 #include <dlfcn.h>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include "tent/platform/cuda_utils.h"
 #endif
@@ -397,9 +397,28 @@ int RdmaContext::enable() {
     }
 
     // Create dedicated notification CQ
+    notify_comp_channel_ = verbs_.ibv_create_comp_channel(native_context_);
+    if (!notify_comp_channel_) {
+        PLOG(WARNING) << "ibv_create_comp_channel for notifications on "
+                      << device_name_ << ", polling the notification CQ";
+    } else {
+        const int flags = fcntl(notify_comp_channel_->fd, F_GETFL);
+        if (flags < 0 ||
+            fcntl(notify_comp_channel_->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            PLOG(WARNING) << "fcntl O_NONBLOCK on the notification channel of "
+                          << device_name_ << ", polling the notification CQ";
+            verbs_.ibv_destroy_comp_channel(notify_comp_channel_);
+            notify_comp_channel_ = nullptr;
+        }
+    }
+    const int notify_comp_vector =
+        native_context_->num_comp_vectors == 0
+            ? 0
+            : params_->device.num_cq_list % native_context_->num_comp_vectors;
     notify_cq_ = new RdmaCQ();
-    int notify_ret = notify_cq_->construct(this, params_->device.max_cqe,
-                                           params_->device.num_cq_list);
+    int notify_ret =
+        notify_cq_->construct(this, params_->device.max_cqe,
+                              notify_comp_channel_, notify_comp_vector);
     if (notify_ret) {
         LOG(ERROR) << "Failed to create notification CQ for " << device_name_;
         disable();
@@ -456,7 +475,8 @@ int RdmaContext::enable() {
 
 int RdmaContext::disable() {
     if (!native_context_ && !native_pd_ && event_fd_ < 0 &&
-        comp_channel_.empty() && cq_list_.empty() && !notify_cq_) {
+        comp_channel_.empty() && cq_list_.empty() && !notify_cq_ &&
+        !notify_comp_channel_) {
         LOG(WARNING) << "RDMA context " << name() << " has been deconstructed";
         return 0;
     }
@@ -490,6 +510,11 @@ void RdmaContext::cleanupResources() {
     if (notify_cq_) {
         delete notify_cq_;
         notify_cq_ = nullptr;
+    }
+    if (notify_comp_channel_) {
+        if (verbs_.ibv_destroy_comp_channel(notify_comp_channel_))
+            PLOG(ERROR) << "ibv_destroy_comp_channel";
+        notify_comp_channel_ = nullptr;
     }
 
     if (event_fd_ >= 0) {
@@ -553,41 +578,58 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     }
 
 #ifdef USE_CUDA
-    // Use ibv_reg_mr() directly only when a peer-memory module is active;
-    // otherwise fall through to the shared dma-buf export path below.
+    // Keep the existing NVIDIA peer-memory preference and explicit override.
     CUmemorytype memType;
-    CUresult result = cuPointerGetAttribute(
+    CUresult result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
-    if (result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE &&
-        useCudaPeerMemoryModule()) {
-        // Get device ordinal and set primary context current
+    const bool cuda_device =
+        result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE;
+    auto register_cuda_mr = [&]() -> MemReg {
+        // Get device ordinal and set primary context current, preserving the
+        // caller thread's CUcontext on every exit path.
         unsigned int devOrd = 0;
-        result = cuPointerGetAttribute(
+        result = MOONCAKE_CUDA_SYMBOL(cuPointerGetAttribute)(
             &devOrd, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, (CUdeviceptr)addr);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to get CUDA device ordinal: " << result;
             return nullptr;
         }
 
+        CUcontext caller_ctx = nullptr;
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&caller_ctx);
+        if (result != CUDA_SUCCESS) {
+            LOG(ERROR) << "Failed to get current CUDA context: " << result;
+            return nullptr;
+        }
+
         CUdevice cuDev;
-        result = cuDeviceGet(&cuDev, devOrd);
+        result = MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cuDev, devOrd);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to get CUDA device: " << result;
             return nullptr;
         }
 
         CUcontext cuCtx;
-        result = cuDevicePrimaryCtxRetain(&cuCtx, cuDev);
+        result = MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&cuCtx, cuDev);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to retain CUDA primary context: " << result;
             return nullptr;
         }
 
-        result = cuCtxSetCurrent(cuCtx);
+        auto restore_ctx = [&]() {
+            CUresult set_rc = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller_ctx);
+            if (set_rc != CUDA_SUCCESS) {
+                LOG(WARNING)
+                    << "Failed to restore caller CUDA context: " << set_rc;
+            }
+            MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cuDev);
+        };
+
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(cuCtx);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR) << "Failed to set CUDA context current: " << result;
-            cuDevicePrimaryCtxRelease(cuDev);
+            restore_ctx();
             return nullptr;
         }
 
@@ -595,19 +637,29 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         ibv_mr* entry =
             verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
 
-        // Release primary context reference
-        cuDevicePrimaryCtxRelease(cuDev);
+        restore_ctx();
 
         if (!entry) {
             const void* end = static_cast<const char*>(addr) + length;
-            PLOG(ERROR) << "Failed to register GPU memory from " << addr
-                        << " to " << end << " in RDMA device " << device_name_;
+            PLOG(WARNING) << "Failed to register GPU memory from " << addr
+                          << " to " << end << " in RDMA device "
+                          << device_name_;
             return nullptr;
         }
         mr_set_mutex_.lock();
         mr_set_.insert(entry);
         mr_set_mutex_.unlock();
         return entry;
+    };
+    const bool has_shared_dmabuf = shared_export && shared_export->fd >= 0;
+    bool peermem_attempted = false;
+    if (cuda_device && !has_shared_dmabuf && useCudaPeerMemoryModule()) {
+        peermem_attempted = true;
+        if (MemReg entry = register_cuda_mr()) return entry;
+        // When the caller passed an empty shared_export (multi-NIC batch
+        // registration), return nullptr so it can coordinate one shared
+        // DMA-BUF export across all NICs instead of exporting privately here.
+        if (shared_export) return nullptr;
     }
 #endif
 
@@ -656,11 +708,21 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         }
     }
 
+#ifdef USE_CUDA
+    // No DMA-BUF registration was available for this buffer. Only now
+    // consider the additional PPU peer-memory provider.
+    if (cuda_device && !peermem_attempted &&
+        useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true))
+        return register_cuda_mr();
+#endif
+
     // Device memory without peer-memory must not reach the plain host MR path
     // when dma-buf verbs or export are unavailable. The engine may still use a
     // separate host stage buffer.
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
-    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
+    if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA ||
+        memory_type == MTYPE_TPU)
+        return nullptr;
 
     // Standard CPU memory registration
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
@@ -822,11 +884,35 @@ RdmaAddressRefreshResult RdmaContext::refreshAddress(
     return RdmaAddressRefreshResult::CHANGED;
 }
 
+int RdmaContext::notifyEventFd() const {
+    return notify_comp_channel_ ? notify_comp_channel_->fd : -1;
+}
+
+bool RdmaContext::armNotifyCq() {
+    if (!notify_cq_ || !notify_comp_channel_) return false;
+    const int ret = ibv_req_notify_cq(notify_cq_->cq(), 0);
+    if (ret) {
+        LOG(WARNING) << "ibv_req_notify_cq on the notification CQ of "
+                     << device_name_ << ": " << strerror(ret);
+        return false;
+    }
+    return true;
+}
+
+void RdmaContext::consumeNotifyEvents() {
+    if (!notify_comp_channel_) return;
+    ibv_cq* cq = nullptr;
+    void* cq_context = nullptr;
+    while (verbs_.ibv_get_cq_event(notify_comp_channel_, &cq, &cq_context) == 0)
+        verbs_.ibv_ack_cq_events(cq, 1);
+}
+
 RdmaCQ* RdmaContext::cq(int index) {
     // params_ is null until construct(): an inert context has no CQs.
-    if (!params_ || index < 0 || index >= params_->device.num_cq_list)
+    if (!params_ || index < 0 || index >= params_->device.num_cq_list ||
+        index >= static_cast<int>(cq_list_.size()))
         return nullptr;
-    return cq_list_.empty() ? nullptr : cq_list_[index];
+    return cq_list_[index];
 }
 
 int RdmaContext::openDevice(const std::string& device_name, uint8_t port) {

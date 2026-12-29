@@ -1310,15 +1310,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mooncake-store-authority"
+version = "0.1.0"
+dependencies = [
+ "hashlink",
+ "mooncake-store-core",
+ "parking_lot",
+]
+
+[[package]]
 name = "mooncake-store-client"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "futures-util",
  "io-uring",
  "is-terminal",
  "libc",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
+ "mooncake-store-peer-rpc",
  "mooncake-store-route",
  "mooncake-store-rs-metadata",
  "mooncake-store-rs-transport",
@@ -1329,15 +1339,10 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "proptest",
- "prost 0.13.5",
- "protoc-bin-vendored",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
- "tokio-stream",
- "tonic 0.12.3",
- "tonic-build",
  "tracing",
  "tracing-subscriber",
  "xxhash-rust",
@@ -1347,9 +1352,11 @@ dependencies = [
 name = "mooncake-store-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1361,6 +1368,33 @@ dependencies = [
  "mooncake-store-rs-metadata",
  "mooncake-store-rs-transport",
  "redis",
+]
+
+[[package]]
+name = "mooncake-store-lifecycle"
+version = "0.1.0"
+dependencies = [
+ "mooncake-store-core",
+ "parking_lot",
+ "tracing",
+]
+
+[[package]]
+name = "mooncake-store-peer-rpc"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "mooncake-store-core",
+ "mooncake-store-route",
+ "mooncake-store-rs-metadata",
+ "parking_lot",
+ "prost 0.13.5",
+ "protoc-bin-vendored",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tonic-build",
+ "tracing",
 ]
 
 [[package]]
@@ -1384,7 +1418,7 @@ name = "mooncake-store-route"
 version = "0.1.0"
 dependencies = [
  "dashmap",
- "hashlink",
+ "mooncake-store-authority",
  "mooncake-store-core",
  "mooncake-store-rs-metadata",
  "parking_lot",
@@ -1447,6 +1481,7 @@ dependencies = [
  "libc",
  "mooncake-store-client",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
  "mooncake-store-rs-metadata",
  "mooncake-store-rs-transport",
  "parking_lot",

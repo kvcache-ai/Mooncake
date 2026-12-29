@@ -5,11 +5,11 @@
 // Exercises route-layer contracts:
 //   - CAS: version mismatch conflict, sequential updates, cross-tenant
 //     independence
-//   - query_route: default-tenant scope, tenant isolation, post-overwrite
-//     reflection, post-remove absence
-//   - RouteVersion monotonicity across overwrites and reset-on-remove
+//   - query_route: default-tenant scope, tenant isolation, duplicate-put
+//     stability, post-remove absence
+//   - RouteVersion monotonicity across remove-and-reinsert cycles
 //   - get_into: exact/oversize/undersize buffers, tenant round-trip
-//   - get_size: post-overwrite size, nonexistent
+//   - get_size: duplicate-put stability, nonexistent, tenant isolation
 //   - PlacementPlanner: input validation (zero replicas, too many replicas)
 
 use std::sync::Arc;
@@ -104,19 +104,25 @@ fn cas_route_sequential_updates() {
         .expect("some");
     let v1 = r1.version;
 
-    client.put("cas-seq-key", b"v2").expect("overwrite v2");
+    let error = client
+        .put("cas-seq-key", b"v2")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
     let r2 = client
         .query_route("cas-seq-key")
         .expect("query")
         .expect("some");
-    assert!(r2.version > v1, "overwrite must bump version");
+    assert_eq!(r2.version, v1, "duplicate put must preserve route version");
 
-    client.put("cas-seq-key", b"v3").expect("overwrite v3");
+    let error = client
+        .put("cas-seq-key", b"v3")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
     let r3 = client
         .query_route("cas-seq-key")
         .expect("query")
         .expect("some");
-    assert!(r3.version > r2.version, "second overwrite must bump again");
+    assert_eq!(r3.version, r2.version);
 }
 
 #[test]
@@ -141,7 +147,7 @@ fn cas_route_in_tenant_different_tenants_independent() {
 }
 
 // ===========================================================================
-// query_route — default tenant, isolation, overwrites, post-remove absence
+// query_route — default tenant, isolation, duplicate puts, post-remove absence
 // ===========================================================================
 
 #[test]
@@ -200,15 +206,16 @@ fn query_route_in_tenant_isolates_correctly() {
 }
 
 #[test]
-fn query_route_reflects_latest_version_after_overwrite() {
+fn query_route_is_unchanged_after_duplicate_put() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let client = build_local_writer(&meta, "qr-latest", 8 * 1024);
 
     client.put("k", b"v1").expect("v1");
     let v1 = client.query_route("k").expect("q").expect("some").version;
-    client.put("k", b"v2").expect("v2");
+    let error = client.put("k", b"v2").expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
     let v2 = client.query_route("k").expect("q").expect("some").version;
-    assert!(v2 > v1, "query_route must reflect latest version");
+    assert_eq!(v2, v1, "duplicate put must preserve the original route");
 }
 
 #[test]
@@ -227,12 +234,15 @@ fn query_route_returns_none_after_remove() {
 // ===========================================================================
 
 #[test]
-fn route_version_increases_monotonically_across_10_overwrites() {
+fn route_version_increases_monotonically_across_remove_and_reinsert() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let client = build_local_writer(&meta, "rv-mono", 64 * 1024);
 
     let mut prev = mooncake_store_core::RouteVersion(0);
     for i in 0..10 {
+        if i > 0 {
+            client.remove("rv-key", false).expect("remove");
+        }
         client
             .put("rv-key", format!("v{i}").as_bytes())
             .expect("put");
@@ -241,7 +251,7 @@ fn route_version_increases_monotonically_across_10_overwrites() {
             .expect("q")
             .expect("some")
             .version;
-        assert!(v > prev, "version must strictly increase on overwrite");
+        assert!(v > prev, "version must strictly increase after reinsert");
         prev = v;
     }
 }
@@ -257,7 +267,6 @@ fn put_remove_put_version_continues_to_increment() {
         .expect("q")
         .expect("some")
         .version;
-    client.put("rkey", b"v2").expect("overwrite");
     client.remove("rkey", false).expect("remove");
     client.put("rkey", b"new").expect("re-insert");
 
@@ -351,14 +360,17 @@ fn get_into_in_tenant_round_trip() {
 // ===========================================================================
 
 #[test]
-fn get_size_after_overwrite_reflects_new_size() {
+fn get_size_after_duplicate_put_reflects_original_size() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let client = build_local_writer(&meta, "gs-ow", 8 * 1024);
 
     client.put("gs-key", b"short").expect("put short");
     assert_eq!(client.get_size("gs-key").expect("size"), 5);
-    client.put("gs-key", b"longer-value").expect("put longer");
-    assert_eq!(client.get_size("gs-key").expect("size after overwrite"), 12);
+    let error = client
+        .put("gs-key", b"longer-value")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(client.get_size("gs-key").expect("size after conflict"), 5);
 }
 
 #[test]

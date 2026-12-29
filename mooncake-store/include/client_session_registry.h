@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "client_liveness.h"
+#include "timer_scheduler.h"
 #include "types.h"
 
 namespace mooncake {
@@ -142,6 +143,9 @@ class ClientSessionRegistry {
     // Stop joins expiry before closing publication and waking consumers.
     // Start reopens publication. Lifecycle calls must be serialized.
     void Start();
+    // Signal expiry without joining or closing the queue. Stop() lets the
+    // final pass publish, then consumers can drain it with PopExpired().
+    void RequestStop();
     void Stop();
 
    private:
@@ -316,7 +320,6 @@ class ClientSessionRegistry {
     // skipped while restore/reset holds the lifecycle barrier -- expiry is
     // frozen there, heartbeats and lookups are not.
     void ExpireSessions(Clock::time_point now);
-    void ExpiryThreadFunc();
 
     // Membership-changing operations take this before any other lock.
     // Registration/removal share it; restore/reset own it exclusively.
@@ -333,10 +336,8 @@ class ClientSessionRegistry {
     const Clock::duration active_ttl_;
     const Clock::duration suspicion_ttl_;
     const std::function<bool()> admits_expiry_;
-    std::mutex expiry_mutex_;
-    std::condition_variable expiry_cv_;
-    bool expiry_stopping_{false};
-    std::thread expiry_thread_;
+    TimerScheduler expiry_scheduler_{1};
+    TimerScheduler::TimerPtr expiry_timer_;
 };
 
 class ClientSessionRegistry::SessionGuard {

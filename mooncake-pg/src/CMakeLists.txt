@@ -18,6 +18,7 @@ if(USE_CUDA)
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/oneshot/one_shot_all_reduce.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/tree/tree_all_reduce.cu"
       "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_collective/algorithms/twoshot/two_shot_all_reduce.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/device_comm/device_transfer/routes/nccl_device_route/nccl_device_route.cu"
   )
 elseif(USE_MUSA OR USE_MACA)
   set(_pg_device_object "${CMAKE_CURRENT_BINARY_DIR}/mooncake_worker_device.o")
@@ -95,10 +96,34 @@ elseif(USE_MUSA OR USE_MACA)
   set_source_files_properties("${_pg_device_object}"
                               PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   set(_pg_device_input "${_pg_device_object}")
+elseif(USE_XPU)
+  # SYCL versions of the legacy worker kernels, plus the CUDA-style runtime the
+  # host core calls on XPU. Both need the SYCL runtime; the host core does not.
+  set(MOONCAKE_PG_XPU_AOT_DEVICES
+      "bmg"
+      CACHE
+        STRING
+        "Intel GPUs to compile the XPU PG kernels ahead of time for (ocloc -device list, e.g. bmg,pvc); others JIT-compile on first use. Empty: JIT only"
+  )
+  if(MOONCAKE_PG_XPU_AOT_DEVICES)
+    # icpx generates ahead-of-time device code by calling ocloc, which ships
+    # with the GPU driver (intel-ocloc) rather than with oneAPI.
+    find_program(MOONCAKE_PG_OCLOC ocloc)
+    if(NOT MOONCAKE_PG_OCLOC)
+      message(
+        WARNING
+          "ocloc was not found: the XPU PG kernels will JIT-compile on first use instead of ahead of time for '${MOONCAKE_PG_XPU_AOT_DEVICES}'. Install intel-ocloc to compile them ahead of time."
+      )
+      set(MOONCAKE_PG_XPU_AOT_DEVICES "")
+    endif()
+  endif()
+  set(_pg_device_input "${CMAKE_CURRENT_SOURCE_DIR}/xpu/mooncake_worker_xpu.cpp"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/xpu/pg_xpu_runtime.cpp")
 else()
   message(
     FATAL_ERROR
-      "Mooncake PG currently requires one of USE_CUDA, USE_MUSA, or USE_MACA")
+      "Mooncake PG currently requires one of USE_CUDA, USE_MUSA, USE_MACA, or USE_XPU"
+  )
 endif()
 
 # Keep the GPU fatbin out of the host core so auditwheel can safely repair the
@@ -130,6 +155,31 @@ elseif(USE_MACA)
   endif()
   set_target_properties(mooncake_pg_device PROPERTIES LINKER_LANGUAGE CXX)
   target_link_libraries(mooncake_pg_device PRIVATE ${MACA_RUNTIME_LIBS})
+elseif(USE_XPU)
+  set(_pg_xpu_sycl_flags -fsycl)
+  if(MOONCAKE_PG_XPU_AOT_DEVICES)
+    list(
+      APPEND
+      _pg_xpu_sycl_flags
+      -fsycl-targets=spir64_gen,spir64
+      "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${MOONCAKE_PG_XPU_AOT_DEVICES}\""
+    )
+  endif()
+  # Ahead-of-time device code is generated at link time, so the link needs the
+  # same flags as the compile.
+  target_compile_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
+  target_link_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
+  target_compile_features(mooncake_pg_device PRIVATE cxx_std_20)
+  # xpuMalloc and xpuFree call Level Zero directly.
+  find_library(MOONCAKE_PG_ZE_LOADER ze_loader)
+  if(NOT MOONCAKE_PG_ZE_LOADER)
+    message(FATAL_ERROR "Mooncake PG on XPU needs the Level Zero loader "
+                        "(libze_loader)")
+  endif()
+  target_link_libraries(mooncake_pg_device PRIVATE ${MOONCAKE_PG_ZE_LOADER})
+  # Link no library that auditwheel bundles, such as glog: the wheel adds this
+  # library after the repair, so it would keep the library's original name.
+  # The Level Zero loader is excluded from the repair, as for the XPU EP.
 endif()
 
 set_target_properties(
@@ -165,6 +215,7 @@ if(USE_CUDA)
       device_comm/device_transfer/transfer_service.cpp
       device_comm/device_transfer/routes/p2p_route/p2p_route.cpp
       device_comm/device_transfer/routes/rdma_route/rdma_route.cpp
+      device_comm/device_transfer/routes/nccl_device_route/nccl_device_route.cpp
       device_comm/device_transfer/routes/host_proxy_route/host_proxy_route.cpp
       device_comm/device_transfer/routes/host_proxy_route/host_transfer_proxy.cpp
       device_comm/device_collective/device_collective.cpp
@@ -191,6 +242,19 @@ if(USE_MACA)
                         "${MACA_ROOT}/include/mcr")
 endif()
 target_link_libraries(mooncake_pg PRIVATE transfer_engine mooncake_pg_device)
+
+# PG uses ncclGin::wait(..., timeoutCycles) to wait for local transfer
+# completion with a timeout. For puts, completion allows source buffer reuse.
+if(USE_NCCL_DEVICE)
+  if(NCCLDevice_VERSION VERSION_LESS "2.31.2")
+    message(
+      FATAL_ERROR
+        "PG NCCL device route requires NCCL >= 2.31.2 "
+        "for ncclGin::wait() with a timeout; " "found ${NCCLDevice_VERSION}")
+  endif()
+  target_link_libraries(mooncake_pg PRIVATE NCCL::nccl)
+  target_link_libraries(mooncake_pg_device PRIVATE NCCL::nccl)
+endif()
 
 set_target_properties(
   mooncake_pg

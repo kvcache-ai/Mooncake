@@ -6,6 +6,40 @@
 namespace mooncake {
 namespace device {
 
+namespace {
+
+// Where one range is copied. A null accelerator means host to host.
+struct CopyRoute {
+    const AcceleratorDevice* accelerator = nullptr;
+    int32_t device_id = -1;
+    CopyDirection direction = CopyDirection::kHostToHost;
+
+    bool operator==(const CopyRoute&) const = default;
+};
+
+// False if source and destination belong to different accelerator runtimes.
+bool FindCopyRoute(const RuntimeAccelerator& runtime_accelerator,
+                   const CopyRange& range, CopyRoute* route) {
+    PointerInfo src_info, dst_info;
+    auto* src_device =
+        runtime_accelerator.FindDeviceForPointer(range.src, &src_info);
+    auto* dst_device =
+        runtime_accelerator.FindDeviceForPointer(range.dst, &dst_info);
+    if (src_device && dst_device && src_device != dst_device) return false;
+    if (src_device) {
+        *route = {src_device, src_info.device_id,
+                  dst_device ? CopyDirection::kDeviceToDevice
+                             : CopyDirection::kDeviceToHost};
+    } else if (dst_device) {
+        *route = {dst_device, dst_info.device_id, CopyDirection::kHostToDevice};
+    } else {
+        *route = {};
+    }
+    return true;
+}
+
+}  // namespace
+
 RuntimeAccelerator::RuntimeAccelerator(
     std::vector<const AcceleratorDevice*> devices)
     : devices_(std::move(devices)) {}
@@ -69,6 +103,44 @@ bool RuntimeAccelerator::CopyAuto(void* dst, const void* src,
     const auto& info = dst_device ? dst_info : src_info;
     accelerator->SetContext(info.device_id);
     return accelerator->Copy(dst, src, size, CopyDirection::kAuto);
+}
+
+bool RuntimeAccelerator::CopyAuto(std::span<const CopyRange> ranges) const {
+    if (devices_.empty()) {
+        for (const auto& range : ranges) {
+            std::memcpy(range.dst, range.src, range.size);
+        }
+        return true;
+    }
+    // `next` is the route of ranges[i + count], so each range is classified
+    // once.
+    CopyRoute next;
+    bool next_ok = !ranges.empty() && FindCopyRoute(*this, ranges[0], &next);
+    for (size_t i = 0; i < ranges.size();) {
+        if (!next_ok) return false;
+        const CopyRoute route = next;
+        size_t count = 1;
+        while (i + count < ranges.size()) {
+            next_ok = FindCopyRoute(*this, ranges[i + count], &next);
+            if (!next_ok || !route.accelerator || next != route) break;
+            ++count;
+        }
+        const auto& first = ranges[i];
+        if (!route.accelerator) {
+            std::memcpy(first.dst, first.src, first.size);
+        } else {
+            route.accelerator->SetContext(route.device_id);
+            const bool copied =
+                count == 1
+                    ? route.accelerator->Copy(first.dst, first.src, first.size,
+                                              route.direction)
+                    : route.accelerator->CopyBatch(ranges.subspan(i, count),
+                                                   route.direction);
+            if (!copied) return false;
+        }
+        i += count;
+    }
+    return true;
 }
 
 }  // namespace device

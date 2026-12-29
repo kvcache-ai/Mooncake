@@ -9,6 +9,11 @@
 
 namespace mooncake::test {
 
+ErrorCode MasterServiceTestPeer::PrepareBatchOpLogBackendForTesting(
+    std::shared_ptr<HaKvBackend> backend) {
+    return service_.ha_journal_.Prepare(std::move(backend));
+}
+
 ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {
     // Explicit test injection keeps the zero-view fixture API. A configured
@@ -45,23 +50,18 @@ void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
 }
 
 void MasterServiceTestPeer::RunDfsEvictionForTesting() {
-    service_.RunDfsEviction();
+    service_.dfs_manager_.RunEvictionForTesting();
 }
 
 void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
-    service_.enable_dfs_ = true;
-    service_.use_kvcs_ = true;
-    service_.dfs_kvcs_capacity_provider_ = std::move(provider);
-    service_.dfs_kvcs_eviction_enabled_ = eviction_enabled;
-    service_.dfs_kvcs_eviction_high_watermark_ = high_watermark;
-    service_.dfs_kvcs_eviction_low_watermark_ = low_watermark;
-    service_.InitKvcsDfsEviction();
+    service_.ConfigureKvcsForTesting(std::move(provider), eviction_enabled,
+                                     high_watermark, low_watermark);
 }
 
 void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
-    service_.RefreshKvcsDfsUsage();
+    service_.kvcs_manager_.RefreshAndEvictForTesting();
 }
 
 void MasterServiceTestPeer::CleanupHttpMetadataForTesting(
@@ -77,11 +77,11 @@ size_t MasterServiceTestPeer::HttpMetadataCleanupQueueSizeForTesting() const {
 void MasterServiceTestPeer::RunTenantEvictForTesting() {
     // The policy throttles its pass; a test asks for one now.
     service_.tenant_quota_policy_->next_eviction_check_ = {};
-    service_.tenant_quota_policy_->OnMaintenance();
+    service_.RunTenantEviction();
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
-    service_.kv_track_tenant_epochs_ = enabled;
+    service_.kv_event_publisher_.SetEpochTrackingForTesting(enabled);
 }
 
 void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
@@ -90,12 +90,11 @@ void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedPublishedForTesting() const {
-    return service_.kv_cleared_published_.load(std::memory_order_relaxed);
+    return service_.kv_event_publisher_.cleared_published_count();
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedSuppressedForTesting() const {
-    return service_.kv_cleared_suppressed_by_epoch_.load(
-        std::memory_order_relaxed);
+    return service_.kv_event_publisher_.cleared_suppressed_count();
 }
 
 void MasterServiceTestPeer::SetNoFProbeFnForTesting(
@@ -249,11 +248,11 @@ void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
         }
         job = it->second;
     }
-    service.drain_job_deadline_scheduler_.RemoveIf(
+    service.drain_job_deadlines_.RemoveIf(
         [&](const std::weak_ptr<MasterService::DrainJob>& weak_job) {
             return weak_job.lock() == job;
         });
-    service.drain_job_deadline_scheduler_.Schedule(job, deadline);
+    service.drain_job_deadlines_.Schedule(job, deadline);
 }
 
 bool MasterServiceTestPeer::SetPutStartTimeForTesting(

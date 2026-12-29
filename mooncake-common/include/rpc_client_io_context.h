@@ -150,6 +150,7 @@ SharedPoolRegistryImpl(
         key.append(std::to_string(value));
     };
     append_knob(config.max_connection);
+    append_knob(config.reuse_limit);
     append_knob(config.connect_retry_count);
     append_knob(config.reconnect_wait_time.count());
     append_knob(config.client_config.connect_timeout_duration.count());

@@ -42,6 +42,7 @@ impl NofManagedStorageBackend {
                     value: write.payload,
                     checksum: write.cold_backing.checksum,
                     route_identity: write.route.map(|route| NofManagedRouteIdentity {
+                        storage_policy: route.storage_policy.clone(),
                         key: route.key.clone(),
                         namespace: route.namespace.clone(),
                         logical_key: route.logical_key.clone(),

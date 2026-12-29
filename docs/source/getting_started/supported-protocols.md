@@ -12,6 +12,7 @@ Mooncake Transfer Engine supports multiple communication protocols for data tran
 | **cxi** | HPE Slingshot Cassini NIC | Slingshot transfers via libfabric's CXI provider | ✅ Primary (classic TE) |
 | **nvmeof** | NVMe-oF capable storage | Direct NVMe storage access | ⚠️ Advanced |
 | **nvlink** | NVIDIA MNNVL | Inter-node GPU communication | ⚠️ Advanced |
+| **mnnvl** (native TENT) | Inter-node fabrics that support CUDA FABRIC handles, such as NVIDIA MNNVL and T-Head ICN | Cross-node reads and writes to exported device memory | Native TENT C API tested on [T-Head ZW-M890P](../performance/mooncake/thead-ppu-icn.md); Python not tested here |
 | **musa** | Moore Threads GPU + MTLink | Intra-node GPU IPC/P2P | ⚠️ Advanced |
 | **nvlink_intra** | NVIDIA NVLink | Intra-node GPU communication | ⚠️ Advanced |
 | **hip** | AMD ROCm/HIP | AMD GPU communication | ⚠️ Advanced |
@@ -561,15 +562,22 @@ planned as a follow-up.
   (see `tpu_pjrt_abi.h`). The adapter is resolved at runtime via `dlopen`; its
   path defaults to `libmooncake_tpu_pjrt.so` and can be overridden with the
   `MC_TPU_PJRT_LIB` environment variable. No PJRT/TPU SDK is required at build
-  time.
+  time. When the adapter and buffer provider (`tpu_buffer_provider.h`) expose
+  the optional `dma_map`/`dma_unmap` callbacks, TENT also DMA-maps its own host
+  staging pools (never user host memory); adapters or providers without them
+  still work, with slower HBM ↔ host copies.
 - An RDMA (or TCP) transport enabled for the host ↔ host hop.
 
 **Design notes:**
 - TPU memory is reported as a distinct memory type (`tpu:N` locations); the
   staging policy routes the local HBM ↔ host copy to the TPU device-copy
   transport and the cross-node hop to RDMA/TCP.
-- DMA-mapped (pinned) staging buffers for true async device DMA are a planned
-  performance follow-up.
+- `TpuTransport` runs local HBM ↔ host copies on a background thread pool
+  configured by `transports/tpu/max_concurrent_tasks` (default `4`, valid range
+  `> 0`; non-positive values fail installation with `InvalidArgument`).
+- TENT DMA-maps its own host staging pools while they are registered and unmaps
+  them on unregister or `TransferEngine` teardown; destroy the `TransferEngine`
+  before explicitly shutting down the TPU/PJRT runtime.
 
 (intel-xpu-transport)=
 ### Intel XPU Transport (xpu)
@@ -821,14 +829,14 @@ If a protocol fails to initialize:
 :maxdepth: 1
 :hidden:
 
-../design/transfer-engine/transport/efa_transport
-../design/transfer-engine/transport/ascend_direct_transport
-../design/transfer-engine/transport/ascend_transport
-../design/transfer-engine/transport/heterogeneous_ascend
-../design/transfer-engine/transport/kunpeng_ub_transport
-../design/transfer-engine/transport/sunrise_link_transport
-../design/transfer-engine/transport/flagcx_transport
-../design/transfer-engine/transport/mpcomm_transport
-../design/transfer-engine/transport/memfabric_transport
-../design/transfer-engine/transport/mnnvl_transport
+AWS EFA <../design/transfer-engine/transport/efa_transport>
+Ascend Direct <../design/transfer-engine/transport/ascend_direct_transport>
+Ascend <../design/transfer-engine/transport/ascend_transport>
+Heterogeneous Ascend <../design/transfer-engine/transport/heterogeneous_ascend>
+Kunpeng UB <../design/transfer-engine/transport/kunpeng_ub_transport>
+Sunrise Link <../design/transfer-engine/transport/sunrise_link_transport>
+FlagCX <../design/transfer-engine/transport/flagcx_transport>
+MPComm <../design/transfer-engine/transport/mpcomm_transport>
+MemFabric <../design/transfer-engine/transport/memfabric_transport>
+MNNVL <../design/transfer-engine/transport/mnnvl_transport>
 :::

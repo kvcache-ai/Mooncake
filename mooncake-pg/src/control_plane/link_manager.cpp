@@ -2,12 +2,12 @@
 
 #include <cstring>
 
-#ifndef USE_MUSA
+#if !defined(USE_MUSA) && !defined(USE_XPU)
 #include <cuda.h>
 #include <cuda_runtime.h>
 #endif
 
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 #include <transfer_engine.h>
 
 #include "memory_location.h"
@@ -15,7 +15,7 @@
 
 namespace mooncake {
 
-#ifndef USE_MUSA
+#if !defined(USE_MUSA) && !defined(USE_XPU)
 static bool checkSupportFabricMem() {
     const char* nvlink_ipc = getenv("MC_USE_NVLINK_IPC");
     bool fabric_enabled = nvlink_ipc && strcmp(nvlink_ipc, "0") == 0;
@@ -27,7 +27,7 @@ static bool checkSupportFabricMem() {
 
     for (int dev = 0; dev < num_devices; ++dev) {
         int supported = 0;
-        cuDeviceGetAttribute(
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev);
         if (!supported) return false;
     }

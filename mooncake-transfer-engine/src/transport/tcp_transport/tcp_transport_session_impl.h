@@ -42,6 +42,238 @@ static size_t getChunkSize() {
     return val;
 }
 
+static bool parseTcpBoolEnv(const char* name, const char* env_value,
+                            bool default_value) {
+    if (!env_value) return default_value;
+    if (auto parsed = TryParseBool(env_value)) return *parsed;
+    LOG(WARNING) << "Invalid " << name << " value: " << env_value
+                 << ", using default " << (default_value ? "true" : "false");
+    return default_value;
+}
+
+static std::optional<uint8_t> parseOptionalTcpDscp(const char* env_value) {
+    if (!env_value || env_value[0] == '\0') return std::nullopt;
+    const std::string text(env_value);
+    uint32_t parsed = 0;
+    bool valid = true;
+    for (char c : text) {
+        if (c < '0' || c > '9') {
+            valid = false;
+            break;
+        }
+        const uint32_t digit = static_cast<uint32_t>(c - '0');
+        if (parsed > (63u - digit) / 10u) {
+            valid = false;
+            break;
+        }
+        parsed = parsed * 10u + digit;
+    }
+    if (valid && parsed <= 63u) return static_cast<uint8_t>(parsed);
+    LOG(WARNING) << "Invalid MC_TCP_DSCP value: " << text
+                 << " (expected integer in [0, 63]), disabling TCP DSCP";
+    return std::nullopt;
+}
+
+static void logTcpDscpWarningRateLimited(const std::string& warning) {
+    if (warning.empty()) return;
+    static std::atomic<uint64_t> warning_count{0};
+    const uint64_t n =
+        warning_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        LOG(WARNING) << warning << " (occurrence #" << n << ")";
+    }
+}
+
+static void applyTcpFdDscp(int fd, uint8_t dscp, bool is_v6, bool is_v4_mapped,
+                           std::string* warning_out = nullptr) {
+    const int value = static_cast<int>(dscp) << 2;
+    auto record_err = [&](const char* opt_name, int err) {
+        std::string msg =
+            std::string("TcpTransport: setsockopt(") + opt_name +
+            ", dscp=" + std::to_string(static_cast<int>(dscp)) + ") failed: " +
+            std::error_code(err, std::system_category()).message();
+        if (warning_out) {
+            if (!warning_out->empty()) *warning_out += "; ";
+            *warning_out += msg;
+        } else {
+            logTcpDscpWarningRateLimited(msg);
+        }
+    };
+    if (!is_v6) {
+        if (::setsockopt(fd, IPPROTO_IP, IP_TOS, &value, sizeof(value)) != 0) {
+            record_err("IP_TOS", errno);
+        }
+        return;
+    }
+    if (::setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &value, sizeof(value)) !=
+        0) {
+        record_err("IPV6_TCLASS", errno);
+    }
+#ifdef __linux__
+    if (is_v4_mapped) {
+        // On Linux dual-stack IPv6 sockets with IPv4-mapped peers, emitted
+        // IPv4 headers read inet_sk(sk)->tos rather than np->tclass.
+        if (::setsockopt(fd, IPPROTO_IP, IP_TOS, &value, sizeof(value)) != 0) {
+            record_err("IP_TOS (IPv4-mapped)", errno);
+        }
+    }
+#else
+    (void)is_v4_mapped;
+#endif
+}
+
+static void applyTcpSocketDscp(tcpsocket& socket, uint8_t dscp, bool is_v6,
+                               bool is_v4_mapped,
+                               std::string* warning_out = nullptr) {
+    applyTcpFdDscp(socket.native_handle(), dscp, is_v6, is_v4_mapped,
+                   warning_out);
+}
+
+static bool resolveBindSrcAddress(asio::io_context& ioc,
+                                  const std::string& local_host,
+                                  asio::ip::address& out, std::string& error) {
+    if (local_host.empty()) {
+        error = "local RPC host address is empty";
+        return false;
+    }
+
+    asio::error_code ec;
+    auto literal = asio::ip::make_address(local_host, ec);
+    if (ec) {
+        error = "local RPC host '" + local_host +
+                "' is not a valid IP address (hostnames are not supported "
+                "when MC_TCP_ENABLE_BIND_SRC is enabled)";
+        return false;
+    }
+
+    const bool is_v4_mapped = literal.is_v6() && literal.to_v6().is_v4_mapped();
+    if (literal.is_unspecified() ||
+        (is_v4_mapped &&
+         asio::ip::make_address_v4(asio::ip::v4_mapped, literal.to_v6())
+             .is_unspecified())) {
+        error = "cannot bind egress source to unspecified address '" +
+                local_host + "'";
+        return false;
+    }
+
+    // Verify that the address belongs to a local interface so install() fails
+    // early rather than failing every outbound transfer at runtime.
+    tcpsocket probe(ioc);
+    const auto proto =
+        literal.is_v6() ? asio::ip::tcp::v6() : asio::ip::tcp::v4();
+    probe.open(proto, ec);
+    if (ec) {
+        error = "failed to open probe socket for '" + local_host +
+                "': " + ec.message();
+        return false;
+    }
+    if (is_v4_mapped) {
+        asio::error_code v6only_ec;
+        probe.set_option(asio::ip::v6_only(false), v6only_ec);
+    }
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    const int one = 1;
+    (void)::setsockopt(probe.native_handle(), IPPROTO_IP,
+                       IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
+    probe.bind(asio::ip::tcp::endpoint(literal, 0), ec);
+    asio::error_code close_ec;
+    probe.close(close_ec);
+    if (ec) {
+        error = "local address '" + local_host +
+                "' is not bindable on this host: " + ec.message();
+        return false;
+    }
+
+    out = literal;
+    return true;
+}
+
+static std::vector<TcpConnectAttempt> buildConnectAttempts(
+    const asio::ip::tcp::resolver::results_type& results,
+    const std::optional<asio::ip::address>& bind_src_addr) {
+    std::vector<TcpConnectAttempt> attempts;
+    for (const auto& entry : results) {
+        const auto ep = entry.endpoint();
+        if (!bind_src_addr.has_value()) {
+            attempts.push_back(TcpConnectAttempt{ep, std::nullopt});
+            continue;
+        }
+        const auto& src = *bind_src_addr;
+        const bool src_v4 = src.is_v4();
+        const bool src_v4_mapped = src.is_v6() && src.to_v6().is_v4_mapped();
+        const auto target_addr = ep.address();
+        const bool target_v4 = target_addr.is_v4();
+        const bool target_v4_mapped =
+            target_addr.is_v6() && target_addr.to_v6().is_v4_mapped();
+
+        if (target_v4) {
+            if (src_v4) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            } else if (src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{
+                    ep, asio::ip::make_address_v4(asio::ip::v4_mapped,
+                                                  src.to_v6())});
+            }
+        } else if (target_v4_mapped) {
+            if (src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            } else if (src_v4) {
+                attempts.push_back(TcpConnectAttempt{
+                    ep, asio::ip::make_address_v6(asio::ip::v4_mapped,
+                                                  src.to_v4())});
+            }
+        } else {
+            if (src.is_v6() && !src_v4_mapped) {
+                attempts.push_back(TcpConnectAttempt{ep, src});
+            }
+        }
+    }
+    return attempts;
+}
+
+static bool openAndPrepareClientSocket(
+    tcpsocket& socket, const asio::ip::tcp::endpoint& target,
+    const std::optional<asio::ip::address>& bind_src_addr,
+    std::optional<uint8_t> dscp, asio::error_code& ec, std::string* stage_out,
+    std::string* dscp_warning_out) {
+    if (socket.is_open()) {
+        asio::error_code close_ec;
+        socket.close(close_ec);
+    }
+    socket.open(target.protocol(), ec);
+    if (ec) {
+        if (stage_out) *stage_out = "open";
+        return false;
+    }
+    const bool is_v6 = target.protocol() == asio::ip::tcp::v6();
+    const bool is_v4_mapped = is_v6 && target.address().is_v6() &&
+                              target.address().to_v6().is_v4_mapped();
+    if (bind_src_addr.has_value()) {
+        if (is_v4_mapped) {
+            asio::error_code v6only_ec;
+            socket.set_option(asio::ip::v6_only(false), v6only_ec);
+        }
+#ifdef IP_BIND_ADDRESS_NO_PORT
+        const int one = 1;
+        (void)::setsockopt(socket.native_handle(), IPPROTO_IP,
+                           IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
+        socket.bind(asio::ip::tcp::endpoint(*bind_src_addr, 0), ec);
+        if (ec) {
+            if (stage_out) *stage_out = "bind";
+            asio::error_code close_ec;
+            socket.close(close_ec);
+            return false;
+        }
+    }
+    if (dscp.has_value()) {
+        applyTcpSocketDscp(socket, *dscp, is_v6, is_v4_mapped,
+                           dscp_warning_out);
+    }
+    return true;
+}
+
 struct SessionHeader {
     uint64_t size;
     uint64_t addr;
@@ -1032,11 +1264,13 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(TcpIoPool& pool, uint16_t port, ValidateAddrFn validate_addr)
+    TcpContext(TcpIoPool& pool, uint16_t port, ValidateAddrFn validate_addr,
+               std::optional<uint8_t> dscp = std::nullopt)
         : pool_(pool),
           io_context(pool.context(0)),
           acceptor(io_context),
-          validate_addr_(std::move(validate_addr)) {
+          validate_addr_(std::move(validate_addr)),
+          dscp_(dscp) {
         // The acceptor binds without SO_REUSEADDR. TcpTransport::install()
         // finds a free port by binding candidates, and with the option a bind
         // succeeds on a port that another socket has bound with the same
@@ -1050,7 +1284,17 @@ struct TcpContext {
             if (!ec) acceptor.bind(endpoint, ec);
             if (!ec)
                 acceptor.listen(asio::socket_base::max_listen_connections, ec);
-            if (!ec) return;
+            if (!ec) {
+                if (dscp_.has_value()) {
+                    applyTcpFdDscp(acceptor.native_handle(), *dscp_,
+                                   /*is_v6=*/true, /*is_v4_mapped=*/true);
+                }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+                recordListenerDscpForTest(acceptor.native_handle(),
+                                          /*is_v6=*/true);
+#endif
+                return;
+            }
             std::error_code close_ec;
             acceptor.close(close_ec);
         }
@@ -1066,6 +1310,14 @@ struct TcpContext {
         if (!ec) acceptor.bind(endpoint_v4, ec);
         if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
         if (!ec) {
+            if (dscp_.has_value()) {
+                applyTcpFdDscp(acceptor.native_handle(), *dscp_,
+                               /*is_v6=*/false, /*is_v4_mapped=*/false);
+            }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+            recordListenerDscpForTest(acceptor.native_handle(),
+                                      /*is_v6=*/false);
+#endif
             LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
                        << ipv6_error.message()
                        << " (error code: " << ipv6_error.value() << ")";
@@ -1092,6 +1344,22 @@ struct TcpContext {
                     asio::error_code nodelay_ec;
                     socket.set_option(asio::ip::tcp::no_delay(true),
                                       nodelay_ec);
+                    if (dscp_.has_value()) {
+                        asio::error_code ep_ec;
+                        auto local_ep = socket.local_endpoint(ep_ec);
+                        const bool is_v6 = !ep_ec && local_ep.protocol() ==
+                                                         asio::ip::tcp::v6();
+                        asio::error_code remote_ec;
+                        auto remote_ep = socket.remote_endpoint(remote_ec);
+                        const bool is_v4_mapped =
+                            is_v6 && !remote_ec &&
+                            remote_ep.address().is_v6() &&
+                            remote_ep.address().to_v6().is_v4_mapped();
+                        applyTcpSocketDscp(socket, *dscp_, is_v6, is_v4_mapped);
+                    }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+                    invokeSocketOptionsObserverHook(true, socket);
+#endif
                     auto socket_ptr =
                         std::make_shared<tcpsocket>(std::move(socket));
                     auto session = std::make_shared<ServerSession>(
@@ -1107,5 +1375,6 @@ struct TcpContext {
     asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
+    std::optional<uint8_t> dscp_;
     std::error_code listen_error_;
 };

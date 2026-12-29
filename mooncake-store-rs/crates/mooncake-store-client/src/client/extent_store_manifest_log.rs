@@ -33,6 +33,8 @@ pub(super) struct ExtentStoreManifestLog {
     log_path: std::path::PathBuf,
     snapshot_path: std::path::PathBuf,
     read_lock: std::sync::Arc<Mutex<()>>,
+    #[cfg(test)]
+    fail_next_append: std::sync::atomic::AtomicBool,
 }
 
 struct ManifestCommit {
@@ -124,6 +126,8 @@ impl ExtentStoreManifestLog {
             log_path,
             snapshot_path,
             read_lock,
+            #[cfg(test)]
+            fail_next_append: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -137,6 +141,15 @@ impl ExtentStoreManifestLog {
     pub(super) fn append_all(&self, manifests: &[ColdObjectManifest], deleted: bool) -> Result<()> {
         if manifests.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .fail_next_append
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Transport(
+                "injected extent store manifest append failure".to_string(),
+            ));
         }
         let mut encoded = Vec::new();
         for manifest in manifests {
@@ -164,8 +177,15 @@ impl ExtentStoreManifestLog {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fail_next_append(&self) {
+        self.fail_next_append
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(super) fn mark_deleted(&self, object_locator: &str) -> Result<()> {
         let manifest = ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new(String::new()),
             namespace: None,
             logical_key: None,
@@ -693,6 +713,7 @@ mod tests {
 
     fn sample_manifest(locator: &str, version: u64) -> ColdObjectManifest {
         ColdObjectManifest {
+            storage_policy: None,
             key: ObjectKey::new(format!("tenant::key-{locator}")),
             namespace: None,
             logical_key: Some(format!("key-{locator}")),
@@ -727,6 +748,43 @@ mod tests {
             },
         )
         .expect("log should open")
+    }
+
+    #[test]
+    fn manifest_log_preserves_snapshot_policy_after_compaction_and_reopen() {
+        let root = temp_root("snapshot-policy");
+        let log = open_for_compact_test(&root);
+        let mut manifest = sample_manifest("snapshot-object", 1);
+        manifest.storage_policy = Some(Box::new(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["snapshot/checkpoint-1".to_string()],
+            data_type: "weight".to_string(),
+        }));
+        log.append(&manifest, false).unwrap();
+        assert_eq!(
+            log.scan("device-a").unwrap()[0].storage_policy,
+            manifest.storage_policy
+        );
+        drop(log);
+
+        assert!(
+            std::fs::metadata(root.join("meta/manifest-snapshot"))
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("meta/manifest-log"))
+                .unwrap()
+                .len(),
+            0
+        );
+        let reopened = ExtentStoreManifestLog::open(&root).expect("log should reopen");
+        let live = reopened.scan("device-a").unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].storage_policy, manifest.storage_policy);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
