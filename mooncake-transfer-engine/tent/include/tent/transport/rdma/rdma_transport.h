@@ -110,6 +110,10 @@ class RdmaTransport : public Transport {
 
     virtual Status removeMemoryBuffer(BufferDesc& desc);
 
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return local_buffer_manager_.isRemovalPending(desc);
+    }
+
     bool warmupMemory(void* addr, size_t length) override;
 
     virtual const char* getName() const { return "rdma"; }

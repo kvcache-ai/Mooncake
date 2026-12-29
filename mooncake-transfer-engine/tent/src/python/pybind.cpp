@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <glog/logging.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -159,9 +160,10 @@ class MemoryGuard {
         : engine_(engine), ptr_(ptr), size_(size), released_(false) {}
 
     ~MemoryGuard() {
-        if (!released_ && ptr_ != nullptr) {
-            engine_->freeLocalMemory(ptr_);
-        }
+        auto status = release();
+        if (!status.ok())
+            LOG(WARNING) << "MemoryGuard could not free " << ptr_ << ": "
+                         << status.ToString();
     }
 
     // Prevent copying
@@ -180,8 +182,11 @@ class MemoryGuard {
 
     MemoryGuard& operator=(MemoryGuard&& other) noexcept {
         if (this != &other) {
-            if (!released_ && ptr_ != nullptr) {
-                engine_->freeLocalMemory(ptr_);
+            auto status = release();
+            if (!status.ok()) {
+                LOG(WARNING) << "MemoryGuard could not free " << ptr_ << ": "
+                             << status.ToString();
+                return *this;
             }
             engine_ = other.engine_;
             ptr_ = other.ptr_;
@@ -197,12 +202,13 @@ class MemoryGuard {
     uint64_t address() const { return PtrToU64(ptr_); }
     size_t size() const { return size_; }
 
-    void release() {
-        if (!released_ && ptr_ != nullptr) {
-            engine_->freeLocalMemory(ptr_);
-            released_ = true;
-            ptr_ = nullptr;
-        }
+    Status release() {
+        if (released_ || ptr_ == nullptr) return Status::OK();
+        auto status = engine_->freeLocalMemory(ptr_);
+        if (!status.ok()) return status;
+        released_ = true;
+        ptr_ = nullptr;
+        return Status::OK();
     }
 
    private:
@@ -447,9 +453,19 @@ PYBIND11_MODULE(tent, m) {
         .def("size", &MemoryGuard::size, "Get the memory size")
         .def("__enter__", &MemoryGuard::address,
              "Enter context manager, returns address")
-        .def("__exit__", [](MemoryGuard& self, py::args) {
-            py::gil_scoped_release release;
-            self.release();
+        .def("__exit__", [](MemoryGuard& self, const py::object& exc_type,
+                            const py::object&, const py::object&) {
+            Status status;
+            {
+                py::gil_scoped_release release;
+                status = self.release();
+            }
+            if (exc_type.is_none()) {
+                ThrowStatus(status, "MemoryGuard.__exit__");
+            } else if (!status.ok()) {
+                LOG(WARNING) << "MemoryGuard.__exit__ could not free memory: "
+                             << status.ToString();
+            }
         });
 
     py::class_<BatchGuard>(m, "BatchGuard")

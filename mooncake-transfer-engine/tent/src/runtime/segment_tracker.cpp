@@ -133,6 +133,8 @@ void ApplyCleanupProgress(const BufferDesc& original_front,
 Status SegmentTracker::add(uint64_t base, size_t length,
                            std::function<Status(BufferDesc&)> callback) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (pending_removals_.contains({base, length}))
+        return Status::RdmaError("RDMA buffer removal is pending" LOC_MARK);
     // Skip the ref-count publication when the current snapshot has no match.
     // The tracker mutex serializes registration and removal across callbacks.
     if (containsBuffer(*manager_.getLocal(), base, length)) {
@@ -173,11 +175,25 @@ Status SegmentTracker::add(uint64_t base, size_t length,
     });
 }
 
+Status SegmentTracker::checkPendingRemovals(
+    const std::vector<BufferDesc>& descs) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (!pending_removals_.empty()) {
+        for (const auto& entry : descs) {
+            if (pending_removals_.contains(bufferRange(entry)))
+                return Status::RdmaError(
+                    "RDMA buffer removal is pending" LOC_MARK);
+        }
+    }
+    return Status::OK();
+}
+
 Status SegmentTracker::addInBatch(
     std::vector<BufferDesc>& desc_list,
     std::function<Status(std::vector<BufferDesc>&)> callback,
     std::function<Status(BufferDesc&)> on_removed) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    CHECK_STATUS(checkPendingRemovals(desc_list));
     std::vector<BufferDesc> new_desc_list;
     new_desc_list.reserve(desc_list.size());
     std::unordered_map<std::pair<uint64_t, size_t>, size_t, BufferRangeHash>
@@ -254,9 +270,31 @@ Status SegmentTracker::addInBatch(
     });
 }
 
-Status SegmentTracker::remove(uint64_t base, size_t length,
-                              std::function<Status(BufferDesc&)> callback) {
+Status SegmentTracker::remove(
+    uint64_t base, size_t length,
+    std::function<BufferRemovalResult(BufferDesc&)> callback) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
+    auto cleanup = [&](auto pending) {
+        auto status = pending->second.retry(callback);
+        if (status.ok()) pending_removals_.erase(pending);
+        return status;
+    };
+    auto pending = pending_removals_.end();
+    if (length) {
+        const auto exact = pending_removals_.find({base, length});
+        if (exact != pending_removals_.end()) return cleanup(exact);
+    } else {
+        // Retry explicit removals before touching live ranges. A failed
+        // registration never acquired a reference and is only a fallback.
+        auto it = pending_removals_.upper_bound({base, SIZE_MAX});
+        while (it != pending_removals_.begin()) {
+            --it;
+            if (it->first.first != base) break;
+            if (!it->second.rollback_cleanup) return cleanup(it);
+            if (pending == pending_removals_.end()) pending = it;
+        }
+    }
+    bool found = false;
     bool removed = false;
     BufferDesc removed_desc;
     std::vector<BufferDesc> removed_group;
@@ -270,6 +308,7 @@ Status SegmentTracker::remove(uint64_t base, size_t length,
                                     (!length || buffer.length == length);
                          });
         if (first == detail.buffers.end()) return Status::OK();
+        found = true;
         const auto matches = MatchRange(detail.buffers, base, first->length);
         int logical = 0;
         for (size_t index : matches) {
@@ -294,9 +333,16 @@ Status SegmentTracker::remove(uint64_t base, size_t length,
         removed = true;
         return Status::OK();
     }));
+    if (!found && pending != pending_removals_.end()) return cleanup(pending);
     if (!removed) return Status::OK();
-    auto status = callback(removed_desc);
-    if (!status.ok()) {
+    auto result = callback(removed_desc);
+    if (!result.status.ok()) {
+        if (result.keep_unpublished) {
+            const auto range = bufferRange(removed_desc);
+            pending_removals_.emplace(
+                range, PendingRemoval{std::move(removed_desc), {}});
+            return result.status;
+        }
         // Successful transport removals may have scrubbed their keys. Preserve
         // that progress across every alias in the range for a safe retry.
         for (size_t i = 1; i < removed_group.size(); ++i) {
@@ -317,7 +363,56 @@ Status SegmentTracker::remove(uint64_t base, size_t length,
             return Status::OK();
         }));
     }
-    return status;
+    return result.status;
+}
+
+void SegmentTracker::retainFailedRegistration(
+    BufferDesc desc, std::function<Status(BufferDesc&)> cleanup) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    const auto range = bufferRange(desc);
+    pending_removals_.emplace(
+        range, PendingRemoval{std::move(desc), std::move(cleanup)});
+}
+
+std::vector<std::pair<uint64_t, size_t>> SegmentTracker::retryPendingRemovals(
+    std::function<BufferRemovalResult(BufferDesc&)> callback) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    std::vector<std::pair<uint64_t, size_t>> cleaned;
+    for (auto it = pending_removals_.begin(); it != pending_removals_.end();) {
+        const auto status = it->second.retry(callback);
+        if (status.ok()) {
+            cleaned.push_back(it->first);
+            it = pending_removals_.erase(it);
+        } else {
+            LOG(WARNING) << "Failed to clean up unpublished range at "
+                         << reinterpret_cast<void*>(it->first.first)
+                         << ", length=" << it->first.second << ": "
+                         << status.ToString();
+            ++it;
+        }
+    }
+    return cleaned;
+}
+
+bool SegmentTracker::hasRegisteredOverlap(uint64_t base, size_t length,
+                                          bool check_all_transports) {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    auto overlaps = [base, length](const BufferDesc& buffer) {
+        return buffer.addr < base + length &&
+               base < buffer.addr + buffer.length;
+    };
+    for (const auto& pending : pending_removals_) {
+        if (overlaps(pending.second.desc)) return true;
+    }
+    const auto snapshot = manager_.getLocal();
+    return snapshot &&
+           std::ranges::any_of(
+               snapshot->getMemory().buffers, [&](const BufferDesc& buffer) {
+                   return overlaps(buffer) &&
+                          (check_all_transports ||
+                           std::ranges::find(buffer.transports, RDMA) !=
+                               buffer.transports.end());
+               });
 }
 
 Status SegmentTracker::forEach(

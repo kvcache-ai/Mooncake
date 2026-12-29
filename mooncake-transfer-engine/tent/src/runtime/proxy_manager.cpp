@@ -40,7 +40,7 @@ ProxyManager::ProxyManager(TransferEngineImpl* impl, size_t chunk_size,
 }
 
 ProxyManager::~ProxyManager() {
-    auto status = deconstruct();
+    auto status = deconstruct(/*retry_rdma=*/true);
     if (!status.ok()) {
         LOG(WARNING) << "ProxyManager destruction left stage buffers "
                         "retained after deconstruct() failed: "
@@ -51,7 +51,10 @@ ProxyManager::~ProxyManager() {
         std::unique_lock<std::shared_mutex> guard(stage_buffers_mutex_);
         for (auto& entry : retained_stage_buffers_) {
             deferred.stage_buffers.push_back(
-                {std::move(entry.location), entry.chunks, nullptr});
+                {std::move(entry.location), entry.chunks, nullptr,
+                 !entry.unregistered && entry.rdma_cleanup_failed
+                     ? chunk_size_ * chunk_count_
+                     : 0});
         }
         retained_stage_buffers_.clear();
     }
@@ -129,7 +132,7 @@ void ProxyManager::flushPendingCleanups(bool unpin_remote_buffers) {
 }
 
 Status ProxyManager::cleanupRetainedStageBuffersLocked(
-    const std::string* location) {
+    const std::string* location, bool retry_rdma) {
     const size_t total_size = chunk_size_ * chunk_count_;
     Status first_error = Status::OK();
     for (auto it = retained_stage_buffers_.begin();
@@ -140,6 +143,12 @@ Status ProxyManager::cleanupRetainedStageBuffersLocked(
         }
         if (!it->unregistered) {
             auto unreg = impl_->unregisterLocalMemory(it->chunks, total_size);
+            it->rdma_cleanup_failed |= unreg.IsRdmaError();
+            // The destructor is the last chance to free a drained arena
+            // while its allocator is still available.
+            if (retry_rdma && unreg.IsRdmaError()) {
+                unreg = impl_->unregisterLocalMemory(it->chunks, total_size);
+            }
             if (!unreg.ok()) {
                 LOG(WARNING)
                     << "Retaining stage buffer " << it->chunks
@@ -165,7 +174,9 @@ Status ProxyManager::cleanupRetainedStageBuffersLocked(
     return first_error;
 }
 
-Status ProxyManager::deconstruct() {
+Status ProxyManager::deconstruct() { return deconstruct(/*retry_rdma=*/false); }
+
+Status ProxyManager::deconstruct(bool retry_rdma) {
     std::lock_guard<std::mutex> deconstruct_lk(deconstruct_mutex_);
     TransferEngineImpl::DeferredStageTeardown deferred;
     std::vector<uint64_t> deferred_local_addrs;
@@ -288,7 +299,7 @@ Status ProxyManager::deconstruct() {
                 {location, buf.chunks, /*unregistered=*/false});
         }
         stage_buffers_.clear();
-        status = cleanupRetainedStageBuffersLocked();
+        status = cleanupRetainedStageBuffersLocked(nullptr, retry_rdma);
     }
     if (!deferred.empty()) {
         LOG(WARNING) << "Handing " << deferred.batches.size()
@@ -1130,8 +1141,9 @@ Status ProxyManager::allocateStageBuffers(const std::string& location) {
             LOG(WARNING) << "Retaining failed staging allocation " << buf.chunks
                          << " because registration rollback failed: "
                          << removed;
-            retained_stage_buffers_.push_back(
-                {location, buf.chunks, /*unregistered=*/false});
+            retained_stage_buffers_.push_back({location, buf.chunks,
+                                               /*unregistered=*/false,
+                                               removed.IsRdmaError()});
             return registered;
         }
         auto freed = impl_->freeLocalMemory(buf.chunks);

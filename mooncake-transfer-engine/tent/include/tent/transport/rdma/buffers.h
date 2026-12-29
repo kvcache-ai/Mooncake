@@ -97,6 +97,8 @@ class LocalBufferManager {
 
     Status removeBuffer(BufferDesc &desc);
 
+    bool isRemovalPending(const BufferDesc &desc) const;
+
     Status addDevice(RdmaContext *context);
 
     Status removeDevice(RdmaContext *context, bool do_unreg = true);
@@ -108,12 +110,15 @@ class LocalBufferManager {
                              bool force_sequential);
 
     struct BufferEntryForRdma {
+        bool deregister();
+
         MemoryOptions options;
         std::unordered_map<RdmaContext *, void *> mem_reg_map;
+        bool removing = false;
     };
 
    private:
-    RWSpinlock lock_;
+    mutable std::mutex mutex_;
     std::vector<RdmaContext *> context_list_;
     std::map<AddressRange, BufferEntryForRdma> buffer_list_;
     std::shared_ptr<Topology> topology_;

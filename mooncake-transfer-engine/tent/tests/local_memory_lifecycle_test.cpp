@@ -103,17 +103,30 @@ class FailOnceRemoveTransport : public Transport {
                                      bool fail_free = false)
         : type(type), fail(fail), fail_free(fail_free) {}
     Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        if (fail_registration)
+            return Status::RdmaError("injected registration failure");
         desc.transports.push_back(type);
         return Status::OK();
     }
     Status removeMemoryBuffer(BufferDesc& desc) override {
         ++remove_calls;
-        if (std::exchange(fail, false))
+        if (remove_calls <= initial_remove_failures ||
+            std::exchange(fail, false)) {
+            if (type == RDMA)
+                return Status::RdmaError("injected drain failure");
             return Status::InternalError("injected drain failure");
+        }
         desc.transports.erase(
             std::remove(desc.transports.begin(), desc.transports.end(), type),
             desc.transports.end());
         return Status::OK();
+    }
+    bool tracksLocalBuffer(const BufferDesc&) const override {
+        return fail_registration;
+    }
+    bool warmupMemory(void*, size_t) override {
+        ++warmup_calls;
+        return false;
     }
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions&) override {
@@ -132,7 +145,10 @@ class FailOnceRemoveTransport : public Transport {
     TransportType type;
     bool fail;
     bool fail_free;
+    bool fail_registration = false;
+    int initial_remove_failures = 0;
     int remove_calls = 0, allocate_calls = 0, free_calls = 0;
+    int warmup_calls = 0;
 };
 
 class AllocatorProbeTransport : public FailOnceRemoveTransport {
@@ -167,6 +183,37 @@ class AllocatorProbeTransport : public FailOnceRemoveTransport {
     bool fail_allocate = false;
     TransportType last_seen_type = UNSPEC;
     Location last_seen_location;
+};
+
+class TokenRemoveTransport : public FailOnceRemoveTransport {
+   public:
+    explicit TokenRemoveTransport(TransportType type)
+        : FailOnceRemoveTransport(type) {}
+
+    Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+        pinned.insert(desc.addr);
+        desc.transport_attrs[type] = "ownership-token";
+        return Status::OK();
+    }
+
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return desc.transport_attrs.contains(type) &&
+               pinned.contains(desc.addr);
+    }
+
+    Status removeMemoryBuffer(BufferDesc& desc) override {
+        if (!tracksLocalBuffer(desc)) return Status::OK();
+        fail = fail_addr == desc.addr;
+        if (fail) fail_addr = 0;
+        auto status = FailOnceRemoveTransport::removeMemoryBuffer(desc);
+        if (status.ok()) {
+            desc.transport_attrs.erase(type);
+            pinned.erase(desc.addr);
+        }
+        return status;
+    }
+    uint64_t fail_addr = 0;
+    std::unordered_set<uint64_t> pinned;
 };
 
 class FabricRegistrationTransport : public FailOnceRemoveTransport {
@@ -241,6 +288,184 @@ TEST(LocalMemoryLifecycle, RetainsOwnershipWhenTransportFreeFails) {
     auto third = engine.freeLocalMemory(addr);
     EXPECT_TRUE(third.IsInvalidArgument());
     EXPECT_EQ(transport->free_calls, 2);
+}
+
+TEST(LocalMemoryLifecycle, FailedRdmaUnregisterUnpublishesRangeUntilRetry) {
+    std::vector<char> buffer(8192);
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto transport = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    engine.swapTransportForTest(RDMA, transport);
+
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), 4096).ok());
+    ASSERT_EQ(TransferEngineImplTestPeer::localBuffers(engine).size(), 1u);
+    EXPECT_FALSE(engine.unregisterLocalMemory(buffer.data()).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_FALSE(engine.registerLocalMemory(buffer.data(), 4096).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    ASSERT_TRUE(engine.unregisterLocalMemory(buffer.data()).ok());
+    EXPECT_EQ(transport->remove_calls, 2);
+    const auto buffers = TransferEngineImplTestPeer::localBuffers(engine);
+    ASSERT_EQ(buffers.size(), 1u);
+    EXPECT_EQ(buffers.front().length, buffer.size());
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), 4096).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buffer.data(), 4096).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(LocalMemoryLifecycle, PendingRangeRejectsWholeBatchBeforeWarmup) {
+    std::vector<char> first(4096), pending(4096);
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    engine.swapTransportForTest(RDMA, rdma);
+    MemoryOptions options;
+    options.type = RDMA;
+    ASSERT_TRUE(
+        engine.registerLocalMemory({pending.data()}, {pending.size()}, options)
+            .ok());
+    ASSERT_EQ(rdma->warmup_calls, 1);
+    ASSERT_TRUE(engine.unregisterLocalMemory(pending.data()).IsRdmaError());
+
+    EXPECT_TRUE(engine
+                    .registerLocalMemory({first.data(), pending.data()},
+                                         {first.size(), pending.size()},
+                                         options)
+                    .IsRdmaError());
+    EXPECT_EQ(rdma->warmup_calls, 1);
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    EXPECT_TRUE(engine.unregisterLocalMemory(pending.data()).ok());
+}
+
+TEST(LocalMemoryLifecycle, LiveAndPendingRdmaSubrangePreventOrdinaryFree) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    engine.swapTransportForTest(RDMA, rdma);
+    MemoryOptions options;
+    options.type = RDMA;
+    options.location = "cpu:0";
+    void* addr = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&addr, 8192, options).ok());
+    auto* subrange = static_cast<char*>(addr) + 4096;
+    ASSERT_TRUE(engine.registerLocalMemory({subrange}, {4096}, options).ok());
+
+    ASSERT_TRUE(engine.freeLocalMemory(addr).IsInvalidArgument());
+    EXPECT_EQ(rdma->free_calls, 0);
+    EXPECT_TRUE(engine.unregisterLocalMemory(subrange, 4096).IsRdmaError());
+    EXPECT_TRUE(engine.freeLocalMemory(addr).IsInvalidArgument());
+    EXPECT_TRUE(engine.unregisterLocalMemory(subrange, 4096).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+    EXPECT_EQ(rdma->free_calls, 1);
+}
+
+TEST(LocalMemoryLifecycle, PendingRdmaUnregisterPreventsGvaFree) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto allocator = std::make_shared<AllocatorProbeTransport>(NVLINK, true);
+    engine.swapTransportForTest(NVLINK, allocator);
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    engine.swapTransportForTest(RDMA, rdma);
+
+    MemoryOptions options;
+    options.type = NVLINK;
+    options.location = "cpu:0";
+    options.global_address = 0x100000;
+    void* addr = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&addr, 8192, options).ok());
+    auto* subrange = static_cast<char*>(addr) + 4096;
+    MemoryOptions registration;
+    registration.type = RDMA;
+    ASSERT_TRUE(
+        engine.registerLocalMemory({subrange}, {4096}, registration).ok());
+
+    EXPECT_FALSE(engine.unregisterLocalMemory(subrange, 4096).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(addr).IsInvalidArgument());
+    ASSERT_EQ(allocator->free_calls, 0);
+    ASSERT_TRUE(engine.unregisterLocalMemory(subrange, 4096).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+}
+
+TEST(LocalMemoryLifecycle, FailedRdmaRegistrationPreventsFreeUntilCleanup) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA);
+    engine.swapTransportForTest(RDMA, rdma);
+
+    MemoryOptions options;
+    options.type = RDMA;
+    options.location = "cpu:0";
+    void* addr = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&addr, 8192, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({addr}, {8192}, options).ok());
+    rdma->fail_registration = true;
+    rdma->fail = true;
+    EXPECT_TRUE(
+        engine.registerLocalMemory({addr}, {4096}, options).IsRdmaError());
+    ASSERT_TRUE(engine.unregisterLocalMemory(addr).ok());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    ASSERT_FALSE(engine.freeLocalMemory(addr).ok());
+    ASSERT_TRUE(engine.unregisterLocalMemory(addr).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(addr).ok());
+}
+
+TEST(LocalMemoryLifecycle, FailedRdmaRollbackKeepsOtherCleanupTokens) {
+    std::vector<char> first(4096), second(4096);
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto mnnvl = std::make_shared<TokenRemoveTransport>(MNNVL);
+    auto nvlink = std::make_shared<TokenRemoveTransport>(NVLINK);
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    rdma->fail_registration = true;
+    engine.swapTransportForTest(MNNVL, mnnvl);
+    engine.swapTransportForTest(NVLINK, nvlink);
+    engine.swapTransportForTest(RDMA, rdma);
+    // The second range loses only its MNNVL cleanup, since its RDMA rollback
+    // succeeds. The first range leaves both RDMA and NVLink cleanup pending.
+    mnnvl->fail_addr = reinterpret_cast<uint64_t>(second.data());
+    nvlink->fail_addr = reinterpret_cast<uint64_t>(first.data());
+    MemoryOptions options;
+    EXPECT_TRUE(engine
+                    .registerLocalMemory({first.data(), second.data()},
+                                         {first.size(), second.size()}, options)
+                    .IsRdmaError());
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+    ASSERT_EQ(mnnvl->pinned.size(), 1u);
+    ASSERT_EQ(nvlink->pinned.size(), 1u);
+    ASSERT_TRUE(engine.unregisterLocalMemory(first.data(), first.size()).ok());
+    EXPECT_TRUE(nvlink->pinned.empty());
+    ASSERT_TRUE(
+        engine.unregisterLocalMemory(second.data(), second.size()).ok());
+    EXPECT_TRUE(mnnvl->pinned.empty());
+    EXPECT_EQ(rdma->remove_calls, 3);
+    EXPECT_EQ(nvlink->remove_calls, 3);
+}
+
+TEST(LocalMemoryLifecycle, TeardownRetriesUnpublishedMixedRemoval) {
+    std::vector<char> buffer(4096);
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    auto nvlink = std::make_shared<TokenRemoveTransport>(NVLINK);
+    nvlink->fail_addr = reinterpret_cast<uint64_t>(buffer.data());
+    auto tcp = std::make_shared<FailOnceRemoveTransport>(TCP);
+    {
+        TransferEngineImpl engine(makeConfig());
+        ASSERT_TRUE(engine.available());
+        engine.swapTransportForTest(RDMA, rdma);
+        engine.swapTransportForTest(NVLINK, nvlink);
+        engine.swapTransportForTest(TCP, tcp);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        EXPECT_FALSE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+        EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+        EXPECT_EQ(nvlink->remove_calls, 1);
+    }
+    EXPECT_TRUE(nvlink->pinned.empty());
+    EXPECT_EQ(nvlink->remove_calls, 2);
+    EXPECT_EQ(rdma->remove_calls, 2);
+    EXPECT_EQ(tcp->remove_calls, 1);
 }
 
 TEST(LocalMemoryLifecycle, SegmentInfoReplacesPreviouslyReportedBuffers) {
@@ -954,6 +1179,50 @@ TEST(LocalMemoryLifecycle,
     EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
     EXPECT_TRUE(TransferEngineImplTestPeer::freeStageBuffers(proxy, "cpu:0")
                     .IsInvalidArgument());
+}
+
+TEST(LocalMemoryLifecycle,
+     ProxyDestructorFreesStageBufferAfterRdmaUnregisterRetry) {
+    TransferEngineImpl engine(makeConfig());
+    ASSERT_TRUE(engine.available());
+    auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA, true);
+    engine.swapTransportForTest(RDMA, rdma);
+
+    {
+        ProxyManager proxy(&engine, 4096, 2);
+        uint64_t addr = 0;
+        ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", addr).ok());
+        ASSERT_TRUE(proxy.unpinStageBuffer(addr).ok());
+    }
+
+    EXPECT_EQ(rdma->remove_calls, 2);
+    EXPECT_EQ(rdma->free_calls, 1);
+    EXPECT_EQ(TransferEngineImplTestPeer::allocatedMemoryCount(engine), 0u);
+    EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(engine), 0u);
+}
+
+TEST(LocalMemoryLifecycle,
+     EngineTeardownFreesDrainedStageBufferOnlyAfterRdmaCleanup) {
+    for (int failures : {2, 3}) {
+        SCOPED_TRACE(failures);
+        auto engine = std::make_unique<TransferEngineImpl>(makeConfig());
+        ASSERT_TRUE(engine->available());
+        auto rdma = std::make_shared<FailOnceRemoveTransport>(RDMA);
+        rdma->initial_remove_failures = failures;
+        engine->swapTransportForTest(RDMA, rdma);
+        {
+            ProxyManager proxy(engine.get(), 4096, 2);
+            uint64_t addr = 0;
+            ASSERT_TRUE(proxy.pinStageBuffer("cpu:0", addr).ok());
+            ASSERT_TRUE(proxy.unpinStageBuffer(addr).ok());
+        }
+        EXPECT_EQ(TransferEngineImplTestPeer::deferredStageBufferCount(*engine),
+                  1u);
+        EXPECT_EQ(rdma->free_calls, 0);
+        engine.reset();
+        EXPECT_EQ(rdma->remove_calls, 3);
+        EXPECT_EQ(rdma->free_calls, failures == 2 ? 1 : 0);
+    }
 }
 
 TEST(LocalMemoryLifecycle,
