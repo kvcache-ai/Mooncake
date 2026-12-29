@@ -541,8 +541,21 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     }
 
     const size_t stream_count = group->stream_count;
-    // Allocate slots before dispatch. Each worker writes only its own slot.
+    // Reserve all events before issuing DMA so allocation failure stays local.
     completion_events.resize(stream_count);
+    for (auto& event : completion_events) {
+        auto ret = aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC);
+        if (ret != ACL_ERROR_NONE) {
+            event = nullptr;
+            std::erase_if(completion_events, DestroyEventInContext);
+            freeHostFlags(*group);
+            recycleGroupLocked(std::move(group));
+            LOG(ERROR) << "aclrtCreateEventWithFlag failed on device "
+                       << device_id_ << ", ret=" << ret;
+            return Status::InternalError(
+                "Create ACL copy event failed" LOC_MARK);
+        }
+    }
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
         for (size_t i = stream_index; i < ops.size(); i += stream_count) {
@@ -560,10 +573,8 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
                 return false;
             }
         }
-        auto& event = completion_events[stream_index];
-        if (aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC) !=
-                ACL_ERROR_NONE ||
-            aclrtRecordEvent(event, stream) != ACL_ERROR_NONE) {
+        if (aclrtRecordEvent(completion_events[stream_index], stream) !=
+            ACL_ERROR_NONE) {
             LOG(ERROR) << "Failed to record ACL copy completion";
             return false;
         }

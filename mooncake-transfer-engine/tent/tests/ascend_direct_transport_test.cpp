@@ -71,13 +71,18 @@ bool g_record_fail = false;
 bool g_stuck_streams = false;
 bool g_skip_memcpy_copy = false;
 uintptr_t g_next_stream = 0x3000;
-// In deferred mode an event captures only the copies preceding its record.
-using CopyQueue = std::vector<std::function<void()>>;
+// A record marks a position in the producer queue without taking its copies.
+struct MockEvent {
+    aclrtStream stream;
+    int sequence;
+};
+using CopyQueue = std::deque<std::pair<int, std::function<void()>>>;
 bool g_defer_copies = false;
 std::mutex g_copy_mutex;
 std::map<aclrtStream, CopyQueue> g_copies;
 std::atomic<int> g_event_waits{0};
 std::atomic<int> g_live_events{0};
+std::atomic<int> g_fail_create_at{0};
 thread_local aclrtContext g_destroy_context = nullptr;
 thread_local bool g_fail_next_destroy = false;
 // Track aborts relative to host flag release.
@@ -101,6 +106,15 @@ int DeviceForContext(aclrtContext context) {
     return -1;
 }
 
+void RunCopies(aclrtStream stream, int through) {
+    std::lock_guard<std::mutex> lock(g_copy_mutex);
+    auto& queue = g_copies[stream];
+    while (!queue.empty() && queue.front().first <= through) {
+        queue.front().second();
+        queue.pop_front();
+    }
+}
+
 void ResetAcl() {
     g_device_id = 0;
     g_device_count = 1;
@@ -120,6 +134,7 @@ void ResetAcl() {
     g_copies.clear();
     g_event_waits = 0;
     g_live_events = 0;
+    g_fail_create_at = 0;
     g_destroy_context = nullptr;
     g_fail_next_destroy = false;
     g_acl_event_seq = 0;
@@ -133,25 +148,22 @@ void ResetAcl() {
 extern "C" {
 
 aclError aclrtCreateEventWithFlag(aclrtEvent* event, uint32_t) {
-    *event = new CopyQueue;
+    if (g_fail_create_at > 0 && --g_fail_create_at == 0) return 1;
+    *event = new MockEvent{};
     ++g_live_events;
     return ACL_ERROR_NONE;
 }
 
 aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
     if (g_record_fail) return 1;
-    // Wait runs the copies preceding this record. The host flag stays queued.
-    if (g_defer_copies) {
-        std::lock_guard<std::mutex> lock(g_copy_mutex);
-        static_cast<CopyQueue*>(event)->swap(g_copies[stream]);
-    }
+    *static_cast<MockEvent*>(event) = {stream, g_memcpy_async_calls.load()};
     return ACL_ERROR_NONE;
 }
 
 aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     if (!event) return 1;
-    auto& copies = *static_cast<CopyQueue*>(event);
-    for (auto& op : std::exchange(copies, {})) op();
+    const auto& record = *static_cast<MockEvent*>(event);
+    if (g_defer_copies) RunCopies(record.stream, record.sequence);
     ++g_event_waits;
     return ACL_ERROR_NONE;
 }
@@ -159,7 +171,7 @@ aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
 aclError aclrtDestroyEvent(aclrtEvent event) {
     g_destroy_context = g_context;
     if (std::exchange(g_fail_next_destroy, false)) return 1;
-    delete static_cast<CopyQueue*>(event);
+    delete static_cast<MockEvent*>(event);
     --g_live_events;
     return ACL_ERROR_NONE;
 }
@@ -229,7 +241,7 @@ aclError aclrtMemcpyAsync(void* dst, size_t destMax, const void* src,
                           size_t count, aclrtMemcpyKind kind,
                           aclrtStream stream) {
     (void)kind;
-    ++g_memcpy_async_calls;
+    const int sequence = ++g_memcpy_async_calls;
     if (g_memcpy_async_fail) {
         return 1;
     }
@@ -244,7 +256,7 @@ aclError aclrtMemcpyAsync(void* dst, size_t destMax, const void* src,
     auto copy = [=] { std::memcpy(dst, src, std::min(destMax, count)); };
     if (g_defer_copies) {
         std::lock_guard<std::mutex> lock(g_copy_mutex);
-        g_copies[stream].push_back(copy);
+        g_copies[stream].emplace_back(sequence, copy);
     } else {
         copy();
     }
@@ -302,8 +314,7 @@ aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
                                            int32_t timeout) {
     if (timeout <= 0 || g_stuck_streams) return 1;
     if (!g_defer_copies) return ACL_ERROR_NONE;
-    for (auto& op : g_copies[stream]) op();
-    g_copies[stream].clear();
+    RunCopies(stream, g_memcpy_async_calls.load());
     return ACL_ERROR_NONE;
 }
 
@@ -1005,6 +1016,33 @@ void CompleteDeferredCopies() {
     g_stuck_streams = false;
     for (const auto& [stream, queue] : g_copies)
         ASSERT_EQ(aclrtSynchronizeStreamWithTimeout(stream, 1), ACL_ERROR_NONE);
+}
+
+TEST_F(AscendDirectTransportTest, EventAllocationFailureLeavesPriorCopyQueued) {
+    ASSERT_TRUE(Install().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 3).ok());
+    g_defer_copies = true;
+    uint8_t src = 42, dst[3]{};
+    auto write = [&](int i) {
+        return MakeWrite(&src, reinterpret_cast<uintptr_t>(&dst[i]), 1);
+    };
+    ASSERT_TRUE(transport_->submitTransferTasks(batch_, {write(0)}).ok());
+    const int calls = g_memcpy_async_calls;
+    g_fail_create_at = 2;
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {write(1), write(2)}).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(g_memcpy_async_calls, calls);
+    EXPECT_EQ(g_live_events.load(), 1);
+    EXPECT_EQ(dst[0], 0);
+    CompleteDeferredCopies();
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(dst[0], src);
+    EXPECT_EQ(dst[1], 0);
+    EXPECT_EQ(dst[2], 0);
 }
 
 TEST_F(AscendDirectTransportTest, FailedCopyBlocksReuseUntilDmaStops) {
