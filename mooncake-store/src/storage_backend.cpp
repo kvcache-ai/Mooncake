@@ -7171,20 +7171,21 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 uint64_t now_largest =
                     allocator_->get_metrics().largest_free_region_;
                 if (evicted_this_turn == 0) break;  // no victims at all
-                if (evicted_this_turn == pending_eviction.rotated &&
-                    pending_eviction.rotated > 0) {
-                    if (rotated_so_far >= max_rotations) break;
-                    continue;
+                // Without rotations, stop if the largest free region did not
+                // grow. Rotated turns retry allocation and keep scanning even
+                // without growth so protected entries cannot end the pass.
+                // The `fallback_total_evicted` cap still bounds committed
+                // eviction per key.
+                if (pending_eviction.rotated == 0 &&
+                    now_largest <= prev_largest) {
+                    break;
                 }
-                // Stop if the largest free region did not grow at all.
-                // Using `prev_largest` (rather than `prev_largest +
-                // record_size / 2`) allows gradual coalescence when
-                // many small victims must be evicted for one large
-                // allocation.  The `fallback_total_evicted` cap still
-                // bounds total eviction per key.
-                if (now_largest <= prev_largest) break;
                 prev_largest = now_largest;
                 allocation = allocator_->allocate(record_size);
+                if (pending_eviction.rotated > 0 &&
+                    rotated_so_far >= max_rotations) {
+                    break;
+                }
             }
         }
 

@@ -6530,6 +6530,74 @@ TEST_F(StorageBackendTest,
 }
 
 TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Eviction_MixedFallbackTurnContinues) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path + "/oa_mixed_fallback";
+    std::filesystem::create_directories(config.storage_filepath);
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 48 * 1024;
+    config.total_keys_limit = 100;
+
+    OffsetAllocatorBackendConfig evict_cfg;
+    evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+    evict_cfg.high_watermark_bytes = 64 * 1024;
+    evict_cfg.low_watermark_bytes = 1;
+    evict_cfg.max_evict_per_offload = 3;
+    evict_cfg.fallback_evict_batch = 3;
+
+    OffsetAllocatorStorageBackend storage_backend(config, evict_cfg);
+    ASSERT_TRUE(storage_backend.Init());
+    auto complete_handler = [](const std::vector<std::string>&,
+                               std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto allow_all =
+        [](const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
+        return {};
+    };
+    std::vector<std::unique_ptr<char[]>> buffers;
+    auto store = [&](const std::string& key, const std::string& value) {
+        auto batch = MakeSingleKeyBatch(key, value, buffers);
+        ASSERT_TRUE(
+            storage_backend.BatchOffload(batch, complete_handler, allow_all));
+    };
+
+    const std::string small(1000, 's');
+    store("temp_gap", std::string(10000, 'g'));
+    store("leased_a", small);
+    store("leased_b", small);
+    store("unleased_c", small);
+    store("unleased_d", std::string(10000, 'v'));
+    store("temp_gap", std::string(100, 't'));
+
+    std::vector<std::string> first_selection;
+    auto lease_guard = [&](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        if (first_selection.empty()) first_selection = keys;
+        for (const auto& key : keys) {
+            if (key == "leased_a" || key == "leased_b") {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+        }
+        return {};
+    };
+    auto incoming =
+        MakeSingleKeyBatch("incoming", std::string(11000, 'i'), buffers);
+    auto result =
+        storage_backend.BatchOffload(incoming, complete_handler, lease_guard);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, 1);
+    EXPECT_EQ(first_selection,
+              (std::vector<std::string>{"leased_a", "leased_b", "unleased_c"}));
+    EXPECT_TRUE(storage_backend.IsExist("leased_a").value_or(false));
+    EXPECT_TRUE(storage_backend.IsExist("leased_b").value_or(false));
+    EXPECT_FALSE(storage_backend.IsExist("unleased_c").value_or(true));
+    EXPECT_FALSE(storage_backend.IsExist("unleased_d").value_or(true));
+    EXPECT_TRUE(storage_backend.IsExist("incoming").value_or(false));
+}
+
+TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Eviction_PostLoopFlush) {
     // The last key in a batch may trigger eviction but fail allocate.
     // The evicted keys must still be flushed to the handler before return.
