@@ -1556,6 +1556,78 @@ class SglangHashStrategy final : public HashStrategy {
 
 }  // namespace
 
+bool IsStrategyCompatibleWithPublisher(common::PublisherKind publisher_kind,
+                                       std::string_view strategy) {
+    switch (publisher_kind) {
+        case common::PublisherKind::kVllm:
+            return strategy == "vllm_v1";
+        case common::PublisherKind::kSglang:
+            return strategy == "sglang" || strategy == "sglang_bigram";
+        case common::PublisherKind::kMooncake:
+            return strategy == "vllm_v1" || strategy == "sglang" ||
+                   strategy == "sglang_bigram";
+    }
+    return false;
+}
+
+std::string ResolveHashProfileForPublisher(
+    common::PublisherKind publisher_kind,
+    const common::HashProfileConfig& config, HashProfile* out,
+    std::string* error_field) {
+    if (error_field != nullptr) error_field->clear();
+    if (out == nullptr) {
+        return "resolved hash profile output must not be null";
+    }
+    *out = {};
+
+    common::HashProfileConfig filled = config;
+
+    // Level 1: infer strategy from publisher kind when omitted or empty.
+    if (filled.strategy.empty()) {
+        switch (publisher_kind) {
+            case common::PublisherKind::kVllm:
+                filled.strategy = "vllm_v1";
+                break;
+            case common::PublisherKind::kSglang:
+                filled.strategy = "sglang";
+                break;
+            case common::PublisherKind::kMooncake:
+                if (error_field != nullptr) *error_field = "strategy";
+                return "strategy is required for Mooncake publisher";
+            default:
+                return "unsupported publisher kind";
+        }
+    } else if (filled.strategy != "vllm_v1" && filled.strategy != "sglang" &&
+               filled.strategy != "sglang_bigram") {
+        if (error_field != nullptr) *error_field = "strategy";
+        return "unsupported hash strategy: " + filled.strategy;
+    } else if (!IsStrategyCompatibleWithPublisher(publisher_kind,
+                                                  filled.strategy)) {
+        if (error_field != nullptr) *error_field = "strategy";
+        return "hash strategy " + filled.strategy +
+               " is incompatible with publisher " +
+               std::string(common::PublisherKindName(publisher_kind));
+    }
+
+    // Level 2: fill omitted or empty subfields from the resolved strategy.
+    if (filled.strategy == "vllm_v1") {
+        if (filled.algorithm.empty()) filled.algorithm = "sha256";
+        if (filled.index_projection.empty()) {
+            filled.index_projection = "low64_be";
+        }
+        if (filled.python_hash_seed.empty()) {
+            filled.python_hash_seed = "vllm-none-hash";
+        }
+    } else {
+        if (filled.algorithm.empty()) filled.algorithm = "sha256_raw";
+        if (filled.index_projection.empty()) {
+            filled.index_projection = "first64_be";
+        }
+    }
+
+    return ResolveHashProfile(filled, out, error_field);
+}
+
 std::string ResolveHashProfile(const common::HashProfileConfig& config,
                                HashProfile* out, std::string* error_field) {
     if (error_field != nullptr) error_field->clear();

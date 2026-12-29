@@ -115,16 +115,17 @@ tl::expected<RegisterResult, ErrorCode> ConductorService::Register(
     // The HTTP channel resolves the recipe in its parsing layer (keeping the
     // detailed 400 report whose reason/field fields tests assert); the RPC
     // channel reaches this layer directly, so an empty root_digest is resolved
-    // here as a fallback. ResolveHashProfile is a pure function, so both
-    // channels produce the same result.
+    // here as a fallback. ResolveHashProfileForPublisher applies the same
+    // publisher-aware defaults and validation as HTTP and static config.
     if (resolved.hash_profile.root_digest.empty()) {
         common::HashProfileConfig source{config.hash_profile.strategy,
                                          config.hash_profile.algorithm,
                                          config.hash_profile.python_hash_seed,
                                          config.hash_profile.index_projection};
         std::string error_field;
-        if (std::string error = prefixindex::ResolveHashProfile(
-                source, &resolved.hash_profile, &error_field);
+        if (std::string error = prefixindex::ResolveHashProfileForPublisher(
+                resolved.publisher_kind, source, &resolved.hash_profile,
+                &error_field);
             !error.empty()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }

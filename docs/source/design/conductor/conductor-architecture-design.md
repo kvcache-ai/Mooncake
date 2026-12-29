@@ -84,21 +84,36 @@ Mooncake events with a medium other than `cpu`, `cpu_pinned`, or `disk` are igno
 
 ## Hash profiles
 
-Conductor never trusts a block hash it cannot reproduce. Every service registers
-a `hash_profile` that tells Conductor how the publisher hashes token blocks, and
-`/query` recomputes the same hashes from the request tokens.
+Conductor never trusts a block hash it cannot reproduce. Every registered
+service resolves to a `hash_profile` that tells Conductor how the publisher
+hashes token blocks, and `/query` recomputes the same hashes from the request
+tokens.
 
 | `strategy` | `algorithm` | `index_projection` | Block coverage |
 |---|---|---|---|
-| `vllm_v1` | `sha256` (pickle) or `sha256_cbor` | `low64_be` | Complete blocks only |
-| `sglang` | `sha256_raw` | `first64_be` | Includes the final partial block |
-| `sglang_bigram` | `sha256_raw` | `first64_be` | Includes the final partial block; hashes adjacent token pairs |
+| `vllm_v1` | `sha256` (default, pickle) or `sha256_cbor` | `low64_be` (default) | Complete blocks only |
+| `sglang` | `sha256_raw` (default) | `first64_be` (default) | Includes the final partial block |
+| `sglang_bigram` | `sha256_raw` (default) | `first64_be` (default) | Includes the final partial block; hashes adjacent token pairs |
 
-`vllm_v1` also requires `python_hash_seed` (decimal `0..4294967295`,
-`"random"`, or vLLM's default `"vllm-none-hash"`), from which Conductor derives
-the chain root `root_digest`.
-SGLang strategies have no seed; their root depends only on the optional
-`cache_salt`.
+`hash_profile` and its subfields are optional for inference engines (omitted
+fields and empty strings `""` resolve to defaults, and callers may override any
+subset of fields):
+
+- `vLLM`: defaults to `strategy: "vllm_v1"`, `algorithm: "sha256"`,
+  `index_projection: "low64_be"`, and `python_hash_seed: "vllm-none-hash"`
+  (decimal `0..4294967295`, `"random"`, or `"vllm-none-hash"` are accepted),
+  from which Conductor derives the chain root `root_digest`. Only `vllm_v1` is
+  allowed for `vLLM`.
+- `SGLang`: defaults to `strategy: "sglang"`, `algorithm: "sha256_raw"`, and
+  `index_projection: "first64_be"`. SGLang strategies have no seed; their root
+  depends only on the optional `cache_salt`. Only `sglang` and `sglang_bigram`
+  are allowed for `SGLang`.
+- `Mooncake`: must specify `hash_profile.strategy` (`"vllm_v1"`, `"sglang"`, or
+  `"sglang_bigram"`), because a Store master is engine-agnostic; omitted or
+  empty remaining subfields default from that strategy.
+
+The resolved `hash_profile` (including `root_digest`) is logged at `INFO` when
+subscribing and returned by `/services` and `list_services`.
 
 vLLM 0.31.0rc3 and later hashes `cache_salt` as a tagged tuple
 `("cache_salt", salt)`. Conductor uses that encoding for a `vllm_v1` context when
@@ -192,9 +207,10 @@ Set `CONDUCTOR_CONFIG_PATH` to the configuration file. Files ending in
 accepts JSONC comments. The default path is `$HOME/.mooncake/conductor_config.json`.
 
 Static configuration lists services under `kvevent_instance`. The subscription
-fields match `POST /register`; `engine_http_base_url` is a static configuration
-field only. When `instance_id` is omitted, the entry key is used. Entries with
-invalid subscription fields are logged and skipped.
+fields match `POST /register` (`dp_rank` defaults to `0`, and `hash_profile`
+uses the publisher defaults described above); `engine_http_base_url` is a
+static configuration field only. When `instance_id` is omitted, the entry key is
+used. Entries with invalid subscription fields are logged and skipped.
 
 ```json
 {
@@ -210,14 +226,7 @@ invalid subscription fields are logged and skipped.
       "modelname": "qwen2.5",
       "lora_name": "",
       "tenant_id": "default",
-      "block_size": 16,
-      "dp_rank": 0,
-      "hash_profile": {
-        "strategy": "vllm_v1",
-        "algorithm": "sha256_cbor",
-        "python_hash_seed": "0",
-        "index_projection": "low64_be"
-      }
+      "block_size": 16
     }
   }
 }

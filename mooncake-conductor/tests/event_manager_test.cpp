@@ -1262,9 +1262,6 @@ TEST_F(RegistrationHttpTest, RejectsInvalidSeedProfilesWithoutMutation) {
     Json::Value legacy = valid;
     legacy["hash_profile"]["root_digest"] = std::string(kRootDigest);
     add("legacy root", std::move(legacy), "unknown_field", "root_digest");
-    Json::Value missing = valid;
-    missing["hash_profile"].removeMember("python_hash_seed");
-    add("missing seed", std::move(missing), "missing", "python_hash_seed");
     Json::Value misspelled = valid;
     misspelled["hash_profile"].removeMember("python_hash_seed");
     misspelled["hash_profile"]["python_hash_sead"] = "0";
@@ -1291,11 +1288,10 @@ TEST_F(RegistrationHttpTest, RejectsInvalidSeedProfilesWithoutMutation) {
         Json::Value(Json::objectValue);
     add("object seed", std::move(object_seed), "invalid_type",
         "python_hash_seed");
-    for (const char* seed : {"", "-1", "+1", " 0", "0 ", "4294967296"}) {
+    for (const char* seed : {"-1", "+1", " 0", "0 ", "4294967296"}) {
         Json::Value malformed = valid;
         malformed["hash_profile"]["python_hash_seed"] = seed;
-        add(seed[0] == '\0' ? "empty seed" : seed, std::move(malformed),
-            "invalid_value", "python_hash_seed");
+        add(seed, std::move(malformed), "invalid_value", "python_hash_seed");
     }
 
     for (const auto& test_case : cases) {
@@ -1308,6 +1304,196 @@ TEST_F(RegistrationHttpTest, RejectsInvalidSeedProfilesWithoutMutation) {
         EXPECT_EQ(error["field"].asString(), test_case.field);
         EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 0u);
         EXPECT_EQ(manager_->GetIndexer()->GetGlobalView().context_count, 0);
+    }
+}
+
+TEST_F(RegistrationHttpTest, DefaultsDpRankAndHashProfileAndSupportsOverrides) {
+    // 1. Minimal vLLM registration: omits dp_rank and hash_profile.
+    Json::Value minimal_vllm(Json::objectValue);
+    minimal_vllm["endpoint"] = "tcp://127.0.0.1:29501";
+    minimal_vllm["type"] = "vLLM";
+    minimal_vllm["modelname"] = "m-default-vllm";
+    minimal_vllm["instance_id"] = "vllm-minimal";
+    minimal_vllm["block_size"] = 16;
+    ASSERT_EQ(HttpPostMsgpack(port_, "/register", MsgpackDocument(minimal_vllm))
+                  .status,
+              200);
+
+    // Re-registering with explicit equivalent defaults (or empty {} / "") is
+    // idempotent.
+    Json::Value empty_profile_vllm = minimal_vllm;
+    empty_profile_vllm["hash_profile"] = Json::Value(Json::objectValue);
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(empty_profile_vllm))
+            .status,
+        200);
+    Json::Value empty_strings_vllm = minimal_vllm;
+    empty_strings_vllm["hash_profile"] = Json::Value(Json::objectValue);
+    empty_strings_vllm["hash_profile"]["strategy"] = "";
+    empty_strings_vllm["hash_profile"]["algorithm"] = "";
+    empty_strings_vllm["hash_profile"]["index_projection"] = "";
+    empty_strings_vllm["hash_profile"]["python_hash_seed"] = "";
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(empty_strings_vllm))
+            .status,
+        200);
+    Json::Value explicit_vllm = minimal_vllm;
+    explicit_vllm["dp_rank"] = 0;
+    explicit_vllm["hash_profile"]["strategy"] = "vllm_v1";
+    explicit_vllm["hash_profile"]["algorithm"] = "sha256";
+    explicit_vllm["hash_profile"]["index_projection"] = "low64_be";
+    explicit_vllm["hash_profile"]["python_hash_seed"] = "vllm-none-hash";
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(explicit_vllm))
+            .status,
+        200);
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 1u);
+
+    // 2. Partial vLLM override: only algorithm and python_hash_seed supplied.
+    Json::Value partial_vllm(Json::objectValue);
+    partial_vllm["endpoint"] = "tcp://127.0.0.1:29502";
+    partial_vllm["type"] = "vLLM";
+    partial_vllm["modelname"] = "m-partial-vllm";
+    partial_vllm["instance_id"] = "vllm-partial";
+    partial_vllm["block_size"] = 16;
+    partial_vllm["hash_profile"]["algorithm"] = "sha256_cbor";
+    partial_vllm["hash_profile"]["python_hash_seed"] = "0";
+    ASSERT_EQ(HttpPostMsgpack(port_, "/register", MsgpackDocument(partial_vllm))
+                  .status,
+              200);
+
+    // 3. Minimal SGLang registration and bigram partial override.
+    Json::Value minimal_sglang(Json::objectValue);
+    minimal_sglang["endpoint"] = "tcp://127.0.0.1:29503";
+    minimal_sglang["type"] = "SGLang";
+    minimal_sglang["modelname"] = "m-default-sglang";
+    minimal_sglang["instance_id"] = "sglang-minimal";
+    minimal_sglang["block_size"] = 16;
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(minimal_sglang))
+            .status,
+        200);
+
+    Json::Value bigram_sglang(Json::objectValue);
+    bigram_sglang["endpoint"] = "tcp://127.0.0.1:29504";
+    bigram_sglang["type"] = "SGLang";
+    bigram_sglang["modelname"] = "m-bigram-sglang";
+    bigram_sglang["instance_id"] = "sglang-bigram";
+    bigram_sglang["block_size"] = 16;
+    bigram_sglang["hash_profile"]["strategy"] = "sglang_bigram";
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(bigram_sglang))
+            .status,
+        200);
+
+    // 4. Mooncake publisher with strategy only fills remaining subfields.
+    Json::Value mooncake_vllm(Json::objectValue);
+    mooncake_vllm["endpoint"] = "tcp://127.0.0.1:29505";
+    mooncake_vllm["type"] = "Mooncake";
+    mooncake_vllm["modelname"] = "m-default-vllm";
+    mooncake_vllm["instance_id"] = "mooncake-vllm";
+    mooncake_vllm["block_size"] = 16;
+    mooncake_vllm["hash_profile"]["strategy"] = "vllm_v1";
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(mooncake_vllm))
+            .status,
+        200);
+
+    const Json::Value services =
+        ParseMsgpackResponse(HttpGet(port_, "/services"));
+    ASSERT_EQ(services["count"].asInt(), 5);
+    for (const auto& svc : services["services"]) {
+        const std::string id = svc["InstanceID"].asString();
+        EXPECT_EQ(svc["DPRank"].asInt(), 0);
+        const Json::Value& hp = svc["HashProfile"];
+        if (id == "vllm-minimal" || id == "mooncake-vllm") {
+            EXPECT_EQ(hp["strategy"].asString(), "vllm_v1");
+            EXPECT_EQ(hp["algorithm"].asString(), "sha256");
+            EXPECT_EQ(hp["index_projection"].asString(), "low64_be");
+            EXPECT_EQ(hp["python_hash_seed"].asString(), "vllm-none-hash");
+            EXPECT_EQ(hp["root_digest"].asString().size(), 64u);
+        } else if (id == "vllm-partial") {
+            EXPECT_EQ(hp["strategy"].asString(), "vllm_v1");
+            EXPECT_EQ(hp["algorithm"].asString(), "sha256_cbor");
+            EXPECT_EQ(hp["index_projection"].asString(), "low64_be");
+            EXPECT_EQ(hp["python_hash_seed"].asString(), "0");
+            EXPECT_EQ(hp["root_digest"].asString(), kRootDigest);
+        } else if (id == "sglang-minimal") {
+            EXPECT_EQ(hp["strategy"].asString(), "sglang");
+            EXPECT_EQ(hp["algorithm"].asString(), "sha256_raw");
+            EXPECT_EQ(hp["index_projection"].asString(), "first64_be");
+            EXPECT_EQ(hp["python_hash_seed"].asString(), "0");
+        } else if (id == "sglang-bigram") {
+            EXPECT_EQ(hp["strategy"].asString(), "sglang_bigram");
+            EXPECT_EQ(hp["algorithm"].asString(), "sha256_raw");
+            EXPECT_EQ(hp["index_projection"].asString(), "first64_be");
+        }
+    }
+}
+
+TEST_F(RegistrationHttpTest, RejectsMooncakeMissingStrategyAndMismatches) {
+    struct InvalidCase {
+        const char* name;
+        Json::Value body;
+        const char* reason;
+        const char* field;
+    };
+    auto base = [](const char* type, const char* id, const char* ep) {
+        Json::Value v(Json::objectValue);
+        v["endpoint"] = ep;
+        v["type"] = type;
+        v["modelname"] = "m-neg";
+        v["instance_id"] = id;
+        v["block_size"] = 16;
+        return v;
+    };
+    std::vector<InvalidCase> cases;
+
+    cases.push_back({"mooncake missing hash_profile",
+                     base("Mooncake", "mc-1", "tcp://127.0.0.1:29511"),
+                     "missing", "hash_profile"});
+
+    Json::Value mc_empty_obj =
+        base("Mooncake", "mc-2", "tcp://127.0.0.1:29512");
+    mc_empty_obj["hash_profile"] = Json::Value(Json::objectValue);
+    cases.push_back({"mooncake empty hash_profile", std::move(mc_empty_obj),
+                     "missing", "strategy"});
+
+    Json::Value mc_empty_strat =
+        base("Mooncake", "mc-3", "tcp://127.0.0.1:29513");
+    mc_empty_strat["hash_profile"]["strategy"] = "";
+    cases.push_back({"mooncake empty strategy", std::move(mc_empty_strat),
+                     "invalid_value", "strategy"});
+
+    Json::Value vllm_sglang = base("vLLM", "v-1", "tcp://127.0.0.1:29514");
+    vllm_sglang["hash_profile"]["strategy"] = "sglang";
+    cases.push_back({"vllm with sglang strategy", std::move(vllm_sglang),
+                     "invalid_value", "strategy"});
+
+    Json::Value sglang_vllm = base("SGLang", "s-1", "tcp://127.0.0.1:29515");
+    sglang_vllm["hash_profile"]["strategy"] = "vllm_v1";
+    cases.push_back({"sglang with vllm strategy", std::move(sglang_vllm),
+                     "invalid_value", "strategy"});
+
+    Json::Value neg_dp = base("vLLM", "v-2", "tcp://127.0.0.1:29516");
+    neg_dp["dp_rank"] = -1;
+    cases.push_back(
+        {"negative dp_rank", std::move(neg_dp), "out_of_range", "dp_rank"});
+
+    Json::Value bad_dp = base("vLLM", "v-3", "tcp://127.0.0.1:29517");
+    bad_dp["dp_rank"] = "0";
+    cases.push_back(
+        {"non-int dp_rank", std::move(bad_dp), "invalid_type", "dp_rank"});
+
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        const HttpResponse response = HttpPostMsgpack(
+            port_, "/register", MsgpackDocument(test_case.body));
+        EXPECT_EQ(response.status, 400);
+        const Json::Value error = ParseMsgpackResponse(response);
+        EXPECT_EQ(error["reason"].asString(), test_case.reason);
+        EXPECT_EQ(error["field"].asString(), test_case.field);
+        EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 0u);
     }
 }
 
@@ -3272,12 +3458,13 @@ TEST(ParseConfig, RejectsLegacyMissingMalformedAndUnknownProfiles) {
                 "strategy": "vllm_v1", "algorithm": "sha256_cbor",
                 "python_hash_seed": "0", "index_projection": "low64_be",
                 "root_digest": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e"}},
-            "missing-seed": {
-              "endpoint": "tcp://127.0.0.1:5553", "type": "vLLM",
-              "modelname": "m1", "block_size": 16, "dp_rank": 0,
-              "hash_profile": {
-                "strategy": "vllm_v1", "algorithm": "sha256_cbor",
-                "index_projection": "low64_be"}},
+            "mooncake-missing-profile": {
+              "endpoint": "tcp://127.0.0.1:5553", "type": "Mooncake",
+              "modelname": "m1", "block_size": 16},
+            "vllm-wrong-strategy": {
+              "endpoint": "tcp://127.0.0.1:5557", "type": "vLLM",
+              "modelname": "m1", "block_size": 16,
+              "hash_profile": {"strategy": "sglang"}},
             "malformed-seed": {
               "endpoint": "tcp://127.0.0.1:5554", "type": "vLLM",
               "modelname": "m1", "block_size": 16, "dp_rank": 0,
@@ -3409,7 +3596,7 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
     std::remove(path.c_str());
 }
 
-TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
+TEST(ParseConfig, OmittedSeedUsesStrategyDefaults) {
     ConfigEnvGuard guard;
     const auto path = ::testing::TempDir() + "conductor_sglang_seed.json";
     Json::Value config(Json::objectValue);
@@ -3434,10 +3621,115 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
     const auto services =
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     std::remove(path.c_str());
-    ASSERT_EQ(services.size(), 2u);
+    ASSERT_EQ(services.size(), 3u);
     for (const auto& entry : services) {
-        EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kSglang);
-        EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
+        if (entry.service.publisher_kind == PublisherKind::kSglang) {
+            EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
+        } else {
+            EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kVllm);
+            EXPECT_EQ(entry.service.hash_profile.python_hash_seed,
+                      "vllm-none-hash");
+        }
+    }
+}
+
+TEST(ParseConfig, DefaultsDpRankAndHashProfileInJsonAndYaml) {
+    ConfigEnvGuard guard;
+    const auto json_path = ::testing::TempDir() + "conductor_cfg_defaults.json";
+    {
+        std::ofstream out(json_path);
+        out << R"({
+          "kvevent_instance": {
+            "vllm-minimal": {
+              "endpoint": "tcp://127.0.0.1:5601", "type": "vLLM",
+              "modelname": "m1", "block_size": 64},
+            "vllm-partial": {
+              "endpoint": "tcp://127.0.0.1:5602", "type": "vLLM",
+              "modelname": "m2", "block_size": 16,
+              "hash_profile": {"algorithm": "sha256_cbor", "python_hash_seed": "0"}},
+            "sglang-minimal": {
+              "endpoint": "tcp://127.0.0.1:5603", "type": "SGLang",
+              "modelname": "m3", "block_size": 16},
+            "mooncake-strategy": {
+              "endpoint": "tcp://127.0.0.1:5604", "type": "Mooncake",
+              "modelname": "m1", "block_size": 64,
+              "hash_profile": {"strategy": "vllm_v1"}},
+            "mooncake-no-strategy": {
+              "endpoint": "tcp://127.0.0.1:5605", "type": "Mooncake",
+              "modelname": "m1", "block_size": 64,
+              "hash_profile": {}}
+          }
+        })";
+    }
+    guard.SetPath(json_path);
+    int json_port = 0;
+    int json_rpc_port = 0;
+    const auto json_services =
+        mooncake::conductor::kvevent::ParseConfig(&json_port, &json_rpc_port);
+    std::remove(json_path.c_str());
+    ASSERT_EQ(json_services.size(), 4u);
+
+    const auto yaml_path = ::testing::TempDir() + "conductor_cfg_defaults.yaml";
+    {
+        std::ofstream out(yaml_path);
+        out << R"(kvevent_instance:
+  vllm-minimal:
+    endpoint: "tcp://127.0.0.1:5601"
+    type: vLLM
+    modelname: m1
+    block_size: 64
+  vllm-partial:
+    endpoint: "tcp://127.0.0.1:5602"
+    type: vLLM
+    modelname: m2
+    block_size: 16
+    hash_profile:
+      algorithm: sha256_cbor
+      python_hash_seed: "0"
+  sglang-minimal:
+    endpoint: "tcp://127.0.0.1:5603"
+    type: SGLang
+    modelname: m3
+    block_size: 16
+  mooncake-strategy:
+    endpoint: "tcp://127.0.0.1:5604"
+    type: Mooncake
+    modelname: m1
+    block_size: 64
+    hash_profile:
+      strategy: vllm_v1
+  mooncake-no-strategy:
+    endpoint: "tcp://127.0.0.1:5605"
+    type: Mooncake
+    modelname: m1
+    block_size: 64
+    hash_profile: {}
+)";
+    }
+    guard.SetPath(yaml_path);
+    int yaml_port = 0;
+    int yaml_rpc_port = 0;
+    const auto yaml_services =
+        mooncake::conductor::kvevent::ParseConfig(&yaml_port, &yaml_rpc_port);
+    std::remove(yaml_path.c_str());
+    ASSERT_EQ(yaml_services.size(), json_services.size());
+    for (size_t i = 0; i < json_services.size(); ++i) {
+        EXPECT_EQ(yaml_services[i].service, json_services[i].service);
+        EXPECT_EQ(json_services[i].service.dp_rank, 0);
+        const auto& svc = json_services[i].service;
+        if (svc.instance_id == "vllm-minimal" ||
+            svc.instance_id == "mooncake-strategy") {
+            EXPECT_EQ(svc.hash_profile.strategy, "vllm_v1");
+            EXPECT_EQ(svc.hash_profile.algorithm, "sha256");
+            EXPECT_EQ(svc.hash_profile.index_projection, "low64_be");
+            EXPECT_EQ(svc.hash_profile.python_hash_seed, "vllm-none-hash");
+        } else if (svc.instance_id == "vllm-partial") {
+            EXPECT_EQ(svc.hash_profile, TestProfile());
+        } else if (svc.instance_id == "sglang-minimal") {
+            EXPECT_EQ(svc.hash_profile.strategy, "sglang");
+            EXPECT_EQ(svc.hash_profile.algorithm, "sha256_raw");
+            EXPECT_EQ(svc.hash_profile.index_projection, "first64_be");
+        }
     }
 }
 

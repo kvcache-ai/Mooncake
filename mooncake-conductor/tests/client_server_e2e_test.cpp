@@ -748,6 +748,76 @@ TEST(ClientServerE2ETest, RegisterUnregisterEquivalenceAcrossProtocols) {
     manager.Stop();
 }
 
+TEST(ClientServerE2ETest, RegisterDefaultsMatchAcrossHttpAndRpc) {
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, /*http_server_port=*/0, rpc_port);
+    ASSERT_TRUE(manager.StartHTTPServer());
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+    const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
+    ASSERT_NE(http_port, 0);
+
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
+    coro_http::coro_http_client http;
+
+    // Minimal vLLM registration over RPC (empty hash_profile, default dp_rank).
+    common::ServiceConfig rpc_minimal;
+    rpc_minimal.instance_id = "inst-rpc-default";
+    rpc_minimal.endpoint = "tcp://127.0.0.1:29403";
+    rpc_minimal.publisher_kind = common::PublisherKind::kVllm;
+    rpc_minimal.model_name = "default-model";
+    rpc_minimal.block_size = 16;
+    auto rpc_reg = client.Register(rpc_minimal);
+    ASSERT_TRUE(rpc_reg.has_value());
+    EXPECT_TRUE(rpc_reg->is_new);
+
+    // Minimal vLLM registration over HTTP (omits dp_rank and hash_profile).
+    msgpack::sbuffer http_buf;
+    msgpack::packer<msgpack::sbuffer> packer(&http_buf);
+    packer.pack_map(5);
+    packer.pack("endpoint");
+    packer.pack("tcp://127.0.0.1:29404");
+    packer.pack("type");
+    packer.pack("vLLM");
+    packer.pack("modelname");
+    packer.pack("default-model");
+    packer.pack("instance_id");
+    packer.pack("inst-http-default");
+    packer.pack("block_size");
+    packer.pack(16);
+    const HttpResponse http_reg =
+        HttpPost(http, http_port, "/register",
+                 std::string(http_buf.data(), http_buf.size()));
+    ASSERT_EQ(http_reg.status, 200);
+
+    auto services = client.ListServices();
+    ASSERT_TRUE(services.has_value());
+    ASSERT_EQ(services->size(), 2u);
+    EXPECT_EQ((*services)[0].dp_rank, 0);
+    EXPECT_EQ((*services)[1].dp_rank, 0);
+    EXPECT_EQ((*services)[0].hash_profile, (*services)[1].hash_profile);
+    EXPECT_EQ((*services)[0].hash_profile.strategy, "vllm_v1");
+    EXPECT_EQ((*services)[0].hash_profile.algorithm, "sha256");
+    EXPECT_EQ((*services)[0].hash_profile.index_projection, "low64_be");
+    EXPECT_EQ((*services)[0].hash_profile.python_hash_seed, "vllm-none-hash");
+
+    // Re-registering the HTTP instance over RPC with explicit defaults is a
+    // no-op (is_new == false).
+    common::ServiceConfig rpc_repeat = (*services)[0];
+    rpc_repeat.instance_id = "inst-http-default";
+    rpc_repeat.endpoint = "tcp://127.0.0.1:29404";
+    rpc_repeat.hash_profile.root_digest.clear();
+    auto repeat_reg = client.Register(rpc_repeat);
+    ASSERT_TRUE(repeat_reg.has_value());
+    EXPECT_FALSE(repeat_reg->is_new);
+
+    client.Close();
+    manager.Stop();
+}
+
 TEST(ClientServerE2ETest, ServicesGlobalViewEquivalenceAcrossProtocols) {
     const int rpc_port = test::PickFreeTcpPort();
     ASSERT_GT(rpc_port, 0);

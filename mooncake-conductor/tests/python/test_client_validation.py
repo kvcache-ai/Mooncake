@@ -90,3 +90,26 @@ def test_valid_types_reach_uninitialized_client(client):
     )
     assert isinstance(result, int)
     assert result < 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"hash_profile": {}},
+        {"hash_profile": {"algorithm": "", "python_hash_seed": ""}},
+        {"publisher_type": "SGLang"},
+        {"publisher_type": "Mooncake", "hash_profile": {"strategy": "vllm_v1"}},
+    ],
+)
+def test_optional_hash_profile_forms_reach_uninitialized_client(client, extra):
+    payload = {
+        "instance_id": "test-default",
+        "endpoint": "tcp://127.0.0.1:12345",
+        "model_name": "model",
+        "block_size": 16,
+        **extra,
+    }
+    result = client.register(payload)
+    assert isinstance(result, int)
+    assert result < 0

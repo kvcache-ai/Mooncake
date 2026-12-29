@@ -141,10 +141,13 @@ class ConductorClient:
         not the HTTP /register wire names modelname / type): instance_id,
         endpoint, replay_endpoint, publisher_type, model_name, lora_name,
         tenant_id, block_size, dp_rank, cache_group, hash_profile. Required:
-        instance_id, endpoint, model_name, block_size, hash_profile.
-        tenant_id defaults to "default" when omitted or empty.
-        hash_profile accepts four fields: strategy, algorithm,
-        python_hash_seed, index_projection. Unknown keys or wrong types raise
+        instance_id (for vLLM/SGLang), endpoint, model_name, block_size, plus
+        hash_profile.strategy when publisher_type is "Mooncake". tenant_id
+        defaults to "default" when omitted or empty, and dp_rank defaults to 0.
+        hash_profile accepts up to four string fields: strategy, algorithm,
+        python_hash_seed, index_projection. Omitted or empty fields default on
+        the server (vLLM: vllm_v1/sha256/low64_be/vllm-none-hash; SGLang:
+        sglang/sha256_raw/first64_be). Unknown keys or wrong types raise
         ValueError.
 
         Returns OK (0) or a negative error code.

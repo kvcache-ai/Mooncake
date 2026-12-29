@@ -349,3 +349,131 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
             assert client.unregister("rank-test", dp_rank=rank) == -2001
         finally:
             client.close()
+
+
+def test_register_defaults_partial_overrides_and_mooncake_strategy(conductor_server):
+    with ConductorClient() as client:
+        assert client.setup(f"127.0.0.1:{conductor_server}") == 0
+
+        # Minimal vLLM registration omits dp_rank and hash_profile.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-vllm-default",
+                    "endpoint": "tcp://127.0.0.1:29601",
+                    "model_name": "m-default",
+                    "block_size": 16,
+                }
+            )
+            == 0
+        )
+        # Empty-string subfields and explicit defaults are idempotent.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-vllm-default",
+                    "endpoint": "tcp://127.0.0.1:29601",
+                    "model_name": "m-default",
+                    "block_size": 16,
+                    "hash_profile": {"algorithm": "", "python_hash_seed": ""},
+                }
+            )
+            == 0
+        )
+
+        # Partial vLLM override.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-vllm-partial",
+                    "endpoint": "tcp://127.0.0.1:29602",
+                    "model_name": "m-partial",
+                    "block_size": 16,
+                    "hash_profile": {
+                        "algorithm": "sha256_cbor",
+                        "python_hash_seed": "0",
+                    },
+                }
+            )
+            == 0
+        )
+
+        # Minimal SGLang registration.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-sglang-default",
+                    "endpoint": "tcp://127.0.0.1:29603",
+                    "publisher_type": "SGLang",
+                    "model_name": "m-sglang",
+                    "block_size": 16,
+                }
+            )
+            == 0
+        )
+
+        # Mooncake requires explicit strategy, then fills remaining subfields.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-mooncake",
+                    "endpoint": "tcp://127.0.0.1:29604",
+                    "publisher_type": "Mooncake",
+                    "model_name": "m-default",
+                    "block_size": 16,
+                }
+            )
+            == -600
+        )
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-mooncake",
+                    "endpoint": "tcp://127.0.0.1:29604",
+                    "publisher_type": "Mooncake",
+                    "model_name": "m-default",
+                    "block_size": 16,
+                    "hash_profile": {"strategy": "vllm_v1"},
+                }
+            )
+            == 0
+        )
+
+        # Incompatible publisher_type / strategy fails with INVALID_PARAMS.
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-bad-mix",
+                    "endpoint": "tcp://127.0.0.1:29605",
+                    "publisher_type": "vLLM",
+                    "model_name": "m-bad",
+                    "block_size": 16,
+                    "hash_profile": {"strategy": "sglang"},
+                }
+            )
+            == -600
+        )
+
+        services = client.list_services()
+        assert services["ret"] == 0
+        assert services["count"] == 4
+        by_id = {svc["InstanceID"]: svc for svc in services["services"]}
+        assert by_id["py-vllm-default"]["HashProfile"]["strategy"] == "vllm_v1"
+        assert by_id["py-vllm-default"]["HashProfile"]["algorithm"] == "sha256"
+        assert by_id["py-vllm-default"]["HashProfile"]["index_projection"] == "low64_be"
+        assert (
+            by_id["py-vllm-default"]["HashProfile"]["python_hash_seed"]
+            == "vllm-none-hash"
+        )
+        assert (
+            by_id["py-mooncake"]["HashProfile"]
+            == by_id["py-vllm-default"]["HashProfile"]
+        )
+        assert by_id["py-vllm-partial"]["HashProfile"]["algorithm"] == "sha256_cbor"
+        assert by_id["py-vllm-partial"]["HashProfile"]["python_hash_seed"] == "0"
+        assert by_id["py-sglang-default"]["HashProfile"]["strategy"] == "sglang"
+        assert by_id["py-sglang-default"]["HashProfile"]["algorithm"] == "sha256_raw"
+        assert (
+            by_id["py-sglang-default"]["HashProfile"]["index_projection"]
+            == "first64_be"
+        )

@@ -159,8 +159,10 @@ class PyConductorClient {
         // (model_name/publisher_type, unlike the HTTP /register msgpack
         // fields modelname/type); unknown keys or wrong types raise
         // py::value_error (store's invalid-argument convention). Required:
-        // instance_id, endpoint, model_name, block_size, hash_profile;
-        // the server normalizes an omitted or empty tenant_id to "default".
+        // instance_id, endpoint, model_name, block_size (and
+        // hash_profile.strategy for Mooncake); omitted or empty hash_profile
+        // fields default server-side by publisher_type/strategy, and an
+        // omitted or empty tenant_id normalizes to "default".
         namespace mc = mooncake::conductor;
         mc::common::ServiceConfig svc;
         static const std::set<std::string> kKnownKeys = {

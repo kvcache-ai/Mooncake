@@ -362,10 +362,13 @@ TEST(Query, BatchedCandidatesMatchIndependentTierOracleAcrossSourceChanges) {
             std::vector<HashBlock> blocks;
             ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
                       "");
+            const PublisherKind kind = profile.strategy == "vllm_v1"
+                                           ? PublisherKind::kVllm
+                                           : PublisherKind::kSglang;
             for (int instance = 0; instance < 8; ++instance) {
                 const std::string id = "instance-" + std::to_string(instance);
                 for (int rank = 0; rank < 2; ++rank) {
-                    auto registration = Registration(id, rank);
+                    auto registration = Registration(id, rank, kind);
                     registration.profile = profile;
                     RegisterOrFail(table, registration);
                     for (int stream = 0; stream < 3; ++stream) {
@@ -451,7 +454,7 @@ TEST(Query, SmallSelectionAndSingleInstanceMultiRankMatchOracle) {
     // multi-rank queries across beginning/middle/end of the owner set.
     for (int instance = 0; instance < 4; ++instance) {
         const std::string id = "replica-" + std::to_string(instance);
-        auto registration = Registration(id, 0);
+        auto registration = Registration(id, 0, PublisherKind::kSglang);
         registration.profile = profile;
         RegisterOrFail(table, registration);
     }
@@ -470,7 +473,7 @@ TEST(Query, SmallSelectionAndSingleInstanceMultiRankMatchOracle) {
         const std::string id = "replica-" + std::to_string(instance);
         for (int rank = 0; rank < 4; ++rank) {
             if (instance < 4 && rank == 0) continue;
-            auto registration = Registration(id, rank);
+            auto registration = Registration(id, rank, PublisherKind::kSglang);
             registration.profile = profile;
             RegisterOrFail(table, registration);
         }
@@ -506,8 +509,8 @@ TEST(Query, SparseEngineOwnersWithManySharedCandidatesMatchOracle) {
     ASSERT_EQ(blocks.size(), 1u);
 
     for (int instance = 0; instance < 64; ++instance) {
-        auto registration =
-            Registration("replica-" + std::to_string(instance), 0);
+        auto registration = Registration("replica-" + std::to_string(instance),
+                                         0, PublisherKind::kSglang);
         registration.profile = profile;
         RegisterOrFail(table, registration);
     }
@@ -904,22 +907,44 @@ TEST(Registration, TracksEveryInstanceAndRankIdempotently) {
     EXPECT_TRUE(state.blocks.empty());
 }
 
-TEST(Registration, PublisherKindConflictPreservesStateAndUnregisterRemovesIt) {
+TEST(Registration,
+     PublisherStrategyMismatchPreservesStateAndUnregisterClearsRank) {
     PrefixCacheTable table;
     RegisterOrFail(table, Registration("instance-a", 0));
     const auto before = PrefixCacheTableTestPeer::Snapshot(table);
-    const auto conflict =
-        table.Register(Registration("instance-a", 0, PublisherKind::kSglang));
-    EXPECT_FALSE(conflict.inserted);
-    EXPECT_NE(conflict.error.find("publisher kind"), std::string::npos);
+
+    // Mismatched publisher_kind / hash_profile.strategy pairs must be rejected
+    // by both ValidateRegistration and Register without mutating table state.
+    const auto sglang_with_vllm_profile =
+        Registration("instance-a", 0, PublisherKind::kSglang);
+    EXPECT_FALSE(
+        PrefixCacheTable::ValidateRegistration(sglang_with_vllm_profile)
+            .error.empty());
+    const auto sglang_rejected = table.Register(sglang_with_vllm_profile);
+    EXPECT_FALSE(sglang_rejected.inserted);
+    EXPECT_NE(sglang_rejected.error.find("incompatible"), std::string::npos);
     EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), before);
+
+    for (const auto& sglang_profile :
+         {SglangProfile(), SglangBigramProfile()}) {
+        auto vllm_with_sglang_profile =
+            Registration("instance-b", 0, PublisherKind::kVllm);
+        vllm_with_sglang_profile.profile = sglang_profile;
+        EXPECT_FALSE(
+            PrefixCacheTable::ValidateRegistration(vllm_with_sglang_profile)
+                .error.empty());
+        const auto vllm_rejected = table.Register(vllm_with_sglang_profile);
+        EXPECT_FALSE(vllm_rejected.inserted);
+        EXPECT_NE(vllm_rejected.error.find("incompatible"), std::string::npos);
+        EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), before);
+    }
 
     ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
     EXPECT_TRUE(PrefixCacheTableTestPeer::Snapshot(table)
                     .contexts.at(TestContext())
                     .instance_publishers.empty());
     auto replacement =
-        table.Register(Registration("instance-a", 0, PublisherKind::kSglang));
+        table.Register(Registration("instance-a", 0, PublisherKind::kVllm));
     EXPECT_TRUE(replacement.error.empty());
     EXPECT_TRUE(replacement.inserted);
 }
@@ -2288,10 +2313,13 @@ TEST(Query, ConcurrentIngestAndQueryMatchesOracleAfterQuiescence) {
         prefixes.reserve(blocks.size());
         for (const auto& b : blocks) prefixes.push_back(b.projected);
 
+        const PublisherKind kind = profile.strategy == "vllm_v1"
+                                       ? PublisherKind::kVllm
+                                       : PublisherKind::kSglang;
         for (int inst = 0; inst < 18; ++inst) {
             const std::string id = "inst-" + std::to_string(inst);
             for (int r = 0; r < 4; ++r) {
-                auto reg = Registration(id, r);
+                auto reg = Registration(id, r, kind);
                 reg.profile = profile;
                 RegisterOrFail(table, reg);
             }

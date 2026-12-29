@@ -12,27 +12,21 @@ kvevent_instance:
     engine_http_base_url: "http://127.0.0.1:8000"
     modelname: qwen2.5
     block_size: 16
-    dp_rank: 0
-    hash_profile:
-      strategy: vllm_v1
-      algorithm: sha256_cbor
-      # Quote numeric seeds to preserve the original string.
-      python_hash_seed: "0"
-      index_projection: low64_be
+    # Optional: dp_rank defaults to 0.
+    # Optional: hash_profile defaults to strategy=vllm_v1, algorithm=sha256,
+    # python_hash_seed="vllm-none-hash", index_projection=low64_be.
+    # When overriding numeric seeds in YAML, quote them (e.g. python_hash_seed: "0").
 
-  # Shared Store for vllm-prefill. Use the same cache context and hash profile.
+  # Shared Store for vllm-prefill. Specify hash_profile.strategy to match the
+  # engine; remaining hash_profile fields use that strategy's defaults.
   mooncake-store:
     type: Mooncake
     # Enable KV events on the master and set its reachable ZMQ PUB address here.
     endpoint: "tcp://127.0.0.1:7557"
     modelname: qwen2.5
     block_size: 16
-    dp_rank: 0
     hash_profile:
       strategy: vllm_v1
-      algorithm: sha256_cbor
-      python_hash_seed: "0"
-      index_projection: low64_be
 
   sglang-prefill:
     type: SGLang
@@ -42,8 +36,5 @@ kvevent_instance:
     engine_http_base_url: "http://127.0.0.1:30000"
     modelname: llama3.1
     block_size: 16
-    dp_rank: 0
-    hash_profile:
-      strategy: sglang
-      algorithm: sha256_raw
-      index_projection: first64_be
+    # Optional: dp_rank defaults to 0; hash_profile defaults to
+    # strategy=sglang, algorithm=sha256_raw, index_projection=first64_be.

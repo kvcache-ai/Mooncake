@@ -455,5 +455,82 @@ TEST(ConductorCApiTest, RoundTripMatchesCppClient) {
     manager.Stop();
 }
 
+TEST(ConductorCApiTest, RegisterDefaultsAndMooncakeStrategyRequirement) {
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    kvevent::EventManager manager({}, /*http_server_port=*/0, rpc_port);
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+    const std::string addr = "127.0.0.1:" + std::to_string(rpc_port);
+
+    Handle handle = MakeHandle();
+    ASSERT_EQ(SetupWithRetry(handle.get(), addr), MOONCAKE_CONDUCTOR_OK);
+
+    // Zero-initialized hash_profile resolves vLLM defaults on the server.
+    mooncake_conductor_service_config_t vllm_default{};
+    vllm_default.instance_id = "c-vllm-default";
+    vllm_default.endpoint = "tcp://127.0.0.1:29441";
+    vllm_default.publisher_kind = MOONCAKE_CONDUCTOR_PUBLISHER_VLLM;
+    vllm_default.model_name = "c-default-model";
+    vllm_default.block_size = 16;
+    int is_new = 0;
+    ASSERT_EQ(mooncake_conductor_register(handle.get(), &vllm_default, &is_new),
+              MOONCAKE_CONDUCTOR_OK);
+    EXPECT_EQ(is_new, 1);
+
+    // Zero-initialized hash_profile resolves SGLang defaults on the server.
+    mooncake_conductor_service_config_t sglang_default{};
+    sglang_default.instance_id = "c-sglang-default";
+    sglang_default.endpoint = "tcp://127.0.0.1:29442";
+    sglang_default.publisher_kind = MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG;
+    sglang_default.model_name = "c-sglang-model";
+    sglang_default.block_size = 16;
+    ASSERT_EQ(
+        mooncake_conductor_register(handle.get(), &sglang_default, &is_new),
+        MOONCAKE_CONDUCTOR_OK);
+    EXPECT_EQ(is_new, 1);
+
+    // Mooncake without strategy is rejected; strategy-only fills subfields.
+    mooncake_conductor_service_config_t mooncake_cfg{};
+    mooncake_cfg.instance_id = "c-mooncake";
+    mooncake_cfg.endpoint = "tcp://127.0.0.1:29443";
+    mooncake_cfg.publisher_kind = MOONCAKE_CONDUCTOR_PUBLISHER_MOONCAKE;
+    mooncake_cfg.model_name = "c-default-model";
+    mooncake_cfg.block_size = 16;
+    EXPECT_EQ(mooncake_conductor_register(handle.get(), &mooncake_cfg, &is_new),
+              MOONCAKE_CONDUCTOR_INVALID_PARAMS);
+
+    mooncake_cfg.hash_profile.strategy = "vllm_v1";
+    ASSERT_EQ(mooncake_conductor_register(handle.get(), &mooncake_cfg, &is_new),
+              MOONCAKE_CONDUCTOR_OK);
+    EXPECT_EQ(is_new, 1);
+
+    mooncake_conductor_service_list_t list{};
+    ASSERT_EQ(mooncake_conductor_list_services(handle.get(), &list),
+              MOONCAKE_CONDUCTOR_OK);
+    ASSERT_EQ(list.service_count, 3u);
+    for (size_t i = 0; i < list.service_count; ++i) {
+        const auto& svc = list.services[i];
+        EXPECT_EQ(svc.dp_rank, 0);
+        if (Str(svc.instance_id) == "c-vllm-default" ||
+            Str(svc.instance_id) == "c-mooncake") {
+            EXPECT_EQ(Str(svc.hash_profile.strategy), "vllm_v1");
+            EXPECT_EQ(Str(svc.hash_profile.algorithm), "sha256");
+            EXPECT_EQ(Str(svc.hash_profile.index_projection), "low64_be");
+            EXPECT_EQ(Str(svc.hash_profile.python_hash_seed), "vllm-none-hash");
+            EXPECT_EQ(Str(svc.hash_profile.root_digest).size(), 64u);
+        } else if (Str(svc.instance_id) == "c-sglang-default") {
+            EXPECT_EQ(Str(svc.hash_profile.strategy), "sglang");
+            EXPECT_EQ(Str(svc.hash_profile.algorithm), "sha256_raw");
+            EXPECT_EQ(Str(svc.hash_profile.index_projection), "first64_be");
+            EXPECT_EQ(Str(svc.hash_profile.python_hash_seed), "0");
+        }
+    }
+    mooncake_conductor_service_list_free(&list);
+
+    handle.reset();
+    manager.Stop();
+}
+
 }  // namespace
 }  // namespace mooncake::conductor

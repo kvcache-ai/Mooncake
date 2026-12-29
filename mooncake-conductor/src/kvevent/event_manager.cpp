@@ -213,24 +213,6 @@ bool RequiredString(const msgpack::object_map& body, const char* field,
     return true;
 }
 
-bool RequiredStringAllowEmpty(const msgpack::object_map& body,
-                              const char* field, coro_http_response& resp,
-                              std::string* out) {
-    const msgpack::object* value = MapFind(body, field);
-    if (value == nullptr) {
-        HttpValidationError(resp, "missing",
-                            std::string(field) + " is required", field);
-        return false;
-    }
-    if (value->type != msgpack::type::STR) {
-        HttpValidationError(resp, "invalid_type",
-                            std::string(field) + " must be a string", field);
-        return false;
-    }
-    *out = std::string(ObjectStr(*value));
-    return true;
-}
-
 bool OptionalStringStrict(const msgpack::object_map& body, const char* field,
                           const std::string& fallback, coro_http_response& resp,
                           std::string* out) {
@@ -296,39 +278,40 @@ bool ParseOptionalCacheGroup(const msgpack::object_map& body,
 }
 
 bool ParseHashProfileConfig(const msgpack::object_map& body,
+                            common::PublisherKind publisher_kind,
                             coro_http_response& resp,
                             common::ResolvedHashProfile* profile) {
-    const msgpack::object* value = MapFind(body, "hash_profile");
-    if (value == nullptr) {
-        HttpValidationError(resp, "missing", "hash_profile is required",
-                            "hash_profile");
-        return false;
-    }
-    if (value->type != msgpack::type::MAP) {
-        HttpValidationError(resp, "invalid_type", "hash_profile must be a map",
-                            "hash_profile");
-        return false;
-    }
-    const msgpack::object_map& profile_map = value->via.map;
-    static const std::set<std::string> kAllowedProfileFields = {
-        "algorithm", "index_projection", "python_hash_seed", "strategy"};
-    if (!RejectUnknownFields(profile_map, kAllowedProfileFields, resp)) {
-        return false;
-    }
-
     common::HashProfileConfig source;
-    if (!RequiredString(profile_map, "strategy", resp, &source.strategy) ||
-        !RequiredString(profile_map, "algorithm", resp, &source.algorithm) ||
-        !RequiredString(profile_map, "index_projection", resp,
-                        &source.index_projection)) {
-        return false;
-    }
-
-    const bool sglang =
-        source.strategy == "sglang" || source.strategy == "sglang_bigram";
-    if ((!sglang || MapFind(profile_map, "python_hash_seed") != nullptr) &&
-        !RequiredStringAllowEmpty(profile_map, "python_hash_seed", resp,
+    const msgpack::object* value = MapFind(body, "hash_profile");
+    const bool profile_present = (value != nullptr);
+    bool strategy_present = false;
+    if (profile_present) {
+        if (value->type != msgpack::type::MAP) {
+            HttpValidationError(resp, "invalid_type",
+                                "hash_profile must be a map", "hash_profile");
+            return false;
+        }
+        const msgpack::object_map& profile_map = value->via.map;
+        static const std::set<std::string> kAllowedProfileFields = {
+            "algorithm", "index_projection", "python_hash_seed", "strategy"};
+        if (!RejectUnknownFields(profile_map, kAllowedProfileFields, resp)) {
+            return false;
+        }
+        strategy_present = MapFind(profile_map, "strategy") != nullptr;
+        if (!OptionalStringStrict(profile_map, "strategy", "", resp,
+                                  &source.strategy) ||
+            !OptionalStringStrict(profile_map, "algorithm", "", resp,
+                                  &source.algorithm) ||
+            !OptionalStringStrict(profile_map, "index_projection", "", resp,
+                                  &source.index_projection) ||
+            !OptionalStringStrict(profile_map, "python_hash_seed", "", resp,
                                   &source.python_hash_seed)) {
+            return false;
+        }
+    } else if (publisher_kind == common::PublisherKind::kMooncake) {
+        HttpValidationError(resp, "missing",
+                            "hash_profile is required for Mooncake publisher",
+                            "hash_profile");
         return false;
     }
 
@@ -336,11 +319,16 @@ bool ParseHashProfileConfig(const msgpack::object_map& body,
     // SubscribeToService (and thus prefix-index/ZMQ state mutation) is only
     // reached after this derived profile has been validated.
     std::string error_field;
-    if (std::string error =
-            prefixindex::ResolveHashProfile(source, profile, &error_field);
+    if (std::string error = prefixindex::ResolveHashProfileForPublisher(
+            publisher_kind, source, profile, &error_field);
         !error.empty()) {
+        const char* reason =
+            (publisher_kind == common::PublisherKind::kMooncake &&
+             source.strategy.empty() && !strategy_present)
+                ? "missing"
+                : "invalid_value";
         HttpValidationError(
-            resp, "invalid_value", error,
+            resp, reason, error,
             error_field.empty() ? nullptr : error_field.c_str());
         return false;
     }
@@ -597,8 +585,7 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
                               &service->lora_name) ||
         !OptionalStringStrict(body, "tenant_id", "default", resp,
                               &service->tenant_id) ||
-        !ParseOptionalCacheGroup(body, resp, &service->cache_group) ||
-        !ParseHashProfileConfig(body, resp, &service->hash_profile)) {
+        !ParseOptionalCacheGroup(body, resp, &service->cache_group)) {
         return false;
     }
     const auto publisher_kind = common::ParsePublisherKind(publisher_type);
@@ -608,26 +595,29 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
         return false;
     }
     service->publisher_kind = *publisher_kind;
+    if (!ParseHashProfileConfig(body, service->publisher_kind, resp,
+                                &service->hash_profile)) {
+        return false;
+    }
     if (service->tenant_id.empty()) {
         service->tenant_id = "default";
     }
 
     const msgpack::object* dp_rank_value = MapFind(body, "dp_rank");
-    if (dp_rank_value == nullptr) {
-        HttpValidationError(resp, "missing", "dp_rank is required", "dp_rank");
-        return false;
-    }
     int64_t dp_rank = 0;
-    if (!MsgpackInt64(*dp_rank_value, &dp_rank)) {
-        HttpValidationError(resp, "invalid_type", "dp_rank must be an integer",
-                            "dp_rank");
-        return false;
-    }
-    if (dp_rank < 0 ||
-        dp_rank > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-        HttpValidationError(resp, "out_of_range",
-                            "dp_rank must be a non-negative int", "dp_rank");
-        return false;
+    if (dp_rank_value != nullptr) {
+        if (!MsgpackInt64(*dp_rank_value, &dp_rank)) {
+            HttpValidationError(resp, "invalid_type",
+                                "dp_rank must be an integer", "dp_rank");
+            return false;
+        }
+        if (dp_rank < 0 ||
+            dp_rank > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            HttpValidationError(resp, "out_of_range",
+                                "dp_rank must be a non-negative int",
+                                "dp_rank");
+            return false;
+        }
     }
     service->dp_rank = static_cast<int>(dp_rank);
 
@@ -1104,7 +1094,12 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
               << " service_key=" << svc_key
               << " instance_id=" << svc.instance_id
               << " tenant_id=" << svc.tenant_id << " endpoint=" << svc.endpoint
-              << " replay_endpoint=" << replay_endpoint;
+              << " replay_endpoint=" << replay_endpoint
+              << " hash_strategy=" << svc.hash_profile.strategy
+              << " hash_algorithm=" << svc.hash_profile.algorithm
+              << " index_projection=" << svc.hash_profile.index_projection
+              << " python_hash_seed=" << svc.hash_profile.python_hash_seed
+              << " root_digest=" << svc.hash_profile.root_digest;
 
     return {true, ""};
 }
