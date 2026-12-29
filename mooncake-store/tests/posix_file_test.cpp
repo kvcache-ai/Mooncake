@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -645,6 +646,95 @@ TEST_F(PosixFileTest, UringBatchReadReportsPerRequestResultsAcrossQueueDepth) {
         EXPECT_EQ(descs[i].bytes_read, kBlockSize);
         EXPECT_EQ(actual[i], expected[i]);
     }
+}
+
+// Sliding-window batch read across files: reads from two files are
+// interleaved and outnumber the 32-entry ring; every desc must get its data.
+TEST_F(PosixFileTest, UringBatchReadMultiAcrossFiles) {
+    constexpr size_t kBlock = 64;
+    constexpr int kPerFile = 100;  // 200 reads in total, well above 32
+    const std::string other = "test_file_b.txt";
+    int fd_b = open(other.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ASSERT_GE(fd_b, 0);
+    for (int i = 0; i < kPerFile; ++i) {
+        std::array<char, kBlock> a, b;
+        a.fill(static_cast<char>('A' + i % 26));
+        b.fill(static_cast<char>('a' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, a.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+        ASSERT_EQ(pwrite(fd_b, b.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    UringFile file_a(test_filename, dup(test_fd), 32, false);
+    UringFile file_b(other, dup(fd_b), 32, false);
+    std::vector<std::array<char, kBlock>> out(2 * kPerFile);
+    std::vector<UringFile::ReadDesc> descs(2 * kPerFile);
+    std::vector<UringFile::BatchReadItem> items(2 * kPerFile);
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>((i / 2) * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i % 2 ? &file_b : &file_a, &descs[i]};
+    }
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_TRUE(result.has_value()) << toString(result.error());
+    for (int i = 0; i < 2 * kPerFile; ++i) {
+        char expect = static_cast<char>((i % 2 ? 'a' : 'A') + (i / 2) % 26);
+        EXPECT_TRUE(descs[i].completed);
+        EXPECT_EQ(descs[i].bytes_read, kBlock);
+        EXPECT_EQ(out[i][0], expect) << "desc " << i;
+        EXPECT_EQ(out[i][kBlock - 1], expect) << "desc " << i;
+    }
+    close(fd_b);
+    remove(other.c_str());
+}
+
+// After the first failed read the window is not refilled. The caller discards
+// the whole batch, so the reads that have not been submitted yet must stay
+// untouched instead of being issued to the device.
+TEST_F(PosixFileTest, UringBatchReadMultiStopsAfterFirstError) {
+    constexpr size_t kBlock = 64;
+    constexpr int kReads = 400;  // far more than the 32-entry window
+    for (int i = 0; i < kReads; ++i) {
+        std::array<char, kBlock> block;
+        block.fill(static_cast<char>('A' + i % 26));
+        ASSERT_EQ(pwrite(test_fd, block.data(), kBlock, i * kBlock),
+                  static_cast<ssize_t>(kBlock));
+    }
+
+    // Reads on a write-only descriptor fail with EBADF.
+    int write_only_fd = open(test_filename.c_str(), O_WRONLY);
+    ASSERT_GE(write_only_fd, 0);
+    int valid_fd = dup(test_fd);
+    ASSERT_GE(valid_fd, 0);
+    UringFile write_only(test_filename, write_only_fd, 32, false);
+    UringFile valid(test_filename, valid_fd, 32, false);
+
+    std::vector<std::array<char, kBlock>> out(kReads);
+    std::vector<UringFile::ReadDesc> descs(kReads);
+    std::vector<UringFile::BatchReadItem> items(kReads);
+    for (int i = 0; i < kReads; ++i) {
+        descs[i] = UringFile::ReadDesc{out[i].data(), kBlock,
+                                       static_cast<off_t>(i * kBlock)};
+        items[i] =
+            UringFile::BatchReadItem{i == 0 ? &write_only : &valid, &descs[i]};
+    }
+
+    auto result = UringFile::batch_read_multi(items.data(),
+                                              static_cast<int>(items.size()));
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::FILE_READ_FAIL);
+    EXPECT_EQ(descs[0].error, ErrorCode::FILE_READ_FAIL);
+    // Only the file of the failed read keeps the errno.
+    EXPECT_EQ(write_only.sys_errno(), EBADF);
+    EXPECT_EQ(valid.sys_errno(), 0);
+
+    int completed = 0;
+    for (const auto& desc : descs) completed += desc.completed ? 1 : 0;
+    EXPECT_LT(completed, kReads);
+    EXPECT_FALSE(descs.back().completed);
 }
 
 // Whether this liburing and kernel can clone a registered buffer table onto
@@ -1462,7 +1552,425 @@ TEST_F(PosixFileTest, UringReadIsShortOnlyAtEof) {
     }
     munmap(mem, 2 * page);
 }
+
+TEST_F(PosixFileTest, UringDirectWriteRoundTrip) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+
+    const std::string path =
+        "uring_direct_policy_" + std::to_string(getpid()) + ".tmp";
+    int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0) {
+        GTEST_SKIP() << "O_DIRECT unsupported on test filesystem ("
+                     << strerror(errno) << ")";
+    }
+
+    struct stat st{};
+    ASSERT_EQ(::fstat(fd, &st), 0);
+    const size_t device_limit =
+        detail::read_device_single_sqe_write_max(st.st_dev);
+
+    constexpr size_t kAlign = 4096;
+    // On a local block device (device_limit > 0, capped at 2 MiB), pick a size
+    // strictly above device_limit so the first write exercises the extending
+    // single-SQE path and the follow-up overwrite at offset 0 exercises the
+    // split in-place path after advance_known_file_size() updates the size.
+    const size_t write_size =
+        device_limit > 0 ? device_limit + kAlign : 256 * 1024;
+    void* raw_write = nullptr;
+    void* raw_read = nullptr;
+    ASSERT_EQ(posix_memalign(&raw_write, kAlign, write_size), 0);
+    ASSERT_EQ(posix_memalign(&raw_read, kAlign, write_size), 0);
+    std::unique_ptr<void, void (*)(void*)> write_buf(raw_write, std::free);
+    std::unique_ptr<void, void (*)(void*)> read_buf(raw_read, std::free);
+
+    auto* wbytes = static_cast<unsigned char*>(write_buf.get());
+    for (size_t i = 0; i < write_size; ++i) {
+        wbytes[i] = static_cast<unsigned char>((i * 31 + 7) & 0xFF);
+    }
+
+    {
+        UringFile file(path, fd, 32, true);
+
+        // 1. Extending O_DIRECT write from offset 0 on a newly created file:
+        //    1 SQE on a local block device; split on non-block filesystems.
+        const unsigned sqes_before_ext = uring_testing::thread_ring_sqe_tail();
+        auto wres = file.write_aligned(write_buf.get(), write_size, 0);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, write_size);
+        const unsigned ext_sqes =
+            uring_testing::thread_ring_sqe_tail() - sqes_before_ext;
+        if (device_limit > 0) {
+            EXPECT_EQ(ext_sqes, 1u);
+        } else {
+            EXPECT_GT(ext_sqes, 1u);
+        }
+
+        // 2. Follow-up in-place O_DIRECT overwrite of the same range (> limit):
+        //    known_file_size_ must have advanced, so this takes the split path.
+        for (size_t i = 0; i < write_size; ++i) {
+            wbytes[i] = static_cast<unsigned char>((i * 17 + 3) & 0xFF);
+        }
+        const unsigned sqes_before_ow = uring_testing::thread_ring_sqe_tail();
+        auto wres2 = file.write_aligned(write_buf.get(), write_size, 0);
+        ASSERT_TRUE(wres2) << toString(wres2.error());
+        EXPECT_EQ(*wres2, write_size);
+        EXPECT_GT(uring_testing::thread_ring_sqe_tail() - sqes_before_ow, 1u);
+
+        // 3. Small in-place O_DIRECT overwrite (<= device_limit) -> 1 SQE.
+        if (device_limit > 0) {
+            const size_t small_size = std::min<size_t>(device_limit, 64 * 1024);
+            for (size_t i = 0; i < small_size; ++i) {
+                wbytes[i] = static_cast<unsigned char>((i * 13 + 5) & 0xFF);
+            }
+            const unsigned sqes_before_small =
+                uring_testing::thread_ring_sqe_tail();
+            auto wres3 = file.write_aligned(write_buf.get(), small_size, 0);
+            ASSERT_TRUE(wres3) << toString(wres3.error());
+            EXPECT_EQ(*wres3, small_size);
+            EXPECT_EQ(uring_testing::thread_ring_sqe_tail() - sqes_before_small,
+                      1u);
+        }
+
+        std::memset(read_buf.get(), 0, write_size);
+        auto rres = file.read_aligned(read_buf.get(), write_size, 0);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(*rres, write_size);
+        EXPECT_EQ(std::memcmp(read_buf.get(), write_buf.get(), write_size), 0);
+    }
+
+    unlink(path.c_str());
+}
+
+TEST_F(PosixFileTest, UringVectorWriteEdgeRmwPreservesNeighbors) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+    struct UnlinkOnExit {
+        std::string path;
+        ~UnlinkOnExit() { unlink(path.c_str()); }
+    } cleanup{"uring_edge_rmw_" + std::to_string(getpid()) + ".tmp"};
+    const std::string& path = cleanup.path;
+    unlink(path.c_str());
+
+    constexpr size_t kFileSize = 32 * 1024;  // 8 x 4 KiB blocks
+    std::string expected(kFileSize, '\0');
+    for (size_t i = 0; i < kFileSize; ++i) {
+        expected[i] = static_cast<char>(0xA0 + (i % 29));
+    }
+
+    int fd = open(path.c_str(),
+                  O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    if (fd < 0 && errno == EINVAL) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(fd, 0) << strerror(errno);
+
+    UringFile file(path, fd, 32, true);
+    auto init_res = file.write(expected, expected.size());
+    ASSERT_TRUE(init_res) << toString(init_res.error());
+    EXPECT_EQ(*init_res, expected.size());
+
+    struct Case {
+        off_t offset;
+        size_t len;
+        char fill;
+    };
+    const std::vector<Case> cases = {
+        // 1. Head=0, tail=0 (unaligned iov pointer only -> 0 edge reads).
+        {4096, 8192, 0x11},
+        // 2. Single 4 KiB block with both head and tail unaligned.
+        {100, 500, 0x22},
+        // 3. Multi-block, head-only unaligned.
+        {4096 + 333, 8192 - 333, 0x33},
+        // 4. Multi-block, tail-only unaligned.
+        {8192, 8192 + 555, 0x44},
+        // 5. Multi-block, both head and tail unaligned (batch_read of 2).
+        {4096 + 777, 16384 + 321, 0x55},
+    };
+
+    for (const auto& c : cases) {
+        // Allocate +1 byte so payload.data() + 1 is guaranteed unaligned.
+        std::vector<char> payload(c.len + 1, c.fill);
+        for (size_t i = 0; i < c.len; ++i) {
+            payload[i + 1] =
+                static_cast<char>(c.fill ^ static_cast<char>(i & 0x1F));
+        }
+        iovec iov{payload.data() + 1, c.len};
+        auto wres = file.vector_write(&iov, 1, c.offset);
+        ASSERT_TRUE(wres) << "offset=" << c.offset << " len=" << c.len
+                          << " err=" << toString(wres.error());
+        EXPECT_EQ(*wres, c.len);
+
+        std::memcpy(expected.data() + c.offset, payload.data() + 1, c.len);
+
+        std::string actual;
+        auto rres = file.read(actual, kFileSize);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        ASSERT_EQ(actual.size(), kFileSize);
+        EXPECT_EQ(actual, expected)
+            << "mismatch after write offset=" << c.offset << " len=" << c.len;
+    }
+}
+
+TEST_F(PosixFileTest, UringBounceBufferReuseZeroFillsPastEofAndOversizedIo) {
+    if (!UringAvailable()) GTEST_SKIP() << "io_uring is unavailable";
+    struct UnlinkOnExit {
+        std::vector<std::string> paths;
+        ~UnlinkOnExit() {
+            for (const auto& p : paths) unlink(p.c_str());
+        }
+    } cleanup{{"uring_bounce_dirty_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_target_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_short_" + std::to_string(getpid()) + ".tmp",
+               "uring_bounce_write_" + std::to_string(getpid()) + ".tmp"}};
+    const std::string& dirty_path = cleanup.paths[0];
+    const std::string& target_path = cleanup.paths[1];
+    const std::string& short_path = cleanup.paths[2];
+    const std::string& write_path = cleanup.paths[3];
+    for (const auto& p : cleanup.paths) unlink(p.c_str());
+
+    auto open_direct = [](const std::string& p) {
+        return open(p.c_str(),
+                    O_CREAT | O_RDWR | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+    };
+    auto read_all = [](const std::string& p, size_t n) {
+        std::string buf(n, '\x7F');
+        int rfd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            ssize_t got = pread(rfd, buf.data(), n, 0);
+            close(rfd);
+            if (got >= 0) buf.resize(static_cast<size_t>(got));
+        }
+        return buf;
+    };
+
+    int dirty_fd = open_direct(dirty_path);
+    if (dirty_fd < 0 && errno == EINVAL) {
+        GTEST_SKIP() << "filesystem does not support O_DIRECT";
+    }
+    ASSERT_GE(dirty_fd, 0) << strerror(errno);
+
+    // 1. Poison the thread-local bounce buffer with 0xDD.
+    {
+        UringFile dirty_file(dirty_path, dirty_fd, 32, true);
+        std::vector<char> poison(64 * 1024 + 1, static_cast<char>(0xDD));
+        iovec iov{poison.data() + 1, 64 * 1024};
+        auto res = dirty_file.vector_write(&iov, 1, 0);
+        ASSERT_TRUE(res) << toString(res.error());
+        EXPECT_EQ(*res, 64u * 1024u);
+    }
+
+    // 2. Write past EOF on a fresh file: unread head/tail bytes must be zero,
+    // not 0xDD leaked from the reused bounce buffer.
+    {
+        int fd = open_direct(target_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(target_path, fd, 32, true);
+
+        std::string first(5000, 'A');
+        iovec iov1{first.data(), first.size()};
+        auto w1 = file.vector_write(&iov1, 1, 0);
+        ASSERT_TRUE(w1) << toString(w1.error());
+        EXPECT_EQ(*w1, first.size());
+
+        std::string second(5000, 'B');
+        iovec iov2{second.data(), second.size()};
+        auto w2 = file.vector_write(&iov2, 1, 8192 + 300);
+        ASSERT_TRUE(w2) << toString(w2.error());
+        EXPECT_EQ(*w2, second.size());
+
+        std::string expected(16384, '\0');
+        std::memcpy(expected.data(), first.data(), first.size());
+        std::memcpy(expected.data() + 8192 + 300, second.data(), second.size());
+        EXPECT_EQ(read_all(target_path, 16384), expected);
+    }
+
+    // 3. Mid-block EOF: head block returns a partial short read (904 B),
+    // tail block hits full EOF (0 B). Existing prefix survives and unread tail
+    // is zero-filled.
+    {
+        int init_fd = open(short_path.c_str(),
+                           O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644);
+        ASSERT_GE(init_fd, 0) << strerror(errno);
+        std::string initial(5000, 'M');
+        ASSERT_EQ(pwrite(init_fd, initial.data(), initial.size(), 0), 5000);
+        close(init_fd);
+
+        int fd = open(short_path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(short_path, fd, 32, true);
+
+        std::string patch(5000, 'N');
+        iovec iov{patch.data(), patch.size()};
+        auto wres = file.vector_write(&iov, 1, 4500);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, patch.size());
+
+        std::string expected(12288, '\0');
+        std::memcpy(expected.data(), initial.data(), 4500);
+        std::memcpy(expected.data() + 4500, patch.data(), patch.size());
+        EXPECT_EQ(read_all(short_path, 12288), expected);
+    }
+
+    // 4. UringFile::write / read also zero-pad and round-trip cleanly after
+    // bounce reuse.
+    {
+        int fd = open_direct(write_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(write_path, fd, 32, true);
+        const std::string small(500, 'C');
+        auto wres = file.write(small, small.size());
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, small.size());
+
+        std::string out;
+        auto rres = file.read(out, small.size());
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(out, small);
+
+        std::string raw = read_all(write_path, 4096);
+        ASSERT_EQ(raw.size(), 4096u);
+        EXPECT_EQ(raw.substr(0, small.size()), small);
+        EXPECT_EQ(raw.substr(small.size()),
+                  std::string(4096 - small.size(), 0));
+    }
+
+    // 5. Oversized (> 8 MiB retained cap) unaligned vector_write + vector_read
+    // falls back to a one-shot allocation and preserves neighbors.
+    {
+        int fd = open_direct(target_path);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        UringFile file(target_path, fd, 32, true);
+
+        constexpr size_t kBigLen = 9 * 1024 * 1024 + 123;
+        constexpr off_t kOffset = 77;
+        const std::string prefix(kOffset, 'P');
+        iovec prefix_iov{const_cast<char*>(prefix.data()), prefix.size()};
+        ASSERT_TRUE(file.vector_write(&prefix_iov, 1, 0));
+
+        std::string big(kBigLen, '\0');
+        for (size_t i = 0; i < kBigLen; ++i) {
+            big[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+        }
+        iovec wiov{big.data(), big.size()};
+        auto wres = file.vector_write(&wiov, 1, kOffset);
+        ASSERT_TRUE(wres) << toString(wres.error());
+        EXPECT_EQ(*wres, kBigLen);
+
+        std::string read_back(kBigLen, '\0');
+        iovec riov{read_back.data(), read_back.size()};
+        auto rres = file.vector_read(&riov, 1, kOffset);
+        ASSERT_TRUE(rres) << toString(rres.error());
+        EXPECT_EQ(*rres, kBigLen);
+        EXPECT_EQ(read_back, big);
+
+        std::string check_prefix(kOffset, '\0');
+        iovec piov{check_prefix.data(), check_prefix.size()};
+        auto pres = file.vector_read(&piov, 1, 0);
+        ASSERT_TRUE(pres) << toString(pres.error());
+        EXPECT_EQ(check_prefix, prefix);
+    }
+}
 #endif
+
+TEST(UringWritePolicyTest, ExtendingDirectWriteOnLocalDeviceUsesOneSqe) {
+    constexpr size_t kDevLimit = 512 * 1024;  // e.g. md0 max_sectors_kb=256
+
+    // Fresh 0-byte bucket files: 4 MiB, 16 MiB, 64 MiB exceed kDevLimit yet
+    // still use one SQE because they extend the file.
+    for (size_t len : {size_t{4} << 20, size_t{16} << 20, size_t{64} << 20}) {
+        EXPECT_TRUE(detail::use_single_sqe_write(len, /*offset=*/0,
+                                                 /*known_file_size=*/0,
+                                                 kDevLimit));
+    }
+
+    // Appending past the current end of file also uses one SQE.
+    EXPECT_TRUE(detail::use_single_sqe_write(4ULL << 20, /*offset=*/4LL << 20,
+                                             /*known_file_size=*/4LL << 20,
+                                             kDevLimit));
+}
+
+TEST(UringWritePolicyTest, InPlaceDirectWriteRespectsDeviceLimit) {
+    constexpr int64_t kArenaSize = 16LL << 30;
+    constexpr size_t kDevLimit = 512 * 1024;
+
+    // Small/medium in-place writes <= device limit collapse to one SQE.
+    for (size_t len : {size_t{128} << 10, size_t{256} << 10, kDevLimit}) {
+        EXPECT_TRUE(detail::use_single_sqe_write(len, /*offset=*/4096,
+                                                 kArenaSize, kDevLimit));
+    }
+
+    // Larger in-place overwrites keep queue-depth splitting.
+    for (size_t len : {size_t{1} << 20, size_t{2} << 20, size_t{4} << 20}) {
+        EXPECT_FALSE(detail::use_single_sqe_write(len, /*offset=*/4096,
+                                                  kArenaSize, kDevLimit));
+    }
+}
+
+TEST(UringWritePolicyTest, NonBlockFilesystemsKeepSplit) {
+    // Non-block / distributed / unknown filesystems (device limit == 0) keep
+    // multi-SQE splitting even for extending O_DIRECT writes.
+    EXPECT_FALSE(detail::use_single_sqe_write(4ULL << 20, /*offset=*/0,
+                                              /*known_file_size=*/0,
+                                              /*device_single_sqe_max=*/0));
+}
+
+TEST(UringWritePolicyTest, ReadDeviceSingleSqeWriteMaxFromFakeSysfs) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() /
+                          ("mc_fake_sysfs_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    auto write_text = [](const fs::path& p, const std::string& content) {
+        fs::create_directories(p.parent_path());
+        std::ofstream ofs(p);
+        ofs << content;
+    };
+
+    // 1. Direct block device (e.g. md0 with max_sectors_kb=256 -> 512 KiB).
+    write_text(root / "dev/block/9:0/queue/max_sectors_kb", "256\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(9, 0), root.c_str()),
+        512u * 1024u);
+
+    // 2. Large block device capped at 2 MiB (1280 KiB * 2 > 2 MiB).
+    write_text(root / "dev/block/259:0/queue/max_sectors_kb", "1280\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(259, 0), root.c_str()),
+        detail::kMaxInPlaceSingleSqeWrite);
+
+    // 3. Partition resolves parent whole-disk ../queue/max_sectors_kb.
+    write_text(root / "devices/block/vda/queue/max_sectors_kb", "512\n");
+    write_text(root / "devices/block/vda/vda2/partition", "2\n");
+    fs::create_directories(root / "dev/block");
+    fs::create_symlink("../../devices/block/vda/vda2",
+                       root / "dev/block/252:2");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(252, 2), root.c_str()),
+        1024u * 1024u);
+
+    // 4. Non-partition without its own queue/ must NOT traverse `..`.
+    fs::create_directories(root / "devices/block/vda/nonpart");
+    fs::create_symlink("../../devices/block/vda/nonpart",
+                       root / "dev/block/252:9");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(252, 9), root.c_str()),
+        0u);
+
+    // 5. Missing, zero, or malformed entries return 0.
+    write_text(root / "dev/block/8:0/queue/max_sectors_kb", "0\n");
+    write_text(root / "dev/block/8:1/queue/max_sectors_kb", "bad\n");
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 0), root.c_str()),
+        0u);
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 1), root.c_str()),
+        0u);
+    EXPECT_EQ(
+        detail::read_device_single_sqe_write_max(makedev(8, 99), root.c_str()),
+        0u);
+
+    fs::remove_all(root, ec);
+}
 
 }  // namespace mooncake
 

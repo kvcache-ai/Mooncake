@@ -1,5 +1,26 @@
+use super::facade::AllocationLifecycleOwnerMode;
+use super::helpers::{now_ms, should_mark_runtime_suspect_after_allocator_error};
+use super::state_core::{
+    AllocationReleaseRequest, PendingReclaim, ReclaimMode, ReplicaWriteTarget,
+    StorageRuntimeReservationRequest,
+};
+use super::{
+    cold_tier, remote, ColdTierShutdownMode, StoreClient, DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS,
+};
+use crate::memory::{LocalMemoryState, StorageExtentInfo};
+use crate::observability::registry;
+use crate::transport::{StoreTransport, StoreTransportFactory};
+use mooncake_store_core::{
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ObjectKey, ObjectRoute, Result, RouteState,
+    SegmentLifecycleState, SegmentName, SegmentTargetChunk, StoreError,
+    TenantQuotaReservationRequest,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use tracing::{debug, info, warn};
+
 impl StoreClient {
-    fn replica_write_target(
+    pub(super) fn replica_write_target(
         &self,
         storage_runtime: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -41,7 +62,7 @@ impl StoreClient {
             }
         }
         let segment = self
-            .metadata
+            .nodes
             .get_segment(storage_runtime, segment_name)?
             .ok_or_else(|| {
                 StoreError::NotFound(format!(
@@ -70,7 +91,7 @@ impl StoreClient {
         ))
     }
 
-    fn resolve_reserved_replica_write_target(
+    pub(super) fn resolve_reserved_replica_write_target(
         &self,
         storage_runtime: &ClientRuntimeId,
         reservation: mooncake_store_core::SegmentReservation,
@@ -84,19 +105,20 @@ impl StoreClient {
         }
     }
 
-    fn release_unresolved_reservation(
+    pub(super) fn release_unresolved_reservation(
         &self,
         reservation: &mooncake_store_core::SegmentReservation,
     ) {
         self.release_reservation_or_enqueue(reservation, "replica_target_lookup_failed");
     }
 
-    fn release_reservations_or_enqueue(
+    pub(super) fn release_reservations_or_enqueue(
         &self,
         reservations: &[mooncake_store_core::SegmentReservation],
         reason: &str,
     ) {
-        let mut releases_by_owner = BTreeMap::<ClientRuntimeId, Vec<AllocationReleaseRequest>>::new();
+        let mut releases_by_owner =
+            BTreeMap::<ClientRuntimeId, Vec<AllocationReleaseRequest>>::new();
         for reservation in reservations {
             releases_by_owner
                 .entry(reservation.owner.clone())
@@ -114,7 +136,7 @@ impl StoreClient {
         }
     }
 
-    fn handle_route_publish_error(
+    pub(super) fn handle_route_publish_error(
         &self,
         error: &StoreError,
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -129,8 +151,7 @@ impl StoreClient {
         for reservation in reservations {
             match self.allocation_lifecycle_owner_mode(&reservation.owner) {
                 AllocationLifecycleOwnerMode::Legacy => legacy.push(reservation.clone()),
-                AllocationLifecycleOwnerMode::Lifecycle
-                | AllocationLifecycleOwnerMode::Unknown => {
+                AllocationLifecycleOwnerMode::Lifecycle | AllocationLifecycleOwnerMode::Unknown => {
                     // Route CAS may already have committed although its reply was lost.
                     // The allocation owner holds the exact PendingPublish token and will
                     // resolve it against the authority instead of risking a stale release.
@@ -152,7 +173,7 @@ impl StoreClient {
             }
         }
         self.release_reservations_or_enqueue(&legacy, reason);
-        let _ = self.abort_tenant_quota_reservation(quota, reason);
+        let _ = self.tenant_quota.abort(quota, reason);
     }
 
     fn release_reservation_or_enqueue(
@@ -172,7 +193,7 @@ impl StoreClient {
         );
     }
 
-    fn release_allocation_requests_or_enqueue(
+    pub(super) fn release_allocation_requests_or_enqueue(
         &self,
         releases: &[AllocationReleaseRequest],
         reason: &str,
@@ -180,11 +201,8 @@ impl StoreClient {
         if releases.is_empty() {
             return;
         }
-        let (failed_indices, first_error) = self.release_reclaim_allocations_best_effort(
-            releases,
-            true,
-            "reservation_rollback",
-        );
+        let (failed_indices, first_error) =
+            self.release_reclaim_allocations_best_effort(releases, true, "reservation_rollback");
         let failed = failed_indices.iter().copied().collect::<BTreeSet<_>>();
         for (index, release) in releases.iter().enumerate() {
             if failed.contains(&index) {
@@ -233,7 +251,7 @@ impl StoreClient {
         }
     }
 
-    fn enqueue_unresolved_reservation_reclaim(&self, release: AllocationReleaseRequest) {
+    pub(super) fn enqueue_unresolved_reservation_reclaim(&self, release: AllocationReleaseRequest) {
         let qos_tier = mooncake_store_core::DEFAULT_QOS_TIER.to_string();
         self.state.lock().enqueue_pending_reclaim(PendingReclaim {
             due_at_ms: now_ms(),
@@ -250,7 +268,7 @@ impl StoreClient {
         });
     }
 
-    fn reserve_specific_segment(
+    pub(super) fn reserve_specific_segment(
         &self,
         storage_runtime: &ClientRuntimeId,
         segment_name: &SegmentName,
@@ -267,14 +285,14 @@ impl StoreClient {
     }
 
     #[cfg(test)]
-    fn reserve_storage_runtime_segments_batch(
+    pub(super) fn reserve_storage_runtime_segments_batch(
         &self,
         requests: &[StorageRuntimeReservationRequest],
     ) -> Result<Vec<Result<(ReplicaWriteTarget, mooncake_store_core::SegmentReservation)>>> {
         self.reserve_storage_runtime_segments_batch_for_create(requests, &[])
     }
 
-    fn reserve_storage_runtime_segments_batch_for_create(
+    pub(super) fn reserve_storage_runtime_segments_batch_for_create(
         &self,
         requests: &[StorageRuntimeReservationRequest],
         protected_keys: &[ObjectKey],
@@ -302,32 +320,7 @@ impl StoreClient {
         let mut resolved = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<_>>();
-        struct RemoteReservationGroup {
-            lease: ClientLease,
-            pending_publication: bool,
-            any_indices: Vec<usize>,
-            specific_indices: Vec<usize>,
-        }
-
-        struct RemoteReservationJob {
-            storage_runtime: ClientRuntimeId,
-            lease: ClientLease,
-            pending_publication: bool,
-            any_indices: Vec<usize>,
-            any_lengths: Vec<u64>,
-            specific_indices: Vec<usize>,
-            specific_ops: Vec<ReserveSpecificOp>,
-        }
-
-        struct RemoteReservationJobResult {
-            storage_runtime: ClientRuntimeId,
-            any_indices: Vec<usize>,
-            any_results: Option<Result<Vec<Result<mooncake_store_core::SegmentReservation>>>>,
-            specific_indices: Vec<usize>,
-            specific_results: Option<Result<Vec<Result<mooncake_store_core::SegmentReservation>>>>,
-        }
-
-        let mut remote_groups = BTreeMap::<ClientRuntimeId, RemoteReservationGroup>::new();
+        let mut remote_groups = remote::ReservationBatch::default();
         for (index, request) in requests.iter().enumerate() {
             if request.storage_runtime == self.lease.runtime {
                 resolved[index] = Some(
@@ -369,85 +362,10 @@ impl StoreClient {
                 ))));
                 continue;
             }
-            remote_groups
-                .entry(request.storage_runtime.clone())
-                .or_insert_with(|| RemoteReservationGroup {
-                    pending_publication: lease
-                        .compatibility
-                        .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY),
-                    lease,
-                    any_indices: Vec::new(),
-                    specific_indices: Vec::new(),
-                });
-            let group = remote_groups
-                .get_mut(&request.storage_runtime)
-                .expect("remote reservation group should exist");
-            if request.segment_name.is_some() {
-                group.specific_indices.push(index);
-            } else {
-                group.any_indices.push(index);
-            }
+            remote_groups.push(lease, index, request);
         }
 
-        let control_client = self.control_client.clone();
-        let remote_jobs = remote_groups
-            .into_iter()
-            .map(|(storage_runtime, group)| {
-                let any_lengths = group
-                    .any_indices
-                    .iter()
-                    .map(|index| requests[*index].length_bytes)
-                    .collect::<Vec<_>>();
-                let specific_ops = group
-                    .specific_indices
-                    .iter()
-                    .map(|index| ReserveSpecificOp {
-                        segment_name: requests[*index]
-                            .segment_name
-                            .clone()
-                        .expect("specific reservation batch item must carry a segment name"),
-                        length_bytes: requests[*index].length_bytes,
-                    })
-                    .collect::<Vec<_>>();
-                RemoteReservationJob {
-                    storage_runtime,
-                    lease: group.lease,
-                    pending_publication: group.pending_publication,
-                    any_indices: group.any_indices,
-                    any_lengths,
-                    specific_indices: group.specific_indices,
-                    specific_ops,
-                }
-            })
-            .collect::<Vec<_>>();
-        let remote_results = run_bounded_parallel_jobs(remote_jobs, 8, move |job| {
-            let any_results = (!job.any_lengths.is_empty()).then(|| {
-                control_client.batch_reserve_any_for_create(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.any_lengths,
-                    job.pending_publication,
-                    protected_keys,
-                )
-            });
-            let specific_results = (!job.specific_ops.is_empty()).then(|| {
-                control_client.batch_reserve_specific_for_create(
-                    &job.lease,
-                    &job.storage_runtime,
-                    &job.specific_ops,
-                    job.pending_publication,
-                    protected_keys,
-                )
-            });
-            RemoteReservationJobResult {
-                storage_runtime: job.storage_runtime,
-                any_indices: job.any_indices,
-                any_results,
-                specific_indices: job.specific_indices,
-                specific_results,
-            }
-        });
-
+        let remote_results = self.remote.reserve_batch(remote_groups, protected_keys);
         for job in remote_results {
             if let Some(any_results) = job.any_results {
                 match any_results {
@@ -537,7 +455,7 @@ impl StoreClient {
             .collect()
     }
 
-    fn release_segment_allocations_batch(
+    pub(super) fn release_segment_allocations_batch(
         &self,
         requests: &[AllocationReleaseRequest],
     ) -> Result<()> {
@@ -579,18 +497,9 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            let ops = indices
-                .iter()
-                .map(|index| ReleaseOp {
-                    segment_name: requests[*index].segment_name.clone(),
-                    offset_bytes: requests[*index].offset_bytes,
-                    length_bytes: requests[*index].length_bytes,
-                    allocation_id: requests[*index].allocation_id,
-                })
-                .collect::<Vec<_>>();
             match self
-                .control_client
-                .batch_release(&lease, &storage_runtime, &ops)
+                .remote
+                .release_batch(&lease, &storage_runtime, requests, &indices)
             {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
@@ -769,18 +678,9 @@ impl StoreClient {
         }
 
         for (storage_runtime, (lease, indices)) in remote_groups {
-            let ops = indices
-                .iter()
-                .map(|index| ReleaseOp {
-                    segment_name: requests[*index].segment_name.clone(),
-                    offset_bytes: requests[*index].offset_bytes,
-                    length_bytes: requests[*index].length_bytes,
-                    allocation_id: requests[*index].allocation_id,
-                })
-                .collect::<Vec<_>>();
             match self
-                .control_client
-                .batch_release(&lease, &storage_runtime, &ops)
+                .remote
+                .release_batch(&lease, &storage_runtime, requests, &indices)
             {
                 Ok(results) => {
                     for (index, result) in indices.iter().copied().zip(results) {
@@ -835,8 +735,7 @@ impl StoreClient {
                                 "allocator batch reclaim release rpc failed"
                             );
                             crate::observability::registry::record_reclaim_release(
-                                context,
-                                "error",
+                                context, "error",
                             );
                             record_failure(index, error);
                         }
@@ -917,7 +816,7 @@ impl StoreClient {
         result
     }
 
-    fn flush_due_reclaims_best_effort(&self) {
+    pub(super) fn flush_due_reclaims_best_effort(&self) {
         if let Err(error) = self.flush_due_reclaims() {
             debug!(
                 runtime = %self.lease.runtime,
@@ -936,20 +835,19 @@ impl StoreClient {
         }
     }
 
-    fn flush_all_reclaims(&self) -> Result<()> {
+    pub(super) fn flush_all_reclaims(&self) -> Result<()> {
         let pending = {
             let mut state = self.state.lock();
             std::mem::take(&mut state.pending_reclaims)
         };
-        let (failed, result) =
-            self.execute_pending_reclaims(pending.into(), "flush_all_reclaims");
+        let (failed, result) = self.execute_pending_reclaims(pending.into(), "flush_all_reclaims");
         if !failed.is_empty() {
             self.retry_failed_reclaims(&failed);
         }
         result
     }
 
-    fn flush_all_reclaims_preserve_cold_tier(&self) -> Result<()> {
+    pub(super) fn flush_all_reclaims_preserve_cold_tier(&self) -> Result<()> {
         let pending = {
             let mut state = self.state.lock();
             std::mem::take(&mut state.pending_reclaims)
@@ -966,7 +864,7 @@ impl StoreClient {
         result
     }
 
-    fn schedule_route_reclaim(&self, route: &ObjectRoute) -> Result<()> {
+    pub(super) fn schedule_route_reclaim(&self, route: &ObjectRoute) -> Result<()> {
         self.storage_owner.untrack_route(route);
         let grace_ms = self.local_memory.reclaim_grace_ms;
         if grace_ms == 0 {
@@ -978,7 +876,7 @@ impl StoreClient {
         Ok(())
     }
 
-    fn pending_reclaims_for_route(
+    pub(super) fn pending_reclaims_for_route(
         &self,
         route: &ObjectRoute,
         due_at_ms: u64,
@@ -1094,13 +992,13 @@ impl StoreClient {
         (failed, result)
     }
 
-
     fn reclaim_cold_backings_by_owner(
         &self,
         route_key: &ObjectKey,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
     ) -> Result<()> {
-        let mut groups = BTreeMap::<ClientRuntimeId, Vec<mooncake_store_core::ColdBackingRoute>>::new();
+        let mut groups =
+            BTreeMap::<ClientRuntimeId, Vec<mooncake_store_core::ColdBackingRoute>>::new();
         for target in cold_tier::persistent_backing_targets(cold_backing) {
             let owner = self
                 .storage_owner
@@ -1108,7 +1006,7 @@ impl StoreClient {
                 .current_target_owner(&target.cold_tier_id, Some(&target.owner))?;
             groups.entry(owner).or_default().push(target);
         }
-        let namespace = self.metadata.route_namespace();
+        let namespace = self.route_namespace.clone();
         for (owner, targets) in groups {
             let results = if owner == self.lease.runtime {
                 targets
@@ -1120,13 +1018,8 @@ impl StoreClient {
                     .collect::<Vec<_>>()
             } else {
                 let lease = self.lookup_runtime_lease(&owner)?;
-                self.control_client.batch_reclaim_cold_backings(
-                    &lease,
-                    &namespace,
-                    &owner.stable_id.0,
-                    route_key,
-                    &targets,
-                )?
+                self.remote
+                    .reclaim_cold_backings(&lease, &namespace, route_key, &targets)?
             };
             for (target, result) in targets.iter().zip(results) {
                 match result {
@@ -1196,7 +1089,7 @@ impl StoreClient {
         }
     }
 
-    fn reclaim_route(&self, route: &ObjectRoute, mode: ReclaimMode) -> Result<()> {
+    pub(super) fn reclaim_route(&self, route: &ObjectRoute, mode: ReclaimMode) -> Result<()> {
         match mode {
             ReclaimMode::Scheduled | ReclaimMode::Immediate => {
                 self.schedule_reclaim_after_logical_remove(route);
@@ -1206,19 +1099,19 @@ impl StoreClient {
         }
     }
 
-    fn transport(&self) -> Result<&dyn StoreTransport> {
+    pub(super) fn transport(&self) -> Result<&dyn StoreTransport> {
         self.transport
             .as_deref()
             .ok_or_else(|| StoreError::Unsupported("transport is not configured".to_string()))
     }
 
-    fn transport_factory(&self) -> Result<&dyn StoreTransportFactory> {
+    pub(super) fn transport_factory(&self) -> Result<&dyn StoreTransportFactory> {
         self.transport_factory.as_deref().ok_or_else(|| {
             StoreError::Unsupported("transport factory is not configured".to_string())
         })
     }
 
-    fn storage_segment_plans(
+    pub(super) fn storage_segment_plans(
         &self,
         storage_bytes: usize,
     ) -> Result<Vec<crate::memory::LocalRegionPlan>> {
@@ -1230,7 +1123,7 @@ impl StoreClient {
         config.storage_region_plans(None)
     }
 
-    fn ensure_local_memory(&self) -> Result<()> {
+    pub(super) fn ensure_local_memory(&self) -> Result<()> {
         if self.state.lock().memory.is_some() {
             return Ok(());
         }
@@ -1287,11 +1180,7 @@ impl StoreClient {
         };
         let page_mode = self.local_memory.page_mode()?;
         let mut extra_segments = Vec::with_capacity(extra_names.len());
-        for (plan, segment_name) in storage_segments
-            .into_iter()
-            .skip(1)
-            .zip(extra_names)
-        {
+        for (plan, segment_name) in storage_segments.into_iter().skip(1).zip(extra_names) {
             let local_transport = self.transport_factory()?.create(&segment_name.0)?;
             extra_segments.push(StartupSegmentPlan {
                 segment_name,
@@ -1304,58 +1193,61 @@ impl StoreClient {
             });
         }
 
-        let registrations = match std::thread::scope(|scope| -> Result<Vec<StartupSegmentRegistration>> {
-            let mut handles = Vec::with_capacity(extra_segments.len());
-            for plan in extra_segments {
-                handles.push(scope.spawn(move || {
-                    let region = crate::memory::RegisteredRegion::register_startup_storage(
-                        plan.transport.as_ref(),
-                        plan.capacity_bytes,
-                        &plan.location,
-                        plan.alignment,
-                        page_mode,
-                    )?;
-                    Ok::<StartupSegmentRegistration, StoreError>(StartupSegmentRegistration {
-                        segment_name: plan.segment_name,
-                        transport: plan.transport,
-                        region,
-                        state: plan.state,
-                        tags: plan.tags,
-                    })
-                }));
-            }
+        let registrations =
+            match std::thread::scope(|scope| -> Result<Vec<StartupSegmentRegistration>> {
+                let mut handles = Vec::with_capacity(extra_segments.len());
+                for plan in extra_segments {
+                    handles.push(scope.spawn(move || {
+                        let region = crate::memory::RegisteredRegion::register_startup_storage(
+                            plan.transport.as_ref(),
+                            plan.capacity_bytes,
+                            &plan.location,
+                            plan.alignment,
+                            page_mode,
+                        )?;
+                        Ok::<StartupSegmentRegistration, StoreError>(StartupSegmentRegistration {
+                            segment_name: plan.segment_name,
+                            transport: plan.transport,
+                            region,
+                            state: plan.state,
+                            tags: plan.tags,
+                        })
+                    }));
+                }
 
-            let mut completed = Vec::with_capacity(handles.len());
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(registration)) => completed.push(registration),
-                    Ok(Err(error)) => {
-                        for registration in completed {
-                            let _ = registration.region.release(registration.transport.as_ref());
+                let mut completed = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(registration)) => completed.push(registration),
+                        Ok(Err(error)) => {
+                            for registration in completed {
+                                let _ =
+                                    registration.region.release(registration.transport.as_ref());
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        for registration in completed {
-                            let _ = registration.region.release(registration.transport.as_ref());
+                        Err(_) => {
+                            for registration in completed {
+                                let _ =
+                                    registration.region.release(registration.transport.as_ref());
+                            }
+                            return Err(StoreError::Transport(
+                                "startup storage registration worker panicked".to_string(),
+                            ));
                         }
-                        return Err(StoreError::Transport(
-                            "startup storage registration worker panicked".to_string(),
-                        ));
                     }
                 }
-            }
-            Ok(completed)
-        }) {
-            Ok(registrations) => registrations,
-            Err(error) => {
-                if initial_config.storage_bytes > 0 {
-                    let _ = memory.remove_storage_segment(transport, &primary_segment);
+                Ok(completed)
+            }) {
+                Ok(registrations) => registrations,
+                Err(error) => {
+                    if initial_config.storage_bytes > 0 {
+                        let _ = memory.remove_storage_segment(transport, &primary_segment);
+                    }
+                    let _ = memory.release_scratch(transport);
+                    return Err(error);
                 }
-                let _ = memory.release_scratch(transport);
-                return Err(error);
-            }
-        };
+            };
 
         for registration in registrations {
             let segment_name = registration.segment_name.clone();
@@ -1381,7 +1273,7 @@ impl StoreClient {
         Ok(())
     }
 
-    fn scoped_key(&self, tenant: &str, key: &str) -> ObjectKey {
+    pub(super) fn scoped_key(&self, tenant: &str, key: &str) -> ObjectKey {
         mooncake_store_core::scoped_object_key(tenant, key)
     }
 
@@ -1402,10 +1294,10 @@ impl StoreClient {
         announcement.transport_endpoint = transport_endpoint;
         announcement.transport_segment_descriptor = transport_segment_descriptor;
         self.allocator.lock().upsert(&announcement);
-        self.metadata.publish_segment(&announcement)
+        self.nodes.publish_segment(&announcement)
     }
 
-    fn local_transport_endpoint(&self, segment_name: &SegmentName) -> Option<String> {
+    pub(super) fn local_transport_endpoint(&self, segment_name: &SegmentName) -> Option<String> {
         let transport = {
             let state = self.state.lock();
             state.local_transports.get(&segment_name.0).cloned()
@@ -1417,7 +1309,10 @@ impl StoreClient {
             .filter(|endpoint| !endpoint.is_empty() && endpoint != &segment_name.0)
     }
 
-    fn local_transport_segment_descriptor(&self, segment_name: &SegmentName) -> Option<String> {
+    pub(super) fn local_transport_segment_descriptor(
+        &self,
+        segment_name: &SegmentName,
+    ) -> Option<String> {
         let transport = {
             let state = self.state.lock();
             state.local_transports.get(&segment_name.0).cloned()
@@ -1439,26 +1334,24 @@ impl StoreClient {
     fn refresh_lease_for_local_segment_publish(&self) -> Result<()> {
         let mut lease = self.lease.clone();
         lease.state = self.lifecycle_state();
-        lease.expires_at_ms = lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(
-                self.lease_ttl_ms
-                    .max(DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS),
-            ));
-        cold_tier::nof::upsert_client_lease_preserving_nof_labels(
-            self.metadata.as_ref(),
-            &mut lease,
-        )
+        lease.expires_at_ms = lease.expires_at_ms.max(
+            now_ms().saturating_add(self.lease_ttl_ms.max(DEFAULT_SEGMENT_PUBLISH_LEASE_TTL_MS)),
+        );
+        self.nodes.publish_lease(&mut lease)
     }
 
-    fn publish_local_segments(&self, segments: &[StorageExtentInfo], used_bytes: u64) -> Result<()> {
+    fn publish_local_segments(
+        &self,
+        segments: &[StorageExtentInfo],
+        used_bytes: u64,
+    ) -> Result<()> {
         for segment in segments {
             self.publish_local_segment(segment, used_bytes)?;
         }
         Ok(())
     }
 
-    fn reserve_storage_runtime_segment(
+    pub(super) fn reserve_storage_runtime_segment(
         &self,
         storage_runtime: &ClientRuntimeId,
         length_bytes: usize,
@@ -1484,8 +1377,7 @@ impl StoreClient {
     fn release_route_allocations(&self, route: &ObjectRoute) -> Result<()> {
         self.storage_owner.untrack_route(route);
         let pending = self.pending_reclaims_for_route(route, now_ms())?;
-        let (failed, result) =
-            self.execute_pending_reclaims(pending, "release_route_allocations");
+        let (failed, result) = self.execute_pending_reclaims(pending, "release_route_allocations");
         if !failed.is_empty() {
             self.retry_failed_reclaims(&failed);
         }
@@ -1493,7 +1385,7 @@ impl StoreClient {
     }
 }
 
-fn run_bounded_parallel_jobs<Input, Output, F>(
+pub(super) fn run_bounded_parallel_jobs<Input, Output, F>(
     jobs: Vec<Input>,
     max_parallelism: usize,
     worker: F,

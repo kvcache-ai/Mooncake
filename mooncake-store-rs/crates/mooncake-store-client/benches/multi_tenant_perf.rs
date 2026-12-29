@@ -85,7 +85,7 @@ fn build_active_client_with_lifecycle(
             .capabilities
             .remove(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY);
     }
-    let client = StoreClientBuilder::new(metadata, stable_id)
+    let client = StoreClientBuilder::new_embedded(metadata, stable_id)
         .state(ClientLifecycleState::Active)
         .tenant(tenant)
         .label("pool", "bench-pool")
@@ -113,7 +113,7 @@ fn build_remote_lifecycle_pair(lifecycle_enabled: bool) -> (StoreClient, StoreCl
             .capabilities
             .remove(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY);
     }
-    let owner = StoreClientBuilder::new(
+    let owner = StoreClientBuilder::new_embedded(
         metadata.clone() as Arc<dyn MetadataBackend>,
         "allocation-lifecycle-remote-owner",
     )
@@ -132,7 +132,7 @@ fn build_remote_lifecycle_pair(lifecycle_enabled: bool) -> (StoreClient, StoreCl
         .expect("remote lifecycle owner should register memory");
 
     let planner = PlacementPlanner::new(metadata.clone()).require_label("storage", "true");
-    let writer = StoreClientBuilder::new(
+    let writer = StoreClientBuilder::new_embedded(
         metadata as Arc<dyn MetadataBackend>,
         "allocation-lifecycle-remote-writer",
     )

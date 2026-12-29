@@ -119,6 +119,36 @@ pub struct ReplicaRoute {
     pub priority: u16,
 }
 
+impl ReplicaRoute {
+    pub fn same_allocation(&self, replica: &ReplicaRoute) -> bool {
+        self.owner == replica.owner
+            && self.segment_name == replica.segment_name
+            && self.segment_offset == replica.segment_offset
+            && self.allocation_id == replica.allocation_id
+            && replica.allocation_id.is_some_and(|id| id != 0)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteUpdateResult {
+    pub applied: bool,
+    pub current: Option<ObjectRoute>,
+    /// Embedded directories may retain the version of a removed route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_version: Option<RouteVersion>,
+    /// Rolling-upgrade compatibility with authorities that still retain
+    /// unbounded version floors. New authorities always return `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_floor: Option<RouteVersion>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteUpdate {
+    pub key: ObjectKey,
+    pub expected: Option<RouteVersion>,
+    pub next: Option<ObjectRoute>,
+}
+
 /// Persistent object retention metadata. Snapshot cleanup explicitly uses force removal.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectStoragePolicy {
@@ -289,25 +319,6 @@ impl AllocationRouteReference {
             route_key: None,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CasResult {
-    pub applied: bool,
-    pub current: Option<ObjectRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delete_version: Option<RouteVersion>,
-    /// Rolling-upgrade compatibility with authorities that still retain
-    /// unbounded version floors. New authorities always return `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_floor: Option<RouteVersion>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RouteCasRequest {
-    pub key: ObjectKey,
-    pub expected: Option<RouteVersion>,
-    pub next: Option<ObjectRoute>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
