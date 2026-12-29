@@ -106,17 +106,23 @@ Status ShmTransport::submitTransferTasks(
     // execute them twice.
     std::vector<uint64_t> target_addrs;
     target_addrs.reserve(request_list.size());
-    std::vector<std::shared_ptr<void>> mappings_in_use(request_list.size());
-    for (size_t i = 0; i < request_list.size(); ++i) {
-        const auto &request = request_list[i];
-        uint64_t target_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            auto status = relocateSharedMemoryAddress(
-                target_addr, request.length, request.target_id,
-                mappings_in_use[i]);
-            if (!status.ok()) return status;
+    std::vector<MappedBuffer> mapped_buffers;
+    for (const auto &request : request_list) {
+        if (request.target_id == LOCAL_SEGMENT_ID) {
+            target_addrs.push_back(request.target_offset);
+            continue;
         }
-        target_addrs.push_back(target_addr);
+        if (mapped_buffers.empty() ||
+            !mapped_buffers.back().contains(
+                request.target_id, request.target_offset, request.length)) {
+            MappedBuffer mapped;
+            CHECK_STATUS(mapRemoteBuffer(request.target_id,
+                                         request.target_offset, request.length,
+                                         mapped));
+            mapped_buffers.push_back(std::move(mapped));
+        }
+        target_addrs.push_back(
+            mapped_buffers.back().localAddress(request.target_offset));
     }
     for (size_t i = 0; i < request_list.size(); ++i) {
         shm_batch->task_list.push_back(ShmTask{});
@@ -468,33 +474,27 @@ Status ShmTransport::mapSharedMemory(const BufferDesc &buffer,
     return Status::OK();
 }
 
-Status ShmTransport::relocateSharedMemoryAddress(
-    uint64_t &dest_addr, uint64_t length, uint64_t target_id,
-    std::shared_ptr<void> &mapping) {
-    std::shared_ptr<ControlService> metadata;
-    {
-        RWSpinlock::ReadGuard guard(relocate_lock_);
-        metadata = metadata_;
-    }
-    if (!metadata) {
-        return Status::InvalidArgument(
-            "SHM transport is not installed" LOC_MARK);
-    }
-
+Status ShmTransport::mapRemoteBuffer(SegmentID target_id, uint64_t remote_addr,
+                                     uint64_t length, MappedBuffer &mapped) {
     BufferDesc *buffer;
     // Owning reference: `buffer` is used after the lambda returns.
     SegmentDescRef pin;
-    CHECK_STATUS(metadata->segmentManager().withCachedSegment(
-        target_id, pin, [&](SegmentDesc *segment) {
-            buffer = segment->findBuffer(dest_addr, length);
-            if (!buffer || buffer->shm_path.empty())
-                return Status::NeedsRefreshCache(
-                    "Requested address is not in registered buffer" LOC_MARK);
-            return Status::OK();
-        }));
-
+    std::shared_ptr<void> mapping;
     {
         RWSpinlock::ReadGuard guard(relocate_lock_);
+        if (!metadata_) {
+            return Status::InvalidArgument(
+                "SHM transport is not installed" LOC_MARK);
+        }
+        CHECK_STATUS(metadata_->segmentManager().withCachedSegment(
+            target_id, pin, [&](SegmentDesc *segment) {
+                buffer = segment->findBuffer(remote_addr, length);
+                if (!buffer || buffer->shm_path.empty())
+                    return Status::NeedsRefreshCache(
+                        "Requested address is not in registered "
+                        "buffer" LOC_MARK);
+                return Status::OK();
+            }));
         mapping = findReusableMapping(target_id, *buffer);
     }
     if (!mapping) {
@@ -513,8 +513,8 @@ Status ShmTransport::relocateSharedMemoryAddress(
         }
     }
 
-    dest_addr =
-        dest_addr - buffer->addr + reinterpret_cast<uint64_t>(mapping.get());
+    mapped = MappedBuffer{target_id, buffer->addr, buffer->length,
+                          std::move(mapping)};
     return Status::OK();
 }
 

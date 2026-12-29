@@ -97,9 +97,26 @@ class ShmTransport : public Transport {
     Status resolveShmPath(const BufferDesc &desc, const MemoryOptions &options,
                           std::string &path);
 
-    Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id,
-                                       std::shared_ptr<void> &mapping);
+    struct MappedBuffer {
+        SegmentID target_id;
+        uint64_t addr;
+        uint64_t length;
+        std::shared_ptr<void> mapping;
+
+        bool contains(SegmentID segment_id, uint64_t start,
+                      uint64_t size) const {
+            return segment_id == target_id && start >= addr && size <= length &&
+                   start - addr <= length - size;
+        }
+
+        uint64_t localAddress(uint64_t remote_addr) const {
+            return remote_addr - addr +
+                   reinterpret_cast<uint64_t>(mapping.get());
+        }
+    };
+
+    Status mapRemoteBuffer(SegmentID target_id, uint64_t remote_addr,
+                           uint64_t length, MappedBuffer &mapped);
 
     std::shared_ptr<void> findReusableMapping(SegmentID target_id,
                                               const BufferDesc &buffer);
