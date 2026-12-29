@@ -84,7 +84,7 @@ class RdmaNotificationTestPeer {
     }
     static ibv_cq *cq(RdmaEndPoint &endpoint) {
         std::lock_guard<std::mutex> guard(endpoint.notify_.mutex);
-        return endpoint.notify_.qp ? endpoint.notify_.qp->send_cq : nullptr;
+        return endpoint.notify_.qp() ? endpoint.notify_.qp()->send_cq : nullptr;
     }
     static void stop(RdmaEndPoint &endpoint) { endpoint.stopNotification(); }
     static void pauseNotifications(TransferEngine &engine) {
@@ -341,12 +341,15 @@ TEST_F(NativeNotifyTest, DataAndNotificationsReuseEndpoint) {
     auto endpoint =
         RdmaNotificationTestPeer::endpoint(*sender_, receiver_name_);
     ASSERT_NE(endpoint, nullptr);
-    auto qpn = RdmaNotificationTestPeer::qpn(*endpoint);
-    ASSERT_NE(qpn, 0u);
+    // With MC_RDMA_NOTIFY_LAZY the first notification creates the QP.
+    EXPECT_EQ(RdmaNotificationTestPeer::qpn(*endpoint) == 0,
+              globalConfig().rdma_notify_lazy);
     ASSERT_EQ(sender_->sendNotifyByName(receiver_name_, {"explicit", "done"}),
               0);
     std::vector<Notify> got;
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    auto qpn = RdmaNotificationTestPeer::qpn(*endpoint);
+    ASSERT_NE(qpn, 0u);
     std::fill(target_.begin(), target_.end(), 'b');
     ASSERT_NO_FATAL_FAILURE(transfer(TransferRequest::READ, true));
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));

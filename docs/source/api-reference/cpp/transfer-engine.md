@@ -557,6 +557,14 @@ Notifications are sent only when requested through the APIs below. For classic T
   remote receipt. Connection setup or backpressure may block; applications must
   ensure delivery before shutting down either engine.
 - Ordinary RDMA notifications use 32 MiB of registered host memory per endpoint.
+  Both ends create the notification QP and register this memory when the first
+  notification is sent over the endpoint, so that send takes tens of
+  milliseconds; endpoints that carry no notification register none.
+  `MC_RDMA_NOTIFY_LAZY=0` (default `1`) creates them at connection setup, as
+  releases before this option do. Two peers use RDMA notifications only when
+  both create the QP the same way; otherwise notifications between them fall
+  back to TCP, so set `MC_RDMA_NOTIFY_LAZY=0` while a cluster with
+  `MC_RDMA_NOTIFY_OOB_FALLBACK=0` still has peers on an older release.
 
 #### TransferEngine::submitTransferWithNotify
 
