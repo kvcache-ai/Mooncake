@@ -283,14 +283,15 @@ struct GroupMember {
 //                        to become Healthy with valid endpoints.
 //   BootstrapSyncing   - Coordinator initiated 2PC barrier; waiting for all
 //                        active ranks to ACK the initial ViewUpdate.
-//                        If a peer dies here, waitUntilGroupReady() hangs
-//                        until its timeout.
+//   BootstrapRejected - a confirmed bootstrap failure; the rejected view
+//                        cannot commit or be installed.
 //   Ready              - barrier complete; all ranks ready for data-plane
 //                        transfers.
 enum class GroupStatus : uint8_t {
     Bootstrapping = 0,
     BootstrapSyncing = 1,
     Ready = 2,
+    BootstrapRejected = 3,
 };
 
 enum class DeviceAllReduceAlgorithm : uint8_t {
@@ -321,6 +322,7 @@ struct GroupView {
     int32_t max_group_size = 0;          // fixed in-group slot capacity
     std::vector<GlobalRank> rank_order;  // InGroupRank -> GlobalRank
     std::vector<GroupMember> members;    // indexed by GlobalRank
+    struct_pack::compatible<std::string, 20261229> bootstrap_reject_reason;
 
     bool operator==(const GroupView&) const = default;
 };
