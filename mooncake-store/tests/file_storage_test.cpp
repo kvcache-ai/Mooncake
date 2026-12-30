@@ -2074,6 +2074,11 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.storage_backend_->IsDiskFenced(disk_index);
     }
 
+    // Whether a withdrawal was pending; clears it, as the heartbeat does.
+    static bool TakePendingWithdrawal(FileStorage& fileStorage) {
+        return fileStorage.disk_withdrawal_pending_.exchange(false);
+    }
+
     static void SetFilesystemCheck(FileStorage& fileStorage,
                                    std::function<int(bool sync_first)> check) {
         fileStorage.test_filesystem_check_ = std::move(check);
@@ -5007,6 +5012,30 @@ TEST_F(FileStorageTest, DiskFenceChecksOnlyTheFailedRoot) {
     EXPECT_EQ(checks, 2);
     EXPECT_FALSE(IsRootFenced(file_storage, 0));
     EXPECT_FALSE(IsDiskFenced(file_storage));
+}
+
+// A heartbeat that ran while a bucket on the failed root was being registered
+// has skipped it, so the end of the registration asks for another withdrawal.
+TEST_F(FileStorageTest, DiskFenceRetriesWithdrawalAfterRegistration) {
+    const auto root = fs::path(data_path) / "fence_registration";
+    fs::create_directories(root);
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = root.string();
+    FileStorage file_storage(config, nullptr, "localhost:9005");
+    auto backend = GetBackend(file_storage);
+    ASSERT_TRUE(backend->Init());
+
+    std::string value(64, 'v');
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    batch["key"].push_back(Slice{value.data(), value.size()});
+    ASSERT_TRUE(
+        backend->BatchOffload(batch, [&](const std::vector<std::string>&,
+                                         std::vector<StorageObjectMetadata>&) {
+            InjectDiskError(file_storage, ENODEV, "preadv");
+            EXPECT_TRUE(TakePendingWithdrawal(file_storage));
+            return ErrorCode::OK;
+        }));
+    EXPECT_TRUE(TakePendingWithdrawal(file_storage));
 }
 
 // A task carried across a bucket deferral (#3006) is NACKed by the fence:

@@ -9388,6 +9388,150 @@ TEST_F(StorageBackendTest, MultiDiskFallsBackWhenRetryDiskIsFenced) {
     EXPECT_TRUE(ReadsBack(backend, 4));
 }
 
+// Reclaim passes over a fenced disk, and deleting a bucket on it only drops
+// the index entries.
+TEST_F(StorageBackendTest, MultiDiskFenceKeepsFilesFromReclaim) {
+    const std::string disk0 = data_path + "/disk0";
+    const std::string disk1 = data_path + "/disk1";
+    FileStorageConfig config;
+    config.storage_filepath = disk0 + "," + disk1;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    std::map<int, int64_t> bucket_on_disk;
+    for (int i = 0; i < 2; ++i) {
+        auto bucket_id = OffloadEvictReadKey(backend, i, nullptr);
+        ASSERT_TRUE(bucket_id);
+        const auto file = std::to_string(*bucket_id) + ".bucket";
+        bucket_on_disk[fs::exists(fs::path(disk0) / file) ? 0 : 1] = *bucket_id;
+    }
+    ASSERT_EQ(bucket_on_disk.size(), 2u);
+    ASSERT_EQ(backend.GetReclaimCandidates(-1, 100).size(), 2u);
+
+    ASSERT_TRUE(backend.FenceDisk(0));
+    const auto candidates = backend.GetReclaimCandidates(-1, 100);
+    ASSERT_EQ(candidates.size(), 1u);
+    EXPECT_EQ(candidates[0].first, bucket_on_disk[1]);
+
+    const std::vector<std::string> dead{EvictReadKey(0), EvictReadKey(1)};
+    EXPECT_EQ(backend.RemoveDeadBuckets(
+                  {{bucket_on_disk[0], dead}, {bucket_on_disk[1], dead}}),
+              1u);
+    EXPECT_EQ(CountMetaFiles(disk1), 0);
+    EXPECT_EQ(backend.GetStoreMetadata()->total_keys, 1);
+
+    EXPECT_TRUE(backend.DeleteBucket(bucket_on_disk[0]));
+    EXPECT_EQ(backend.GetStoreMetadata()->total_keys, 0);
+    const auto stem = "/" + std::to_string(bucket_on_disk[0]);
+    EXPECT_TRUE(fs::exists(disk0 + stem + ".bucket"));
+    EXPECT_TRUE(fs::exists(disk0 + stem + ".meta"));
+}
+
+// A disk fenced while the master answers a watermark eviction keeps the files
+// of the approved buckets and gets no further eviction round.
+TEST_F(StorageBackendTest, DiskFenceStopsWatermarkEviction) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(OffloadEvictReadKey(backend, i, nullptr));
+    }
+    int rounds = 0;
+    backend.SetBucketEvictionHandler([&](const auto&, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+        if (++rounds == 1) {
+            EXPECT_EQ(ends.size(), 3u);
+            // A throttled bucket is retried in the next round.
+            results.back() =
+                tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+            EXPECT_TRUE(backend.FenceDisk(0));
+        }
+        return results;
+    });
+
+    auto evicted = backend.EvictAboveDiskWatermark(
+        /*high_watermark_ratio=*/0.3, /*low_watermark_ratio=*/0.1);
+    ASSERT_TRUE(evicted) << evicted.error();
+    EXPECT_EQ(evicted->size(), 2u);
+    EXPECT_EQ(rounds, 1);
+    EXPECT_EQ(CountMetaFiles(data_path), 3);
+}
+
+// A bucket whose disk is fenced while it is being written is not registered,
+// and its files are left alone.
+TEST_F(StorageBackendTest, DiskFenceDuringWriteDiscardsBucket) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, EvictReadBucketConfig());
+    ASSERT_TRUE(backend.Init());
+    bool registered = false;
+    auto written = backend.OffloadStream(
+        "k", 1024,
+        [&](int fd, uint64_t offset,
+            uint64_t size) -> tl::expected<void, ErrorCode> {
+            const std::string data(size, 'v');
+            EXPECT_EQ(pwrite(fd, data.data(), size, offset),
+                      static_cast<ssize_t>(size));
+            EXPECT_TRUE(backend.FenceDisk(0));
+            return {};
+        },
+        [&](const std::vector<std::string>&,
+            std::vector<StorageObjectMetadata>&) {
+            registered = true;
+            return ErrorCode::OK;
+        });
+    ASSERT_FALSE(written);
+    EXPECT_EQ(written.error(), ErrorCode::FILE_WRITE_FAIL);
+    EXPECT_FALSE(registered);
+    EXPECT_FALSE(backend.GetObjectDataSize("k").has_value());
+    EXPECT_EQ(CountMetaFiles(data_path), 1);
+}
+
+// A withdrawal skips a bucket that is still being registered, by an offload or
+// by a metadata scan. The observer fires once that registration is over.
+TEST_F(StorageBackendTest, DiskFenceSignalsWhenSkippedBucketIsReady) {
+    for (const bool by_scan : {false, true}) {
+        SCOPED_TRACE(by_scan ? "scan" : "offload");
+        FileStorageConfig config;
+        config.storage_filepath = data_path + (by_scan ? "/scan" : "/offload");
+        BucketStorageBackend backend(config, EvictReadBucketConfig());
+        int ready = 0;
+        backend.SetWithdrawalReadyObserver([&] { ++ready; });
+        ASSERT_TRUE(backend.Init());
+
+        std::vector<std::string> withdrawn;
+        auto withdraw = [&] {
+            EXPECT_FALSE(backend.WithdrawFencedDisks(
+                [&](const std::vector<std::string>& keys) {
+                    withdrawn.insert(withdrawn.end(), keys.begin(), keys.end());
+                    return std::vector<std::string>{};
+                },
+                std::chrono::steady_clock::time_point::max()));
+        };
+        auto fence_while_registering =
+            [&](const std::vector<std::string>&,
+                std::vector<StorageObjectMetadata>&) {
+                EXPECT_TRUE(backend.FenceDisk(0));
+                withdraw();
+                EXPECT_TRUE(withdrawn.empty());
+                EXPECT_EQ(ready, 0);
+                return ErrorCode::OK;
+            };
+        if (by_scan) {
+            ASSERT_TRUE(OffloadEvictReadKey(backend, 0, nullptr));
+            EXPECT_EQ(ready, 0);
+            backend.ResetScanIterator();
+            ASSERT_TRUE(backend.ScanMeta(fence_while_registering));
+        } else {
+            ASSERT_TRUE(OffloadEvictReadKeys(backend, {0}, nullptr,
+                                             fence_while_registering));
+        }
+        EXPECT_EQ(ready, 1);
+        withdraw();
+        EXPECT_EQ(withdrawn, std::vector<std::string>{EvictReadKey(0)});
+    }
+}
+
 // Each disk enforces its own quota. A backend that evicted against a single
 // global total would let the small disk grow past its own cap.
 TEST_F(StorageBackendTest, MultiDiskEvictionRespectsPerDiskQuota) {

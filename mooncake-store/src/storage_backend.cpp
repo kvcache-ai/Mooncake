@@ -2057,11 +2057,6 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     auto write_bucket_result =
         WriteBucket(bucket_id, bucket, iovs, disk_index, serialized_meta,
                     writer, values_copied);
-    if (write_bucket_result && IsDiskFenced(disk_index)) {
-        // Another I/O fenced the disk meanwhile. Registering this copy would
-        // let the master drop the source for one that cannot be read.
-        write_bucket_result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-    }
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         // Not every failed write removes what it left on disk: the packed
@@ -2075,7 +2070,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     }
     VLOG(1) << "Written bucket with id: " << bucket_id;
     const int64_t written_bytes =
-        pending.write_bucket_id >= 0
+        pending.write_bucket_id >= 0 && !IsDiskFenced(disk_index)
             ? ReadBucketPhysicalBytes(bucket_id, disk_index)
             : -1;
     // Save a copy of bucket->keys before std::move(bucket) into buckets_
@@ -2096,6 +2091,15 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         SharedMutexLocker lock(&mutex_);
 
         ReleasePreparedWriteLocked(pending, written_bytes);
+
+        if (IsDiskFenced(disk_index)) {
+            // Another I/O fenced the disk meanwhile. Registering this copy
+            // would let the master drop the source for one that cannot be read.
+            LOG(ERROR) << "Discarding bucket " << bucket_id
+                       << ", its disk was fenced during the write: "
+                       << disk_paths_[disk_index];
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
 
         // Duplicate safety net under mutex_: skip keys that PrepareEviction
         // flagged as already persisted or in flight, plus anything that got
@@ -2169,6 +2173,17 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     // Lock released. From this point forward, concurrent BatchLoad
     // can find the keys and read from the committed bucket files.
 
+    // WithdrawFencedDisks skips this bucket until its registration has
+    // finished, and the pinned rollback sources until they are released.
+    auto release_for_withdrawal = [&] {
+        std::vector<int64_t> released{bucket_id};
+        for (const auto& source : rollback_sources) {
+            released.push_back(source.metadata.bucket_id);
+        }
+        rollback_sources.clear();
+        NotifyWithdrawalReady(released);
+    };
+
     // Notify Master AFTER local index is committed.
     // metadatas[i].transport_endpoint is empty here (it gets populated by
     // complete_handler before the RPC); int64_t fields carry the metadata
@@ -2197,16 +2212,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
                                     rollback_sources);
             InvalidatePhysicalUsage(disk_index);
+            release_for_withdrawal();
             return tl::make_unexpected(error_code);
         }
     }
 
     if (complete_handler != nullptr) {
-        SharedMutexLocker lock(&mutex_);
-        auto it = buckets_.find(bucket_id);
-        if (it != buckets_.end()) {
-            it->second->offload_notification_pending_ = false;
+        {
+            SharedMutexLocker lock(&mutex_);
+            auto it = buckets_.find(bucket_id);
+            if (it != buckets_.end()) {
+                it->second->offload_notification_pending_ = false;
+            }
         }
+        release_for_withdrawal();
     }
     return bucket_id;
 }
@@ -3366,6 +3385,27 @@ bool BucketStorageBackend::WithdrawFencedDisks(
     return timed_out && progress;
 }
 
+void BucketStorageBackend::NotifyWithdrawalReady(
+    const std::vector<int64_t>& bucket_ids) const {
+    if (!withdrawal_ready_observer_ ||
+        std::none_of(disk_fenced_.begin(), disk_fenced_.end(),
+                     [](const auto& fenced) { return fenced.load(); })) {
+        return;
+    }
+    bool ready = false;
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (const int64_t bucket_id : bucket_ids) {
+            auto it = buckets_.find(bucket_id);
+            if (it != buckets_.end() && IsDiskFenced(it->second->disk_index)) {
+                ready = true;
+                break;
+            }
+        }
+    }
+    if (ready) withdrawal_ready_observer_();
+}
+
 int64_t BucketStorageBackend::GetHealthyCapacity() const {
     const int64_t limit = file_storage_config_.total_size_limit;
     if (std::none_of(disk_fenced_.begin(), disk_fenced_.end(),
@@ -3945,7 +3985,6 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     std::vector<iovec>& iovs, int disk_index,
     const std::string& serialized_meta, const StreamWriter* writer,
     bool values_copied) {
-    namespace fs = std::filesystem;
     auto bucket_data_path_res = GetBucketDataPath(bucket_id, disk_index);
     if (!bucket_data_path_res) {
         LOG(ERROR) << "Failed to get bucket data path, bucket_id=" << bucket_id;
@@ -4212,18 +4251,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         LOG(ERROR) << "Failed to store bucket metadata, error: "
                    << store_bucket_metadata_result.error();
 
-        // Clean up the bucket file to prevent orphans
-        std::error_code ec;
-        if (fs::remove(bucket_data_path, ec)) {
-            LOG(WARNING) << "Cleaned up orphaned bucket file after metadata "
-                            "write failure: "
-                         << bucket_data_path;
-        } else if (ec) {
-            LOG(ERROR) << "Failed to clean up bucket file after metadata write "
-                          "failure: "
-                       << bucket_data_path << ", error: " << ec.message();
-        }
-
+        // Clean up the bucket files to prevent orphans
+        CleanupOrphanedBucket(bucket_id, disk_index);
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
     return {};
@@ -4244,6 +4273,8 @@ void BucketStorageBackend::CleanupOrphanedBucket(int64_t bucket_id,
             MutexLocker cache_locker(&file_cache_mutex_);
             file_cache_.erase(data_path_res.value());
         }
+        // A call on a fenced disk could block, so its files are left alone.
+        if (IsDiskFenced(disk_index)) return;
         if (fs::remove(data_path_res.value(), ec)) {
             LOG(INFO) << "Cleaned up orphaned bucket data file: "
                       << data_path_res.value();
@@ -4338,8 +4369,9 @@ void BucketStorageBackend::RollbackCommittedBucket(
         constexpr auto kMaxWaitTime = std::chrono::seconds(10);
         int spin_count = 0;
         auto wait_start = std::chrono::steady_clock::now();
-        while (bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
-               0) {
+        while (!IsDiskFenced(disk_index) &&
+               bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
+                   0) {
             if (++spin_count > kMaxSpinIterations) {
                 std::this_thread::sleep_for(kSleepDuration);
                 spin_count = 0;
@@ -4487,9 +4519,10 @@ BucketStorageBackend::PrepareEviction(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     if (disk_hint >= 0) {
-        // The disk may have been fenced since ReserveAndEvict chose to retry
-        // this write on it.
-        if (!write_keys.empty() && IsDiskFenced(disk_hint)) {
+        // The disk may have been fenced since the caller chose it. A write must
+        // go elsewhere; watermark eviction has nothing left to do.
+        if (IsDiskFenced(disk_hint)) {
+            if (write_keys.empty()) return PendingEviction{};
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
         }
         return PrepareEvictionOnDiskLocked(required_size, write_keys, disk_hint,
@@ -5141,8 +5174,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
         // agrees, but reading it from the bucket keeps this loop correct even
         // if a future caller batches buckets from several disks.
         const int bucket_disk = bucket_meta->disk_index;
+        // A disk fenced since the bucket was selected keeps its files: a call
+        // on it could block. Without a delete there are no readers to wait for.
         auto meta_path = GetBucketMetadataPath(bucket_id, bucket_disk);
-        if (meta_path) {
+        if (meta_path && !IsDiskFenced(bucket_disk)) {
             fs::remove(meta_path.value(), ec);
             if (ec && ec != std::errc::no_such_file_or_directory) {
                 LOG(ERROR)
@@ -5160,8 +5195,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
         bool timed_out = false;
         int spin_count = 0;
         auto wait_start = std::chrono::steady_clock::now();
-        while (bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
-               0) {
+        while (!IsDiskFenced(bucket_disk) &&
+               bucket_meta->inflight_reads_.load(std::memory_order_acquire) >
+                   0) {
             if (++spin_count > kMaxSpinIterations) {
                 std::this_thread::sleep_for(kSleepDuration);
                 spin_count = 0;
@@ -5194,7 +5230,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
                 MutexLocker cache_locker(&file_cache_mutex_);
                 file_cache_.erase(data_path.value());
             }
-            fs::remove(data_path.value(), ec);
+            if (!IsDiskFenced(bucket_disk)) fs::remove(data_path.value(), ec);
             if (ec && ec != std::errc::no_such_file_or_directory) {
                 // File remains on disk as an orphan; disk space is not freed.
                 // WriteBucket may then fail with ENOSPC. Orphan will be cleaned
@@ -5329,10 +5365,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
     constexpr auto kSleepDuration = std::chrono::microseconds(100);
     constexpr auto kMaxWaitTime = std::chrono::seconds(10);
 
+    // The files of a fenced disk are left alone, so there is nothing to wait
+    // for.
+    const int delete_disk = bucket_metadata->disk_index;
     int spin_count = 0;
     auto wait_start = std::chrono::steady_clock::now();
-    while (bucket_metadata->inflight_reads_.load(std::memory_order_acquire) >
-           0) {
+    while (!IsDiskFenced(delete_disk) && bucket_metadata->inflight_reads_.load(
+                                             std::memory_order_acquire) > 0) {
         if (++spin_count > kMaxSpinIterations) {
             // After spinning, sleep briefly and check timeout
             std::this_thread::sleep_for(kSleepDuration);
@@ -5354,10 +5393,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
 
     // Step 3: Safe to delete files now - no readers are using them
     std::error_code ec;
-    const int delete_disk = bucket_metadata->disk_index;
 
     auto data_path_res = GetBucketDataPath(bucket_id, delete_disk);
-    if (data_path_res) {
+    if (data_path_res && !IsDiskFenced(delete_disk)) {
         fs::remove(data_path_res.value(), ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
             LOG(WARNING) << "DeleteBucket: failed to remove data file: "
@@ -5367,7 +5405,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
     }
 
     auto meta_path_res = GetBucketMetadataPath(bucket_id, delete_disk);
-    if (meta_path_res) {
+    if (meta_path_res && !IsDiskFenced(delete_disk)) {
         ec.clear();
         fs::remove(meta_path_res.value(), ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
@@ -5395,6 +5433,8 @@ BucketStorageBackend::GetReclaimCandidates(int64_t after_bucket_id,
             it = buckets_.begin();
         }
         const auto& [bucket_id, bucket] = *it;
+        // WithdrawFencedDisks drops these.
+        if (IsDiskFenced(bucket->disk_index)) continue;
         std::vector<std::string> mapped_keys;
         for (const auto& key : bucket->keys) {
             const auto* mapped = object_bucket_map_.find(key);
@@ -5429,7 +5469,8 @@ size_t BucketStorageBackend::RemoveDeadBuckets(
         SharedMutexLocker lock(&mutex_, shared_lock);
         for (const auto& [bucket_id, dead_keys] : dead_keys_by_bucket) {
             auto bucket_it = buckets_.find(bucket_id);
-            if (bucket_it == buckets_.end()) {
+            if (bucket_it == buckets_.end() ||
+                IsDiskFenced(bucket_it->second->disk_index)) {
                 continue;
             }
             const std::unordered_set<std::string> dead(dead_keys.begin(),
@@ -5740,6 +5781,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::HandleNext(
         return tl::make_unexpected(key_iterator_result.error());
     }
     auto handle_result = handler(keys, metadatas);
+    pins.clear();
+    NotifyWithdrawalReady(buckets);
     if (handle_result != ErrorCode::OK) {
         LOG(ERROR) << "Key iterator failed, error : " << handle_result;
         return tl::make_unexpected(handle_result);

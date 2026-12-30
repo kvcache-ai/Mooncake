@@ -648,8 +648,9 @@ class FileStorage {
     // set. The storage backend keeps the per-root fences.
     std::atomic<bool> disk_fenced_{false};
     std::atomic<size_t> fenced_roots_{0};
-    // A root was fenced, or the last withdrawal ran out of time: the next
-    // heartbeat runs at once and withdraws.
+    // A root was fenced, the last withdrawal ran out of time, or a bucket on a
+    // fenced root finished being registered: the next heartbeat runs at once
+    // and withdraws.
     std::atomic<bool> disk_withdrawal_pending_{false};
     // Value of fenced_roots_ in the last capacity the master accepted. Only
     // touched by the heartbeat.

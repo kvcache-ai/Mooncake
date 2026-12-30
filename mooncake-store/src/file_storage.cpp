@@ -347,6 +347,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         [this](int err, const char* op, int disk_index) {
             OnDiskError(err, op, disk_index);
         });
+    storage_backend_->SetWithdrawalReadyObserver([this] {
+        disk_withdrawal_pending_.store(true);
+        WakeHeartbeat();
+    });
     // Export 0 from the start: an unset gauge has no series at all.
     if (ssd_metric_) {
         ssd_metric_->ssd_disk_fenced.update(0);

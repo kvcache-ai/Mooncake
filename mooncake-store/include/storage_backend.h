@@ -519,6 +519,13 @@ class StorageBackendInterface {
         return false;
     }
 
+    // Called on the I/O or scan thread, without locks a withdrawal needs, when
+    // a bucket on a fenced directory has finished being registered:
+    // WithdrawFencedDisks may have skipped it. Set before any I/O starts.
+    using WithdrawalReadyObserver = std::function<void()>;
+    virtual void SetWithdrawalReadyObserver(
+        WithdrawalReadyObserver /* observer */) {}
+
     // SSD capacity to report to the master: total_size_limit, capped by what
     // the directories that are not fenced can hold once one is fenced.
     virtual int64_t GetHealthyCapacity() const {
@@ -1147,6 +1154,10 @@ class BucketStorageBackend : public StorageBackendInterface {
         disk_error_observer_ = std::move(observer);
     }
 
+    void SetWithdrawalReadyObserver(WithdrawalReadyObserver observer) override {
+        withdrawal_ready_observer_ = std::move(observer);
+    }
+
     bool FenceDisk(int disk_index) override;
     bool IsDiskFenced(int disk_index) const override;
     bool WithdrawFencedDisks(
@@ -1260,6 +1271,7 @@ class BucketStorageBackend : public StorageBackendInterface {
      * 1. Removing the bucket and its keys from metadata maps (under lock)
      * 2. Waiting for all in-flight reads to complete (via inflight_reads_)
      * 3. Deleting the bucket data and metadata files
+     * On a fenced disk only step 1 is done; the files are left alone.
      *
      * Thread-safe: Can be called concurrently with BatchLoad operations.
      * The method blocks until all in-flight reads complete.
@@ -1373,6 +1385,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     /**
      * @brief Remove any remaining data and metadata files for a bucket.
      * Used by write rollback and startup recovery of incomplete buckets.
+     * Leaves the files of a fenced disk alone.
      * @param bucket_id The bucket ID whose files should be deleted.
      * @param disk_index The disk holding the bucket's files.
      */
@@ -1628,7 +1641,12 @@ class BucketStorageBackend : public StorageBackendInterface {
         }
     }
 
+    // Tells the observer if one of these buckets, which are no longer being
+    // registered, is on a fenced disk. Takes mutex_.
+    void NotifyWithdrawalReady(const std::vector<int64_t>& bucket_ids) const;
+
     DiskErrorObserver disk_error_observer_;
+    WithdrawalReadyObserver withdrawal_ready_observer_;
 
     /**
      * @brief Take the exclusive owner lock on every disk root.
