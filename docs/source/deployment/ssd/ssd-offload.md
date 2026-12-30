@@ -88,6 +88,30 @@ store.setup_dummy(
 
 ---
 
+## Verify LOCAL_DISK reads
+
+Use a separate C++ Store reader to check an existing offloaded dataset. Keep
+the owner running and wait until each key has exactly one readable, complete
+`LOCAL_DISK` replica. Disable promotion on the master (`--promotion_on_hit=false`)
+and avoid concurrent changes to the keys. The benchmark never evicts replicas.
+
+For example, on a loopback TCP cluster with 256 prepared 128 KiB values
+named `l2a001__0000000000000000` through `l2a001__0000000000000255`, run
+the following from the repository root.
+
+```bash
+python3 mooncake-store/benchmarks/store_kv_bench.py \
+  --scenario read_perf --prepare-mode local_disk --io-api zcopy \
+  --metadata-server P2PHANDSHAKE --global-segment-size 0 \
+  --key-prefix l2a001 --key-size 24 --nr-objects 256 \
+  --value-size 131072 --batch-size 16 --summary-json local-disk.json
+```
+
+The reader checks replicas before and after the run and counts restore calls.
+Check the owner's backend and disk I/O separately to confirm physical NVMe reads.
+See the [Store KV benchmark guide](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store/benchmarks/store_kv_bench.md#verified-local_disk-reads)
+for scattered reads and the checks required for a valid result.
+
 ## Real Client Parameters
 
 | Flag | Default | Description |

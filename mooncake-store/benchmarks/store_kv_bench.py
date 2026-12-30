@@ -188,7 +188,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--pattern", default="")
     parser.add_argument(
-        "--prepare-mode", choices=["auto", "none", "write"], default="auto"
+        "--prepare-mode",
+        choices=["auto", "none", "write", "local_disk"],
+        default="auto",
+        help="local_disk reads an existing LOCAL_DISK-only dataset without writing.",
+    )
+    parser.add_argument(
+        "--read-pattern",
+        choices=["sequential", "scattered"],
+        default="sequential",
+        help="Object ID order for --prepare-mode local_disk.",
+    )
+    parser.add_argument(
+        "--read-stride", type=int, help="ID stride for scattered reads."
     )
     parser.add_argument("--rwmixread", type=int, default=70)
 
@@ -639,6 +651,11 @@ class StoreSession:
         else:
             assert self._zcopy is not None
             lengths = self._get_lengths_zcopy(keys, len(object_ids))
+            strict = self.args.prepare_mode == "local_disk"
+            if strict and len(lengths) != len(keys):
+                raise RuntimeError(
+                    f"expected {len(keys)} lengths, received {len(lengths)}"
+                )
             for slot, (object_id, length) in enumerate(zip(object_ids, lengths)):
                 if length < 0:
                     if self.store.is_exist(keys[slot]) == 0:
@@ -647,6 +664,10 @@ class StoreSession:
                     else:
                         errors[length] += 1
                     continue
+                if strict and length != self.args.value_size:
+                    raise RuntimeError(
+                        f"object {object_id}: expected {self.args.value_size} bytes, received {length}"
+                    )
                 payload = self._zcopy.read_bytes(slot, length)
                 if verify:
                     if length != self.args.value_size:
@@ -988,8 +1009,13 @@ class StoreRuntime:
             args.master_server,
             args.protocol,
         )
+        local_disk = args.prepare_mode == "local_disk"
+        if local_disk and os.getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE"):
+            LOG.warning("Disabling MC_STORE_LOCAL_HOT_CACHE_SIZE for LOCAL_DISK reads")
         overrides = (
-            {"MC_STORE_LOCAL_HOT_CACHE_SIZE": None} if nof_copy_only(args) else {}
+            {"MC_STORE_LOCAL_HOT_CACHE_SIZE": None}
+            if nof_copy_only(args) or local_disk
+            else {}
         )
         with temporary_environment(overrides):
             return self.store.setup(
@@ -1190,6 +1216,7 @@ class BenchmarkRunner:
         self._sessions: Optional[List[StoreSession]] = None
         self._runtime: Optional[StoreRuntime] = None
         self.capability: Optional[dict] = None
+        self.local_disk_read: Optional[dict] = None
         self._journal_records: List[List[dict]] = [[] for _ in range(self.lane_count)]
         self._validate_args()
 
@@ -1270,6 +1297,48 @@ class BenchmarkRunner:
                 "write-involved scenarios require value-size to be 512B aligned"
             )
         make_key(self.args.key_prefix, self.args.key_size, self.args.object_id_start)
+        if self.args.prepare_mode == "local_disk":
+            self._validate_local_disk()
+        elif (
+            self.args.read_pattern != "sequential" or self.args.read_stride is not None
+        ):
+            raise ValueError(
+                "read pattern and stride require --prepare-mode local_disk"
+            )
+
+    def _validate_local_disk(self) -> None:
+        args = self.args
+        if (
+            args.scenario != "read_perf"
+            or args.store_backend != "cpp"
+            or args.io_api != "zcopy"
+        ):
+            raise ValueError(
+                "local_disk requires read_perf, --store-backend cpp and --io-api zcopy"
+            )
+        if args.global_segment_size or args.enable_ssd_offload:
+            raise ValueError(
+                "local_disk requires --global-segment-size 0 and a separate offload owner"
+            )
+        if args.memory_replica_num != 1 or args.nof_replica_num or args.dfs_replica_num:
+            raise ValueError("local_disk requires default replica counts")
+        if args.write_objects or args.phase_gap_mode != "none":
+            raise ValueError("local_disk does not prepare writes or support phase gaps")
+        count = self._prepare_budget()
+        if args.runtime < 0 or args.object_id_start < 0 or args.batch_size > count:
+            raise ValueError(
+                "local_disk requires nonnegative runtime and IDs, and batch-size <= dataset size"
+            )
+        make_key(args.key_prefix, args.key_size, args.object_id_start + count - 1)
+        if args.value_size * args.batch_size * self.lane_count > args.local_buffer_size:
+            raise ValueError("local_disk zcopy pool exceeds --local-buffer-size")
+        if args.read_pattern == "scattered":
+            if args.read_stride is None or not 1 < args.read_stride < count:
+                raise ValueError(
+                    "scattered reads require 1 < --read-stride < dataset size"
+                )
+        elif args.read_stride is not None:
+            raise ValueError("--read-stride requires --read-pattern scattered")
 
     def _scenario_has_write(self) -> bool:
         return self.args.scenario in {
@@ -1382,7 +1451,9 @@ class BenchmarkRunner:
                 raise RuntimeError(f"{phase_name} lane {lane_id} failed") from error
 
         merged = merge_stats(phase_name, [s for s in per_lane_stats if s is not None])
-        log_phase_stats(merged)
+        # A promotion during the run can invalidate even successful reads.
+        if self.local_disk_read is None:
+            log_phase_stats(merged)
         return merged
 
     def _record(
@@ -1546,7 +1617,13 @@ class BenchmarkRunner:
             skipped = (
                 self.capability is not None and self.capability["result"] is not None
             )
-            ok = overall.failed_kvs == 0 and overall.verify_failures == 0
+            invalid = (
+                self.local_disk_read is not None
+                and self.local_disk_read["failure"] is not None
+            )
+            ok = (
+                not invalid and overall.failed_kvs == 0 and overall.verify_failures == 0
+            )
             write_json_atomic(
                 summary_path,
                 {
@@ -1559,7 +1636,12 @@ class BenchmarkRunner:
                     else ("PASS" if ok else "FAIL"),
                     "capability": self.capability,
                     "phases": {phase.name: summarize_stats(phase) for phase in phases},
-                    "overall": None if skipped else summarize_stats(overall),
+                    "overall": None if skipped or invalid else summarize_stats(overall),
+                    **(
+                        {"local_disk_read": self.local_disk_read}
+                        if self.local_disk_read is not None
+                        else {}
+                    ),
                     "journal_records": len(records),
                 },
             )
@@ -1745,6 +1827,105 @@ class BenchmarkRunner:
 
         return self._run_threads(phase_name, worker)
 
+    def _check_disk_replicas(self, store, ids: range, stage: str) -> None:
+        assert self.local_disk_read is not None
+        field = f"{stage}_verified"
+        self.local_disk_read[field] = 0
+        # Bound metadata RPCs independently of the measured batch size.
+        for offset in range(0, len(ids), 256):
+            chunk = ids[offset : offset + 256]
+            keys = [
+                make_key(self.args.key_prefix, self.args.key_size, i) for i in chunk
+            ]
+            routes = store.batch_get_replica_desc(keys)
+            # Query failures can omit keys from the response.
+            for object_id, key in zip(chunk, keys):
+                replicas = routes.get(key, [])
+                if len(replicas) != 1:
+                    reason = f"{len(replicas)} readable replicas"
+                elif not replicas[0].is_local_disk_replica():
+                    reason = "a different replica type"
+                elif replicas[0].status.name != "COMPLETE":
+                    reason = f"status {replicas[0].status.name}"
+                else:
+                    self.local_disk_read[field] += 1
+                    continue
+                raise RuntimeError(
+                    f"{stage} check failed for object {object_id}: expected one COMPLETE "
+                    f"LOCAL_DISK replica, got {reason}"
+                )
+
+    def _run_local_disk_read(self) -> PhaseStats:
+        args = self.args
+        count = self._prepare_budget()
+        ids = range(args.object_id_start, args.object_id_start + count)
+        report = self.local_disk_read = {
+            "verification": "pre_post_and_restore_count",
+            "expected_keys": count,
+            "pre_verified": None,
+            "post_verified": None,
+            "restore_calls_delta": None,
+            "batch_size": args.batch_size,
+            "value_size": args.value_size,
+            "lanes": self.lane_count,
+            "latency_sample_rate": args.latency_sample_rate,
+            "read_pattern": args.read_pattern,
+            "read_stride": args.read_stride,
+            "failure": None,
+        }
+        stage = "pre"
+        try:
+            store = self._make_sessions()[0].store
+            self._check_disk_replicas(store, ids, stage)
+            # Visit each residue class once, even if stride and count share factors.
+            stride = args.read_stride or 1
+            self.dataset.mark_prepared(
+                i for start in range(stride) for i in ids[start::stride]
+            )
+            before = store.get_offload_rpc_read_count()
+            stage = "read"
+            stats = self._run_read_phase(
+                "read_perf",
+                verify=args.verify,
+                sequential=True,
+                loop=args.runtime > 0,
+                runtime_sec=args.runtime,
+            )
+            stage = "post"
+            delta = store.get_offload_rpc_read_count() - before
+            report["restore_calls_delta"] = delta
+            self._check_disk_replicas(store, ids, stage)
+            if (
+                not stats.requests
+                or stats.failed_requests
+                or not stats.successful_kvs
+                or stats.failed_kvs
+                or stats.bytes_processed != stats.successful_kvs * args.value_size
+            ):
+                stage = "read"
+                raise RuntimeError(
+                    f"invalid read workload: {stats.requests} requests, "
+                    f"{stats.failed_requests} failed, errors={dict(stats.error_counts)}"
+                )
+            if not args.runtime and (
+                stats.successful_kvs != count
+                or stats.requests != math.ceil(count / args.batch_size)
+            ):
+                stage = "read"
+                raise RuntimeError("incomplete LOCAL_DISK read pass")
+            # Each successful request must enter restore at least once. A batch
+            # may be split across owners or limited by the read chunk size.
+            if delta < stats.requests:
+                raise RuntimeError(
+                    f"only {delta} restore calls for {stats.requests} requests"
+                )
+        except Exception as exc:
+            report["failure"] = {"stage": stage, "reason": str(exc.__cause__ or exc)}
+            self.write_outputs([])
+            raise
+        log_phase_stats(stats)
+        return stats
+
     def _maybe_prepare_dataset(self) -> Optional[PhaseStats]:
         if self.args.prepare_mode == "none":
             return None
@@ -1856,6 +2037,8 @@ class BenchmarkRunner:
             return phases
 
         if self.args.scenario == "read_perf":
+            if self.args.prepare_mode == "local_disk":
+                return [self._run_local_disk_read()]
             prepared = self._maybe_prepare_dataset()
             if prepared is not None:
                 phases.append(prepared)
