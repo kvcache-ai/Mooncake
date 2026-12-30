@@ -517,6 +517,26 @@ Health probes requiring a commit may fail under the alarm; inspect member status
 as well. After writer fail-stop, Mooncake may need master restart/re-election;
 verify acknowledged data and promotion readiness before resuming load.
 
+For a scriptable implementation of the status checks, physical compaction,
+follower-first rolling defragmentation, and guarded `NOSPACE` disarm workflow,
+use `scripts/management/etcd_oplog_maintenance.py` (supports `--dry-run`, TLS
+flags, and `--json-output` for CronJob automation):
+
+```bash
+# Inspect cluster health, quota utilization, alarms, and OpLog floor:
+python3 scripts/management/etcd_oplog_maintenance.py status \
+  --endpoints "$ENDPOINTS" --cluster-id mooncake_cluster
+
+# Preview compaction and follower-first rolling defrag without mutating etcd:
+python3 scripts/management/etcd_oplog_maintenance.py maintain \
+  --endpoints "$ENDPOINTS" --revision-margin 1000 --dry-run
+
+# Recover from NOSPACE after quiescing mutations:
+python3 scripts/management/etcd_oplog_maintenance.py maintain \
+  --endpoints "$ENDPOINTS" --use-current-revision \
+  --allow-nospace --disarm-nospace
+```
+
 See the etcd [maintenance](https://etcd.io/docs/v3.5/op-guide/maintenance/) and
 [configuration](https://etcd.io/docs/v3.5/op-guide/configuration/) guides for details.
 Capacity test commands and evidence are documented in
