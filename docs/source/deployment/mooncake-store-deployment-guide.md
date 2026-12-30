@@ -551,7 +551,7 @@ or the Store client daemon for IPC deployments. Leave
 
 ```bash
 export MC_EXTERNAL_STORE_BACKEND=plugin
-export MC_EXTERNAL_STORE_OPTIONS='{"plugin_path":"/path/to/libexternal_store.so","config_path":"/path/to/backend.conf"}'
+export MC_EXTERNAL_STORE_OPTIONS='{"write_policy":"either","plugin_path":"/path/to/libexternal_store.so","config_path":"/path/to/backend.conf"}'
 ```
 
 The `plugin` backend requires a `plugin_path` containing `/` and a nonempty
@@ -559,6 +559,12 @@ The `plugin` backend requires a `plugin_path` containing `/` and a nonempty
 **Experimental**: plugins must export only `mooncake_external_store_get_api`,
 hide internal symbols, and stop and join all background threads before `destroy`
 returns.
+
+By default (`either`), one store must write the entire value. Set
+`write_policy` to `both` in `MC_EXTERNAL_STORE_OPTIONS` to require both
+stores to do so. Strict direct writes, such as `put_from` with
+`require_direct=True`, use native RDMA only and are incompatible with
+`both`.
 
 ---
 

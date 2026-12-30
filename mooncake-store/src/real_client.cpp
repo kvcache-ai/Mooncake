@@ -8064,6 +8064,16 @@ bool SessionBackendResultCountMatches(const char *operation, size_t expected,
     return false;
 }
 
+std::optional<ErrorCode> GetPutSessionError(
+    const RealClient::PutSessionEntry &session, ExternalWritePolicy policy) {
+    if (policy == ExternalWritePolicy::BOTH) {
+        return session.native_error ? session.native_error
+                                    : session.external_error;
+    }
+    if (session.external_only) return session.external_error;
+    return session.external_error ? session.native_error : std::nullopt;
+}
+
 struct ValueWindow {
     uint64_t offset = 0;
     uint64_t length = 0;
@@ -9030,7 +9040,8 @@ std::vector<int> RealClient::batch_put_session_start(
             }
         }
     }
-    if (!fallback_indices.empty() && client_->HasExternalStoreBackend()) {
+    if (!fallback_indices.empty() && client_->HasExternalStoreBackend() &&
+        client_->external_write_policy_ == ExternalWritePolicy::EITHER) {
         // Start owns these keys until it returns. Fall back only when there
         // is no outstanding native reservation to revoke.
         std::lock_guard lock(session_mutex_);
@@ -9251,10 +9262,9 @@ void RealClient::complete_session_range_put(
     // A destination must have accepted every range to remain viable.
     for (size_t i : active_indices) {
         const auto &session = put_sessions_.at(keys[i]);
-        if ((session.external_only || session.native_error) &&
-            session.external_error) {
-            results[i] = tl::unexpected(
-                session.native_error.value_or(*session.external_error));
+        if (const auto error =
+                GetPutSessionError(session, client_->external_write_policy_)) {
+            results[i] = tl::unexpected(*error);
         }
     }
 }
@@ -9367,10 +9377,12 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             const auto &session = put_sessions_.at(keys[i]);
+            // A successful native commit must not clear a policy error.
+            if (const auto error = GetPutSessionError(
+                    session, client_->external_write_policy_)) {
+                results[i] = tl::unexpected(*error);
+            }
             if (session.external_only) {
-                if (session.external_error) {
-                    results[i] = tl::unexpected(*session.external_error);
-                }
                 put_sessions_.erase(keys[i]);
                 continue;
             }
@@ -9379,9 +9391,6 @@ std::vector<int> RealClient::batch_put_session_end(
                 // Do not publish it even if a later range succeeded.
                 failed_keys.push_back(keys[i]);
                 failed_indices.push_back(i);
-                if (session.external_error) {
-                    results[i] = tl::unexpected(*session.native_error);
-                }
                 continue;
             }
             if (session.cold_request) {
@@ -9428,7 +9437,6 @@ std::vector<int> RealClient::batch_put_session_end(
         std::lock_guard lock(session_mutex_);
         if (result) {
             put_sessions_.erase(cold.key);
-            results[cold.index] = {};
         } else {
             results[cold.index] = tl::unexpected(result.error());
             if (result.error() == ErrorCode::INVALID_WRITE) {
@@ -9473,7 +9481,6 @@ std::vector<int> RealClient::batch_put_session_end(
             std::lock_guard<std::mutex> lock(session_mutex_);
             put_sessions_.erase(end_keys[j]);
         }
-        results[i] = {};
     }
 
     if (nof_revoke_keys.empty()) {
@@ -9501,7 +9508,6 @@ std::vector<int> RealClient::batch_put_session_end(
             std::lock_guard<std::mutex> lock(session_mutex_);
             put_sessions_.erase(nof_revoke_keys[k]);
         }
-        results[i] = {};
     }
     return ToPyResults(results);
 }

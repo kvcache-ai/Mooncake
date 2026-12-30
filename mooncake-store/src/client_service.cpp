@@ -442,49 +442,65 @@ FinalizeDecision DetermineFinalizeDecision(
                          : summary.first_error};
 }
 
-// A key succeeds if either storage path succeeds; always wait for submitted
-// work.
+// Always drain submitted writes before releasing caller buffers.
 void CompleteExternalPut(
     tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    ExternalWritePolicy policy,
     std::span<tl::expected<void, ErrorCode>> native_results) {
+    std::vector<tl::expected<void, ErrorCode>> statuses;
     if (!submission) {
         LOG(WARNING) << "External put submission failed: "
                      << submission.error();
-        return;
+        statuses.assign(native_results.size(),
+                        tl::unexpected(submission.error()));
+    } else {
+        ExternalStoreBackend::TaskOutput output;
+        statuses = submission->Wait(output);
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submission->Wait(output);
     for (size_t i = 0; i < statuses.size(); ++i) {
-        if (!statuses[i]) {
+        const auto& external = statuses[i];
+        if (submission && !external) {
             LOG(WARNING) << "External store operation failed at index=" << i
-                         << ": " << statuses[i].error();
-        } else {
-            native_results[i] = {};
+                         << ": " << external.error();
+        }
+
+        auto& native = native_results[i];
+        if (policy == ExternalWritePolicy::EITHER && external) {
+            native = {};
+        } else if (policy == ExternalWritePolicy::BOTH && native && !external) {
+            native = tl::unexpected(external.error());
         }
     }
 }
 
 tl::expected<void, ErrorCode> CompleteExternalPut(
     tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    ExternalWritePolicy policy,
     tl::expected<void, ErrorCode> native_result = {}) {
-    CompleteExternalPut(submission, std::span(&native_result, 1));
+    CompleteExternalPut(submission, policy, std::span(&native_result, 1));
     return native_result;
 }
 
-// Drain external deletes for diagnostics; callers return the native result.
+// A miss on either side defers to the other store's result.
 void CompleteExternalRemove(
-    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission) {
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    std::span<tl::expected<void, ErrorCode>> native_results) {
+    std::vector<tl::expected<void, ErrorCode>> statuses;
     if (!submission) {
-        LOG(WARNING) << "External delete submission failed: "
-                     << submission.error();
-        return;
+        statuses.assign(native_results.size(),
+                        tl::unexpected(submission.error()));
+    } else {
+        ExternalStoreBackend::TaskOutput output;
+        statuses = submission->Wait(output);
     }
-    ExternalStoreBackend::TaskOutput output;
-    auto statuses = submission->Wait(output);
     for (size_t i = 0; i < statuses.size(); ++i) {
-        if (!statuses[i]) {
-            LOG(WARNING) << "External delete failed at index=" << i << ": "
-                         << statuses[i].error();
+        const auto& external = statuses[i];
+        if (!external && external.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            continue;
+        }
+        auto& native = native_results[i];
+        if (native || native.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            native = external;
         }
     }
 }
@@ -2434,7 +2450,8 @@ tl::expected<void, ErrorCode> Client::Put(
     const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
     bool require_direct) {
     if (require_direct &&
-        (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
+        (external_write_policy_ == ExternalWritePolicy::BOTH ||
+         object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     std::optional<uint64_t> object_checksum;
@@ -2479,7 +2496,7 @@ tl::expected<void, ErrorCode> Client::Put(
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
             VLOG(1) << "object_already_exists key=" << key;
-            return CompleteExternalPut(external);
+            return CompleteExternalPut(external, external_write_policy_);
         }
         if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
             LOG(WARNING) << "Failed to start put operation for key=" << key
@@ -2488,7 +2505,8 @@ tl::expected<void, ErrorCode> Client::Put(
             LOG(ERROR) << "Failed to start put operation for key=" << key
                        << ": " << toString(err);
         }
-        return CompleteExternalPut(external, tl::unexpected(err));
+        return CompleteExternalPut(external, external_write_policy_,
+                                   tl::unexpected(err));
     }
 
     uint64_t shared_kv_allocation_id = 0;
@@ -2496,12 +2514,13 @@ tl::expected<void, ErrorCode> Client::Put(
         if (replica.is_local_disk_replica()) {
             if (!cold_write_handler_) {
                 return CompleteExternalPut(
-                    external, tl::unexpected(ErrorCode::UNABLE_OFFLOAD));
+                    external, external_write_policy_,
+                    tl::unexpected(ErrorCode::UNABLE_OFFLOAD));
             }
             // An unknown remote completion retains the reservation until
             // its timeout.
             return CompleteExternalPut(
-                external,
+                external, external_write_policy_,
                 cold_write_handler_(key, replica, slices, object_checksum));
         }
     }
@@ -2510,7 +2529,7 @@ tl::expected<void, ErrorCode> Client::Put(
         auto prepared = prepare_memory(slices);
         if (!prepared) {
             auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL);
-            return CompleteExternalPut(external,
+            return CompleteExternalPut(external, external_write_policy_,
                                        tl::unexpected(prepared.error()));
         }
         slices = std::move(*prepared);
@@ -2631,7 +2650,8 @@ tl::expected<void, ErrorCode> Client::Put(
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
-            return CompleteExternalPut(external, tl::unexpected(err));
+            return CompleteExternalPut(external, external_write_policy_,
+                                       tl::unexpected(err));
         }
     }
 
@@ -2640,17 +2660,17 @@ tl::expected<void, ErrorCode> Client::Put(
             key, *finalize_decision.revoke_type, shared_kv_allocation_id);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
-            return CompleteExternalPut(external,
+            return CompleteExternalPut(external, external_write_policy_,
                                        tl::unexpected(revoke_result.error()));
         }
     }
 
     if (!finalize_decision.success) {
-        return CompleteExternalPut(external,
+        return CompleteExternalPut(external, external_write_policy_,
                                    tl::unexpected(finalize_decision.error));
     }
 
-    return CompleteExternalPut(external);
+    return CompleteExternalPut(external, external_write_policy_);
 }
 
 namespace {
@@ -4296,7 +4316,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
 
     FinalizeBatchPut(ops);
     auto native_results = CollectResults(ops);
-    CompleteExternalPut(external, std::span(native_results));
+    CompleteExternalPut(external, external_write_policy_,
+                        std::span(native_results));
     return native_results;
 }
 
@@ -4416,17 +4437,14 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
     }
     auto external = BatchRemoveExternalAsync({key});
     auto result = master_client_.Remove(key, force);
-    CompleteExternalRemove(external);
     // if (storage_backend_) {
     //     storage_backend_->RemoveFile(key);
     // }
-    if (!result) {
-        return tl::unexpected(result.error());
-    }
-    if (hot_cache_) {
+    if (result && hot_cache_) {
         hot_cache_->RemoveHotKey(key);
     }
-    return {};
+    CompleteExternalRemove(external, std::span(&result, 1));
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
@@ -4494,7 +4512,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     auto external = BatchRemoveExternalAsync(keys);
     auto results = master_client_.BatchRemove(keys, force);
-    CompleteExternalRemove(external);
 
     const size_t result_count = std::min(keys.size(), results.size());
     std::vector<std::string> removed_keys;
@@ -4526,6 +4543,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     if (hot_cache_ && !removed_keys.empty())
         hot_cache_->RemoveHotKeys(removed_keys);
 
+    CompleteExternalRemove(external, std::span(results));
     return results;
 }
 

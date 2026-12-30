@@ -138,6 +138,11 @@ static int32_t get_ranges(void* instance, const mc_store_object* objects,
 static int32_t put(void* instance, const mc_store_object* objects, size_t count,
                    void** task) {
     struct test_store* store = instance;
+    if (count == 2 && key_is(objects[1].key, "failed")) {
+        const mc_store_result results[] = {{MC_STORE_OK, 4},
+                                           {MC_STORE_IO_ERROR, 0}};
+        return accept_task(instance, task, count, MC_STORE_OK, results);
+    }
     if (count != 1 || objects->key.size > sizeof(store->key))
         return MC_STORE_INVALID;
     const mc_store_slice* slice = request_slice(objects, 0);
