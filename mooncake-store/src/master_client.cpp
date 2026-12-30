@@ -440,6 +440,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchRevokeSharedKv> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchFinishLocalDiskPut> {
+    static constexpr const char* value = "BatchFinishLocalDiskPut";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::InvalidateSharedKv> {
     static constexpr const char* value = "InvalidateSharedKv";
 };
@@ -481,6 +486,10 @@ DEFINE_WEIGHT_RPC_NAME(AbortWeightImport);
 DEFINE_WEIGHT_RPC_NAME(GetWeightRevision);
 DEFINE_WEIGHT_RPC_NAME(ListWeightRevisions);
 DEFINE_WEIGHT_RPC_NAME(UpdateWeightPolicy);
+DEFINE_WEIGHT_RPC_NAME(BeginWeightUpsert);
+DEFINE_WEIGHT_RPC_NAME(CommitWeightUpsert);
+DEFINE_WEIGHT_RPC_NAME(AbortWeightUpsert);
+DEFINE_WEIGHT_RPC_NAME(GetWeightLineage);
 DEFINE_WEIGHT_RPC_NAME(AcquireWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(RenewWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(ReleaseWeightRevisionLease);
@@ -650,6 +659,14 @@ DEFINE_WEIGHT_CLIENT_METHOD(ListWeightRevisions, ListWeightRevisionsRequest,
                             ListWeightRevisionsResponse)
 DEFINE_WEIGHT_CLIENT_METHOD(UpdateWeightPolicy, UpdateWeightPolicyRequest,
                             WeightRevisionMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(BeginWeightUpsert, BeginWeightUpsertRequest,
+                            WeightRevisionMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(CommitWeightUpsert, CommitWeightUpsertRequest,
+                            WeightLineageMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(AbortWeightUpsert, AbortWeightUpsertRequest,
+                            WeightLineageMetadata)
+DEFINE_WEIGHT_CLIENT_METHOD(GetWeightLineage, GetWeightLineageRequest,
+                            WeightLineageMetadata)
 DEFINE_WEIGHT_CLIENT_METHOD(AcquireWeightRevisionLease,
                             AcquireWeightRevisionLeaseRequest,
                             WeightRevisionLease)
@@ -1041,6 +1058,22 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
 
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchFinishLocalDiskPut(
+    const std::vector<LocalDiskObjectRef>& objects, bool commit) {
+    if (objects.empty()) {
+        return {};
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchFinishLocalDiskPut");
+    timer.LogRequest("keys_count=", objects.size(), ", commit=", commit);
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchFinishLocalDiskPut, void>(
+            objects.size(), client_id_, objects, commit, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

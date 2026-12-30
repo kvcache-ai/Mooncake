@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-*'
+      - 'v*-rc*'
+      - 'v*-alpha*'
+      - 'v*-beta*'
+      - 'v*-pre*'
   workflow_dispatch:
     inputs:
       tag:
@@ -11,7 +16,7 @@ on:
         # variant in scripts/build_wheel.sh) can be built.
         # Tags predating XPU support are rejected by the guard below, since
         # they would produce a mislabeled default-named wheel.
-        description: 'Stable release tag (vX.Y.Z or vX.Y.Z.postN) with XPU_BUILD support'
+        description: 'Stable (vX.Y.Z) or pre-release (vX.Y.Z-rcN) tag with XPU_BUILD support'
         required: true
         type: string
 
@@ -21,7 +26,6 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
     runs-on: ubuntu-24.04
     # Match the XPU development environment from ci_xpu.yml; no GPU is needed to compile.
     container: intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105@sha256:e1e946cf920cce9d85917e3bfce649558414cab4752b5831cdba84e092122108
@@ -30,6 +34,7 @@ jobs:
       contents: read
 
     strategy:
+      fail-fast: false
       max-parallel: 2
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
@@ -80,12 +85,8 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)$ ]]; then
-            echo "::error::Expected a stable release tag (vX.Y.Z or vX.Y.Z.postN), got '${RELEASE_TAG}'"
-            exit 1
-          fi
-          VERSION="${BASH_REMATCH[1]}"
           if [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
+            git check-ref-format "refs/tags/${RELEASE_TAG}"
             TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
             BUILD_SHA="$(git rev-parse HEAD)"
             if [[ "${BUILD_SHA}" != "${TAG_SHA}" ]]; then
@@ -93,6 +94,18 @@ jobs:
               exit 1
             fi
           fi
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            if [[ ! "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ]]; then
+              echo "::error::Expected a pre-release tag (vX.Y.Z-rcN/alphaN/betaN/preN), got '${RELEASE_TAG}'"
+              exit 1
+            fi
+            exit 0
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)$ ]]; then
+            echo "::error::Expected a stable release tag (vX.Y.Z or vX.Y.Z.postN), got '${RELEASE_TAG}'"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
           WHEEL_VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' mooncake-wheel/pyproject.toml)"
           if [[ "${WHEEL_VERSION}" != "${VERSION}" ]]; then
             echo "::error::Release tag ${RELEASE_TAG} does not match pyproject.toml version '${WHEEL_VERSION}'"
@@ -125,9 +138,17 @@ jobs:
             | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
             > /etc/apt/sources.list.d/oneAPI.list
-          apt-get update -y
+          # Intel's amd64 index contains repeated blank lines that APT
+          # parses as empty package records. Verify it before normalizing.
+          apt-get -o Acquire::GzipIndexes=false \
+            -o 'APT::Update::Post-Invoke::=set -e
+                for index in /var/lib/apt/lists/apt.repos.intel.com_oneapi_dists_all_main_binary-*_Packages; do
+                  cat -s "$index" > "$index.tmp"
+                  mv "$index.tmp" "$index"
+                done' update
           apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp-2026.1
+          rm /etc/apt/sources.list.d/oneAPI.list
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -142,6 +163,19 @@ jobs:
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Patch wheel version for pre-release
+        if: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          "${PYTHON_BIN}" -c "import packaging" 2>/dev/null || "${PYTHON_BIN}" -m pip install --quiet packaging
+          VERSION="$("${PYTHON_BIN}" scripts/ci/testpypi_wheel_gate.py normalize-version --tag "${RELEASE_TAG}")"
+          sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+          grep -Fxq "version = \"${VERSION}\"" mooncake-wheel/pyproject.toml
+          echo "Patched mooncake-wheel/pyproject.toml version to: ${VERSION}"
 
       - name: Install dependencies
         shell: bash
@@ -247,7 +281,7 @@ jobs:
   # can be added later once a Trusted Publisher is configured for
   # `mooncake-transfer-engine-xpu`).
   publish-github-release:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     needs: build
     runs-on: ubuntu-24.04
 
@@ -273,3 +307,25 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: mooncake-wheel/dist-release/*.whl
           fail_on_unmatched_files: true
+
+  publish-prerelease:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          needs.build.result != 'skipped' &&
+          startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'v') &&
+          (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-pre')) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-prerelease-hardware.yaml
+    with:
+      tag-name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      label: XPU
+      artifact-pattern: mooncake-wheel-xpu-*
+      expected-count: 5
+      build-result: ${{ needs.build.result }}
+      publish-testpypi: false
+    secrets: inherit

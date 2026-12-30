@@ -523,6 +523,57 @@ TEST(HashStrategyGolden, MatchesVllmPickleVectors) {
     }
 }
 
+// vLLM 0.33.0 and later can hash each block together with the tokens after it.
+TEST(HashStrategyGolden, MatchesVllmLookaheadVectors) {
+    for (const char* file :
+         {"hash_golden_vectors.json", "hash_golden_vectors_sha256.json"}) {
+        const Json::Value fixture = LoadJsonFixture(file);
+        const HashProfile profile = ProfileFrom(fixture["profile"]);
+        const Json::Value& cases = fixture["lookahead_cases"];
+        ASSERT_GT(cases.size(), 0u);
+        // Lookahead hashes always tag the salt, so the format has no effect.
+        for (const VllmExtraKeyFormat format : kExtraKeyFormats) {
+            for (const auto& test_case : cases) {
+                SCOPED_TRACE(profile.algorithm + " " +
+                             test_case["name"].asString());
+                std::string error;
+                auto strategy = CreateHashStrategy(
+                    profile, &error, HashDomain::kRaw, std::nullopt, format,
+                    test_case["lookahead_tokens"].asUInt64());
+                ASSERT_NE(strategy, nullptr) << error;
+                const ContextKey context{
+                    .tenant_id = "default",
+                    .model_name = "golden-model",
+                    .lora_name = "",
+                    .block_size = test_case["block_size"].asInt64(),
+                };
+                const std::vector<int32_t> tokens = CaseTokens(test_case);
+
+                std::vector<HashBlock> blocks;
+                error = strategy->Compute(context, tokens, CaseSalt(test_case),
+                                          &blocks);
+                ASSERT_TRUE(error.empty()) << error;
+                auto chain = strategy->CreateChain(context, tokens,
+                                                   CaseSalt(test_case), &error);
+                ASSERT_NE(chain, nullptr) << error;
+
+                const Json::Value& expected = test_case["expected"];
+                ASSERT_EQ(blocks.size(), expected.size());
+                ASSERT_EQ(chain->BlockCount(), expected.size());
+                for (Json::ArrayIndex index = 0; index < expected.size();
+                     ++index) {
+                    EXPECT_EQ(DigestToHex(blocks[index].digest),
+                              expected[index]["digest"].asString())
+                        << "block=" << index;
+                    EXPECT_EQ(blocks[index].projected.value,
+                              ParseU64(expected[index]["projected_decimal"]))
+                        << "block=" << index;
+                }
+            }
+        }
+    }
+}
+
 TEST(HashStrategyGolden, PickleMultiBlockChainDoesNotReuseLow64AsParent) {
     const Json::Value fixture =
         LoadJsonFixture("hash_golden_vectors_sha256.json");

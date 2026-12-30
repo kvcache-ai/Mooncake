@@ -124,6 +124,8 @@ struct MasterConfig {
     double eviction_high_watermark_ratio;
     double tenant_eviction_high_watermark_ratio;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
+    double eviction_age_ms_per_prefix_token =
+        DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN;
     double nof_eviction_ratio;
     double nof_eviction_high_watermark_ratio;
     int64_t client_active_ttl_sec;
@@ -147,6 +149,7 @@ struct MasterConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -224,6 +227,9 @@ struct MasterConfig {
     // queued together share a bucket. Only takes effect with enable_offload.
     bool offload_ordered_buckets = false;
 
+    // Route qualifying single-replica KV puts directly to writer local SSD.
+    bool direct_ssd_mode = false;
+
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY so the next Get is fast.
     bool promotion_on_hit = false;
@@ -288,6 +294,8 @@ class MasterServiceSupervisorConfig {
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
+    double eviction_age_ms_per_prefix_token =
+        DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
@@ -310,6 +318,7 @@ class MasterServiceSupervisorConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -355,6 +364,7 @@ class MasterServiceSupervisorConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -407,6 +417,8 @@ class MasterServiceSupervisorConfig {
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
         eviction_worker_threads = config.eviction_worker_threads;
+        eviction_age_ms_per_prefix_token =
+            config.eviction_age_ms_per_prefix_token;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -425,6 +437,7 @@ class MasterServiceSupervisorConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -470,6 +483,8 @@ class MasterServiceSupervisorConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -631,6 +646,8 @@ class WrappedMasterServiceConfig {
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
+    double eviction_age_ms_per_prefix_token =
+        DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN;
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -652,6 +669,7 @@ class WrappedMasterServiceConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -683,6 +701,7 @@ class WrappedMasterServiceConfig {
     uint64_t weight_reconciliation_interval_ms = 30000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -742,6 +761,8 @@ class WrappedMasterServiceConfig {
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
         eviction_worker_threads = config.eviction_worker_threads;
+        eviction_age_ms_per_prefix_token =
+            config.eviction_age_ms_per_prefix_token;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -762,6 +783,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -797,6 +819,8 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -884,6 +908,8 @@ class WrappedMasterServiceConfig {
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
         eviction_worker_threads = config.eviction_worker_threads;
+        eviction_age_ms_per_prefix_token =
+            config.eviction_age_ms_per_prefix_token;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -905,6 +931,7 @@ class WrappedMasterServiceConfig {
         offload_on_evict_stall_ms = config.offload_on_evict_stall_ms;
         offload_on_evict_backoff_ms = config.offload_on_evict_backoff_ms;
         offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -940,6 +967,8 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -997,6 +1026,8 @@ class MasterServiceConfigBuilder {
     double tenant_eviction_high_watermark_ratio_ =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads_ = DEFAULT_EVICTION_WORKER_THREADS;
+    double eviction_age_ms_per_prefix_token_ =
+        DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN;
     double nof_eviction_ratio_ = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio_ =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1011,6 +1042,7 @@ class MasterServiceConfigBuilder {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha_ = false;
     bool enable_offload_ = false;
+    bool direct_ssd_mode_ = false;
     std::string ha_backend_type_ = "etcd";
     std::string ha_backend_connstring_;
     uint32_t ha_redis_expected_replicas_per_shard_ = 0;
@@ -1021,6 +1053,7 @@ class MasterServiceConfigBuilder {
     uint64_t weight_reconciliation_interval_ms_ = 30000;
     bool enable_oplog_snapshot_ = false;
     uint64_t snapshot_chunk_object_count_ = 1000000;
+    bool weight_lineage_oplog_capability_confirmed_ = false;
     uint64_t oplog_prune_chunk_batch_count_ = 10;
     uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
@@ -1119,6 +1152,12 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_eviction_age_ms_per_prefix_token(
+        double ms) {
+        eviction_age_ms_per_prefix_token_ = ms;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_nof_eviction_ratio(double ratio) {
         nof_eviction_ratio_ = ratio;
         return *this;
@@ -1179,6 +1218,11 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_direct_ssd_mode(bool enable) {
+        direct_ssd_mode_ = enable;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_ha_backend_type(
         const std::string& backend_type) {
         ha_backend_type_ = backend_type;
@@ -1231,6 +1275,11 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_weight_lineage_oplog_capability_confirmed(
+        bool confirmed) {
+        weight_lineage_oplog_capability_confirmed_ = confirmed;
+        return *this;
+    }
     MasterServiceConfigBuilder& set_oplog_prune_chunk_batch_count(
         uint64_t count) {
         oplog_prune_chunk_batch_count_ = count;
@@ -1403,6 +1452,8 @@ class MasterServiceConfig {
     // to [1, 64] each round; explicit counts [1, 64] override automatic sizing.
     // Set from the master's -eviction_worker_threads flag or config key.
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
+    double eviction_age_ms_per_prefix_token =
+        DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN;
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
@@ -1432,6 +1483,7 @@ class MasterServiceConfig {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
     OffloadConfig offload_config;
+    bool direct_ssd_mode = false;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1463,6 +1515,7 @@ class MasterServiceConfig {
     uint64_t weight_reconciliation_interval_ms = 30000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -1520,6 +1573,8 @@ class MasterServiceConfig {
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
         eviction_worker_threads = config.eviction_worker_threads;
+        eviction_age_ms_per_prefix_token =
+            config.eviction_age_ms_per_prefix_token;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -1542,6 +1597,7 @@ class MasterServiceConfig {
         offload_config.offload_on_evict_backoff_ms =
             config.offload_on_evict_backoff_ms;
         offload_config.offload_ordered_buckets = config.offload_ordered_buckets;
+        direct_ssd_mode = config.direct_ssd_mode;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1577,6 +1633,8 @@ class MasterServiceConfig {
             config.weight_reconciliation_interval_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -1647,6 +1705,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.tenant_eviction_high_watermark_ratio =
         tenant_eviction_high_watermark_ratio_;
     config.eviction_worker_threads = eviction_worker_threads_;
+    config.eviction_age_ms_per_prefix_token = eviction_age_ms_per_prefix_token_;
     config.nof_eviction_ratio = nof_eviction_ratio_;
     config.nof_eviction_high_watermark_ratio =
         nof_eviction_high_watermark_ratio_;
@@ -1658,6 +1717,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
     config.offload_config.enable_offload = enable_offload_;
+    config.direct_ssd_mode = direct_ssd_mode_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
     config.ha_redis_expected_replicas_per_shard =
@@ -1670,6 +1730,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
         weight_reconciliation_interval_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
+    config.weight_lineage_oplog_capability_confirmed =
+        weight_lineage_oplog_capability_confirmed_;
     config.oplog_prune_chunk_batch_count = oplog_prune_chunk_batch_count_;
     config.oplog_prune_max_batches_per_second =
         oplog_prune_max_batches_per_second_;
@@ -1726,6 +1788,7 @@ struct InProcMasterConfig {
     std::optional<bool> offload_on_evict;
     std::optional<bool> offload_on_evict_async;
     std::optional<bool> offload_ordered_buckets;
+    std::optional<bool> direct_ssd_mode;
     std::optional<bool> enable_cxl;
     std::optional<std::string> cxl_path;
     std::optional<size_t> cxl_size;
@@ -1749,6 +1812,7 @@ class InProcMasterConfigBuilder {
     std::optional<bool> offload_on_evict_ = std::nullopt;
     std::optional<bool> offload_on_evict_async_ = std::nullopt;
     std::optional<bool> offload_ordered_buckets_ = std::nullopt;
+    std::optional<bool> direct_ssd_mode_ = std::nullopt;
     std::optional<bool> enable_cxl_ = std::nullopt;
     std::optional<std::string> cxl_path_ = std::nullopt;
     std::optional<size_t> cxl_size_ = std::nullopt;
@@ -1800,6 +1864,11 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_offload_ordered_buckets(bool enable) {
         offload_ordered_buckets_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_direct_ssd_mode(bool enable) {
+        direct_ssd_mode_ = enable;
         return *this;
     }
 
@@ -1873,6 +1942,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.offload_on_evict = offload_on_evict_;
     config.offload_on_evict_async = offload_on_evict_async_;
     config.offload_ordered_buckets = offload_ordered_buckets_;
+    config.direct_ssd_mode = direct_ssd_mode_;
     config.enable_cxl = enable_cxl_;
     config.cxl_path = cxl_path_;
     config.cxl_size = cxl_size_;

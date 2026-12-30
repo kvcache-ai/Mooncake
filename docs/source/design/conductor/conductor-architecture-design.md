@@ -109,6 +109,16 @@ older encoding in a new context. Services detected on both sides of 0.31.0rc3
 cannot share a context. LoRA contexts keep the older encoding, because vLLM
 0.31.0rc3 and later also hashes the adapter path.
 
+With an EAGLE, EAGLE-3 or MTP drafter, vLLM 0.33 and later hashes each block
+together with the tokens that follow it (one, or more with several MTP modules).
+Conductor learns that number for each instance from `lookahead_token_ids` in its
+`BlockStored` events and queries the instance with the same rule, so instances
+with and without such a drafter can share a context. A block matches only if the
+prompt also contains the tokens after it. Until an instance's first such event,
+Conductor queries it without lookahead, so it misses blocks that are already in
+the Mooncake Store. Contexts with a cache layout do not support these hashes and
+ignore the events.
+
 Engine block hashes are projected to the 64-bit index key with the profile's
 projection. For Mooncake Store events, the key is derived from the object key or
 `connector_block_hash`, not from `seq_hashes`, which the master always leaves

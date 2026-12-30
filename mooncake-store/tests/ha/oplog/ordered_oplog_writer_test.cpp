@@ -352,6 +352,26 @@ class OrderedOpLogWriterAwaitTest : public ::testing::Test {
         callback_cv_.notify_all();
     }
 
+    void BlockCallbackAndNextWrite(uint64_t& sequence) {
+        CreateWriter();
+        auto first = writer_->Reserve();
+        ASSERT_TRUE(first);
+        ASSERT_TRUE(
+            writer_->Commit(std::move(*first), MakeEntry("first"),
+                            [this](const OpLogEntry&) { BlockCallback(); }));
+        writer_->Start();
+        ASSERT_TRUE(WaitForCallback());
+
+        storage_.BlockWrites();
+        auto second = writer_->Reserve();
+        ASSERT_TRUE(second);
+        auto pending =
+            writer_->Commit(std::move(*second), MakeEntry("second"), {});
+        ASSERT_TRUE(pending);
+        ASSERT_TRUE(storage_.WaitForBlockedWrite());
+        sequence = pending->sequence_id();
+    }
+
     void CheckTerminal(ErrorCode error, OrderedOpLogWriterTerminalReason reason,
                        std::chrono::milliseconds retry_timeout = {}) {
         storage_.BlockWrites();
@@ -542,6 +562,66 @@ TEST_F(OrderedOpLogWriterAwaitTest, StopWakesUncoveredWaitersAfterStart) {
     ExpectPending(waiter);
     writer_->Stop();
     ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest, RequestStopDoesNotRunWaitersInline) {
+    using namespace std::chrono_literals;
+    CreateWriter();
+    writer_->Start();
+    auto waiter = writer_->AwaitDurable(1).thenValue([this](ErrorCode error) {
+        BlockCallback();
+        return error;
+    });
+    auto signal =
+        std::async(std::launch::async, [this] { writer_->RequestStop(); });
+    // The leadership thread must be free to close ingress even when a
+    // continuation cannot finish until that thread has made progress.
+    EXPECT_TRUE(WaitForCallback());
+    EXPECT_EQ(std::future_status::ready, signal.wait_for(1s));
+    ReleaseCallback();
+    signal.get();
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest,
+       RequestStopCancelsWaitsWhileCallbackAndWriteAreBlocked) {
+    using namespace std::chrono_literals;
+    uint64_t sequence = 0;
+    ASSERT_NO_FATAL_FAILURE(BlockCallbackAndNextWrite(sequence));
+    auto timed = writer_->AwaitDurable(sequence, 1s);
+    auto untimed =
+        writer_->AwaitDurable(sequence).thenValue([this](ErrorCode error) {
+            // Cancellation runs on a writer-owned thread. Re-entering Stop must
+            // leave joins to the owner, even when a callback is still running.
+            writer_->Stop();
+            return error;
+        });
+
+    // Neither the backend nor the earlier callback can make progress until
+    // the pending requests drain. TearDown releases both gates on failure.
+    writer_->RequestStop();
+    ExpectResult(timed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ExpectResult(untimed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest, RequestStopFencesWaiterAgainstLateWrite) {
+    using namespace std::chrono_literals;
+    uint64_t sequence = 0;
+    ASSERT_NO_FATAL_FAILURE(BlockCallbackAndNextWrite(sequence));
+    auto& waiter = Await(sequence);
+
+    // Keep the first callback busy until the in-flight write succeeds.
+    // Only a new wait may observe that success after the stop signal.
+    writer_->RequestStop();
+    storage_.UnblockWrites();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (writer_->AwaitDurable(sequence, 0ms).get() != ErrorCode::OK &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(ErrorCode::OK, writer_->AwaitDurable(sequence, 0ms).get());
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ReleaseCallback();
 }
 
 TEST_F(OrderedOpLogWriterAwaitTest, DurableCallbackCompletionIsNotRequired) {
@@ -1666,6 +1746,39 @@ TEST(OrderedOpLogWriterFailureTest, StopInterruptsRetryBackoff) {
               HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
 }
 
+TEST_F(OrderedOpLogWriterAwaitTest,
+       RequestStopInterruptsRetryBackoffAndWakesWaitersBeforeStop) {
+    using namespace std::chrono_literals;
+
+    CreateWriter(OrderedOpLogWriterConfig{.max_entries_per_batch = 1});
+    writer_->Start();
+    storage_.FailNextWrites(100000, ErrorCode::ETCD_OPERATION_ERROR);
+    auto reservation = writer_->Reserve();
+    ASSERT_TRUE(reservation.has_value());
+    auto pending = writer_->Commit(std::move(*reservation), MakeEntry("k1"),
+                                   [](const auto&) {});
+    ASSERT_TRUE(pending.has_value());
+    auto& waiter = Await(pending->sequence_id());
+    auto timed = writer_->AwaitDurable(pending->sequence_id(), 1min);
+    ASSERT_TRUE(storage_.WaitForAttempts(2));
+    ExpectPending(waiter);
+    ExpectPending(timed);
+
+    writer_->RequestStop();
+    EXPECT_FALSE(writer_->IsAccepting());
+    auto rejected = writer_->Reserve();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, rejected.error());
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ExpectResult(timed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_FALSE(writer_->GetTerminalState().has_value());
+    EXPECT_EQ(0u,
+              HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+
+    writer_->RequestStop();
+    writer_->Stop();
+}
+
 TEST(OrderedOpLogWriterFailureTest, SuccessAfterRetryRestoresAccepting) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
@@ -2516,6 +2629,103 @@ TEST_F(OrderedOpLogWriterAwaitTest, StopDrainsMixedTimedAndUntimedWaiters) {
         ExpectResult(untimed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         EXPECT_EQ(first_count.load(), 1);
         EXPECT_EQ(second_count.load(), 1);
+    }
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest,
+       RequestGracefulDrainKeepsHealthyCommitsAndAbortsRetry) {
+    // 1. Healthy backend: admitted commits keep succeeding after graceful
+    // drain until Stop() closes the writer.
+    CreateWriter();
+    writer_->Start();
+    writer_->RequestGracefulDrain();
+    EXPECT_TRUE(writer_->IsAccepting());
+    std::promise<uint64_t> durable_cb;
+    auto durable_cb_future = durable_cb.get_future();
+    auto reservation = writer_->Reserve();
+    ASSERT_TRUE(reservation.has_value());
+    auto pending = writer_->Commit(std::move(*reservation),
+                                   MakeEntry("healthy_after_drain"),
+                                   [&](const OpLogEntry& entry) {
+                                       durable_cb.set_value(entry.sequence_id);
+                                   });
+    ASSERT_TRUE(pending.has_value());
+    auto waiter = writer_->AwaitDurable(pending->sequence_id());
+    ExpectResult(waiter, ErrorCode::OK);
+    ASSERT_EQ(std::future_status::ready,
+              durable_cb_future.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(pending->sequence_id(), durable_cb_future.get());
+    writer_->Stop();
+
+    // 2. Retryable backend error already in backoff: graceful drain escalates
+    // immediately and wakes durability waiters.
+    {
+        std::promise<void> first_write_seen;
+        std::atomic<int> write_calls{0};
+        OrderedOpLogWriter retrying_writer(
+            {}, [&](const OpLogBatchRecord&, const DurablePrefix&) {
+                if (write_calls.fetch_add(1) == 0) {
+                    first_write_seen.set_value();
+                }
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            });
+        retrying_writer.Start();
+        auto res = retrying_writer.Reserve();
+        ASSERT_TRUE(res.has_value());
+        auto committed =
+            retrying_writer.Commit(std::move(*res), MakeEntry("retry_k"), {});
+        ASSERT_TRUE(committed.has_value());
+        auto retry_waiter =
+            retrying_writer.AwaitDurable(committed->sequence_id());
+        ASSERT_EQ(
+            std::future_status::ready,
+            first_write_seen.get_future().wait_for(std::chrono::seconds(5)));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (retrying_writer.IsAccepting() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_FALSE(retrying_writer.IsAccepting());
+
+        retrying_writer.RequestGracefulDrain();
+        ExpectResult(retry_waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        retrying_writer.Stop();
+    }
+
+    // 3. In-flight write fails with a retryable error after graceful drain is
+    // requested: escalates immediately without entering retry backoff.
+    {
+        std::promise<void> entered_write;
+        std::promise<void> release_write;
+        auto release_future = release_write.get_future();
+        std::atomic<int> write_calls{0};
+        OrderedOpLogWriter failing_writer(
+            {}, [&](const OpLogBatchRecord&, const DurablePrefix&) {
+                if (write_calls.fetch_add(1) == 0) {
+                    entered_write.set_value();
+                    release_future.wait();
+                }
+                return ErrorCode::ETCD_OPERATION_ERROR;
+            });
+        failing_writer.Start();
+        auto res = failing_writer.Reserve();
+        ASSERT_TRUE(res.has_value());
+        auto committed =
+            failing_writer.Commit(std::move(*res), MakeEntry("inflight_k"), {});
+        ASSERT_TRUE(committed.has_value());
+        auto inflight_waiter =
+            failing_writer.AwaitDurable(committed->sequence_id());
+        ASSERT_EQ(std::future_status::ready,
+                  entered_write.get_future().wait_for(std::chrono::seconds(5)));
+
+        failing_writer.RequestGracefulDrain();
+        EXPECT_TRUE(failing_writer.IsAccepting());
+        release_write.set_value();
+        ExpectResult(inflight_waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_FALSE(failing_writer.IsAccepting());
+        failing_writer.Stop();
+        EXPECT_EQ(1, write_calls.load());
     }
 }
 

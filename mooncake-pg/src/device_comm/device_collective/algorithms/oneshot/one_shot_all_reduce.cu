@@ -108,6 +108,69 @@ class OneShotExchange {
 };
 
 template <typename T, ReduceOp Op>
+inline constexpr bool kUseFloat32Accum =
+    (std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>) &&
+    (Op == ReduceOp::Sum || Op == ReduceOp::Product);
+
+// Accumulate 16-bit Sum/Product reductions in FP32 across peers without
+// changing the LL packet wire format.
+template <typename T, ReduceOp Op, bool UseFloat32 = kUseFloat32Accum<T, Op>>
+struct OneShotAccumulator {
+    using Pack = LLValuePack<T>;
+    using Value = typename Pack::Value;
+
+    Value state = 0;
+
+    __device__ __forceinline__ void init(Value value) { state = value; }
+
+    __device__ __forceinline__ void accumulate(Value value) {
+        state = Pack::template reduce<Op>(state, value);
+    }
+
+    [[nodiscard]] __device__ __forceinline__ Value finish() const {
+        return state;
+    }
+};
+
+template <typename T, ReduceOp Op>
+struct OneShotAccumulator<T, Op, true> {
+    using Pack = LLValuePack<T>;
+    using Value = typename Pack::Value;
+
+    float2 state{0.0f, 0.0f};
+
+    [[nodiscard]] __device__ __forceinline__ static float2 unpack(Value bits) {
+        if constexpr (std::is_same_v<T, __half>) {
+            return make_float2(__half2float(__ushort_as_half(bits)),
+                               __half2float(__ushort_as_half(bits >> 16)));
+        } else {
+            return make_float2(
+                __bfloat162float(__ushort_as_bfloat16(bits)),
+                __bfloat162float(__ushort_as_bfloat16(bits >> 16)));
+        }
+    }
+
+    __device__ __forceinline__ void init(Value value) { state = unpack(value); }
+
+    __device__ __forceinline__ void accumulate(Value value) {
+        const float2 v = unpack(value);
+        state.x = DeviceReductionTraits<float, Op>::apply(state.x, v.x);
+        state.y = DeviceReductionTraits<float, Op>::apply(state.y, v.y);
+    }
+
+    [[nodiscard]] __device__ __forceinline__ Value finish() const {
+        if constexpr (std::is_same_v<T, __half>) {
+            return uint32_t{__half_as_ushort(__float2half_rn(state.x))} |
+                   (uint32_t{__half_as_ushort(__float2half_rn(state.y))} << 16);
+        } else {
+            return uint32_t{__bfloat16_as_ushort(__float2bfloat16(state.x))} |
+                   (uint32_t{__bfloat16_as_ushort(__float2bfloat16(state.y))}
+                    << 16);
+        }
+    }
+};
+
+template <typename T, ReduceOp Op>
 [[nodiscard]] __device__ __forceinline__ InGroupRank
 reducePeersScalar(CollectiveChunk<T> chunk, const OneShotAllReducePlan& plan,
                   const OneShotExchange<T>& exchange, uint64_t pack_count,
@@ -115,7 +178,7 @@ reducePeersScalar(CollectiveChunk<T> chunk, const OneShotAllReducePlan& plan,
     using Pack = LLValuePack<T>;
     for (uint64_t pack_index = block.thread_rank(); pack_index < pack_count;
          pack_index += block.size()) {
-        typename Pack::Value reduced = 0;
+        OneShotAccumulator<T, Op> acc;
         for (uint32_t peer = 0; peer < plan.participant_count; ++peer) {
             typename Pack::Value value;
             if (peer == plan.self_active_index) {
@@ -124,10 +187,13 @@ reducePeersScalar(CollectiveChunk<T> chunk, const OneShotAllReducePlan& plan,
                 return plan.remoteParticipant(peer).in_group_rank;
             }
             // Start with the first participant; no identity value is needed.
-            reduced =
-                peer == 0 ? value : Pack::template reduce<Op>(reduced, value);
+            if (peer == 0) {
+                acc.init(value);
+            } else {
+                acc.accumulate(value);
+            }
         }
-        Pack::store(chunk.destination, chunk.count, pack_index, reduced);
+        Pack::store(chunk.destination, chunk.count, pack_index, acc.finish());
     }
     return kInvalidInGroupRank;
 }
@@ -142,7 +208,7 @@ reducePeersTiled(CollectiveChunk<T> chunk, const OneShotAllReducePlan& plan,
         cooperative_groups::tiled_partition<kOneShotTileSize>(block);
     for (uint64_t pack_index = tile.meta_group_rank(); pack_index < pack_count;
          pack_index += tile.meta_group_size()) {
-        typename Pack::Value reduced = 0;
+        OneShotAccumulator<T, Op> acc;
         for (uint32_t base = 0; base < plan.participant_count;
              base += kOneShotTileSize) {
             const uint32_t peer = base + tile.thread_rank();
@@ -168,14 +234,18 @@ reducePeersTiled(CollectiveChunk<T> chunk, const OneShotAllReducePlan& plan,
                     received |= static_cast<typename Pack::Value>(high) << 32;
                 }
                 if (tile.thread_rank() == 0 &&
-                    base + lane < plan.participant_count)
-                    reduced = base + lane == 0 ? received
-                                               : Pack::template reduce<Op>(
-                                                     reduced, received);
+                    base + lane < plan.participant_count) {
+                    if (base + lane == 0) {
+                        acc.init(received);
+                    } else {
+                        acc.accumulate(received);
+                    }
+                }
             }
         }
         if (tile.thread_rank() == 0) {
-            Pack::store(chunk.destination, chunk.count, pack_index, reduced);
+            Pack::store(chunk.destination, chunk.count, pack_index,
+                        acc.finish());
         }
     }
     return kInvalidInGroupRank;

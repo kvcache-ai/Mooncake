@@ -2,15 +2,15 @@
 
 use std::time::Instant;
 
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteCasRequest,
-    RouteVersion, StoreError,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ClientStableId, ObjectKey, ObjectRoute, Result, RouteVersion, StoreError,
 };
 
-pub use mooncake_store_authority::{
-    RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
-};
+pub use mooncake_store_authority::{RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage};
+
+pub const DEFAULT_ROUTE_OWNER_PAGE_SIZE: usize = RouteOwnerPage::DEFAULT_PAGE_SIZE;
 
 /// Parameters for one bounded owner-route page request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,6 +18,13 @@ pub struct RouteOwnerPageQuery {
     pub owner: ClientRuntimeId,
     pub cursor: Option<String>,
     pub snapshot_epoch: Option<u64>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteColdBackingPageQuery {
+    pub cold_tier_id: String,
+    pub cursor: Option<String>,
     pub limit: usize,
 }
 
@@ -113,6 +120,18 @@ pub(crate) trait RouteAuthorityClient: Send + Sync {
         query: &RouteOwnerPageQuery,
     ) -> Result<RouteOwnerPage>;
 
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _lease: &ClientLease,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _query: &RouteColdBackingPageQuery,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "cold device index pagination is unavailable".into(),
+        ))
+    }
+
     fn get_allocation_route_references(
         &self,
         _lease: &ClientLease,
@@ -193,6 +212,19 @@ pub trait RouteAuthorityService: Send + Sync {
         let _ = (namespace, authority, owner, cursor, snapshot_epoch, limit);
         Err(StoreError::Unsupported(
             "route authority does not implement bounded owner-route pagination".to_string(),
+        ))
+    }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _cold_tier_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "route authority does not implement cold-backing pagination".into(),
         ))
     }
 
@@ -312,7 +344,7 @@ pub trait RouteAuthorityService: Send + Sync {
         requests
             .iter()
             .map(|request| {
-                if request.next.is_none() && request.expected.is_some() {
+                if <dyn mooncake_store_authority::RouteCas>::is_versioned_delete(request) {
                     return Err(StoreError::Unsupported(
                         "route authority must implement versioned delete marker replacement"
                             .to_string(),

@@ -42,6 +42,10 @@ class AscendPlatform : public Platform {
     virtual const std::vector<RangeLocation> getLocation(
         void *start, size_t len, bool skip_prefault = false);
 
+    std::vector<RangeLocation> getLocation(void *start, size_t len,
+                                           bool skip_prefault,
+                                           const std::string &location);
+
     virtual const std::string type() const { return "ascend"; }
 };
 
