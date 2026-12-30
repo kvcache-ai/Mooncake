@@ -94,7 +94,8 @@ struct HixlSubBatch : public Transport::SubBatch {
     // Each ACL submission owns one event per participating stream. Keep
     // them until freeSubBatch even after polling releases the copy request.
     struct CompletionGroup {
-        size_t engine_idx;
+        // A batch can outlive uninstall and still needs the original context.
+        std::shared_ptr<LocalCopyEngine> owner;
         std::vector<aclrtEvent> events;
     };
     std::vector<CompletionGroup> completion_groups;
@@ -309,7 +310,7 @@ class AscendDirectTransport : public Transport {
 
     std::vector<std::unique_ptr<HixlEngine>> engines_;
     std::vector<int32_t> engine_physical_ids_;
-    std::vector<std::unique_ptr<LocalCopyEngine>> local_copies_;
+    std::vector<std::shared_ptr<LocalCopyEngine>> local_copies_;
     // Serialize publication, recovery and wait enqueue per device. Acquire
     // before either the engine lock or req_mutex_.
     std::deque<std::mutex> local_copy_mutexes_;

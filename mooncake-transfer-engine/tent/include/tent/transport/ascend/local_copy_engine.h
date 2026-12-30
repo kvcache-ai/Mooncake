@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -61,7 +62,7 @@ class LocalCopyEngine {
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
     // Pass an empty vector. ACL copies record one event per participating
-    // stream. The caller owns all non-null events, even on submit failure.
+    // stream. Ownership passes to the caller only on successful submission.
     // A partial copy that could not be stopped returns a tracked request.
     // Poll it to a terminal status before reusing either buffer.
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
@@ -73,7 +74,9 @@ class LocalCopyEngine {
     bool release(void* req);
     void destroyEvents(std::vector<aclrtEvent>& events);
     bool aclWaitAllowed() const { return !acl_disabled_.load(); }
-    std::vector<void*> failAndRecreate(void* failed_req);
+    std::vector<void*> failAndRecreate(
+        void* failed_req,
+        TransferStatusEnum reason = TransferStatusEnum::FAILED);
 
    private:
     struct Group {
@@ -83,7 +86,8 @@ class LocalCopyEngine {
         size_t stream_count = 0;
         bool use_ubdma = false;
         std::vector<UbDmaSlotTarget> ubdma_targets;
-        bool failed = false;
+        // A sibling can poll before the transport publishes the failure.
+        std::optional<TransferStatusEnum> failure;
     };
 
     class ContextGuard {
@@ -112,7 +116,9 @@ class LocalCopyEngine {
     // outstanding records disables further ACL submissions.
     bool drainStreamsLocked();
     bool recoveryPendingLocked();
-    std::vector<void*> failAndRecreateLocked(void* failed_req, bool use_ubdma);
+    std::vector<void*> failAndRecreateLocked(
+        void* failed_req, bool use_ubdma,
+        TransferStatusEnum reason = TransferStatusEnum::FAILED);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;

@@ -178,7 +178,7 @@ size_t LoadTaskBytes(HixlTask& task) {
     return __atomic_load_n(&task.transferred_bytes, __ATOMIC_ACQUIRE);
 }
 
-void* LoadTaskHandle(HixlTask& task) {
+void* LoadTaskHandle(const HixlTask& task) {
     return __atomic_load_n(&task.req_handle, __ATOMIC_ACQUIRE);
 }
 
@@ -477,7 +477,7 @@ Status AscendDirectTransport::initEngines() {
             LOG(WARNING) << "HIXL initialization failed for " << name
                          << "; retrying with a different listen port";
         }
-        auto local_copy = std::make_unique<LocalCopyEngine>();
+        auto local_copy = std::make_shared<LocalCopyEngine>();
         auto copy_status = local_copy->initialize(engine->context(), device_id,
                                                   local_engine_count,
                                                   options_.transfer_timeout_ms);
@@ -801,8 +801,8 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
         }
     }
     // Sub-batches are pooled, so their destructor need not run on free.
-    for (auto& [idx, events] : hixl_batch->completion_groups) {
-        local_copies_[idx]->destroyEvents(events);
+    for (auto& [owner, events] : hixl_batch->completion_groups) {
+        owner->destroyEvents(events);
     }
     hixl_batch->completion_groups.clear();
     hixl_batch->task_list.clear();
@@ -1204,7 +1204,7 @@ namespace {
 Status collectAscendWaitEvents(
     Transport::SubBatchRef batch,
     const std::vector<std::unique_ptr<HixlEngine>>& engines,
-    const std::vector<std::unique_ptr<LocalCopyEngine>>& copies,
+    const std::vector<std::shared_ptr<LocalCopyEngine>>& copies,
     std::vector<aclrtEvent>* out_events) {
     const auto* sub = dynamic_cast<const HixlSubBatch*>(batch);
     if (!sub || sub->task_list.empty()) {
@@ -1216,29 +1216,33 @@ Status collectAscendWaitEvents(
         return Status::InvalidArgument(
             "Cannot query current Ascend device" LOC_MARK);
     }
+    std::vector<bool> seen(sub->completion_groups.size());
     for (const auto& task : sub->task_list) {
         const auto status = LoadTaskStatus(task);
-        if (status != TransferStatusEnum::PENDING &&
-            status != TransferStatusEnum::COMPLETED) {
+        if (status == TransferStatusEnum::COMPLETED) continue;
+        if (status != TransferStatusEnum::PENDING) {
             return Status::InternalError(
                 "Ascend task is not waitable" LOC_MARK);
         }
         if (task.completion_group == HixlTask::kNoCompletionGroup) {
-            if (status == TransferStatusEnum::COMPLETED) continue;
+            if (LoadTaskHandle(task) && task.local_copy && task.batch_size == 0)
+                return Status::InternalError(
+                    "Local copy publication failed" LOC_MARK);
             return Status::NotImplemented(
                 "Pending transfer has no native ACL completion event" LOC_MARK);
         }
-        if (task.completion_group >= sub->completion_groups.size() ||
-            sub->completion_groups[task.completion_group].engine_idx !=
-                task.local_engine_idx) {
+        const auto idx = task.local_engine_idx;
+        const auto group = task.completion_group;
+        if (group >= seen.size() || idx >= copies.size() ||
+            idx >= engines.size() ||
+            sub->completion_groups[group].events.empty() ||
+            sub->completion_groups[group].owner != copies[idx]) {
             return Status::InternalError(
                 "Invalid ACL completion group" LOC_MARK);
         }
-    }
-    for (const auto& [idx, events] : sub->completion_groups) {
-        if (events.empty() || idx >= copies.size() || idx >= engines.size())
-            return Status::InternalError(
-                "Invalid ACL completion group" LOC_MARK);
+        if (seen[group]) continue;
+        seen[group] = true;
+        const auto& events = sub->completion_groups[group].events;
         if (!copies[idx]->aclWaitAllowed())
             return Status::InternalError("ACL copy recovery failed" LOC_MARK);
         if (engines[idx]->deviceId() != device)
@@ -1267,7 +1271,14 @@ Status AscendDirectTransport::waitSubBatchOnStream(SubBatchRef batch,
     const auto* sub = dynamic_cast<const HixlSubBatch*>(batch);
     if (!sub || sub->completion_groups.empty())
         return validateSubBatchStreamWait(batch, stream);
-    const auto idx = sub->completion_groups.front().engine_idx;
+    const auto pending = std::find_if(
+        sub->task_list.begin(), sub->task_list.end(), [](const auto& task) {
+            return task.completion_group != HixlTask::kNoCompletionGroup &&
+                   LoadTaskStatus(task) == TransferStatusEnum::PENDING;
+        });
+    if (pending == sub->task_list.end())
+        return validateSubBatchStreamWait(batch, stream);
+    const auto idx = pending->local_engine_idx;
     if (idx >= local_copy_mutexes_.size())
         return Status::InvalidArgument("Invalid Ascend device" LOC_MARK);
     std::lock_guard<std::mutex> wait(local_copy_mutexes_[idx]);
@@ -1613,7 +1624,8 @@ void AscendDirectTransport::failLocalCopyStream(size_t engine_idx,
         return;
     }
     std::lock_guard<std::mutex> recovery(local_copy_mutexes_[engine_idx]);
-    auto handles = local_copies_[engine_idx]->failAndRecreate(handle);
+    auto handles = local_copies_[engine_idx]->failAndRecreate(
+        handle, TransferStatusEnum::TIMEOUT);
     markGroupHandles(engine_idx, handles, TransferStatusEnum::TIMEOUT);
 }
 
@@ -1797,7 +1809,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     void* req = nullptr;
     std::vector<void*> failed_handles;
     size_t completion_group = batch->completion_groups.size();
-    batch->completion_groups.push_back({local_engine_idx, {}});
+    batch->completion_groups.push_back({local_copies_[local_engine_idx], {}});
     auto& events = batch->completion_groups.back().events;
     // Publish the handle before another batch can retire it.
     std::lock_guard<std::mutex> publish(local_copy_mutexes_[local_engine_idx]);
@@ -1890,6 +1902,8 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             for (auto* task : tasks) {
                 task->local_copy = true;
                 task->batch_size = 0;
+                task->start_time_ns =
+                    task->accepted_time_ns > 0 ? task->accepted_time_ns : now;
                 __atomic_store_n(&task->req_handle, req, __ATOMIC_RELEASE);
             }
             return;
@@ -2138,8 +2152,12 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
                 }
             }
         }
-        status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
-        return Status::OK();
+        // An unpublished copy has no transport group to retire its handle.
+        // Fall through to the local poll/release path after retrying recovery.
+        if (!task.local_copy || task.batch_size != 0) {
+            status = TransferStatus{LoadTaskStatus(task), LoadTaskBytes(task)};
+            return Status::OK();
+        }
     }
 
     if (task.local_copy) {
@@ -2168,8 +2186,7 @@ Status AscendDirectTransport::getTransferStatus(SubBatchRef batch, int task_id,
         } else {
             const auto mapped =
                 local_copies_[task.local_engine_idx]->poll(handle);
-            if (mapped == TransferStatusEnum::COMPLETED ||
-                mapped == TransferStatusEnum::FAILED) {
+            if (mapped != TransferStatusEnum::PENDING) {
                 t_poll_cache.invalidate(transport_id_, task.local_engine_idx,
                                         handle, /*local_copy=*/true);
                 bool release = false;

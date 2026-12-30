@@ -161,7 +161,7 @@ aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
 aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     if (!event) return 1;
     const auto& [producer, sequence] = *static_cast<MockEvent*>(event);
-    RunCopies(producer, sequence);
+    if (!g_stuck_streams) RunCopies(producer, sequence);
     ++g_event_waits;
     return ACL_ERROR_NONE;
 }
@@ -297,6 +297,7 @@ aclError aclrtCreateStreamWithConfig(aclrtStream* stream, uint32_t priority,
 
 aclError aclrtDestroyStream(aclrtStream stream) {
     (void)stream;
+    EXPECT_FALSE(g_stuck_streams);
     if (g_stuck_streams) return 1;
     g_stream_destroys++;
     return ACL_ERROR_NONE;
@@ -316,6 +317,7 @@ aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream,
 }
 
 aclError aclrtStreamAbort(aclrtStream stream) {
+    if (g_stuck_streams) EXPECT_EQ(g_event_waits.load(), 0);
     if (g_stuck_streams) return 1;
     if (g_defer_copies) g_copies[stream].clear();
     g_last_stream_abort_seq = ++g_acl_event_seq;
@@ -1026,13 +1028,15 @@ TEST_F(AscendDirectTransportTest, EventAllocationFailureLeavesPriorCopyQueued) {
     ASSERT_TRUE(transport_->submitTransferTasks(batch_, {write(0)}).ok());
     const int calls = g_memcpy_async_calls;
     g_fail_create_at = 2;
+    g_fail_next_destroy = true;
     ASSERT_TRUE(
         transport_->submitTransferTasks(batch_, {write(1), write(2)}).ok());
     TransferStatus status{};
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
     EXPECT_EQ(g_memcpy_async_calls, calls);
-    EXPECT_EQ(g_live_events.load(), 1);
+    EXPECT_EQ(static_cast<HixlSubBatch*>(batch_)->completion_groups.size(), 1u);
+    EXPECT_EQ(g_live_events.load(), 2);  // Prior copy and one deferred event.
     EXPECT_EQ(dst[0], 0);
     CompleteDeferredCopies();
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
@@ -1065,6 +1069,54 @@ TEST_F(AscendDirectTransportTest, FailedCopyBlocksReuseUntilDmaStops) {
     ASSERT_TRUE(transport_->getTransferStatus(batch_, 0, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::TIMEOUT);
     EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+}
+
+TEST_F(AscendDirectTransportTest, PreserveWaitAcrossPublicationFailure) {
+    ASSERT_TRUE(Install().ok());
+    ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+    uint8_t src = 42, dst[2]{};
+    g_defer_copies = g_stuck_streams = true;
+    auto submit = [&](int i) {
+        auto op = MakeWrite(&src, reinterpret_cast<uintptr_t>(&dst[i]), 1);
+        return transport_->submitTransferTasks(batch_, {op});
+    };
+    ASSERT_TRUE(submit(0).ok());
+    ASSERT_TRUE(WaitOnConsumer().ok());
+    AscendDirectTransportTestPeer::failNextLocalCopyPublish(*transport_);
+    ASSERT_TRUE(submit(1).ok());
+    auto& task = static_cast<HixlSubBatch*>(batch_)->task_list[1];
+    EXPECT_GT(task.start_time_ns, 0);
+    EXPECT_TRUE(WaitOnConsumer().IsInternalError());
+    task.start_time_ns = 1;
+    TransferStatus status{};
+    ASSERT_TRUE(transport_->getTransferStatus(batch_, 1, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::PENDING);
+    CompleteDeferredCopies();
+    EXPECT_EQ(dst[0], src);
+    EXPECT_EQ(dst[1], src);
+    WaitUntilTerminal(*transport_, batch_, 1);
+    WaitUntilTerminal(*transport_, batch_, 0);
+    EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+}
+
+TEST_F(AscendDirectTransportTest,
+       SiblingPollPreservesTimeoutBeforePublication) {
+    LocalCopyEngine engine;
+    ASSERT_TRUE(engine.initialize(ContextForDevice(0), 0, 1).ok());
+    g_skip_memcpy_copy = true;
+    void* requests[2]{};
+    std::vector<aclrtEvent> events[2];
+    std::vector<void*> failed;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(
+            engine.submit(true, {}, requests[i], failed, events[i]).ok());
+    }
+    engine.failAndRecreate(requests[0], TransferStatusEnum::TIMEOUT);
+    EXPECT_EQ(engine.poll(requests[1]), TransferStatusEnum::TIMEOUT);
+    for (int i = 0; i < 2; ++i) {
+        engine.release(requests[i]);
+        engine.destroyEvents(events[i]);
+    }
 }
 
 TEST_F(AscendDirectTransportTest, LocalCopyTimeoutRecreatesStream) {
@@ -1179,6 +1231,16 @@ TEST_F(AscendDirectTransportTest, MultiStreamLocalCopyCompletes) {
     }
     EXPECT_EQ(g_stream_creates % 6, 0);
     EXPECT_EQ(AscendDirectTransportTestPeer::inflight(*transport_), 0);
+    // Appending a new group must not replay waits for the completed one.
+    ASSERT_TRUE(
+        transport_->submitTransferTasks(batch_, {requests.front()}).ok());
+    ASSERT_TRUE(WaitOnConsumer().ok());
+    EXPECT_EQ(g_event_waits.load(), 7);
+    CompleteDeferredCopies();
+    WaitUntilTerminal(*transport_, batch_, 8);
+    ASSERT_TRUE(transport_->uninstall().ok());
+    ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+    EXPECT_EQ(g_live_events.load(), 0);
 }
 
 // A task that waits for a transfer worker past the transfer timeout reports
@@ -1248,6 +1310,7 @@ TEST_F(AscendDirectTransportTest,
     // proves that the polls below see a claimed task.
     ASSERT_TRUE(
         WaitUntil([&] { return state_->transfer_async_calls >= 1; }, 2000));
+    EXPECT_TRUE(WaitOnConsumer().IsNotImplemented());
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
     while (std::chrono::steady_clock::now() < deadline) {
