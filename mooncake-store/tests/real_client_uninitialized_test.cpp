@@ -10,6 +10,7 @@
 // dereferenced the null client_ and crashed the host process. Each call below
 // must instead return per-key errors without crashing.
 
+#include "client_service.h"
 #include "dummy_client.h"
 #include "real_client.h"
 

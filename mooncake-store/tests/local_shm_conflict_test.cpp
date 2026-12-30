@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "client_service.h"
 #include "common/network.h"
 #include "real_client.h"
 #include "test_server_helpers.h"

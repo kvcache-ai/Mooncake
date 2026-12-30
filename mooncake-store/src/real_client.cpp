@@ -1,5 +1,7 @@
 #include <unistd.h>
 #include <fcntl.h>
+#include <ylt/coro_http/coro_http_server.hpp>
+#include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <sys/mman.h>
 #include <numa.h>
 #include <numaif.h>
@@ -30,6 +32,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "client_service.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"

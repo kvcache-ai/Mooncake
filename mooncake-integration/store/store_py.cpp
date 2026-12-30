@@ -22,6 +22,7 @@
 #include <string_view>
 #include <unordered_set>
 
+#include "client_service.h"
 #include "pyclient.h"
 #include "master_client.h"
 #include "dummy_client.h"

@@ -1966,7 +1966,7 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     return results;
 }
 
-std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
+std::vector<int> DummyClient::batch_put(std::span<const PutItem> items,
                                         const ReplicateConfig& config) {
     if (items.empty()) {
         return {};

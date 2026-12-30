@@ -40,6 +40,7 @@
 #endif
 
 #include "config.h"
+#include "client_service.h"
 #include "real_client.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"

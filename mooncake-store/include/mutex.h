@@ -6,7 +6,7 @@
 #include <shared_mutex>
 
 #if defined(__x86_64__)
-#include <immintrin.h>
+#include <xmmintrin.h>
 #define PAUSE() _mm_pause()
 #elif defined(__aarch64__) || defined(__arm__)
 #define PAUSE() __asm__ __volatile__("yield")
