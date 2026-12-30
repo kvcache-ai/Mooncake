@@ -178,9 +178,10 @@ void CtrlChannel::releaseIbResources() {
         if (mr) ibv_dereg_mr(mr);
     }
     recv_mrs_.clear();
-    recv_buffers_.clear();
-    received_.clear();
     send_buffer_.clear();
+    // recv_buffers_ stay until the channel is destroyed: after disconnect()
+    // the worker still copies the payloads of the RECV WCs in received_ and
+    // of a batch it has taken from there.
 }
 
 void CtrlChannel::destroyResources() {
@@ -557,28 +558,26 @@ void CtrlChannel::handleRecvComplete(const ibv_wc &wc) {
     }
 }
 
-int CtrlChannel::drainCompletions(int max_entries, bool log_poll_error,
-                                  bool dispatch, size_t *dispatched) {
+int CtrlChannel::drainCompletions(int max_entries, bool worker, bool *drained) {
     std::vector<ibv_wc> wc(static_cast<size_t>(max_entries));
     std::vector<ibv_wc> received;
     int n = 0;
     {
         std::lock_guard<std::mutex> lock(resource_mutex_);
-        if (!cq_) return 0;
-        n = ibv_poll_cq(cq_, max_entries, wc.data());
+        if (cq_) n = ibv_poll_cq(cq_, max_entries, wc.data());
         for (int i = 0; i < n; ++i) {
             if (wc[i].status == IBV_WC_SUCCESS && wc[i].opcode == IBV_WC_RECV)
                 received_.push_back(wc[i]);
         }
-        if (dispatch) received.swap(received_);
+        if (worker) received.swap(received_);
     }
     // A sender that waits for a send slot polls this CQ too. If it dispatched
     // the RECV WCs it finds, two threads would hand frames to the transport
     // and their order would be lost.
     for (const auto &recv : received) handleRecvComplete(recv);
-    if (dispatched) *dispatched = received.size();
+    if (drained) *drained = n < max_entries;
     if (n < 0) {
-        if (log_poll_error) {
+        if (worker) {
             LOG(ERROR) << "CtrlChannel: ibv_poll_cq failed";
         }
         return n;
@@ -615,13 +614,11 @@ bool CtrlChannel::armCq() {
 }
 
 int CtrlChannel::pollSendCompletions(int max_entries) {
-    return drainCompletions(max_entries, /*log_poll_error=*/false,
-                            /*dispatch=*/false);
+    return drainCompletions(max_entries, /*worker=*/false);
 }
 
-int CtrlChannel::pollCompletions(int max_entries, size_t *dispatched) {
-    return drainCompletions(max_entries, /*log_poll_error=*/true,
-                            /*dispatch=*/true, dispatched);
+int CtrlChannel::pollCompletions(int max_entries, bool *drained) {
+    return drainCompletions(max_entries, /*worker=*/true, drained);
 }
 
 }  // namespace mooncake

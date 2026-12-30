@@ -510,6 +510,26 @@ TEST_F(CtrlChannelTest, EarlierChannelIsDispatchedFirst) {
     EXPECT_EQ(b_->receive(sent.size()), sent);
 }
 
+// As above, but b has sent on the channel that it accepted. With the default
+// queue of 64, the completions of its 63 sends lie on that channel's CQ
+// between two frames of a: at 16 WCs a poll, three polls with no frame in
+// them. The second frame still comes before the one on b's superseded request.
+TEST_F(CtrlChannelTest, EarlierChannelIsDispatchedFirstPastSendCompletions) {
+    startB(/*with_worker=*/false);
+    b_->before_next_request = [this] {
+        EXPECT_EQ(a_->send("0"), 0);
+        // One slot stays free, so that b does not poll for one.
+        for (size_t i = 1; i < sendWindow(); ++i)
+            EXPECT_EQ(b_->send("b to a"), 0);
+        EXPECT_EQ(a_->send("1"), 0);
+        return 0;
+    };
+    EXPECT_NE(b_->send("for the fallback"), 0);
+    ASSERT_EQ(a_->send("2"), 0);
+    Peer::startCtrlWorker(*b_);
+    EXPECT_EQ(b_->receive(3), (Messages{"0", "1", "2"}));
+}
+
 // A restarted peer requests its channel again. a closes the one that it
 // accepted before, as it did without the fix: only a channel that a requested
 // itself stays open.
@@ -534,6 +554,48 @@ TEST_F(CtrlChannelTest, SenderLeavesReceivedFramesToWorker) {
     EXPECT_TRUE(a_->received().empty());
     Peer::startCtrlWorker(*a_);
     EXPECT_EQ(a_->receive(2), (Messages{"1", "2"}));
+}
+
+// A sender has already taken two receives off the CQ. The next handshake
+// replaces the channel before the worker gets to dispatch them.
+TEST_F(CtrlChannelTest, PolledReceivesSurviveReplacement) {
+    startA(/*with_worker=*/false);
+    ASSERT_EQ(b_->send("1"), 0);
+    ASSERT_EQ(b_->send("2"), 0);
+    for (size_t i = 0; i <= sendWindow(); ++i) ASSERT_EQ(a_->send("data"), 0);
+    ASSERT_EQ(b_->receive(sendWindow() + 1).size(), sendWindow() + 1);
+    startB();
+    ASSERT_EQ(b_->send("3"), 0);
+    Peer::startCtrlWorker(*a_);
+    ASSERT_TRUE(waitFor([&] {
+        const auto got = a_->received();
+        return !got.empty() && got.back() == "3";
+    }));
+    EXPECT_EQ(a_->received(), (Messages{"1", "2", "3"}));
+    EXPECT_EQ(qpCountDownTo(2), 2u);
+}
+
+// As above, but no handshake replaces the channel: b is gone, a send error
+// ends the channel, and a's next send reclaims it before the worker gets to
+// dispatch the two receives.
+TEST_F(CtrlChannelTest, PolledReceivesSurviveReclaim) {
+    startA(/*with_worker=*/false);
+    ASSERT_EQ(b_->send("1"), 0);
+    ASSERT_EQ(b_->send("2"), 0);
+    for (size_t i = 0; i <= sendWindow(); ++i) ASSERT_EQ(a_->send("data"), 0);
+    ASSERT_EQ(b_->receive(sendWindow() + 1).size(), sendWindow() + 1);
+    startB();
+    // What a sends now completes with an error. a sees it once a sender has
+    // polled the completions of the sends above, which are ahead of it on
+    // the CQ: within two send queues' worth of sends.
+    for (size_t i = 0; i < 2 * sendWindow() && Peer::connected(*a_, b_->name);
+         ++i)
+        a_->send("lost");
+    ASSERT_FALSE(Peer::connected(*a_, b_->name));
+    ASSERT_EQ(a_->send("3"), 0);
+    Peer::startCtrlWorker(*a_);
+    EXPECT_EQ(a_->receive(2), (Messages{"1", "2"}));
+    EXPECT_EQ(b_->receive(1), Messages{"3"});
 }
 
 // An end whose send queue is full polls for its own completions while the ctrl

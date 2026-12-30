@@ -89,11 +89,11 @@ class CtrlChannel {
     int sendNotify(const NotifyDesc &notify);
 
     // Poll notify CQ; dispatch inbound frames via transport callbacks.
-    // Returns number of WC processed; `*dispatched`, if given, is set to the
-    // number of inbound frames among them. For the ctrl worker only: it is
-    // the one thread that dispatches, so frames reach the transport in CQ
-    // order.
-    int pollCompletions(int max_entries = 16, size_t *dispatched = nullptr);
+    // Returns number of WC processed; `*drained`, if given, is set to whether
+    // the call reached the end of the CQ, that is, polled fewer than
+    // `max_entries` WCs. For the ctrl worker only: it is the one thread that
+    // dispatches, so frames reach the transport in CQ order.
+    int pollCompletions(int max_entries = 16, bool *drained = nullptr);
 
     // Requests one completion-channel event for the next completion.
     bool armCq();
@@ -113,12 +113,11 @@ class CtrlChannel {
     void dispatchRecvPayload(const uint8_t *data, size_t byte_len);
     void handleSendComplete();
     void handleRecvComplete(const ibv_wc &wc);
-    // Shared CQ drain for worker poll and send-path opportunistic poll. RECV
-    // WCs go to received_; the worker poll (`dispatch`) hands all of them to
-    // the transport, otherwise they wait there for the worker.
+    // Shared CQ drain for worker poll (`worker`) and send-path opportunistic
+    // poll. RECV WCs go to received_: the worker poll hands all of them to
+    // the transport, the send-path poll leaves them there for the worker.
     // Returns successfully handled SEND/RECV count, or <0 on poll failure.
-    int drainCompletions(int max_entries, bool log_poll_error, bool dispatch,
-                         size_t *dispatched = nullptr);
+    int drainCompletions(int max_entries, bool worker, bool *drained = nullptr);
     // Drain SEND WCs without blocking on send slots. RECV WCs that come with
     // them are left to the ctrl worker.
     int pollSendCompletions(int max_entries = 16);

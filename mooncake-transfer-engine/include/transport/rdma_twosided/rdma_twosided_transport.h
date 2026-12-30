@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_twosided/ctrl_frame.h"
@@ -114,6 +115,11 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     // later one closes the earlier. Guarded by ctrl_mutex_.
     std::unordered_map<std::string, std::shared_ptr<CtrlChannel>>
         ctrl_superseded_;
+    // Channels that a handshake replaced or ensureCtrlChannel() reclaimed,
+    // listed once they are disconnected: from then on no sender takes a
+    // receive off their CQ. The worker dispatches the receives that senders
+    // took off before and drops the channels. Guarded by ctrl_mutex_.
+    std::vector<std::shared_ptr<CtrlChannel>> ctrl_retired_;
     // Peers with a connect handshake in flight. Only such peers are worth
     // waiting for: an entry in ctrl_channels_ that is not connected and not
     // listed here is a dead channel, which the next caller reclaims instead of
