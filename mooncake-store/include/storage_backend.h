@@ -1258,10 +1258,16 @@ class BucketStorageBackend : public StorageBackendInterface {
 
    private:
     friend class FileStorage;
-    // Snapshot uncertain streams under the same lock as their mapped keys.
+    // Keep the mapped copy pinned through any registration RPC.
+    struct RecoveringStream {
+        StorageObjectMetadata metadata;
+        BucketScanPin pin;
+    };
+    using RecoveringStreams = std::unordered_map<int64_t, RecoveringStream>;
     std::vector<std::pair<int64_t, std::vector<std::string>>>
     CollectReclaimCandidates(int64_t after_bucket_id, size_t max_keys,
-                             std::unordered_set<int64_t>* recovering) const;
+                             RecoveringStreams* recovering,
+                             bool recovery_only = false) const;
     void ConfirmStreamReplica(int64_t bucket_id, const std::string& key,
                               uint64_t size);
 

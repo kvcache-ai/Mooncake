@@ -1548,14 +1548,11 @@ constexpr auto kReclaimPassBudget = std::chrono::seconds(2);
 }  // namespace
 
 bool FileStorage::FindDeadKeys(
+    BucketStorageBackend& backend,
     const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
     bool offload_targets,
-    std::unordered_map<int64_t, std::vector<std::string>>& dead_keys,
-    const std::unordered_set<int64_t>& recovering) {
-    auto backend =
-        recovering.empty()
-            ? nullptr
-            : std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    std::unordered_map<int64_t, std::vector<std::string>>* dead_keys,
+    const BucketStorageBackend::RecoveringStreams& recovering) {
     std::unordered_map<TenantId, std::vector<size_t>, TenantIdHash>
         indices_by_tenant;
     for (size_t i = 0; i < bucket_keys.size(); ++i) {
@@ -1580,39 +1577,64 @@ bool FileStorage::FindDeadKeys(
                 bytes += keys.back().size();
             }
             auto results = client_->BatchQueryReadOnly(keys, tenant_id.value());
+            std::vector<std::string> retry_keys;
+            std::vector<StorageObjectMetadata> retry_metadata;
             for (size_t i = 0; i < results.size(); ++i) {
-                // Stored key: dead once the object is gone (replica lists omit
-                // unreadable replicas). Offload target: dead without ours.
                 const auto& [bucket_id, storage_key] =
                     bucket_keys[indices[begin + i]];
-                bool dead = false;
-                if (results[i]) {
-                    // A lost completion reply need not wait for failover and
-                    // a full rescan. Reuse the heartbeat's existing query.
-                    if (backend && recovering.contains(bucket_id)) {
-                        for (const auto& replica : results[i]->replicas) {
-                            if (replica.status != ReplicaStatus::COMPLETE ||
-                                !is_ours(replica))
-                                continue;
-                            const auto& disk =
-                                replica.get_local_disk_descriptor();
-                            if (disk.client_id == client_->getClientId()) {
-                                backend->ConfirmStreamReplica(
-                                    bucket_id, storage_key, disk.object_size);
-                            }
+                if (!results[i]) {
+                    if (results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                        if (dead_keys && !offload_targets) {
+                            (*dead_keys)[bucket_id].push_back(storage_key);
                         }
+                    } else if (results[i].error() !=
+                               ErrorCode::REPLICA_IS_NOT_READY) {
+                        return false;
                     }
-                    dead = offload_targets &&
-                           std::none_of(results[i]->replicas.begin(),
-                                        results[i]->replicas.end(), is_ours);
-                } else if (results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
-                    dead = !offload_targets;
-                } else if (results[i].error() !=
-                           ErrorCode::REPLICA_IS_NOT_READY) {
-                    return false;
+                    continue;
                 }
-                if (dead) {
-                    dead_keys[bucket_id].push_back(storage_key);
+                const auto& replicas = results[i]->replicas;
+                if (dead_keys && offload_targets &&
+                    std::none_of(replicas.begin(), replicas.end(), is_ours)) {
+                    (*dead_keys)[bucket_id].push_back(storage_key);
+                }
+                auto stream = recovering.find(bucket_id);
+                if (stream == recovering.end()) continue;
+
+                // A completion may never have reached the master. Retry only
+                // for a live object with no LOCAL_DISK replica to overwrite.
+                bool has_disk = false;
+                for (const auto& replica : replicas) {
+                    if (!replica.is_local_disk_replica()) continue;
+                    has_disk = true;
+                    const auto& disk = replica.get_local_disk_descriptor();
+                    if (replica.status == ReplicaStatus::COMPLETE &&
+                        is_ours(replica) &&
+                        disk.client_id == client_->getClientId()) {
+                        backend.ConfirmStreamReplica(bucket_id, storage_key,
+                                                     disk.object_size);
+                    }
+                }
+                if (!has_disk) {
+                    retry_keys.push_back(storage_key);
+                    retry_metadata.push_back(stream->second.metadata);
+                    retry_metadata.back().transport_endpoint = local_rpc_addr_;
+                }
+            }
+            if (retry_keys.empty()) continue;
+            auto recovered =
+                RecoverOffloadedObjects(retry_keys, retry_metadata);
+            if (!recovered) {
+                LOG(WARNING)
+                    << "Stream recovery deferred for tenant=" << tenant_id
+                    << ", error=" << recovered.error();
+                continue;
+            }
+            for (size_t i = 0; i < retry_keys.size(); ++i) {
+                const auto& meta = retry_metadata[i];
+                if (meta.data_size > 0) {
+                    backend.ConfirmStreamReplica(meta.bucket_id, retry_keys[i],
+                                                 meta.data_size);
                 }
             }
         }
@@ -1631,7 +1653,7 @@ void FileStorage::DropStaleCopiesOfOffloadTargets(
     const auto mapped = backend.GetMappedBuckets(storage_object_sizes);
     std::unordered_map<int64_t, std::vector<std::string>> stale;
     if (!mapped.empty() &&
-        FindDeadKeys(mapped, /*offload_targets=*/true, stale)) {
+        FindDeadKeys(backend, mapped, /*offload_targets=*/true, &stale)) {
         ColdReadInvalidation invalidate(*this);
         backend.UnmapKeys(stale);
     }
@@ -1643,38 +1665,48 @@ void FileStorage::ReclaimRemovedObjects() {
     if (!bucket_backend) {
         return;
     }
-    if (config_.reclaim_interval_seconds == 0 || reclaim_disabled_ ||
-        !MasterKnowsOurObjects()) {
+    if (!MasterKnowsOurObjects()) {
         reclaim_dead_keys_.clear();
         return;
     }
+    const bool reclaim =
+        !reclaim_disabled_ && config_.reclaim_interval_seconds != 0;
     auto verdicts = std::move(reclaim_dead_keys_);
     reclaim_dead_keys_.clear();
 
     const auto now = std::chrono::steady_clock::now();
-    auto store_metadata = bucket_backend->GetStoreMetadata();
-    if (now >= next_reclaim_at_ && store_metadata) {
-        next_reclaim_at_ =
-            now + std::chrono::seconds(config_.reclaim_interval_seconds);
+    if (now >= next_reclaim_at_) {
+        const auto interval = reclaim ? config_.reclaim_interval_seconds
+                                      : config_.heartbeat_interval_seconds;
+        next_reclaim_at_ = now + std::chrono::seconds(interval);
         // The share is fixed per lap from the key count at its start, so a
         // lap takes about reclaim_cycle_seconds as buckets go.
-        if (reclaim_passes_left_ == 0) {
+        if (reclaim && reclaim_passes_left_ == 0) {
+            auto store_metadata = bucket_backend->GetStoreMetadata();
+            if (!store_metadata) return;
             reclaim_passes_left_ =
-                std::max<uint32_t>(1, config_.reclaim_cycle_seconds /
-                                          config_.reclaim_interval_seconds);
+                std::max<uint32_t>(1, config_.reclaim_cycle_seconds / interval);
             reclaim_keys_per_pass_ = std::max<size_t>(
                 1, (store_metadata->total_keys + reclaim_passes_left_ - 1) /
                        reclaim_passes_left_);
         }
-        --reclaim_passes_left_;
+        if (reclaim) --reclaim_passes_left_;
 
-        std::unordered_set<int64_t> recovering;
+        BucketStorageBackend::RecoveringStreams recovering;
         auto candidates = bucket_backend->CollectReclaimCandidates(
-            reclaim_cursor_, reclaim_keys_per_pass_, &recovering);
+            reclaim_cursor_,
+            reclaim ? reclaim_keys_per_pass_ : kReclaimQueryKeys, &recovering,
+            /*recovery_only=*/!reclaim);
+        // A stream already found dead belongs to the old value. Never
+        // register its bytes against a re-put before applying that verdict.
+        std::erase_if(recovering, [&](const auto& stream) {
+            auto it = verdicts.find(stream.first);
+            return it != verdicts.end() && !it->second.empty();
+        });
         std::vector<std::pair<int64_t, std::string>> bucket_keys;
         for (size_t i = 0; i < candidates.size(); ++i) {
             auto& [bucket_id, storage_keys] = candidates[i];
-            reclaim_dead_keys_[bucket_id];
+            if (reclaim) reclaim_dead_keys_[bucket_id];
             for (auto& storage_key : storage_keys) {
                 bucket_keys.emplace_back(bucket_id, std::move(storage_key));
             }
@@ -1684,8 +1716,9 @@ void FileStorage::ReclaimRemovedObjects() {
             }
             // A master that does not answer for every key voids this pass
             // and the previous one's verdicts; a later pass takes them again.
-            if (!FindDeadKeys(bucket_keys, /*offload_targets=*/false,
-                              reclaim_dead_keys_, recovering)) {
+            if (!FindDeadKeys(
+                    *bucket_backend, bucket_keys, /*offload_targets=*/false,
+                    reclaim ? &reclaim_dead_keys_ : nullptr, recovering)) {
                 LOG(WARNING) << "Reclaim pass skipped: the master did not "
                                 "answer for every key";
                 reclaim_dead_keys_.clear();
@@ -1698,7 +1731,7 @@ void FileStorage::ReclaimRemovedObjects() {
             }
         }
     }
-    if (!verdicts.empty()) {
+    if (reclaim && !verdicts.empty()) {
         ColdReadInvalidation invalidate(*this);
         bucket_backend->RemoveDeadBuckets(verdicts);
     }

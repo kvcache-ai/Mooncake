@@ -2001,6 +2001,24 @@ class FileStorageTest : public ::testing::Test {
         return storage.storage_backend_;
     }
 
+    static void InitForReclaim(FileStorage& storage, bool restarted) {
+        ASSERT_TRUE(storage.Init());
+        // Drive maintenance synchronously with the journal and client live.
+        storage.background_scheduler_->Stop();
+        EXPECT_EQ(restarted, storage.reclaim_disabled_);
+    }
+
+    static void Reclaim(FileStorage& storage) {
+        storage.next_reclaim_at_ = {};
+        const auto now = std::chrono::steady_clock::now();
+        storage.ReclaimRemovedObjects();
+        if (storage.reclaim_disabled_ ||
+            storage.config_.reclaim_interval_seconds == 0) {
+            EXPECT_TRUE(storage.reclaim_dead_keys_.empty());
+            EXPECT_GT(storage.next_reclaim_at_, now);
+        }
+    }
+
     static bool CallIsPerBucketSoftOffloadError(ErrorCode error) {
         return FileStorage::IsPerBucketSoftOffloadError(error);
     }
@@ -5619,6 +5637,221 @@ TEST_F(FileStorageTest, OffloadWriteParallelSkippedKeysReleaseTasks) {
 
 TEST_F(FileStorageTest, OffloadWriteFencedDiskReleasesTasks) {
     RunSkippedOffloadScenario(0, false, StorageBackendType::kBucket, 4, true);
+}
+
+class FileStorageStreamTest : public FileStorageTest {
+   protected:
+    void SetUp() override {
+        FileStorageTest::SetUp();
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        source.emplace(master);
+        FileStorageConfig config;
+        config.storage_filepath = data_path;
+        config.local_buffer_size = 1024 * 1024;
+        config.reclaim_cycle_seconds = config.reclaim_interval_seconds;
+        config.enable_disk_watermark_eviction = false;
+        // One stream fits, but a second write must evict it.
+        ScopedEnv quota("MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE", "256");
+        storage.emplace(config, source->client, source->endpoint);
+    }
+
+    void TearDown() override {
+        storage.reset();
+        source.reset();
+        master.Stop();
+        FileStorageTest::TearDown();
+    }
+
+    void WriteStream(StorageBackendInterface::CompleteHandler complete,
+                     ErrorCode error = ErrorCode::RPC_TIMEOUT) {
+        auto result = storage->OffloadStream(
+            scoped, data.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                if (::pwrite(fd, data.data(), size, offset) !=
+                    static_cast<ssize_t>(size))
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                return {};
+            },
+            std::move(complete));
+        ASSERT_FALSE(result);
+        ASSERT_EQ(error, result.error());
+        ExpectProtected();
+    }
+
+    auto Replace() {
+        return GetBackend(*storage)->BatchOffload(
+            {{"replacement", {{data.data(), data.size()}}}}, nullptr);
+    }
+
+    void ExpectProtected() {
+        auto replaced = Replace();
+        ASSERT_FALSE(replaced);
+        EXPECT_EQ(ErrorCode::NO_AVAILABLE_DISK, replaced.error());
+        EXPECT_TRUE(storage->Exists(scoped).value_or(false));
+    }
+
+    void CheckLostReply() {
+        WriteStream([&](const auto&, auto& metadata) {
+            // A concurrent heartbeat cannot reclaim the stream before its
+            // notification reaches the master.
+            Reclaim(*storage);
+            Reclaim(*storage);
+            EXPECT_TRUE(storage->Exists(scoped).value_or(false));
+            metadata.front().transport_endpoint = source->endpoint;
+            EXPECT_TRUE(source->client->NotifyOffloadSuccess({key}, metadata));
+            return ErrorCode::RPC_TIMEOUT;
+        });
+        Reclaim(*storage);
+        ASSERT_TRUE(Replace());
+        EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    }
+
+    testing::InProcMaster master;
+    std::optional<SourceLeaseFixture> source;
+    std::optional<FileStorage> storage;
+    const std::string key = "stream";
+    const std::string scoped = TenantId::Default().MakeScopedKey(key);
+    std::string data = std::string(128, 's');
+};
+
+TEST_F(FileStorageStreamTest, ConfirmsLostReplyInOnePass) {
+    InitForReclaim(*storage, false);
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, ConfirmsAfterRestartWithoutReclaiming) {
+    const auto old = TenantId::Default().MakeScopedKey("old");
+    {
+        BucketStorageBackend previous(storage->config_, {});
+        ASSERT_TRUE(previous.Init());
+        ASSERT_TRUE(
+            previous.BatchOffload({{old, {{data.data(), 1}}}}, nullptr));
+    }
+    InitForReclaim(*storage, true);
+    ASSERT_TRUE(source->client->Remove("old", true));
+    Reclaim(*storage);
+    Reclaim(*storage);
+    EXPECT_TRUE(storage->Exists(old).value_or(false));
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, ConfirmsWithZeroReclaimInterval) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    CheckLostReply();
+}
+
+TEST_F(FileStorageStreamTest, MissingStreamNeedsReclaimToDelete) {
+    storage->config_.reclaim_interval_seconds = 0;
+    InitForReclaim(*storage, false);
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_FAIL; },
+                ErrorCode::RPC_FAIL);
+    Reclaim(*storage);
+    Reclaim(*storage);
+    ExpectProtected();
+    storage->config_.reclaim_interval_seconds = 1;
+    Reclaim(*storage);
+    ExpectProtected();
+    // A re-put between the verdict and deletion must not register stale bytes.
+    ASSERT_TRUE(source->Put(key));
+    Reclaim(*storage);
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, DeferredJournalEntryStaysProtected) {
+    InitForReclaim(*storage, false);
+    ASSERT_TRUE(source->Put(key));
+    // A journal token without a matching reservation defers just this key,
+    // even though RecoverOffloadedObjects reports success for the batch.
+    ColdWriteRequest request;
+    request.writer = request.owner = source->client->getClientId();
+    request.key = key;
+    request.size = data.size();
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    Reclaim(*storage);
+    ExpectProtected();
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, RegistersUnsentCompletionForLiveObject) {
+    InitForReclaim(*storage, false);
+    ASSERT_TRUE(source->Put(key));
+    std::vector<OffloadTaskItem> tasks;
+    ASSERT_TRUE(source->client->OffloadObjectHeartbeat(true, tasks));
+    ASSERT_EQ(1u, tasks.size());
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_FAIL; },
+                ErrorCode::RPC_FAIL);
+    // OffloadObjects NACKs the failed task, leaving only the memory replica.
+    ASSERT_TRUE(
+        source->client->NotifyOffloadSuccess(tasks, {{-1, 0, 0, -1, ""}}));
+    ASSERT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+    Reclaim(*storage);
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 1}));
+    ASSERT_TRUE(Replace());
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, RejectsMismatchedReplicas) {
+    InitForReclaim(*storage, false);
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto check = [&](Client& owner, const std::string& endpoint, int64_t size) {
+        ASSERT_TRUE(owner.NotifyOffloadSuccess(
+            {key}, {StorageObjectMetadata{0, 0, 0, size, endpoint}}));
+        Reclaim(*storage);
+        ExpectProtected();
+        ASSERT_TRUE(owner.Remove(key, true));
+    };
+    check(*source->client, "other-endpoint", data.size());
+    check(*source->client, source->endpoint, data.size() + 1);
+    SourceLeaseFixture other(master);
+    check(*other.client, source->endpoint, data.size());
+}
+
+TEST_F(FileStorageStreamTest, KeepsProcessingColdReservationProtected) {
+    // A master veto on this managed object would mask a lost local guard.
+    std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage))
+        ->SetBucketEvictionHandler(nullptr);
+    InitForReclaim(*storage, false);
+    std::vector<WeightAffinityMappingEntry> layout{
+        {key, data.size(), "tensor"}};
+    auto begin = source->client->BeginWeightImport({
+        .identity = {"default", "test", "stream", "v1", 1},
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = data.size(),
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(begin && *begin);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids = {(*begin)->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"tensor"};
+    auto reserved = master.service()->PutStart(source->client->getClientId(),
+                                               key, data.size(), config);
+    ASSERT_TRUE(reserved);
+    ASSERT_EQ(1u, reserved->size());
+    ASSERT_TRUE(reserved->front().is_local_disk_replica());
+    ASSERT_EQ(ReplicaStatus::PROCESSING, reserved->front().status);
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    // The read-only RPC hides PROCESSING descriptors.
+    auto query = source->client->QueryReadOnly(key);
+    ASSERT_FALSE(query);
+    EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, query.error());
+    Reclaim(*storage);
+    Reclaim(*storage);
+    ExpectProtected();
 }
 
 class FileStorageReclaimTest
