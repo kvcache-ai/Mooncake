@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -590,6 +591,77 @@ inline WeightValidationResult ValidateWeightLineageIdentity(
 inline bool IsTerminalWeightUpsertPhase(WeightUpsertPhase phase) {
     return phase == WeightUpsertPhase::COMPLETED ||
            phase == WeightUpsertPhase::ABORTED;
+}
+
+template <typename Import>
+inline bool MatchesWeightImport(const WeightRevisionMetadata& metadata,
+                                const Import& request) {
+    return metadata.manifest.payload_group_id == request.payload_group_id &&
+           metadata.manifest.payload_count == request.expected_payload_count &&
+           metadata.manifest.logical_bytes == request.expected_logical_bytes &&
+           metadata.policy == request.policy.value_or(WeightStoragePolicy{}) &&
+           metadata.affinity_count == request.affinity_summary.affinity_count &&
+           metadata.affinity_digest ==
+               request.affinity_summary.affinity_digest &&
+           (metadata.availability == WeightAvailabilityState::READY ||
+            metadata.import_layout == request.payload_layout);
+}
+
+inline bool WeightUpsertImportFinished(WeightUpsertPhase phase) {
+    return phase == WeightUpsertPhase::RETIRING_BASE ||
+           IsTerminalWeightUpsertPhase(phase);
+}
+
+template <typename Request>
+inline bool SameWeightUpsertRequest(const WeightUpsertClaim& claim,
+                                    const Request& request) {
+    const auto& import = request.import;
+    bool layout_released;
+    if constexpr (std::is_same_v<Request, WeightUpsertClaim>) {
+        layout_released = WeightUpsertImportFinished(request.phase) &&
+                          import.payload_layout.empty();
+    } else {
+        layout_released = WeightUpsertImportFinished(claim.phase) &&
+                          claim.import.payload_layout.empty();
+    }
+    return claim.request_id == request.request_id &&
+           claim.base_identity == request.base_identity &&
+           claim.target_identity == request.target_identity &&
+           claim.mode == request.mode &&
+           claim.expected_base_metadata_generation ==
+               request.expected_base_metadata_generation &&
+           claim.import.payload_group_id == import.payload_group_id &&
+           claim.import.expected_payload_count ==
+               import.expected_payload_count &&
+           claim.import.expected_logical_bytes ==
+               import.expected_logical_bytes &&
+           claim.import.policy == import.policy &&
+           claim.import.affinity_summary == import.affinity_summary &&
+           (layout_released ||
+            claim.import.payload_layout == import.payload_layout);
+}
+
+inline bool IsValidUpsertPhaseTransition(WeightUpsertPhase from,
+                                         WeightUpsertPhase to,
+                                         WeightUpsertMode mode) {
+    if (from == to) {
+        return true;
+    }
+    if (to == WeightUpsertPhase::ABORTED) {
+        return mode == WeightUpsertMode::PUT_FIRST
+                   ? from == WeightUpsertPhase::PREPARING_TARGET
+                   : from == WeightUpsertPhase::DELETING_BASE;
+    }
+    if (mode == WeightUpsertMode::PUT_FIRST) {
+        return (from == WeightUpsertPhase::PREPARING_TARGET &&
+                to == WeightUpsertPhase::RETIRING_BASE) ||
+               (from == WeightUpsertPhase::RETIRING_BASE &&
+                to == WeightUpsertPhase::COMPLETED);
+    }
+    return (from == WeightUpsertPhase::DELETING_BASE &&
+            to == WeightUpsertPhase::TARGET_IMPORTING) ||
+           (from == WeightUpsertPhase::TARGET_IMPORTING &&
+            to == WeightUpsertPhase::COMPLETED);
 }
 
 inline WeightValidationResult ValidateWeightManifestReference(

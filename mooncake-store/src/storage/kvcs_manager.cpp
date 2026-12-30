@@ -139,7 +139,7 @@ void KvcsManager::Start() {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (running_) {
+    if (refresh_thread_.joinable()) {
         return;
     }
     running_ = true;
@@ -147,15 +147,16 @@ void KvcsManager::Start() {
     VLOG(1) << "action=start_kvcs_capacity_refresh_thread";
 }
 
-void KvcsManager::Stop() {
+void KvcsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
-        if (!running_ && !refresh_thread_.joinable()) {
-            return;
-        }
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void KvcsManager::Stop() {
+    RequestStop();
     if (refresh_thread_.joinable()) {
         refresh_thread_.join();
         VLOG(1) << "action=stop_kvcs_capacity_refresh_thread";

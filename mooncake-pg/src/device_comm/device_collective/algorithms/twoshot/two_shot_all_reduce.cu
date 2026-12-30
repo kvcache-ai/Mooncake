@@ -104,6 +104,29 @@ struct TwoShotTileLayout {
     }
 };
 
+template <typename T, ReduceOp Op>
+inline constexpr bool kUseFloat32Accum =
+    (std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>) &&
+    (Op == ReduceOp::Sum || Op == ReduceOp::Product);
+
+template <typename T>
+[[nodiscard]] __device__ __forceinline__ float toFloat32(T value) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __half2float(value);
+    } else {
+        return __bfloat162float(value);
+    }
+}
+
+template <typename T>
+[[nodiscard]] __device__ __forceinline__ T fromFloat32(float value) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __float2half_rn(value);
+    } else {
+        return __float2bfloat16(value);
+    }
+}
+
 // Keep each pack's partial sum in registers across all input peers, then
 // write that same value to local output and every outgoing AllGather slot.
 template <typename T, ReduceOp Op>
@@ -115,12 +138,38 @@ __device__ __forceinline__ void reduceAndBroadcast(
         packCountIfAligned(owned.count, owned.source, owned.destination);
     for (uint64_t index = block.thread_rank(); index < packs;
          index += block.size()) {
-        auto value = ValuePack<T>::fromValues(owned.source)[index];
-        for (uint32_t peer = 0; peer < participants; ++peer) {
-            if (peer == self) continue;
-            value = DeviceValuePackReductionTraits<T, Op>::apply(
-                value,
-                ValuePack<T>::fromValues(group.recvBuffer<T>(peer))[index]);
+        ValuePack<T> value;
+        if constexpr (kUseFloat32Accum<T, Op>) {
+            float acc[ValuePack<T>::kValueCount];
+            const auto self_pack =
+                ValuePack<T>::fromValues(owned.source)[index];
+#pragma unroll
+            for (uint64_t item = 0; item < ValuePack<T>::kValueCount; ++item) {
+                acc[item] = toFloat32(self_pack.values[item]);
+            }
+            for (uint32_t peer = 0; peer < participants; ++peer) {
+                if (peer == self) continue;
+                const auto peer_pack =
+                    ValuePack<T>::fromValues(group.recvBuffer<T>(peer))[index];
+#pragma unroll
+                for (uint64_t item = 0; item < ValuePack<T>::kValueCount;
+                     ++item) {
+                    acc[item] = DeviceReductionTraits<float, Op>::apply(
+                        acc[item], toFloat32(peer_pack.values[item]));
+                }
+            }
+#pragma unroll
+            for (uint64_t item = 0; item < ValuePack<T>::kValueCount; ++item) {
+                value.values[item] = fromFloat32<T>(acc[item]);
+            }
+        } else {
+            value = ValuePack<T>::fromValues(owned.source)[index];
+            for (uint32_t peer = 0; peer < participants; ++peer) {
+                if (peer == self) continue;
+                value = DeviceValuePackReductionTraits<T, Op>::apply(
+                    value,
+                    ValuePack<T>::fromValues(group.recvBuffer<T>(peer))[index]);
+            }
         }
         ValuePack<T>::fromValues(owned.destination)[index] = value;
         for (uint32_t peer = 0; peer < participants; ++peer) {
@@ -132,11 +181,23 @@ __device__ __forceinline__ void reduceAndBroadcast(
     for (uint64_t index =
              packs * ValuePack<T>::kValueCount + block.thread_rank();
          index < owned.count; index += block.size()) {
-        T value = owned.source[index];
-        for (uint32_t peer = 0; peer < participants; ++peer) {
-            if (peer != self)
-                value = DeviceReductionTraits<T, Op>::apply(
-                    value, group.recvBuffer<T>(peer)[index]);
+        T value;
+        if constexpr (kUseFloat32Accum<T, Op>) {
+            float acc = toFloat32(owned.source[index]);
+            for (uint32_t peer = 0; peer < participants; ++peer) {
+                if (peer != self) {
+                    acc = DeviceReductionTraits<float, Op>::apply(
+                        acc, toFloat32(group.recvBuffer<T>(peer)[index]));
+                }
+            }
+            value = fromFloat32<T>(acc);
+        } else {
+            value = owned.source[index];
+            for (uint32_t peer = 0; peer < participants; ++peer) {
+                if (peer != self)
+                    value = DeviceReductionTraits<T, Op>::apply(
+                        value, group.recvBuffer<T>(peer)[index]);
+            }
         }
         owned.destination[index] = value;
         for (uint32_t peer = 0; peer < participants; ++peer) {

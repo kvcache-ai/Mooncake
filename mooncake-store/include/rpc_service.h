@@ -27,22 +27,12 @@ class WrappedMasterService {
    public:
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
-    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
-                                           uint64_t max_batches_per_second);
-    void RequestStopBatchOpLogPruningWorker();
-    void StopBatchOpLogPruningWorker();
-    void StopBatchOpLogWriter();
-    void StopHttpMetadataCleanup();
-    // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
-    // to normal operation, restore refused from here on", not "already
-    // reachable": the non-HA path and EmbeddedMaster both run
-    // MarkReadyForServing + ActivateServing before registering the RPC
-    // service, while the HA supervisor's ActivateServingState takes the
-    // Ready -> Serving edge after readiness is published, on a per-term
-    // instance that is destroyed rather than reused if publication fails.
-    void MarkReadyForServing();
-    void ActivateServing();
-    MasterService::RestoreLifecycleState GetRestoreLifecycleState() const;
+    ErrorCode Start(ErrorCode* kv_event_error = nullptr);
+    void RequestStop(
+        MasterService::StopMode mode = MasterService::StopMode::kImmediate);
+    void Stop();
+    bool IsStarted() const noexcept;
+    MasterService::LifecycleState GetLifecycleState() const noexcept;
     // Constructor with optional metadata-cleanup-on-timeout configuration.
     // - http_metadata_server: in-process pointer used when the HTTP metadata
     //   server is co-located in the master process (nullptr = not co-located).
@@ -154,6 +144,10 @@ class WrappedMasterService {
         const UUID& client_id, const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
+
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit = true, const std::string& tenant_id = "default");
 
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
@@ -337,6 +331,18 @@ class WrappedMasterService {
 
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request,
         const std::string& tenant_id = "default");
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
         const CommitWeightImportRequest& request,
