@@ -125,7 +125,7 @@ By default, subscribers only see live events. Previously stored objects may
 never emit another event. If recovery is unavailable, invalidate or reconcile
 the index on a disconnect, sequence gap or publisher restart.
 
-### Recover a subscriber index
+## Recover a subscriber index
 
 The master can return live KV metadata and a bounded history of changes.
 The cursor tracks the ZMQ batch sequence within a publisher epoch. It is
@@ -138,7 +138,7 @@ listener private to trusted clients. The endpoint exposes key and session
 metadata and accepts an explicit tenant. The prefix filter reduces the response
 size but does not authorize the caller. Existing ZMQ subscribers need no changes.
 
-#### Recovery protocol
+### Recovery protocol
 
 Subscribe first and queue live frames. Send a JSON POST to the same master's
 `/kv_events/recover` admin endpoint.
@@ -165,7 +165,7 @@ Subscribe first and queue live frames. Send a JSON POST to the same master's
 - Set `probe=true` with no page cursor to check epoch and sequence without a
   metadata scan. This detects a missed final frame on an otherwise idle stream.
 
-#### Shared snapshots
+### Shared snapshots
 
 Routers using the same master, tenant and exact key prefix can share a
 completed scan for its first 30 seconds, even for an empty or single-page
@@ -180,7 +180,7 @@ through their original cut. Missing history, an expired base or a view that
 would exceed the size limit requires a fresh scan. Failed scans are never
 cached. Each router still downloads its own pages and builds its own index.
 
-#### Resource limits
+### Resource limits
 
 History holds up to 8,192 batches or 32 MiB of estimated event data. A full
 scan visits one tenant's metadata and admits one concurrent scan per master.
