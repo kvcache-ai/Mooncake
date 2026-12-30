@@ -50,12 +50,16 @@ constexpr size_t kDefaultParallelThreshold = 1 << 20;
 constexpr size_t kDefaultCopyThreads = 4;
 // A mirror that no transfer used for this long is unmapped.
 constexpr uint64_t kDefaultMappingIdleSeconds = 60;
-// A target whose buffers could not be resolved (its exporter rejected the
-// handshake or could not be reached) is not resolved again before this much
-// time has passed. It matches the target refresh cooldown of UbTransport, so
-// a dead peer costs at most one handshake and one metadata fetch per target
-// and interval.
+// A target whose exporter answered and rejected the handshake or mismatched
+// it is not resolved again before this much time has passed. It matches the
+// target refresh cooldown of UbTransport.
 constexpr auto kResolveRetryCooldown = std::chrono::milliseconds(100);
+// A target whose exporter could not be reached waits longer before another
+// handshake: an unreachable exporter fails slowly, and cooling down from the
+// end of the attempt keeps a dead peer to one handshake and no forced
+// metadata fetch per interval. A newer descriptor already in the metadata
+// cache is still resolved at once.
+constexpr auto kUnreachableRetryCooldown = std::chrono::seconds(1);
 
 constexpr char kBackendKey[] = "ub_backend";
 constexpr char kBackendName[] = "obmm";
@@ -161,10 +165,11 @@ void resetObmmBusHandlerForTest() {
 namespace {
 
 // Copies [src, src+len) and returns false when an access to [device,
-// device_end) raised SIGBUS. Must stay out of line: after a fault, execution
-// resumes in this frame, skipping everything memcpy() owned, so nothing that
-// holds a lock or has a destructor may run between sigsetjmp() and the
-// return.
+// device_end) raised SIGBUS. A copy into [device, device_end) also waits for
+// its stores to complete before reporting done (see `dsb st` below). Must
+// stay out of line: after a fault, execution resumes in this frame, skipping
+// everything memcpy() owned, so nothing that holds a lock or has a
+// destructor may run between sigsetjmp() and the return.
 __attribute__((noinline)) bool guardedCopy(void* dst, const void* src,
                                            size_t len, const char* device,
                                            const char* device_end) {
@@ -180,6 +185,19 @@ __attribute__((noinline)) bool guardedCopy(void* dst, const void* src,
         std::atomic_signal_fence(std::memory_order_seq_cst);
         memcpy(dst, src, len);
         std::atomic_signal_fence(std::memory_order_seq_cst);
+#if defined(__aarch64__)
+        // std::atomic_thread_fence is `dmb ish` on arm64: it orders stores
+        // but does not wait for them. Each thread that wrote into the device
+        // mapping issues `dsb st` for its own part so stores complete before
+        // it reports done; READs and header reads write to local memory and
+        // skip it. Cross-node visibility still needs NC mappings and write
+        // relay disabled.
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(dst);
+        if (begin >= reinterpret_cast<uintptr_t>(device) &&
+            begin < reinterpret_cast<uintptr_t>(device_end)) {
+            asm volatile("dsb st" ::: "memory");
+        }
+#endif
         t_active_guard = previous;
         return true;
     }
@@ -699,7 +717,8 @@ bool ObmmContext::readHeader(const ObmmMapping& mapping,
 bool ObmmContext::verifyMirror(const std::string& server_name,
                                const std::string& device,
                                const ObmmMapping& mirror, uint64_t boot_id,
-                               std::string& error) {
+                               std::string& error, bool& unreachable) {
+    unreachable = false;
     TransferMetadata::HandShakeDesc local_desc, peer_desc;
     Json::Value request;
     request[kBackendKey] = kBackendName;
@@ -710,6 +729,11 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
                              device + " (mirror " + mirror.path + ")";
     int rc = engine_.sendHandshake(server_name, local_desc, peer_desc);
     if (rc) {
+        // TransferMetadata::sendHandshake() returns ERR_METADATA for both
+        // connection failures and rejections, but a rejection leaves
+        // peer_desc.reply_msg non-empty; an undecodable reply returns
+        // ERR_INVALID_ARGUMENT. Both of those mean the peer was reached.
+        unreachable = rc != ERR_INVALID_ARGUMENT && peer_desc.reply_msg.empty();
         error = what + " failed: " + std::to_string(rc);
         return false;
     }
@@ -774,7 +798,9 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
 // ID and the mirror's header shows it: a descriptor that an earlier run of
 // the exporter published names an offset that may now belong to other memory.
 bool ObmmContext::buildResolved(std::shared_ptr<UbTransport::SegmentDesc> desc,
-                                ResolvedSegment& result, std::string& error) {
+                                ResolvedSegment& result, std::string& error,
+                                bool& unreachable) {
+    unreachable = false;
     result.source = desc;
     if (!isObmmSegment(*desc)) {
         error = "segment " + desc->name + " is not served by the OBMM backend";
@@ -821,7 +847,7 @@ bool ObmmContext::buildResolved(std::shared_ptr<UbTransport::SegmentDesc> desc,
             }
         } else if (!verified.count({path, token->device})) {
             if (!verifyMirror(desc->name, token->device, *mapping,
-                              token->boot_id, error)) {
+                              token->boot_id, error, unreachable)) {
                 return false;
             }
             verified.insert({path, token->device});
@@ -841,11 +867,45 @@ bool ObmmContext::buildResolved(std::shared_ptr<UbTransport::SegmentDesc> desc,
 // The metadata cache returns a new descriptor once a peer republishes (for
 // example after re-exporting), which replaces the entry here. A failed
 // resolve leaves no entry behind and is not repeated for the same descriptor
-// before kResolveRetryCooldown; a forced refresh (a metadata fetch) shares
-// the per-target cooldown of the transport whether or not it helps.
+// before its cooldown (kResolveRetryCooldown, or kUnreachableRetryCooldown
+// when the exporter could not be reached, both measured from the end of the
+// attempt); a forced refresh (a metadata fetch) shares the per-target
+// cooldown of the transport whether or not it helps. While the unreachable
+// cooldown lasts, no forced metadata fetch and no handshake happen for the
+// target unless a newer descriptor is already in the metadata cache.
 std::shared_ptr<const ObmmContext::ResolvedSegment> ObmmContext::resolveSegment(
-    SegmentID target_id, bool force, std::string& error) {
-    const bool refresh = force && engine_.tryBeginTargetRefresh(target_id);
+    SegmentID target_id, bool force, std::string& error, bool* unreachable) {
+    if (unreachable) *unreachable = false;
+    bool suppress_force = false;
+    {
+        std::shared_lock<std::shared_mutex> lock(resolve_mutex_);
+        auto failed = resolve_failed_.find(target_id);
+        if (failed != resolve_failed_.end() && failed->second.unreachable &&
+            std::chrono::steady_clock::now() - failed->second.at <
+                kUnreachableRetryCooldown) {
+            const auto source = failed->second.source;
+            const std::string cached_error = failed->second.error;
+            lock.unlock();
+            // Non-forced lookup only. A fetch can return a new descriptor
+            // pointer for unchanged metadata, which would defeat a pointer
+            // comparison against source; compare contents and version so
+            // only a genuinely newer cached descriptor resolves during
+            // cooldown.
+            auto cached_desc = engine_.meta()->getSegmentDescByID(
+                target_id, /*force_update=*/false);
+            if (!cached_desc ||
+                (source && *cached_desc == *source &&
+                 cached_desc->metadata_version == source->metadata_version)) {
+                error = cached_error;
+                if (unreachable) *unreachable = true;
+                return nullptr;
+            }
+            suppress_force = true;
+        }
+    }
+
+    const bool refresh =
+        force && !suppress_force && engine_.tryBeginTargetRefresh(target_id);
     auto desc = engine_.meta()->getSegmentDescByID(target_id, refresh);
     const auto now = std::chrono::steady_clock::now();
     const int64_t now_ns = now.time_since_epoch().count();
@@ -873,19 +933,28 @@ std::shared_ptr<const ObmmContext::ResolvedSegment> ObmmContext::resolveSegment(
         // A failure is not retried for the descriptor it happened with; a
         // newer descriptor is resolved at once.
         if (failed != resolve_failed_.end() && failed->second.source == desc &&
-            now - failed->second.at < kResolveRetryCooldown) {
+            now - failed->second.at < (failed->second.unreachable
+                                           ? kUnreachableRetryCooldown
+                                           : kResolveRetryCooldown)) {
             error = failed->second.error;
+            if (unreachable) *unreachable = failed->second.unreachable;
             return nullptr;
         }
     }
     lock.unlock();
     auto segment = std::make_shared<ResolvedSegment>();
-    if (!buildResolved(std::move(desc), *segment, error)) {
+    bool failed_unreachable = false;
+    if (!buildResolved(desc, *segment, error, failed_unreachable)) {
         // The exporter rejected the handshake or cannot be reached: release
         // the buffers resolved earlier, and the mappings only they held.
         lock.lock();
         resolved_.erase(target_id);
-        resolve_failed_[target_id] = {segment->source, now, error};
+        // Time the failure from the end of the attempt, not its start: a slow
+        // handshake must not leave the cooldown already expired.
+        resolve_failed_[target_id] = {segment->source,
+                                      std::chrono::steady_clock::now(), error,
+                                      failed_unreachable};
+        if (unreachable) *unreachable = failed_unreachable;
         return nullptr;
     }
     lock.lock();
@@ -896,7 +965,9 @@ std::shared_ptr<const ObmmContext::ResolvedSegment> ObmmContext::resolveSegment(
         if (entry.mapping->failed) {
             error = "the memory behind " + entry.mapping->path +
                     " of segment " + std::to_string(target_id) + " is gone";
-            resolve_failed_[target_id] = {segment->source, now, error};
+            resolve_failed_[target_id] = {segment->source,
+                                          std::chrono::steady_clock::now(),
+                                          error, false};
             return nullptr;
         }
     }
@@ -1127,8 +1198,10 @@ int ObmmContext::copyRun(Transport::Slice* const* slices, size_t count,
         invalidateMapping(*mapping);
         return ERR_CONTEXT;
     }
-    // Order local accesses on the submitting thread. This fence does not
-    // acknowledge remote writes; those depend on UB non-relay semantics.
+    // Order local accesses on the submitting thread. WRITEs into the device
+    // mapping already issued `dsb st` on each copying thread (guardedCopy),
+    // which waits for its stores; cross-node visibility still relies on NC
+    // mappings and UB non-relay semantics.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     return 0;
 }
@@ -1148,9 +1221,11 @@ int ObmmContext::submitPostSend(
     std::unordered_map<SegmentID, std::shared_ptr<const ResolvedSegment>>
         targets;
     std::unordered_map<SegmentID, std::string> errors;
-    auto target_of = [&](Transport::Slice* slice, bool force) {
+    auto target_of = [&](Transport::Slice* slice, bool force,
+                         bool* unreachable = nullptr) {
         std::string error;
-        auto segment = resolveSegment(slice->target_id, force, error);
+        auto segment =
+            resolveSegment(slice->target_id, force, error, unreachable);
         if (!segment) errors[slice->target_id] = error;
         targets[slice->target_id] = segment;
     };
@@ -1181,15 +1256,19 @@ int ObmmContext::submitPostSend(
     for (auto* slice : slice_list) {
         if (slice->target_id != LOCAL_SEGMENT_ID &&
             !targets.count(slice->target_id)) {
-            target_of(slice, /*force=*/false);
+            bool unreachable = false;
+            target_of(slice, /*force=*/false, &unreachable);
             const auto& segment = targets[slice->target_id];
-            if (!segment ||
-                !covers(*segment, slice->ub.dest_addr, slice->length)) {
+            if ((!segment && !unreachable) ||
+                (segment &&
+                 !covers(*segment, slice->ub.dest_addr, slice->length))) {
                 // A target that could not be resolved (its exporter
                 // restarted or rejected the handshake) or whose buffers do
                 // not cover the address is fetched from metadata again
                 // before its slices fail: resolveSegment() allows that once
-                // per cooldown, so a stale descriptor heals by itself.
+                // per cooldown, so a stale descriptor heals by itself. An
+                // unreachable failure gets no immediate forced retry: its
+                // 1 s cooldown forbids forced fetches and handshakes.
                 target_of(slice, /*force=*/true);
             }
         }

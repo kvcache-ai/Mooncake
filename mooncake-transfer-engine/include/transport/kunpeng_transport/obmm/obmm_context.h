@@ -220,11 +220,15 @@ class ObmmContext : public UbContext {
         // Steady clock nanoseconds of the last submit that used the buffers.
         mutable std::atomic<int64_t> last_used_ns{0};
     };
-    // A target whose last resolve of `source` failed, and why.
+    // A target whose last resolve of `source` failed, and why. `at` is when
+    // the attempt finished. `unreachable` marks a failure where the exporter
+    // could not be reached, rather than one that answered and rejected or
+    // mismatched.
     struct ResolveFailure {
         std::shared_ptr<const UbTransport::SegmentDesc> source;
         std::chrono::steady_clock::time_point at;
         std::string error;
+        bool unreachable = false;
     };
 
     // Where [va, va+length) lies in the exported device, found from the
@@ -237,10 +241,12 @@ class ObmmContext : public UbContext {
                                            uint64_t size_override);
     std::shared_ptr<ObmmMapping> sharedMapping(const std::string& path);
     // The resolved buffers of a target, rebuilt when the metadata cache holds
-    // a newer descriptor. Returns nullptr and sets `error` on failure.
-    std::shared_ptr<const ResolvedSegment> resolveSegment(SegmentID target_id,
-                                                          bool force,
-                                                          std::string& error);
+    // a newer descriptor. Returns nullptr and sets `error` on failure, and
+    // sets `*unreachable` (if non-null) when the failure is due to an
+    // unreachable exporter or its unreachable cooldown.
+    std::shared_ptr<const ResolvedSegment> resolveSegment(
+        SegmentID target_id, bool force, std::string& error,
+        bool* unreachable = nullptr);
     // Copies slices[0, count) as one buffer: they are consecutive slices of
     // one task, so their source and target ranges are contiguous. Returns 0
     // or an ERR_* code. No lock is held while the bytes move.
@@ -269,19 +275,23 @@ class ObmmContext : public UbContext {
     // the deployment unimport the device.
     void sweepIdleResolved();
     // Fills the resolved buffers of `desc`; false and sets `error` when one
-    // of them cannot be resolved. Fills `out` in place, since ResolvedSegment
+    // of them cannot be resolved, setting `unreachable` when the failure was
+    // reaching an exporter. Fills `out` in place, since ResolvedSegment
     // cannot be moved.
     bool buildResolved(std::shared_ptr<UbTransport::SegmentDesc> desc,
-                       ResolvedSegment& out, std::string& error);
+                       ResolvedSegment& out, std::string& error,
+                       bool& unreachable);
     // Asks the exporter of `device` whether it still exports it and checks
     // that `mirror` shows the device the exporter describes: same size, and
     // a header with the boot ID `boot_id`, which the descriptor of the buffer
     // names and which the exporter must report as well. Returns false and
     // sets `error` when the peer rejects, reports another run, cannot be
-    // reached, or the mirror differs.
+    // reached, or the mirror differs. On failure `unreachable` is true only
+    // when the exporter could not be reached (no reply), not when it
+    // answered and rejected or mismatched.
     bool verifyMirror(const std::string& server_name, const std::string& device,
                       const ObmmMapping& mirror, uint64_t boot_id,
-                      std::string& error);
+                      std::string& error, bool& unreachable);
     static std::string hostOf(const std::string& server_name);
 
     // The exclusive lock on the exported device, held until deconstruct().
@@ -306,8 +316,9 @@ class ObmmContext : public UbContext {
     std::mutex mapping_mutex_;
     std::unordered_map<std::string, std::weak_ptr<ObmmMapping>> mappings_;
 
-    // Guarded by resolve_mutex_: resolved_ is read under the shared lock, and
-    // the other two maps only under the exclusive one.
+    // Guarded by resolve_mutex_: resolved_ and resolve_failed_ are read under
+    // the shared lock; all three maps are modified only under the exclusive
+    // one.
     std::unordered_map<SegmentID, std::shared_ptr<const ResolvedSegment>>
         resolved_;
     std::unordered_map<SegmentID, ResolveFailure> resolve_failed_;

@@ -149,15 +149,35 @@ class HandshakeNetwork {
         std::lock_guard<std::mutex> lock(mutex_);
         handlers_.erase(server_name);
     }
+    // How long a handshake to a stopped (unreachable) server takes before
+    // failing with an empty reply_msg, like a connection timeout.
+    void setUnreachableDelay(const std::string& server_name,
+                             std::chrono::milliseconds delay) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        unreachable_delay_[server_name] = delay;
+    }
     int send(const std::string& server_name, const HandShakeDesc& local,
              HandShakeDesc& peer) {
         handshakes_.fetch_add(1, std::memory_order_relaxed);
         UbTransport* transport = nullptr;
+        std::chrono::milliseconds unreachable_delay{0};
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            handshakes_by_server_[server_name]++;
             auto it = handlers_.find(server_name);
-            if (it == handlers_.end()) return ERR_METADATA;
-            transport = it->second;
+            if (it == handlers_.end()) {
+                auto delay = unreachable_delay_.find(server_name);
+                if (delay != unreachable_delay_.end())
+                    unreachable_delay = delay->second;
+            } else {
+                transport = it->second;
+            }
+        }
+        if (!transport) {
+            // Never sleep while holding the network mutex.
+            if (unreachable_delay.count() > 0)
+                std::this_thread::sleep_for(unreachable_delay);
+            return ERR_METADATA;
         }
         int rc = transport->onSetupConnections(local, peer);
         if (rc && peer.reply_msg.empty()) {
@@ -168,10 +188,17 @@ class HandshakeNetwork {
     int handshakes() const {
         return handshakes_.load(std::memory_order_relaxed);
     }
+    int handshakes(const std::string& server_name) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = handshakes_by_server_.find(server_name);
+        return it == handshakes_by_server_.end() ? 0 : it->second;
+    }
 
    private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::map<std::string, UbTransport*> handlers_;
+    std::map<std::string, std::chrono::milliseconds> unreachable_delay_;
+    std::map<std::string, int> handshakes_by_server_;
     std::atomic<int> handshakes_{0};
 };
 
@@ -1713,6 +1740,284 @@ TEST_F(UbObmmTest, FailedHandshakeReleasesTheMirror) {
     }
     EXPECT_TRUE(completed);
     EXPECT_EQ(std::memcmp(b.pool(), payload.data(), payload.size()), 0);
+}
+
+// A handshake to a dead exporter that takes ~300 ms to fail records its
+// failure cooldown when the attempt ends: consecutive submits during the
+// 1 s unreachable cooldown make no further handshake and return quickly.
+TEST_F(UbObmmTest, SlowUnreachableExporterCostsOneHandshakePerCooldown) {
+    TempDevice dev_a, dev_b;
+    const std::string kDeadName = "10.0.0.2:12001";
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node b(store_, network_, kDeadName, dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+    ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+    // Keep B's descriptor published in metadata, but stop answering its
+    // handshakes slowly (a connect timeout) rather than at once.
+    network_->stop(kDeadName);
+    network_->setUnreachableDelay(kDeadName, std::chrono::milliseconds(300));
+
+    std::vector<char> payload(4096, 's');
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    auto target = a.transport->getSegmentID(kDeadName);
+    const uint64_t dest = reinterpret_cast<uint64_t>(b.pool());
+
+    TransferStatus status;
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target, dest,
+                         payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(network_->handshakes(kDeadName), 1);
+
+    const auto begin = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                             dest, payload.size(), &status),
+                  Status::OK());
+        EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    }
+    const auto later_elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_EQ(network_->handshakes(kDeadName), 1);
+    // Later submits must not pay even one more 300 ms handshake. The budget
+    // is below a single delayed handshake, while five cached failures take
+    // only a few milliseconds.
+    EXPECT_LT(later_elapsed, std::chrono::milliseconds(250));
+}
+
+// A batch with an unreachable target and a healthy one completes the healthy
+// target's slices and fails only the dead target's; further batches during
+// the cooldown add no handshake to the dead exporter.
+TEST_F(UbObmmTest, BatchWithDeadAndHealthyTargetsDoesNotRetryDeadInCooldown) {
+    TempDevice dev_a, dev_dead, dev_ok;
+    const std::string kDeadName = "10.0.0.2:12001";
+    const std::string kOkName = "10.0.0.3:12001";
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_dead.path() + "=" + dev_dead.path() +
+                           ",10.0.0.3:" + dev_ok.path() + "=" + dev_ok.path());
+    globalConfig().slice_size = 4096;
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node dead(store_, network_, kDeadName, dev_dead.path());
+    Node ok(store_, network_, kOkName, dev_ok.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(dead.install_rc, 0);
+    ASSERT_EQ(ok.install_rc, 0);
+    ASSERT_EQ(dead.registerBuffer(dead.pool(), 1 << 20), 0);
+    ASSERT_EQ(ok.registerBuffer(ok.pool(), 1 << 20), 0);
+    network_->stop(kDeadName);
+
+    auto payload = pattern(16 << 10, 12);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    auto dead_target = a.transport->getSegmentID(kDeadName);
+    auto ok_target = a.transport->getSegmentID(kOkName);
+    const uint64_t dead_addr = reinterpret_cast<uint64_t>(dead.pool());
+    const uint64_t ok_addr = reinterpret_cast<uint64_t>(ok.pool());
+
+    std::vector<TransferRequest> requests = {
+        makeRequest(TransferRequest::WRITE, payload.data(), dead_target,
+                    dead_addr, payload.size()),
+        makeRequest(TransferRequest::WRITE, payload.data(), ok_target, ok_addr,
+                    payload.size())};
+    for (int round = 0; round < 3; ++round) {
+        auto statuses = a.transferBatch(requests);
+        ASSERT_EQ(statuses.size(), 2u);
+        EXPECT_EQ(statuses[0], TransferStatusEnum::FAILED);
+        EXPECT_EQ(statuses[1], TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(std::memcmp(ok.pool(), payload.data(), payload.size()), 0);
+        EXPECT_EQ(network_->handshakes(kDeadName), 1);
+    }
+}
+
+// After the unreachable cooldown, a restarted and republished exporter heals
+// by itself through a normal submit (no manual force_update).
+TEST_F(UbObmmTest, UnreachableTargetHealsAfterCooldownAndRestart) {
+    TempDevice dev_a, dev_b;
+    const std::string kPeerName = "10.0.0.2:12001";
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    ASSERT_EQ(a.install_rc, 0);
+    Transport::SegmentID target{};
+    std::vector<char> first(4096, 'f');
+    ASSERT_EQ(a.registerBuffer(first.data(), first.size()), 0);
+    {
+        Node b(store_, network_, kPeerName, dev_b.path());
+        ASSERT_EQ(b.install_rc, 0);
+        ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+        target = a.transport->getSegmentID(kPeerName);
+        const uint64_t old_addr = reinterpret_cast<uint64_t>(b.pool());
+        network_->stop(kPeerName);
+
+        TransferStatus status;
+        ASSERT_EQ(a.transfer(TransferRequest::WRITE, first.data(), target,
+                             old_addr, first.size(), &status),
+                  Status::OK());
+        ASSERT_EQ(status.s, TransferStatusEnum::FAILED);
+        ASSERT_EQ(network_->handshakes(kPeerName), 1);
+    }
+
+    // Restart on the same device with a new boot ID and republish.
+    Node restarted(store_, network_, kPeerName, dev_b.path());
+    ASSERT_EQ(restarted.install_rc, 0);
+    ASSERT_EQ(restarted.registerBuffer(restarted.pool(), 1 << 20), 0);
+    const uint64_t new_addr = reinterpret_cast<uint64_t>(restarted.pool());
+    auto payload = pattern(64 << 10, 17);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    std::fill(payload.begin(), payload.end(), 'r');
+
+    TransferStatus status;
+    bool completed = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!completed && std::chrono::steady_clock::now() < deadline) {
+        a.transfer(TransferRequest::WRITE, payload.data(), target, new_addr,
+                   payload.size(), &status);
+        completed = status.s == TransferStatusEnum::COMPLETED;
+        if (!completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_EQ(std::memcmp(restarted.pool(), payload.data(), payload.size()), 0);
+}
+
+// While an unreachable failure is still cooling down, a newer descriptor
+// that is already in the metadata cache is resolved at once.
+TEST_F(UbObmmTest, NewerCachedDescriptorResolvesDuringUnreachableCooldown) {
+    TempDevice dev_a, dev_b;
+    const std::string kPeerName = "10.0.0.2:12001";
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node b(store_, network_, kPeerName, dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+    ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+    const uint64_t buffer_addr = reinterpret_cast<uint64_t>(b.pool());
+    auto target = a.transport->getSegmentID(kPeerName);
+
+    network_->stop(kPeerName);
+    std::vector<char> payload(4096, 'n');
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    TransferStatus status;
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                         buffer_addr, payload.size(), &status),
+              Status::OK());
+    ASSERT_EQ(status.s, TransferStatusEnum::FAILED);
+    ASSERT_EQ(network_->handshakes(kPeerName), 1);
+
+    // B republishes the buffer at another device offset, and something other
+    // than this submit puts the newer descriptor into A's metadata cache.
+    publishMovedBuffer(b, dev_b, buffer_addr);
+    ASSERT_NE(a.metadata->getSegmentDescByID(target, /*force_update=*/true),
+              nullptr);
+    network_->serve(kPeerName, b.transport.get());
+
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                         buffer_addr, payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(network_->handshakes(kPeerName), 2);
+    std::vector<char> bytes(4096, 0);
+    dev_b.read(4 << 20, bytes.data(), bytes.size());
+    EXPECT_EQ(bytes, payload);
+}
+
+// An exporter that is reached but rejects the handshake uses the 100 ms
+// cooldown, not the 1 s unreachable cooldown, and still forced-refreshes.
+TEST_F(UbObmmTest, RejectedHandshakeUsesShortCooldownAndForcedRefresh) {
+    TempDevice dev_a, dev_b, other_dev;
+    const std::string kPeerName = "10.0.0.2:12001";
+    // Map both token devices to B's device file so A can map the mirror; B
+    // itself rejects a handshake that names other_dev (reply_msg non-empty).
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path() +
+                           ",10.0.0.2:" + other_dev.path() + "=" +
+                           dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node b(store_, network_, kPeerName, dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+    ASSERT_EQ(b.registerBuffer(b.pool(), 1 << 20), 0);
+
+    auto desc = std::make_shared<TransferMetadata::SegmentDesc>(
+        *b.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
+    desc->buffers.at(0).tseg = {
+        ObmmSegmentToken{other_dev.path(), obmm::kDeviceHeaderSize, b.boot_id()}
+            .encode()};
+    desc->rebuildBufferRangeIndex();
+    ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, kPeerName,
+                                          std::move(desc)),
+              0);
+    ASSERT_EQ(b.metadata->updateLocalSegmentDesc(), 0);
+
+    std::vector<char> payload(4096, 'j');
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    auto target = a.transport->getSegmentID(kPeerName);
+    ASSERT_NE(a.metadata->getSegmentDescByID(target, /*force_update=*/true),
+              nullptr);
+    const uint64_t dest = reinterpret_cast<uint64_t>(b.pool());
+
+    TransferStatus status;
+    ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target, dest,
+                         payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    // A rejection leaves reply_msg set: the first submit tries once, then
+    // once more through the forced metadata refresh (which gets a new
+    // descriptor pointer for the same metadata).
+    const int after_first = network_->handshakes(kPeerName);
+    EXPECT_EQ(after_first, 2);
+
+    // Inside the short cooldown neither the cached-descriptor path nor the
+    // forced-refresh path sends another handshake.
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                             dest, payload.size(), &status),
+                  Status::OK());
+        EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    }
+    EXPECT_EQ(network_->handshakes(kPeerName), after_first);
+
+    // The next retry comes after ~100 ms, well before the 1 s unreachable
+    // cooldown; poll instead of assuming an exact retry instant.
+    int after_cooldown = after_first;
+    const auto retry_by =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    while (after_cooldown == after_first &&
+           std::chrono::steady_clock::now() < retry_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        a.transfer(TransferRequest::WRITE, payload.data(), target, dest,
+                   payload.size(), &status);
+        after_cooldown = network_->handshakes(kPeerName);
+    }
+    EXPECT_GT(after_cooldown, after_first);
+
+    // Fix B's token to name its own exported device: the forced refresh
+    // after a failure picks up the new descriptor and completes.
+    auto fixed = std::make_shared<TransferMetadata::SegmentDesc>(
+        *b.metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
+    fixed->buffers.at(0).tseg = {
+        ObmmSegmentToken{dev_b.path(), obmm::kDeviceHeaderSize, b.boot_id()}
+            .encode()};
+    fixed->rebuildBufferRangeIndex();
+    ASSERT_EQ(b.metadata->addLocalSegment(LOCAL_SEGMENT_ID, kPeerName,
+                                          std::move(fixed)),
+              0);
+    ASSERT_EQ(b.metadata->updateLocalSegmentDesc(), 0);
+
+    bool completed = false;
+    const auto recover_by =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!completed && std::chrono::steady_clock::now() < recover_by) {
+        a.transfer(TransferRequest::WRITE, payload.data(), target, dest,
+                   payload.size(), &status);
+        completed = status.s == TransferStatusEnum::COMPLETED;
+        if (!completed)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(completed);
 }
 
 // A mirror that no transfer used for the idle time is unmapped.
