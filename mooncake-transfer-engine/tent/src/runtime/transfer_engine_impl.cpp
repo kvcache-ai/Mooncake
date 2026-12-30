@@ -475,7 +475,7 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
     // rpc_server_threads, use several so attachments can be read in parallel.
     size_t rpc_server_threads = 1;
     const size_t rpc_threads_default =
-        transports.enabled[TCP].value_or(false)
+        transports.isEnabled(TCP)
             ? std::min<size_t>(
                   8, std::max<size_t>(4, std::thread::hardware_concurrency()))
             : 1;

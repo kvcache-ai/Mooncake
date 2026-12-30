@@ -659,6 +659,31 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/rdma/bind_address", ""), "10.0.0.2");
 }
 
+TEST(TransferEngineConfigOverrideTest, RpcThreadDefaultFollowsTcpDefault) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", nullptr);
+    EnvVarGuard threads("MC_TENT_RPC_THREADS", nullptr);
+    auto rpc_threads = [](std::optional<bool> tcp_enable) {
+        auto config = std::make_shared<Config>();
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("transports/rdma/enable", false);
+        config->set("metrics/enabled", false);
+        if (tcp_enable) config->set("transports/tcp/enable", *tcp_enable);
+        TransferEngine engine(config);
+        std::string report;
+        if (!engine.available() || !engine.getConfigReportJson(report).ok())
+            return 0;
+        return json::parse(report)
+            .at("settings")
+            .at("mooncake.tent.rpc_server_threads")
+            .at("effective")
+            .get<int>();
+    };
+    EXPECT_GE(rpc_threads(true), 4);
+    EXPECT_EQ(rpc_threads(std::nullopt), rpc_threads(true));
+    EXPECT_EQ(rpc_threads(false), 1);
+}
+
 TEST(TransferEngineConfigOverrideTest, TentDocumentAppliesForcePolicy) {
     EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
     EnvVarGuard conf("MC_TENT_CONF", R"({"transports/force_tcp":true,
