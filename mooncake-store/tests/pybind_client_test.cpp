@@ -2640,6 +2640,230 @@ TEST_F(RealClientTest,
     ASSERT_EQ(py_client_->unregister_buffer(dst_slow.data()), 0);
 }
 
+TEST_F(RealClientTest, GetIntoRangesRetiredScatterSourceKeepsOriginalDeadline) {
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    char path[] = "/tmp/mooncake_ranged_retired_src_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    constexpr int kLeaseMs = 600;
+    const std::string owner = "localhost:17963";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kDiskObjSize = 512 * 1024;
+    constexpr size_t kSlowChunkSize = 256 * 1024;
+    ReplicateConfig dfs_config;
+    dfs_config.replica_num = 1;
+    dfs_config.dfs_replica_num = 1;
+
+    const std::string key_slow = "ranged_retired_slow_disk";
+    const std::string key_calib = "ranged_retired_calib_disk";
+    std::string slow_payload(kDiskObjSize, 'S');
+    std::string calib_payload(kDiskObjSize, 'C');
+    ASSERT_EQ(py_client_->put(key_slow, slow_payload, dfs_config), 0);
+    ASSERT_EQ(py_client_->put(key_calib, calib_payload, dfs_config), 0);
+    ASSERT_EQ(
+        py_client_->batch_replica_clear({key_slow, key_calib}, owner).size(),
+        2u);
+
+    std::string dst_mem(128, '.');
+    std::string dst_slow(kSlowChunkSize, '.');
+    ASSERT_EQ(py_client_->register_buffer(dst_mem.data(), dst_mem.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst_slow.data(), dst_slow.size()), 0);
+
+    // Calibrate marginal DFS range cost to target ~70% of kLeaseMs (past
+    // refresh_at at 50% yet safely before the original expires_at at 100%).
+    constexpr size_t kCalibExtraRanges = 32;
+    std::vector<size_t> calib1_dst(1, 0), calib1_src(1, 0),
+        calib1_sz(1, kSlowChunkSize);
+    std::vector<size_t> calib33_dst(1 + kCalibExtraRanges, 0),
+        calib33_src(1 + kCalibExtraRanges, 0),
+        calib33_sz(1 + kCalibExtraRanges, kSlowChunkSize);
+    (void)py_client_->get_into_ranges({dst_slow.data()}, {{key_calib}},
+                                      {{calib33_dst}}, {{calib33_src}},
+                                      {{calib33_sz}}, nullptr);
+    const auto base_start = std::chrono::steady_clock::now();
+    auto base_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib1_dst}}, {{calib1_src}},
+        {{calib1_sz}}, nullptr);
+    const auto base_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - base_start)
+                             .count();
+    ASSERT_EQ(base_res.size(), 1u);
+    const auto calib_start = std::chrono::steady_clock::now();
+    auto calib_res = py_client_->get_into_ranges(
+        {dst_slow.data()}, {{key_calib}}, {{calib33_dst}}, {{calib33_src}},
+        {{calib33_sz}}, nullptr);
+    const auto calib_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - calib_start)
+                              .count();
+    ASSERT_EQ(calib_res.size(), 1u);
+    const int64_t marginal_us = std::max<int64_t>(1, calib_us - base_us);
+    constexpr int64_t kTargetWithinDeadlineMs = (kLeaseMs * 70) / 100;
+    constexpr size_t kMaxSlowRanges = 524288;
+    size_t slow_ranges = std::clamp<size_t>(
+        static_cast<size_t>(
+            (kCalibExtraRanges * kTargetWithinDeadlineMs * 1000LL) /
+            marginal_us),
+        64, kMaxSlowRanges);
+
+    auto& metrics = MasterMetricManager::instance();
+    const std::string original(64, 'A');
+    const std::string replacement(64, 'B');
+
+    struct RunResult {
+        std::vector<std::vector<std::vector<int64_t>>> res;
+        int64_t elapsed_ms = 0;
+        int64_t bq_before = 0;
+        int64_t bq_after_upsert = 0;
+        int64_t bq_after_call = 0;
+        int upsert_rc = -1;
+        bool observed_upfront_bq = false;
+    };
+    auto run_with_mid_call_upsert = [&](const std::string& key_mem,
+                                        size_t ranges) -> RunResult {
+        RunResult out;
+        EXPECT_EQ(py_client_->put(key_mem, std::span<const char>(original)), 0);
+        std::fill(dst_mem.begin(), dst_mem.end(), '.');
+        std::vector<size_t> slow_dst(ranges, 0);
+        std::vector<size_t> slow_src(ranges, 0);
+        std::vector<size_t> slow_sz(ranges, kSlowChunkSize);
+
+        out.bq_before = metrics.get_batch_get_replica_list_requests();
+        std::atomic<bool> call_done{false};
+        std::thread upsert_thread([&]() {
+            const auto wait_deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!call_done.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < wait_deadline) {
+                if (metrics.get_batch_get_replica_list_requests() >
+                    out.bq_before) {
+                    out.observed_upfront_bq = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!out.observed_upfront_bq) return;
+            // Allow the in-proc upfront BatchQuery response to complete and
+            // plan the first memory group before replacing the replica.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            out.upsert_rc =
+                py_client_->upsert(key_mem, std::span<const char>(replacement));
+            out.bq_after_upsert = metrics.get_batch_get_replica_list_requests();
+        });
+
+        const auto start = std::chrono::steady_clock::now();
+        // Buffer 0 plans key_mem with the original replica before slow DFS I/O;
+        // Buffer 2 plans key_mem again after renewal sees the upserted replica.
+        out.res = py_client_->get_into_ranges(
+            {dst_mem.data(), dst_slow.data(), dst_mem.data()},
+            {{key_mem}, {key_slow}, {key_mem}}, {{{0}}, {slow_dst}, {{64}}},
+            {{{0}}, {slow_src}, {{0}}}, {{{64}}, {slow_sz}, {{64}}}, nullptr);
+        out.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+        call_done.store(true, std::memory_order_release);
+        upsert_thread.join();
+        out.bq_after_call = metrics.get_batch_get_replica_list_requests();
+        return out;
+    };
+
+    // Phase 1: renewal sees the replaced replica past refresh_at, while the
+    // original deadline is still live. The first scatter read must succeed on
+    // the retired source ('A') and the post-renewal group must read the new
+    // replica ('B'), proving renewal observed the upsert without failing the
+    // retired source early.
+    bool verified_before_deadline = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const std::string key_mem =
+            "ranged_retired_live_" + std::to_string(attempt);
+        auto run = run_with_mid_call_upsert(key_mem, slow_ranges);
+        ASSERT_TRUE(run.observed_upfront_bq);
+        ASSERT_EQ(run.upsert_rc, 0);
+        ASSERT_EQ(run.res.size(), 3u);
+
+        const bool upsert_before_renewal =
+            run.bq_after_upsert == run.bq_before + 1;
+        const bool renewed_during_call = run.bq_after_call >= run.bq_before + 2;
+        if (upsert_before_renewal && renewed_during_call &&
+            run.elapsed_ms >= kLeaseMs / 2 + 50 &&
+            run.elapsed_ms < kLeaseMs - 80) {
+            EXPECT_EQ(run.res[0][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(0, 64), original);
+            EXPECT_EQ(run.res[2][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(64, 64), replacement);
+            verified_before_deadline = true;
+            break;
+        }
+        // Proportional scaling toward the window midpoint avoids 2x/0.5x
+        // oscillation around [0.5*TTL, TTL).
+        const int64_t observed_ms = std::max<int64_t>(1, run.elapsed_ms);
+        size_t next_ranges = static_cast<size_t>(
+            (static_cast<int64_t>(slow_ranges) * kTargetWithinDeadlineMs) /
+            observed_ms);
+        if (next_ranges == slow_ranges) {
+            next_ranges = run.elapsed_ms < kTargetWithinDeadlineMs
+                              ? slow_ranges + 16
+                              : std::max<size_t>(16, slow_ranges / 2);
+        }
+        slow_ranges = std::clamp<size_t>(next_ranges, 16, kMaxSlowRanges);
+    }
+    ASSERT_TRUE(verified_before_deadline);
+
+    // Phase 2: once slow DFS I/O pushes completion past the original deadline,
+    // the retired source must NOT have been renewed and must fail with
+    // LEASE_EXPIRED, while the post-renewal group reading the new replica
+    // continues to succeed.
+    size_t expired_ranges =
+        std::clamp<size_t>((slow_ranges * 22) / 10, 64, kMaxSlowRanges);
+    bool verified_past_deadline = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const std::string key_mem =
+            "ranged_retired_expired_" + std::to_string(attempt);
+        auto run = run_with_mid_call_upsert(key_mem, expired_ranges);
+        ASSERT_TRUE(run.observed_upfront_bq);
+        ASSERT_EQ(run.upsert_rc, 0);
+        ASSERT_EQ(run.res.size(), 3u);
+
+        if (run.bq_after_upsert == run.bq_before + 1 &&
+            run.bq_after_call >= run.bq_before + 2 &&
+            run.elapsed_ms >= kLeaseMs + 100) {
+            EXPECT_EQ(run.res[0][0],
+                      (std::vector<int64_t>{toInt(ErrorCode::LEASE_EXPIRED)}));
+            EXPECT_EQ(run.res[2][0], (std::vector<int64_t>{64}));
+            EXPECT_EQ(dst_mem.substr(64, 64), replacement);
+            verified_past_deadline = true;
+            break;
+        }
+        expired_ranges = std::min<size_t>(expired_ranges * 2, kMaxSlowRanges);
+    }
+    ASSERT_TRUE(verified_past_deadline);
+
+    ASSERT_EQ(py_client_->unregister_buffer(dst_mem.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst_slow.data()), 0);
+}
+
 // Test Get Operation will fail if the lease has expired.
 // Set the lease time to 1ms and use large data size to ensure the lease will
 // expire.

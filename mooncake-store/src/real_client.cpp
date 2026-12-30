@@ -5974,6 +5974,13 @@ RealClient::get_into_ranges_internal(
     };
     std::deque<ScatterLease> scatter_leases;
     std::unordered_map<std::string, ScatterLease *> active_scatter_leases;
+    auto next_scatter_refresh_at = std::chrono::steady_clock::time_point::max();
+    auto note_scatter_refresh =
+        [&](std::chrono::steady_clock::time_point refresh_at) {
+            if (refresh_at < next_scatter_refresh_at) {
+                next_scatter_refresh_at = refresh_at;
+            }
+        };
     auto sync_active_scatter_lease =
         [&](const std::string &key, const RangedReadMetadata &metadata,
             std::chrono::steady_clock::time_point refresh_at,
@@ -5988,15 +5995,12 @@ RealClient::get_into_ranges_internal(
                 lease_ptr->expires_at = std::max(
                     lease_ptr->expires_at, metadata.query_result.lease_timeout);
                 lease_ptr->refresh_at = refresh_at;
+                note_scatter_refresh(lease_ptr->refresh_at);
             } else {
-                // Keep the retired ScatterLease alive in scatter_leases for
-                // already-planned transfers, and detach it so any later
-                // scatter group starts a fresh lease. If the planned source is
-                // no longer advertised by master, mark an error before
-                // submission so we never read from a retired buffer address.
-                if (!sources_live) {
-                    lease_ptr->error = ErrorCode::LEASE_EXPIRED;
-                }
+                // Keep the retired ScatterLease alive in scatter_leases with
+                // its original deadline (a drained or leased-upserted source
+                // remains protected on master until read_deadline), and detach
+                // it so any later scatter group starts a fresh lease.
                 lease_ptr->renewable = false;
                 active_scatter_leases.erase(active_it);
             }
@@ -6008,6 +6012,7 @@ RealClient::get_into_ranges_internal(
             auto *lease_ptr = active_it->second;
             if (now < lease_ptr->expires_at) {
                 lease_ptr->refresh_at = now + (lease_ptr->expires_at - now) / 2;
+                note_scatter_refresh(lease_ptr->refresh_at);
             }
         };
     auto retire_active_scatter_lease = [&](const std::string &key,
@@ -6023,12 +6028,24 @@ RealClient::get_into_ranges_internal(
 
     auto any_active_scatter_due =
         [&](std::chrono::steady_clock::time_point now) {
-            return std::ranges::any_of(
-                active_scatter_leases, [&](const auto &item) {
-                    const auto *lease = item.second;
-                    return lease->renewable && !lease->error &&
-                           now < lease->expires_at && now >= lease->refresh_at;
-                });
+            if (now < next_scatter_refresh_at) return false;
+            auto next_min = std::chrono::steady_clock::time_point::max();
+            bool due = false;
+            for (const auto &[key, lease] : active_scatter_leases) {
+                (void)key;
+                if (!lease->renewable || lease->error ||
+                    now >= lease->expires_at) {
+                    continue;
+                }
+                if (lease->refresh_at < next_min) {
+                    next_min = lease->refresh_at;
+                }
+                if (now >= lease->refresh_at) {
+                    due = true;
+                }
+            }
+            next_scatter_refresh_at = next_min;
+            return due;
         };
     auto is_transient_query_error = [](ErrorCode err) {
         return err == ErrorCode::RPC_FAIL || err == ErrorCode::RPC_TIMEOUT ||
@@ -6098,7 +6115,7 @@ RealClient::get_into_ranges_internal(
                     return {};
                 }
                 if (matched == queried->replicas.end()) {
-                    retire_active_scatter_lease(key, ErrorCode::LEASE_EXPIRED);
+                    retire_active_scatter_lease(key, std::nullopt);
                 }
                 return tl::unexpected(ErrorCode::LEASE_EXPIRED);
             }
@@ -6379,6 +6396,7 @@ RealClient::get_into_ranges_internal(
                     lease.expires_at = metadata.query_result.lease_timeout;
                     lease.refresh_at = entry.refresh_at;
                     active_scatter_leases.emplace(keys[j], &lease);
+                    note_scatter_refresh(lease.refresh_at);
                     lease_ptr = &lease;
                 } else {
                     lease_ptr = active_it->second;
@@ -6538,6 +6556,7 @@ RealClient::get_into_ranges_internal(
                 if (refreshed_at < lease.expires_at) {
                     lease.refresh_at =
                         refreshed_at + (lease.expires_at - refreshed_at) / 2;
+                    note_scatter_refresh(lease.refresh_at);
                 }
                 continue;
             }
@@ -6546,6 +6565,7 @@ RealClient::get_into_ranges_internal(
                     refreshed_at < lease.expires_at) {
                     lease.refresh_at =
                         refreshed_at + (lease.expires_at - refreshed_at) / 2;
+                    note_scatter_refresh(lease.refresh_at);
                 } else {
                     lease.error = refreshed[i].error();
                     lease.renewable = false;
@@ -6553,17 +6573,14 @@ RealClient::get_into_ranges_internal(
                 continue;
             }
             // Only a query that still advertises the planned sources can
-            // renew them. If the planned source disappeared on master, mark an
-            // error so pre-submission or completion never trusts a retired
-            // buffer address.
-            const bool sources_live = all_sources_present(lease, *refreshed[i]);
-            lease.renewable = refreshed_at < lease.expires_at && sources_live;
-            if (!sources_live) {
-                lease.error = ErrorCode::LEASE_EXPIRED;
-            } else if (lease.renewable) {
+            // renew them. A retired source keeps its original deadline.
+            lease.renewable = refreshed_at < lease.expires_at &&
+                              all_sources_present(lease, *refreshed[i]);
+            if (lease.renewable) {
                 lease.expires_at = refreshed[i]->lease_timeout;
                 lease.refresh_at =
                     lease_refresh_at(*refreshed[i], refreshed_at);
+                note_scatter_refresh(lease.refresh_at);
             }
         }
     };
@@ -6572,13 +6589,7 @@ RealClient::get_into_ranges_internal(
     // fast memory-only paths stay on the single upfront BatchQuery.
     if (allow_query_refresh && !active_scatter_leases.empty()) {
         const auto now = std::chrono::steady_clock::now();
-        const bool needs_refresh =
-            std::ranges::any_of(active_scatter_leases, [&](const auto &entry) {
-                const auto *lease = entry.second;
-                return lease->renewable && !lease->error &&
-                       now >= lease->refresh_at;
-            });
-        if (needs_refresh) refresh_leases();
+        if (any_active_scatter_due(now)) refresh_leases();
     }
     // Choose only compatible contiguous-output groups. Both ordinary and
     // snapshot reads share this planner and preserve their lease semantics.
