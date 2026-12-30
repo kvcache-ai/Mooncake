@@ -1294,9 +1294,9 @@ TEST_F(PendingHandshakeTest, ConstructedPrefixGetsCurrentCompletionContext) {
 TEST_F(PendingHandshakeTest,
        SubmitPostSendFailureWithNullBadWrFailsAllSlicesAndRefundsDepth) {
     auto endpoint = peers[0].context->findEndpoint(paths[0]);
-    RdmaEndPointTestPeer::FakePostSend posting(
-        *endpoint, *peers[0].worker_pool, {}, /*qp_count=*/1,
-        /*max_wr_depth=*/4);
+    RdmaEndPointTestPeer::FakePostSend posting(*endpoint, *peers[0].worker_pool,
+                                               {}, /*qp_count=*/1,
+                                               /*max_wr_depth=*/4);
     posting.fail_rc = EINVAL;
     posting.fail_at_index = -1;
 
@@ -1325,9 +1325,9 @@ TEST_F(PendingHandshakeTest,
 TEST_F(PendingHandshakeTest,
        SubmitPostSendPartialFailureRefundsOnlyUnpostedSlices) {
     auto endpoint = peers[0].context->findEndpoint(paths[0]);
-    RdmaEndPointTestPeer::FakePostSend posting(
-        *endpoint, *peers[0].worker_pool, {}, /*qp_count=*/1,
-        /*max_wr_depth=*/4);
+    RdmaEndPointTestPeer::FakePostSend posting(*endpoint, *peers[0].worker_pool,
+                                               {}, /*qp_count=*/1,
+                                               /*max_wr_depth=*/4);
     posting.fail_rc = EIO;
     posting.fail_at_index = 1;
 

@@ -1468,9 +1468,9 @@ int RdmaEndPoint::submitPostSend(
         size_t posted = static_cast<size_t>(wr_count);
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
-            const bool bad_wr_in_range =
-                bad_wr != nullptr && bad_wr >= wr_list.data() &&
-                bad_wr < wr_list.data() + wr_count;
+            const bool bad_wr_in_range = bad_wr != nullptr &&
+                                         bad_wr >= wr_list.data() &&
+                                         bad_wr < wr_list.data() + wr_count;
             posted = bad_wr_in_range
                          ? static_cast<size_t>(bad_wr - wr_list.data())
                          : 0;
