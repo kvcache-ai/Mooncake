@@ -38,8 +38,7 @@ add_executable(tebench ${TEBENCH_SOURCES})
 target_link_libraries(tebench PUBLIC transfer_engine)
 if(USE_TENT)
   target_compile_definitions(tebench PRIVATE USE_TENT)
-  # tent_link_group's interface brings in the tent/ header search path.
-  target_link_libraries(tebench PUBLIC tent_link_group)
+  target_link_libraries(tebench PUBLIC tent_interface)
 else()
   # The classic backend still uses a couple of header-only helpers that live
   # under tent/include (SimpleRandom in utils.h, bindToSocket in
@@ -72,28 +71,31 @@ set_target_properties(
 if(BUILD_UNIT_TESTS)
   if(USE_TENT)
     add_executable(
-      tebench_tent_config_test tests/tent_config_test.cpp tent_backend.cpp
-                               bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_config_test
+      tests/tent_config_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
-      tebench_tent_config_test PRIVATE transfer_engine tent_link_group gtest
+      tebench_tent_config_test PRIVATE transfer_engine tent_interface gtest
                                        gtest_main)
     target_include_directories(tebench_tent_config_test
                                PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tebench_tent_config_test COMMAND tebench_tent_config_test)
 
     add_executable(
-      tebench_tent_layout_test tests/tent_layout_test.cpp tent_backend.cpp
-                               bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_layout_test
+      tests/tent_layout_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
-      tebench_tent_layout_test PRIVATE transfer_engine tent_link_group gtest
+      tebench_tent_layout_test PRIVATE transfer_engine tent_interface gtest
                                        gtest_main)
     target_include_directories(tebench_tent_layout_test
                                PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME tebench_tent_layout_test COMMAND tebench_tent_layout_test)
 
     add_executable(
-      tebench_tent_teardown_test tests/tent_teardown_test.cpp tent_backend.cpp
-                                 bench_runner.cpp split_output.cpp utils.cpp)
+      tebench_tent_teardown_test
+      tests/tent_teardown_test.cpp tent_backend.cpp bench_runner.cpp
+      split_output.cpp utils.cpp numa_first_touch.cpp)
     target_link_libraries(
       tebench_tent_teardown_test
       PRIVATE $<TARGET_PROPERTY:tebench,LINK_LIBRARIES> gtest gtest_main)
@@ -117,7 +119,7 @@ if(BUILD_UNIT_TESTS)
   if(USE_XPU)
     add_executable(tebench_xpu_data_test tests/xpu_data_test.cpp utils.cpp)
     target_link_libraries(
-      tebench_xpu_data_test PRIVATE transfer_engine tent_link_group gtest
+      tebench_xpu_data_test PRIVATE transfer_engine tent_interface gtest
                                     gtest_main)
     target_include_directories(tebench_xpu_data_test
                                PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

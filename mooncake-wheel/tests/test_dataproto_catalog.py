@@ -202,6 +202,10 @@ def test_catalog_append_replaces_managed_handle_ownership() -> None:
         ["a"],
         previous_handle=base,
         handle=appended,
+        expected_field_locations={
+            "input": [["manifest/base", 0]],
+            "value": [["manifest/replacement", 0]],
+        },
     )
     assert catalog.publish_append(
         "append-op",
@@ -1135,9 +1139,19 @@ def test_catalog_publish_append_rejects_reader_pinned_zero_refcount_fragment() -
     assert set(plan["handles"]) == {"manifest/replacement", "manifest/score"}
 
 
-def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() -> None:
-    initial = np.arange(2, dtype=np.float32).reshape(2, 1)
-    replaced = np.full((2, 1), 9.0, dtype=np.float32)
+@pytest.mark.parametrize(
+    "concurrent_write",
+    ["all-rows", "one-row", "one-field", "new-field"],
+)
+def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment(
+    concurrent_write: str,
+) -> None:
+    initial = np.array([[10.0], [20.0]], dtype=np.float32)
+    keys = ["k0", "k1"]
+    overwrite_all = concurrent_write == "all-rows"
+    replacement_field = "advantage" if concurrent_write == "new-field" else "score"
+    replacement_keys = keys if overwrite_all else keys[1:]
+    replaced = np.full((len(replacement_keys), 1), 99.0, dtype=np.float32)
 
     class TrackingAppendTransfer(AppendTransfer):
         def __init__(self, fragments: dict[str, dict]) -> None:
@@ -1153,20 +1167,23 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
             return None
 
     fragments = sharded_fragments(initial, 1)
+    source_fields = ["score"]
+    if concurrent_write == "one-field":
+        source_fields.append("mask")
+        fragments["manifest/s0"]["batch"]["mask"] = np.ones_like(initial)
     fragments["manifest/s1"] = {
-        "batch": {"score": replaced.copy()},
+        "batch": {replacement_field: replaced.copy()},
         "non_tensor_batch": {},
     }
     transfer = TrackingAppendTransfer(fragments)
     catalog = DataProtoCatalog()
-    keys = ["k0", "k1"]
 
     def direct_call(method, *args, **kwargs):
         return getattr(catalog, method)(*args, **kwargs)
 
     writer_client = DataProtoCatalogTransfer(transfer, direct_call)
     writer_client.register(
-        "train", keys, handle("s0", ["score"], batch_size=2, partition="train")
+        "train", keys, handle("s0", source_fields, batch_size=2, partition="train")
     )
     initial_plan = catalog.resolve("train", keys, ["score"])
     fragment_id, fragment_handle = next(iter(initial_plan["handles"].items()))
@@ -1181,18 +1198,29 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
             pinned.update(writer_client.resolve("train", keys, ["score"]))
             writer_client.register(
                 "train",
-                keys,
-                handle("s1", ["score"], batch_size=2, partition="train"),
+                replacement_keys,
+                handle(
+                    "s1",
+                    [replacement_field],
+                    batch_size=len(replacement_keys),
+                    partition="train",
+                ),
                 overwrite=True,
             )
         return direct_call(method, *args, **kwargs)
 
     appender_client = DataProtoCatalogTransfer(transfer, racing_call)
-    with pytest.raises(ValueError, match="stale DataProto append handle"):
+    expected_error = {
+        "all-rows": "stale DataProto append handle",
+        "one-row": "stale DataProto append row for key 'k1'",
+        "one-field": "stale DataProto append row for key 'k1'",
+        "new-field": "append field 'advantage' already exists for key 'k1'",
+    }[concurrent_write]
+    with pytest.raises(ValueError, match=expected_error):
         appender_client.append(
             fragment_id,
             fragment_handle,
-            BatchData(advantage=np.full((2, 1), 7.0, dtype=np.float32)),
+            BatchData(advantage=np.array([[101.0], [202.0]], dtype=np.float32)),
             partition="train",
             keys=keys,
             stage="advantage",
@@ -1205,11 +1233,18 @@ def test_catalog_transfer_append_rejects_reader_pinned_overwritten_fragment() ->
     assert transfer.cleaned == []
 
     writer_client.release_read(pinned["read_token"])
-    assert transfer.cleaned == ["manifest/s0"]
+    assert transfer.cleaned == (["manifest/s0"] if overwrite_all else [])
 
-    plan = catalog.resolve("train", keys)
-    assert plan["fields"] == ["score"]
-    assert set(plan["handles"]) == {"manifest/s1"}
-    result = writer_client.read("train", keys)
-    np.testing.assert_array_equal(result["batch"]["score"], replaced)
+    assert catalog.resolve("train", ["k0"])["fields"] == source_fields
+    result = writer_client.read("train", keys, source_fields)
+    expected_scores = (
+        replaced if overwrite_all else np.concatenate((initial[:1], replaced))
+    )
+    if concurrent_write == "new-field":
+        expected_scores = initial
+        winner = writer_client.read("train", ["k1"], ["advantage"])
+        np.testing.assert_array_equal(winner["batch"]["advantage"], replaced)
+    elif concurrent_write == "one-field":
+        np.testing.assert_array_equal(result["batch"]["mask"], np.ones_like(initial))
+    np.testing.assert_array_equal(result["batch"]["score"], expected_scores)
     appender_client.close()

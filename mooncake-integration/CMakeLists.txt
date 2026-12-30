@@ -123,6 +123,29 @@ if(WITH_TE)
     endif()
   endif()
 
+  if(BUILD_UNIT_TESTS)
+    set(_mc_py_test_ld_dirs "$<TARGET_FILE_DIR:transfer_engine>")
+    if(USE_TENT)
+      list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:tent_metrics>")
+    endif()
+    list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:asio_shared>")
+    if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+      list(APPEND _mc_py_test_ld_dirs
+           "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    list(JOIN _mc_py_test_ld_dirs ":" _mc_py_test_ld_path)
+    set(_mc_py_test_ld_path "${_mc_py_test_ld_path}:$ENV{LD_LIBRARY_PATH}")
+    add_test(
+      NAME classic_python_batch_status_timeout_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_FORCE_TCP=1
+        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
+    set_tests_properties(classic_python_batch_status_timeout_test
+                         PROPERTIES TIMEOUT 60)
+  endif()
+
   if(BUILD_UNIT_TESTS AND USE_TENT)
     add_test(
       NAME tent_python_send_probe_test
@@ -130,7 +153,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_send_probe.py)
     add_test(
@@ -139,7 +162,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_first_buffer.py)
     set_tests_properties(tent_python_first_buffer_test PROPERTIES TIMEOUT 60)
@@ -194,13 +217,17 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
   if(COMMAND mooncake_set_heavy_compile_target)
     mooncake_set_heavy_compile_target(store)
   endif()
-  # transfer_engine provides TENT through tent_link_group. Linking tent
-  # directly would move its dependencies outside that archive rescan group.
+  # transfer_engine provides TENT (tent_shared or tent_link_group). Linking
+  # static tent directly here would duplicate TENT singletons across DSOs.
   if(USE_ASCEND_DIRECT)
     target_link_libraries(
       store PUBLIC ascendcl transfer_engine glog::glog gflags::gflags
@@ -371,12 +398,18 @@ endif()
 if(WITH_TE)
   install(TARGETS engine LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                                  COMPONENT python)
-  # Co-locate libtent_metrics.so with the Python C extensions so engine.so and
-  # _store.so resolve it via $ORIGIN RPATH. The shared TentMetrics singleton
-  # must be loadable wherever the extensions are installed; otherwise `import
-  # mooncake.engine` / `mooncake.store` fails with a missing library.
+endif()
+
+if(WITH_TE OR WITH_STORE)
+  # Co-locate libtent_metrics.so and libtent_shared.so with the Python C
+  # extensions so engine.so and _store.so resolve them via $ORIGIN RPATH and
+  # share one process-wide TENT runtime and metrics singleton.
   if(TARGET tent_metrics)
     install(TARGETS tent_metrics
+            LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
+  endif()
+  if(TARGET tent_shared)
+    install(TARGETS tent_shared
             LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
   endif()
 endif()

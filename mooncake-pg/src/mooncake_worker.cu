@@ -93,6 +93,48 @@ __global__ void readDoneKernel(uint32_t* halfReads) {
     __threadfence_system();
 }
 
+namespace {
+
+#ifdef __MUSA__
+using Bfloat16 = mt_bfloat16;
+#else
+using Bfloat16 = __nv_bfloat16;
+#endif
+
+template <typename scalar_t>
+inline constexpr bool kPromoteToFloat =
+    std::is_same_v<scalar_t, __half> || std::is_same_v<scalar_t, Bfloat16>;
+
+template <typename scalar_t>
+__device__ __forceinline__ float toFloat(scalar_t val) {
+    static_assert(kPromoteToFloat<scalar_t>);
+#ifdef __MUSA__
+    return static_cast<float>(val);
+#else
+    if constexpr (std::is_same_v<scalar_t, __half>) {
+        return __half2float(val);
+    } else {
+        return __bfloat162float(val);
+    }
+#endif
+}
+
+template <typename scalar_t>
+__device__ __forceinline__ scalar_t fromFloat(float val) {
+    static_assert(kPromoteToFloat<scalar_t>);
+#ifdef __MUSA__
+    return static_cast<scalar_t>(val);
+#else
+    if constexpr (std::is_same_v<scalar_t, __half>) {
+        return __float2half_rn(val);
+    } else {
+        return __float2bfloat16(val);
+    }
+#endif
+}
+
+}  // namespace
+
 template <typename scalar_t>
 __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
                              size_t numElements, size_t numRanks, int op,
@@ -100,16 +142,12 @@ __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
     size_t thread_idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t stride = blockDim.x * gridDim.x;
 
-#ifdef __MUSA__
-    // mt_bfloat16 lacks arithmetic and comparison operators; use float
-    // accumulator and fminf/fmaxf for that type only.  Other types
-    // (float, double, int64_t, etc.) use their native accumulator to
-    // preserve full precision.
-    constexpr bool kIsBf16 = std::is_same_v<scalar_t, mt_bfloat16>;
-#else
-    constexpr bool kIsBf16 = false;
-#endif
-    using acc_t = std::conditional_t<kIsBf16, float, scalar_t>;
+    // Promote 16-bit floating-point types (FP16 and BF16) to FP32 during
+    // reduction on both CUDA and MUSA to avoid intermediate overflow and
+    // repeated rounding drift. Wider and integer types keep their native
+    // accumulator to preserve full precision.
+    constexpr bool kPromote = kPromoteToFloat<scalar_t>;
+    using acc_t = std::conditional_t<kPromote, float, scalar_t>;
 
     for (size_t elem_idx = thread_idx; elem_idx < numElements;
          elem_idx += stride) {
@@ -118,15 +156,16 @@ __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
         for (size_t rank = 0; rank < numRanks; ++rank) {
             if (activeRanks[rank]) {
                 if (!valid) {
-                    if constexpr (kIsBf16) {
-                        acc = (float)src[rank * numElements + elem_idx];
+                    if constexpr (kPromote) {
+                        acc = toFloat(src[rank * numElements + elem_idx]);
                     } else {
                         acc = src[rank * numElements + elem_idx];
                     }
                     valid = true;
                 } else {
-                    if constexpr (kIsBf16) {
-                        float val = (float)src[rank * numElements + elem_idx];
+                    if constexpr (kPromote) {
+                        const float val =
+                            toFloat(src[rank * numElements + elem_idx]);
                         switch (op) {
                             case 0:  // SUM
                                 acc += val;
@@ -165,8 +204,8 @@ __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
                 }
             }
         }
-        if constexpr (kIsBf16) {
-            dst[elem_idx] = (scalar_t)acc;
+        if constexpr (kPromote) {
+            dst[elem_idx] = fromFloat<scalar_t>(acc);
         } else {
             dst[elem_idx] = acc;
         }
@@ -183,7 +222,24 @@ __device__ __forceinline__ void copyStrided(char* dst, const char* src,
     auto* out = reinterpret_cast<T*>(dst);
     const auto* in = reinterpret_cast<const T*>(src);
     const uint64_t count = bytes / sizeof(T);
-    for (uint64_t i = first; i < count; i += stride) {
+    uint64_t i = first;
+    // Keep independent vector loads in flight without adding blocks.
+    // Narrow copies and the final incomplete group use the original loop below.
+    if constexpr (sizeof(T) == 16) {
+        constexpr unsigned depth = 4;
+        for (; i + (depth - 1) * stride < count; i += depth * stride) {
+            T pending[depth];
+#pragma unroll
+            for (unsigned j = 0; j < depth; ++j) {
+                pending[j] = in[i + j * stride];
+            }
+#pragma unroll
+            for (unsigned j = 0; j < depth; ++j) {
+                out[i + j * stride] = pending[j];
+            }
+        }
+    }
+    for (; i < count; i += stride) {
         out[i] = in[i];
     }
 }

@@ -563,10 +563,10 @@ def write_all(store, keys_vals, batch_size: int, config: ReplicateConfig):
     else:
         written = 0
         for batch in chunked(keys_vals, batch_size):
-            status = store.batch_put(batch, config=config)
-            if int(status) != 0:
+            statuses = store.batch_put(batch, config=config)
+            if any(int(status) != 0 for status in statuses):
                 raise RuntimeError(
-                    f"batch_put failed keys={[key for key, _ in batch]} status={status}"
+                    f"batch_put failed keys={[key for key, _ in batch]} statuses={statuses}"
                 )
             written += len(batch)
             print(f"[write] Progress: {written}/{total} (batch_size={batch_size})")

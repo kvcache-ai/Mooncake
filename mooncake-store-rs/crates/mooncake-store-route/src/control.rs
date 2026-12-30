@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ClientStableId, ObjectKey, Result, RouteCasRequest, StoreError,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ClientStableId, ObjectKey, Result, StoreError,
 };
 
 use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
-    RouteOwnerPage, RouteOwnerPageQuery,
+    RouteColdBackingPageQuery, RouteOwnerPage, RouteOwnerPageQuery,
 };
 
 #[derive(Clone, Debug)]
@@ -122,6 +123,25 @@ pub enum RouteControlResponse {
     AllocationReferenceKeys(Vec<AllocationRouteReference>),
 }
 
+impl RouteControlResponse {
+    /// A lost or truncated reply requires one read from the same authority.
+    /// Complete replies, including per-key failures, need no further RPC.
+    pub fn resolve_batch_cas(
+        requests: &[RouteCasRequest],
+        reply: Option<Vec<Result<CasResult>>>,
+        read_back: impl FnOnce() -> Result<Vec<Result<RouteAuthorityRecord>>>,
+    ) -> Result<Self> {
+        let results = match reply {
+            Some(results) if results.len() == requests.len() => results,
+            _ => <dyn mooncake_store_authority::RouteCas>::confirm_publications(
+                requests,
+                read_back(),
+            )?,
+        };
+        Ok(Self::BatchCompareAndSwap(results))
+    }
+}
+
 pub trait RouteControlTransport: Send + Sync {
     fn send_route_control_batch(
         &self,
@@ -138,6 +158,20 @@ pub trait RouteControlTransport: Send + Sync {
         lease: &ClientLease,
         request: RouteControlRequest,
     ) -> Result<RouteControlResponse>;
+
+    fn send_route_cold_backing_page(
+        &self,
+        _lease: &ClientLease,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        _cold_tier_id: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        Err(StoreError::Unsupported(
+            "route authority does not support cold-backing pagination".into(),
+        ))
+    }
 }
 
 pub fn serve_route_control_request(
@@ -560,6 +594,23 @@ impl RouteAuthorityClient for RouteControlAuthorityClient {
         };
         Ok(page)
     }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        lease: &ClientLease,
+        namespace: &str,
+        authority: &ClientStableId,
+        query: &RouteColdBackingPageQuery,
+    ) -> Result<RouteOwnerPage> {
+        self.transport.send_route_cold_backing_page(
+            lease,
+            namespace,
+            authority,
+            &query.cold_tier_id,
+            query.cursor.as_deref(),
+            query.limit,
+        )
+    }
 }
 
 fn ensure_batch_len(operation: &str, expected: usize, actual: usize) -> Result<()> {
@@ -625,6 +676,24 @@ mod tests {
             compatibility: CompatibilityDescriptor::mooncake_v1(),
             endpoints: ClientEndpointSet::default(),
         }
+    }
+
+    #[test]
+    fn complete_cas_replies_are_final_even_on_item_errors() {
+        let requests = [RouteCasRequest {
+            key: ObjectKey::new("item"),
+            expected: None,
+            next: None,
+        }];
+        let reply = Some(vec![Err(StoreError::Conflict("item conflict".into()))]);
+        let response = RouteControlResponse::resolve_batch_cas(&requests, reply, || {
+            panic!("a complete reply must not trigger a read")
+        })
+        .unwrap();
+        let RouteControlResponse::BatchCompareAndSwap(results) = response else {
+            panic!("wrong response type");
+        };
+        assert!(matches!(&results[..], [Err(StoreError::Conflict(_))]));
     }
 
     #[test]

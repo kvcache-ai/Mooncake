@@ -115,6 +115,7 @@ class FileStorage {
 
     struct LocalBatchResult {
         std::vector<uint64_t> pointers;
+        bool from_pinned_arena = false;
 
        private:
         friend class FileStorage;
@@ -142,14 +143,14 @@ class FileStorage {
         const std::vector<int64_t>& object_sizes);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocal(
-        const std::vector<std::string>& keys,
-        const std::vector<int64_t>& sizes);
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        bool prefer_pinned = true);
 
     tl::expected<LocalBatchResult, ErrorCode> BatchGetLocalRanges(
         const std::vector<std::string>& keys,
         const std::vector<int64_t>& offsets,
         const std::vector<int64_t>& lengths,
-        const std::vector<int64_t>& object_sizes);
+        const std::vector<int64_t>& object_sizes, bool prefer_pinned = true);
 
     [[nodiscard]] bool HasPinnedRestoreArena() const {
         return pinned_restore_arena_allocator_ != nullptr;
@@ -227,6 +228,18 @@ class FileStorage {
      */
     bool ReleaseBuffer(uint64_t batch_id);
 
+    /**
+     * @brief Whether the configured offload backend will submit O_DIRECT or
+     * io_uring fixed-buffer I/O against Store segments and the staging buffer
+     * (so Ascend must avoid VM_PFNMAP aclrtMallocHost pages).
+     *
+     * Gated on USE_URING and uring_supported (defaulting to
+     * UringFile::is_supported) so builds or kernels without io_uring stay on
+     * the default POSIX allocator.
+     */
+    static bool NeedsDirectIOMemory(const FileStorageConfig& config,
+                                    bool (*uring_supported)() = nullptr);
+
    private:
     friend class FileStorageTest;
 #ifdef USE_URING
@@ -286,6 +299,7 @@ class FileStorage {
         std::unordered_map<std::string, Slice> slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        bool from_pinned_arena = false;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
         AllocatedBatch(AllocatedBatch&&) = default;
@@ -385,7 +399,13 @@ class FileStorage {
         const std::vector<std::string>& evicted_keys);
 
     tl::expected<void, ErrorCode> BatchLoad(
-        std::unordered_map<std::string, Slice>& batch_object);
+        std::unordered_map<std::string, Slice>& batch_object,
+        BucketStorageBackend* bucket = nullptr,
+        const BucketStorageBackend::ReserveReadStaging& reserve = {});
+
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadCoalescedBatch(
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        BucketStorageBackend& bucket, bool& gc_triggered);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
@@ -404,7 +424,7 @@ class FileStorage {
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> AllocateBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
-        ClientBufferAllocator& allocator);
+        ClientBufferAllocator& allocator, bool gc_triggered = false);
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
@@ -471,6 +491,7 @@ class FileStorage {
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+    std::mutex bucket_uring_staging_mutex_;
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
     bool uring_buffer_registered_ = false;
