@@ -26,6 +26,14 @@ pub trait RouteCas: Send + Sync {
 
 /// The route state of one authority. The registry serializes mutations.
 pub trait RouteTable: Send + Sync {
+    /// Detach any pending index growth before releasing the writer guard.
+    fn take_index_growth(&mut self) -> Option<crate::IndexGrowth> {
+        None
+    }
+
+    /// Run one worker visit under a fresh writer guard.
+    fn apply_index_growth(&mut self, _step: crate::IndexGrowthStep<'_>) {}
+
     fn get(&self, key: &ObjectKey) -> Option<ObjectRoute>;
     fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>>;
     fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord;

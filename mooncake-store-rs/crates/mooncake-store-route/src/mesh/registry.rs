@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use dashmap::DashMap;
+use dashmap::{try_result::TryResult, DashMap};
 use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState,
@@ -320,15 +320,9 @@ pub(crate) fn authority_compare_and_swap(
     expected: Option<RouteVersion>,
     next: Option<&ObjectRoute>,
 ) -> Result<CasResult> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.compare_and_swap(key, expected, next))
+    update_authority(namespace, authority, |table| {
+        table.compare_and_swap(key, expected, next)
+    })
 }
 
 pub(crate) fn authority_compare_and_swap_many(
@@ -336,15 +330,9 @@ pub(crate) fn authority_compare_and_swap_many(
     authority: &ClientStableId,
     requests: &[RouteCasRequest],
 ) -> Result<Vec<CasResult>> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    Ok(slot.table.compare_and_swap_many(requests))
+    update_authority(namespace, authority, |table| {
+        table.compare_and_swap_many(requests)
+    })
 }
 
 pub(crate) fn authority_replace(
@@ -353,16 +341,7 @@ pub(crate) fn authority_replace(
     key: &ObjectKey,
     next: Option<&ObjectRoute>,
 ) -> Result<()> {
-    let mesh = route_mesh(namespace);
-    let mut slot = mesh
-        .authorities
-        .get_mut(&authority.0)
-        .ok_or_else(|| not_attached(authority))?;
-    if slot.ref_count == 0 {
-        return Err(not_attached(authority));
-    }
-    slot.table.replace(key, next);
-    Ok(())
+    update_authority(namespace, authority, |table| table.replace(key, next))
 }
 
 pub(crate) fn authority_replace_many(
@@ -370,6 +349,14 @@ pub(crate) fn authority_replace_many(
     authority: &ClientStableId,
     requests: &[RouteCasRequest],
 ) -> Result<()> {
+    update_authority(namespace, authority, |table| table.replace_many(requests))
+}
+
+fn update_authority<T>(
+    namespace: &str,
+    authority: &ClientStableId,
+    update: impl FnOnce(&mut dyn RouteTable) -> T,
+) -> Result<T> {
     let mesh = route_mesh(namespace);
     let mut slot = mesh
         .authorities
@@ -378,8 +365,54 @@ pub(crate) fn authority_replace_many(
     if slot.ref_count == 0 {
         return Err(not_attached(authority));
     }
-    slot.table.replace_many(requests);
-    Ok(())
+    let result = update(slot.table.as_mut());
+    if let Some(growth) = slot.table.take_index_growth() {
+        #[cfg(test)]
+        let mut after_visit = slot.after_growth_visit.take();
+        drop(slot);
+        let id = authority.0.clone();
+        let mut slice = std::time::Instant::now();
+        let mut small_steps = 0;
+        let started = growth.spawn(move |mut step| {
+            // An uncontended try-lock can repeatedly beat a waking writer.
+            // Periodically leave the guard free even on successful visits.
+            // Avoid paying a timer delay on every step under continuous reads.
+            if slice.elapsed() >= std::time::Duration::from_micros(500) {
+                std::thread::sleep(std::time::Duration::from_micros(1));
+                slice = std::time::Instant::now();
+            }
+            let slot = match mesh.authorities.try_get_mut(&id) {
+                TryResult::Present(slot) => Some(slot),
+                TryResult::Absent => None,
+                TryResult::Locked => {
+                    // Wait without spinning. Like foreground writers, growth
+                    // can be delayed while readers keep the shard shared.
+                    small_steps = 4;
+                    std::thread::yield_now();
+                    mesh.authorities.get_mut(&id)
+                }
+            };
+            if small_steps > 0 {
+                small_steps -= 1;
+                step.contended();
+            }
+            if let Some(mut slot) = slot {
+                if slot.ref_count > 0 {
+                    slot.table.apply_index_growth(step);
+                }
+            }
+            #[cfg(test)]
+            if let Some(hook) = &mut after_visit {
+                hook();
+            }
+        });
+        if let Err(error) = started {
+            // Dropping the unstarted work releases its reservations. The
+            // foreground mutation has already committed and must not retry.
+            tracing::warn!(%error, authority = %authority.0, "could not start route index growth");
+        }
+    }
+    Ok(result)
 }
 
 struct ClusterRouteMesh {
@@ -395,6 +428,8 @@ impl ClusterRouteMesh {
 }
 
 struct AuthoritySlot {
+    #[cfg(test)]
+    after_growth_visit: Option<Box<dyn FnMut() + Send + Sync>>,
     ref_count: usize,
     table: Box<dyn RouteTable>,
     service: Option<Arc<dyn RouteAuthorityService>>,
@@ -410,6 +445,8 @@ pub(crate) fn register_local_authority(
         .authorities
         .entry(authority.0.clone())
         .or_insert_with(|| AuthoritySlot {
+            #[cfg(test)]
+            after_growth_visit: None,
             ref_count: 0,
             table: <dyn RouteTable>::new(delete_marker_budget_bytes),
             service: None,
@@ -538,6 +575,143 @@ mod gauge_tests {
             collect_mesh_gauges(&route_mesh(namespace), &mut snapshot);
         }
         snapshot
+    }
+
+    #[test]
+    fn readers_observe_routes_during_growth_and_worker_drains_after_release() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let ns = "growth-under-reads";
+        let id = ClientStableId::new("busy");
+        register_local_authority(ns, &id, 1024);
+        let mesh = route_mesh(ns);
+        let (tx, rx) = channel();
+        let (resume, paused) = channel();
+        let paused = parking_lot::Mutex::new(paused);
+        let mut visits = 0;
+        let timeout = Duration::from_secs(10);
+        mesh.authorities.get_mut(&id.0).unwrap().after_growth_visit = Some(Box::new(move || {
+            visits += 1;
+            // Pause after publication, while the source and destination coexist.
+            if visits == 2 {
+                tx.send(()).unwrap();
+                paused.lock().recv_timeout(timeout).unwrap();
+            }
+        }));
+        let batch: Vec<_> = (0..10_240)
+            .map(|i| {
+                let mut next = route();
+                next.key = ObjectKey::new(format!("busy::key-{i}"));
+                RouteCasRequest {
+                    key: next.key.clone(),
+                    expected: None,
+                    next: Some(next),
+                }
+            })
+            .collect();
+        authority_replace_many(ns, &id, &batch).unwrap();
+        rx.recv_timeout(timeout).unwrap();
+        let reader = mesh.authorities.get(&id.0).unwrap();
+        resume.send(()).unwrap();
+        // The worker needs exclusive shard access for the next step.
+        // A reader can still see every key across both maps in this visit.
+        for request in &batch {
+            assert_eq!(reader.table.get(&request.key), request.next);
+        }
+        drop(reader);
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(authority_list_routes(ns, &id).unwrap().len(), batch.len());
+        unregister_local_authority(ns, &id);
+    }
+
+    #[test]
+    fn background_growth_yields_and_stops_at_authority_replacement() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let ns = "growth-lifetime";
+        let id = ClientStableId::new("growth-owner");
+        register_local_authority(ns, &id, 1024);
+        let mesh = route_mesh(ns);
+        let (paused, wait) = channel();
+        let (resume, release) = channel();
+        let release = parking_lot::Mutex::new(release);
+        let timeout = Duration::from_secs(10);
+        let mut visits = 0;
+        mesh.authorities.get_mut(&id.0).unwrap().after_growth_visit = Some(Box::new(move || {
+            visits += 1;
+            // Preflight and publish the first index, then preflight the second.
+            if visits == 3 {
+                paused.send(()).unwrap();
+                release.lock().recv_timeout(timeout).unwrap();
+            }
+        }));
+        let batch: Vec<_> = (0..12_000)
+            .map(|i| {
+                let mut next = route();
+                next.key = ObjectKey::new(format!("growth::key-{i}"));
+                RouteCasRequest {
+                    key: next.key.clone(),
+                    expected: None,
+                    next: Some(next),
+                }
+            })
+            .collect();
+        authority_replace_many(ns, &id, &batch).unwrap();
+        wait.recv_timeout(timeout).unwrap();
+        assert!(mesh.authorities.try_get_mut(&id.0).is_present());
+        // The worker is between guarded visits. Contending CAS operations
+        // must still observe one authority, even if the key has not moved.
+        let mut next = batch[1].next.clone().unwrap();
+        next.version = RouteVersion(2);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let mut callers = Vec::new();
+            for _ in 0..8 {
+                callers.push(scope.spawn(|| {
+                    start.wait();
+                    authority_compare_and_swap(
+                        ns,
+                        &id,
+                        &next.key,
+                        Some(RouteVersion(1)),
+                        Some(&next),
+                    )
+                    .unwrap()
+                }));
+            }
+            let mut applied = 0;
+            for caller in callers {
+                let result = caller.join().unwrap();
+                applied += usize::from(result.applied);
+                assert_eq!(result.current.as_ref(), Some(&next));
+            }
+            assert_eq!(applied, 1);
+        });
+        assert_eq!(
+            authority_get(ns, &id, &next.key).unwrap().as_ref(),
+            Some(&next)
+        );
+
+        let key = &batch[0].key;
+        assert_eq!(authority_get(ns, &id, key).unwrap(), batch[0].next);
+        authority_replace(ns, &id, key, None).unwrap();
+        assert!(authority_get(ns, &id, key).unwrap().is_none());
+        unregister_local_authority(ns, &id);
+        register_local_authority(ns, &id, 1024);
+        let fresh = route();
+        authority_replace(ns, &id, &fresh.key, Some(&fresh)).unwrap();
+        resume.send(()).unwrap();
+        // The hook's sender lives until this worker exits.
+        assert_eq!(
+            wait.recv_timeout(timeout),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(authority_list_routes(ns, &id).unwrap(), vec![fresh]);
+        unregister_local_authority(ns, &id);
     }
 
     #[test]
