@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
                                         return actual == byte;
                                     });
                 }
-            } else if (op == "get_batch") {
+            } else if (op == "get_batch" || op == "get_into") {
                 const auto start = std::chrono::steady_clock::now();
                 std::vector<std::string> keys{key, key};
                 if (request.isMember("keys")) {
@@ -140,7 +140,31 @@ int main(int argc, char** argv) {
                     for (const auto& item : request["keys"])
                         keys.push_back(item.asString());
                 }
-                auto values = client->batch_get_buffer(keys);
+                std::vector<unsigned char> storage;
+                std::vector<std::shared_ptr<mooncake::BufferHandle>> values;
+                if (op == "get_into") {
+                    constexpr size_t size = 4096;
+                    storage.resize(keys.size() * size);
+                    std::vector<void*> buffers;
+                    for (size_t i = 0; i < keys.size(); ++i)
+                        buffers.push_back(storage.data() + i * size);
+                    if (client->register_buffer(storage.data(),
+                                                storage.size()) != 0)
+                        throw std::runtime_error("register_buffer failed");
+                    auto lengths = client->batch_get_into(
+                        keys, buffers, std::vector<size_t>(keys.size(), size));
+                    if (client->unregister_buffer(storage.data()) != 0)
+                        throw std::runtime_error("unregister_buffer failed");
+                    for (size_t i = 0; i < lengths.size(); ++i) {
+                        values.push_back(
+                            lengths[i] == static_cast<int64_t>(size)
+                                ? std::make_shared<mooncake::BufferHandle>(
+                                      buffers.at(i), size, [] {})
+                                : nullptr);
+                    }
+                } else {
+                    values = client->batch_get_buffer(keys);
+                }
                 result["elapsed_ms"] =
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - start)
