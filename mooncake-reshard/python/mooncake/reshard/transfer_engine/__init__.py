@@ -21,9 +21,12 @@ from .lifetime import (
     TerminalTransferState,
 )
 from .registered import RegisteredTransferEngine
+from .read_ranges import bind_read_ranges, execute_read_ranges
 from .registration import BufferRegistrationLease
 
 __all__ = [
+    "bind_read_ranges",
+    "execute_read_ranges",
     "BufferRegistrationLease",
     "RegisteredTransferEngine",
     "AllocationFence",

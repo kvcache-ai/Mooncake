@@ -383,6 +383,31 @@ Live TE adapters accept runtime-bound source fragments. Store-backed restore
 continues through `WeightStore.load()`, which uses the same target placement and
 binding contracts with `get_into_ranges`.
 
+### Optional reads from registered byte ranges
+
+Adapters that already know the byte windows can submit them directly. The
+ordinary weight planner, binding and Reader APIs remain unchanged.
+
+```python
+from mooncake.reshard.transfer_engine import (
+    MooncakeTransferEngineExecutor, bind_read_ranges, execute_read_ranges,
+)
+
+executor = MooncakeTransferEngineExecutor(engine)
+# Each item is (member, source offset, length, target offset), in bytes.
+items = [("values", 0, 128, 0), ("values", 128, 64, 128)]
+bound = bind_read_ranges({"values": (remote_ptr, remote_size)}, local_ptr, local_size, items)
+receipts = execute_read_ranges(executor, [(endpoint, bound)])
+```
+
+Rebind each round using current registered addresses and capacities. The
+caller supplies non-overlapping destinations and retains both allocations
+and registrations through terminal completion, including pending drains.
+The range API checks offsets and bounds. It does not validate model layouts,
+generations or leases. Consecutive reads coalesce only when both offsets
+advance together within one member. The executor limits each batch to 1024
+operations by default and flattens addresses only for legacy engines.
+
 ## Store Snapshots
 
 `StoredResourceManifest` is the persistent resource base. The concrete

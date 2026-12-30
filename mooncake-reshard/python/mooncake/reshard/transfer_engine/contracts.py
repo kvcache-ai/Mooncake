@@ -88,6 +88,30 @@ class TransferBatchRange:
 
 
 @dataclass(frozen=True)
+class _RangeBatch:
+    """Validated scatter input without redundant absolute address arrays."""
+
+    endpoint: str
+    ranges: tuple[TransferBatchRange, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.endpoint) is not str or not self.endpoint:
+            raise ValueError("transfer endpoint must be a non-empty string")
+        if not self.ranges or not all(
+            isinstance(r, TransferBatchRange) for r in self.ranges
+        ):
+            raise ValueError("transfer batch ranges are invalid")
+
+    @property
+    def operation_count(self) -> int:
+        return sum(r.operation_count for r in self.ranges)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(sum(r.sizes) for r in self.ranges)
+
+
+@dataclass(frozen=True)
 class TransferBatch:
     endpoint: str
     source_addresses: tuple[int, ...]
