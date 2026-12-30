@@ -318,6 +318,14 @@ if(USE_TENT)
       --gtest_filter=TransferTaskTest.NativeScatterPreservesSharedRemoteSegment)
   set_tests_properties(transfer_task_tent_shared_segment_test
                        PROPERTIES ENVIRONMENT "MC_USE_TENT=1" TIMEOUT 30)
+  add_test(
+    NAME transfer_task_tent_compat_shared_segment_test
+    COMMAND
+      transfer_task_test
+      --gtest_filter=TransferTaskTest.CompatibilityScatterPreservesSharedRemoteSegment
+  )
+  set_tests_properties(transfer_task_tent_compat_shared_segment_test
+                       PROPERTIES ENVIRONMENT "MC_USE_TENT=1" TIMEOUT 30)
 endif()
 find_package(CUDAToolkit QUIET)
 if(CUDAToolkit_FOUND)
