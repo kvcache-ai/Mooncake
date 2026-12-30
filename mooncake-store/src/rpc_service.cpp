@@ -2381,8 +2381,9 @@ bool WrappedMasterService::KvEventsEnabled() const {
     return master_service_.KvEventsEnabled();
 }
 
-KvEventPublisher::Stats WrappedMasterService::GetKvEventStats() const {
-    return master_service_.GetKvEventStats();
+KvEventPublisher::Stats WrappedMasterService::GetKvEventStats(
+    std::string_view prefix) const {
+    return master_service_.GetKvEventStats(prefix);
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::RestoreFromStandby(

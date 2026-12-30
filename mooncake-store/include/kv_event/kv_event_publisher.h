@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -22,16 +23,19 @@ class KvEventPublisher {
     static constexpr uint8_t kMediumCpu = 1u << 0;
     static constexpr uint8_t kMediumDisk = 1u << 1;
 
+    struct TopicCursor {
+        uint64_t epoch{0};
+        uint64_t sequence{0};
+    };
+
     struct Stats {
         uint64_t published_batches{0};
         uint64_t published_events{0};
         uint64_t dropped_events{0};
         uint64_t skipped_keyless_events{0};
-        bool topics_enabled{false};
-        uint64_t topic_published_batches{0};
-        uint64_t topic_send_errors{0};
         uint64_t active_topics{0};
-        uint64_t topic_evictions{0};
+        uint64_t control_sequence{0};
+        TopicCursor topic;
     };
 
 #if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
@@ -61,7 +65,7 @@ class KvEventPublisher {
                                    const std::atomic<uint64_t>& epoch,
                                    uint64_t expected_epoch);
 
-    Stats GetStats() const;
+    Stats GetStats(std::string_view prefix = {}) const;
 
    private:
     friend class KvEventPublisherTestPeer;
@@ -78,10 +82,10 @@ class KvEventPublisher {
     };
 
     void PushEventLocked(PendingEvent&& event);
-    void TakeBatchLocked(std::vector<PendingEvent>& batch);
     void WorkerLoop();
-    void PublishBatch(const std::vector<PendingEvent>& batch);
-    void DrainRemainingQueue(std::vector<PendingEvent>& batch);
+    void PublishBatch(const std::vector<PendingEvent>& batch, bool queue_loss);
+    void Send(std::string_view topic,
+              std::span<const PendingEvent* const> events);
 
     KvEventConfig config_;
     void* zmq_context_{nullptr};
@@ -118,7 +122,7 @@ class KvEventPublisher {
         return epoch.load(std::memory_order_acquire) == expected_epoch;
     }
 
-    Stats GetStats() const { return {}; }
+    Stats GetStats(std::string_view = {}) const { return {}; }
 
    private:
     KvEventConfig config_;

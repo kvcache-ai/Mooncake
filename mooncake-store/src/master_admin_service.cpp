@@ -640,33 +640,31 @@ struct HttpKvEventsStatusResponse {
     uint64_t published_events{0};
     uint64_t dropped_events{0};
     uint64_t skipped_keyless_events{0};
-    bool topics_enabled{false};
-    uint64_t topic_published_batches{0};
-    uint64_t topic_send_errors{0};
     uint64_t active_topics{0};
-    uint64_t topic_evictions{0};
+    uint64_t topic_epoch{0};
+    uint64_t topic_sequence{0};
+    uint64_t control_sequence{0};
 };
 YLT_REFL(HttpKvEventsStatusResponse, enabled, published_batches,
          published_events, dropped_events, skipped_keyless_events,
-         topics_enabled, topic_published_batches, topic_send_errors,
-         active_topics, topic_evictions);
+         active_topics, topic_epoch, topic_sequence, control_sequence);
 
 void MasterAdminServer::HandleKvEventsStatus(
-    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     WithActiveService(
         resp, [&](const std::shared_ptr<WrappedMasterService>& service) {
-            const auto stats = service->GetKvEventStats();
+            const auto stats =
+                service->GetKvEventStats(req.get_decode_query_value("prefix"));
             HttpKvEventsStatusResponse payload;
             payload.enabled = service->KvEventsEnabled();
             payload.published_batches = stats.published_batches;
             payload.published_events = stats.published_events;
             payload.dropped_events = stats.dropped_events;
             payload.skipped_keyless_events = stats.skipped_keyless_events;
-            payload.topics_enabled = stats.topics_enabled;
-            payload.topic_published_batches = stats.topic_published_batches;
-            payload.topic_send_errors = stats.topic_send_errors;
             payload.active_topics = stats.active_topics;
-            payload.topic_evictions = stats.topic_evictions;
+            payload.control_sequence = stats.control_sequence;
+            payload.topic_epoch = stats.topic.epoch;
+            payload.topic_sequence = stats.topic.sequence;
             WriteJsonResponse(resp, coro_http::status_type::ok, payload);
         });
 }

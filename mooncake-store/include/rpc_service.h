@@ -5,6 +5,7 @@
 #include <csignal>
 
 #include <string>
+#include <string_view>
 #include <boost/functional/hash.hpp>
 #include <cstdint>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
@@ -486,7 +487,7 @@ class WrappedMasterService {
         const std::vector<uint32_t>& bucket_ends);
 
     bool KvEventsEnabled() const;
-    KvEventPublisher::Stats GetKvEventStats() const;
+    KvEventPublisher::Stats GetKvEventStats(std::string_view prefix = {}) const;
 
    private:
     MasterService master_service_;

@@ -375,7 +375,7 @@ class MasterService {
         ErrorCode>;
 
     bool KvEventsEnabled() const;
-    KvEventPublisher::Stats GetKvEventStats() const;
+    KvEventPublisher::Stats GetKvEventStats(std::string_view prefix = {}) const;
 
     /**
      * @brief Batch clear KV cache replicas for specified object keys.
