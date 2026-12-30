@@ -14,6 +14,7 @@
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
+#include <ylt/easylog.hpp>
 
 #include "common/network.h"
 #include "embedded_master.h"
@@ -77,6 +78,31 @@ class EmbeddedMasterTest : public ::testing::Test {
 
     std::optional<std::string> original_protocol_;
 };
+
+TEST_F(EmbeddedMasterTest, ConfiguresYltLoggingBeforeStartingListeners) {
+    // Start in a fresh process so a previous client cannot initialize YLT.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            if (setenv("MC_YLT_LOG_LEVEL", "error", 1) != 0) std::_Exit(1);
+            easylog::set_min_severity(easylog::Severity::TRACE);
+            // Detect records emitted before the configured level takes effect,
+            // even if Start later installs the correct level before returning.
+            easylog::add_appender([](easylog::record_t& record) {
+                if (record.get_severity() < easylog::Severity::ERROR) {
+                    std::_Exit(2);
+                }
+            });
+            EmbeddedMaster master;
+            if (!master.Start({})) std::_Exit(3);
+            if (easylog::get_min_severity() != easylog::Severity::ERROR) {
+                std::_Exit(4);
+            }
+            master.Stop();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
 
 TEST_F(EmbeddedMasterTest, AllListenersBindOnlyToLoopback) {
     const auto non_loopback = NonLoopbackAddress();

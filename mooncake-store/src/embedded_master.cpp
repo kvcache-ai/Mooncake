@@ -8,6 +8,7 @@
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
+#include "default_config.h"
 #include "http_metadata_server.h"
 #include "master_admin_service.h"
 #include "types.h"
@@ -21,6 +22,10 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         return false;
     }
     try {
+        // The first YLT log initialization replaces the default appender.
+        // Do this before any listener can start a worker that logs to it.
+        init_ylt_log_level();
+
         // Let each listener bind port zero so the kernel allocates and holds
         // its port atomically. Probing free ports before binding races with
         // other clients and processes.
