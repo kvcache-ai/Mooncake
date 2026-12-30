@@ -47,6 +47,11 @@ urma_eid_info_t mock_eid_info = {
 
 }  // namespace
 
+size_t mockUrmaImportedJettyCount() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return target_jetty_map.size();
+}
+
 urma_status_t urma_init(urma_init_attr_t *init_attr) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (initialized) {

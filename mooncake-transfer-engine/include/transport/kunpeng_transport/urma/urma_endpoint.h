@@ -202,7 +202,7 @@ class UrmaEndpoint : public UbEndPoint {
     UrmaContext* context_;
     urma_token_t urma_token = {.token = 0xACFE};
     std::vector<urma_jetty_t*> jetty_list_;
-    volatile int* wr_depth_list_;
+    volatile int* wr_depth_list_ = nullptr;
     int max_wr_depth_;
     volatile int* jfc_outstanding_;
     std::unordered_map<urma_jetty_t*, urma_target_jetty_t*> imported_jetty_map_;
