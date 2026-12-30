@@ -92,16 +92,24 @@ static int32_t get(void* instance, const mc_store_object* objects, size_t count,
     mc_store_result results[2];
     if (count != 1 && count != 2) return MC_STORE_INVALID;
     for (size_t i = 0; i < count; ++i) {
-        const mc_store_slice* slice = request_slice(&objects[i], 0);
-        if (!slice) {
+        if (!objects[i].slice_count) {
             results[i] = (mc_store_result){MC_STORE_INVALID, 0};
         } else if (!contains(store, objects[i].key)) {
             results[i] = (mc_store_result){MC_STORE_MISSING, 0};
-        } else if (slice->size < store->value_size) {
-            results[i] = (mc_store_result){MC_STORE_INVALID, 0};
         } else {
-            memcpy(slice->data, store->value, store->value_size);
-            results[i] = (mc_store_result){MC_STORE_OK, store->value_size};
+            size_t copied = 0;
+            for (size_t j = 0; j < objects[i].slice_count; ++j) {
+                const mc_store_slice* slice = &objects[i].slices[j];
+                if (!slice->data || slice->object_offset) break;
+                size_t n = store->value_size - copied;
+                if (n > slice->size) n = slice->size;
+                memcpy(slice->data, store->value + copied, n);
+                copied += n;
+                if (copied == store->value_size) break;
+            }
+            results[i] = copied == store->value_size
+                             ? (mc_store_result){MC_STORE_OK, copied}
+                             : (mc_store_result){MC_STORE_INVALID, 0};
         }
     }
     return accept_task(instance, task, count, MC_STORE_OK, results);
@@ -116,6 +124,10 @@ static int32_t get_ranges(void* instance, const mc_store_object* objects,
             continue;
         }
         const mc_store_slice* slice = request_slice(&objects[i], 37);
+        if (key_is(objects[i].key, "short")) {
+            results[i] = (mc_store_result){MC_STORE_OK, 0};
+            continue;
+        }
         if (!key_is(objects[i].key, "get") || !slice || slice->size != 1)
             return MC_STORE_INVALID;
         *(char*)slice->data = 'g';
@@ -164,24 +176,56 @@ static int32_t destroy(void* instance) {
     free(instance);
     return pending ? MC_STORE_INTERNAL : MC_STORE_OK;
 }
-#define TEST_PLUGIN(remove_callback, put_ranges_callback) \
-    {                                                     \
-        .create = create,                                 \
-        .destroy = destroy,                               \
-        .register_memory = reg,                           \
-        .unregister_memory = unreg,                       \
-        .put_async = put,                                 \
-        .put_ranges_async = put_ranges_callback,          \
-        .remove_async = remove_callback,                  \
-        .exists_async = exists,                           \
-        .get_async = get,                                 \
-        .get_ranges_async = get_ranges,                   \
-        .wait = wait_task,                                \
+#define FULL_CAPS                                           \
+    (MC_STORE_CAP_DEVICE_MEMORY | MC_STORE_CAP_RANGE_READ | \
+     MC_STORE_CAP_RANGE_WRITE)
+#define TEST_PLUGIN(ver, bytes, caps, reg_cb, unreg_cb, rm_cb, get_r, put_r) \
+    {                                                                        \
+        .abi_version = ver,                                                  \
+        .struct_size = bytes,                                                \
+        .capabilities = caps,                                                \
+        .create = create,                                                    \
+        .destroy = destroy,                                                  \
+        .register_memory = reg_cb,                                           \
+        .unregister_memory = unreg_cb,                                       \
+        .put_async = put,                                                    \
+        .put_ranges_async = put_r,                                           \
+        .remove_async = rm_cb,                                               \
+        .exists_async = exists,                                              \
+        .get_async = get,                                                    \
+        .get_ranges_async = get_r,                                           \
+        .wait = wait_task,                                                   \
     }
 const mc_store_plugin* mooncake_external_store_get_api(void) {
-    static const mc_store_plugin valid = TEST_PLUGIN(remove_keys, put_ranges);
-    static const mc_store_plugin incomplete = TEST_PLUGIN(remove_keys, NULL);
-    static const mc_store_plugin shared_keys = TEST_PLUGIN(exists, put_ranges);
-    if (getenv("MC_TEST_ABI_FAULT")) return &incomplete;
+    static const mc_store_plugin valid =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin incomplete =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, remove_keys, get_ranges, NULL);
+    static const mc_store_plugin shared_keys =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), FULL_CAPS,
+                    reg, unreg, exists, get_ranges, put_ranges);
+    static const mc_store_plugin wrong_version =
+        TEST_PLUGIN(2, sizeof(mc_store_plugin), FULL_CAPS, reg, unreg,
+                    remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin truncated =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, offsetof(mc_store_plugin, wait),
+                    FULL_CAPS, reg, unreg, remove_keys, get_ranges, put_ranges);
+    static const mc_store_plugin host =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin), 0, NULL,
+                    NULL, remove_keys, NULL, NULL);
+    static const mc_store_plugin host_ranges =
+        TEST_PLUGIN(MC_STORE_ABI_VERSION, sizeof(mc_store_plugin),
+                    MC_STORE_CAP_RANGE_READ | MC_STORE_CAP_RANGE_WRITE, reg,
+                    unreg, remove_keys, get_ranges, put_ranges);
+    const char* mode = getenv("MC_TEST_ABI_FAULT");
+    if (mode) {
+        if (!strcmp(mode, "version")) return &wrong_version;
+        if (!strcmp(mode, "size")) return &truncated;
+        if (!strcmp(mode, "host")) return &host;
+        if (!strcmp(mode, "host_ranges")) return &host_ranges;
+        return &incomplete;
+    }
     return getenv("MC_TEST_SHARED_KEY_CALLBACK") ? &shared_keys : &valid;
 }

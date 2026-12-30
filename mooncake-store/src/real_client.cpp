@@ -202,6 +202,46 @@ std::vector<int> ToPyResults(
     return converted;
 }
 
+std::vector<std::shared_ptr<BufferHandle>> ReadExternalBuffers(
+    Client &client, const std::vector<std::string> &keys,
+    const std::shared_ptr<ClientBufferAllocator> &allocator) {
+    std::vector<std::shared_ptr<BufferHandle>> buffers(keys.size());
+    if (!allocator) {
+        LOG(ERROR) << "Client buffer allocator is not provided";
+        return buffers;
+    }
+    auto metadata = client.BatchQueryExternal(keys);
+    std::vector<size_t> indices;
+    std::vector<ObjectKey> read_keys;
+    std::vector<std::vector<Slice>> targets;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!metadata[i] || !metadata[i]->exists) continue;
+        if (!metadata[i]->size) {
+            LOG(ERROR)
+                << "External store did not report an object size for key: "
+                << keys[i];
+            continue;
+        }
+        const size_t size = *metadata[i]->size;
+        auto allocated = allocator->allocate(size);
+        if (!allocated) {
+            LOG(ERROR) << "Failed to allocate buffer for key: " << keys[i];
+            continue;
+        }
+        buffers[i] = std::make_shared<BufferHandle>(std::move(*allocated));
+        indices.push_back(i);
+        read_keys.push_back(keys[i]);
+        targets.push_back({{buffers[i]->ptr(), size}});
+    }
+    auto reads = client.BatchGetExternal(read_keys, targets);
+    for (size_t j = 0; j < indices.size(); ++j) {
+        if (!reads[j] || static_cast<size_t>(*reads[j]) != targets[j][0].size) {
+            buffers[indices[j]].reset();
+        }
+    }
+    return buffers;
+}
+
 template <typename T>
 void CollectExternalReadResults(
     tl::expected<ExternalStoreTaskGuard, ErrorCode> &submission,
@@ -4306,32 +4346,16 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     // Query the object info
     auto query_result = client_->Query(key);
     if (!query_result) {
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            if (!client_->HasExternalStoreBackend()) return nullptr;
-            auto info = client_->BatchQueryExternal({key}).front();
-            if (!info || !info->exists) return nullptr;
-            if (!info->size) {
-                LOG(ERROR)
-                    << "External store did not report an object size for key: "
-                    << key;
-                return nullptr;
-            }
-            const size_t size = *info->size;
-            auto buffer_handle = allocate_buffer(size);
-            if (!buffer_handle) return nullptr;
-            const Slice target{buffer_handle->ptr(), size};
-            auto submitted = client_->BatchGetExternalAsync({key}, {{target}});
-            if (!submitted) return nullptr;
-            ExternalStoreBackend::TaskOutput output;
-            auto statuses = submitted->Wait(output);
-            if (!statuses.front() || output.actual_sizes.front() != size) {
-                return nullptr;
-            }
-            return buffer_handle;
+        if (heal_dangling_disk_replica &&
+            client_->ShouldGetFromExternalStore(query_result.error())) {
+            return ReadExternalBuffers(*client_, {key}, client_buffer_allocator)
+                .front();
         }
-        LOG(ERROR) << "Query failed for key: " << key
-                   << " with error: " << toString(query_result.error());
+        if (query_result.error() != ErrorCode::OBJECT_NOT_FOUND &&
+            query_result.error() != ErrorCode::REPLICA_IS_NOT_READY) {
+            LOG(ERROR) << "Query failed for key: " << key
+                       << " with error: " << toString(query_result.error());
+        }
         return nullptr;
     }
 
@@ -4721,6 +4745,8 @@ RealClient::batch_get_buffer_internal(
     };
     std::vector<KeyOp> valid_ops;
     std::vector<DiskKeyOp> disk_ops;
+    std::vector<ObjectKey> external_keys;
+    std::vector<size_t> external_indices;
     valid_ops.reserve(keys.size());
 
     auto local_endpoints = client_->GetLocalEndpoints();
@@ -4728,8 +4754,14 @@ RealClient::batch_get_buffer_internal(
         const auto &key = keys[i];
 
         if (!query_results[i]) {
-            if (query_results[i].error() != ErrorCode::OBJECT_NOT_FOUND &&
-                query_results[i].error() != ErrorCode::REPLICA_IS_NOT_READY) {
+            if (heal_dangling_disk_replica &&
+                client_->ShouldGetFromExternalStore(query_results[i].error())) {
+                external_keys.push_back(key);
+                external_indices.push_back(i);
+            } else if (query_results[i].error() !=
+                           ErrorCode::OBJECT_NOT_FOUND &&
+                       query_results[i].error() !=
+                           ErrorCode::REPLICA_IS_NOT_READY) {
                 LOG(ERROR) << "Query failed for key '" << key
                            << "': " << toString(query_results[i].error());
             }
@@ -4803,10 +4835,6 @@ RealClient::batch_get_buffer_internal(
             .buffer_handle = std::move(buffer_handle),
             .slices = std::move(slices),
             .total_size = total_size});
-    }
-
-    if (valid_ops.empty() && disk_ops.empty()) {
-        return final_results;
     }
 
     // 3. Execute batch get for memory/disk replicas
@@ -5101,6 +5129,15 @@ RealClient::batch_get_buffer_internal(
         }
     }
 
+    if (!external_keys.empty()) {
+        auto external = ReadExternalBuffers(*client_, external_keys,
+                                            client_buffer_allocator
+                                                ? client_buffer_allocator
+                                                : client_buffer_allocator_);
+        for (size_t j = 0; j < external_indices.size(); ++j) {
+            final_results[external_indices[j]] = std::move(external[j]);
+        }
+    }
     return final_results;
 }
 
@@ -5666,6 +5703,11 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
     size_t size, bool size_is_buffer_capacity, bool verify_checksum) {
     auto metadata_result = resolve_ranged_read_metadata(key);
     if (!metadata_result) {
+        if (size_is_buffer_capacity && dst_offset == 0 && src_offset == 0 &&
+            client_ &&
+            client_->ShouldGetFromExternalStore(metadata_result.error())) {
+            return client_->BatchGetExternal({key}, {{{buffer, size}}}).front();
+        }
         if ((metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
              metadata_result.error() == ErrorCode::REPLICA_IS_NOT_READY) &&
             src_offset == 0) {
@@ -7924,7 +7966,7 @@ std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>>
 RealClient::check_external_get_candidates(
     const std::vector<ObjectKey> &keys,
     const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
-    if (!client_->HasExternalStoreBackend()) return {};
+    if (!client_->SupportsExternalRangeRead()) return {};
     std::vector<ObjectKey> external_keys;
     std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>> results;
     for (size_t i = 0; i < keys.size(); ++i) {

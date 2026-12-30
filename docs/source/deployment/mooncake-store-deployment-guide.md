@@ -542,16 +542,23 @@ Do not set `--root_fs_dir` with `--enable_offload=true`. `--root_fs_dir` is a le
 
 ---
 
-### External store plugin
+### External store backends
 
-Set `MC_EXTERNAL_STORE_PLUGIN` in each process that creates a direct Store client. For IPC deployments, set it on the Store client daemon. A KVClient deployment can use the following settings.
+An external store manages its own key catalog, capacity, and eviction while the
+Master tracks native replicas only. Configure each direct Store client process,
+or the Store client daemon for IPC deployments. Leave
+`MC_EXTERNAL_STORE_BACKEND` unset for native-only behavior.
 
 ```bash
-export MC_EXTERNAL_STORE_PLUGIN=/opt/kvclient/lib/libkvclient_mooncake_plugin.so
-export MC_EXTERNAL_STORE_OPTIONS='{"config_path":"/etc/kvclient/client.conf"}'
+export MC_EXTERNAL_STORE_BACKEND=plugin
+export MC_EXTERNAL_STORE_OPTIONS='{"plugin_path":"/path/to/libexternal_store.so","config_path":"/path/to/backend.conf"}'
 ```
 
-Use an absolute plugin path or a relative path containing `/`. Leave `MC_EXTERNAL_STORE_PLUGIN` unset to use only the native store.
+The `plugin` backend requires a `plugin_path` containing `/` and a nonempty
+`config_path`. The C99 plugin ABI (`external_store_plugin.h`) is
+**Experimental**: plugins must export only `mooncake_external_store_get_api`,
+hide internal symbols, and stop and join all background threads before `destroy`
+returns.
 
 ---
 

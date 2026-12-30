@@ -1,5 +1,6 @@
-// Public Mooncake external store plugin ABI. C99, same process and
-// architecture.
+// Experimental Mooncake external store plugin ABI. C99, same process and
+// architecture. Export only mooncake_external_store_get_api, hide internal
+// symbols.
 #pragma once
 
 #include <stddef.h>
@@ -18,6 +19,11 @@ enum {
     MC_STORE_INTERNAL,
     MC_STORE_IO_ERROR
 };
+#define MC_STORE_ABI_VERSION 1u
+#define MC_STORE_CAP_DEVICE_MEMORY (UINT64_C(1) << 0)
+#define MC_STORE_CAP_RANGE_READ (UINT64_C(1) << 1)
+#define MC_STORE_CAP_RANGE_WRITE (UINT64_C(1) << 2)
+
 enum { MC_STORE_HOST = 0, MC_STORE_DEVICE = 1 };
 
 typedef struct {
@@ -59,15 +65,23 @@ typedef int32_t (*mc_store_batch_fn)(void* instance,
 // wait error applies to every key. The host calls destroy after all other
 // calls have returned and all accepted tasks have been consumed. It releases
 // the instance and its remaining registrations.
+// destroy must stop and join all background threads even on error. The
+// host can unload the library immediately after destroy returns.
+// V1 extensions append fields. Set struct_size to sizeof(mc_store_plugin).
 typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint64_t capabilities;
     int32_t (*create)(mc_store_string tenant, const char* config_path,
                       void** instance, char* error, size_t error_capacity);
     int32_t (*destroy)(void* instance);
+    // Optional; provide both registration callbacks or leave both NULL.
     int32_t (*register_memory)(void* instance, void* addr, size_t size,
                                uint32_t kind, int32_t device_id);
     int32_t (*unregister_memory)(void* instance, void* addr);
-    // All six batch callbacks are required. Reads and removals report
-    // MC_STORE_MISSING for each absent key.
+    // Range callbacks are required only for their declared capabilities.
+    // Only per-key MC_STORE_MISSING confirms absence for reads and deletes.
+    // Submission and global wait errors cannot confirm absence.
     // Write a complete object per key from source slices in object-byte order.
     mc_store_batch_fn put_async;
     // Write size bytes from each source slice. Its object_offset is the target
@@ -91,8 +105,12 @@ typedef struct {
                     size_t count);
 } mc_store_plugin;
 
-// This symbol has a fixed table layout. Incompatible ABIs use a new symbol.
-const mc_store_plugin* mooncake_external_store_get_api(void);
+// Incompatible layouts must increment MC_STORE_ABI_VERSION.
+#if defined(__GNUC__)
+__attribute__((visibility("default")))
+#endif
+const mc_store_plugin*
+mooncake_external_store_get_api(void);
 #ifdef __cplusplus
 }
 #endif

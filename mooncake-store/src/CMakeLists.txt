@@ -113,7 +113,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
 set(MOONCAKE_STORE_MASTER_HEAVY_SOURCES master_service.cpp rpc_service.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
-    storage/external/external_store_backend.cpp
+    storage/external/plugin_external_store_backend.cpp
     storage/external/external_store_task.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp

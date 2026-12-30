@@ -2134,13 +2134,15 @@ TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
 
     auto native = RealClient::create();
     {
-        ScopedEnvVar no_plugin("MC_EXTERNAL_STORE_PLUGIN");
+        ScopedEnvVar no_backend("MC_EXTERNAL_STORE_BACKEND");
         ASSERT_TRUE(native->setup_internal(config));
     }
     {
-        ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
-        ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                             R"({"config_path":"test"})");
+        ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+        ScopedEnvVar options(
+            "MC_EXTERNAL_STORE_OPTIONS",
+            R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+            R"("})");
         ASSERT_TRUE(py_client_->setup_internal(config));
     }
 
@@ -2157,11 +2159,30 @@ TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
     // Only the plugin still has the object after the native client removes it.
     ASSERT_EQ(native->remove(key, /*force=*/true), 0);
     ASSERT_EQ(native->isExist(key), 0);
+    ASSERT_EQ(native->probeKey(key), 0);
+    EXPECT_EQ(py_client_->probeKey(key), 1);
     EXPECT_EQ(py_client_->batchIsExist({"missing", key}),
+              (std::vector<int>{0, 1}));
+    EXPECT_EQ(py_client_->batchProbeKey({"missing", key}),
               (std::vector<int>{0, 1}));
 
     std::string dest(value.size() + 1, '?');
     ASSERT_EQ(py_client_->register_buffer(dest.data(), dest.size()), 0);
+    EXPECT_EQ(py_client_->get_into(key, dest.data(), dest.size()),
+              static_cast<int64_t>(value.size()));
+    EXPECT_EQ(dest, value + '?');
+    dest[0] = '?';
+    ASSERT_EQ(native->put("native", std::span<const char>(value)), 0);
+    auto copies = py_client_->batch_get_buffer({key, "missing", "native", key});
+    ASSERT_EQ(copies.size(), 4);
+    EXPECT_EQ(copies[1], nullptr);
+    for (size_t i : {0, 2, 3}) {
+        ASSERT_NE(copies[i], nullptr);
+        EXPECT_EQ(std::string(static_cast<const char*>(copies[i]->ptr()),
+                              copies[i]->size()),
+                  value);
+    }
+    EXPECT_NE(copies[0]->ptr(), copies[3]->ptr());
     EXPECT_EQ(py_client_->batch_get_into({key}, {dest.data()}, {dest.size()}),
               std::vector<int64_t>{static_cast<int64_t>(value.size())});
     EXPECT_EQ(dest, value + '?');
@@ -2175,9 +2196,11 @@ TEST_F(RealClientTest, ExternalOnlyPutSessionOwnsAndReleasesItsKey) {
     auto config = MakeConfigDict("127.0.0.1", "0", "16MB");
     config[CONFIG_KEY_PROTOCOL] = "tcp";
     config[CONFIG_KEY_TENANT_ID] = "tenant";
-    ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
-    ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                         R"({"config_path":"test"})");
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+    ScopedEnvVar options(
+        "MC_EXTERNAL_STORE_OPTIONS",
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})");
     ASSERT_TRUE(py_client_->setup_internal(config));
 
     const std::string key = "external-only";
@@ -2213,9 +2236,11 @@ TEST_F(RealClientTest, FailedRangeRevokesNativeCopyWithoutPublishingIt) {
     auto config = MakeConfigDict("127.0.0.1", "16MB", "16MB");
     config[CONFIG_KEY_PROTOCOL] = "tcp";
     config[CONFIG_KEY_TENANT_ID] = "tenant";
-    ScopedEnvVar plugin("MC_EXTERNAL_STORE_PLUGIN", EXTERNAL_TEST_LIBRARY);
-    ScopedEnvVar options("MC_EXTERNAL_STORE_OPTIONS",
-                         R"({"config_path":"test"})");
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+    ScopedEnvVar options(
+        "MC_EXTERNAL_STORE_OPTIONS",
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})");
     ASSERT_TRUE(py_client_->setup_internal(config));
 
     const std::vector<std::string> keys{"failed-range"};
