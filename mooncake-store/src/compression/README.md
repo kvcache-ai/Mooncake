@@ -124,6 +124,8 @@ full decoded string or Python `bytes` is constructed by these reads.
 
 While any compressed read/write call is active, `close()` raises
 `RuntimeError` without tearing down the client. Retry after all calls return.
+New compressed calls raise `RuntimeError` while `close()` is running, including
+its grace period.
 This guard does not cover ordinary `put`/`get` or other Store methods. Callers
 must coordinate those operations with shutdown and initialization themselves.
 
