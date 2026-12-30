@@ -292,7 +292,8 @@ class RdmaEndPointTestPeer {
     class FakePostSend {
        public:
         FakePostSend(RdmaEndPoint &endpoint, WorkerPool &pool,
-                     PeerAutoGidSelection selection = {}, size_t qp_count = 1)
+                     PeerAutoGidSelection selection = {}, size_t qp_count = 1,
+                     int max_wr_depth = 1)
             : endpoint_(endpoint) {
             EXPECT_TRUE(endpoint_.qp_list_.empty());
             previous_pool_ = RdmaContextTestPeer::bindWorkerPool(
@@ -307,7 +308,7 @@ class RdmaEndPointTestPeer {
                 std::make_unique<std::atomic<int>[]>(qp_count).release();
             endpoint_.qp_list_.assign(qp_count, &qp_);
             endpoint_.posted_fifo_.assign(qp_count, {});
-            endpoint_.max_wr_depth_ = 1;
+            endpoint_.max_wr_depth_ = max_wr_depth;
             endpoint_.status_.store(RdmaEndPoint::CONNECTED);
             endpoint_.connected_auto_gid_ = std::move(selection);
             token_ = endpoint_.autoGidCompletionToken();
@@ -335,6 +336,8 @@ class RdmaEndPointTestPeer {
         }
 
         size_t calls = 0;
+        int fail_rc = 0;
+        int fail_at_index = -1;
         Transport::BatchDesc *cancel_on_first = nullptr;
         std::vector<Transport::Slice *> posted;
 
@@ -344,7 +347,16 @@ class RdmaEndPointTestPeer {
             ++probe.calls;
             if (probe.calls == 1 && probe.cancel_on_first)
                 probe.cancel_on_first->markCancelled();
-            for (auto *wr = first; wr; wr = wr->next) {
+            int idx = 0;
+            for (auto *wr = first; wr; wr = wr->next, ++idx) {
+                if (probe.fail_rc != 0 && probe.fail_at_index < 0) {
+                    *bad = nullptr;
+                    return probe.fail_rc;
+                }
+                if (probe.fail_rc != 0 && idx == probe.fail_at_index) {
+                    *bad = wr;
+                    return probe.fail_rc;
+                }
                 auto *slice = reinterpret_cast<Transport::Slice *>(wr->wr_id);
                 EXPECT_EQ(slice->rdma.endpoint, &probe.endpoint_);
                 EXPECT_EQ(slice->rdma.auto_gid_token.endpoint_id,
@@ -384,6 +396,11 @@ class RdmaEndPointTestPeer {
     static int reconstruct(RdmaEndPoint &endpoint) {
         RWSpinlock::WriteGuard guard(endpoint.lock_);
         return endpoint.reconstruct();
+    }
+
+    static int wrDepth(const RdmaEndPoint &endpoint, size_t qp_index) {
+        return endpoint.wr_depth_list_[qp_index].load(
+            std::memory_order_relaxed);
     }
 
 #ifdef WITH_METRICS
@@ -1272,6 +1289,69 @@ TEST_F(PendingHandshakeTest, ConstructedPrefixGetsCurrentCompletionContext) {
             EXPECT_TRUE(slice->rdma.auto_gid_token.observe_success);
         }
     }
+}
+
+TEST_F(PendingHandshakeTest,
+       SubmitPostSendFailureWithNullBadWrFailsAllSlicesAndRefundsDepth) {
+    auto endpoint = peers[0].context->findEndpoint(paths[0]);
+    RdmaEndPointTestPeer::FakePostSend posting(
+        *endpoint, *peers[0].worker_pool, {}, /*qp_count=*/1,
+        /*max_wr_depth=*/4);
+    posting.fail_rc = EINVAL;
+    posting.fail_at_index = -1;
+
+    char payload[64]{};
+    Transport::Slice candidates[3]{};
+    std::vector<Transport::Slice *> pending, failed;
+    for (auto &slice : candidates) {
+        slice.source_addr = payload;
+        slice.length = sizeof(payload);
+        slice.opcode = Transport::TransferRequest::WRITE;
+        slice.status = Transport::Slice::PENDING;
+        pending.push_back(&slice);
+    }
+
+    endpoint->submitPostSend(pending, failed);
+
+    EXPECT_EQ(posting.calls, 1u);
+    EXPECT_TRUE(posting.posted.empty());
+    EXPECT_TRUE(pending.empty());
+    EXPECT_EQ(failed, (std::vector<Transport::Slice *>{
+                          &candidates[0], &candidates[1], &candidates[2]}));
+    EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(*endpoint, 0), 0);
+    EXPECT_EQ(peers[0].context->cqOutstandingCount(0)->load(), 0);
+}
+
+TEST_F(PendingHandshakeTest,
+       SubmitPostSendPartialFailureRefundsOnlyUnpostedSlices) {
+    auto endpoint = peers[0].context->findEndpoint(paths[0]);
+    RdmaEndPointTestPeer::FakePostSend posting(
+        *endpoint, *peers[0].worker_pool, {}, /*qp_count=*/1,
+        /*max_wr_depth=*/4);
+    posting.fail_rc = EIO;
+    posting.fail_at_index = 1;
+
+    char payload[64]{};
+    Transport::Slice candidates[3]{};
+    std::vector<Transport::Slice *> pending, failed;
+    for (auto &slice : candidates) {
+        slice.source_addr = payload;
+        slice.length = sizeof(payload);
+        slice.opcode = Transport::TransferRequest::WRITE;
+        slice.status = Transport::Slice::PENDING;
+        pending.push_back(&slice);
+    }
+
+    endpoint->submitPostSend(pending, failed);
+
+    EXPECT_EQ(posting.calls, 1u);
+    EXPECT_EQ(posting.posted,
+              (std::vector<Transport::Slice *>{&candidates[0]}));
+    EXPECT_TRUE(pending.empty());
+    EXPECT_EQ(failed, (std::vector<Transport::Slice *>{&candidates[1],
+                                                       &candidates[2]}));
+    EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(*endpoint, 0), 1);
+    EXPECT_EQ(peers[0].context->cqOutstandingCount(0)->load(), 1);
 }
 
 TEST_F(PendingHandshakeTest, ShutdownWaitsForPendingHandshake) {

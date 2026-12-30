@@ -1468,19 +1468,22 @@ int RdmaEndPoint::submitPostSend(
         size_t posted = static_cast<size_t>(wr_count);
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
-            posted = bad_wr ? static_cast<size_t>(bad_wr - wr_list.data()) : 0;
+            const bool bad_wr_in_range =
+                bad_wr != nullptr && bad_wr >= wr_list.data() &&
+                bad_wr < wr_list.data() + wr_count;
+            posted = bad_wr_in_range
+                         ? static_cast<size_t>(bad_wr - wr_list.data())
+                         : 0;
+            const size_t failed_count = static_cast<size_t>(wr_count) - posted;
             context_.untrackPostedSlices(slice_list, start + posted,
-                                         wr_count - posted);
-            int failed_count = 0;
-            while (bad_wr) {
-                int i = bad_wr - wr_list.data();
+                                         failed_count);
+            for (size_t i = posted; i < static_cast<size_t>(wr_count); ++i) {
                 failed_slice_list.push_back(slice_list[start + i]);
-                failed_count++;
-                bad_wr = bad_wr->next;
             }
-            wr_depth_list_[qp_index].fetch_sub(failed_count,
+            wr_depth_list_[qp_index].fetch_sub(static_cast<int>(failed_count),
                                                std::memory_order_acq_rel);
-            cq_outstanding_->fetch_sub(failed_count, std::memory_order_acq_rel);
+            cq_outstanding_->fetch_sub(static_cast<int>(failed_count),
+                                       std::memory_order_acq_rel);
         }
         if (use_fifo && posted > 0) {
             auto &q = posted_fifo_[qp_index];
