@@ -102,12 +102,12 @@ SGLang strategies have no seed; their root depends only on the optional
 
 vLLM 0.31.0rc3 and later hashes `cache_salt` as a tagged tuple
 `("cache_salt", salt)`. Conductor uses that encoding for a `vllm_v1` context when
-the engine version detected at startup is 0.31.0rc3 or later (see
+the engine version detected via `engine_http_base_url` is 0.31.0rc3 or later (see
 [Configuration](#configuration)). A service without a detected version, such as
-one registered through `POST /register`, uses its context's encoding, or the
-older encoding in a new context. Services detected on both sides of 0.31.0rc3
-cannot share a context. LoRA contexts keep the older encoding, because vLLM
-0.31.0rc3 and later also hashes the adapter path.
+one registered without `engine_http_base_url`, uses its context's encoding, or
+the older encoding in a new context. Services detected on both sides of
+0.31.0rc3 cannot share a context. LoRA contexts keep the older encoding, because
+vLLM 0.31.0rc3 and later also hashes the adapter path.
 
 With an EAGLE, EAGLE-3 or MTP drafter, vLLM 0.33 and later hashes each block
 together with the tokens that follow it (one, or more with several MTP modules).
@@ -144,10 +144,25 @@ empty.
    - vLLM and SGLang events are applied to the registered context and must
      carry the registered `dp_rank`;
    - Mooncake events take their context from the event envelope (`tenant_id`,
-     `model_name`, `lora_name`, `block_size`), which must match a context
-     already registered with the same hash profile. The object key is parsed
-     with the vLLM or SGLang key convention selected by the profile.
-5. Clears are scoped to their owner: vLLM `AllBlocksCleared` clears that
+     `model_name`, `lora_name`, `block_size`), which must match the hash profile
+     bound to that context. If a Mooncake event arrives before the first engine
+     registers, Conductor tracks it in an unconfirmed context that engine
+     registration confirms (or replaces on a profile conflict). The object key
+     is parsed with the vLLM or SGLang key convention selected by the profile.
+5. Multi-group and hybrid KV layouts (such as Mamba/SSM checkpoints or
+   sliding-window attention) are discovered dynamically without a static model
+   whitelist or custom connector layout events:
+   - vLLM contexts promote from ordinary to grouped matching when GPU
+     `BlockStored` events report multiple groups, non-full `kv_cache_spec_kind`,
+     or `kv_cache_spec_sliding_window`. Mooncake Store objects for dynamic vLLM
+     groups use AND across required groups and ANY-shard residency within each
+     group, holding unconfirmed Store-only groups in provisional slots
+     (fail-closed) until GPU events confirm the group policy.
+   - SGLang contexts inspect `GET /server_info` (`hicache_object_layout`,
+     `memory_usage`, and `disable_radix_cache`) for hybrid L3 layouts, and apply
+     a runtime L3 object-key suffix guard that fails the context closed if
+     non-ordinary component suffixes appear without a verified layout.
+6. Clears are scoped to their owner: vLLM `AllBlocksCleared` clears that
    engine's `device` tier, SGLang `AllBlocksCleared` clears all of that engine's
    tiers, and Mooncake `cleared` drops every object bound to that
    `backend_id + tenant_id`.
@@ -192,9 +207,9 @@ Set `CONDUCTOR_CONFIG_PATH` to the configuration file. Files ending in
 accepts JSONC comments. The default path is `$HOME/.mooncake/conductor_config.json`.
 
 Static configuration lists services under `kvevent_instance`. The subscription
-fields match `POST /register`; `engine_http_base_url` is a static configuration
-field only. When `instance_id` is omitted, the entry key is used. Entries with
-invalid subscription fields are logged and skipped.
+fields match `POST /register`, including the optional `engine_http_base_url`
+field for vLLM and SGLang services. When `instance_id` is omitted, the entry key
+is used. Entries with invalid subscription fields are logged and skipped.
 
 ```json
 {
@@ -228,10 +243,14 @@ invalid subscription fields are logged and skipped.
 | `http_server_port` | `13333` without a config file | HTTP port. Set it explicitly. |
 | `rpc_server_port` | `13334` | RPC port. `0` disables the RPC server. |
 | `max_blocks_per_context` | `200000` | Prefix entries kept per context (tenant, model, LoRA, block size); the oldest are evicted beyond it. `0` disables the cap. |
+| `require_vllm_metrics_for_mamba` | `false` | When `true`, vLLM contexts that observe a `mamba` group fail closed unless `GET /metrics` confirmed `mamba_cache_mode="align"`. |
+| `require_sglang_server_info` | `false` | When `true`, SGLang contexts fail closed immediately if `engine_http_base_url` is omitted or invalid, or if `GET /server_info` discovery still fails after retries are exhausted. |
 | `kvevent_instance` | none | Static services keyed by name. |
 
 `engine_http_base_url` is **required for new deployments** on every static
-vLLM, vLLM-Ascend, and SGLang entry. Set it to the engine's reachable
+vLLM, vLLM-Ascend, and SGLang entry, and may also be passed as an optional
+string field on HTTP `POST /register` (without altering the `GET /services` or
+RPC `ServiceConfig` contract). Set it to the engine's reachable
 `http://host:port` or `https://host:port` origin, without a path, query, or
 credentials. This is distinct from the ZMQ `endpoint`. vLLM-Ascend uses the
 same `type: "vLLM"` as vLLM. Do not set this field on Mooncake Store entries.
@@ -241,20 +260,37 @@ In YAML, write integer fields such as `block_size` as unquoted decimal
 numbers. Quote numeric `python_hash_seed` values to preserve the exact string.
 For example, `"00"` and `"0"` produce different root digests.
 
-At startup, Conductor reads the JSON `version` field from `GET /version` for
-vLLM and vLLM-Ascend and from `GET /server_info` for SGLang. For vLLM-Ascend,
-this is the vLLM server version, not the Ascend plugin package version. Ranks
-with the same engine HTTP origin and publisher type share one probe. No version
-requests are made on the query or KV event processing path.
+At startup and on `POST /register` calls that provide `engine_http_base_url`,
+Conductor probes the engine's native HTTP endpoints:
+- **vLLM and vLLM-Ascend**: reads the JSON `version` field from `GET /version`
+  (the vLLM server version, not the Ascend plugin package version) and
+  stream-scans `GET /metrics` for `vllm:cache_config_info` (or
+  `vllm_cache_config_info`) lines to check `mamba_cache_mode`. If any engine
+  series reports a non-`"align"` `mamba_cache_mode`, contexts observing a `mamba`
+  group fail closed.
+- **SGLang**: reads `GET /server_info` for `version`, `page_size`,
+  `disable_radix_cache`, `supernode_domain`, `hicache_object_layout`, and
+  `internal_states[*].memory_usage` (including `token_capacity_swa`,
+  `token_capacity_window`, and forward-compatible `is_hybrid_ssm` /
+  `token_capacity_mamba`).
 
-For upgrades with an old configuration file, omitting the field logs a warning
-and keeps the compatibility version (`0.29.0` for vLLM and vLLM-Ascend,
-`0.5.21` for SGLang). If a configured address is invalid, not ready, or times out,
-Conductor logs a probe failure and continues subscribing with the same
-compatibility version.
-Neither fallback is treated as a detected version. Discovery does not retry
-until the process restarts. A detected vLLM version selects the `cache_salt`
-encoding described in [Hash profiles](#hash-profiles).
+Ranks with the same engine HTTP origin and publisher type share one probe at
+startup. No HTTP requests are made on the query or KV event processing path.
+
+For upgrades with an old configuration file, omitting `engine_http_base_url`
+logs a warning and keeps the compatibility version (`0.29.0` for vLLM and
+vLLM-Ascend, `0.5.21` for SGLang); when `require_sglang_server_info` is `true`,
+SGLang registrations with an omitted or invalid `engine_http_base_url` fail
+closed immediately. If a valid configured address is not ready or times out
+initially, Conductor logs a probe failure, continues subscribing with the
+compatibility version, and runs bounded asynchronous background retries (up to
+5 attempts with exponential backoff, cancelled immediately on unregister or
+shutdown). While an SGLang cold-start probe is pending, queries on that context
+return zero hits while KV events continue indexing; once `/server_info` succeeds
+(or retries are exhausted, unless `require_sglang_server_info` is `true`), the
+context activates its resolved layout or opens ordinary serving. A detected vLLM
+version selects the `cache_salt` encoding described in
+[Hash profiles](#hash-profiles).
 
 ## Environment variables
 

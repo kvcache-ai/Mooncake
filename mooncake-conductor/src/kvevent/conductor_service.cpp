@@ -1,7 +1,9 @@
 #include "conductor/kvevent/conductor_service.h"
 
 #include <optional>
+#include <utility>
 
+#include "conductor/kvevent/engine_version.h"
 #include "conductor/kvevent/event_manager.h"
 #include "conductor/prefixindex/hash_strategy.h"
 
@@ -104,6 +106,12 @@ std::vector<common::ServiceConfig> ConductorService::ListServices() {
 
 tl::expected<RegisterResult, ErrorCode> ConductorService::Register(
     const common::ServiceConfig& config) {
+    return RegisterWithMetadata(config, std::nullopt);
+}
+
+tl::expected<RegisterResult, ErrorCode> ConductorService::RegisterWithMetadata(
+    const common::ServiceConfig& config,
+    std::optional<std::string> engine_http_base_url) {
     common::ServiceConfig resolved = config;
     // Single point of tenant_id normalization: the HTTP parsing layer
     // (ParseServiceConfigRequest) and the static config layer (config.cpp)
@@ -133,8 +141,22 @@ tl::expected<RegisterResult, ErrorCode> ConductorService::Register(
         !error.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+
+    // Mooncake Store subscriptions do not have an engine HTTP probe endpoint.
+    if (resolved.publisher_kind == common::PublisherKind::kMooncake) {
+        engine_http_base_url.reset();
+    }
+
+    // Perform the optional HTTP metadata probe strictly BEFORE acquiring
+    // EventManager::mu_ so blocking network I/O never runs under locks.
+    std::optional<EngineProbeInfo> probe;
+    if (engine_http_base_url.has_value() && !manager_.IsStopped()) {
+        probe = ProbeSingleEngine(resolved, *engine_http_base_url);
+    }
+
     std::unique_lock lock(manager_.mu_);
-    auto [is_new, err] = manager_.SubscribeToService(resolved);
+    auto [is_new, err] =
+        manager_.SubscribeToService(resolved, probe ? &*probe : nullptr);
     if (!err.empty()) {
         // Mirrors the HTTP handler's error split: a ZMQ startup failure is an
         // internal error; anything else is a registration-parameter problem.

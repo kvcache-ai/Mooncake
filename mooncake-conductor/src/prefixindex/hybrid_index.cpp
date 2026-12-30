@@ -15,28 +15,34 @@
 
 namespace mooncake::conductor::prefixindex {
 
-std::string HybridIndex::ActivateDeployment(const SourceLayout& binding,
-                                            const std::string& instance,
-                                            int64_t rank) {
-    const auto reader = readers_.find({instance, rank});
-    if (reader == readers_.end()) return "deployment owner is not registered";
-    if (binding.layout->id != layout_->id ||
-        binding.layout->hash_unit_tokens != layout_->hash_unit_tokens)
-        return "deployment conflicts with the registered model/hash unit";
-    if (deployment_) {
-        if (*binding.layout != *layout_ ||
-            binding.groups != deployment_->groups ||
-            binding.objects != deployment_->objects ||
-            binding.storage_domain != deployment_->storage_domain)
-            return "conflicting deployment declaration";
-    } else {
-        if (layout_->unavailable_reason.empty() || records_ != 0)
-            return "only an unavailable context may activate its deployment";
-        layout_ = binding.layout;
-        deployment_ = binding;
+HybridIndex::HybridIndex(std::shared_ptr<const CacheLayout> layout,
+                         SourceLayout source_layout)
+    : layout_(std::move(layout)), source_layout_(std::move(source_layout)) {
+    if (!source_layout_.layout) {
+        source_layout_.layout = layout_;
     }
-    reader->second = binding.readable_domains;
-    return "";
+}
+
+void HybridIndex::UpdateLayout(std::shared_ptr<const CacheLayout> layout,
+                               SourceLayout source_layout) {
+    layout_ = std::move(layout);
+    source_layout_ = std::move(source_layout);
+    if (!source_layout_.layout) {
+        source_layout_.layout = layout_;
+    }
+}
+
+void HybridIndex::UpdateAllReaderDomains(const std::set<std::string>& domains) {
+    for (auto& [unused_reader, reader_domains] : readers_) {
+        (void)unused_reader;
+        reader_domains = domains;
+    }
+}
+
+void HybridIndex::ClearAll() {
+    blocks_.clear();
+    write_order_.clear();
+    records_ = 0;
 }
 
 std::string HybridIndex::Register(const std::string& instance, int64_t rank,
@@ -57,6 +63,8 @@ HybridIndex::ReplicaKey HybridIndex::KeyFor(const GroupMutation& mutation) {
 }
 
 std::string HybridIndex::Validate(const GroupMutation& mutation) const {
+    if (!layout_->unavailable_reason.empty())
+        return "cache layout is unavailable: " + layout_->unavailable_reason;
     if (std::find(layout_->hash_domains.begin(), layout_->hash_domains.end(),
                   mutation.hash_domain) == layout_->hash_domains.end())
         return "undeclared hash domain";
@@ -98,9 +106,11 @@ void HybridIndex::Erase(DomainPrefix prefix) {
 }
 
 void HybridIndex::Store(const GroupMutation& mutation) {
+    if (mutation.group >= layout_->groups.size()) return;
     const auto key = KeyFor(mutation);
     const auto* shared = std::get_if<SharedObjectOwner>(&mutation.owner);
     const std::string object = shared ? shared->object_id : "engine";
+    const size_t expected_parts = layout_->groups[mutation.group].parts.size();
     for (auto hash : mutation.prefixes) {
         const DomainPrefix domain_hash{mutation.hash_domain, hash};
         auto [entry, inserted] = blocks_.try_emplace(domain_hash);
@@ -110,14 +120,20 @@ void HybridIndex::Store(const GroupMutation& mutation) {
             write_order_.push_front(domain_hash);
             prefix.order = write_order_.begin();
         } else {
+            if (prefix.groups.size() <= mutation.group) {
+                prefix.groups.resize(layout_->groups.size());
+            }
             write_order_.splice(write_order_.begin(), write_order_,
                                 prefix.order);
         }
         auto& replica = prefix.groups[mutation.group][key];
-        if (replica.parts.empty())
-            replica.parts.resize(layout_->groups[mutation.group].parts.size());
+        if (replica.parts.size() < expected_parts) {
+            replica.parts.resize(expected_parts);
+        }
         const size_t first = mutation.part.value_or(0);
-        const size_t end = mutation.part ? first + 1 : replica.parts.size();
+        const size_t end = mutation.part
+                               ? std::min(first + 1, replica.parts.size())
+                               : replica.parts.size();
         for (size_t part = first; part < end; ++part) {
             auto& objects = replica.parts[part];
             const bool was_empty = objects.empty();
@@ -128,8 +144,27 @@ void HybridIndex::Store(const GroupMutation& mutation) {
             }
         }
     }
-    while (records_ > layout_->max_records && !write_order_.empty()) {
-        Erase(write_order_.back());
+    if (layout_->max_blocks > 0 && blocks_.size() > layout_->max_blocks) {
+        const size_t target =
+            static_cast<size_t>(layout_->max_blocks * kEvictTargetRatio);
+        while (blocks_.size() > target && !write_order_.empty()) {
+            Erase(write_order_.back());
+        }
+        LOG_EVERY_N(WARNING, 100)
+            << "Hybrid prefix index hit logical block limit; oldest prefixes "
+               "dropped. limit="
+            << layout_->max_blocks << " now=" << blocks_.size()
+            << " records=" << records_;
+    }
+    if (layout_->max_records > 0 && records_ > layout_->max_records) {
+        while (records_ > layout_->max_records && !write_order_.empty()) {
+            Erase(write_order_.back());
+        }
+        LOG_EVERY_N(WARNING, 100)
+            << "Hybrid prefix index hit physical record safety cap; oldest "
+               "prefixes dropped. max_records="
+            << layout_->max_records << " now_blocks=" << blocks_.size()
+            << " now_records=" << records_;
     }
 }
 
@@ -142,12 +177,15 @@ void HybridIndex::Remove(const GroupMutation& mutation) {
         auto entry = blocks_.find(domain_hash);
         if (entry == blocks_.end()) continue;
         auto& prefix = entry->second;
+        if (mutation.group >= prefix.groups.size()) continue;
         auto& group = prefix.groups[mutation.group];
         auto copy = group.find(key);
         if (copy == group.end()) continue;
         auto& replica = copy->second;
         const size_t first = mutation.part.value_or(0);
-        const size_t end = mutation.part ? first + 1 : replica.parts.size();
+        const size_t end = mutation.part
+                               ? std::min(first + 1, replica.parts.size())
+                               : replica.parts.size();
         for (size_t part = first; part < end; ++part) {
             auto& objects = replica.parts[part];
             if (objects.erase(object)) {
@@ -214,12 +252,16 @@ void HybridIndex::Unregister(const std::string& instance, int64_t rank) {
 uint8_t HybridIndex::Presence(ProjectedPrefix hash, HashDomain domain,
                               size_t group, const std::string& instance,
                               int64_t rank,
-                              const std::set<std::string>& domains) const {
+                              const std::set<std::string>& domains,
+                              size_t expected_parts) const {
     const auto block = blocks_.find({domain, hash});
     if (block == blocks_.end()) return 0;
+    if (group >= block->second.groups.size()) return 0;
     uint8_t mask = 0;
     for (const auto& [key, replica] : block->second.groups[group]) {
-        if (replica.present_parts != replica.parts.size()) continue;
+        if (replica.present_parts != expected_parts ||
+            replica.parts.size() != expected_parts)
+            continue;
         if (const auto* owner = std::get_if<EngineOwner>(&key.owner)) {
             if (owner->instance_id != instance || owner->dp_rank != rank)
                 continue;
@@ -238,10 +280,11 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
     const std::optional<std::string>& filter) const {
     std::map<std::string, CacheHitResult> results;
     std::shared_lock layout_lock(state.mutex);
-    const auto layout = layout_;
+    auto layout = layout_;
     // Requires the state lock. A complete required group cannot be present
     // in an empty index, so cold queries need no token hashing at all.
     const auto zero_results = [&]() {
+        results.clear();
         for (const auto& [instance, ranks] : state.instance_ranks) {
             if (filter && *filter != instance) continue;
             auto& result = results[instance];
@@ -256,8 +299,10 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                : state.instance_ranks.empty()) {
         return results;
     }
-    if (!layout->unavailable_reason.empty() || blocks_.empty())
+    if (state.sglang_probe_pending || !layout->CanServeQueries() ||
+        blocks_.empty()) {
         return zero_results();
+    }
     const bool needs_extra_key_format =
         DependsOnExtraKeyFormat(state.profile, context, salt);
     auto extra_key_format =
@@ -265,18 +310,26 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
             ? state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged)
             : VllmExtraKeyFormat::kUntagged;
     layout_lock.unlock();
-    ContextKey hash_context = context;
-    hash_context.block_size = layout->hash_unit_tokens;
+
     const bool bigram = state.profile.strategy == "sglang_bigram";
     const size_t logical_tokens =
         bigram && !token_ids.empty() ? token_ids.size() - 1 : token_ids.size();
-    // Only complete hash units are accepted for hybrid recovery. The ordinary
-    // SGLang path keeps its existing partial-page semantics.
-    const size_t count =
-        logical_tokens / static_cast<size_t>(layout->hash_unit_tokens);
 
-    constexpr int kMaxFormatRetries = 3;
-    for (int attempt = 0; attempt < kMaxFormatRetries; ++attempt) {
+    auto hashes_compatible = [](const CacheLayout& a, const CacheLayout& b) {
+        return a.hash_unit_tokens == b.hash_unit_tokens &&
+               a.hash_domains == b.hash_domains &&
+               a.sglang_extra_key == b.sglang_extra_key;
+    };
+
+    constexpr int kMaxLayoutRetries = 3;
+    for (int attempt = 0; attempt < kMaxLayoutRetries; ++attempt) {
+        ContextKey hash_context = context;
+        hash_context.block_size = layout->hash_unit_tokens;
+        // Only complete hash units are accepted for hybrid recovery. The
+        // ordinary SGLang path keeps its existing partial-page semantics.
+        const size_t count =
+            logical_tokens / static_cast<size_t>(layout->hash_unit_tokens);
+
         std::unique_ptr<HashChain> raw_chain;
         if (layout->hash_domains == std::vector<HashDomain>{HashDomain::kRaw}) {
             std::string error;
@@ -293,8 +346,13 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                     return group.required && group.match == MatchPolicy::kDense;
                 });
             if (dense != layout->groups.end()) {
+                const size_t dense_slot =
+                    static_cast<size_t>(dense - layout->groups.begin());
+                const int64_t dense_block_tokens = dense->block_tokens;
                 const size_t first =
-                    dense->block_tokens / layout->hash_unit_tokens - 1;
+                    static_cast<size_t>(dense_block_tokens /
+                                        layout->hash_unit_tokens) -
+                    1;
                 // Dense recovery always needs its first physical block, even if
                 // checkpoint/window groups have later entries. Hash outside the
                 // lock; the complete scan rechecks presence under its shared
@@ -307,31 +365,63 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                         VllmExtraKeyFormat::kUntagged);
                     if (current_format != extra_key_format) {
                         extra_key_format = current_format;
+                        layout = layout_;
+                        if (state.sglang_probe_pending ||
+                            !layout->CanServeQueries() || blocks_.empty()) {
+                            return zero_results();
+                        }
                         continue;
                     }
                 }
-                if (first >= count) return zero_results();
-                if (!hash) return {};
-                if (!blocks_.contains({HashDomain::kRaw, hash->projected})) {
+                bool skip_probe = false;
+                if (layout_ != layout) {
+                    if (state.sglang_probe_pending ||
+                        !layout_->CanServeQueries() || blocks_.empty()) {
+                        return zero_results();
+                    }
+                    if (!hashes_compatible(*layout_, *layout)) {
+                        layout = layout_;
+                        continue;
+                    }
+                    layout = layout_;
+                    if (dense_slot >= layout->groups.size() ||
+                        !layout->groups[dense_slot].required ||
+                        layout->groups[dense_slot].match !=
+                            MatchPolicy::kDense ||
+                        layout->groups[dense_slot].block_tokens !=
+                            dense_block_tokens) {
+                        skip_probe = true;
+                    }
+                } else if (state.sglang_probe_pending ||
+                           !layout->CanServeQueries() || blocks_.empty()) {
                     return zero_results();
                 }
-                const size_t slot =
-                    static_cast<size_t>(dense - layout->groups.begin());
-                bool any = false;
-                for (const auto& [instance, ranks] : state.instance_ranks) {
-                    if (filter && *filter != instance) continue;
-                    for (auto rank : ranks) {
-                        const auto reader = readers_.find({instance, rank});
-                        if (reader != readers_.end() &&
-                            Presence(hash->projected, HashDomain::kRaw, slot,
-                                     instance, rank, reader->second) != 0) {
-                            any = true;
-                            break;
-                        }
+                if (!skip_probe) {
+                    if (first >= count) return zero_results();
+                    if (!hash) return {};
+                    if (!blocks_.contains(
+                            {HashDomain::kRaw, hash->projected})) {
+                        return zero_results();
                     }
-                    if (any) break;
+                    const size_t expected_parts =
+                        layout->groups[dense_slot].parts.size();
+                    bool any = false;
+                    for (const auto& [instance, ranks] : state.instance_ranks) {
+                        if (filter && *filter != instance) continue;
+                        for (auto rank : ranks) {
+                            const auto reader = readers_.find({instance, rank});
+                            if (reader != readers_.end() &&
+                                Presence(hash->projected, HashDomain::kRaw,
+                                         dense_slot, instance, rank,
+                                         reader->second, expected_parts) != 0) {
+                                any = true;
+                                break;
+                            }
+                        }
+                        if (any) break;
+                    }
+                    if (!any) return zero_results();
                 }
-                if (!any) return zero_results();
             }
         }
         std::map<HashDomain, std::vector<HashBlock>> hashes;
@@ -367,8 +457,27 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                 state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
             if (current_format != extra_key_format) {
                 extra_key_format = current_format;
+                layout = layout_;
+                if (state.sglang_probe_pending || !layout->CanServeQueries() ||
+                    blocks_.empty()) {
+                    return zero_results();
+                }
                 continue;
             }
+        }
+        if (layout_ != layout) {
+            if (state.sglang_probe_pending || !layout_->CanServeQueries() ||
+                blocks_.empty()) {
+                return zero_results();
+            }
+            if (!hashes_compatible(*layout_, *layout)) {
+                layout = layout_;
+                continue;
+            }
+            layout = layout_;
+        } else if (state.sglang_probe_pending || !layout->CanServeQueries() ||
+                   blocks_.empty()) {
+            return zero_results();
         }
 
         struct Candidate {
@@ -434,6 +543,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         // stateless checkpoint lookups.
         struct GroupEval {
             size_t slot = 0;
+            size_t expected_parts = 1;
             MatchPolicy match = MatchPolicy::kDense;
             size_t stride = 1;
             int64_t alignment_tokens = 1;
@@ -449,6 +559,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                 if (!group.required || group.match != target) continue;
                 GroupEval eval;
                 eval.slot = slot;
+                eval.expected_parts = group.parts.size();
                 eval.match = group.match;
                 eval.stride = static_cast<size_t>(group.block_tokens /
                                                   layout->hash_unit_tokens);
@@ -459,11 +570,8 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                     eval.window_blocks =
                         group.trailing_blocks > 0
                             ? static_cast<size_t>(group.trailing_blocks)
-                            : static_cast<size_t>((group.window_tokens - 1) /
-                                                      group.block_tokens +
-                                                  ((group.window_tokens - 1) %
-                                                       group.block_tokens !=
-                                                   0));
+                            : static_cast<size_t>(RequiredWindowTrailingBlocks(
+                                  group.window_tokens, group.block_tokens));
                     eval.runs.resize(candidate_count);
                 }
                 eval_groups.push_back(std::move(eval));
@@ -477,13 +585,17 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         std::vector<uint8_t> available(candidate_count);
         std::vector<std::array<int64_t, 4>> longest(candidate_count);
 
-        auto fill_available = [&](size_t i, size_t slot) {
+        auto fill_available = [&](size_t i, size_t slot,
+                                  size_t expected_parts) {
             std::fill(available.begin(), available.end(), uint8_t{0});
             for (const auto& [domain, chain] : hashes) {
                 const auto block = blocks_.find({domain, chain[i].projected});
                 if (block == blocks_.end()) continue;
+                if (slot >= block->second.groups.size()) continue;
                 for (const auto& [key, replica] : block->second.groups[slot]) {
-                    if (replica.present_parts != replica.parts.size()) continue;
+                    if (replica.present_parts != expected_parts ||
+                        replica.parts.size() != expected_parts)
+                        continue;
                     const uint8_t tier_mask = static_cast<uint8_t>(
                         (0x0fU << static_cast<unsigned>(key.tier)) & 0x0fU);
                     if (const auto* owner =
@@ -523,7 +635,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                         }
                         continue;
                     }
-                    fill_available(i, g.slot);
+                    fill_available(i, g.slot, g.expected_parts);
                     bool any_dense = false;
                     bool any_row = false;
                     for (size_t c = 0; c < candidate_count; ++c) {
@@ -550,7 +662,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                         }
                         continue;
                     }
-                    fill_available(i, g.slot);
+                    fill_available(i, g.slot, g.expected_parts);
                     const size_t required =
                         std::min(std::max<size_t>(1, g.window_blocks),
                                  (i + 1) / g.stride);
@@ -582,7 +694,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                         }
                         continue;
                     }
-                    fill_available(i, g.slot);
+                    fill_available(i, g.slot, g.expected_parts);
                     bool any_row = false;
                     for (size_t c = 0; c < candidate_count; ++c) {
                         const uint8_t next =
@@ -625,7 +737,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         return results;
     }
     LOG_EVERY_N(WARNING, 100)
-        << "Hybrid query exhausted extra_key_format retries for model="
+        << "Hybrid query exhausted layout/extra_key_format retries for model="
         << context.model_name;
     return results;
 }

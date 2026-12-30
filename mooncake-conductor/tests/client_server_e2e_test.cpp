@@ -28,6 +28,7 @@
 #include "conductor/prefixindex/hash_strategy.h"
 #include "conductor/zmq/transport.h"
 #include "event_manager_test_peer.h"
+#include "prefix_indexer_test_peer.h"
 #include "test_fixtures.h"
 #include "test_port.h"
 
@@ -1396,7 +1397,8 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     const auto hashes =
         ProjectedFor(request.context, service.hash_profile, request.token_ids);
     auto publish = [&](RouterEventPublisher& target, bool removed, int group,
-                       const std::vector<ProjectedPrefix>& values) {
+                       const std::vector<ProjectedPrefix>& values,
+                       std::optional<std::string> spec_kind = std::nullopt) {
         msgpack::sbuffer buffer;
         msgpack::packer<msgpack::sbuffer> packer(&buffer);
         packer.pack_array(3);
@@ -1404,7 +1406,7 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
         // decoder rejects as a timestamp, so write the float64 encoding.
         RouterEventPublisher::PackFloat64(buffer, 1.0);
         packer.pack_array(1);
-        packer.pack_map(removed ? 4 : 9);
+        packer.pack_map(removed ? 4 : (spec_kind.has_value() ? 10 : 9));
         packer.pack("type");
         packer.pack(removed ? "BlockRemoved" : "BlockStored");
         packer.pack("block_hashes");
@@ -1426,34 +1428,60 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
             packer.pack_nil();
             packer.pack("lora_name");
             packer.pack_nil();
+            if (spec_kind.has_value()) {
+                packer.pack("kv_cache_spec_kind");
+                packer.pack(*spec_kind);
+            }
         }
         packer.pack(0);
         target.Publish(std::string(buffer.data(), buffer.size()));
     };
     coro_http::coro_http_client http;
     const auto http_port = EventManagerTestPeer::HttpPort(manager);
-    auto wait_for = [&](int64_t expected) {
+    auto wait_for = [&](int64_t expected, bool require_hybrid = false,
+                        bool require_fail_closed = false) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         do {
             const auto result = client.Query(request);
             const auto response =
                 HttpPost(http, http_port, "/query", QueryMsgpackBody(request));
-            if (result && result->instances.contains(service.instance_id) &&
+            const bool hybrid_ok =
+                !require_hybrid ||
+                prefixindex::PrefixCacheTableTestPeer::IsHybrid(
+                    *manager.GetIndexer(), request.context);
+            const bool fail_closed_ok =
+                !require_fail_closed ||
+                !prefixindex::PrefixCacheTableTestPeer::UnavailableReason(
+                     *manager.GetIndexer(), request.context)
+                     .empty();
+            if (hybrid_ok && fail_closed_ok && result &&
+                result->instances.contains(service.instance_id) &&
                 response.status == 200 &&
                 result->instances.at(service.instance_id).device == expected &&
                 DecodeMsgpackBody(response.body) == QueryResultToJson(*result))
                 return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::yield();
         } while (std::chrono::steady_clock::now() < deadline);
         return false;
     };
-    publish(publisher, false, 0, hashes);
-    ASSERT_TRUE(wait_for(0));  // Full presence cannot manufacture a checkpoint.
-    publish(publisher, false, 1, {hashes.back()});
-    ASSERT_TRUE(wait_for(0));  // No complete deployed group inventory on wire.
+    // Whitelist-free dynamic discovery over both HTTP and RPC transports:
+    // 1. Plain group 0 full_attention starts on the ordinary path -> 48.
+    publish(publisher, false, 0, hashes, "full_attention");
+    ASSERT_TRUE(wait_for(48));
+    // 2. Group 1 mamba dynamically upgrades to Hybrid and preserves group 0 -> 48.
+    publish(publisher, false, 1, {hashes.back()}, "mamba");
+    ASSERT_TRUE(wait_for(48, /*require_hybrid=*/true));
+    // 3. Removing group 1 retracts the joint hit while group 0 remains -> 0.
     publish(publisher, true, 1, {hashes.back()});
-    ASSERT_TRUE(wait_for(0));
+    ASSERT_TRUE(wait_for(0, /*require_hybrid=*/true));
+    // 4. Re-publishing group 1 restores the joint hit -> 48.
+    publish(publisher, false, 1, {hashes.back()}, "mamba");
+    ASSERT_TRUE(wait_for(48, /*require_hybrid=*/true));
+    // 5. Group 2 without kv_cache_spec_kind fail-closes the context -> 0.
+    publish(publisher, false, 2, {hashes.back()});
+    ASSERT_TRUE(wait_for(0, /*require_hybrid=*/true,
+                         /*require_fail_closed=*/true));
     const auto view = client.GetGlobalView();
     ASSERT_TRUE(view);
     EXPECT_EQ(view->contexts.at(0).prefix_count, 0u);

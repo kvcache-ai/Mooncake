@@ -16,6 +16,7 @@
 namespace mooncake::conductor::prefixindex {
 
 struct CacheLayout;
+struct SourceLayout;
 
 struct ContextKey {
     std::string tenant_id;
@@ -70,10 +71,16 @@ struct EngineRegistration {
     std::optional<int64_t> cache_group;
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;
     std::shared_ptr<const CacheLayout> layout;
+    // Optional full SourceLayout (e.g. SGLang /server_info verified L3 layout).
+    // Held by shared_ptr to avoid an include cycle with cache_layout.h.
+    std::shared_ptr<const SourceLayout> source_layout;
     std::set<std::string> readable_domains;
     // nullopt when no engine version was detected: the context's format, or
     // kUntagged for a new context, applies.
     std::optional<VllmExtraKeyFormat> extra_key_format;
+    bool sglang_probe_pending = false;
+    std::optional<std::string> observed_mamba_cache_mode;
+    bool any_non_align_mamba = false;
 };
 
 struct EngineMutation {

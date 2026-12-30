@@ -5,14 +5,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "ascii_string.h"
 #include "conductor/kvevent/object_key_parser.h"
+#include "conductor/prefixindex/hybrid_index.h"
 #include "conductor/prefixindex/layout_parser.h"
 #include "integer_parser.h"
 
@@ -87,20 +90,20 @@ std::string OriginalMedium(const std::optional<std::string>& medium) {
     return medium.value_or("");
 }
 
-std::string ValidateMooncakeGroup(
-    const std::optional<std::string>& encoded_group) {
+std::string ParseNonNegativeGroupId(
+    const std::optional<std::string>& encoded_group,
+    std::optional<int64_t>* out) {
+    out->reset();
     if (!encoded_group.has_value() || encoded_group->empty()) {
         return "";
     }
     // Default options reject surrounding whitespace and a leading plus, and
     // require the whole value to be consumed.
     const auto group = TryParseInteger<int64_t>(*encoded_group);
-    if (!group.has_value()) {
-        return "group_id must be a decimal integer or nil";
+    if (!group.has_value() || *group < 0) {
+        return "group_id must be a non-negative decimal integer or nil";
     }
-    if (*group != 0) {
-        return "only cache group zero is supported";
-    }
+    *out = *group;
     return "";
 }
 
@@ -231,187 +234,259 @@ size_t HashCount(const Event& event) {
     return event.block_hashes.size();
 }
 
-constexpr size_t kMaxPendingBatches = 256;
-constexpr size_t kMaxPendingEvents = 4096;
-constexpr size_t kMaxPendingBytes = 64 * 1024 * 1024;
-
-struct PendingBatchUsage {
-    size_t event_count;
-    size_t bytes;
-};
-
-size_t HashPayloadBytes(const std::vector<uint64_t>& hashes) {
-    return hashes.size() * sizeof(uint64_t);
+std::optional<int64_t> ExtractStoreGroupId(const std::string& object_id) {
+    ParsedVllmObjectKey parsed;
+    if (!ParseVllmObjectKey(object_id, &parsed).empty()) {
+        return std::nullopt;
+    }
+    return parsed.group_id;
 }
 
-size_t HashPayloadBytes(const std::vector<zmq::ExternalHash>& hashes) {
-    size_t bytes = hashes.size() * sizeof(zmq::ExternalHash);
-    for (const auto& hash : hashes) {
-        if (const auto* binary = std::get_if<std::vector<uint8_t>>(&hash))
-            bytes += binary->size();
+// Pre-scan filter for vLLM GPU BlockStored events before dynamic group
+// discovery: drops non-GPU events, placeholders (block_size <= 0), negative
+// group_idx, and invalid/mismatched LoRA events so they never pollute context
+// topology.
+bool ShouldObserveVllmEvent(const zmq::VllmStoredEvent& event,
+                            const common::ServiceConfig& service) {
+    if (AsciiToLower(event.medium.value_or("")) != "gpu") {
+        return false;
     }
-    return bytes;
+    if (event.block_size <= 0) {
+        return false;
+    }
+    if (event.group_idx.has_value() && *event.group_idx < 0) {
+        return false;
+    }
+    const std::string lora_name = event.lora_name.value_or("");
+    if (lora_name != service.lora_name) {
+        return false;
+    }
+    if (event.lora_id.has_value() &&
+        (*event.lora_id <= 0 || lora_name.empty())) {
+        return false;
+    }
+    return true;
 }
 
-// Approximate retained payload size for the startup queue's memory budget.
-template <typename Event>
-size_t EstimatePendingEventBytes(const Event& event) {
-    size_t bytes = sizeof(event);
-    if constexpr (requires { event.block_hashes; })
-        bytes += HashPayloadBytes(event.block_hashes);
-    if constexpr (requires { event.token_ids; })
-        if (event.token_ids) bytes += event.token_ids->size() * sizeof(int32_t);
-    if constexpr (requires { event.kv_cache_layout; })
-        if (event.kv_cache_layout) bytes += event.kv_cache_layout->size();
-    if constexpr (requires { event.fields; }) {
-        bytes += event.fields.backend_id.size() + event.fields.tenant_id.size();
-        for (const auto* text :
-             {&event.fields.model_name, &event.fields.lora_name,
-              &event.fields.additional_salt, &event.fields.medium})
-            if (*text) bytes += text->value().size();
+bool NeedsVllmObservation(const prefixindex::ObservedVllmGroup& obs,
+                          bool is_hybrid,
+                          const prefixindex::SourceLayout& layout) {
+    if (!is_hybrid) {
+        return obs.group_idx != 0 ||
+               (obs.spec_kind.has_value() &&
+                !prefixindex::IsVllmFullAttentionKind(*obs.spec_kind)) ||
+               obs.sliding_window.has_value();
     }
-    if constexpr (requires { event.object; }) {
-        for (const auto* text :
-             {&event.object.object_key, &event.object.group_id,
-              &event.object.connector_block_hash, &event.object.cache_prefix})
-            if (*text) bytes += text->value().size();
-        bytes += event.object.seq_hashes.size() * sizeof(uint64_t);
-        if (event.object.legacy_block_hashes)
-            bytes +=
-                event.object.legacy_block_hashes->size() * sizeof(uint64_t);
+    if (!layout.dynamic_groups_allowed || !layout.layout ||
+        !layout.layout->unavailable_reason.empty()) {
+        return false;
     }
-    return bytes;
-}
-
-template <typename Batch>
-PendingBatchUsage EstimatePendingBatchUsage(const Batch& batch) {
-    PendingBatchUsage usage{batch.events.size(), sizeof(batch)};
-    for (const auto& decoded : batch.events) {
-        usage.bytes += sizeof(decoded) + decoded.error.size();
-        if (decoded.ok()) {
-            usage.bytes += std::visit(
-                [](const auto& event) {
-                    return EstimatePendingEventBytes(event);
-                },
-                *decoded.event);
+    if (obs.block_size <= 0 || obs.block_size > prefixindex::kMaxBlockTokens ||
+        obs.block_size % layout.layout->hash_unit_tokens != 0) {
+        return true;
+    }
+    const auto group_it = layout.groups.find(obs.group_idx);
+    if (group_it == layout.groups.end()) {
+        return true;
+    }
+    const auto& grp = layout.layout->groups[group_it->second];
+    if (!grp.policy_confirmed) {
+        return true;
+    }
+    if (obs.block_size > grp.block_tokens) {
+        return true;
+    }
+    if (grp.match == prefixindex::MatchPolicy::kWindow &&
+        obs.block_size != grp.block_tokens) {
+        return true;
+    }
+    if (obs.spec_kind.has_value()) {
+        if (grp.event_kind.empty()) {
+            return true;
         }
+        if (prefixindex::IsVllmFullAttentionKind(*obs.spec_kind)) {
+            return grp.match != prefixindex::MatchPolicy::kDense ||
+                   obs.sliding_window.has_value();
+        }
+        if (*obs.spec_kind == "mamba") {
+            return grp.match != prefixindex::MatchPolicy::kCheckpoint ||
+                   obs.sliding_window.has_value();
+        }
+        if (prefixindex::IsVllmWindowKind(*obs.spec_kind)) {
+            return grp.match != prefixindex::MatchPolicy::kWindow ||
+                   !obs.sliding_window.has_value() ||
+                   *obs.sliding_window != grp.window_tokens;
+        }
+        // Unknown kv_cache_spec_kind must fail-close the context.
+        return true;
     }
-    return usage;
+    if (obs.group_idx != 0 || obs.sliding_window.has_value()) {
+        return true;
+    }
+    return false;
 }
 
-PendingBatchUsage EstimatePendingUsage(const zmq::DecodedBatch& batch,
-                                       const zmq::MessageMetadata& metadata) {
-    auto usage = std::visit(
-        [](const auto& item) { return EstimatePendingBatchUsage(item); },
-        batch);
-    usage.bytes += metadata.endpoint.size() + metadata.topic.size();
-    return usage;
+bool MatchesOptionalEventContext(const prefixindex::ContextKey& ctx,
+                                 const zmq::MooncakeEventFields& fields) {
+    if (ctx.tenant_id != fields.tenant_id) return false;
+    if (fields.model_name.has_value() && ctx.model_name != *fields.model_name) {
+        return false;
+    }
+    if (fields.lora_name.has_value() && ctx.lora_name != *fields.lora_name) {
+        return false;
+    }
+    if (fields.block_size.has_value() && ctx.block_size != *fields.block_size) {
+        return false;
+    }
+    return true;
 }
+
+constexpr std::string_view kGroupedMutationRequired =
+    "special-KV context requires a grouped mutation";
 
 }  // namespace
 
 KVEventHandler::KVEventHandler(EventManager* manager, common::ServiceConfig svc,
                                prefixindex::SourceLayout layout)
-    : manager_(manager), service_(std::move(svc)), layout_(std::move(layout)) {}
+    : manager_(manager),
+      service_(std::move(svc)),
+      local_is_hybrid_(layout.layout != nullptr),
+      local_layout_(std::move(layout)),
+      explicit_layout_(local_is_hybrid_) {}
 
-bool KVEventHandler::AttachDeployment(
-    const prefixindex::SourceLayout& binding) {
-    // Even if this handler already has the layout, the index must record the
-    // readable storage domains for this instance and rank.
-    if (!binding.layout) {
-        LOG(WARNING) << "Skip attaching deployment without layout instance="
-                     << service_.instance_id;
+void KVEventHandler::SyncEngineContextLayout() {
+    if (explicit_layout_) {
+        if (auto state = cached_state_.lock()) {
+            if (!state->retired.load(std::memory_order_acquire) &&
+                state->layout_version.load(std::memory_order_acquire) ==
+                    local_layout_version_) {
+                return;
+            }
+        }
+        uint64_t version = 0;
+        bool is_hybrid = false;
+        prefixindex::SourceLayout snapshot;
+        std::shared_ptr<prefixindex::ContextState> state_ptr;
+        if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                ContextFromService(service_), &version, &is_hybrid, &snapshot,
+                &state_ptr)) {
+            cached_state_ = state_ptr;
+            local_layout_version_ = version;
+            if (is_hybrid && snapshot.layout &&
+                (!snapshot.layout->unavailable_reason.empty() ||
+                 local_layout_.dynamic_groups_allowed)) {
+                local_layout_ = std::move(snapshot);
+                local_is_hybrid_ = true;
+            }
+        }
+        return;
+    }
+
+    // Fast path: 2 acquire loads and zero mutex acquisitions in steady state.
+    if (auto state = cached_state_.lock()) {
+        if (!state->retired.load(std::memory_order_acquire)) {
+            if (state->layout_version.load(std::memory_order_acquire) ==
+                local_layout_version_) {
+                return;
+            }
+        } else {
+            cached_state_.reset();
+            local_layout_version_ = 0;
+        }
+    }
+
+    uint64_t version = 0;
+    bool is_hybrid = false;
+    prefixindex::SourceLayout snapshot;
+    std::shared_ptr<prefixindex::ContextState> state_ptr;
+    if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+            ContextFromService(service_), &version, &is_hybrid, &snapshot,
+            &state_ptr)) {
+        cached_state_ = state_ptr;
+        local_layout_version_ = version;
+        local_is_hybrid_ = is_hybrid;
+        local_layout_ = is_hybrid ? std::move(snapshot)
+                                  : prefixindex::SourceLayout{};
+    } else {
+        cached_state_.reset();
+        local_layout_version_ = 0;
+        local_is_hybrid_ = false;
+        local_layout_ = {};
+    }
+}
+
+bool KVEventHandler::ObserveSingleVllmStored(
+    const zmq::VllmStoredEvent& event) {
+    if (!ShouldObserveVllmEvent(event, service_)) {
+        return true;
+    }
+    const prefixindex::ObservedVllmGroup obs{
+        .group_idx = event.group_idx.value_or(0),
+        .spec_kind = event.kv_cache_spec_kind,
+        .block_size = event.block_size,
+        .sliding_window = event.kv_cache_spec_sliding_window,
+    };
+    if (!NeedsVllmObservation(obs, local_is_hybrid_, local_layout_)) {
+        return true;
+    }
+    prefixindex::SourceLayout updated_layout;
+    uint64_t updated_version = 0;
+    const std::string err = manager_->GetIndexer()->ObserveVllmGroups(
+        ContextFromService(service_), ProfileFromService(service_), {obs},
+        manager_->RuntimeOptions().require_vllm_metrics_for_mamba,
+        &updated_layout, &updated_version, ExtractStoreGroupId);
+    if (!err.empty()) {
+        LOG(WARNING) << "vLLM group observation failed endpoint="
+                     << service_.endpoint << " error=" << err;
         return false;
     }
-    if (!binding.layout->unavailable_reason.empty()) {
-        LOG(WARNING) << "Skip attaching unavailable deployment instance="
-                     << service_.instance_id
-                     << " reason=" << binding.layout->unavailable_reason;
-        return false;
+    if (updated_layout.layout != nullptr) {
+        local_layout_ = std::move(updated_layout);
+        local_is_hybrid_ = true;
+        local_layout_version_ = updated_version;
+        if (cached_state_.expired()) {
+            uint64_t unused_ver = 0;
+            bool unused_hybrid = false;
+            prefixindex::SourceLayout unused_layout;
+            std::shared_ptr<prefixindex::ContextState> state_ptr;
+            if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                    ContextFromService(service_), &unused_ver, &unused_hybrid,
+                    &unused_layout, &state_ptr)) {
+                cached_state_ = state_ptr;
+            }
+        }
     }
-    if (auto error = manager_->GetIndexer()->ActivateDeployment(
-            ContextFromService(service_), service_.hash_profile, binding,
-            service_.instance_id, service_.dp_rank);
-        !error.empty()) {
-        LOG(WARNING) << "Failed to attach propagated deployment instance="
-                     << service_.instance_id << " error=" << error;
-        return false;
-    }
-    layout_ = binding;
-    LOG(INFO) << "Attached propagated deployment instance="
-              << service_.instance_id
-              << " groups=" << layout_.layout->groups.size()
-              << " readable_domains=" << layout_.readable_domains.size();
     return true;
 }
 
-bool KVEventHandler::EnsureDeployment() {
-    if (layout_.layout) return true;
-    // Another engine in this context may already have declared the layout.
-    prefixindex::SourceLayout binding;
-    if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
-                                               &binding)) {
-        return false;
-    }
-    if (!binding.layout || !binding.layout->unavailable_reason.empty())
-        return false;
-    if (auto error = manager_->GetIndexer()->ActivateDeployment(
-            ContextFromService(service_), service_.hash_profile, binding,
-            service_.instance_id, service_.dp_rank);
-        !error.empty()) {
-        LOG(WARNING) << "Failed to attach shared deployment instance="
-                     << service_.instance_id << " error=" << error;
-        return false;
-    }
-    layout_ = std::move(binding);
-    LOG(INFO) << "Attached shared cache deployment instance="
-              << service_.instance_id
-              << " groups=" << layout_.layout->groups.size();
-    return true;
-}
-
-std::string KVEventHandler::QueuePending(const zmq::DecodedBatch& batch,
-                                         const zmq::MessageMetadata& metadata) {
-    const auto usage = EstimatePendingUsage(batch, metadata);
-    // Bounded startup buffering, never silent loss: overflow quarantines the
-    // source until it is explicitly resynchronized/re-registered.
-    if (usage.event_count > kMaxPendingEvents - pending_event_count_ ||
-        pending_.size() >= kMaxPendingBatches ||
-        usage.bytes > kMaxPendingBytes - pending_bytes_) {
-        pending_.clear();
-        pending_event_count_ = 0;
-        pending_bytes_ = 0;
-        MarkUnavailable();
-        return "deployment startup buffer exceeded; source must resynchronize";
-    }
-    pending_.emplace_back(batch, metadata);
-    pending_event_count_ += usage.event_count;
-    pending_bytes_ += usage.bytes;
-    return "";
-}
-
-void KVEventHandler::DrainPending() {
-    auto pending = std::move(pending_);
-    pending_.clear();
-    pending_event_count_ = 0;
-    pending_bytes_ = 0;
-    for (const auto& [batch, metadata] : pending) {
-        if (const auto* vllm = std::get_if<zmq::VllmEventBatch>(&batch))
-            HandleVllmBatch(*vllm, metadata);
-        else if (const auto* store =
-                     std::get_if<zmq::MooncakeEventBatch>(&batch))
-            HandleMooncakeBatch(*store, metadata);
+void KVEventHandler::PurgePoolBindingsForContextLocked(
+    const prefixindex::ContextKey& context) {
+    for (auto it = pool_bindings_.begin(); it != pool_bindings_.end();) {
+        if (it->second.context == context) {
+            it = pool_bindings_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
-void KVEventHandler::RefreshDeployment() {
-    if (!grouped_context() || !BeginDispatch()) return;
-    DispatchLease lease(this);
-    std::lock_guard lock(grouped_dispatch_mu_);
-    if (manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
-                                              &layout_)) {
-        layout_.source = prefixindex::LayoutSource::kMooncake;
-        DrainPending();
+void KVEventHandler::RecordHybridContextRouteLocked(
+    const prefixindex::ContextKey& context, const std::string& physical_model,
+    const std::string& namespace_prefix) {
+    all_touched_contexts_.insert(context);
+    touched_hybrid_contexts_.insert(context);
+    hybrid_remove_routes_[{context.tenant_id, ""}].insert(context);
+    if (!context.model_name.empty()) {
+        hybrid_remove_routes_[{context.tenant_id, context.model_name}].insert(
+            context);
+    }
+    if (!physical_model.empty()) {
+        hybrid_remove_routes_[{context.tenant_id, physical_model}].insert(
+            context);
+    }
+    if (!namespace_prefix.empty()) {
+        hybrid_remove_routes_[{context.tenant_id, namespace_prefix}].insert(
+            context);
     }
 }
 
@@ -457,9 +532,6 @@ std::string KVEventHandler::HandleBatch(const zmq::DecodedBatch& batch,
     if (metadata.endpoint != service_.endpoint) {
         return "message endpoint conflicts with trusted registration";
     }
-    std::unique_lock<std::mutex> grouped_lock;
-    if (grouped_context())
-        grouped_lock = std::unique_lock(grouped_dispatch_mu_);
     if (service_.publisher_kind == common::PublisherKind::kVllm) {
         const auto* vllm_batch = std::get_if<zmq::VllmEventBatch>(&batch);
         if (vllm_batch == nullptr) {
@@ -516,42 +588,76 @@ std::string KVEventHandler::HandleVllmBatch(
                      << " seq=" << metadata.sequence;
         return "batch data_parallel_rank conflicts with trusted registration";
     }
-    // A layout declaration can arrive before or after data events. Scan for
-    // it even when grouped_context() is false.
-    {
+
+    SyncEngineContextLayout();
+    if (local_is_hybrid_ && local_layout_.layout &&
+        !local_layout_.layout->unavailable_reason.empty()) {
+        return "";
+    }
+
+    // Lock-free batch pre-scan for dynamic group discovery / lazy slot
+    // expansion. Locked layouts (dynamic_groups_allowed == false) skip this.
+    if (!local_is_hybrid_ || local_layout_.dynamic_groups_allowed) {
+        std::vector<prefixindex::ObservedVllmGroup> observed;
+        bool needs_observe = false;
         for (const auto& decoded : batch.events) {
             if (!decoded.ok()) continue;
             const auto* stored =
                 std::get_if<zmq::VllmStoredEvent>(&*decoded.event);
-            if (!stored || !stored->kv_cache_layout ||
-                *stored->kv_cache_layout == deployment_declaration_)
+            if (stored == nullptr || !ShouldObserveVllmEvent(*stored, service_))
                 continue;
-            prefixindex::SourceLayout binding;
-            if (auto error = prefixindex::ResolveVllmDeployment(
-                    service_, *stored->kv_cache_layout, &binding);
-                !error.empty())
-                return error;
-            if (auto error = manager_->GetIndexer()->ActivateDeployment(
-                    ContextFromService(service_), service_.hash_profile,
-                    binding, service_.instance_id, service_.dp_rank);
-                !error.empty())
-                return error;
-            layout_ = std::move(binding);
-            deployment_declaration_ = *stored->kv_cache_layout;
-            LOG(INFO) << "Activated complete cache deployment model="
-                      << service_.model_name
-                      << " instance=" << service_.instance_id
-                      << " groups=" << layout_.layout->groups.size();
-            manager_->RefreshMooncakeDeployments(ContextFromService(service_));
-            // Let other subscribed engines in this context report shared
-            // cache hits without sending their own layout declarations.
-            manager_->PropagateDeployment(ContextFromService(service_),
-                                          layout_);
+            prefixindex::ObservedVllmGroup obs{
+                .group_idx = stored->group_idx.value_or(0),
+                .spec_kind = stored->kv_cache_spec_kind,
+                .block_size = stored->block_size,
+                .sliding_window = stored->kv_cache_spec_sliding_window,
+            };
+            if (NeedsVllmObservation(obs, local_is_hybrid_, local_layout_)) {
+                needs_observe = true;
+            }
+            observed.push_back(std::move(obs));
+        }
+        if (needs_observe) {
+            prefixindex::SourceLayout updated_layout;
+            uint64_t updated_version = 0;
+            const std::string obs_err =
+                manager_->GetIndexer()->ObserveVllmGroups(
+                    ContextFromService(service_), ProfileFromService(service_),
+                    observed,
+                    manager_->RuntimeOptions().require_vllm_metrics_for_mamba,
+                    &updated_layout, &updated_version, ExtractStoreGroupId);
+            if (!obs_err.empty()) {
+                // Never return non-empty here: ZMQClient treats a non-empty
+                // HandleBatch return as a fatal transport error and calls
+                // MarkStale().
+                LOG(WARNING) << "vLLM batch pre-scan observation failed "
+                                "endpoint="
+                             << service_.endpoint << " error=" << obs_err;
+                return "";
+            }
+            if (updated_layout.layout != nullptr) {
+                local_layout_ = std::move(updated_layout);
+                local_is_hybrid_ = true;
+                local_layout_version_ = updated_version;
+                if (cached_state_.expired()) {
+                    uint64_t unused_ver = 0;
+                    bool unused_hybrid = false;
+                    prefixindex::SourceLayout unused_layout;
+                    std::shared_ptr<prefixindex::ContextState> state_ptr;
+                    if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                            ContextFromService(service_), &unused_ver,
+                            &unused_hybrid, &unused_layout, &state_ptr)) {
+                        cached_state_ = state_ptr;
+                    }
+                }
+            }
+            if (local_is_hybrid_ && local_layout_.layout &&
+                !local_layout_.layout->unavailable_reason.empty()) {
+                // Context fail-closed: return "" so ZMQClient stays healthy.
+                return "";
+            }
         }
     }
-    if (layout_.layout && !layout_.layout->unavailable_reason.empty())
-        return QueuePending(batch, metadata);
-    if (!pending_.empty()) DrainPending();
 
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
@@ -600,8 +706,11 @@ std::string KVEventHandler::HandleSglangBatch(
         *batch.data_parallel_rank != service_.dp_rank) {
         return "batch data_parallel_rank conflicts with trusted registration";
     }
-    if (layout_.layout && !layout_.layout->unavailable_reason.empty())
+    SyncEngineContextLayout();
+    if (local_is_hybrid_ && local_layout_.layout &&
+        !local_layout_.layout->unavailable_reason.empty()) {
         return "";
+    }
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
         if (!decoded.ok()) {
@@ -634,7 +743,8 @@ std::string KVEventHandler::HandleSglangBatch(
 
 std::string KVEventHandler::HandleSglangStored(
     const zmq::SglangStoredEvent& event, const zmq::MessageMetadata& metadata) {
-    if (layout_.layout) return HandleGroupedSglangStored(event);
+    (void)metadata;
+    if (local_is_hybrid_) return HandleGroupedSglangStored(event);
     if (event.block_size <= 0 || event.block_size > service_.block_size) {
         return "block_size must be in the range [1, " +
                std::to_string(service_.block_size) + "], got " +
@@ -652,35 +762,38 @@ std::string KVEventHandler::HandleSglangStored(
         return "SGLang stored event has no block hashes";
     }
 
-    if (IsSglangDeviceMedium(event.medium)) {
-        return manager_->GetIndexer()->StoreEngine({
-            .context = ContextFromService(service_),
-            .prefixes = std::move(prefixes),
-            .owner = EngineOwnerFromService(service_),
-            .effective_block_size = service_.block_size,
-            .cache_group = service_.cache_group,
-        });
-    }
-    const auto tier = SglangLocalTier(event.medium);
-    if (!tier.has_value()) {
-        return "unsupported SGLang storage medium: " +
-               OriginalMedium(event.medium);
+    prefixindex::StorageTier tier = prefixindex::StorageTier::kDevice;
+    if (!IsSglangDeviceMedium(event.medium)) {
+        const auto local_tier = SglangLocalTier(event.medium);
+        if (!local_tier.has_value()) {
+            return "unsupported SGLang storage medium: " +
+                   OriginalMedium(event.medium);
+        }
+        tier = *local_tier;
     }
 
-    return manager_->GetIndexer()->StoreEngine({
+    std::string error = manager_->GetIndexer()->StoreEngine({
         .context = ContextFromService(service_),
         .prefixes = std::move(prefixes),
         .owner = EngineOwnerFromService(service_),
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
-        .tier = *tier,
+        .tier = tier,
     });
+    if (error == kGroupedMutationRequired) {
+        SyncEngineContextLayout();
+        if (local_is_hybrid_) {
+            return HandleGroupedSglangStored(event);
+        }
+    }
+    return error;
 }
 
 std::string KVEventHandler::HandleSglangRemoved(
     const zmq::SglangRemovedEvent& event,
     const zmq::MessageMetadata& metadata) {
-    if (layout_.layout) return HandleGroupedSglangRemoved(event);
+    (void)metadata;
+    if (local_is_hybrid_) return HandleGroupedSglangRemoved(event);
     std::vector<prefixindex::ProjectedPrefix> prefixes;
     prefixes.reserve(event.block_hashes.size());
     for (uint64_t hash : event.block_hashes) {
@@ -689,32 +802,35 @@ std::string KVEventHandler::HandleSglangRemoved(
     if (prefixes.empty()) {
         return "";
     }
-    if (IsSglangDeviceMedium(event.medium)) {
-        return manager_->GetIndexer()->RemoveEngine({
-            .context = ContextFromService(service_),
-            .prefixes = std::move(prefixes),
-            .owner = EngineOwnerFromService(service_),
-            .effective_block_size = service_.block_size,
-            .cache_group = service_.cache_group,
-        });
+    prefixindex::StorageTier tier = prefixindex::StorageTier::kDevice;
+    if (!IsSglangDeviceMedium(event.medium)) {
+        const auto local_tier = SglangLocalTier(event.medium);
+        if (!local_tier.has_value()) {
+            return "unsupported SGLang storage medium: " +
+                   OriginalMedium(event.medium);
+        }
+        tier = *local_tier;
     }
-    const auto tier = SglangLocalTier(event.medium);
-    if (!tier.has_value()) {
-        return "unsupported SGLang storage medium: " +
-               OriginalMedium(event.medium);
-    }
-    return manager_->GetIndexer()->RemoveEngine({
+    std::string error = manager_->GetIndexer()->RemoveEngine({
         .context = ContextFromService(service_),
         .prefixes = std::move(prefixes),
         .owner = EngineOwnerFromService(service_),
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
-        .tier = *tier,
+        .tier = tier,
     });
+    if (error == kGroupedMutationRequired) {
+        SyncEngineContextLayout();
+        if (local_is_hybrid_) {
+            return HandleGroupedSglangRemoved(event);
+        }
+    }
+    return error;
 }
 
 std::string KVEventHandler::HandleSglangCleared(
     const zmq::MessageMetadata& metadata) {
+    (void)metadata;
     return manager_->GetIndexer()->ClearEngine(
         {.context = ContextFromService(service_),
          .owner = EngineOwnerFromService(service_),
@@ -726,6 +842,7 @@ std::string KVEventHandler::HandleSglangCleared(
 std::string KVEventHandler::HandleSglangMooncakeStored(
     const zmq::MooncakeStoredEvent& event,
     const zmq::MessageMetadata& metadata) {
+    (void)metadata;
     const auto tier = SharedTier(event.fields.medium);
     if (!tier.has_value()) {
         return "";
@@ -745,11 +862,6 @@ std::string KVEventHandler::HandleSglangMooncakeStored(
         context.block_size != service_.block_size ||
         context.tenant_id != service_.tenant_id) {
         return "SGLang Mooncake event context conflicts with registration";
-    }
-    if (std::string error = manager_->GetIndexer()->ValidateProfileBinding(
-            context, ProfileFromService(service_));
-        !error.empty()) {
-        return "SGLang Mooncake profile binding rejected: " + error;
     }
 
     ParsedSglangObjectKey parsed;
@@ -775,6 +887,79 @@ std::string KVEventHandler::HandleSglangMooncakeStored(
         return "seq_hashes conflicts with SGLang object_key";
     }
 
+    const bool allow_create_unconfirmed =
+        (context == ContextFromService(service_));
+    bool is_hybrid = false;
+    prefixindex::SourceLayout layout;
+    uint64_t version = 0;
+    if (std::string error = manager_->GetIndexer()->EnsureMooncakeContext(
+            context, ProfileFromService(service_), service_.endpoint,
+            &is_hybrid, &layout, &version, allow_create_unconfirmed);
+        !error.empty()) {
+        return "SGLang Mooncake profile binding rejected: " + error;
+    }
+    {
+        std::lock_guard lock(bindings_mu_);
+        all_touched_contexts_.insert(context);
+    }
+
+    auto store_sglang_hybrid = [&]() -> std::string {
+        {
+            std::lock_guard lock(bindings_mu_);
+            PurgePoolBindingsForContextLocked(context);
+            RecordHybridContextRouteLocked(context, "",
+                                           parsed.namespace_prefix);
+        }
+        if (!layout.layout || !layout.layout->unavailable_reason.empty()) {
+            return "";
+        }
+        return HandleGroupedMooncakeStoredForContext(context, layout, event);
+    };
+
+    if (is_hybrid) {
+        return store_sglang_hybrid();
+    }
+
+    // Ordinary SGLang runtime suffix guard: non-ordinary L3 suffixes (e.g.,
+    // _0_swa, _0_mamba, _0_temporal) without a verified /server_info layout
+    // fail-close the context and purge ordinary pool bindings.
+    if (!IsOrdinarySglangKvSuffix(parsed.component_suffix)) {
+        bool probe_pending = false;
+        uint64_t snap_ver = 0;
+        bool snap_hybrid = false;
+        prefixindex::SourceLayout snap_layout;
+        std::shared_ptr<prefixindex::ContextState> state_ptr;
+        if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                context, &snap_ver, &snap_hybrid, &snap_layout, &state_ptr)) {
+            if (snap_hybrid) {
+                layout = std::move(snap_layout);
+                return store_sglang_hybrid();
+            }
+            if (state_ptr) {
+                std::shared_lock lock(state_ptr->mutex);
+                probe_pending = state_ptr->sglang_probe_pending;
+            }
+        }
+        if (probe_pending) {
+            VLOG(1) << "Skipping non-ordinary SGLang L3 object while "
+                       "/server_info probe is pending suffix="
+                    << parsed.component_suffix;
+            return "";
+        }
+        manager_->GetIndexer()->FailCloseContext(
+            context, ProfileFromService(service_),
+            "observed SGLang hybrid L3 suffix (" + parsed.component_suffix +
+                ") without verified /server_info layout; configure "
+                "engine_http_base_url");
+        {
+            std::lock_guard lock(bindings_mu_);
+            PurgePoolBindingsForContextLocked(context);
+            RecordHybridContextRouteLocked(context, "",
+                                           parsed.namespace_prefix);
+        }
+        return "";
+    }
+
     const prefixindex::SharedObjectOwner owner{
         .source_stream = service_.endpoint,
         .backend_id = event.fields.backend_id,
@@ -789,33 +974,47 @@ std::string KVEventHandler::HandleSglangMooncakeStored(
                               event.fields.tenant_id,
                               event.object.group_id.value_or(""),
                               {parsed.component_suffix}};
-    std::lock_guard lock(bindings_mu_);
-    auto existing = pool_bindings_.find(key);
-    if (existing != pool_bindings_.end() &&
-        (existing->second.context != binding.context ||
-         existing->second.prefix != binding.prefix ||
-         existing->second.connector_block_hash !=
-             binding.connector_block_hash ||
-         existing->second.owner != binding.owner ||
-         existing->second.group_id != binding.group_id)) {
-        return "conflicting active SGLang logical-hash binding";
+    {
+        std::lock_guard lock(bindings_mu_);
+        auto existing = pool_bindings_.find(key);
+        if (existing != pool_bindings_.end() &&
+            (existing->second.context != binding.context ||
+             existing->second.prefix != binding.prefix ||
+             existing->second.connector_block_hash !=
+                 binding.connector_block_hash ||
+             existing->second.owner != binding.owner ||
+             existing->second.group_id != binding.group_id)) {
+            return "conflicting active SGLang logical-hash binding";
+        }
     }
     // Capacity eviction drops index entries but retains bindings. Refresh the
     // idempotent logical owner on every announcement to restore lost presence.
-    if (std::string error = manager_->GetIndexer()->StoreShared(
-            {.context = context,
-             .prefixes = {parsed.prefix},
-             .tier = *tier,
-             .owner = owner,
-             .effective_block_size = context.block_size,
-             .cache_group = std::nullopt});
-        !error.empty()) {
-        return error;
+    std::string store_error = manager_->GetIndexer()->StoreShared(
+        {.context = context,
+         .prefixes = {parsed.prefix},
+         .tier = *tier,
+         .owner = owner,
+         .effective_block_size = context.block_size,
+         .cache_group = std::nullopt});
+    if (store_error == kGroupedMutationRequired) {
+        if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                context, &version, &is_hybrid, &layout) &&
+            is_hybrid) {
+            return store_sglang_hybrid();
+        }
     }
-    if (existing == pool_bindings_.end()) {
-        pool_bindings_.emplace(key, std::move(binding));
-    } else {
-        existing->second.physical_components.insert(parsed.component_suffix);
+    if (!store_error.empty()) {
+        return store_error;
+    }
+    {
+        std::lock_guard lock(bindings_mu_);
+        auto existing = pool_bindings_.find(key);
+        if (existing == pool_bindings_.end()) {
+            pool_bindings_.emplace(key, std::move(binding));
+        } else {
+            existing->second.physical_components.insert(
+                parsed.component_suffix);
+        }
     }
     return "";
 }
@@ -823,14 +1022,22 @@ std::string KVEventHandler::HandleSglangMooncakeStored(
 std::string KVEventHandler::HandleSglangMooncakeRemoved(
     const zmq::MooncakeRemovedEvent& event,
     const zmq::MessageMetadata& metadata) {
+    (void)metadata;
     if (event.fields.backend_id.empty() ||
         !event.object.object_key.has_value() ||
         event.object.object_key->empty()) {
         return "backend_id and object_key are required";
     }
-    const auto tier = SharedTier(event.fields.medium);
-    if (!tier.has_value()) {
-        return "";
+    std::vector<prefixindex::StorageTier> tiers;
+    if (event.fields.medium.has_value()) {
+        const auto tier = SharedTier(event.fields.medium);
+        if (!tier.has_value()) {
+            return "";
+        }
+        tiers.push_back(*tier);
+    } else {
+        tiers = {prefixindex::StorageTier::kCpuShare,
+                 prefixindex::StorageTier::kDisk};
     }
     ParsedSglangObjectKey parsed;
     if (std::string error =
@@ -838,78 +1045,195 @@ std::string KVEventHandler::HandleSglangMooncakeRemoved(
         !error.empty()) {
         return error;
     }
-    const PoolObjectKey key{service_.endpoint, event.fields.backend_id,
-                            event.fields.tenant_id, parsed.logical_key, *tier};
-    std::lock_guard lock(bindings_mu_);
-    auto binding = pool_bindings_.find(key);
-    if (binding == pool_bindings_.end()) {
+
+    // Phase 1: check ordinary pool_bindings_ entries.
+    bool removed_ordinary = false;
+    bool saw_upgraded = false;
+    for (const auto tier : tiers) {
+        const PoolObjectKey key{service_.endpoint, event.fields.backend_id,
+                                event.fields.tenant_id, parsed.logical_key,
+                                tier};
+        std::optional<prefixindex::SharedMutation> mutation;
+        bool partial_component = false;
+        prefixindex::ContextKey binding_context;
+        {
+            std::lock_guard lock(bindings_mu_);
+            auto binding = pool_bindings_.find(key);
+            if (binding == pool_bindings_.end()) {
+                continue;
+            }
+            if (event.fields.model_name.has_value() &&
+                *event.fields.model_name !=
+                    binding->second.context.model_name) {
+                return "model_name conflicts with stored SGLang object binding";
+            }
+            const bool lora_conflict =
+                event.fields.lora_name.has_value()
+                    ? (*event.fields.lora_name !=
+                       binding->second.context.lora_name)
+                    : (event.fields.model_name.has_value() &&
+                       !binding->second.context.lora_name.empty());
+            if (lora_conflict ||
+                (event.fields.block_size.has_value() &&
+                 *event.fields.block_size !=
+                     binding->second.context.block_size)) {
+                return "event context conflicts with stored SGLang object "
+                       "binding";
+            }
+            if (event.object.group_id.has_value() &&
+                *event.object.group_id != binding->second.group_id) {
+                return "group_id conflicts with stored SGLang object binding";
+            }
+            if (!event.object.seq_hashes.empty() &&
+                (event.object.seq_hashes.size() != 1 ||
+                 event.object.seq_hashes.front() !=
+                     binding->second.prefix.value)) {
+                return "seq_hashes conflicts with stored SGLang object binding";
+            }
+            if (event.object.connector_block_hash.has_value()) {
+                ConnectorHash asserted_hash;
+                if (std::string error = DecodeConnectorHash(
+                        *event.object.connector_block_hash, &asserted_hash);
+                    !error.empty()) {
+                    return error;
+                }
+                if (asserted_hash.normalized_hex !=
+                    binding->second.connector_block_hash) {
+                    return "connector_block_hash conflicts with stored SGLang "
+                           "object binding";
+                }
+            }
+            auto component = binding->second.physical_components.find(
+                parsed.component_suffix);
+            if (component == binding->second.physical_components.end()) {
+                continue;
+            }
+            binding_context = binding->second.context;
+            if (binding->second.physical_components.size() > 1) {
+                partial_component = true;
+            } else {
+                mutation = prefixindex::SharedMutation{
+                    .context = binding->second.context,
+                    .prefixes = {binding->second.prefix},
+                    .tier = tier,
+                    .owner = binding->second.owner,
+                    .effective_block_size = binding->second.context.block_size,
+                    .cache_group = std::nullopt};
+            }
+        }
+
+        if (partial_component) {
+            // Check whether the context upgraded to Hybrid while multiple
+            // components were tracked in pool_bindings_. If so, purge stale
+            // ordinary bindings and fall through to Phase 2 (RemoveGrouped) so
+            // migrated L3 parts are not left as ghost hits.
+            uint64_t snap_ver = 0;
+            bool snap_hybrid = false;
+            prefixindex::SourceLayout snap_layout;
+            if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                    binding_context, &snap_ver, &snap_hybrid, &snap_layout) &&
+                snap_hybrid) {
+                std::lock_guard lock(bindings_mu_);
+                PurgePoolBindingsForContextLocked(binding_context);
+                RecordHybridContextRouteLocked(binding_context, "",
+                                               parsed.namespace_prefix);
+                saw_upgraded = true;
+            } else {
+                std::lock_guard lock(bindings_mu_);
+                if (auto binding = pool_bindings_.find(key);
+                    binding != pool_bindings_.end()) {
+                    binding->second.physical_components.erase(
+                        parsed.component_suffix);
+                }
+                removed_ordinary = true;
+            }
+            continue;
+        }
+
+        if (mutation.has_value()) {
+            const std::string err =
+                manager_->GetIndexer()->RemoveShared(*mutation);
+            if (err == kGroupedMutationRequired) {
+                std::lock_guard lock(bindings_mu_);
+                PurgePoolBindingsForContextLocked(binding_context);
+                RecordHybridContextRouteLocked(binding_context, "",
+                                               parsed.namespace_prefix);
+                saw_upgraded = true;
+            } else if (!err.empty()) {
+                return err;
+            } else {
+                std::lock_guard lock(bindings_mu_);
+                pool_bindings_.erase(key);
+                removed_ordinary = true;
+            }
+        }
+    }
+    if (removed_ordinary && !saw_upgraded) {
         return "";
     }
+
+    // Phase 2: route to any matching Hybrid SGLang context (handles both full
+    // and minimal MooncakeRemovedEvent without model_name/block_size/medium).
+    std::unordered_set<prefixindex::ContextKey> candidates;
     if (event.fields.model_name.has_value() &&
-        *event.fields.model_name != binding->second.context.model_name) {
-        return "model_name conflicts with stored SGLang object binding";
-    }
-    if (event.fields.lora_name.value_or("") !=
-            binding->second.context.lora_name ||
-        (event.fields.block_size.has_value() &&
-         *event.fields.block_size != binding->second.context.block_size)) {
-        return "event context conflicts with stored SGLang object binding";
-    }
-    if (event.object.group_id.has_value() &&
-        *event.object.group_id != binding->second.group_id) {
-        return "group_id conflicts with stored SGLang object binding";
-    }
-    if (!event.object.seq_hashes.empty() &&
-        (event.object.seq_hashes.size() != 1 ||
-         event.object.seq_hashes.front() != binding->second.prefix.value)) {
-        return "seq_hashes conflicts with stored SGLang object binding";
-    }
-    if (event.object.connector_block_hash.has_value()) {
-        ConnectorHash asserted_hash;
-        if (std::string error = DecodeConnectorHash(
-                *event.object.connector_block_hash, &asserted_hash);
-            !error.empty()) {
-            return error;
+        !event.fields.model_name->empty() &&
+        event.fields.block_size.has_value() && *event.fields.block_size > 0) {
+        candidates.insert(MooncakeContext(event.fields));
+    } else {
+        std::lock_guard lock(bindings_mu_);
+        auto add_route = [&](const std::string& key_token) {
+            auto it =
+                hybrid_remove_routes_.find({event.fields.tenant_id, key_token});
+            if (it == hybrid_remove_routes_.end()) return;
+            for (const auto& ctx : it->second) {
+                if (MatchesOptionalEventContext(ctx, event.fields)) {
+                    candidates.insert(ctx);
+                }
+            }
+        };
+        if (!parsed.namespace_prefix.empty()) {
+            add_route(parsed.namespace_prefix);
         }
-        if (asserted_hash.normalized_hex !=
-            binding->second.connector_block_hash) {
-            return "connector_block_hash conflicts with stored SGLang object "
-                   "binding";
+        if (candidates.empty()) {
+            add_route("");
+        }
+        if (candidates.empty()) {
+            for (const auto& ctx : touched_hybrid_contexts_) {
+                if (MatchesOptionalEventContext(ctx, event.fields)) {
+                    candidates.insert(ctx);
+                }
+            }
+        }
+        const auto default_ctx = ContextFromService(service_);
+        if (MatchesOptionalEventContext(default_ctx, event.fields)) {
+            candidates.insert(default_ctx);
         }
     }
-    auto component =
-        binding->second.physical_components.find(parsed.component_suffix);
-    if (component == binding->second.physical_components.end()) {
-        return "";
+
+    for (const auto& ctx : candidates) {
+        uint64_t ver = 0;
+        bool is_hybrid = false;
+        prefixindex::SourceLayout layout;
+        if (!manager_->GetIndexer()->GetContextLayoutSnapshot(
+                ctx, &ver, &is_hybrid, &layout) ||
+            !is_hybrid || !layout.layout ||
+            !layout.layout->unavailable_reason.empty()) {
+            continue;
+        }
+        const std::string err =
+            HandleGroupedMooncakeRemovedForContext(ctx, layout, event);
+        if (!err.empty() &&
+            err != "object key does not match the deployment layout" &&
+            err != "object context conflicts with registered layout") {
+            return err;
+        }
     }
-    if (binding->second.physical_components.size() > 1) {
-        binding->second.physical_components.erase(component);
-        return "";
-    }
-    if (std::string error = manager_->GetIndexer()->RemoveShared(
-            {.context = binding->second.context,
-             .prefixes = {binding->second.prefix},
-             .tier = *tier,
-             .owner = binding->second.owner,
-             .effective_block_size = binding->second.context.block_size,
-             .cache_group = std::nullopt});
-        !error.empty()) {
-        return error;
-    }
-    pool_bindings_.erase(binding);
     return "";
 }
 
 std::string KVEventHandler::HandleMooncakeBatch(
     const zmq::MooncakeEventBatch& batch,
     const zmq::MessageMetadata& metadata) {
-    if (layout_.layout && !layout_.layout->unavailable_reason.empty()) {
-        if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
-                                                   &layout_))
-            return QueuePending(batch, metadata);
-        layout_.source = prefixindex::LayoutSource::kMooncake;
-    }
-    if (!pending_.empty()) DrainPending();
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
         if (!decoded.ok()) {
@@ -960,7 +1284,7 @@ std::string KVEventHandler::HandleMooncakeBatch(
 
 std::string KVEventHandler::HandleVllmStored(
     const zmq::VllmStoredEvent& event, const zmq::MessageMetadata& metadata) {
-    if (EnsureDeployment()) return HandleGroupedVllmStored(event);
+    if (local_is_hybrid_) return HandleGroupedVllmStored(event);
     if (std::string error =
             prefixindex::ValidateVllmStoredAssertions(event, service_);
         !error.empty()) {
@@ -985,7 +1309,7 @@ std::string KVEventHandler::HandleVllmStored(
         !error.empty()) {
         return error;
     }
-    return manager_->GetIndexer()->StoreEngine({
+    std::string error = manager_->GetIndexer()->StoreEngine({
         .context = ContextFromService(service_),
         .prefixes = std::move(prefixes),
         .owner = EngineOwnerFromService(service_),
@@ -994,14 +1318,34 @@ std::string KVEventHandler::HandleVllmStored(
         .tier = *tier,
         .hash_lookahead_tokens = event.hash_lookahead_tokens,
     });
+    if (error == kGroupedMutationRequired) {
+        // Another engine or Store stream upgraded this context concurrently.
+        SyncEngineContextLayout();
+        if (local_is_hybrid_) {
+            if (local_layout_.layout &&
+                !local_layout_.layout->unavailable_reason.empty()) {
+                return "";
+            }
+            if (local_layout_.dynamic_groups_allowed) {
+                ObserveSingleVllmStored(event);
+                if (local_layout_.layout &&
+                    !local_layout_.layout->unavailable_reason.empty()) {
+                    return "";
+                }
+            }
+            return HandleGroupedVllmStored(event);
+        }
+    }
+    return error;
 }
 
 std::string KVEventHandler::HandleVllmRemoved(
     const zmq::VllmRemovedEvent& event, const zmq::MessageMetadata& metadata) {
-    if (EnsureDeployment()) return HandleGroupedVllmRemoved(event);
-    if (std::string error = prefixindex::ValidateVllmGroup(event.group_idx);
-        !error.empty()) {
-        return error;
+    if (local_is_hybrid_) return HandleGroupedVllmRemoved(event);
+    // BlockRemoved for group_idx != 0 in Ordinary mode is a safe no-op and
+    // must never trigger dynamic group creation.
+    if (event.group_idx.has_value() && *event.group_idx != 0) {
+        return "";
     }
     const auto tier = VllmTier(event.medium);
     if (!tier.has_value()) {
@@ -1022,7 +1366,7 @@ std::string KVEventHandler::HandleVllmRemoved(
         !error.empty()) {
         return error;
     }
-    return manager_->GetIndexer()->RemoveEngine({
+    std::string error = manager_->GetIndexer()->RemoveEngine({
         .context = ContextFromService(service_),
         .prefixes = std::move(prefixes),
         .owner = EngineOwnerFromService(service_),
@@ -1030,6 +1374,13 @@ std::string KVEventHandler::HandleVllmRemoved(
         .cache_group = service_.cache_group,
         .tier = *tier,
     });
+    if (error == kGroupedMutationRequired) {
+        SyncEngineContextLayout();
+        if (local_is_hybrid_) {
+            return HandleGroupedVllmRemoved(event);
+        }
+    }
+    return error;
 }
 
 std::string KVEventHandler::HandleVllmCleared(
@@ -1052,7 +1403,7 @@ std::string KVEventHandler::HandleVllmCleared(
 std::string KVEventHandler::HandleMooncakeStored(
     const zmq::MooncakeStoredEvent& event,
     const zmq::MessageMetadata& metadata) {
-    if (EnsureDeployment()) {
+    if (explicit_layout_) {
         return HandleGroupedMooncakeStored(event);
     }
     if (service_.hash_profile.strategy == "sglang" ||
@@ -1077,10 +1428,6 @@ std::string KVEventHandler::HandleMooncakeStored(
                      << " seq=" << metadata.sequence;
         return "";
     }
-    if (std::string error = ValidateMooncakeGroup(event.object.group_id);
-        !error.empty()) {
-        return error;
-    }
     if (event.fields.backend_id.empty()) {
         return "backend_id is required";
     }
@@ -1094,11 +1441,22 @@ std::string KVEventHandler::HandleMooncakeStored(
         !error.empty()) {
         return error;
     }
-    if (std::string error = manager_->GetIndexer()->ValidateProfileBinding(
-            context, ProfileFromService(service_));
+
+    std::optional<int64_t> field_group_id;
+    if (std::string error =
+            ParseNonNegativeGroupId(event.object.group_id, &field_group_id);
         !error.empty()) {
-        return "Mooncake profile binding rejected: " + error;
+        return error;
     }
+
+    // ParseVllmObjectKey is mandatory when connector_block_hash is absent, and
+    // opportunistic when connector_block_hash is present (cross-checking
+    // structured keys while falling back to DecodeConnectorHash for opaque
+    // object keys).
+    ParsedVllmObjectKey parsed;
+    const std::string parse_error =
+        ParseVllmObjectKey(*event.object.object_key, &parsed);
+    const bool key_parsed = parse_error.empty();
 
     ConnectorHash hash;
     if (event.object.connector_block_hash.has_value()) {
@@ -1107,21 +1465,126 @@ std::string KVEventHandler::HandleMooncakeStored(
             !error.empty()) {
             return error;
         }
+        if (key_parsed) {
+            if (parsed.cache_role.has_value() && *parsed.cache_role != "kv") {
+                return "";
+            }
+            if (hash.normalized_hex != parsed.full_hash) {
+                return "connector_block_hash conflicts with vLLM object_key";
+            }
+        }
     } else {
-        ParsedSglangObjectKey parsed;
-        if (std::string error =
-                ParseVllmObjectKey(*event.object.object_key, &parsed);
-            !error.empty()) {
+        if (!key_parsed) {
             return "connector_block_hash is absent and object_key parsing " +
-                   error;
+                   parse_error;
+        }
+        if (parsed.cache_role.has_value() && *parsed.cache_role != "kv") {
+            return "";
         }
         hash.prefix = parsed.prefix;
         hash.normalized_hex = parsed.full_hash;
+    }
+
+    if (key_parsed && parsed.block_tokens.has_value() &&
+        (*parsed.block_tokens <= 0 ||
+         *parsed.block_tokens > prefixindex::kMaxBlockTokens ||
+         *parsed.block_tokens % context.block_size != 0)) {
+        return "object_key block_tokens conflicts with context block_size";
+    }
+    if (key_parsed && parsed.group_id.has_value() &&
+        field_group_id.has_value() && *field_group_id != *parsed.group_id) {
+        return "object group_id conflicts with object_key group";
     }
     if (std::string error =
             ValidateSeqHashes(event.object.seq_hashes, hash.prefix);
         !error.empty()) {
         return error;
+    }
+
+    const std::optional<int64_t> effective_group_id =
+        field_group_id.has_value()
+            ? field_group_id
+            : (key_parsed ? parsed.group_id : std::nullopt);
+    const bool is_hybrid_v1_key =
+        key_parsed && parsed.format == VllmKeyFormat::kMooncakeHybridV1;
+    const std::optional<std::string> schema_digest =
+        key_parsed ? parsed.hybrid_schema_digest : std::nullopt;
+    const std::optional<int64_t> key_block_tokens =
+        key_parsed ? parsed.block_tokens : std::nullopt;
+
+    const bool allow_create_unconfirmed =
+        (context == ContextFromService(service_));
+    bool is_hybrid = false;
+    prefixindex::SourceLayout layout;
+    uint64_t version = 0;
+    if (std::string error = manager_->GetIndexer()->EnsureMooncakeContext(
+            context, ProfileFromService(service_), service_.endpoint,
+            &is_hybrid, &layout, &version, allow_create_unconfirmed);
+        !error.empty()) {
+        return "Mooncake profile binding rejected: " + error;
+    }
+    {
+        std::lock_guard lock(bindings_mu_);
+        all_touched_contexts_.insert(context);
+    }
+
+    auto store_vllm_hybrid = [&]() -> std::string {
+        if (!effective_group_id.has_value()) {
+            return "hybrid Mooncake event requires explicit group_id";
+        }
+        if (std::string error =
+                manager_->GetIndexer()->EnsureProvisionalStoreGroup(
+                    context, ProfileFromService(service_), service_.endpoint,
+                    *effective_group_id, schema_digest, key_block_tokens,
+                    &layout, &version, ExtractStoreGroupId,
+                    allow_create_unconfirmed);
+            !error.empty()) {
+            return error;
+        }
+        {
+            std::lock_guard lock(bindings_mu_);
+            PurgePoolBindingsForContextLocked(context);
+            RecordHybridContextRouteLocked(
+                context, key_parsed ? parsed.physical_model : "",
+                key_parsed ? parsed.namespace_prefix : "");
+        }
+        if (!layout.layout || !layout.layout->unavailable_reason.empty()) {
+            return "";
+        }
+        if (!layout.objects.empty()) {
+            return HandleGroupedMooncakeStoredForContext(context, layout,
+                                                         event);
+        }
+        const auto group_it = layout.groups.find(*effective_group_id);
+        if (group_it == layout.groups.end()) {
+            return "event group is not present in the layout mapping";
+        }
+        prefixindex::GroupMutation mutation{
+            .context = context,
+            .prefixes = {hash.prefix},
+            .group = group_it->second,
+            .part = 0,
+            .tier = *tier,
+            .owner =
+                prefixindex::SharedObjectOwner{
+                    .source_stream = service_.endpoint,
+                    .backend_id = event.fields.backend_id,
+                    .object_id = *event.object.object_key,
+                },
+            .storage_domain = layout.storage_domain.empty()
+                                  ? "context-default"
+                                  : layout.storage_domain,
+            .replica = "default",
+            .hash_domain = layout.hash_domain,
+        };
+        return manager_->GetIndexer()->StoreGrouped(mutation);
+    };
+
+    const bool needs_hybrid =
+        is_hybrid || is_hybrid_v1_key ||
+        (effective_group_id.has_value() && *effective_group_id != 0);
+    if (needs_hybrid) {
+        return store_vllm_hybrid();
     }
 
     const prefixindex::SharedObjectOwner owner{
@@ -1145,17 +1608,20 @@ std::string KVEventHandler::HandleMooncakeStored(
         .group_id = event.object.group_id.value_or(""),
     };
 
-    std::lock_guard lock(bindings_mu_);
-    auto existing = pool_bindings_.find(key);
-    if (existing != pool_bindings_.end() &&
-        (existing->second.context != binding.context ||
-         existing->second.prefix != binding.prefix ||
-         existing->second.connector_block_hash !=
-             binding.connector_block_hash ||
-         existing->second.owner != binding.owner ||
-         existing->second.tenant_id != binding.tenant_id)) {
-        return "conflicting active binding for Mooncake object/tier";
+    {
+        std::lock_guard lock(bindings_mu_);
+        auto existing = pool_bindings_.find(key);
+        if (existing != pool_bindings_.end() &&
+            (existing->second.context != binding.context ||
+             existing->second.prefix != binding.prefix ||
+             existing->second.connector_block_hash !=
+                 binding.connector_block_hash ||
+             existing->second.owner != binding.owner ||
+             existing->second.tenant_id != binding.tenant_id)) {
+            return "conflicting active binding for Mooncake object/tier";
+        }
     }
+
     prefixindex::SharedMutation mutation{
         .context = context,
         .prefixes = {hash.prefix},
@@ -1164,12 +1630,16 @@ std::string KVEventHandler::HandleMooncakeStored(
         .effective_block_size = context.block_size,
         .cache_group = std::nullopt,
     };
-    if (std::string error = manager_->GetIndexer()->StoreShared(mutation);
-        !error.empty()) {
-        return error;
+    std::string store_error = manager_->GetIndexer()->StoreShared(mutation);
+    if (store_error == kGroupedMutationRequired) {
+        return store_vllm_hybrid();
     }
-    if (existing == pool_bindings_.end()) {
-        pool_bindings_.emplace(key, binding);
+    if (!store_error.empty()) {
+        return store_error;
+    }
+    {
+        std::lock_guard lock(bindings_mu_);
+        pool_bindings_.try_emplace(key, binding);
     }
     return "";
 }
@@ -1177,32 +1647,13 @@ std::string KVEventHandler::HandleMooncakeStored(
 std::string KVEventHandler::HandleMooncakeRemoved(
     const zmq::MooncakeRemovedEvent& event,
     const zmq::MessageMetadata& metadata) {
-    if (EnsureDeployment()) return HandleGroupedMooncakeRemoved(event);
+    if (explicit_layout_) return HandleGroupedMooncakeRemoved(event);
     if (service_.hash_profile.strategy == "sglang" ||
         service_.hash_profile.strategy == "sglang_bigram") {
         return HandleSglangMooncakeRemoved(event, metadata);
     }
     if (service_.hash_profile.strategy != "vllm_v1") {
         return "unsupported Mooncake object-key strategy";
-    }
-    const auto tier = SharedTier(event.fields.medium);
-    if (!tier.has_value()) {
-        LOG(WARNING) << "Ignoring Mooncake unsupported-medium event endpoint="
-                     << service_.endpoint << " publisher_kind="
-                     << common::PublisherKindName(metadata.publisher_kind)
-                     << " instance=" << service_.instance_id
-                     << " event_type=removed medium="
-                     << OriginalMedium(event.fields.medium)
-                     << " seq_hash_count=" << event.object.seq_hashes.size()
-                     << " backend=" << event.fields.backend_id
-                     << " event_dp=" << event.fields.data_parallel_rank
-                     << " topic=" << metadata.topic
-                     << " seq=" << metadata.sequence;
-        return "";
-    }
-    if (std::string error = ValidateMooncakeGroup(event.object.group_id);
-        !error.empty()) {
-        return error;
     }
     if (event.fields.backend_id.empty()) {
         return "backend_id is required";
@@ -1211,66 +1662,297 @@ std::string KVEventHandler::HandleMooncakeRemoved(
         event.object.object_key->empty()) {
         return "object_key is required";
     }
-    const PoolObjectKey key{
-        .source_endpoint = service_.endpoint,
-        .backend_id = event.fields.backend_id,
-        .tenant_id = event.fields.tenant_id,
-        .object_key = *event.object.object_key,
-        .tier = *tier,
-    };
-
-    std::lock_guard lock(bindings_mu_);
-    auto binding = pool_bindings_.find(key);
-    if (binding == pool_bindings_.end()) {
-        return "";
-    }
-    if (event.fields.tenant_id != binding->second.tenant_id) {
-        return "tenant_id conflicts with stored object binding";
-    }
-    if (event.fields.model_name.has_value() &&
-        *event.fields.model_name != binding->second.context.model_name) {
-        return "model_name conflicts with stored object binding";
-    }
-    if (event.fields.lora_name.value_or("") !=
-        binding->second.context.lora_name) {
-        return "lora_name conflicts with stored object binding";
-    }
-    if (event.fields.block_size.has_value() &&
-        *event.fields.block_size != binding->second.context.block_size) {
-        return "block_size conflicts with stored object binding";
-    }
-    if (event.object.connector_block_hash.has_value()) {
-        ConnectorHash asserted_hash;
-        if (std::string error = DecodeConnectorHash(
-                *event.object.connector_block_hash, &asserted_hash);
-            !error.empty()) {
-            return error;
+    std::vector<prefixindex::StorageTier> tiers;
+    if (event.fields.medium.has_value()) {
+        const auto tier = SharedTier(event.fields.medium);
+        if (!tier.has_value()) {
+            LOG(WARNING)
+                << "Ignoring Mooncake unsupported-medium event endpoint="
+                << service_.endpoint << " publisher_kind="
+                << common::PublisherKindName(metadata.publisher_kind)
+                << " instance=" << service_.instance_id
+                << " event_type=removed medium="
+                << OriginalMedium(event.fields.medium)
+                << " seq_hash_count=" << event.object.seq_hashes.size()
+                << " backend=" << event.fields.backend_id
+                << " event_dp=" << event.fields.data_parallel_rank
+                << " topic=" << metadata.topic << " seq=" << metadata.sequence;
+            return "";
         }
-        if (asserted_hash.normalized_hex !=
-                binding->second.connector_block_hash ||
-            asserted_hash.prefix != binding->second.prefix) {
-            return "connector_block_hash conflicts with stored object binding";
-        }
-    }
-    if (!event.object.seq_hashes.empty() &&
-        (event.object.seq_hashes.size() != 1 ||
-         event.object.seq_hashes.front() != binding->second.prefix.value)) {
-        return "seq_hashes conflicts with stored object binding";
+        tiers.push_back(*tier);
+    } else {
+        // Minimal MooncakeRemovedEvent omits medium: idempotently remove from
+        // both shared tiers.
+        tiers = {prefixindex::StorageTier::kCpuShare,
+                 prefixindex::StorageTier::kDisk};
     }
 
-    prefixindex::SharedMutation mutation{
-        .context = binding->second.context,
-        .prefixes = {binding->second.prefix},
-        .tier = *tier,
-        .owner = binding->second.owner,
-        .effective_block_size = binding->second.context.block_size,
-        .cache_group = std::nullopt,
-    };
-    if (std::string error = manager_->GetIndexer()->RemoveShared(mutation);
+    std::optional<int64_t> field_group_id;
+    if (std::string error =
+            ParseNonNegativeGroupId(event.object.group_id, &field_group_id);
         !error.empty()) {
         return error;
     }
-    pool_bindings_.erase(binding);
+
+    ParsedVllmObjectKey parsed;
+    const std::string parse_error =
+        ParseVllmObjectKey(*event.object.object_key, &parsed);
+    const bool key_parsed = parse_error.empty();
+    if (key_parsed && parsed.cache_role.has_value() &&
+        *parsed.cache_role != "kv") {
+        return "";
+    }
+
+    // Phase 1: remove any ordinary pool_bindings_ entries.
+    bool removed_ordinary = false;
+    bool saw_upgraded = false;
+    for (const auto tier : tiers) {
+        const PoolObjectKey key{
+            .source_endpoint = service_.endpoint,
+            .backend_id = event.fields.backend_id,
+            .tenant_id = event.fields.tenant_id,
+            .object_key = *event.object.object_key,
+            .tier = tier,
+        };
+        std::optional<prefixindex::SharedMutation> mutation;
+        prefixindex::ContextKey binding_context;
+        {
+            std::lock_guard lock(bindings_mu_);
+            auto binding = pool_bindings_.find(key);
+            if (binding == pool_bindings_.end()) {
+                continue;
+            }
+            if (event.fields.tenant_id != binding->second.tenant_id) {
+                return "tenant_id conflicts with stored object binding";
+            }
+            if (event.fields.model_name.has_value() &&
+                *event.fields.model_name !=
+                    binding->second.context.model_name) {
+                return "model_name conflicts with stored object binding";
+            }
+            const bool lora_conflict =
+                event.fields.lora_name.has_value()
+                    ? (*event.fields.lora_name !=
+                       binding->second.context.lora_name)
+                    : (event.fields.model_name.has_value() &&
+                       !binding->second.context.lora_name.empty());
+            if (lora_conflict) {
+                return "lora_name conflicts with stored object binding";
+            }
+            if (event.fields.block_size.has_value() &&
+                *event.fields.block_size !=
+                    binding->second.context.block_size) {
+                return "block_size conflicts with stored object binding";
+            }
+            if (event.object.connector_block_hash.has_value()) {
+                ConnectorHash asserted_hash;
+                if (std::string error = DecodeConnectorHash(
+                        *event.object.connector_block_hash, &asserted_hash);
+                    !error.empty()) {
+                    return error;
+                }
+                if (asserted_hash.normalized_hex !=
+                        binding->second.connector_block_hash ||
+                    asserted_hash.prefix != binding->second.prefix) {
+                    return "connector_block_hash conflicts with stored object "
+                           "binding";
+                }
+            }
+            if (!event.object.seq_hashes.empty() &&
+                (event.object.seq_hashes.size() != 1 ||
+                 event.object.seq_hashes.front() !=
+                     binding->second.prefix.value)) {
+                return "seq_hashes conflicts with stored object binding";
+            }
+            binding_context = binding->second.context;
+            mutation = prefixindex::SharedMutation{
+                .context = binding->second.context,
+                .prefixes = {binding->second.prefix},
+                .tier = tier,
+                .owner = binding->second.owner,
+                .effective_block_size = binding->second.context.block_size,
+                .cache_group = std::nullopt,
+            };
+        }
+
+        if (mutation.has_value()) {
+            const std::string err =
+                manager_->GetIndexer()->RemoveShared(*mutation);
+            if (err == kGroupedMutationRequired) {
+                std::lock_guard lock(bindings_mu_);
+                PurgePoolBindingsForContextLocked(binding_context);
+                RecordHybridContextRouteLocked(
+                    binding_context, key_parsed ? parsed.physical_model : "",
+                    key_parsed ? parsed.namespace_prefix : "");
+                saw_upgraded = true;
+            } else if (!err.empty()) {
+                return err;
+            } else {
+                std::lock_guard lock(bindings_mu_);
+                pool_bindings_.erase(key);
+                removed_ordinary = true;
+            }
+        }
+    }
+    if (removed_ordinary && !saw_upgraded) {
+        return "";
+    }
+
+    // Phase 2: O(contexts) reverse routing for Hybrid contexts (supports both
+    // full and minimal MooncakeRemovedEvent).
+    std::unordered_set<prefixindex::ContextKey> candidates;
+    if (event.fields.model_name.has_value() &&
+        !event.fields.model_name->empty() &&
+        event.fields.block_size.has_value() && *event.fields.block_size > 0) {
+        candidates.insert(MooncakeContext(event.fields));
+    } else {
+        std::lock_guard lock(bindings_mu_);
+        auto add_route = [&](const std::string& key_token) {
+            auto it =
+                hybrid_remove_routes_.find({event.fields.tenant_id, key_token});
+            if (it == hybrid_remove_routes_.end()) return;
+            for (const auto& ctx : it->second) {
+                if (MatchesOptionalEventContext(ctx, event.fields)) {
+                    candidates.insert(ctx);
+                }
+            }
+        };
+        if (key_parsed && !parsed.physical_model.empty()) {
+            add_route(parsed.physical_model);
+        }
+        if (candidates.empty() && key_parsed &&
+            !parsed.namespace_prefix.empty()) {
+            add_route(parsed.namespace_prefix);
+        }
+        if (candidates.empty()) {
+            add_route("");
+        }
+        if (candidates.empty()) {
+            for (const auto& ctx : touched_hybrid_contexts_) {
+                if (MatchesOptionalEventContext(ctx, event.fields)) {
+                    candidates.insert(ctx);
+                }
+            }
+        }
+        const auto default_ctx = ContextFromService(service_);
+        if (MatchesOptionalEventContext(default_ctx, event.fields)) {
+            candidates.insert(default_ctx);
+        }
+    }
+
+    std::vector<std::pair<prefixindex::ContextKey, prefixindex::SourceLayout>>
+        hybrid_targets;
+    for (const auto& ctx : candidates) {
+        uint64_t ver = 0;
+        bool is_hybrid = false;
+        prefixindex::SourceLayout layout;
+        if (manager_->GetIndexer()->GetContextLayoutSnapshot(
+                ctx, &ver, &is_hybrid, &layout) &&
+            is_hybrid && layout.layout &&
+            layout.layout->unavailable_reason.empty()) {
+            hybrid_targets.emplace_back(ctx, std::move(layout));
+        }
+    }
+    if (hybrid_targets.empty()) {
+        return "";
+    }
+
+    if (key_parsed && parsed.group_id.has_value() &&
+        field_group_id.has_value() && *field_group_id != *parsed.group_id) {
+        return "object group_id conflicts with object_key group";
+    }
+    const std::optional<int64_t> effective_group_id =
+        field_group_id.has_value()
+            ? field_group_id
+            : (key_parsed ? parsed.group_id : std::nullopt);
+
+    std::optional<ConnectorHash> hash;
+    if (event.object.connector_block_hash.has_value()) {
+        ConnectorHash decoded;
+        if (std::string error = DecodeConnectorHash(
+                *event.object.connector_block_hash, &decoded);
+            !error.empty()) {
+            return error;
+        }
+        if (key_parsed && decoded.normalized_hex != parsed.full_hash) {
+            return "connector_block_hash conflicts with vLLM object_key";
+        }
+        hash = std::move(decoded);
+    } else if (key_parsed) {
+        hash = ConnectorHash{.prefix = parsed.prefix,
+                             .normalized_hex = parsed.full_hash};
+    }
+    if (hash.has_value()) {
+        if (std::string error =
+                ValidateSeqHashes(event.object.seq_hashes, hash->prefix);
+            !error.empty()) {
+            return error;
+        }
+    }
+
+    for (const auto& [ctx, layout] : hybrid_targets) {
+        if (!layout.objects.empty()) {
+            const std::string err =
+                HandleGroupedMooncakeRemovedForContext(ctx, layout, event);
+            if (!err.empty() &&
+                err != "object key does not match the deployment layout" &&
+                err != "object context conflicts with registered layout") {
+                return err;
+            }
+            continue;
+        }
+        if (!hash.has_value()) {
+            return "connector_block_hash is absent and object_key parsing " +
+                   parse_error;
+        }
+        const std::string storage_domain = layout.storage_domain.empty()
+                                               ? "context-default"
+                                               : layout.storage_domain;
+        auto remove_slot = [&](size_t slot) -> std::string {
+            prefixindex::GroupMutation mutation{
+                .context = ctx,
+                .prefixes = {hash->prefix},
+                .group = slot,
+                .part = 0,
+                .owner =
+                    prefixindex::SharedObjectOwner{
+                        .source_stream = service_.endpoint,
+                        .backend_id = event.fields.backend_id,
+                        .object_id = *event.object.object_key,
+                    },
+                .storage_domain = storage_domain,
+                .replica = "default",
+                .hash_domain = layout.hash_domain,
+            };
+            for (const auto tier : tiers) {
+                mutation.tier = tier;
+                const std::string err =
+                    manager_->GetIndexer()->RemoveGrouped(mutation);
+                if (!err.empty() &&
+                    err != "special-KV context is not registered") {
+                    return err;
+                }
+            }
+            return "";
+        };
+
+        if (effective_group_id.has_value()) {
+            const auto group_it = layout.groups.find(*effective_group_id);
+            if (group_it == layout.groups.end()) {
+                continue;
+            }
+            if (std::string err = remove_slot(group_it->second); !err.empty()) {
+                return err;
+            }
+        } else {
+            for (const auto& [unused_gid, slot] : layout.groups) {
+                (void)unused_gid;
+                if (std::string err = remove_slot(slot); !err.empty()) {
+                    return err;
+                }
+            }
+        }
+    }
     return "";
 }
 
@@ -1296,46 +1978,104 @@ std::string KVEventHandler::HandleMooncakeCleared(
 std::string KVEventHandler::ClearMooncakeBindings(
     const std::optional<std::string>& backend_id,
     const std::optional<std::string>& tenant_id) {
-    if (layout_.layout) {
-        if (tenant_id && *tenant_id != service_.tenant_id)
+    const bool full_invalidate = !backend_id.has_value() && !tenant_id.has_value();
+    if (explicit_layout_) {
+        if (tenant_id && *tenant_id != service_.tenant_id) {
             return "clear tenant conflicts with registration";
-        return manager_->GetIndexer()->ClearGroupedSource(
-            ContextFromService(service_), service_.endpoint, backend_id);
-    }
-    std::lock_guard lock(bindings_mu_);
-    for (auto binding = pool_bindings_.begin();
-         binding != pool_bindings_.end();) {
-        if ((backend_id.has_value() &&
-             binding->first.backend_id != *backend_id) ||
-            (tenant_id.has_value() &&
-             binding->second.tenant_id != *tenant_id)) {
-            ++binding;
-            continue;
         }
+        std::string err = manager_->GetIndexer()->ClearGroupedSource(
+            ContextFromService(service_), service_.endpoint, backend_id);
+        if (err.empty() && full_invalidate) {
+            manager_->GetIndexer()->UnregisterMooncakeStream(
+                ContextFromService(service_), service_.endpoint);
+        }
+        return err;
+    }
+
+    std::vector<std::pair<PoolObjectKey, PoolObjectBinding>> ordinary_entries;
+    std::unordered_set<prefixindex::ContextKey> hybrid_contexts;
+    std::unordered_set<prefixindex::ContextKey> unregister_contexts;
+    {
+        std::lock_guard lock(bindings_mu_);
+        for (const auto& [key, binding] : pool_bindings_) {
+            if ((backend_id.has_value() && key.backend_id != *backend_id) ||
+                (tenant_id.has_value() && binding.tenant_id != *tenant_id)) {
+                continue;
+            }
+            ordinary_entries.emplace_back(key, binding);
+        }
+        for (const auto& ctx : touched_hybrid_contexts_) {
+            if (!tenant_id.has_value() || ctx.tenant_id == *tenant_id) {
+                hybrid_contexts.insert(ctx);
+            }
+        }
+        if (full_invalidate) {
+            unregister_contexts = all_touched_contexts_;
+            for (const auto& ctx : touched_hybrid_contexts_) {
+                unregister_contexts.insert(ctx);
+            }
+            unregister_contexts.insert(ContextFromService(service_));
+        }
+    }
+
+    std::vector<PoolObjectKey> erased_keys;
+    erased_keys.reserve(ordinary_entries.size());
+    for (const auto& [key, binding] : ordinary_entries) {
         prefixindex::SharedMutation mutation{
-            .context = binding->second.context,
-            .prefixes = {binding->second.prefix},
-            .tier = binding->first.tier,
-            .owner = binding->second.owner,
-            .effective_block_size = binding->second.context.block_size,
+            .context = binding.context,
+            .prefixes = {binding.prefix},
+            .tier = key.tier,
+            .owner = binding.owner,
+            .effective_block_size = binding.context.block_size,
             .cache_group = std::nullopt,
         };
-        if (std::string error = manager_->GetIndexer()->RemoveShared(mutation);
-            !error.empty()) {
-            return error;
+        const std::string err = manager_->GetIndexer()->RemoveShared(mutation);
+        if (err == kGroupedMutationRequired) {
+            erased_keys.push_back(key);
+            hybrid_contexts.insert(binding.context);
+        } else if (!err.empty()) {
+            if (!erased_keys.empty()) {
+                std::lock_guard lock(bindings_mu_);
+                for (const auto& done_key : erased_keys) {
+                    pool_bindings_.erase(done_key);
+                }
+            }
+            return err;
+        } else {
+            erased_keys.push_back(key);
         }
-        binding = pool_bindings_.erase(binding);
+    }
+
+    if (!erased_keys.empty()) {
+        std::lock_guard lock(bindings_mu_);
+        for (const auto& done_key : erased_keys) {
+            pool_bindings_.erase(done_key);
+        }
+    }
+
+    for (const auto& ctx : hybrid_contexts) {
+        const std::string err = manager_->GetIndexer()->ClearGroupedSource(
+            ctx, service_.endpoint, backend_id);
+        if (!err.empty() && err != "special-KV context is not registered") {
+            return err;
+        }
+    }
+
+    if (full_invalidate) {
+        for (const auto& ctx : unregister_contexts) {
+            manager_->GetIndexer()->UnregisterMooncakeStream(ctx,
+                                                             service_.endpoint);
+        }
+        std::lock_guard lock(bindings_mu_);
+        touched_hybrid_contexts_.clear();
+        hybrid_remove_routes_.clear();
+        all_touched_contexts_.clear();
     }
     return "";
 }
 
 std::string KVEventHandler::InvalidateEndpoint() {
     MarkUnavailable();
-    std::unique_lock<std::mutex> grouped_lock;
-    if (grouped_context())
-        grouped_lock = std::unique_lock(grouped_dispatch_mu_);
-    pending_.clear();
-    pending_event_count_ = pending_bytes_ = 0;
     if (service_.publisher_kind == common::PublisherKind::kVllm ||
         service_.publisher_kind == common::PublisherKind::kSglang) {
         return manager_->GetIndexer()->ClearEngine({

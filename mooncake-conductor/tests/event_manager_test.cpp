@@ -1413,6 +1413,127 @@ TEST_F(RegistrationHttpTest, RejectsConflictingMooncakeProfileBeforeStart) {
     EXPECT_EQ(view.contexts[0].profile, TestProfile());
 }
 
+TEST_F(RegistrationHttpTest,
+       OptionalEngineHttpBaseUrlProbesAndPreservesServicesContract) {
+    coro_http::coro_http_server mock_engine(1, 0, std::string{"127.0.0.1"});
+    mock_engine.set_http_handler<coro_http::GET>(
+        "/version", [](coro_http::coro_http_request&,
+                       coro_http::coro_http_response& resp) {
+            resp.set_status_and_content(coro_http::status_type::ok,
+                                        R"({"version":"0.31.0"})");
+        });
+    mock_engine.set_http_handler<coro_http::GET>(
+        "/metrics", [](coro_http::coro_http_request&,
+                       coro_http::coro_http_response& resp) {
+            resp.set_status_and_content(
+                coro_http::status_type::ok,
+                "vllm:cache_config_info{engine=\"0\","
+                "mamba_cache_mode=\"align\"} 1\n");
+        });
+    mock_engine.set_http_handler<coro_http::GET>(
+        "/server_info", [](coro_http::coro_http_request&,
+                           coro_http::coro_http_response& resp) {
+            resp.set_status_and_content(
+                coro_http::status_type::ok,
+                R"({"version":"0.5.22","page_size":16,"internal_states":[]})");
+        });
+    auto server_future = mock_engine.async_start();
+    ASSERT_NE(mock_engine.port(), 0);
+    const std::string origin =
+        "http://127.0.0.1:" + std::to_string(mock_engine.port());
+
+    // 1. vLLM registration with engine_http_base_url probes /version + /metrics
+    //    and selects tagged cache_salt encoding for v0.31.0.
+    const auto vllm = VllmService("vllm-http-probe");
+    Json::Value vllm_body = ServiceJson(vllm);
+    vllm_body["engine_http_base_url"] = origin;
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(vllm_body)).status,
+        200);
+    const auto vllm_ver =
+        manager_->GetEngineVersion(vllm.instance_id, vllm.tenant_id, 0);
+    ASSERT_TRUE(vllm_ver.has_value());
+    EXPECT_EQ(vllm_ver->source,
+              mooncake::conductor::kvevent::EngineVersionSource::kDetected);
+    EXPECT_EQ(vllm_ver->effective_version, "0.31.0");
+    EXPECT_EQ(
+        PrefixCacheTableTestPeer::Snapshot(*manager_->GetIndexer())
+            .contexts.at(ContextFor(vllm))
+            .extra_key_format,
+        mooncake::conductor::prefixindex::VllmExtraKeyFormat::kTagged);
+
+    // 2. SGLang registration with engine_http_base_url probes /server_info.
+    auto sglang = VllmService("sglang-http-probe", "default", 0, 16);
+    sglang.publisher_kind = PublisherKind::kSglang;
+    sglang.model_name = "sglang-http-model";
+    ASSERT_TRUE(ResolveHashProfile({.strategy = "sglang",
+                                    .algorithm = "sha256_raw",
+                                    .index_projection = "first64_be"},
+                                   &sglang.hash_profile)
+                    .empty());
+    Json::Value sglang_body = ServiceJson(sglang);
+    sglang_body["engine_http_base_url"] = origin;
+    ASSERT_EQ(HttpPostMsgpack(port_, "/register", MsgpackDocument(sglang_body))
+                  .status,
+              200);
+    const auto sglang_ver =
+        manager_->GetEngineVersion(sglang.instance_id, sglang.tenant_id, 0);
+    ASSERT_TRUE(sglang_ver.has_value());
+    EXPECT_EQ(sglang_ver->source,
+              mooncake::conductor::kvevent::EngineVersionSource::kDetected);
+    EXPECT_EQ(sglang_ver->effective_version, "0.5.22");
+
+    // 3. Explicit null engine_http_base_url is accepted as not configured.
+    auto null_url = VllmService("vllm-null-url");
+    null_url.model_name = "null-url-model";
+    Json::Value null_body = ServiceJson(null_url);
+    null_body["engine_http_base_url"] = Json::Value(Json::nullValue);
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(null_body)).status,
+        200);
+    const auto null_ver =
+        manager_->GetEngineVersion(null_url.instance_id, null_url.tenant_id, 0);
+    ASSERT_TRUE(null_ver.has_value());
+    EXPECT_EQ(
+        null_ver->source,
+        mooncake::conductor::kvevent::EngineVersionSource::kNotConfigured);
+
+    // 4. Non-string engine_http_base_url fails validation cleanly.
+    auto bad_url = VllmService("vllm-bad-url");
+    Json::Value bad_body = ServiceJson(bad_url);
+    bad_body["engine_http_base_url"] = 12345;
+    const auto bad_resp =
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(bad_body));
+    ASSERT_EQ(bad_resp.status, 400);
+    const auto bad_err = ParseMsgpackResponse(bad_resp);
+    EXPECT_EQ(bad_err["reason"].asString(), "invalid_type");
+    EXPECT_EQ(bad_err["field"].asString(), "engine_http_base_url");
+
+    // 5. Mooncake Store ignores engine_http_base_url (matching config.cpp).
+    const auto store = MooncakeService(vllm);
+    Json::Value store_body = ServiceJson(store);
+    store_body["engine_http_base_url"] = origin;
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(store_body)).status,
+        200);
+    EXPECT_FALSE(
+        manager_->GetEngineVersion(store.instance_id, store.tenant_id, 0)
+            .has_value());
+
+    // 6. GET /services keeps the exact 11-field wire contract unchanged.
+    const auto services_resp = HttpGet(port_, "/services");
+    ASSERT_EQ(services_resp.status, 200);
+    const auto services_doc = ParseMsgpackResponse(services_resp);
+    ASSERT_EQ(services_doc["count"].asInt(), 4);
+    const std::vector<std::string> kExpectedServiceFields = {
+        "BlockSize", "CacheGroup", "DPRank",   "Endpoint",
+        "HashProfile", "InstanceID", "LoraName", "ModelName",
+        "ReplayEndpoint", "TenantID", "Type"};
+    for (const auto& entry : services_doc["services"]) {
+        EXPECT_EQ(entry.getMemberNames(), kExpectedServiceFields);
+    }
+}
+
 MessageMetadata MetadataFor(const ServiceConfig& service,
                             std::string topic = "", int64_t sequence = 7) {
     return {.publisher_kind = service.publisher_kind,
@@ -1932,13 +2053,14 @@ TEST(KVEventHandlerTest, VllmAdmissionFailureDoesNotBlockValidSiblings) {
     auto invalid = VllmStored(prefixes[0].value, 8);
     auto invalid_lora = VllmStored(prefixes[0].value, 4);
     invalid_lora.lora_name = "other-lora";
-    auto invalid_cache_spec = VllmStored(prefixes[0].value, 4);
-    invalid_cache_spec.kv_cache_spec_kind = "sliding_window";
-    invalid_cache_spec.kv_cache_spec_sliding_window = 128;
+    auto invalid_group = VllmStored(prefixes[0].value, 4);
+    invalid_group.group_idx = -1;
+    auto placeholder = VllmStored(prefixes[0].value, 0);
     auto valid = VllmStored(prefixes[0].value, 4, "gPu");
     EXPECT_TRUE(DispatchVllm(handler, service,
                              {std::move(invalid), std::move(invalid_lora),
-                              std::move(invalid_cache_spec), std::move(valid)},
+                              std::move(invalid_group), std::move(placeholder),
+                              std::move(valid)},
                              0, "mooncake")
                     .empty());
     EXPECT_EQ(manager.GetIndexer()
@@ -2164,11 +2286,7 @@ TEST(KVEventHandlerTest, VllmFullPrefixSpecsSupportStoreRemoveAndClear) {
 }
 
 TEST(KVEventHandlerTest, VllmFullPrefixSpecsKeepLayoutAndWindowGuards) {
-    EventManager manager({}, 0);
     const auto service = VllmService("engine", "default", 0, 4);
-    ASSERT_TRUE(
-        manager.GetIndexer()->Register(RegistrationFor(service)).error.empty());
-    KVEventHandler handler(&manager, service);
     const auto tokens = Sequence(1, 4);
     const auto prefixes =
         ProjectedFor(ContextFor(service), service.hash_profile, tokens);
@@ -2176,13 +2294,56 @@ TEST(KVEventHandlerTest, VllmFullPrefixSpecsKeepLayoutAndWindowGuards) {
     const auto prefix = prefixes.front();
     auto valid = VllmStored(prefix.value, 4);
     valid.kv_cache_spec_kind = "mla_attention";
-    std::vector<VllmStoredEvent> invalid;
-    for (const auto* kind : {"sliding_window", "sliding_window_mla", "mamba",
-                             "chunked_local_attention", "cross_attention",
-                             "encoder_only_attention", "unknown"}) {
+
+    // Event-local rejections keep an ordinary context intact and never prevent
+    // a valid sibling from indexing.
+    {
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(RegistrationFor(service))
+                        .error.empty());
+        KVEventHandler handler(&manager, service);
+        std::vector<VllmStoredEvent> local_invalid;
+        auto candidate = valid;
+        candidate.group_idx = -1;
+        local_invalid.push_back(candidate);
+        candidate = valid;
+        candidate.block_size = 0;
+        local_invalid.push_back(candidate);
+        candidate = valid;
+        candidate.block_size = 2;
+        local_invalid.push_back(candidate);
+        candidate = valid;
+        candidate.block_size = 8;
+        local_invalid.push_back(candidate);
+        for (const auto& event : local_invalid) {
+            ASSERT_TRUE(DispatchVllm(handler, service, {event}, 0).empty());
+            const auto view = manager.GetIndexer()->GetGlobalView();
+            ASSERT_EQ(view.contexts.size(), 1u);
+            EXPECT_EQ(view.contexts[0].prefix_count, 0u);
+            EXPECT_FALSE(PrefixCacheTableTestPeer::IsHybrid(
+                *manager.GetIndexer(), ContextFor(service)));
+        }
+        ASSERT_TRUE(
+            DispatchVllm(handler, service, {local_invalid.front(), valid}, 0)
+                .empty());
+        EXPECT_EQ(manager.GetIndexer()
+                      ->Query(ContextFor(service), tokens)
+                      .at(service.instance_id)
+                      .device,
+                  4);
+    }
+
+    // Unknown kv_cache_spec_kind, sliding_window on a full/omitted spec, and
+    // non-zero group_idx without kv_cache_spec_kind fail-close the entire
+    // context while returning "" so ZMQ transport stays healthy.
+    std::vector<VllmStoredEvent> fail_closed_events;
+    for (const auto* kind :
+         {"chunked_local_attention", "cross_attention",
+          "encoder_only_attention", "unknown"}) {
         auto event = valid;
         event.kv_cache_spec_kind = kind;
-        invalid.push_back(event);
+        fail_closed_events.push_back(event);
     }
     for (const auto& kind : std::vector<std::optional<std::string>>{
              std::nullopt, "full_attention", "mla_attention",
@@ -2190,31 +2351,60 @@ TEST(KVEventHandlerTest, VllmFullPrefixSpecsKeepLayoutAndWindowGuards) {
         auto event = valid;
         event.kv_cache_spec_kind = kind;
         event.kv_cache_spec_sliding_window = 128;
-        invalid.push_back(event);
+        fail_closed_events.push_back(event);
     }
-    auto candidate = valid;
-    candidate.group_idx = 1;
-    invalid.push_back(candidate);
-    candidate.group_idx = -1;
-    invalid.push_back(candidate);
-    candidate = valid;
-    candidate.block_size = 2;
-    invalid.push_back(candidate);
-    candidate.block_size = 8;
-    invalid.push_back(candidate);
-    for (const auto& event : invalid) {
-        ASSERT_TRUE(DispatchVllm(handler, service, {event}, 0).empty());
-        const auto view = manager.GetIndexer()->GetGlobalView();
-        ASSERT_EQ(view.contexts.size(), 1u);
-        EXPECT_EQ(view.contexts[0].prefix_count, 0u);
+    {
+        auto missing_kind_nonzero = valid;
+        missing_kind_nonzero.group_idx = 1;
+        missing_kind_nonzero.kv_cache_spec_kind.reset();
+        fail_closed_events.push_back(missing_kind_nonzero);
     }
-    ASSERT_TRUE(
-        DispatchVllm(handler, service, {invalid.front(), valid}, 0).empty());
-    EXPECT_EQ(manager.GetIndexer()
-                  ->Query(ContextFor(service), tokens)
-                  .at(service.instance_id)
-                  .device,
-              4);
+    for (const auto& event : fail_closed_events) {
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(RegistrationFor(service))
+                        .error.empty());
+        KVEventHandler handler(&manager, service);
+        ASSERT_TRUE(DispatchVllm(handler, service, {event, valid}, 0).empty());
+        EXPECT_TRUE(PrefixCacheTableTestPeer::IsHybrid(*manager.GetIndexer(),
+                                                       ContextFor(service)));
+        EXPECT_FALSE(PrefixCacheTableTestPeer::UnavailableReason(
+                         *manager.GetIndexer(), ContextFor(service))
+                         .empty());
+        EXPECT_EQ(manager.GetIndexer()
+                      ->Query(ContextFor(service), tokens)
+                      .at(service.instance_id)
+                      .device,
+                  0);
+    }
+
+    // Supported hybrid specs (mamba, sliding_window, sliding_window_mla)
+    // promote dynamically instead of being discarded.
+    for (const auto* kind : {"mamba", "sliding_window", "sliding_window_mla"}) {
+        SCOPED_TRACE(kind);
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(RegistrationFor(service))
+                        .error.empty());
+        KVEventHandler handler(&manager, service);
+        auto aux = valid;
+        aux.group_idx = 1;
+        aux.kv_cache_spec_kind = kind;
+        if (std::string_view(kind) != "mamba") {
+            aux.kv_cache_spec_sliding_window = 16;
+        }
+        ASSERT_TRUE(DispatchVllm(handler, service, {valid, aux}, 0).empty());
+        EXPECT_TRUE(PrefixCacheTableTestPeer::IsHybrid(*manager.GetIndexer(),
+                                                       ContextFor(service)));
+        EXPECT_TRUE(PrefixCacheTableTestPeer::UnavailableReason(
+                        *manager.GetIndexer(), ContextFor(service))
+                        .empty());
+        EXPECT_EQ(manager.GetIndexer()
+                      ->Query(ContextFor(service), tokens)
+                      .at(service.instance_id)
+                      .device,
+                  4);
+    }
 }
 
 TEST(KVEventHandlerTest, VllmBinaryHashUsesFinalEightBytesWithoutRehashing) {
@@ -2801,36 +2991,62 @@ TEST(KVEventHandlerTest, MooncakeMissingBackendCreatesNoOwnerOrBinding) {
 }
 
 TEST(KVEventHandlerTest, UnsupportedGroupsAreEventLocalForBothSources) {
-    EventManager manager({}, 0);
     const auto engine = VllmService("engine", "default", 0, 4);
-    ASSERT_TRUE(
-        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
     const auto tokens = Sequence(1, 4);
     const auto prefix =
         ProjectedFor(ContextFor(engine), TestProfile(), tokens).front();
-    KVEventHandler engine_handler(&manager, engine);
-    auto bad_vllm = VllmStored(prefix.value, 4);
-    bad_vllm.group_idx = 1;
-    EXPECT_TRUE(DispatchVllm(engine_handler, engine,
-                             {bad_vllm, VllmStored(prefix.value, 4)}, 0)
-                    .empty());
-    EXPECT_EQ(manager.GetIndexer()
-                  ->Query(ContextFor(engine), tokens)
-                  .at("engine")
-                  .device,
-              4);
 
-    auto pool = MooncakeService(engine);
-    KVEventHandler pool_handler(&manager, pool);
-    auto bad_mooncake =
-        MooncakeStored(engine, prefix.value, "bad-group-object");
-    bad_mooncake.object.group_id = "1";
-    auto valid_mooncake =
-        MooncakeStored(engine, prefix.value, "valid-group-object");
-    EXPECT_TRUE(
-        DispatchMooncake(pool_handler, pool, {bad_mooncake, valid_mooncake})
-            .empty());
-    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(pool_handler), 1u);
+    // Dynamic discovery contract: a non-zero vLLM group_idx without
+    // kv_cache_spec_kind fail-closes the context rather than serving partial
+    // group-0 hits.
+    {
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(RegistrationFor(engine))
+                        .error.empty());
+        KVEventHandler engine_handler(&manager, engine);
+        auto bad_vllm = VllmStored(prefix.value, 4);
+        bad_vllm.group_idx = 1;
+        EXPECT_TRUE(DispatchVllm(engine_handler, engine,
+                                 {bad_vllm, VllmStored(prefix.value, 4)}, 0)
+                        .empty());
+        EXPECT_FALSE(PrefixCacheTableTestPeer::UnavailableReason(
+                         *manager.GetIndexer(), ContextFor(engine))
+                         .empty());
+        EXPECT_EQ(manager.GetIndexer()
+                      ->Query(ContextFor(engine), tokens)
+                      .at("engine")
+                      .device,
+                  0);
+    }
+
+    // Dynamic discovery contract: a Mooncake Store event with group_id="1"
+    // promotes the context to HybridProvisional (fail-closed until GPU
+    // confirms group 1) and purges ordinary pool_bindings_.
+    {
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(RegistrationFor(engine))
+                        .error.empty());
+        auto pool = MooncakeService(engine);
+        KVEventHandler pool_handler(&manager, pool);
+        auto group1_mooncake =
+            MooncakeStored(engine, prefix.value, "group-1-object");
+        group1_mooncake.object.group_id = "1";
+        auto group0_mooncake =
+            MooncakeStored(engine, prefix.value, "group-0-object");
+        EXPECT_TRUE(DispatchMooncake(pool_handler, pool,
+                                     {group1_mooncake, group0_mooncake})
+                        .empty());
+        EXPECT_TRUE(PrefixCacheTableTestPeer::IsHybrid(*manager.GetIndexer(),
+                                                       ContextFor(engine)));
+        EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(pool_handler), 0u);
+        EXPECT_EQ(manager.GetIndexer()
+                      ->Query(ContextFor(engine), tokens)
+                      .at("engine")
+                      .cpu_share,
+                  0);
+    }
 }
 
 TEST(KVEventHandlerTest, MooncakeUnsupportedMediaAreWarningsAndNoOps) {
@@ -3636,6 +3852,80 @@ TEST(ParseConfigDeathTest, InvalidMaxBlocksPerContextExits) {
         }
         EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port,
                                                               &max_blocks),
+                    ::testing::ExitedWithCode(1), "");
+    }
+    std::remove(path.c_str());
+}
+
+TEST(ParseConfig, RuntimeOptionsKeepDefaultsAndParseJsonAndYamlOverrides) {
+    ConfigEnvGuard guard;
+    int port = 0;
+    int rpc_port = 0;
+    size_t max_blocks = 200000;
+    mooncake::conductor::kvevent::ConductorRuntimeOptions opts;
+
+    const std::string json_path =
+        ::testing::TempDir() + "conductor_cfg_runtime_opts.json";
+    guard.SetPath(json_path);
+    {
+        std::ofstream out(json_path);
+        out << R"({"kvevent_instance": {}})";
+    }
+    mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port, &max_blocks,
+                                              &opts);
+    EXPECT_FALSE(opts.require_vllm_metrics_for_mamba);
+    EXPECT_FALSE(opts.require_sglang_server_info);
+
+    {
+        std::ofstream out(json_path);
+        out << R"({
+            "require_vllm_metrics_for_mamba": true,
+            "require_sglang_server_info": true,
+            "kvevent_instance": {}
+        })";
+    }
+    mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port, &max_blocks,
+                                              &opts);
+    EXPECT_TRUE(opts.require_vllm_metrics_for_mamba);
+    EXPECT_TRUE(opts.require_sglang_server_info);
+    std::remove(json_path.c_str());
+
+    const std::string yaml_path =
+        ::testing::TempDir() + "conductor_cfg_runtime_opts.yaml";
+    guard.SetPath(yaml_path);
+    {
+        std::ofstream out(yaml_path);
+        out << "require_vllm_metrics_for_mamba: false\n"
+               "require_sglang_server_info: true\n"
+               "kvevent_instance: {}\n";
+    }
+    mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port, &max_blocks,
+                                              &opts);
+    EXPECT_FALSE(opts.require_vllm_metrics_for_mamba);
+    EXPECT_TRUE(opts.require_sglang_server_info);
+    std::remove(yaml_path.c_str());
+}
+
+TEST(ParseConfigDeathTest, NonBooleanRuntimeOptionsExit) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path =
+        ::testing::TempDir() + "conductor_cfg_runtime_opts_bad.json";
+    guard.SetPath(path);
+    int port = 0;
+    int rpc_port = 0;
+    size_t max_blocks = 200000;
+    mooncake::conductor::kvevent::ConductorRuntimeOptions opts;
+    for (const char* body :
+         {R"({"require_vllm_metrics_for_mamba": "true", "kvevent_instance": {}})",
+          R"({"require_sglang_server_info": 1, "kvevent_instance": {}})"}) {
+        SCOPED_TRACE(body);
+        {
+            std::ofstream out(path);
+            out << body;
+        }
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(
+                        &port, &rpc_port, &max_blocks, &opts),
                     ::testing::ExitedWithCode(1), "");
     }
     std::remove(path.c_str());

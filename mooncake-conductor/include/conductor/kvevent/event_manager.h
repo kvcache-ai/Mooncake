@@ -1,24 +1,30 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <cstdint>
+#include <chrono>
 #include <compare>
+#include <concepts>
+#include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "conductor/common/types.h"
+#include "conductor/kvevent/config.h"
 #include "conductor/kvevent/engine_version.h"
-#include "conductor/prefixindex/prefix_indexer.h"
 #include "conductor/prefixindex/cache_layout.h"
+#include "conductor/prefixindex/prefix_indexer.h"
 #include "conductor/zmq/event_type.h"
 #include "conductor/zmq/zmq_client.h"
 
@@ -68,11 +74,6 @@ class KVEventHandler : public zmq::EventHandler {
 
     // Called only after the subscriber has stopped and joined.
     std::string InvalidateEndpoint();
-    // Wake a Store subscription whose initial events preceded the declaration.
-    void RefreshDeployment();
-    // Attach the active deployment for this context and set the engine rank's
-    // readable storage domains.
-    bool AttachDeployment(const prefixindex::SourceLayout& binding);
 
    private:
     friend class KVEventHandlerTestPeer;
@@ -140,12 +141,27 @@ class KVEventHandler : public zmq::EventHandler {
         const zmq::MooncakeStoredEvent& event);
     std::string HandleGroupedMooncakeRemoved(
         const zmq::MooncakeRemovedEvent& event);
+    std::string HandleGroupedMooncakeStoredForContext(
+        const prefixindex::ContextKey& context,
+        const prefixindex::SourceLayout& layout,
+        const zmq::MooncakeStoredEvent& event);
+    std::string HandleGroupedMooncakeRemovedForContext(
+        const prefixindex::ContextKey& context,
+        const prefixindex::SourceLayout& layout,
+        const zmq::MooncakeRemovedEvent& event);
+
+    // Pull-on-version refresh for engine handlers (2 acquire loads on steady
+    // state, zero locks when layout_version matches).
+    void SyncEngineContextLayout();
+    bool ObserveSingleVllmStored(const zmq::VllmStoredEvent& event);
+    void PurgePoolBindingsForContextLocked(
+        const prefixindex::ContextKey& context);
+    void RecordHybridContextRouteLocked(const prefixindex::ContextKey& context,
+                                        const std::string& physical_model,
+                                        const std::string& namespace_prefix);
 
     bool BeginDispatch();
     void EndDispatch();
-    std::string QueuePending(const zmq::DecodedBatch& batch,
-                             const zmq::MessageMetadata& metadata);
-    void DrainPending();
 
     class DispatchLease {
        public:
@@ -160,23 +176,25 @@ class KVEventHandler : public zmq::EventHandler {
 
     EventManager* manager_;
     common::ServiceConfig service_;
-    prefixindex::SourceLayout layout_;
-    // A layout declaration can arrive after construction, so use the current
-    // layout to select the grouped event path.
-    bool grouped_context() const { return layout_.layout != nullptr; }
-    // Reuse an active deployment from the index if this handler has no layout.
-    bool EnsureDeployment();
-    std::mutex grouped_dispatch_mu_;
-    std::string deployment_declaration_;
-    std::deque<std::pair<zmq::DecodedBatch, zmq::MessageMetadata>> pending_;
-    size_t pending_event_count_ = 0;
-    size_t pending_bytes_ = 0;
+    std::weak_ptr<prefixindex::ContextState> cached_state_;
+    uint64_t local_layout_version_ = 0;
+    bool local_is_hybrid_ = false;
+    prefixindex::SourceLayout local_layout_;
+    bool explicit_layout_ = false;
     std::mutex lifecycle_mu_;
     std::condition_variable lifecycle_cv_;
     bool available_ = true;
     size_t in_flight_ = 0;
+    // Protects pool_bindings_ and O(contexts) reverse routing tables for
+    // Mooncake handlers (Level 4 in lock hierarchy; never call back into
+    // EventManager::mu_ or hold while calling PrefixCacheTable).
     std::mutex bindings_mu_;
     std::map<PoolObjectKey, PoolObjectBinding> pool_bindings_;
+    std::unordered_set<prefixindex::ContextKey> touched_hybrid_contexts_;
+    std::unordered_set<prefixindex::ContextKey> all_touched_contexts_;
+    std::map<std::pair<std::string, std::string>,
+             std::unordered_set<prefixindex::ContextKey>>
+        hybrid_remove_routes_;
 };
 
 std::string MakeServiceKey(const std::string& instance_id,
@@ -189,7 +207,8 @@ class EventManager {
     EventManager(
         std::vector<common::ServiceConfig> services, int http_server_port,
         int rpc_server_port = 0,
-        size_t max_blocks_per_context = prefixindex::kDefaultMaxBlocks);
+        size_t max_blocks_per_context = prefixindex::kDefaultMaxBlocks,
+        ConductorRuntimeOptions runtime_options = {});
     ~EventManager();
     EventManager(const EventManager&) = delete;
     EventManager& operator=(const EventManager&) = delete;
@@ -199,13 +218,24 @@ class EventManager {
     // never fails as a whole.
     void Start(const EngineVersionSnapshot& versions = {});
 
+    // Full probe snapshot overload (vLLM /version + /metrics, SGLang
+    // /server_info, plus normalized_base_url for cold-start async retry).
+    // Constrained template avoids braced-init-list ambiguity with the
+    // EngineVersionSnapshot overload above.
+    template <typename Snapshot>
+        requires std::same_as<Snapshot, EngineProbeSnapshot>
+    void Start(const Snapshot& probes) {
+        StartWithProbes(probes);
+    }
+
     // Internal metadata, intentionally excluded from the HTTP/RPC service
     // descriptors. Dynamic registrations without a probe use the defaults.
     std::optional<EngineVersionInfo> GetEngineVersion(
         const std::string& instance_id, const std::string& tenant_id,
         int dp_rank);
 
-    // Stops all ZMQ clients and shuts down the HTTP server. Idempotent.
+    // Stops all ZMQ clients, async probe retries, and HTTP/RPC servers.
+    // Idempotent.
     void Stop();
 
     // Starts the HTTP server on the configured port. Returns false when
@@ -224,24 +254,35 @@ class EventManager {
 
     ConductorService& GetService() { return *service_; }
 
-    // True once Stop() has begun; checked by KVEventHandler::HandleBatch
-    // under mu_ (read).
+    const ConductorRuntimeOptions& RuntimeOptions() const {
+        return runtime_options_;
+    }
+
+    // True once Stop() has begun. Lock-free acquire load on an isolated cache
+    // line so hot-path Query() and HandleBatch() checks never contend on mu_.
     bool IsStopped();
-    void RefreshMooncakeDeployments(const prefixindex::ContextKey& context);
-    // Share the active deployment with subscribed engines in this context.
-    void PropagateDeployment(const prefixindex::ContextKey& context,
-                             const prefixindex::SourceLayout& binding);
 
    private:
     friend class KVEventHandler;
     friend class EventManagerTestPeer;
     friend class ConductorService;
 
+    struct ProbeRetryTask {
+        std::string svc_key;
+        uint64_t epoch = 0;
+        common::ServiceConfig service;
+        std::string base_url;
+        std::chrono::steady_clock::time_point next_attempt;
+        size_t attempt_index = 0;
+    };
+
+    void StartWithProbes(const EngineProbeSnapshot& probes);
+
     // Requires mu_ held (exclusive). Returns {is_new, error}: is_new is
     // false for duplicates (idempotent registration).
     std::pair<bool, std::string> SubscribeToService(
         const common::ServiceConfig& svc,
-        const EngineVersionInfo* version = nullptr);
+        const EngineProbeInfo* probe = nullptr);
 
     // Must be called WITHOUT mu_ held; stops the ZMQ client outside the
     // manager lock (see deadlock note in the implementation).
@@ -249,12 +290,22 @@ class EventManager {
         const std::string& instance_id, const std::string& tenant_id,
         int dp_rank);
 
+    void ScheduleProbeRetryLocked(const std::string& svc_key, uint64_t epoch,
+                                  const common::ServiceConfig& svc,
+                                  std::string base_url);
+    void CancelProbeRetriesLocked(const std::string& svc_key);
+    void ProbeRetryLoop(std::stop_token stoken);
+    void ApplyAsyncProbeSuccess(const ProbeRetryTask& task,
+                                const EngineProbeInfo& result);
+    void ApplyAsyncProbeExhausted(const ProbeRetryTask& task);
+
     void RegisterHttpHandlers();
 
     prefixindex::PrefixCacheTable indexer_;
     std::vector<common::ServiceConfig> services_;
     int http_server_port_;
     int rpc_server_port_;
+    ConductorRuntimeOptions runtime_options_;
 
     // Concurrent-map fields, guarded by mu_ alongside services_.
     std::unordered_map<std::string, std::shared_ptr<zmq::ZMQClient>>
@@ -263,13 +314,31 @@ class EventManager {
     std::unordered_map<std::string, std::string> active_endpoints_;
     std::map<std::string, common::ServiceConfig> active_configs_;
     std::map<std::string, EngineVersionInfo> engine_versions_;
+    std::unordered_map<std::string, uint64_t> active_epochs_;
+    uint64_t next_registration_epoch_ = 0;
     std::set<std::string> unregistering_;
     std::set<std::string> cleanup_quarantined_;
 
-    std::shared_mutex mu_;
-    bool stopped_ = false;
+    // Written once (under unique_lock(mu_)) in Stop(); read lock-free via
+    // IsStopped() on every /query and HandleBatch. Kept on its own 64-byte
+    // cache line separate from mu_ to prevent false sharing across worker
+    // threads.
+    alignas(64) std::atomic<bool> stopped_{false};
+    alignas(64) std::shared_mutex mu_;
     bool stop_complete_ = false;
     std::condition_variable_any stop_cv_;
+
+    // Cold-start async HTTP probe retry state. Lock order: mu_ -> probe_mu_.
+    // ProbeRetryLoop never holds probe_mu_ while probing or locking mu_.
+    std::vector<std::chrono::milliseconds> probe_retry_delays_{
+        std::chrono::seconds(2), std::chrono::seconds(4),
+        std::chrono::seconds(8), std::chrono::seconds(16)};
+    std::chrono::milliseconds probe_retry_timeout_{std::chrono::seconds(1)};
+    std::mutex probe_mu_;
+    std::condition_variable_any probe_cv_;
+    bool probe_stopping_ = false;
+    std::vector<ProbeRetryTask> pending_probes_;
+    std::jthread probe_thread_;
 
     std::unique_ptr<cinatra::coro_http_server> http_server_;
     std::unique_ptr<coro_rpc::coro_rpc_server> rpc_server_;

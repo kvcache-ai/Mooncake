@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "conductor/prefixindex/hybrid_index.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 
 namespace mooncake::conductor::prefixindex {
@@ -64,6 +65,46 @@ class PrefixCacheTableTestPeer {
         auto state = table.LoadContextState(context);
         if (state == nullptr) return {};
         return std::unique_lock<std::shared_mutex>(state->mutex);
+    }
+
+    static bool IsHybrid(const PrefixCacheTable& table,
+                         const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return false;
+        std::shared_lock state_lock(state->mutex);
+        return state->hybrid != nullptr;
+    }
+
+    static uint64_t LayoutVersion(const PrefixCacheTable& table,
+                                  const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return 0;
+        return state->layout_version.load(std::memory_order_acquire);
+    }
+
+    static bool SglangProbePending(const PrefixCacheTable& table,
+                                   const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return false;
+        std::shared_lock state_lock(state->mutex);
+        return state->sglang_probe_pending;
+    }
+
+    static bool ProfileConfirmedByEngine(const PrefixCacheTable& table,
+                                         const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return false;
+        std::shared_lock state_lock(state->mutex);
+        return state->profile_confirmed_by_engine;
+    }
+
+    static std::string UnavailableReason(const PrefixCacheTable& table,
+                                         const ContextKey& context) {
+        auto state = table.LoadContextState(context);
+        if (state == nullptr) return "";
+        std::shared_lock state_lock(state->mutex);
+        if (!state->hybrid) return "";
+        return state->hybrid->Layout().unavailable_reason;
     }
 
     static std::optional<BlockPresenceSnapshot> Presence(
