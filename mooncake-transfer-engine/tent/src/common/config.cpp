@@ -423,6 +423,20 @@ void restoreCallerSettings(Config& config, const Config& caller,
         resolver.select(keys.rpc_server_port, "caller_config");
     }
 
+    // The MNNVL set is a protocol selection, so an MC_TENT_CONF reload must
+    // not silently drop it. Keep raw values intact for parseMnnvlConfig().
+    const auto mnnvl_enable = resolver.raw(caller, keys.transportEnable(MNNVL));
+    if (!mnnvl_enable.is_null()) {
+        config.set(keys.transportEnable(MNNVL).path, mnnvl_enable);
+        resolver.select(keys.transportEnable(MNNVL), "caller_config");
+    }
+    auto restoreRaw = [&](const char* path) {
+        const auto raw = caller.get<json>(path, nullptr);
+        if (!raw.is_null()) config.set(path, raw);
+    };
+    restoreRaw("transports/mnnvl/egm");
+    restoreRaw("transports/nvlink/handle_type");
+
     auto restore = [&](const char* path, bool fallback) {
         if (caller.contains(path)) config.set(path, caller.get(path, fallback));
     };
