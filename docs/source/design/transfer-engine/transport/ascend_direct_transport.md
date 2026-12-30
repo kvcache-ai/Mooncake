@@ -99,7 +99,7 @@ In the table below, variables supported by **both Classic TE and TENT** are list
 
 TENT uses **JSON** configuration (reference template: `mooncake-transfer-engine/tent/config/transfer-engine.json`). In addition to environment variable conversion, you can configure `ascend_direct` natively in TENT via either:
 
-1. **`MC_TENT_CONF` environment variable**: set to a JSON file path or an inline JSON string (loaded by `ConfigHelper::loadFromEnv()`):
+1. **`MC_TENT_CONF` environment variable**: set to a JSON file path or an inline JSON string:
    ```shell
    export MC_TENT_CONF=/path/to/tent_ascend.json
    ```
@@ -134,7 +134,7 @@ Example JSON configuration for Ascend Direct under TENT:
 **Notes:**
 - `global_resource_config` and `local_comm_res` must be JSON-encoded **strings** (for example `"{\"comm_resource_config\":{\"protocol_desc\":\"roce:device\"}}"`), and `rdma_tc` / `rdma_sl` are string values.
 - `transfer_timeout_ms`, `base_port` (range `1024`–`65435`), and `thread_pool_size` (range `1`–`32`) are integers; `enable`, `fabric_mem`, `use_shmem`, `standalone_pairwise`, and `agent_mode` are booleans.
-- If `MC_ASCEND_*` / `ASCEND_*` or `MC_CUSTOM_TOPO_JSON` environment variables are also set at the same time, `ConfigHelper::loadFromEnv()` converts and applies those environment variables on top of `MC_TENT_CONF` (with `MC_ASCEND_ENABLE_USE_FABRIC_MEM` only auto-converting when `store_te_init` is `true`, whereas `"fabric_mem": true` in JSON applies directly to that engine).
+- If `MC_ASCEND_*` / `ASCEND_*` or `MC_CUSTOM_TOPO_JSON` environment variables are also set at the same time, TENT converts and applies those environment variables on top of `MC_TENT_CONF` (with `MC_ASCEND_ENABLE_USE_FABRIC_MEM` only auto-converting when `store_te_init` is `true`, whereas `"fabric_mem": true` in JSON applies directly to that engine).
 
 ### Important Notes
 
