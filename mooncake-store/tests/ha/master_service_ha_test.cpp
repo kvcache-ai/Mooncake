@@ -4937,7 +4937,7 @@ void MasterServiceHATest::CheckDurableWeightUpsertReplay(
                   ? WeightUpsertPhase::RETIRING_BASE
                   : WeightUpsertPhase::COMPLETED,
               committed->latest_claim->phase);
-    service.StopBatchOpLogWriter();
+    service.Stop();
 
     StandbyMetadataStore standby;
     ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
@@ -9440,6 +9440,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
     auto* writer = InstallGatedWriter(service, backend);
     ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     auto acquired =
         service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
             .identity = identity,
@@ -9566,6 +9567,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_EQ(ErrorCode::OK,
               MasterServiceTestPeer(*service).SetBatchOpLogBackendForTesting(
                   backend));
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     const auto acquired =
         service->AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
             .identity = identity,
@@ -9629,7 +9631,7 @@ TEST_F(MasterServiceHATest,
             .identity = identity,
             .expected_metadata_generation = 2,
         });
-    service.StopBatchOpLogWriter();
+    service.Stop();
     ASSERT_TRUE(deleted.has_value());
     EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
     EXPECT_TRUE(ExportWeightMetadata(service).leases.empty());

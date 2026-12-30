@@ -86,7 +86,7 @@ int UrmaContext::construct(GlobalConfig& config) {
     }
 
     num_JFCE_ = num_jfces;
-    jfce_ = new urma_jfce_t*[num_JFCE_];
+    jfce_ = new urma_jfce_t*[num_JFCE_]();
     for (size_t i = 0; i < num_jfces; ++i) {
         jfce_[i] = urma_create_jfce(urma_context_);
         if (!jfce_[i]) {
@@ -99,7 +99,6 @@ int UrmaContext::construct(GlobalConfig& config) {
     LOG(INFO) << "create jfce done";
     if (joinNonblockingPollList(event_fd_, urma_context_->async_fd)) {
         LOG(ERROR) << "Failed to register context async fd to epoll";
-        close(event_fd_);
         return ERR_CONTEXT;
     }
 
@@ -113,7 +112,6 @@ int UrmaContext::construct(GlobalConfig& config) {
         auto jfc = urma_create_jfc(urma_context_, &jfc_s_cfg[i]);
         if (!jfc) {
             PLOG(ERROR) << "Failed to create jetty for completion queue(jfs)";
-            close(event_fd_);
             return ERR_CONTEXT;
         }
         jfc_list_[i].native = jfc;
@@ -128,7 +126,6 @@ int UrmaContext::construct(GlobalConfig& config) {
         auto jfc = urma_create_jfc(urma_context_, &jfc_r_cfg);
         if (!jfc) {
             PLOG(ERROR) << "Failed to create jetty for completion queue(jfr)";
-            close(event_fd_);
             return ERR_CONTEXT;
         }
         jfc_r_list_[i] = jfc;
@@ -154,7 +151,6 @@ int UrmaContext::construct(GlobalConfig& config) {
         auto jfr = urma_create_jfr(urma_context_, &jfr_cfg[i]);
         if (!jfr) {
             PLOG(ERROR) << "Failed to create jetty for receive queue";
-            close(event_fd_);
             return ERR_CONTEXT;
         }
         jfr_list_[i].native = jfr;
@@ -238,6 +234,7 @@ int UrmaContext::deconstruct() {
                         << "Failed to destroy jetty for completion event queue";
         delete[] jfce_;
         jfce_ = nullptr;
+        num_JFCE_ = 0;
     }
 
     if (urma_context_) {

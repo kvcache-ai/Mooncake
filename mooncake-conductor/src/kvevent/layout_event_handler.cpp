@@ -1,5 +1,7 @@
 #include "conductor/kvevent/event_manager.h"
 
+#include <glog/logging.h>
+
 #include <string_view>
 
 #include "ascii_string.h"
@@ -132,6 +134,14 @@ std::string KVEventHandler::HandleGroupedVllmStored(
             event, service_, *layout_.layout, group, *tier);
         !error.empty())
         return error;
+    // Grouped queries cannot recompute these hashes, so they would never match.
+    if (event.hash_lookahead_tokens > 0) {
+        LOG_EVERY_N(WARNING, 1000)
+            << "Ignoring vLLM lookahead block hashes, which are not supported "
+               "with a cache layout. model="
+            << service_.model_name << " instance=" << service_.instance_id;
+        return "";
+    }
     GroupMutation mutation{.context = Context(service_),
                            .group = slot,
                            .tier = *tier,
