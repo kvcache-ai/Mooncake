@@ -854,6 +854,12 @@ to restrict **new memory allocations** for a put to these logical segment names.
 Use the mounted names, not transfer endpoints or host IDs. `None` (the default)
 keeps existing best-effort placement.
 
+The allocator tries eligible segments in list order. With `replica_num = 1`,
+each put tries `home-a` first and uses `home-b` only if `home-a` cannot
+serve that allocation. The fabric domain still filters eligible segments.
+Neither `requester_placement` nor `requester_self_id` reorders the list
+to favor segments on the same GPU or in the same rack as the requester.
+
 `PutStart` returns `INVALID_PARAMS` for an empty list, an empty name, or a
 list where no name resolves to a mounted segment of the requested memory
 kind. Check the names and mounts before retrying. If at least one name
