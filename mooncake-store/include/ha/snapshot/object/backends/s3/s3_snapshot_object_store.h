@@ -15,7 +15,7 @@ namespace mooncake {
 /**
  * @brief S3-backed snapshot object store
  *
- * Wraps S3Helper to provide snapshot object storage in S3.
+ * Provides snapshot object storage in S3 via AWS SDK or the REST S3 adapter.
  */
 class S3SnapshotObjectStore final : public SnapshotObjectStore {
    public:
@@ -25,19 +25,11 @@ class S3SnapshotObjectStore final : public SnapshotObjectStore {
     tl::expected<void, std::string> UploadBytes(const std::string& key,
                                                 std::string_view data) override;
 
-    tl::expected<void, std::string> DownloadString(const std::string& key,
-                                                   std::string& data) override;
-
-#ifdef HAVE_AWS_SDK
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string& key, const std::vector<uint8_t>& buffer) override;
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& data) override;
 
     tl::expected<void, std::string> DownloadBuffer(
         const std::string& key, std::vector<uint8_t>& buffer) override;
-
-    tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) override;
-#endif
 
     tl::expected<void, std::string> DeleteObject(
         const std::string& key) override;

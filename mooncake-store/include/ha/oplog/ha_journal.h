@@ -29,6 +29,8 @@ namespace test {
 class MasterServiceTestPeer;
 }
 
+inline constexpr uint32_t kMaxOpLogInflightUploads = 64;
+
 struct HaJournalConfig {
     bool enabled{false};
     bool multi_tenant{false};
@@ -59,7 +61,7 @@ class HaJournal : private NonMovable {
     using DurableCallback = OrderedOpLogWriter::DurableCallback;
     using TerminalCallback = OrderedOpLogWriter::TerminalCallback;
     using WriterFactory = std::function<std::unique_ptr<OrderedOpLogWriter>(
-        OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
+        OrderedOpLogWriterConfig, std::unique_ptr<OpLogBatchCommitter>)>;
 
     // Lightweight RAII reservation bound to the owning HaJournal instance.
     class Reservation : private NonCopyable {
@@ -97,21 +99,20 @@ class HaJournal : private NonMovable {
 
     // Prepare fences the producer and installs the writer without starting
     // threads. Call before publishing the journal to concurrent users.
-    // - When `backend == nullptr`: builds from config_ (no-op returning OK when
-    //   disabled or when cluster_id / ha_backend_connstring is empty).
-    // - When `backend != nullptr`: uses the injected backend; requires
+    // - Prepare(): builds the backend (and external body store if configured)
+    //   from config_; no-op returning OK when disabled or when cluster_id /
+    //   ha_backend_connstring is empty.
+    // - Prepare(backend): uses the injected non-null backend; requires
     //   config_.enabled == true and single-init (returns
     //   UNAVAILABLE_IN_CURRENT_STATUS if already initialized).
     // Producer-view fencing is enabled whenever config_.view_version > 0.
-    ErrorCode Prepare(
-        std::shared_ptr<HaKvBackend> backend = nullptr,
-        std::shared_ptr<SnapshotObjectStore> external_body_store = nullptr);
+    ErrorCode Prepare();
+    ErrorCode Prepare(std::shared_ptr<HaKvBackend> backend);
     // Idempotent across durable restore repair and normal startup.
     ErrorCode Start();
     // Existing direct journal users prepare and start in one call.
-    ErrorCode Initialize(
-        std::shared_ptr<HaKvBackend> backend = nullptr,
-        std::shared_ptr<SnapshotObjectStore> external_body_store = nullptr);
+    ErrorCode Initialize();
+    ErrorCode Initialize(std::shared_ptr<HaKvBackend> backend);
 
     // Late binding for MasterServiceSupervisor. Caches the callback if called
     // before Prepare() and applies it once the writer is created.
@@ -156,6 +157,8 @@ class HaJournal : private NonMovable {
     const OrderedOpLogWriter* writer() const noexcept {
         return ordered_oplog_writer_.get();
     }
+
+    ErrorCode PrepareImpl(std::shared_ptr<HaKvBackend> backend);
 
     tl::expected<std::string, ErrorCode> ResolveTenant(
         const std::string& tenant_id) const;

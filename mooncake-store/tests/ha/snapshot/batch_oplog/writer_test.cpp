@@ -137,6 +137,16 @@ class PutEndAppendGate final : public OrderedOpLogWriter {
     using OrderedOpLogWriter::OrderedOpLogWriter;
     ~PutEndAppendGate() override { Stop(); }
 
+    tl::expected<PendingHandle, ErrorCode> Append(
+        OpLogEntry entry, DurableCallback callback) override {
+        auto reservation = Reserve();
+        if (!reservation) {
+            return tl::make_unexpected(reservation.error());
+        }
+        return Commit(std::move(*reservation), std::move(entry),
+                      std::move(callback));
+    }
+
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
@@ -181,11 +191,9 @@ class FakeObjectStore final : public SnapshotObjectStore {
 
     tl::expected<void, std::string> UploadBytes(
         const std::string& key, std::string_view data) override {
-        return UploadBuffer(key, {data.begin(), data.end()});
-    }
-
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string& key, const std::vector<uint8_t>& buffer) override {
+        if (key.ends_with(".json")) {
+            ++string_upload_attempts;
+        }
         if (on_upload) {
             on_upload(key);
         }
@@ -193,12 +201,13 @@ class FakeObjectStore final : public SnapshotObjectStore {
         if (fail_upload_at && upload_attempts == *fail_upload_at) {
             return tl::make_unexpected("injected upload failure");
         }
-        objects_[key] = buffer;
+        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+        objects_[key].assign(begin, begin + data.size());
         return {};
     }
 
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& buffer) override {
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& data) override {
         ++download_attempts;
         if (fail_download) {
             return tl::make_unexpected("injected download failure");
@@ -207,24 +216,7 @@ class FakeObjectStore final : public SnapshotObjectStore {
         if (it == objects_.end()) {
             return tl::make_unexpected("not found");
         }
-        buffer = it->second;
-        return {};
-    }
-
-    tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) override {
-        ++string_upload_attempts;
-        return UploadBuffer(key, {data.begin(), data.end()});
-    }
-
-    tl::expected<void, std::string> DownloadString(const std::string& key,
-                                                   std::string& data) override {
-        std::vector<uint8_t> buffer;
-        auto result = DownloadBuffer(key, buffer);
-        if (!result) {
-            return result;
-        }
-        data.assign(buffer.begin(), buffer.end());
+        data.assign(it->second.begin(), it->second.end());
         return {};
     }
 
@@ -1096,9 +1088,9 @@ TEST_F(BatchOpLogSnapshotWriterTest,
             .build());
     MasterServiceTestPeer(primary).SetBatchOpLogWriterFactoryForTesting(
         [](OrderedOpLogWriterConfig config,
-           OrderedOpLogWriter::WriteBatchFn write_batch) {
+           std::unique_ptr<OpLogBatchCommitter> committer) {
             return std::make_unique<PutEndAppendGate>(std::move(config),
-                                                      std::move(write_batch));
+                                                      std::move(committer));
         });
     ASSERT_EQ(
         ErrorCode::OK,

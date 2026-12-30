@@ -54,8 +54,8 @@ class RecordingObjectStore final : public SnapshotObjectStore {
         return {};
     }
 
-    tl::expected<void, std::string> DownloadString(
-        const std::string& key, std::string& value) override {
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& value) override {
         auto it = objects.find(key);
         if (it == objects.end()) return tl::make_unexpected("missing");
         value.assign(it->second.begin(), it->second.end());

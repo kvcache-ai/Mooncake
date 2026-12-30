@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,21 +41,17 @@ class OpLogApplier : private NonMovable {
     bool ApplyOpLogEntry(const OpLogEntry& entry);
 
     /**
-     * @brief Apply multiple OpLog entries
-     * @param entries OpLog entries to apply
-     * @return Number of successfully applied entries
-     */
-    size_t ApplyOpLogEntries(const std::vector<OpLogEntry>& entries);
-
-    /**
-     * @brief Apply a validated batch of entries up to `max_seq` (inclusive).
+     * @brief Apply OpLog entries in sequence order up to `max_seq` (inclusive),
+     * stopping on the first ordering or validation failure.
      * Uses shard-partitioned parallel validation, deserialization, and apply
      * for contiguous key-scoped runs when `metadata_store_` supports
      * concurrent shard apply, while preserving exact serial prefix semantics
      * on barriers and validation/checksum failures.
      */
-    bool ApplyOpLogEntries(const std::vector<OpLogEntry>& entries,
-                           uint64_t max_seq, size_t& applied_entries);
+    bool ApplyOpLogEntries(
+        const std::vector<OpLogEntry>& entries,
+        uint64_t max_seq = std::numeric_limits<uint64_t>::max(),
+        size_t* applied_entries = nullptr);
 
     /**
      * @brief Get the expected global sequence ID
@@ -81,6 +78,11 @@ class OpLogApplier : private NonMovable {
 
    private:
     ThreadPool& EnsureWorkerPool();
+    void AdvanceAppliedSequence(uint64_t last_seq, size_t count);
+    bool ApplySerialRange(const std::vector<OpLogEntry>& entries, size_t begin,
+                          size_t end, size_t& applied_entries);
+    bool ApplyKeyScopedRun(const std::vector<OpLogEntry>& entries, size_t begin,
+                           size_t end, size_t& applied_entries);
 
     /**
      * @brief Apply PUT_END operation

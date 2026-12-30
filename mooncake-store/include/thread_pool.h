@@ -23,52 +23,10 @@ namespace mooncake {
  * @brief A thread pool implementation for concurrent task execution.
  *
  * Manages a fixed number of worker threads that process tasks from a queue.
- * Supports asynchronous enqueueing, synchronous fork-join parallelFor, and
- * RAII-scoped background launches.
+ * Supports asynchronous enqueueing and synchronous fork-join parallelFor.
  */
 class ThreadPool : private NonMovable {
    public:
-    class JobGuard : private NonCopyable {
-       public:
-        JobGuard() = default;
-        ~JobGuard() { wait(); }
-        JobGuard(JobGuard&&) noexcept = default;
-        JobGuard& operator=(JobGuard&& other) noexcept {
-            if (this != &other) {
-                wait();
-                state_ = std::move(other.state_);
-            }
-            return *this;
-        }
-
-        void wait() {
-            if (!state_) {
-                return;
-            }
-            {
-                std::unique_lock<std::mutex> lock(state_->done_mutex);
-                state_->done_cv.wait(lock,
-                                     [&] { return state_->remaining == 0; });
-            }
-            state_.reset();
-        }
-
-        bool active() const noexcept { return state_ != nullptr; }
-
-       private:
-        friend class ThreadPool;
-        struct State {
-            std::mutex done_mutex;
-            std::condition_variable done_cv;
-            size_t remaining{0};
-            std::function<void(size_t)> task;
-        };
-        explicit JobGuard(std::unique_ptr<State> state) noexcept
-            : state_(std::move(state)) {}
-
-        std::unique_ptr<State> state_;
-    };
-
     /// Constructs a thread pool with specified number of worker threads
     explicit ThreadPool(size_t num_threads);
 
@@ -96,14 +54,6 @@ class ThreadPool : private NonMovable {
      */
     template <class Fn>
     void parallelFor(size_t count, Fn&& fn);
-
-    /**
-     * @brief Launches worker_count background invocations of fn(worker_idx)
-     *        and returns an RAII guard that joins them on destruction or
-     *        wait().
-     */
-    template <class Fn>
-    JobGuard launch(size_t worker_count, Fn&& fn);
 
     /// Stops the thread pool (waits for current tasks to complete)
     void stop();
@@ -191,10 +141,16 @@ void ThreadPool::parallelFor(size_t count, Fn&& fn) {
 
     struct JoinGuard {
         ParallelState& state;
-        ~JoinGuard() {
+        bool joined{false};
+        void wait() {
+            if (joined) {
+                return;
+            }
             std::unique_lock<std::mutex> lock(state.done_mutex);
             state.done_cv.wait(lock, [&] { return state.remaining == 0; });
+            joined = true;
         }
+        ~JoinGuard() { wait(); }
     } join_guard{state};
 
     try {
@@ -220,51 +176,10 @@ void ThreadPool::parallelFor(size_t count, Fn&& fn) {
     condition.notify_all();
 
     state.RunLane(0);
-    {
-        std::unique_lock<std::mutex> lock(state.done_mutex);
-        state.done_cv.wait(lock, [&] { return state.remaining == 0; });
-    }
+    join_guard.wait();
     if (state.first_exception) {
         std::rethrow_exception(state.first_exception);
     }
-}
-
-template <class Fn>
-ThreadPool::JobGuard ThreadPool::launch(size_t worker_count, Fn&& fn) {
-    const size_t n = std::min(worker_count, workers.size());
-    if (n == 0) {
-        return {};
-    }
-    auto state = std::make_unique<JobGuard::State>();
-    state->task = std::forward<Fn>(fn);
-    JobGuard::State* raw = state.get();
-    JobGuard guard(std::move(state));
-    try {
-        std::unique_lock<std::mutex> lock(queue_mutex);
-        if (stop_flag) {
-            throw std::runtime_error("launch on stopped ThreadPool");
-        }
-        for (size_t w = 0; w < n; ++w) {
-            tasks.emplace([raw, w] {
-                try {
-                    raw->task(w);
-                } catch (...) {
-                    // Background launch tasks own their own error reporting;
-                    // always decrement remaining so JobGuard never deadlocks.
-                }
-                std::lock_guard<std::mutex> done_lock(raw->done_mutex);
-                if (--raw->remaining == 0) {
-                    raw->done_cv.notify_one();
-                }
-            });
-            ++raw->remaining;
-        }
-    } catch (...) {
-        condition.notify_all();
-        throw;
-    }
-    condition.notify_all();
-    return guard;
 }
 
 }  // namespace mooncake

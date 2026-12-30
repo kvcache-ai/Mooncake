@@ -122,8 +122,9 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
         backend_ = std::move(backend.value());
         metadata_ = std::make_unique<MockMetadataStore>();
         applier_ = std::make_unique<OpLogApplier>(metadata_.get(), cluster_id_);
-        reader_ = std::make_unique<OpLogBatchStandbyReader>(
-            cluster_id_, *backend_, *applier_);
+        storage_ = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend_);
+        reader_ =
+            std::make_unique<OpLogBatchStandbyReader>(*storage_, *applier_);
     }
 
     void TearDown() override {
@@ -153,6 +154,7 @@ class RedisOpLogRecoveryTest : public ::testing::Test {
     std::shared_ptr<HaKvBackend> backend_;
     std::unique_ptr<MockMetadataStore> metadata_;
     std::unique_ptr<OpLogApplier> applier_;
+    std::unique_ptr<OpLogBatchStorage> storage_;
     std::unique_ptr<OpLogBatchStandbyReader> reader_;
 };
 

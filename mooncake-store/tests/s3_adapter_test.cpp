@@ -7,13 +7,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -61,15 +65,34 @@ class ScopedEnvironment {
 // Clears every variable the S3 config reads so ambient AWS_* settings on a
 // developer machine cannot leak into a test.
 void ClearS3Environment(ScopedEnvironment& env) {
-    for (const char* name :
-         {"MOONCAKE_S3_ENDPOINT", "AWS_ENDPOINT_URL", "MOONCAKE_S3_BUCKET",
-          "MOONCAKE_S3_REGION", "AWS_REGION", "MOONCAKE_S3_ACCESS_KEY_ID",
-          "AWS_ACCESS_KEY_ID", "MOONCAKE_S3_SECRET_ACCESS_KEY",
-          "AWS_SECRET_ACCESS_KEY", "MOONCAKE_S3_SESSION_TOKEN",
-          "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION", "MOONCAKE_S3_PATH_STYLE",
-          "MOONCAKE_S3_ANONYMOUS", "MOONCAKE_S3_MAX_CONNECTIONS"}) {
+    for (const char* name : {"MOONCAKE_S3_ENDPOINT",
+                             "AWS_ENDPOINT_URL",
+                             "MOONCAKE_S3_BUCKET",
+                             "MOONCAKE_S3_REGION",
+                             "AWS_REGION",
+                             "MOONCAKE_S3_ACCESS_KEY_ID",
+                             "AWS_ACCESS_KEY_ID",
+                             "MOONCAKE_S3_SECRET_ACCESS_KEY",
+                             "AWS_SECRET_ACCESS_KEY",
+                             "MOONCAKE_S3_SESSION_TOKEN",
+                             "AWS_SESSION_TOKEN",
+                             "AWS_DEFAULT_REGION",
+                             "MOONCAKE_S3_PATH_STYLE",
+                             "MOONCAKE_S3_ANONYMOUS",
+                             "MOONCAKE_S3_MAX_CONNECTIONS",
+                             "MOONCAKE_S3_RECEIVE_BUFFER_SIZE",
+                             "MOONCAKE_S3_UPLOAD_BUFFER_SIZE",
+                             "MOONCAKE_AWS_S3_ENDPOINT",
+                             "MOONCAKE_AWS_BUCKET_NAME",
+                             "MOONCAKE_AWS_REGION",
+                             "MOONCAKE_AWS_ACCESS_KEY_ID",
+                             "MOONCAKE_AWS_SECRET_ACCESS_KEY",
+                             "MOONCAKE_AWS_USE_HTTPS",
+                             "MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING"}) {
         env.Unset(name);
     }
+    env.Set("NO_PROXY", "127.0.0.1");
+    env.Set("no_proxy", "127.0.0.1");
 }
 
 class TestableS3Adapter : public S3ObjectStorageAdapter {
@@ -650,6 +673,202 @@ TEST(S3ObjectStorageAdapterTest, AcceptsEmptyCompleteListResponse) {
     auto keys = adapter.ListKeys();
     ASSERT_TRUE(keys.has_value());
     EXPECT_TRUE(keys->empty());
+}
+
+// A pooled keep-alive connection from a previous request must not cause
+// PutOnce/PutVOnce to resend when the server drops the connection without a
+// response (libcurl retries dropped reused connections automatically).
+TEST(S3ObjectStorageAdapterTest,
+     PutOnceAfterPooledKeepAliveDropsWithoutResending) {
+    class KeepAliveDropServer {
+       public:
+        KeepAliveDropServer() {
+            listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+            if (listen_fd_ < 0) throw std::runtime_error("socket failed");
+            int reuse = 1;
+            setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t size = sizeof(address);
+            if (bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), size) !=
+                    0 ||
+                listen(listen_fd_, 8) != 0 ||
+                getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&address),
+                            &size) != 0) {
+                close(listen_fd_);
+                throw std::runtime_error("listen failed");
+            }
+            port_ = ntohs(address.sin_port);
+            thread_ = std::thread([this] { Serve(); });
+        }
+
+        ~KeepAliveDropServer() { Stop(); }
+
+        void Stop() {
+            stop_.store(true);
+            if (thread_.joinable()) thread_.join();
+            if (listen_fd_ >= 0) {
+                close(listen_fd_);
+                listen_fd_ = -1;
+            }
+        }
+
+        uint16_t port() const { return port_; }
+        std::vector<std::string> requests() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return requests_;
+        }
+
+       private:
+        static std::string ReadRequest(int fd) {
+            std::string request;
+            std::array<char, 4096> buffer{};
+            std::optional<size_t> expected_total;
+            while (!expected_total || request.size() < *expected_total) {
+                pollfd in{fd, POLLIN, 0};
+                if (poll(&in, 1, 2000) <= 0) break;
+                const ssize_t n = recv(fd, buffer.data(), buffer.size(), 0);
+                if (n <= 0) break;
+                request.append(buffer.data(), static_cast<size_t>(n));
+                const size_t header_end = request.find("\r\n\r\n");
+                if (!expected_total && header_end != std::string::npos) {
+                    std::string headers = request.substr(0, header_end);
+                    std::transform(
+                        headers.begin(), headers.end(), headers.begin(),
+                        [](unsigned char c) { return std::tolower(c); });
+                    constexpr std::string_view kContentLength =
+                        "\r\ncontent-length:";
+                    const size_t pos = headers.find(kContentLength);
+                    const size_t body_size =
+                        pos == std::string::npos
+                            ? 0
+                            : std::stoull(
+                                  headers.substr(pos + kContentLength.size()));
+                    expected_total = header_end + 4 + body_size;
+                }
+            }
+            return request;
+        }
+
+        void Serve() {
+            int keep_alive_fd = -1;
+            while (!stop_.load()) {
+                std::vector<pollfd> fds;
+                fds.push_back({listen_fd_, POLLIN, 0});
+                if (keep_alive_fd >= 0) {
+                    fds.push_back({keep_alive_fd, POLLIN, 0});
+                }
+                if (poll(fds.data(), fds.size(), 25) <= 0) continue;
+
+                int client = -1;
+                bool reused = false;
+                if (keep_alive_fd >= 0 &&
+                    (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    client = keep_alive_fd;
+                    reused = true;
+                } else if (fds[0].revents & POLLIN) {
+                    client = accept(listen_fd_, nullptr, nullptr);
+                }
+                if (client < 0) continue;
+
+                std::string request = ReadRequest(client);
+                if (request.empty()) {
+                    close(client);
+                    if (reused) keep_alive_fd = -1;
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    requests_.push_back(request);
+                }
+                if (request.find("/warmup HTTP/") != std::string::npos) {
+                    static constexpr std::string_view kKeepAliveOk =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                        "Connection: keep-alive\r\n\r\n";
+                    send(client, kKeepAliveOk.data(), kKeepAliveOk.size(),
+                         MSG_NOSIGNAL);
+                    if (keep_alive_fd >= 0 && keep_alive_fd != client) {
+                        close(keep_alive_fd);
+                    }
+                    keep_alive_fd = client;
+                } else {
+                    // Drop without a response after reading the upload body.
+                    close(client);
+                    if (reused) keep_alive_fd = -1;
+                }
+            }
+            if (keep_alive_fd >= 0) close(keep_alive_fd);
+        }
+
+        int listen_fd_ = -1;
+        uint16_t port_ = 0;
+        std::atomic<bool> stop_{false};
+        std::thread thread_;
+        mutable std::mutex mutex_;
+        std::vector<std::string> requests_;
+    };
+
+    KeepAliveDropServer server;
+    ScopedEnvironment env;
+    ConfigureLocalEndpoint(env, server.port());
+    S3ObjectStorageAdapter adapter("p");
+    ASSERT_TRUE(adapter.Init());
+
+    const std::string warmup = "w";
+    ASSERT_TRUE(adapter.Put("warmup", warmup));
+
+    const std::string payload = "payload";
+    auto once = adapter.PutOnce("once", payload);
+    ASSERT_FALSE(once);
+    EXPECT_EQ(once.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+    // Re-warm the pool and verify PutVOnce also sends strictly one attempt.
+    ASSERT_TRUE(adapter.Put("warmup", warmup));
+    iovec iov{const_cast<char*>(payload.data()), payload.size()};
+    auto once_v = adapter.PutVOnce("once-v", &iov, 1);
+    ASSERT_FALSE(once_v);
+    EXPECT_EQ(once_v.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+    server.Stop();
+    const auto requests = server.requests();
+    size_t once_count = 0;
+    size_t once_v_count = 0;
+    for (const auto& req : requests) {
+        if (req.find("/once HTTP/") != std::string::npos) ++once_count;
+        if (req.find("/once-v HTTP/") != std::string::npos) ++once_v_count;
+    }
+    EXPECT_EQ(once_count, 1U);
+    EXPECT_EQ(once_v_count, 1U);
+}
+
+TEST(S3ObjectStorageAdapterTest, DeleteObjectRawRejectsNoSuchBucket) {
+    OneShotHttpServer server(
+        {RawResponse("404 Not Found", "Content-Type: application/xml\r\n",
+                     "<Error><Code>NoSuchBucket</Code>"
+                     "<Message>The specified bucket does not exist</Message>"
+                     "</Error>"),
+         RawResponse("404 Not Found", "Content-Type: application/xml\r\n",
+                     "<Error><Code>NoSuchKey</Code>"
+                     "<Message>missing</Message></Error>"),
+         RawResponse("204 No Content", "", "")});
+    ScopedEnvironment env;
+    ConfigureLocalEndpoint(env, server.port());
+    S3ObjectStorageAdapter adapter("");
+    ASSERT_TRUE(adapter.Init());
+
+    auto missing_bucket = adapter.DeleteObjectRaw("cluster/oplog/batch-1");
+    ASSERT_FALSE(missing_bucket);
+    EXPECT_EQ(missing_bucket.error(), ErrorCode::FILE_WRITE_FAIL);
+
+    EXPECT_TRUE(adapter.DeleteObjectRaw("cluster/oplog/batch-1"));
+    EXPECT_TRUE(adapter.DeleteObjectRaw("cluster/oplog/batch-1"));
+
+    ASSERT_EQ(server.requests().size(), 3U);
+    EXPECT_EQ(server.requests()[0].rfind(
+                  "DELETE /kv-bucket/cluster/oplog/batch-1 HTTP/1.1\r\n", 0),
+              0U);
 }
 
 }  // namespace

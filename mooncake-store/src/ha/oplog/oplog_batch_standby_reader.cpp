@@ -30,14 +30,6 @@ OpLogBatchStandbyReader::OpLogBatchStandbyReader(OpLogBatchStorage& storage,
                                                  OpLogApplier& applier)
     : storage_(storage), applier_(applier) {}
 
-OpLogBatchStandbyReader::OpLogBatchStandbyReader(std::string cluster_id,
-                                                 HaKvBackend& backend,
-                                                 OpLogApplier& applier)
-    : owned_storage_(
-          std::make_unique<OpLogBatchStorage>(std::move(cluster_id), backend)),
-      storage_(*owned_storage_),
-      applier_(applier) {}
-
 ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
     const DurablePrefix& cursor) {
     if ((cursor.batch_id == 0) != (cursor.last_seq == 0)) {
@@ -223,7 +215,7 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
         }
         size_t applied_in_batch = 0;
         const bool ok = applier_.ApplyOpLogEntries(
-            batch->entries, prefix.last_seq, applied_in_batch);
+            batch->entries, prefix.last_seq, &applied_in_batch);
         result.applied_entries += applied_in_batch;
         if (!ok) {
             SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);

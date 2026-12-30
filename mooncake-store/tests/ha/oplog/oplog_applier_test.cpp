@@ -1351,7 +1351,9 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntries_Batch) {
     entries.push_back(MakeEntry(2, OpType::PUT_END, "key2", payload));
     entries.push_back(MakeEntry(3, OpType::PUT_END, "key3", payload));
 
-    size_t applied = applier_->ApplyOpLogEntries(entries);
+    size_t applied = 0;
+    EXPECT_TRUE(applier_->ApplyOpLogEntries(
+        entries, std::numeric_limits<uint64_t>::max(), &applied));
     EXPECT_EQ(3u, applied);
     EXPECT_EQ(4u, applier_->GetExpectedSequenceId());
     EXPECT_EQ(3u, mock_metadata_store_->GetKeyCount());
@@ -1365,11 +1367,13 @@ TEST_F(OpLogApplierTest, TestApplyOpLogEntries_WithGaps) {
         MakeEntry(3, OpType::PUT_END, "key3", payload));  // Gap at seq=2
     entries.push_back(MakeEntry(2, OpType::PUT_END, "key2", payload));
 
-    size_t applied = applier_->ApplyOpLogEntries(entries);
-    EXPECT_EQ(2u, applied);
-    EXPECT_EQ(3u, applier_->GetExpectedSequenceId());
+    size_t applied = 0;
+    EXPECT_FALSE(applier_->ApplyOpLogEntries(
+        entries, std::numeric_limits<uint64_t>::max(), &applied));
+    EXPECT_EQ(1u, applied);
+    EXPECT_EQ(2u, applier_->GetExpectedSequenceId());
     EXPECT_TRUE(mock_metadata_store_->Exists("key1"));
-    EXPECT_TRUE(mock_metadata_store_->Exists("key2"));
+    EXPECT_FALSE(mock_metadata_store_->Exists("key2"));
     EXPECT_FALSE(mock_metadata_store_->Exists("key3"));
 }
 

@@ -25,9 +25,9 @@ class MockMetadataStore : public MetadataStore {
 
     // Tenant-aware methods (primary API)
     bool PutMetadata(const std::string& tenant_id, const std::string& key,
-                     const StandbyObjectMetadata& metadata) override {
+                     StandbyObjectMetadata metadata) override {
         const auto normalized = NormalizeTenantId(tenant_id);
-        metadata_map_[normalized][key] = metadata;
+        metadata_map_[normalized][key] = std::move(metadata);
         return true;
     }
 

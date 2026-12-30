@@ -130,6 +130,14 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             standby_service_->SetBatchKvBackend(batch_backend_);
         }
 
+        auto ensure_object_store = [this]() {
+            if (!snapshot_object_store_) {
+                auto type = ParseSnapshotObjectStoreType(
+                    config_.snapshot_object_store_type);
+                snapshot_object_store_ = SnapshotObjectStore::Create(type);
+            }
+        };
+
         if (config_.enable_oplog_snapshot) {
             try {
                 if (spec_.type != HABackendType::ETCD ||
@@ -139,11 +147,7 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                         "batch snapshot requires etcd OpLog and positive chunk "
                         "count");
                 }
-                if (!snapshot_object_store_) {
-                    auto type = ParseSnapshotObjectStoreType(
-                        config_.snapshot_object_store_type);
-                    snapshot_object_store_ = SnapshotObjectStore::Create(type);
-                }
+                ensure_object_store();
                 snapshot_root_ =
                     BuildBatchOpLogSnapshotRoot(config_.cluster_id);
                 if (snapshot_root_.empty()) {
@@ -160,23 +164,14 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             }
         } else if (config_.enable_oplog_external_body) {
             try {
-                if (!capabilities_.has_oplog_following) {
-                    throw std::invalid_argument(
-                        "enable_oplog_external_body requires OpLog following");
-                }
-                if (!snapshot_object_store_) {
-                    auto type = ParseSnapshotObjectStoreType(
-                        config_.snapshot_object_store_type);
-                    snapshot_object_store_ = SnapshotObjectStore::Create(type);
-                }
+                ensure_object_store();
             } catch (const std::exception& e) {
                 throw std::runtime_error(
                     std::string("Failed to initialize OpLog external body "
                                 "store: ") +
                     e.what());
             }
-        } else if (capabilities_.has_oplog_following &&
-                   !snapshot_object_store_ &&
+        } else if (!snapshot_object_store_ &&
                    !config_.snapshot_object_store_type.empty()) {
             // Keep read-side external body access wired during rollback when
             // both snapshot and external-body writes are disabled, so standbys
@@ -184,9 +179,7 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             // unconfigured store types when neither feature is enabled so
             // unused settings do not break pure-OpLog startup.
             try {
-                auto type = ParseSnapshotObjectStoreType(
-                    config_.snapshot_object_store_type);
-                snapshot_object_store_ = SnapshotObjectStore::Create(type);
+                ensure_object_store();
             } catch (const std::exception& e) {
                 LOG(WARNING)
                     << "Ignoring unavailable snapshot_object_store_type='"

@@ -9,59 +9,69 @@
 
 namespace mooncake {
 
-// Wire format specification for OpLogBatchRecord binary v2 ("MCOB") and
-// external batch pointer ("MCOP"):
+// Wire format specification for OpLog batch records and durable prefix:
 //
-// All multi-byte integers are unsigned little-endian.
+// 1) DurablePrefix (JSON object):
+//    {"schema_version": 1, "batch_id": <u64>, "last_seq": <u64>}
 //
-// Outer Frame (10-byte header + body + 4-byte trailer):
-//   [0..3]   magic[4]       = "MCOB" (inline batch v2) or "MCOP" (external
-//                             batch pointer v1); legacy v1 JSON always starts
-//                             with '[' (0x5B), so readers dispatch
-//                             unambiguously.
-//   [4]      format_version = 2 for "MCOB", 1 for "MCOP" (unknown versions
-//                             fail closed).
-//   [5]      flags          = 0 (reserved for future feature bits such as
-//                             compression; unknown non-zero bits fail closed).
-//   [6..9]   body_len       = u32 byte length of body (14 + body_len == size).
-//   [10..]   body           = BatchBody ("MCOB") or PointerBody ("MCOP").
-//   [end-4..] checksum      = u32 XXH32 over frame[0 .. end-4) with seed 0.
+// 2) OpLogBatchRecord legacy json_v1 (compact JSON 6-element array):
+//    [schema_version(1), batch_id, first_seq, last_seq,
+//     [[op_type, tenant_id, object_key, base64(payload)], ...],
+//     xxh32_of_first_5_elements_compact_json]
+//    Starts with '[' (0x5B), so decoders distinguish it unambiguously from
+//    binary frames ("MCOB" / "MCOP").
 //
-// BatchBody ("MCOB"):
-//   header_len   : u16  (>= 30; bytes [30..header_len) are header TLV stream)
-//   batch_id     : u64
-//   first_seq    : u64
-//   last_seq     : u64
-//   entry_count  : u32
-//   [optional header TLV extensions: (header_len - 30) bytes]
-//   Repeated entry_count times:
-//     entry_len   : u32  (byte length following this u32; >= 12)
-//     op_type     : u8
-//     entry_flags : u8   (bit 0: has_tlv_ext; bits 1..7 reserved, must be 0)
-//     tenant_len  : u16
-//     key_len     : u32
-//     payload_len : u32
-//     tenant_id   : [tenant_len bytes]
-//     object_key  : [key_len bytes]
-//     payload     : [payload_len bytes] (raw bytes, no Base64)
-//     [if entry_flags & 0x01: trailing TLV extension stream]
+// 3) OpLogBatchRecord binary_v2 ("MCOB") & external batch pointer ("MCOP"):
+//    All multi-byte integers are unsigned little-endian.
 //
-// PointerBody ("MCOP", ~104 bytes total in etcd):
-//   fixed_len     : u16  (= 36; >= 36; bytes [36..fixed_len) are header TLV)
-//   batch_id      : u64
-//   first_seq     : u64
-//   last_seq      : u64
-//   body_size     : u32  (exact byte size of external "MCOB" object)
-//   body_checksum : u32  (XXH32 of the full external object bytes, seed 0)
-//   body_key_len  : u16
-//   [optional header TLV extensions: (fixed_len - 36) bytes]
-//   body_key      : [body_key_len bytes] (immutable object key in object store)
-//   [optional trailing TLV extensions up to body_len]
+//    Outer Frame (10-byte header + body + 4-byte trailer):
+//      [0..3]    magic[4]       = "MCOB" (inline batch v2) or "MCOP" (external
+//                                 batch pointer v1)
+//      [4]       format_version = 2 for "MCOB", 1 for "MCOP" (unknown versions
+//                                 fail closed)
+//      [5]       flags          = 0 (reserved for future feature bits such as
+//                                 compression; unknown non-zero bits fail
+//                                 closed)
+//      [6..9]    body_len       = u32 byte length of body (14 + body_len ==
+//                                 total frame size)
+//      [10..]    body           = BatchBody ("MCOB") or PointerBody ("MCOP")
+//      [end-4..] checksum       = u32 XXH32 over frame[0 .. end-4) with seed 0
 //
-// TLV Extension Stream (header or entry/pointer tail):
-//   Repeated { tag: u8, len: u32, val: [len bytes] }.
-//   - bit 7 (0x80) == 0: optional extension; unknown tags are skipped safely.
-//   - bit 7 (0x80) == 1: critical extension; unknown tags fail closed.
+//    BatchBody ("MCOB"):
+//      header_len   : u16  (>= 30; bytes [30..header_len) are header TLV)
+//      batch_id     : u64
+//      first_seq    : u64
+//      last_seq     : u64
+//      entry_count  : u32
+//      [optional header TLV extensions: (header_len - 30) bytes]
+//      Repeated entry_count times:
+//        entry_len   : u32  (byte length following this u32; >= 12)
+//        op_type     : u8
+//        entry_flags : u8   (bit 0: has_tlv_ext; bits 1..7 reserved, must be 0)
+//        tenant_len  : u16
+//        key_len     : u32
+//        payload_len : u32
+//        tenant_id   : [tenant_len bytes]
+//        object_key  : [key_len bytes]
+//        payload     : [payload_len bytes] (raw bytes, no Base64)
+//        [if entry_flags & 0x01: trailing TLV extension stream]
+//
+//    PointerBody ("MCOP", ~104 bytes total in etcd):
+//      fixed_len     : u16  (>= 36; bytes [36..fixed_len) are header TLV)
+//      batch_id      : u64
+//      first_seq     : u64
+//      last_seq      : u64
+//      body_size     : u32  (exact byte size of external "MCOB" object)
+//      body_checksum : u32  (XXH32 of the full external object bytes, seed 0)
+//      body_key_len  : u16
+//      [optional header TLV extensions: (fixed_len - 36) bytes]
+//      body_key      : [body_key_len bytes] (immutable key in object store)
+//      [optional trailing TLV extensions up to body_len]
+//
+//    TLV Extension Stream (header or entry/pointer tail):
+//      Repeated { tag: u8, len: u32, val: [len bytes] }.
+//      - bit 7 (0x80) == 0: optional extension; unknown tags are skipped.
+//      - bit 7 (0x80) == 1: critical extension; unknown tags fail closed.
 //
 // Rolling-upgrade compatibility:
 //   DecodeOpLogBatchRecord reads both v1 JSON and v2 binary frames. Deploy
@@ -88,12 +98,12 @@ struct OpLogBatchPointer {
 };
 
 std::string EncodeDurablePrefix(const DurablePrefix& prefix);
-bool DecodeDurablePrefix(const std::string& value, DurablePrefix* prefix,
+bool DecodeDurablePrefix(std::string_view value, DurablePrefix* prefix,
                          std::string* reason = nullptr);
 
 std::string EncodeOpLogBatchRecord(
     const OpLogBatchRecord& batch,
-    OpLogBatchEncoding encoding = OpLogBatchEncoding::kBinaryV2);
+    OpLogBatchEncoding encoding = OpLogBatchEncoding::kJsonV1);
 bool DecodeOpLogBatchRecord(std::string_view value, OpLogBatchRecord* batch,
                             std::string* reason = nullptr);
 

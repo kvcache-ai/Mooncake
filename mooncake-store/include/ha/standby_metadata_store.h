@@ -27,7 +27,6 @@ class StandbyMetadataStore final : public MetadataStore {
     struct alignas(64) ObjectShard {
         mutable std::mutex mutex;
         TenantStore store;
-        size_t key_count{0};
     };
 
    public:
@@ -70,9 +69,7 @@ class StandbyMetadataStore final : public MetadataStore {
     using MetadataStore::Remove;
 
     bool PutMetadata(const std::string& tenant_id, const std::string& key,
-                     const StandbyObjectMetadata& metadata) override;
-    bool PutMetadata(const std::string& tenant_id, const std::string& key,
-                     StandbyObjectMetadata&& metadata) override;
+                     StandbyObjectMetadata metadata) override;
     bool SupportsConcurrentShardApply() const noexcept override { return true; }
     size_t ShardIndexForKey(std::string_view key) const noexcept override {
         return ShardIndex(key);
@@ -132,11 +129,13 @@ class StandbyMetadataStore final : public MetadataStore {
 
    private:
     bool ValidateAuxReplicaIds(ReplicaID& max_replica_id) const;
+    void AdvanceCursorToShard(SnapshotCursor& cursor, size_t start_shard) const;
     static size_t ShardIndex(std::string_view key) noexcept {
         return TransparentStringHash{}(key) & (kShardCount - 1);
     }
 
-    static void ReleaseStoresParallel(std::vector<TenantStore>&& stores);
+    static void ReleaseStoresParallel(
+        std::vector<TenantStore>&& stores) noexcept;
 
     // Lock order: aux_mutex_ before any ObjectShard::mutex; multiple shards
     // always locked in ascending shard index order.

@@ -190,13 +190,6 @@ class InMemoryObjectStore final : public SnapshotObjectStore {
    public:
     tl::expected<void, std::string> UploadBytes(
         const std::string& key, std::string_view data) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
-        objects_[key].assign(begin, begin + data.size());
-        return {};
-    }
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string& key, const std::vector<uint8_t>& buffer) override {
         std::function<void(const std::string&)> hook;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -204,7 +197,8 @@ class InMemoryObjectStore final : public SnapshotObjectStore {
         }
         if (hook) hook(key);
         std::lock_guard<std::mutex> lock(mutex_);
-        objects_[key] = buffer;
+        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+        objects_[key].assign(begin, begin + data.size());
         return {};
     }
     size_t ObjectCount() const {
@@ -212,28 +206,12 @@ class InMemoryObjectStore final : public SnapshotObjectStore {
         return objects_.size();
     }
 
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& buffer) override {
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& value) override {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = objects_.find(key);
         if (it == objects_.end()) return tl::make_unexpected("not found");
-        buffer = it->second;
-        return {};
-    }
-
-    tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& value) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        objects_[key] = std::vector<uint8_t>(value.begin(), value.end());
-        return {};
-    }
-
-    tl::expected<void, std::string> DownloadString(
-        const std::string& key, std::string& value) override {
-        std::vector<uint8_t> bytes;
-        auto res = DownloadBuffer(key, bytes);
-        if (!res) return res;
-        value.assign(bytes.begin(), bytes.end());
+        value.assign(it->second.begin(), it->second.end());
         return {};
     }
 

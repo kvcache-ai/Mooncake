@@ -7,6 +7,29 @@
 
 namespace mooncake {
 
+SnapshotObjectStoreType ParseSnapshotObjectStoreType(
+    const std::string& type_str) {
+#if defined(HAVE_AWS_SDK) || defined(HAVE_S3_ADAPTER)
+    if (type_str == "s3" || type_str == "S3") {
+        return SnapshotObjectStoreType::S3;
+    }
+#else
+    if (type_str == "s3" || type_str == "S3") {
+        throw std::invalid_argument(
+            "S3 snapshot object store requested but neither AWS SDK nor "
+            "S3 REST adapter is available. Please rebuild with HAVE_AWS_SDK "
+            "or CURL/OpenSSL, or use the 'local' object store.");
+    }
+#endif
+    if (type_str == "local" || type_str == "LOCAL") {
+        return SnapshotObjectStoreType::LOCAL_FILE;
+    }
+
+    // Unknown object store type - fail fast.
+    throw std::invalid_argument("Unknown snapshot object store type: '" +
+                                type_str + "'");
+}
+
 std::unique_ptr<SnapshotObjectStore> SnapshotObjectStore::Create(
     SnapshotObjectStoreType type) {
     switch (type) {

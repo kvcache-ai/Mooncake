@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -25,6 +27,7 @@
 #include <unistd.h>
 
 #include "ha_metric_manager.h"
+#include "test_batch_committer.h"
 
 namespace mooncake::test {
 namespace {
@@ -285,9 +288,10 @@ class OrderedOpLogWriterAwaitTest : public ::testing::Test {
                       OrderedOpLogWriter::TerminalCallback callback = {}) {
         writer_ = std::make_unique<OrderedOpLogWriter>(
             config,
-            [this](const OpLogBatchRecord& batch, const DurablePrefix& prefix) {
+            MakeFnCommitter([this](const OpLogBatchRecord& batch,
+                                   const DurablePrefix& prefix) {
                 return storage_.Write(batch, prefix);
-            },
+            }),
             std::move(callback));
     }
 
@@ -809,9 +813,9 @@ TEST_F(OrderedOpLogWriterAwaitTest,
 TEST(OrderedOpLogWriterMetricsTest, RuntimeSnapshotTracksAdmission) {
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [](const OpLogBatchRecord&, const DurablePrefix&) {
+        MakeFnCommitter([](const OpLogBatchRecord&, const DurablePrefix&) {
             return ErrorCode::OK;
-        });
+        }));
     writer.ActivateRuntimeMetrics();
     auto snapshot = HAMetricManager::instance().get_writer_runtime();
     EXPECT_TRUE(snapshot.accepting);
@@ -834,18 +838,18 @@ TEST(OrderedOpLogWriterMetricsTest,
     auto old = std::make_unique<OrderedOpLogWriter>(
         OrderedOpLogWriterConfig{
             .initial_durable_prefix = {.batch_id = 1, .last_seq = 10}},
-        write);
+        MakeFnCommitter(write));
     old->ActivateRuntimeMetrics();
     auto& metrics = HAMetricManager::instance();
     {
-        OrderedOpLogWriter rejected({}, write);
+        OrderedOpLogWriter rejected({}, MakeFnCommitter(write));
         EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 10);
     }
     EXPECT_TRUE(metrics.get_writer_runtime().accepting);
     OrderedOpLogWriter replacement(
         OrderedOpLogWriterConfig{
             .initial_durable_prefix = {.batch_id = 2, .last_seq = 20}},
-        write);
+        MakeFnCommitter(write));
     EXPECT_EQ(metrics.get_writer_runtime().durable_sequence, 10);
     replacement.ActivateRuntimeMetrics();
     old->Stop();
@@ -860,10 +864,10 @@ TEST(OrderedOpLogWriterAdmissionTest, AbortLeavesNoSequenceGap) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     ASSERT_TRUE(first.has_value());
@@ -882,10 +886,10 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 3},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     auto second = writer.Reserve();
@@ -922,10 +926,10 @@ TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
 
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
     auto reservation = writer.Reserve();
     ASSERT_TRUE(reservation.has_value());
@@ -955,10 +959,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto invalid_reservation = writer.Reserve();
     ASSERT_TRUE(invalid_reservation.has_value());
@@ -984,10 +988,10 @@ TEST(OrderedOpLogWriterAdmissionTest, RejectsOpTypeOutsideEnumRange) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto reservation = writer.Reserve();
     ASSERT_TRUE(reservation.has_value());
@@ -1005,10 +1009,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     auto second = writer.Reserve();
@@ -1027,10 +1031,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
         OrderedOpLogWriterConfig{
             .max_entries_per_batch = 2,
             .initial_durable_prefix = {.batch_id = 1, .last_seq = UINT64_MAX}},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto reservation = writer.Reserve();
 
@@ -1043,10 +1047,10 @@ TEST(OrderedOpLogWriterAdmissionTest, MoveAssigningReservationReleasesOldSlot) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     auto second = writer.Reserve();
@@ -1061,10 +1065,10 @@ TEST(OrderedOpLogWriterAdmissionTest, DestroyingReservationReleasesSlot) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     {
         auto reservation = writer.Reserve();
@@ -1079,10 +1083,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto first = writer.Reserve();
@@ -1102,10 +1106,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     ASSERT_TRUE(first.has_value());
@@ -1128,10 +1132,10 @@ TEST(OrderedOpLogWriterAdmissionTest, StopClosesAdmission) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     writer.Start();
     writer.Stop();
@@ -1146,10 +1150,10 @@ TEST(OrderedOpLogWriterAdmissionTest, StopRejectsOutstandingReservation) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     writer.Start();
     auto reservation = writer.Reserve();
@@ -1169,10 +1173,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     storage.BlockWrites();
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto first = writer.Reserve();
@@ -1208,10 +1212,10 @@ TEST(OrderedOpLogWriterAdmissionTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto existing = writer.Reserve();
@@ -1240,10 +1244,10 @@ TEST(OrderedOpLogWriterLoopTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1024},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto reservation = writer.Reserve();
@@ -1268,10 +1272,10 @@ TEST(OrderedOpLogWriterLoopTest, ContinuesFromInitialDurablePrefix) {
         OrderedOpLogWriterConfig{
             .max_entries_per_batch = 4,
             .initial_durable_prefix = {.batch_id = 7, .last_seq = 42}},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto reservation = writer.Reserve();
@@ -1294,10 +1298,10 @@ TEST(OrderedOpLogWriterLoopTest, CommitWhileReadyBatchExistsFormsNextBatch) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto first = writer.Reserve();
     auto second = writer.Reserve();
@@ -1328,10 +1332,10 @@ TEST(OrderedOpLogWriterLoopTest, CommitsDuringInflightWriteFormNextBatch) {
     storage.BlockWrites();
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto first = writer.Reserve();
@@ -1363,10 +1367,10 @@ TEST(OrderedOpLogWriterLoopTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto uncommitted = writer.Reserve();
@@ -1390,10 +1394,10 @@ TEST(OrderedOpLogWriterFailureTest, FirstStorageFailureStopsNewReservations) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(100000, ErrorCode::PERSISTENT_FAIL);
@@ -1422,10 +1426,10 @@ TEST(OrderedOpLogWriterFailureTest, NonRetryableFailureLatchesTerminalState) {
     std::optional<OrderedOpLogWriterTerminalState> callback_state;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        },
+        }),
         [&](const OrderedOpLogWriterTerminalState& state) {
             std::lock_guard<std::mutex> lock(mutex);
             ++terminal_callbacks;
@@ -1491,10 +1495,10 @@ TEST(OrderedOpLogWriterFailureTest, TransactionConflictBecomesFencedTerminal) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrite(ErrorCode::ETCD_TRANSACTION_FAIL);
@@ -1520,10 +1524,10 @@ TEST(OrderedOpLogWriterFailureTest,
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(100000, ErrorCode::PERSISTENT_FAIL);
@@ -1548,10 +1552,10 @@ TEST(OrderedOpLogWriterFailureTest, RetryTimeoutStopsFurtherAttempts) {
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1,
                                  .retry_timeout = 50ms},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        },
+        }),
         [&](const OrderedOpLogWriterTerminalState&) { ++terminal_callbacks; });
     writer.Start();
 
@@ -1594,10 +1598,10 @@ TEST(OrderedOpLogWriterFailureTest,
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1,
                                  .retry_timeout = 2s},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        },
+        }),
         [&](const OrderedOpLogWriterTerminalState&) { ++terminal_callbacks; });
     writer.Start();
 
@@ -1624,10 +1628,10 @@ TEST(OrderedOpLogWriterFailureTest, RetriesSameBatchUntilSuccess) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(2, ErrorCode::PERSISTENT_FAIL);
@@ -1653,10 +1657,10 @@ TEST(OrderedOpLogWriterFailureTest, RetryBackoffGrowsAndCaps) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(12, ErrorCode::PERSISTENT_FAIL);
@@ -1682,10 +1686,10 @@ TEST(OrderedOpLogWriterFailureTest, RetryBackoffResetsAfterSuccess) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto first = writer.Reserve();
@@ -1720,10 +1724,10 @@ TEST(OrderedOpLogWriterFailureTest, StopInterruptsRetryBackoff) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(100000, ErrorCode::PERSISTENT_FAIL);
@@ -1783,10 +1787,10 @@ TEST(OrderedOpLogWriterFailureTest, SuccessAfterRetryRestoresAccepting) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     storage.FailNextWrites(1, ErrorCode::PERSISTENT_FAIL);
@@ -1807,10 +1811,10 @@ TEST(OrderedOpLogWriterFailureTest, LaterBatchDoesNotOvertakeStuckBatch) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto first = writer.Reserve();
@@ -1846,10 +1850,10 @@ TEST(OrderedOpLogWriterCallbackTest, DispatchesCallbacksInBatchSequenceOrder) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -1888,10 +1892,10 @@ TEST(OrderedOpLogWriterCallbackTest,
     storage.BlockWrites();
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -1933,10 +1937,10 @@ TEST(OrderedOpLogWriterCallbackTest,
     storage.BlockWrites();
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     std::atomic<int> callbacks{0};
@@ -1960,10 +1964,10 @@ TEST(OrderedOpLogWriterCallbackTest, SlowCallbackDoesNotPreventNextBatchWrite) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 4},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     std::mutex mutex;
     std::condition_variable callback_started_cv;
@@ -2009,10 +2013,10 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitBatchSealsWholeGroupIntoOneRecord) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     auto reservation = writer.ReserveBatch(2);
@@ -2046,10 +2050,10 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitBatchKeepsNeighborEntriesOutside) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 3},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
     writer.Start();
 
     // The plain commit seals first and keeps the writer busy, so the group
@@ -2088,10 +2092,10 @@ TEST(OrderedOpLogWriterAdmissionTest, ReserveBatchEnforcesAdmissionCap) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     // A group larger than the batch cap is rejected up front rather than
     // producing an oversized record the backend might refuse.
@@ -2119,10 +2123,10 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitBatchRejectsSlotMismatch) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
         OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) {
             return storage.Write(batch, expected_prefix);
-        });
+        }));
 
     auto reservation = writer.ReserveBatch(2);
     ASSERT_TRUE(reservation.has_value());
@@ -2529,7 +2533,9 @@ TEST(OrderedOpLogWriterTimeoutTest, InlineContinuationCanRequestStop) {
     ASSERT_EXIT(
         ([] {
             OrderedOpLogWriter writer(
-                {}, [](const auto&, const auto&) { return ErrorCode::OK; });
+                {}, MakeFnCommitter([](const auto&, const auto&) {
+                    return ErrorCode::OK;
+                }));
             writer.Start();
             auto stopped = writer.AwaitDurable(1, std::chrono::milliseconds(50))
                                .thenValue([&](ErrorCode error) {
@@ -2557,9 +2563,9 @@ TEST(OrderedOpLogWriterTimeoutTest, ConcurrentContinuationsCanStopWriter) {
             FakeBatchWriter storage;
             storage.BlockWrites();
             OrderedOpLogWriter writer(
-                {}, [&](const auto& batch, const auto& prefix) {
+                {}, MakeFnCommitter([&](const auto& batch, const auto& prefix) {
                     return storage.Write(batch, prefix);
-                });
+                }));
             auto reservation = writer.Reserve();
             auto pending =
                 writer.Commit(std::move(*reservation), MakeEntry(), {});
@@ -2663,12 +2669,13 @@ TEST_F(OrderedOpLogWriterAwaitTest,
         std::promise<void> first_write_seen;
         std::atomic<int> write_calls{0};
         OrderedOpLogWriter retrying_writer(
-            {}, [&](const OpLogBatchRecord&, const DurablePrefix&) {
+            {},
+            MakeFnCommitter([&](const OpLogBatchRecord&, const DurablePrefix&) {
                 if (write_calls.fetch_add(1) == 0) {
                     first_write_seen.set_value();
                 }
                 return ErrorCode::ETCD_OPERATION_ERROR;
-            });
+            }));
         retrying_writer.Start();
         auto res = retrying_writer.Reserve();
         ASSERT_TRUE(res.has_value());
@@ -2701,13 +2708,14 @@ TEST_F(OrderedOpLogWriterAwaitTest,
         auto release_future = release_write.get_future();
         std::atomic<int> write_calls{0};
         OrderedOpLogWriter failing_writer(
-            {}, [&](const OpLogBatchRecord&, const DurablePrefix&) {
+            {},
+            MakeFnCommitter([&](const OpLogBatchRecord&, const DurablePrefix&) {
                 if (write_calls.fetch_add(1) == 0) {
                     entered_write.set_value();
                     release_future.wait();
                 }
                 return ErrorCode::ETCD_OPERATION_ERROR;
-            });
+            }));
         failing_writer.Start();
         auto res = failing_writer.Reserve();
         ASSERT_TRUE(res.has_value());
@@ -2727,6 +2735,169 @@ TEST_F(OrderedOpLogWriterAwaitTest,
         failing_writer.Stop();
         EXPECT_EQ(1, write_calls.load());
     }
+}
+
+TEST(OrderedOpLogWriterFailureTest,
+     RetryRecoveryResetsTrailingFailedSlotsWithoutFlappingAdmission) {
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::map<uint64_t, int> prepare_attempts;
+        std::vector<uint64_t> committed_batches;
+        bool allow_batch1_retry{false};
+        bool abort{false};
+        bool batch4_prepared_after_batch1_commit{false};
+        bool accepting_during_trailing_commits{true};
+        OrderedOpLogWriter* writer{nullptr};
+    };
+
+    class RecoveryCommitter final : public OpLogBatchCommitter {
+       public:
+        explicit RecoveryCommitter(std::shared_ptr<State> state)
+            : state_(std::move(state)) {}
+
+        bool SupportsParallelPrepare() const noexcept override { return true; }
+
+        tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+            const OpLogBatchRecord& batch) override {
+            int attempt = 0;
+            {
+                std::unique_lock<std::mutex> lock(state_->mu);
+                attempt = ++state_->prepare_attempts[batch.batch_id];
+                state_->cv.notify_all();
+                if (batch.batch_id == 4) {
+                    state_->batch4_prepared_after_batch1_commit =
+                        !state_->committed_batches.empty() &&
+                        state_->committed_batches.front() == 1;
+                }
+                if (batch.batch_id == 1 && attempt == 1) {
+                    // Wait until trailing slots 2 and 3 also hit their first
+                    // failing prepare before slot 1 returns its retryable
+                    // failure and enters backoff.
+                    state_->cv.wait(lock, [&] {
+                        return state_->abort ||
+                               (state_->prepare_attempts[2] >= 1 &&
+                                state_->prepare_attempts[3] >= 1);
+                    });
+                } else if (batch.batch_id == 1 && attempt == 2) {
+                    state_->cv.wait(lock, [&] {
+                        return state_->abort || state_->allow_batch1_retry;
+                    });
+                }
+            }
+            if (batch.batch_id <= 3 && attempt == 1) {
+                return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+            }
+            class Txn final : public OpLogBatchWriteTxn {
+               public:
+                explicit Txn(std::shared_ptr<State> s) : state_(std::move(s)) {}
+                ErrorCode Commit(const OpLogBatchRecord& b,
+                                 const DurablePrefix&) override {
+                    const bool accepting_now =
+                        b.batch_id == 1 ? true : state_->writer->IsAccepting();
+                    {
+                        std::lock_guard<std::mutex> lock(state_->mu);
+                        if (b.batch_id > 1 && !accepting_now) {
+                            state_->accepting_during_trailing_commits = false;
+                        }
+                        state_->committed_batches.push_back(b.batch_id);
+                    }
+                    state_->cv.notify_all();
+                    return ErrorCode::OK;
+                }
+
+               private:
+                std::shared_ptr<State> state_;
+            };
+            return std::make_unique<Txn>(state_);
+        }
+
+       private:
+        std::shared_ptr<State> state_;
+    };
+
+    auto state = std::make_shared<State>();
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{
+            .max_entries_per_batch = 1,
+            .max_pending_entries = 8,
+            .max_inflight_batches = 4,
+            .retry_timeout = std::chrono::seconds(5),
+        },
+        std::make_unique<RecoveryCommitter>(state));
+    state->writer = &writer;
+    struct ReleaseGuard {
+        std::shared_ptr<State> s;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(s->mu);
+                s->abort = true;
+                s->allow_batch1_retry = true;
+            }
+            s->cv.notify_all();
+        }
+    } release_guard{state};
+    writer.ActivateRuntimeMetrics();
+
+    // Hold a 4th reservation to commit while in_retry == true; commit 3
+    // entries up front so all 3 seal into inflight_slots before Start().
+    auto r1 = writer.Reserve();
+    auto r2 = writer.Reserve();
+    auto r3 = writer.Reserve();
+    auto r4 = writer.Reserve();
+    ASSERT_TRUE(r1 && r2 && r3 && r4);
+    ASSERT_TRUE(writer.Commit(std::move(*r1), MakeEntry("k1"), {}).has_value());
+    ASSERT_TRUE(writer.Commit(std::move(*r2), MakeEntry("k2"), {}).has_value());
+    ASSERT_TRUE(writer.Commit(std::move(*r3), MakeEntry("k3"), {}).has_value());
+
+    writer.Start();
+
+    // Wait until slot 1 has failed attempt 1, completed backoff (in_retry=true,
+    // accepting=false), and paused on attempt 2 while slots 2 & 3 failed once.
+    {
+        std::unique_lock<std::mutex> lock(state->mu);
+        ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return state->prepare_attempts[1] == 2 &&
+                   state->prepare_attempts[2] == 1 &&
+                   state->prepare_attempts[3] == 1;
+        }));
+    }
+    EXPECT_FALSE(writer.IsAccepting());
+    EXPECT_EQ(1u, HAMetricManager::instance().get_writer_runtime().retry_count);
+
+    // Committing r4 during retry must NOT speculatively seal into the failing
+    // store; it should only seal and prepare after slot 1 recovers and commits.
+    auto p4 = writer.Commit(std::move(*r4), MakeEntry("k4"), {});
+    ASSERT_TRUE(p4.has_value());
+    auto durable_all = writer.AwaitDurable(p4->sequence_id());
+    {
+        std::lock_guard<std::mutex> lock(state->mu);
+        EXPECT_EQ(0, state->prepare_attempts[4]);
+        state->allow_batch1_retry = true;
+    }
+    state->cv.notify_all();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!durable_all.hasResult() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(durable_all.hasResult());
+    EXPECT_EQ(ErrorCode::OK, std::move(durable_all).get());
+    EXPECT_TRUE(writer.IsAccepting());
+    EXPECT_EQ(1u, HAMetricManager::instance().get_writer_runtime().retry_count);
+
+    writer.Stop();
+
+    std::lock_guard<std::mutex> lock(state->mu);
+    EXPECT_EQ((std::vector<uint64_t>{1, 2, 3, 4}), state->committed_batches);
+    EXPECT_EQ(2, state->prepare_attempts[1]);
+    EXPECT_EQ(2, state->prepare_attempts[2]);
+    EXPECT_EQ(2, state->prepare_attempts[3]);
+    EXPECT_EQ(1, state->prepare_attempts[4]);
+    EXPECT_TRUE(state->batch4_prepared_after_batch1_commit);
+    EXPECT_TRUE(state->accepting_during_trailing_commits);
 }
 
 }  // namespace mooncake::test

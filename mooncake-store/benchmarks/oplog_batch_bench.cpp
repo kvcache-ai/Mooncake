@@ -11,6 +11,7 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -88,6 +89,52 @@ OpLogEntry MakeEntry(uint64_t id) {
     entry.checksum = ComputeOpLogChecksum(entry.payload);
     return entry;
 }
+
+class BenchmarkBatchWriteTxn final : public OpLogBatchWriteTxn {
+   public:
+    BenchmarkBatchWriteTxn(OpLogBatchStorage& storage, Counters& counters)
+        : storage_(storage), counters_(counters) {}
+
+    ErrorCode Commit(const OpLogBatchRecord& batch,
+                     const DurablePrefix& expected_prefix) override {
+        const auto started = Clock::now();
+        const auto result =
+            storage_.WriteBatchAndAdvancePrefix(batch, expected_prefix);
+        counters_.txn_us +=
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() -
+                                                                  started)
+                .count();
+        if (result == ErrorCode::OK) {
+            counters_.entries += batch.entries.size();
+            ++counters_.batches;
+            counters_.last_batch_id = batch.batch_id;
+        } else {
+            ++counters_.failures;
+        }
+        return result;
+    }
+
+   private:
+    OpLogBatchStorage& storage_;
+    Counters& counters_;
+};
+
+class BenchmarkBatchCommitter final : public OpLogBatchCommitter {
+   public:
+    BenchmarkBatchCommitter(OpLogBatchStorage& storage, Counters& counters)
+        : storage_(storage), counters_(counters) {}
+
+    bool SupportsParallelPrepare() const noexcept override { return false; }
+
+    tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+        const OpLogBatchRecord&) override {
+        return std::make_unique<BenchmarkBatchWriteTxn>(storage_, counters_);
+    }
+
+   private:
+    OpLogBatchStorage& storage_;
+    Counters& counters_;
+};
 
 ErrorCode RunBackend(OpLogBatchStorage& storage, Counters& counters,
                      Clock::time_point deadline) {
@@ -253,24 +300,8 @@ int main(int argc, char** argv) {
     } else {
         mooncake::OrderedOpLogWriter writer(
             {.max_entries_per_batch = static_cast<size_t>(FLAGS_max_entries)},
-            [&](const mooncake::OpLogBatchRecord& batch,
-                const mooncake::DurablePrefix& prefix) {
-                const auto started = mooncake::Clock::now();
-                const auto result =
-                    storage.WriteBatchAndAdvancePrefix(batch, prefix);
-                counters.txn_us +=
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        mooncake::Clock::now() - started)
-                        .count();
-                if (result == mooncake::ErrorCode::OK) {
-                    counters.entries += batch.entries.size();
-                    ++counters.batches;
-                    counters.last_batch_id = batch.batch_id;
-                } else {
-                    ++counters.failures;
-                }
-                return result;
-            });
+            std::make_unique<mooncake::BenchmarkBatchCommitter>(storage,
+                                                                counters));
         writer.Start();
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> next_id{1};

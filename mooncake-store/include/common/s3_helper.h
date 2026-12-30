@@ -25,11 +25,6 @@ class S3Helper {
     // category is derived from SDK fields, never from the human-readable text.
     static bool IsNotFoundError(std::string_view error);
 
-   private:
-    static bool aws_initialized;
-    static Aws::SDKOptions options_;
-
-   public:
     explicit S3Helper(const std::string &endpoint = "",
                       const std::string &bucket = "",
                       const std::string &region = "us-east-1");
@@ -42,6 +37,9 @@ class S3Helper {
     }
 
     // Memory upload
+    tl::expected<void, std::string> UploadBytes(const std::string &key,
+                                                std::string_view data);
+
     tl::expected<void, std::string> UploadBuffer(
         const std::string &key, const std::vector<uint8_t> &buffer);
 
@@ -52,6 +50,9 @@ class S3Helper {
                                                  const std::string &data);
 
     // Memory download
+    tl::expected<void, std::string> DownloadBytes(const std::string &key,
+                                                  std::string &data);
+
     tl::expected<void, std::string> DownloadBuffer(
         const std::string &key, std::vector<uint8_t> &buffer);
 

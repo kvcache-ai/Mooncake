@@ -167,6 +167,16 @@ std::string ErrorSummary(std::string_view body) {
     return summary.empty() ? "(no error code)" : summary;
 }
 
+bool HasXmlErrorCode(std::string_view body, std::string_view summary,
+                     std::string_view code) {
+    if (summary.size() > code.size() && summary.starts_with(code) &&
+        summary[code.size()] == ':') {
+        return true;
+    }
+    const std::string tag = "<Code>" + std::string(code) + "</Code>";
+    return body.find(tag) != std::string_view::npos;
+}
+
 // Attempts per request, counting the first. Transient failures are retried,
 // as the AWS SDKs do: connection set-up (a dropped SYN alone can take a
 // connect past its timeout), resets and timeouts, throttling and 5xx.
@@ -260,6 +270,7 @@ struct RestObjectStorageAdapter::RequestContext {
 
     size_t index = 0;
     bool upload = false;
+    bool allow_seek = true;
     size_t expected_size = 0;
     CURL* curl = nullptr;
     // Set only after a successful add. The owning batch outlives this context.
@@ -297,7 +308,6 @@ void* RestObjectStorageAdapter::AcquireCurlHandle() const {
         if (!curl_pool_.empty()) {
             void* handle = curl_pool_.back();
             curl_pool_.pop_back();
-            curl_easy_reset(static_cast<CURL*>(handle));
             return handle;
         }
     }
@@ -308,6 +318,7 @@ void RestObjectStorageAdapter::ReleaseCurlHandle(void* handle,
                                                  bool reusable) const {
     if (!handle) return;
     if (reusable) {
+        curl_easy_reset(static_cast<CURL*>(handle));
         std::lock_guard<std::mutex> lock(curl_pool_mutex_);
         if (curl_pool_.size() < static_cast<size_t>(max_connections_)) {
             curl_pool_.push_back(handle);
@@ -468,8 +479,11 @@ tl::expected<void, ErrorCode> RestObjectStorageAdapter::PrepareRequest(
             curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
             curl_easy_setopt(curl, CURLOPT_READFUNCTION, IovecUploadCallback);
             curl_easy_setopt(curl, CURLOPT_READDATA, &context.upload_context);
-            curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, IovecSeekCallback);
-            curl_easy_setopt(curl, CURLOPT_SEEKDATA, &context.upload_context);
+            if (context.allow_seek) {
+                curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, IovecSeekCallback);
+                curl_easy_setopt(curl, CURLOPT_SEEKDATA,
+                                 &context.upload_context);
+            }
             curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE,
                              static_cast<curl_off_t>(body_size));
 #if LIBCURL_VERSION_NUM >= 0x073e00  // Added in libcurl 7.62.0.
@@ -499,10 +513,15 @@ RestObjectStorageAdapter::Request(
         if (attempt > 1) BackoffBeforeAttempt(attempt);
         // Each attempt is signed and sent afresh; uploads restart from the
         // first iovec and downloads from the start of the caller's buffer.
-        // Borrow a pooled CURL* handle to preserve HTTP/TLS keep-alive sockets
-        // across requests, returning it only when the transport succeeded.
+        // Borrow a pooled CURL* handle for retryable requests to preserve
+        // HTTP/TLS keep-alive sockets across calls, returning it only on a
+        // non-transient transport success. Single-attempt calls (!retry, e.g.
+        // PutOnce/PutVOnce) use a fresh handle without pooling so libcurl's
+        // reused-connection retry cannot silently resend an ambiguous upload.
         RequestContext context;
-        CURL* pooled = static_cast<CURL*>(AcquireCurlHandle());
+        context.allow_seek = retry;
+        CURL* handle =
+            retry ? static_cast<CURL*>(AcquireCurlHandle()) : curl_easy_init();
         bool return_handle = false;
         struct HandleGuard {
             const RestObjectStorageAdapter* self;
@@ -514,17 +533,20 @@ RestObjectStorageAdapter::Request(
                 self->ReleaseCurlHandle(h, *reusable);
             }
         } handle_guard{this, &context, &return_handle};
-        context.curl = pooled;
+        context.curl = handle;
         auto prepared = PrepareRequest(
             context, method, physical_key, query, body, body_size, range,
             upload_iov, upload_iovcnt, download_buffer, download_capacity);
         if (!prepared) return tl::make_unexpected(prepared.error());
+        if (!retry) {
+            curl_easy_setopt(context.curl, CURLOPT_FRESH_CONNECT, 1L);
+            curl_easy_setopt(context.curl, CURLOPT_FORBID_REUSE, 1L);
+        }
         Response response;
         curl_easy_setopt(context.curl, CURLOPT_HEADERFUNCTION, HeaderCallback);
         curl_easy_setopt(context.curl, CURLOPT_HEADERDATA, &response.headers);
 
         const CURLcode result = curl_easy_perform(context.curl);
-        return_handle = (result == CURLE_OK);
         curl_easy_getinfo(context.curl, CURLINFO_RESPONSE_CODE,
                           &response.status);
         response.transferred = context.download_context.transferred;
@@ -538,6 +560,7 @@ RestObjectStorageAdapter::Request(
         const bool transient =
             IsTransientFailure(result, response.status,
                                context.download_context.overflow, context.curl);
+        return_handle = retry && result == CURLE_OK && !transient;
         if (retry && transient && attempt < kMaxAttempts) {
             LOG(WARNING) << LogName() << " " << method << " attempt " << attempt
                          << " failed ("
@@ -1017,19 +1040,12 @@ tl::expected<void, ErrorCode> RestObjectStorageAdapter::GetObjectRaw(
     if (response->status == 404) {
         const std::string summary =
             object_storage_xml::ErrorCodeAndMessage(response->body);
-        const bool no_such_bucket =
-            summary.starts_with("NoSuchBucket:") ||
-            response->body.find("<Code>NoSuchBucket</Code>") !=
-                std::string::npos;
-        if (no_such_bucket) {
+        if (HasXmlErrorCode(response->body, summary, "NoSuchBucket")) {
             LOG(ERROR) << LogName()
                        << " GET returned 404 NoSuchBucket for key=" << raw_key;
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
-        const bool explicit_no_such_key =
-            summary.starts_with("NoSuchKey:") ||
-            response->body.find("<Code>NoSuchKey</Code>") != std::string::npos;
-        if (!explicit_no_such_key) {
+        if (!HasXmlErrorCode(response->body, summary, "NoSuchKey")) {
             // A bodyless/ambiguous 404 cannot distinguish a missing object from
             // a missing bucket; verify bucket existence on this cold path.
             auto bucket = HeadBucketRaw();
@@ -1052,7 +1068,18 @@ tl::expected<void, ErrorCode> RestObjectStorageAdapter::DeleteObjectRaw(
     const std::string& raw_key) {
     auto response = Request("DELETE", raw_key);
     if (!response) return tl::make_unexpected(response.error());
-    if (!IsSuccess(response->status) && response->status != 404)
+    if (response->status == 404) {
+        const std::string summary =
+            object_storage_xml::ErrorCodeAndMessage(response->body);
+        if (HasXmlErrorCode(response->body, summary, "NoSuchBucket")) {
+            LOG(ERROR) << LogName()
+                       << " DELETE returned 404 NoSuchBucket for key="
+                       << raw_key;
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        return {};
+    }
+    if (!IsSuccess(response->status))
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     return {};
 }

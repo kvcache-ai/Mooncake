@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 
+#include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "master_config.h"
@@ -51,7 +52,7 @@ inline std::optional<std::string> ValidateOpLogExternalBodyConfig(
     if (!config.enable_ha) {
         return "enable_oplog_external_body requires enable_ha=true";
     }
-    if (ha::BuildBatchOpLogSnapshotRoot(config.cluster_id).empty()) {
+    if (!ValidateOpLogBatchClusterId(config.cluster_id)) {
         return "enable_oplog_external_body requires a valid cluster_id";
     }
     try {

@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -187,10 +188,14 @@ class InMemorySnapshotObjectStore : public SnapshotObjectStore {
         return {};
     }
 
-    tl::expected<void, std::string> DownloadString(const std::string& key,
-                                                   std::string& data) override {
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& data) override {
         std::lock_guard<std::mutex> lock(mu_);
         ++download_count_;
+        if (throw_next_download_) {
+            throw_next_download_ = false;
+            throw std::runtime_error("injected download exception");
+        }
         if (fail_next_download_) {
             fail_next_download_ = false;
             return tl::make_unexpected("injected download failure");
@@ -276,6 +281,10 @@ class InMemorySnapshotObjectStore : public SnapshotObjectStore {
         std::lock_guard<std::mutex> lock(mu_);
         fail_next_download_ = enabled;
     }
+    void ThrowOnNextDownload(bool enabled = true) {
+        std::lock_guard<std::mutex> lock(mu_);
+        throw_next_download_ = enabled;
+    }
     size_t DownloadCount() const {
         std::lock_guard<std::mutex> lock(mu_);
         return download_count_;
@@ -286,6 +295,7 @@ class InMemorySnapshotObjectStore : public SnapshotObjectStore {
     std::map<std::string, std::vector<uint8_t>> objects_;
     bool fail_next_upload_{false};
     bool fail_next_download_{false};
+    bool throw_next_download_{false};
     bool fail_next_delete_{false};
     size_t download_count_{0};
 };
@@ -1555,12 +1565,115 @@ TEST(OpLogBatchStorageExternalBodyTest,
     // One-shot WriteBatchAndAdvancePrefix fails safe if Get fails after Txn.
     backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
     backend.FailNextGetForKey(BuildBatchRecordKey("clusterA", 3),
-                              ErrorCode::ETCD_OPERATION_ERROR, 2);
+                              ErrorCode::ETCD_OPERATION_ERROR);
     EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
               storage.WriteBatchAndAdvancePrefix(MakeBatch(3, 5, 2), {2, 4}));
     OpLogBatchRecord recovered;
     ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(3, recovered));
     EXPECT_EQ(2u, recovered.entries.size());
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     AmbiguousCommitPreservesBodyOnMissingKvWhileStagedTxnCleansUp) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore store;
+    OpLogBatchStorage storage("clusterA", backend, store, 0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
+
+    // (a) Ambiguous ETCD_OPERATION_ERROR with unchanged producer_view and
+    // missing batch_key (e.g. delayed Raft proposal not yet applied) must
+    // preserve the uploaded .mcob when the txn is destroyed.
+    const auto b1 = MakeBatch(1, 1, 2);
+    auto txn1 = storage.PrepareWriteTxn(b1, 8);
+    ASSERT_TRUE(txn1.has_value());
+    ASSERT_EQ(1u, store.ObjectCount());
+
+    backend.FailNextTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, (*txn1)->Commit(b1, prefix));
+    txn1->reset();
+    EXPECT_EQ(1u, store.ObjectCount());
+
+    // Same fail-safe invariant for one-shot WriteBatchAndAdvancePrefix.
+    backend.FailNextTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              storage.WriteBatchAndAdvancePrefix(b1, prefix, 8));
+    EXPECT_EQ(2u, store.ObjectCount());
+
+    // (b) Destroying a never-committed kStaged txn deletes its .mcob.
+    auto txn2 = storage.PrepareWriteTxn(MakeBatch(2, 3, 2), 8);
+    ASSERT_TRUE(txn2.has_value());
+    EXPECT_EQ(3u, store.ObjectCount());
+    txn2->reset();
+    EXPECT_EQ(2u, store.ObjectCount());
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     CommitRetryReturnsTransientReadErrorsInsteadOfFalseFence) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore store;
+    OpLogBatchStorage storage("clusterA", backend, store, 0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
+
+    const auto b1 = MakeBatch(1, 1, 2);
+    auto txn = storage.PrepareWriteTxn(b1, 8);
+    ASSERT_TRUE(txn.has_value());
+    ASSERT_EQ(1u, store.ObjectCount());
+
+    // Attempt 1 commits in KV but fails ambiguously while ReadProducerView also
+    // hits a transient error.
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.FailNextGetForKey(BuildProducerViewKey("clusterA"),
+                              ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, (*txn)->Commit(b1, prefix));
+    EXPECT_EQ(1u, store.ObjectCount());
+
+    // Attempt 2 fails compare (ETCD_TRANSACTION_FAIL because Attempt 1 already
+    // committed); transient ReadDurablePrefix error must stay retryable instead
+    // of returning ETCD_TRANSACTION_FAIL (which would falsely fence primary).
+    // count=2 covers both the canonical-prefix recheck and ReadDurablePrefix.
+    backend.FailNextGetForKey(BuildDurablePrefixKey("clusterA"),
+                              ErrorCode::ETCD_OPERATION_ERROR, 2);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, (*txn)->Commit(b1, prefix));
+    EXPECT_EQ(1u, store.ObjectCount());
+
+    // Attempt 3: transient Get on batch_record_key must also stay retryable.
+    backend.FailNextGetForKey(BuildBatchRecordKey("clusterA", 1),
+                              ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, (*txn)->Commit(b1, prefix));
+    EXPECT_EQ(1u, store.ObjectCount());
+
+    // Attempt 4 resolves the already-committed batch cleanly.
+    EXPECT_EQ(ErrorCode::OK, (*txn)->Commit(b1, prefix));
+    txn->reset();
+    OpLogBatchRecord read_back;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(1, read_back));
+    EXPECT_EQ(2u, read_back.entries.size());
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     ScanBatchesAfterHandlesDownloadExceptionWithoutDeadlock) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore store;
+    OpLogBatchStorage storage("clusterA", backend, store, 0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+
+    for (uint64_t id = 1; id <= 4; ++id) {
+        auto batch = MakeBatch(id, id, 1);
+        ASSERT_EQ(ErrorCode::OK,
+                  storage.WriteBatchAndAdvancePrefix(batch, prefix));
+        prefix = {.batch_id = id, .last_seq = id};
+    }
+
+    store.ThrowOnNextDownload();
+    auto stream = storage.ScanBatchesAfter(0, /*limit=*/16);
+    while (stream.Next().has_value()) {
+    }
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, stream.status());
 }
 
 #ifdef STORE_USE_ETCD

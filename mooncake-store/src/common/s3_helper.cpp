@@ -13,7 +13,13 @@
 #include <aws/s3/model/ObjectIdentifier.h>
 #include <aws/s3/model/Delete.h>
 #include <algorithm>
+#include <array>
 #include <optional>
+#if (defined(HAVE_S3_ADAPTER) || defined(HAVE_OSS_ADAPTER)) && \
+    __has_include(<curl/curl.h>)
+#include <curl/curl.h>
+#define MOONCAKE_S3_HELPER_SHARE_LIBCURL 1
+#endif
 #include <fstream>
 #include <iostream>
 #include <cstdint>
@@ -116,29 +122,44 @@ std::string EncodeCrc32c(uint32_t checksum) {
     return base64::Encode(bytes);
 }
 
-}  // namespace
+struct AwsSdkLifecycleGuard {
+    Aws::SDKOptions options;
 
-bool S3Helper::aws_initialized = false;
-Aws::SDKOptions S3Helper::options_;
+    AwsSdkLifecycleGuard() {
+        options.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Error;
+#ifdef MOONCAKE_S3_HELPER_SHARE_LIBCURL
+        // Keep libcurl initialized for the process lifetime when other
+        // adapters share libcurl so Aws::ShutdownAPI never runs
+        // curl_global_cleanup() underneath them.
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        options.httpOptions.initAndCleanupCurl = false;
+#endif
+        Aws::InitAPI(options);
+
+        // Cache all MOONCAKE_AWS_* settings once during startup.
+        (void)GetS3ClientConfig();
+    }
+
+    ~AwsSdkLifecycleGuard() { Aws::ShutdownAPI(options); }
+
+    AwsSdkLifecycleGuard(const AwsSdkLifecycleGuard &) = delete;
+    AwsSdkLifecycleGuard &operator=(const AwsSdkLifecycleGuard &) = delete;
+};
+
+}  // namespace
 
 bool S3Helper::IsNotFoundError(std::string_view error) {
     return error.starts_with(kObjectNotFoundPrefix);
 }
 
 void S3Helper::InitAPI() {
-    options_.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Error;
-    Aws::InitAPI(options_);
-    aws_initialized = true;
-
-    // Cache all MOONCAKE_AWS_* settings once during startup.
-    (void)GetS3ClientConfig();
+    static AwsSdkLifecycleGuard guard;
+    (void)guard;
 }
 
 void S3Helper::ShutdownAPI() {
-    if (aws_initialized) {
-        Aws::ShutdownAPI(options_);
-        aws_initialized = false;
-    }
+    // AWS SDK C++ forbids re-initializing after Aws::ShutdownAPI(), so
+    // teardown runs once at process exit via AwsSdkLifecycleGuard.
 }
 
 S3Helper::S3Helper(const std::string &endpoint, const std::string &bucket,
@@ -218,29 +239,30 @@ S3Helper::S3Helper(const std::string &endpoint, const std::string &bucket,
 
 S3Helper::~S3Helper() = default;
 
-tl::expected<void, std::string> S3Helper::UploadBuffer(
-    const std::string &key, const std::vector<uint8_t> &buffer) {
+namespace {
+
+constexpr size_t kMultipartThresholdBytes = 100 * 1024 * 1024;
+constexpr size_t kMultipartPartSizeBytes = 100 * 1024 * 1024;
+
+tl::expected<void, std::string> UploadSingleObject(Aws::S3::S3Client &client,
+                                                   const std::string &bucket,
+                                                   const std::string &key,
+                                                   std::string_view data,
+                                                   const char *stream_tag) {
     Aws::S3::Model::PutObjectRequest request;
-    request.SetBucket(bucket_.c_str());
+    request.SetBucket(bucket.c_str());
     request.SetKey(key.c_str());
+    request.SetContentLength(static_cast<long long>(data.size()));
+    const char *raw = data.empty() ? "" : data.data();
+    request.SetChecksumCRC32C(EncodeCrc32c(Crc32cValue(raw, data.size())));
 
-    // Ensure buffer is not empty
-    if (buffer.empty()) {
-        return tl::make_unexpected("Error: Buffer is empty");
+    auto stream = Aws::MakeShared<Aws::StringStream>(stream_tag);
+    if (!data.empty()) {
+        stream->write(raw, static_cast<std::streamsize>(data.size()));
     }
-
-    // Set ContentLength correctly (using long long type)
-    request.SetContentLength(static_cast<long long>(buffer.size()));
-    request.SetChecksumCRC32C(
-        EncodeCrc32c(Crc32cValue(buffer.data(), buffer.size())));
-    const auto buffer_size = static_cast<std::streamsize>(buffer.size());
-
-    // Create and write to stream
-    auto stream = Aws::MakeShared<Aws::StringStream>("UploadBuffer");
-    stream->write(reinterpret_cast<const char *>(buffer.data()), buffer_size);
     request.SetBody(stream);
 
-    auto outcome = s3_client_.PutObject(request);
+    auto outcome = client.PutObject(request);
     if (!outcome.IsSuccess()) {
         return tl::make_unexpected(
             fmt::format("Upload failed: {}", outcome.GetError().GetMessage()));
@@ -248,25 +270,242 @@ tl::expected<void, std::string> S3Helper::UploadBuffer(
     return {};
 }
 
-tl::expected<void, std::string> S3Helper::UploadString(
-    const std::string &key, const std::string &data) {
-    Aws::S3::Model::PutObjectRequest request;
-    request.SetBucket(bucket_.c_str());
+template <typename ByteContainer>
+tl::expected<void, std::string> DownloadSingleObject(Aws::S3::S3Client &client,
+                                                     const std::string &bucket,
+                                                     const std::string &key,
+                                                     ByteContainer &out) {
+    Aws::S3::Model::GetObjectRequest request;
+    request.SetBucket(bucket.c_str());
     request.SetKey(key.c_str());
-    request.SetContentLength(static_cast<long long>(data.size()));
-    request.SetChecksumCRC32C(
-        EncodeCrc32c(Crc32cValue(data.data(), data.size())));
 
-    auto stream = Aws::MakeShared<Aws::StringStream>("UploadString");
-    stream->write(data.data(), data.size());
-    request.SetBody(stream);
-
-    auto outcome = s3_client_.PutObject(request);
+    auto outcome = client.GetObject(request);
     if (!outcome.IsSuccess()) {
+        return tl::make_unexpected(ClassifyObjectReadError(
+            "GetObject", outcome.GetError(), client, bucket));
+    }
+
+    auto &result_stream = outcome.GetResult().GetBody();
+    const std::streamsize size = outcome.GetResult().GetContentLength();
+    if (size < 0) {
         return tl::make_unexpected(
-            fmt::format("Upload failed: {}", outcome.GetError().GetMessage()));
+            fmt::format("Invalid content length received: {}", size));
+    }
+
+    if (size > 0) {
+        out.resize(static_cast<size_t>(size));
+        result_stream.read(reinterpret_cast<char *>(out.data()), size);
+        if (result_stream.gcount() != size) {
+            out.clear();
+            return tl::make_unexpected(fmt::format(
+                "Failed to read expected number of bytes. Expected: {}, "
+                "Actual: {}",
+                size, result_stream.gcount()));
+        }
+        return {};
+    }
+
+    out.clear();
+    // Chunked responses omit Content-Length, leaving GetContentLength() == 0;
+    // drain the body if bytes are present instead of returning an empty result.
+    if (result_stream.peek() != std::char_traits<char>::eof()) {
+        std::array<char, 16384> chunk;
+        while (result_stream.read(chunk.data(), chunk.size()) ||
+               result_stream.gcount() > 0) {
+            const auto n = static_cast<size_t>(result_stream.gcount());
+            const size_t old_size = out.size();
+            out.resize(old_size + n);
+            std::memcpy(out.data() + old_size, chunk.data(), n);
+        }
+        if (result_stream.bad()) {
+            out.clear();
+            return tl::make_unexpected(
+                "Failed to read chunked response body stream");
+        }
     }
     return {};
+}
+
+template <typename ByteContainer>
+tl::expected<void, std::string> DownloadMultipartImpl(Aws::S3::S3Client &client,
+                                                      const std::string &bucket,
+                                                      const std::string &key,
+                                                      ByteContainer &out) {
+    Aws::S3::Model::HeadObjectRequest head_request;
+    head_request.SetBucket(bucket.c_str());
+    head_request.SetKey(key.c_str());
+
+    auto head_outcome = client.HeadObject(head_request);
+    if (!head_outcome.IsSuccess()) {
+        return tl::make_unexpected(ClassifyObjectReadError(
+            "HeadObject", head_outcome.GetError(), client, bucket));
+    }
+
+    const int64_t total_size = head_outcome.GetResult().GetContentLength();
+    if (total_size < 0) {
+        return tl::make_unexpected(
+            fmt::format("Invalid content length: {}", total_size));
+    }
+
+    const size_t file_size = static_cast<size_t>(total_size);
+    if (file_size < kMultipartThresholdBytes) {
+        return DownloadSingleObject(client, bucket, key, out);
+    }
+
+    const size_t part_count =
+        (file_size + kMultipartPartSizeBytes - 1) / kMultipartPartSizeBytes;
+    out.resize(file_size);
+
+    struct PartInfo {
+        std::atomic<bool> completed{false};
+    };
+
+    std::vector<PartInfo> parts_info(part_count);
+    const size_t max_concurrent = std::min(static_cast<size_t>(2), part_count);
+    std::atomic<size_t> next_part_idx{0};
+    std::atomic<bool> has_error{false};
+    std::string error_message;
+    std::mutex error_mutex;
+
+    auto worker = [&]() {
+        while (!has_error) {
+            const size_t part_idx = next_part_idx.fetch_add(1);
+            if (part_idx >= part_count) {
+                break;
+            }
+            const size_t part_num = part_idx + 1;
+            try {
+                const size_t offset = part_idx * kMultipartPartSizeBytes;
+                const size_t current_part_size =
+                    std::min(kMultipartPartSizeBytes, file_size - offset);
+                char *part_buffer =
+                    reinterpret_cast<char *>(out.data()) + offset;
+
+                const int max_retries = 2;
+                bool download_success = false;
+                for (int retry = 0; retry < max_retries && !has_error;
+                     ++retry) {
+                    Aws::S3::Model::GetObjectRequest part_request;
+                    part_request.SetBucket(bucket.c_str());
+                    part_request.SetKey(key.c_str());
+                    const std::string range_header = fmt::format(
+                        "bytes={}-{}", offset, offset + current_part_size - 1);
+                    part_request.SetRange(range_header.c_str());
+
+                    auto part_outcome = client.GetObject(part_request);
+                    if (!part_outcome.IsSuccess()) {
+                        if (retry == max_retries - 1) {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            has_error = true;
+                            error_message = ClassifyObjectReadError(
+                                fmt::format("Part {} download after {} retries",
+                                            part_num, max_retries),
+                                part_outcome.GetError(), client, bucket);
+                        } else {
+                            std::this_thread::sleep_for(
+                                std::chrono::seconds(1 << retry));
+                        }
+                        continue;
+                    }
+
+                    auto &result_stream = part_outcome.GetResult().GetBody();
+                    result_stream.read(
+                        part_buffer,
+                        static_cast<std::streamsize>(current_part_size));
+
+                    if (!result_stream && !result_stream.eof()) {
+                        if (retry == max_retries - 1) {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            has_error = true;
+                            error_message =
+                                fmt::format("Part {} stream error", part_num);
+                        } else {
+                            std::this_thread::sleep_for(
+                                std::chrono::seconds(1 << retry));
+                        }
+                        continue;
+                    }
+
+                    const std::streamsize bytes_read = result_stream.gcount();
+                    if (bytes_read !=
+                        static_cast<std::streamsize>(current_part_size)) {
+                        if (retry == max_retries - 1) {
+                            std::lock_guard<std::mutex> lock(error_mutex);
+                            has_error = true;
+                            error_message = fmt::format(
+                                "Part {} read incomplete: expected {}, got {}",
+                                part_num, current_part_size, bytes_read);
+                        } else {
+                            std::this_thread::sleep_for(
+                                std::chrono::seconds(1 << retry));
+                        }
+                        continue;
+                    }
+
+                    parts_info[part_idx].completed.store(true);
+                    download_success = true;
+                    break;
+                }
+                if (!download_success) {
+                    break;
+                }
+            } catch (const std::exception &e) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                has_error = true;
+                error_message =
+                    fmt::format("Part {} exception: {}", part_num, e.what());
+                break;
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                has_error = true;
+                error_message = fmt::format("Part {} unknown error", part_num);
+                break;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(max_concurrent);
+    for (size_t i = 0; i < max_concurrent; ++i) {
+        threads.emplace_back(worker);
+    }
+    for (auto &thread : threads) {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+
+    if (has_error) {
+        out.clear();
+        return tl::make_unexpected(error_message);
+    }
+    for (size_t i = 0; i < part_count; ++i) {
+        if (!parts_info[i].completed.load()) {
+            out.clear();
+            return tl::make_unexpected(
+                fmt::format("Part {} was not completed successfully", i + 1));
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+tl::expected<void, std::string> S3Helper::UploadBuffer(
+    const std::string &key, const std::vector<uint8_t> &buffer) {
+    if (buffer.empty()) {
+        return tl::make_unexpected("Error: Buffer is empty");
+    }
+    return UploadSingleObject(
+        s3_client_, bucket_, key,
+        std::string_view(reinterpret_cast<const char *>(buffer.data()),
+                         buffer.size()),
+        "UploadBuffer");
+}
+
+tl::expected<void, std::string> S3Helper::UploadString(
+    const std::string &key, const std::string &data) {
+    return UploadSingleObject(s3_client_, bucket_, key, data, "UploadString");
 }
 
 tl::expected<void, std::string> S3Helper::InspectObject(
@@ -313,256 +552,32 @@ tl::expected<void, std::string> S3Helper::InspectObject(
     return {};
 }
 
+tl::expected<void, std::string> S3Helper::DownloadBytes(const std::string &key,
+                                                        std::string &data) {
+    return DownloadSingleObject(s3_client_, bucket_, key, data);
+}
+
 tl::expected<void, std::string> S3Helper::DownloadBuffer(
     const std::string &key, std::vector<uint8_t> &buffer) {
-    Aws::S3::Model::GetObjectRequest request;
-    request.SetBucket(bucket_.c_str());
-    request.SetKey(key.c_str());
-
-    auto outcome = s3_client_.GetObject(request);
-    if (!outcome.IsSuccess()) {
-        return tl::make_unexpected(ClassifyObjectReadError(
-            "GetObject", outcome.GetError(), s3_client_, bucket_));
-    }
-
-    auto &result_stream = outcome.GetResult().GetBody();
-
-    // Get stream size (Content-Length) to allocate memory at once
-    std::streamsize size = outcome.GetResult().GetContentLength();
-    if (size < 0) {
-        return tl::make_unexpected(
-            fmt::format("Invalid content length received: {}", size));
-    }
-
-    buffer.resize(static_cast<size_t>(size));
-    result_stream.read(reinterpret_cast<char *>(buffer.data()), size);
-
-    if (result_stream.gcount() != size) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to read expected number of bytes. Expected: {}, Actual: {}",
-            size, result_stream.gcount()));
-    }
-    return {};
+    return DownloadSingleObject(s3_client_, bucket_, key, buffer);
 }
 
 tl::expected<void, std::string> S3Helper::DownloadBufferMultipart(
     const std::string &key, std::vector<uint8_t> &buffer) {
-    // First get file size
-    Aws::S3::Model::HeadObjectRequest head_request;
-    head_request.SetBucket(bucket_.c_str());
-    head_request.SetKey(key.c_str());
-
-    auto head_outcome = s3_client_.HeadObject(head_request);
-    if (!head_outcome.IsSuccess()) {
-        return tl::make_unexpected(ClassifyObjectReadError(
-            "HeadObject", head_outcome.GetError(), s3_client_, bucket_));
-    }
-
-    const int64_t total_size = head_outcome.GetResult().GetContentLength();
-    if (total_size < 0) {
-        return tl::make_unexpected(
-            fmt::format("Invalid content length: {}", total_size));
-    }
-
-    const size_t file_size = static_cast<size_t>(total_size);
-    // Large file threshold: 100MB, use multipart download for files larger than
-    // this to avoid saturating the network
-    const size_t multipart_threshold = 100 * 1024 * 1024;  // 100MB
-
-    // Small files downloaded directly
-    if (file_size < multipart_threshold) {
-        return DownloadBuffer(key, buffer);
-    }
-
-    // Large files use multipart download with concurrency control to avoid
-    // saturating the network
-    const size_t part_size = 100 * 1024 * 1024;  // Part size: 100MB
-    const size_t part_count = (file_size + part_size - 1) / part_size;
-
-    // Pre-allocate buffer space, write directly to final position to avoid
-    // extra copying
-    buffer.resize(file_size);
-
-    // Use simpler data structure, only mark completion status
-    struct PartInfo {
-        std::atomic<bool> completed{false};
-    };
-
-    std::vector<PartInfo> parts_info(part_count);
-
-    // Concurrency control: limit concurrent downloads to 2 to avoid saturating
-    // the network For GB-sized files, 2 concurrent downloads can fully utilize
-    // bandwidth without overloading network resources
-    const size_t max_concurrent = std::min(static_cast<size_t>(2), part_count);
-    std::atomic<size_t> next_part_idx{0};
-    std::atomic<bool> has_error{false};
-    std::string error_message;
-    std::mutex error_mutex;
-
-    // Worker thread function
-    auto worker = [&]() {
-        while (!has_error) {
-            // Get next part index to process (0-based)
-            size_t part_idx = next_part_idx.fetch_add(1);
-            if (part_idx >= part_count) {
-                break;
-            }
-
-            size_t part_num = part_idx + 1;  // S3 part number is 1-based
-            try {
-                // Calculate part offset and size
-                const size_t offset = part_idx * part_size;
-                const size_t remaining = file_size - offset;
-                const size_t current_part_size = std::min(part_size, remaining);
-
-                // Write directly to final buffer position, avoid intermediate
-                // copying
-                uint8_t *part_buffer = buffer.data() + offset;
-
-                // Add retry logic
-                const int max_retries = 2;
-                bool download_success = false;
-
-                for (int retry = 0; retry < max_retries && !has_error;
-                     ++retry) {
-                    // Create Range request
-                    Aws::S3::Model::GetObjectRequest part_request;
-                    part_request.SetBucket(bucket_.c_str());
-                    part_request.SetKey(key.c_str());
-                    // Set Range header: bytes=start-end (end is inclusive)
-                    std::string range_header = fmt::format(
-                        "bytes={}-{}", offset, offset + current_part_size - 1);
-                    part_request.SetRange(range_header.c_str());
-
-                    // Execute part download
-                    auto part_outcome = s3_client_.GetObject(part_request);
-                    if (!part_outcome.IsSuccess()) {
-                        if (retry == max_retries - 1) {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            has_error = true;
-                            error_message = ClassifyObjectReadError(
-                                fmt::format("Part {} download after {} retries",
-                                            part_num, max_retries),
-                                part_outcome.GetError(), s3_client_, bucket_);
-                        } else {
-                            std::this_thread::sleep_for(std::chrono::seconds(
-                                1 << retry));  // Exponential backoff
-                        }
-                        continue;
-                    }
-
-                    // Read directly to final buffer position
-                    auto &result_stream = part_outcome.GetResult().GetBody();
-                    result_stream.read(reinterpret_cast<char *>(part_buffer),
-                                       current_part_size);
-
-                    if (!result_stream && !result_stream.eof()) {
-                        // Stream error (not normal EOF)
-                        if (retry == max_retries - 1) {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            has_error = true;
-                            error_message =
-                                fmt::format("Part {} stream error", part_num);
-                        } else {
-                            std::this_thread::sleep_for(
-                                std::chrono::seconds(1 << retry));
-                        }
-                        continue;
-                    }
-
-                    const std::streamsize bytes_read = result_stream.gcount();
-                    if (bytes_read !=
-                        static_cast<std::streamsize>(current_part_size)) {
-                        if (retry == max_retries - 1) {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            has_error = true;
-                            error_message = fmt::format(
-                                "Part {} read incomplete: expected {}, got {}",
-                                part_num, current_part_size, bytes_read);
-                        } else {
-                            std::this_thread::sleep_for(std::chrono::seconds(
-                                1 << retry));  // Exponential backoff
-                        }
-                        continue;
-                    }
-
-                    // Download successful
-                    parts_info[part_idx].completed.store(true);
-                    download_success = true;
-                    break;
-                }
-
-                if (!download_success) {
-                    break;
-                }
-
-            } catch (const std::exception &e) {
-                std::lock_guard<std::mutex> lock(error_mutex);
-                has_error = true;
-                error_message =
-                    fmt::format("Part {} exception: {}", part_num, e.what());
-                break;
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(error_mutex);
-                has_error = true;
-                error_message = fmt::format("Part {} unknown error", part_num);
-                break;
-            }
-        }
-    };
-
-    // Create and start worker threads
-    std::vector<std::thread> threads;
-    threads.reserve(max_concurrent);
-
-    for (size_t i = 0; i < max_concurrent; ++i) {
-        threads.emplace_back(worker);
-    }
-
-    // Wait for all worker threads to complete
-    for (auto &thread : threads) {
-        if (thread.joinable()) {
-            thread.join();
-        }
-    }
-
-    // Check if any error occurred
-    if (has_error) {
-        buffer.clear();
-        return tl::make_unexpected(error_message);
-    }
-
-    // Check if all parts are completed
-    for (size_t i = 0; i < part_count; ++i) {
-        if (!parts_info[i].completed.load()) {
-            buffer.clear();
-            return tl::make_unexpected(
-                fmt::format("Part {} was not completed successfully", i + 1));
-        }
-    }
-
-    // All data has been written directly to buffer, no additional merge step
-    // needed
-    return {};
+    return DownloadMultipartImpl(s3_client_, bucket_, key, buffer);
 }
 
-tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
-    const std::string &key, const std::vector<uint8_t> &buffer) {
-    if (buffer.empty()) {
-        return tl::make_unexpected("Error: Buffer is empty");
+tl::expected<void, std::string> S3Helper::UploadBytes(const std::string &key,
+                                                      std::string_view data) {
+    const size_t total_size = data.size();
+    if (total_size < kMultipartThresholdBytes) {
+        return UploadSingleObject(s3_client_, bucket_, key, data,
+                                  "UploadBytes");
     }
 
-    const size_t total_size = buffer.size();
-    const size_t multipart_threshold = 100 * 1024 * 1024;
+    const size_t part_count =
+        (total_size + kMultipartPartSizeBytes - 1) / kMultipartPartSizeBytes;
 
-    if (total_size < multipart_threshold) {
-        return UploadBuffer(key, buffer);
-    }
-
-    const size_t part_size = 100 * 1024 * 1024;
-    const size_t part_count = (total_size + part_size - 1) / part_size;
-
-    // 1. Initialize multipart upload
     Aws::S3::Model::CreateMultipartUploadRequest create_request;
     create_request.SetBucket(bucket_.c_str());
     create_request.SetKey(key.c_str());
@@ -579,7 +594,6 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
 
     std::string upload_id = create_outcome.GetResult().GetUploadId();
 
-    // 2. Use safer data structures
     struct PartInfo {
         std::atomic<bool> completed{false};
         std::string e_tag;
@@ -587,40 +601,30 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
     };
 
     std::vector<PartInfo> parts_info(part_count);
-    std::vector<std::optional<Aws::S3::Model::CompletedPart>> completed_parts(
-        part_count);
-
-    // 3. Concurrency control
     const size_t max_concurrent = std::min(static_cast<size_t>(2), part_count);
     std::atomic<size_t> next_part_idx{0};
     std::atomic<bool> has_error{false};
     std::string error_message;
     std::mutex error_mutex;
-    std::mutex parts_mutex;  // Protects parts_info writes
+    std::mutex parts_mutex;
 
-    // 4. Worker thread function
     auto worker = [&]() {
         while (!has_error) {
-            size_t part_idx = next_part_idx.fetch_add(1);
+            const size_t part_idx = next_part_idx.fetch_add(1);
             if (part_idx >= part_count) {
                 break;
             }
-
-            size_t part_num = part_idx + 1;
+            const size_t part_num = part_idx + 1;
             try {
-                const size_t offset = part_idx * part_size;
-                const size_t remaining = total_size - offset;
-                const size_t current_part_size = std::min(part_size, remaining);
-
-                // Use original buffer pointer directly, avoid copying
-                const uint8_t *part_data = buffer.data() + offset;
+                const size_t offset = part_idx * kMultipartPartSizeBytes;
+                const size_t current_part_size =
+                    std::min(kMultipartPartSizeBytes, total_size - offset);
+                const char *part_data = data.data() + offset;
                 const std::string part_crc32c =
                     EncodeCrc32c(Crc32cValue(part_data, current_part_size));
 
-                // Add retry logic
                 const int max_retries = 2;
                 bool upload_success = false;
-
                 for (int retry = 0; retry < max_retries && !has_error;
                      ++retry) {
                     Aws::S3::Model::UploadPartRequest part_request;
@@ -632,25 +636,23 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
                         static_cast<long long>(current_part_size));
                     part_request.SetChecksumCRC32C(part_crc32c);
 
-                    // Use temporary stream
                     auto stream =
                         Aws::MakeShared<Aws::StringStream>("UploadPart");
-                    stream->write(reinterpret_cast<const char *>(part_data),
-                                  current_part_size);
+                    stream->write(part_data, static_cast<std::streamsize>(
+                                                 current_part_size));
                     part_request.SetBody(stream);
 
                     auto part_outcome = s3_client_.UploadPart(part_request);
-
                     if (part_outcome.IsSuccess()) {
                         std::lock_guard<std::mutex> lock(parts_mutex);
                         parts_info[part_idx].completed = true;
                         parts_info[part_idx].e_tag =
                             part_outcome.GetResult().GetETag();
-                        parts_info[part_idx].part_number = part_num;
+                        parts_info[part_idx].part_number =
+                            static_cast<int>(part_num);
                         upload_success = true;
                         break;
                     }
-
                     if (retry == max_retries - 1) {
                         std::lock_guard<std::mutex> lock(error_mutex);
                         has_error = true;
@@ -659,15 +661,13 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
                             part_num, max_retries,
                             part_outcome.GetError().GetMessage());
                     } else {
-                        std::this_thread::sleep_for(std::chrono::seconds(
-                            1 << retry));  // Exponential backoff
+                        std::this_thread::sleep_for(
+                            std::chrono::seconds(1 << retry));
                     }
                 }
-
                 if (!upload_success) {
                     break;
                 }
-
             } catch (const std::exception &e) {
                 std::lock_guard<std::mutex> lock(error_mutex);
                 has_error = true;
@@ -683,22 +683,17 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
         }
     };
 
-    // 5. Start threads
     std::vector<std::thread> threads;
     threads.reserve(max_concurrent);
-
     for (size_t i = 0; i < max_concurrent; ++i) {
         threads.emplace_back(worker);
     }
-
-    // 6. Wait for completion
     for (auto &thread : threads) {
         if (thread.joinable()) {
             thread.join();
         }
     }
 
-    // 7. Error handling
     auto cleanup = [&]() {
         Aws::S3::Model::AbortMultipartUploadRequest abort_request;
         abort_request.SetBucket(bucket_.c_str());
@@ -711,8 +706,6 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
         cleanup();
         return tl::make_unexpected(error_message);
     }
-
-    // 8. Verify all parts completed
     for (size_t i = 0; i < part_count; ++i) {
         if (!parts_info[i].completed.load()) {
             cleanup();
@@ -721,25 +714,22 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
         }
     }
 
-    // 9. Complete upload
     Aws::S3::Model::CompleteMultipartUploadRequest complete_request;
     complete_request.SetBucket(bucket_.c_str());
     complete_request.SetKey(key.c_str());
     complete_request.SetUploadId(upload_id);
     complete_request.SetChecksumCRC32C(
-        EncodeCrc32c(Crc32cValue(buffer.data(), buffer.size())));
+        EncodeCrc32c(Crc32cValue(data.data(), data.size())));
     complete_request.SetChecksumType(Aws::S3::Model::ChecksumType::FULL_OBJECT);
     complete_request.SetMpuObjectSize(static_cast<long long>(total_size));
 
     Aws::S3::Model::CompletedMultipartUpload completed_upload;
-
     for (size_t i = 0; i < part_count; ++i) {
         Aws::S3::Model::CompletedPart part;
         part.SetPartNumber(parts_info[i].part_number);
         part.SetETag(parts_info[i].e_tag);
         completed_upload.AddParts(std::move(part));
     }
-
     complete_request.SetMultipartUpload(completed_upload);
 
     auto complete_outcome =
@@ -750,29 +740,23 @@ tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
             fmt::format("Complete multipart failed: {}",
                         complete_outcome.GetError().GetMessage()));
     }
-
     return {};
+}
+
+tl::expected<void, std::string> S3Helper::UploadBufferMultipart(
+    const std::string &key, const std::vector<uint8_t> &buffer) {
+    if (buffer.empty()) {
+        return tl::make_unexpected("Error: Buffer is empty");
+    }
+    return UploadBytes(
+        key, std::string_view(reinterpret_cast<const char *>(buffer.data()),
+                              buffer.size()));
 }
 
 // Implement DownloadString method
 tl::expected<void, std::string> S3Helper::DownloadString(const std::string &key,
                                                          std::string &data) {
-    Aws::S3::Model::GetObjectRequest request;
-    request.WithBucket(bucket_);
-    request.WithKey(key);
-
-    auto outcome = s3_client_.GetObject(request);
-
-    if (outcome.IsSuccess()) {
-        auto &body = outcome.GetResult().GetBody();
-        std::stringstream buffer;
-        buffer << body.rdbuf();
-        data = buffer.str();
-        return {};
-    } else {
-        return tl::make_unexpected(ClassifyObjectReadError(
-            "GetObject", outcome.GetError(), s3_client_, bucket_));
-    }
+    return DownloadSingleObject(s3_client_, bucket_, key, data);
 }
 
 tl::expected<void, std::string> S3Helper::DeleteObject(const std::string &key) {
@@ -782,8 +766,20 @@ tl::expected<void, std::string> S3Helper::DeleteObject(const std::string &key) {
 
     auto outcome = s3_client_.DeleteObject(request);
     if (!outcome.IsSuccess()) {
+        const auto &error = outcome.GetError();
+        const auto type = error.GetErrorType();
+        const auto status = error.GetResponseCode();
+        const bool missing_key =
+            type != Aws::S3::S3Errors::NO_SUCH_BUCKET &&
+            (status == Aws::Http::HttpResponseCode::NOT_FOUND ||
+             (status == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE &&
+              (type == Aws::S3::S3Errors::NO_SUCH_KEY ||
+               type == Aws::S3::S3Errors::RESOURCE_NOT_FOUND)));
+        if (missing_key) {
+            return {};
+        }
         return tl::make_unexpected(
-            fmt::format("Delete failed: {}", outcome.GetError().GetMessage()));
+            fmt::format("Delete failed: {}", error.GetMessage()));
     }
     return {};
 }

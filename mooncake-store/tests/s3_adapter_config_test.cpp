@@ -13,15 +13,30 @@ namespace {
 class ScopedEnvironment {
    public:
     ScopedEnvironment() {
-        for (const char* name :
-             {"MOONCAKE_S3_ENDPOINT", "AWS_ENDPOINT_URL", "MOONCAKE_S3_BUCKET",
-              "MOONCAKE_S3_REGION", "AWS_REGION", "MOONCAKE_S3_ACCESS_KEY_ID",
-              "AWS_ACCESS_KEY_ID", "MOONCAKE_S3_SECRET_ACCESS_KEY",
-              "AWS_SECRET_ACCESS_KEY", "MOONCAKE_S3_SESSION_TOKEN",
-              "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION",
-              "MOONCAKE_S3_PATH_STYLE", "MOONCAKE_S3_ANONYMOUS",
-              "MOONCAKE_S3_MAX_CONNECTIONS", "MOONCAKE_S3_RECEIVE_BUFFER_SIZE",
-              "MOONCAKE_S3_UPLOAD_BUFFER_SIZE"}) {
+        for (const char* name : {"MOONCAKE_S3_ENDPOINT",
+                                 "AWS_ENDPOINT_URL",
+                                 "MOONCAKE_S3_BUCKET",
+                                 "MOONCAKE_S3_REGION",
+                                 "AWS_REGION",
+                                 "MOONCAKE_S3_ACCESS_KEY_ID",
+                                 "AWS_ACCESS_KEY_ID",
+                                 "MOONCAKE_S3_SECRET_ACCESS_KEY",
+                                 "AWS_SECRET_ACCESS_KEY",
+                                 "MOONCAKE_S3_SESSION_TOKEN",
+                                 "AWS_SESSION_TOKEN",
+                                 "AWS_DEFAULT_REGION",
+                                 "MOONCAKE_S3_PATH_STYLE",
+                                 "MOONCAKE_S3_ANONYMOUS",
+                                 "MOONCAKE_S3_MAX_CONNECTIONS",
+                                 "MOONCAKE_S3_RECEIVE_BUFFER_SIZE",
+                                 "MOONCAKE_S3_UPLOAD_BUFFER_SIZE",
+                                 "MOONCAKE_AWS_S3_ENDPOINT",
+                                 "MOONCAKE_AWS_BUCKET_NAME",
+                                 "MOONCAKE_AWS_REGION",
+                                 "MOONCAKE_AWS_ACCESS_KEY_ID",
+                                 "MOONCAKE_AWS_SECRET_ACCESS_KEY",
+                                 "MOONCAKE_AWS_USE_HTTPS",
+                                 "MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING"}) {
             Unset(name);
         }
     }
@@ -222,6 +237,83 @@ TEST(S3AdapterConfigTest, ClampsConnectionAndBufferSettings) {
     EXPECT_EQ(config->max_connections, 1);
     EXPECT_EQ(config->receive_buffer_size, 16 * 1024);
     EXPECT_EQ(config->upload_buffer_size, 2 * 1024 * 1024);
+}
+
+TEST(S3AdapterConfigTest, FallsBackToLegacyMooncakeAwsVariables) {
+    ScopedEnvironment env;
+    env.Set("MOONCAKE_AWS_S3_ENDPOINT", "minio.example.com:9000");
+    env.Set("MOONCAKE_AWS_USE_HTTPS", "false");
+    env.Set("MOONCAKE_AWS_BUCKET_NAME", "legacy-bucket");
+    env.Set("MOONCAKE_AWS_REGION", "ap-northeast-1");
+    env.Set("MOONCAKE_AWS_ACCESS_KEY_ID", "legacy-id");
+    env.Set("MOONCAKE_AWS_SECRET_ACCESS_KEY", "legacy-secret");
+    env.Set("MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING", "false");
+    auto config = S3AdapterConfig::FromEnvironment();
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(config->endpoint, "http://minio.example.com:9000");
+    EXPECT_EQ(config->bucket, "legacy-bucket");
+    EXPECT_EQ(config->region, "ap-northeast-1");
+    EXPECT_EQ(config->access_key_id, "legacy-id");
+    EXPECT_EQ(config->access_key_secret, "legacy-secret");
+    EXPECT_TRUE(config->security_token.empty());
+    EXPECT_TRUE(config->path_style);
+}
+
+TEST(S3AdapterConfigTest, LegacyMooncakeAwsVariablesOverrideAwsVariables) {
+    ScopedEnvironment env;
+    env.Set("AWS_ENDPOINT_URL", "https://aws.example.com");
+    env.Set("AWS_REGION", "us-west-2");
+    env.Set("AWS_DEFAULT_REGION", "us-west-1");
+    env.Set("AWS_ACCESS_KEY_ID", "aws-id");
+    env.Set("AWS_SECRET_ACCESS_KEY", "aws-secret");
+    env.Set("AWS_SESSION_TOKEN", "aws-sso-token");
+    env.Set("MOONCAKE_AWS_S3_ENDPOINT", "s3.internal.example.com");
+    env.Set("MOONCAKE_AWS_BUCKET_NAME", "legacy-bucket");
+    env.Set("MOONCAKE_AWS_REGION", "eu-west-1");
+    env.Set("MOONCAKE_AWS_ACCESS_KEY_ID", "legacy-id");
+    env.Set("MOONCAKE_AWS_SECRET_ACCESS_KEY", "legacy-secret");
+    auto config = S3AdapterConfig::FromEnvironment();
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(config->endpoint, "https://s3.internal.example.com");
+    EXPECT_EQ(config->bucket, "legacy-bucket");
+    EXPECT_EQ(config->region, "eu-west-1");
+    EXPECT_EQ(config->access_key_id, "legacy-id");
+    EXPECT_EQ(config->access_key_secret, "legacy-secret");
+    EXPECT_TRUE(config->security_token.empty());
+}
+
+TEST(S3AdapterConfigTest,
+     MooncakeS3VariablesOverrideLegacyMooncakeAwsVariables) {
+    ScopedEnvironment env;
+    env.Set("MOONCAKE_AWS_S3_ENDPOINT", "legacy.example.com");
+    env.Set("MOONCAKE_AWS_BUCKET_NAME", "legacy-bucket");
+    env.Set("MOONCAKE_AWS_REGION", "legacy-region");
+    env.Set("MOONCAKE_AWS_ACCESS_KEY_ID", "legacy-id");
+    env.Set("MOONCAKE_AWS_SECRET_ACCESS_KEY", "legacy-secret");
+    env.Set("MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING", "false");
+    env.Set("MOONCAKE_S3_ENDPOINT", "https://s3.example.com");
+    env.Set("MOONCAKE_S3_BUCKET", "s3-bucket");
+    env.Set("MOONCAKE_S3_REGION", "eu-central-1");
+    env.Set("MOONCAKE_S3_ACCESS_KEY_ID", "s3-id");
+    env.Set("MOONCAKE_S3_SECRET_ACCESS_KEY", "s3-secret");
+    env.Set("MOONCAKE_S3_PATH_STYLE", "false");
+    auto config = S3AdapterConfig::FromEnvironment();
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(config->endpoint, "https://s3.example.com");
+    EXPECT_EQ(config->bucket, "s3-bucket");
+    EXPECT_EQ(config->region, "eu-central-1");
+    EXPECT_EQ(config->access_key_id, "s3-id");
+    EXPECT_EQ(config->access_key_secret, "s3-secret");
+    EXPECT_FALSE(config->path_style);
+}
+
+TEST(S3AdapterConfigTest, DoesNotMixLegacyMooncakeAwsAndAwsCredentials) {
+    ScopedEnvironment env;
+    env.Set("MOONCAKE_AWS_S3_ENDPOINT", "https://s3.example.com");
+    env.Set("MOONCAKE_AWS_BUCKET_NAME", "legacy-bucket");
+    env.Set("MOONCAKE_AWS_SECRET_ACCESS_KEY", "legacy-secret");
+    env.Set("AWS_ACCESS_KEY_ID", "aws-id");
+    EXPECT_FALSE(S3AdapterConfig::FromEnvironment().has_value());
 }
 
 }  // namespace

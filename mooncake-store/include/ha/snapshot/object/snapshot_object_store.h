@@ -24,28 +24,8 @@ struct SnapshotObjectInspection {
 };
 
 // Convert string to SnapshotObjectStoreType
-inline SnapshotObjectStoreType ParseSnapshotObjectStoreType(
-    const std::string& type_str) {
-#if defined(HAVE_AWS_SDK) || defined(HAVE_S3_ADAPTER)
-    if (type_str == "s3" || type_str == "S3") {
-        return SnapshotObjectStoreType::S3;
-    }
-#else
-    if (type_str == "s3" || type_str == "S3") {
-        throw std::invalid_argument(
-            "S3 snapshot object store requested but neither AWS SDK nor "
-            "S3 REST adapter is available. Please rebuild with HAVE_AWS_SDK "
-            "or CURL/OpenSSL, or use the 'local' object store.");
-    }
-#endif
-    if (type_str == "local" || type_str == "LOCAL") {
-        return SnapshotObjectStoreType::LOCAL_FILE;
-    }
-
-    // Unknown object store type - fail fast.
-    throw std::invalid_argument("Unknown snapshot object store type: '" +
-                                type_str + "'");
-}
+SnapshotObjectStoreType ParseSnapshotObjectStoreType(
+    const std::string& type_str);
 
 // Convert SnapshotObjectStoreType to string
 inline std::string SnapshotObjectStoreTypeToString(
@@ -72,7 +52,7 @@ class SnapshotObjectStore {
     virtual ~SnapshotObjectStore() = default;
 
     /**
-     * @brief Upload binary bytes directly from a contiguous view.
+     * @brief Upload raw bytes from a contiguous view (sole upload SPI).
      * @param key Storage key (path)
      * @param data Byte view
      * @return Empty on success, error message on failure
@@ -81,42 +61,44 @@ class SnapshotObjectStore {
         const std::string& key, std::string_view data) = 0;
 
     /**
-     * @brief Download object bytes into a string.
+     * @brief Download raw object bytes into a string (sole download SPI).
      * @param key Storage key (path)
-     * @param data Output string
+     * @param data Output byte buffer
      * @return Empty on success, error message on failure
      */
-    virtual tl::expected<void, std::string> DownloadString(
+    virtual tl::expected<void, std::string> DownloadBytes(
         const std::string& key, std::string& data) = 0;
 
-    /**
-     * @brief Upload binary data (defaults to UploadBytes; backends with large
-     * multipart upload paths may override).
-     */
-    virtual tl::expected<void, std::string> UploadBuffer(
+    // Typed convenience wrappers delegating to UploadBytes / DownloadBytes so
+    // backends only need to implement one upload/download pair. DownloadBuffer
+    // stays virtual so backends that support zero-copy/multipart buffer
+    // downloads (e.g. AWS SDK S3) can override it directly.
+    tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) {
+        if (buffer.empty()) {
+            return tl::make_unexpected("Error: Buffer is empty");
+        }
         return UploadBytes(
             key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
                                   buffer.size()));
     }
 
-    /**
-     * @brief Upload string data (defaults to UploadBytes).
-     */
-    virtual tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) {
+    tl::expected<void, std::string> UploadString(const std::string& key,
+                                                 const std::string& data) {
         return UploadBytes(key, data);
     }
 
-    /**
-     * @brief Download binary data (defaults to DownloadString; backends with
-     * chunked/multipart download paths may override).
-     */
+    tl::expected<void, std::string> DownloadString(const std::string& key,
+                                                   std::string& data) {
+        return DownloadBytes(key, data);
+    }
+
     virtual tl::expected<void, std::string> DownloadBuffer(
         const std::string& key, std::vector<uint8_t>& buffer) {
         std::string raw;
-        auto result = DownloadString(key, raw);
+        auto result = DownloadBytes(key, raw);
         if (!result) {
+            buffer.clear();
             return tl::make_unexpected(std::move(result.error()));
         }
         const auto* begin = reinterpret_cast<const uint8_t*>(raw.data());

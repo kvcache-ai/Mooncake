@@ -323,7 +323,14 @@ if(AWSSDK_FOUND)
   # Add S3 related source files
   list(APPEND MOONCAKE_STORE_MASTER_SOURCES common/s3_helper.cpp)
 else()
-  message(STATUS "AWS SDK not found, S3 functionality will be disabled")
+  if(MOONCAKE_S3_ADAPTER_ENABLED)
+    message(
+      STATUS
+        "AWS SDK not found; S3 snapshot object store will use the REST S3 adapter"
+    )
+  else()
+    message(STATUS "AWS SDK not found, S3 functionality will be disabled")
+  endif()
   set(HAVE_AWS_SDK FALSE)
 endif()
 

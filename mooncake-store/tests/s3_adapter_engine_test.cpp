@@ -330,15 +330,30 @@ std::string UniquePrefix(const std::string& suffix) {
 // Clears every variable the S3 config reads so ambient AWS_* settings on a
 // developer machine cannot leak into a test.
 void ClearS3Environment(ScopedEnvironment& environment) {
-    for (const char* name :
-         {"MOONCAKE_S3_ENDPOINT", "AWS_ENDPOINT_URL", "MOONCAKE_S3_BUCKET",
-          "MOONCAKE_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION",
-          "MOONCAKE_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID",
-          "MOONCAKE_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY",
-          "MOONCAKE_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN",
-          "MOONCAKE_S3_PATH_STYLE", "MOONCAKE_S3_ANONYMOUS",
-          "MOONCAKE_S3_MAX_CONNECTIONS", "MOONCAKE_S3_RECEIVE_BUFFER_SIZE",
-          "MOONCAKE_S3_UPLOAD_BUFFER_SIZE"}) {
+    for (const char* name : {"MOONCAKE_S3_ENDPOINT",
+                             "AWS_ENDPOINT_URL",
+                             "MOONCAKE_S3_BUCKET",
+                             "MOONCAKE_S3_REGION",
+                             "AWS_REGION",
+                             "AWS_DEFAULT_REGION",
+                             "MOONCAKE_S3_ACCESS_KEY_ID",
+                             "AWS_ACCESS_KEY_ID",
+                             "MOONCAKE_S3_SECRET_ACCESS_KEY",
+                             "AWS_SECRET_ACCESS_KEY",
+                             "MOONCAKE_S3_SESSION_TOKEN",
+                             "AWS_SESSION_TOKEN",
+                             "MOONCAKE_S3_PATH_STYLE",
+                             "MOONCAKE_S3_ANONYMOUS",
+                             "MOONCAKE_S3_MAX_CONNECTIONS",
+                             "MOONCAKE_S3_RECEIVE_BUFFER_SIZE",
+                             "MOONCAKE_S3_UPLOAD_BUFFER_SIZE",
+                             "MOONCAKE_AWS_S3_ENDPOINT",
+                             "MOONCAKE_AWS_BUCKET_NAME",
+                             "MOONCAKE_AWS_REGION",
+                             "MOONCAKE_AWS_ACCESS_KEY_ID",
+                             "MOONCAKE_AWS_SECRET_ACCESS_KEY",
+                             "MOONCAKE_AWS_USE_HTTPS",
+                             "MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING"}) {
         environment.Unset(name);
     }
     environment.Set("NO_PROXY", "127.0.0.1");

@@ -1,10 +1,13 @@
 #include "ha/standby_metadata_store.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <thread>
 #include <unordered_set>
+
+#include "thread_pool.h"
 
 namespace mooncake {
 namespace {
@@ -74,20 +77,23 @@ StandbyMetadataStore::~StandbyMetadataStore() {
     if (total_key_count_.load(std::memory_order_acquire) < kParallelThreshold) {
         return;
     }
-    std::vector<TenantStore> non_empty;
-    non_empty.reserve(kShardCount);
-    for (auto& shard : shards_) {
-        if (!shard.store.empty()) {
-            non_empty.push_back(std::move(shard.store));
-            shard.key_count = 0;
-        }
+    const size_t workers = ResolveParallelWorkerCount(kShardCount);
+    if (workers <= 1) {
+        return;
+    }
+    try {
+        ThreadPool pool(workers - 1);
+        pool.parallelFor(kShardCount,
+                         [this](size_t s) { shards_[s].store.clear(); });
+    } catch (...) {
+        // Fall back to default member destruction when worker threads cannot
+        // be spawned; never let an exception escape the destructor.
     }
     total_key_count_.store(0, std::memory_order_release);
-    ReleaseStoresParallel(std::move(non_empty));
 }
 
 void StandbyMetadataStore::ReleaseStoresParallel(
-    std::vector<TenantStore>&& stores) {
+    std::vector<TenantStore>&& stores) noexcept {
     if (stores.empty()) {
         return;
     }
@@ -96,23 +102,14 @@ void StandbyMetadataStore::ReleaseStoresParallel(
         stores.clear();
         return;
     }
-    std::atomic<size_t> next{0};
-    std::vector<std::thread> threads;
-    threads.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-        threads.emplace_back([&] {
-            while (true) {
-                const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= stores.size()) {
-                    break;
-                }
-                TenantStore drop = std::move(stores[idx]);
-                (void)drop;
-            }
+    try {
+        ThreadPool pool(workers - 1);
+        pool.parallelFor(stores.size(), [&stores](size_t idx) {
+            TenantStore drop = std::move(stores[idx]);
+            (void)drop;
         });
-    }
-    for (auto& thread : threads) {
-        thread.join();
+    } catch (...) {
+        stores.clear();
     }
 }
 
@@ -207,7 +204,6 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
         auto stored_tenant = shard.store.find(tenant);
         if (stored_tenant != shard.store.end()) {
             if (stored_tenant->second.erase(key) > 0) {
-                --shard.key_count;
                 total_key_count_.fetch_sub(1, std::memory_order_relaxed);
             }
             if (stored_tenant->second.empty()) {
@@ -218,11 +214,10 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
         auto& shard = shards_[ShardIndex(key)];
         std::lock_guard<std::mutex> shard_lock(shard.mutex);
         auto& tenant_objects = shard.store[tenant];
-        auto [it, inserted] =
-            tenant_objects.insert_or_assign(key, payload.ToStandbyMetadata());
+        auto [it, inserted] = tenant_objects.insert_or_assign(
+            key, std::move(payload).ToStandbyMetadata());
         (void)it;
         if (inserted) {
-            ++shard.key_count;
             total_key_count_.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -272,53 +267,19 @@ const std::string& NormalizeTenantRef(const std::string& tenant_id) noexcept {
     return tenant_id.empty() ? TenantId::Default().value() : tenant_id;
 }
 
-template <typename ShardT, typename MetadataT>
-bool PutMetadataIntoShardLocked(ShardT& shard, const std::string& tenant,
-                                const std::string& key, MetadataT&& metadata,
-                                int64_t& key_delta) {
-    auto [it, inserted] = shard.store[tenant].insert_or_assign(
-        key, std::forward<MetadataT>(metadata));
-    (void)it;
-    if (inserted) {
-        ++shard.key_count;
-        ++key_delta;
-    }
-    return true;
-}
-
 }  // namespace
 
 bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
                                        const std::string& key,
-                                       const StandbyObjectMetadata& metadata) {
+                                       StandbyObjectMetadata metadata) {
     const std::string& tenant = NormalizeTenantRef(tenant_id);
     auto& shard = shards_[ShardIndex(key)];
-    int64_t key_delta = 0;
-    {
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        PutMetadataIntoShardLocked(shard, tenant, key, metadata, key_delta);
-    }
-    if (key_delta > 0) {
-        total_key_count_.fetch_add(static_cast<size_t>(key_delta),
-                                   std::memory_order_relaxed);
-    }
-    return true;
-}
-
-bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
-                                       const std::string& key,
-                                       StandbyObjectMetadata&& metadata) {
-    const std::string& tenant = NormalizeTenantRef(tenant_id);
-    auto& shard = shards_[ShardIndex(key)];
-    int64_t key_delta = 0;
-    {
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        PutMetadataIntoShardLocked(shard, tenant, key, std::move(metadata),
-                                   key_delta);
-    }
-    if (key_delta > 0) {
-        total_key_count_.fetch_add(static_cast<size_t>(key_delta),
-                                   std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto [it, inserted] =
+        shard.store[tenant].insert_or_assign(key, std::move(metadata));
+    (void)it;
+    if (inserted) {
+        total_key_count_.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
 }
@@ -334,8 +295,12 @@ void StandbyMetadataStore::ApplyBatchKeyMutations(BatchKeyMutation* ops,
         auto& shard = shards_[ShardIndex(key)];
         std::lock_guard<std::mutex> lock(shard.mutex);
         if (op.is_put) {
-            PutMetadataIntoShardLocked(shard, tenant, key,
-                                       std::move(op.metadata), key_delta);
+            auto [it, inserted] = shard.store[tenant].insert_or_assign(
+                key, std::move(op.metadata));
+            (void)it;
+            if (inserted) {
+                ++key_delta;
+            }
         } else {
             auto tenant_it = shard.store.find(tenant);
             if (tenant_it == shard.store.end()) {
@@ -348,7 +313,6 @@ void StandbyMetadataStore::ApplyBatchKeyMutations(BatchKeyMutation* ops,
                 continue;
             }
             tenant_it->second.erase(obj_it);
-            --shard.key_count;
             --key_delta;
             if (tenant_it->second.empty()) {
                 shard.store.erase(tenant_it);
@@ -367,12 +331,11 @@ void StandbyMetadataStore::ApplyBatchKeyMutations(BatchKeyMutation* ops,
 bool StandbyMetadataStore::RestoreMetadata(
     const std::string& tenant_id, const std::string& key,
     const StandbyObjectMetadata& metadata) {
-    const auto tenant = NormalizeTenantId(tenant_id);
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
     auto& shard = shards_[ShardIndex(key)];
     std::lock_guard<std::mutex> lock(shard.mutex);
     const bool inserted = shard.store[tenant].emplace(key, metadata).second;
     if (inserted) {
-        ++shard.key_count;
         total_key_count_.fetch_add(1, std::memory_order_relaxed);
     }
     return inserted;
@@ -386,7 +349,7 @@ bool StandbyMetadataStore::Put(const std::string& key,
 
 std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetMetadata(
     const std::string& tenant_id, const std::string& key) const {
-    const auto tenant = NormalizeTenantId(tenant_id);
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
     const auto& shard = shards_[ShardIndex(key)];
     std::lock_guard<std::mutex> lock(shard.mutex);
     auto tenant_it = shard.store.find(tenant);
@@ -401,14 +364,13 @@ std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetMetadata(
 
 bool StandbyMetadataStore::Remove(const std::string& tenant_id,
                                   const std::string& key) {
-    const auto tenant = NormalizeTenantId(tenant_id);
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
     auto& shard = shards_[ShardIndex(key)];
     std::lock_guard<std::mutex> lock(shard.mutex);
     auto tenant_it = shard.store.find(tenant);
     if (tenant_it == shard.store.end() || tenant_it->second.erase(key) == 0) {
         return false;
     }
-    --shard.key_count;
     total_key_count_.fetch_sub(1, std::memory_order_relaxed);
     if (tenant_it->second.empty()) {
         shard.store.erase(tenant_it);
@@ -418,7 +380,7 @@ bool StandbyMetadataStore::Remove(const std::string& tenant_id,
 
 bool StandbyMetadataStore::Exists(const std::string& tenant_id,
                                   const std::string& key) const {
-    const auto tenant = NormalizeTenantId(tenant_id);
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
     const auto& shard = shards_[ShardIndex(key)];
     std::lock_guard<std::mutex> lock(shard.mutex);
     auto tenant_it = shard.store.find(tenant);
@@ -427,7 +389,7 @@ bool StandbyMetadataStore::Exists(const std::string& tenant_id,
 
 size_t StandbyMetadataStore::GetKeyCountForTenant(
     const std::string& tenant_id) const {
-    const auto tenant = NormalizeTenantId(tenant_id);
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
     size_t count = 0;
     for (const auto& shard : shards_) {
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -460,7 +422,6 @@ void StandbyMetadataStore::Clear() {
                 } else {
                     shard.store.clear();
                 }
-                shard.key_count = 0;
             }
         }
         total_key_count_.store(0, std::memory_order_release);
@@ -732,45 +693,38 @@ bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
     const size_t workers = total >= kParallelThreshold
                                ? ResolveParallelWorkerCount(kShardCount)
                                : 1;
-    if (workers <= 1) {
-        for (size_t s = 0; s < kShardCount; ++s) {
-            if (!validate_shard(s, max_replica_id)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    std::atomic<size_t> next_shard{0};
-    std::atomic<bool> failed{false};
-    std::vector<ReplicaID> worker_max(workers, 0);
-    std::vector<std::thread> threads;
-    threads.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-        threads.emplace_back([&, w] {
-            ReplicaID local_max = 0;
-            while (!failed.load(std::memory_order_relaxed)) {
-                const size_t s =
-                    next_shard.fetch_add(1, std::memory_order_relaxed);
-                if (s >= kShardCount) {
-                    break;
+    if (workers > 1) {
+        try {
+            std::atomic<bool> failed{false};
+            std::array<ReplicaID, kShardCount> shard_max{};
+            ThreadPool pool(workers - 1);
+            pool.parallelFor(kShardCount, [&](size_t s) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
                 }
+                ReplicaID local_max = 0;
                 if (!validate_shard(s, local_max)) {
                     failed.store(true, std::memory_order_release);
                     return;
                 }
+                shard_max[s] = local_max;
+            });
+            if (failed.load(std::memory_order_acquire)) {
+                return false;
             }
-            worker_max[w] = local_max;
-        });
+            for (const ReplicaID m : shard_max) {
+                max_replica_id = std::max(max_replica_id, m);
+            }
+            return true;
+        } catch (...) {
+            // Fall back to serial validation if worker threads cannot be
+            // spawned.
+        }
     }
-    for (auto& thread : threads) {
-        thread.join();
-    }
-    if (failed.load(std::memory_order_acquire)) {
-        return false;
-    }
-    for (const ReplicaID m : worker_max) {
-        max_replica_id = std::max(max_replica_id, m);
+    for (size_t s = 0; s < kShardCount; ++s) {
+        if (!validate_shard(s, max_replica_id)) {
+            return false;
+        }
     }
     return true;
 }
@@ -793,19 +747,21 @@ bool StandbyMetadataStore::DrainChunk(size_t count,
             auto object = tenant->second.extract(tenant->second.begin());
             out.push_back({tenant->first, std::move(object.key()),
                            std::move(object.mapped())});
-            --shard.key_count;
-            total_key_count_.fetch_sub(1, std::memory_order_relaxed);
             if (tenant->second.empty()) {
                 shard.store.erase(tenant);
             }
         }
     }
+    if (!out.empty()) {
+        total_key_count_.fetch_sub(out.size(), std::memory_order_relaxed);
+    }
     return true;
 }
 
-StandbyMetadataStore::SnapshotCursor
-StandbyMetadataStore::BeginSnapshotTraversal() const {
-    for (size_t s = 0; s < kShardCount; ++s) {
+void StandbyMetadataStore::AdvanceCursorToShard(SnapshotCursor& cursor,
+                                                size_t start_shard) const {
+    cursor.done_ = true;
+    for (size_t s = start_shard; s < kShardCount; ++s) {
         const auto& shard = shards_[s];
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto tenant = shard.store.cbegin();
@@ -813,13 +769,24 @@ StandbyMetadataStore::BeginSnapshotTraversal() const {
             ++tenant;
         }
         if (tenant != shard.store.cend()) {
-            return SnapshotCursor(this, s, tenant, shard.store.cend(),
-                                  tenant->second.cbegin(), false);
+            cursor.shard_index_ = s;
+            cursor.tenant_ = tenant;
+            cursor.tenant_end_ = shard.store.cend();
+            cursor.object_ = tenant->second.cbegin();
+            cursor.done_ = false;
+            return;
         }
     }
-    return SnapshotCursor(this, kShardCount, TenantStore::const_iterator(),
+    cursor.shard_index_ = kShardCount;
+}
+
+StandbyMetadataStore::SnapshotCursor
+StandbyMetadataStore::BeginSnapshotTraversal() const {
+    SnapshotCursor cursor(this, kShardCount, TenantStore::const_iterator(),
                           TenantStore::const_iterator(),
                           ObjectStore::const_iterator(), true);
+    AdvanceCursorToShard(cursor, 0);
+    return cursor;
 }
 
 bool StandbyMetadataStore::CopyNextSnapshotChunk(
@@ -857,25 +824,7 @@ bool StandbyMetadataStore::CopyNextSnapshotChunk(
             reached_shard_end = (cursor.tenant_ == cursor.tenant_end_);
         }
         if (reached_shard_end) {
-            size_t next_shard = cursor.shard_index_ + 1;
-            cursor.done_ = true;
-            for (; next_shard < kShardCount; ++next_shard) {
-                const auto& candidate = shards_[next_shard];
-                std::lock_guard<std::mutex> next_lock(candidate.mutex);
-                auto tenant = candidate.store.cbegin();
-                while (tenant != candidate.store.cend() &&
-                       tenant->second.empty()) {
-                    ++tenant;
-                }
-                if (tenant != candidate.store.cend()) {
-                    cursor.shard_index_ = next_shard;
-                    cursor.tenant_ = tenant;
-                    cursor.tenant_end_ = candidate.store.cend();
-                    cursor.object_ = tenant->second.cbegin();
-                    cursor.done_ = false;
-                    break;
-                }
-            }
+            AdvanceCursorToShard(cursor, cursor.shard_index_ + 1);
         }
     }
     return true;

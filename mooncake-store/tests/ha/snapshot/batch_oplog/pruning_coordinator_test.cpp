@@ -114,21 +114,15 @@ class RecordingObjectStore final : public SnapshotObjectStore {
         return {};
     }
 
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& bytes) override {
-        ++buffer_downloads;
-        downloaded_keys.push_back(key);
+    tl::expected<void, std::string> DownloadBytes(const std::string& key,
+                                                  std::string& value) override {
+        if (!key.ends_with(".json")) {
+            ++buffer_downloads;
+            downloaded_keys.push_back(key);
+        }
         if (key == failed_download_key) {
             return tl::make_unexpected("download failed");
         }
-        auto it = objects.find(key);
-        if (it == objects.end()) return tl::make_unexpected("missing");
-        bytes = it->second;
-        return {};
-    }
-
-    tl::expected<void, std::string> DownloadString(
-        const std::string& key, std::string& value) override {
         auto it = objects.find(key);
         if (it == objects.end()) return tl::make_unexpected("missing");
         value.assign(it->second.begin(), it->second.end());

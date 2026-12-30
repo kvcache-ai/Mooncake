@@ -26,6 +26,7 @@
 #include "etcd_helper.h"
 #include "ha/ha_types.h"
 #include "ha/leadership/master_service_supervisor.h"
+#include "ha/oplog/ha_journal.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "ha/snapshot/batch_oplog/config.h"
@@ -1872,8 +1873,10 @@ int main(int argc, char* argv[]) {
                    << "', expected json_v1, v1, binary_v2, or v2";
         return 1;
     }
-    if (master_config.oplog_max_inflight_uploads > 64) {
-        LOG(FATAL) << "oplog_max_inflight_uploads must be <= 64, got "
+    if (master_config.oplog_max_inflight_uploads >
+        mooncake::kMaxOpLogInflightUploads) {
+        LOG(FATAL) << "oplog_max_inflight_uploads must be <= "
+                   << mooncake::kMaxOpLogInflightUploads << ", got "
                    << master_config.oplog_max_inflight_uploads;
         return 1;
     }

@@ -13,6 +13,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "common/noncopyable.h"
+#include "ha/oplog/oplog_batch_committer.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "types.h"
 
@@ -32,10 +33,11 @@ struct OrderedOpLogWriterConfig {
     // 0 flushes immediately whenever a slot is available. When > 0, coalesces
     // small bursts up to batch_linger before sealing a partial batch.
     std::chrono::milliseconds batch_linger{0};
-    // 1 runs Stage 1 (if configured) inline on the writer thread without
-    // spawning prepare worker threads. Values > 1 (with a prepare callback)
-    // run Stage 1 concurrently across up to max_inflight_batches slots while
-    // Stage 2 commits strictly in batch_id order.
+    // 1 runs Stage 1 inline on the writer thread without spawning prepare
+    // worker threads. Values > 1 (when
+    // OpLogBatchCommitter::SupportsParallelPrepare() is true) run Stage 1
+    // concurrently across up to max_inflight_batches slots while Stage 2
+    // commits strictly in batch_id order.
     size_t max_inflight_batches{1};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
@@ -54,40 +56,11 @@ struct OrderedOpLogWriterTerminalState {
     uint64_t occurred_at_ms;
 };
 
-// RAII handle for one prepared OpLog batch produced in Stage 1 of the write
-// pipeline. Commit() persists it in strict batch_id order (idempotent across
-// retryable errors). Destruction automatically cleans up any uncommitted
-// external payload while preserving already-committed objects.
-class OpLogBatchWriteTxn : private NonMovable {
-   public:
-    virtual ~OpLogBatchWriteTxn() = default;
-
-    virtual ErrorCode Commit(const OpLogBatchRecord& batch,
-                             const DurablePrefix& expected_prefix) = 0;
-};
-
-// Abstract two-stage batch persistence interface for OrderedOpLogWriter.
-// When SupportsParallelPrepare() is true and max_inflight_batches > 1,
-// Prepare() runs concurrently across up to max_inflight_batches Stage-1 worker
-// threads while Commit() runs strictly in batch_id order on the writer thread.
-class OpLogBatchCommitter : private NonMovable {
-   public:
-    virtual ~OpLogBatchCommitter() = default;
-
-    virtual bool SupportsParallelPrepare() const noexcept { return true; }
-
-    // Stateless, thread-safe Stage 1: encode and (optionally) upload body.
-    virtual tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode>
-    Prepare(const OpLogBatchRecord& batch) = 0;
-};
-
 class OrderedOpLogWriter : private NonMovable {
    public:
     using DurableCallback = std::function<void(const OpLogEntry&)>;
     using TerminalCallback =
         std::function<void(const OrderedOpLogWriterTerminalState&)>;
-    using WriteBatchFn =
-        std::function<ErrorCode(const OpLogBatchRecord&, const DurablePrefix&)>;
 
     class Reservation : private NonCopyable {
        public:
@@ -119,9 +92,6 @@ class OrderedOpLogWriter : private NonMovable {
 
     OrderedOpLogWriter(OrderedOpLogWriterConfig config,
                        std::unique_ptr<OpLogBatchCommitter> committer,
-                       TerminalCallback terminal_callback = {});
-    OrderedOpLogWriter(OrderedOpLogWriterConfig config,
-                       WriteBatchFn write_batch,
                        TerminalCallback terminal_callback = {});
     virtual ~OrderedOpLogWriter();
 

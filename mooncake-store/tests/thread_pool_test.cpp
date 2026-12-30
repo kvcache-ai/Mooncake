@@ -2,8 +2,9 @@
 #include <glog/logging.h>
 #include <atomic>
 #include <chrono>
-#include <mutex>
 #include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "thread_pool.h"
 
 namespace mooncake {
@@ -152,19 +153,6 @@ TEST_F(ThreadPoolTest, ParallelForCoversAllIndicesAndPropagatesException) {
                                       }
                                   }),
                  std::runtime_error);
-}
-
-TEST_F(ThreadPoolTest, LaunchGuardJoinsBackgroundWorkersOnDestruction) {
-    ThreadPool pool(4);
-    std::atomic<size_t> finished{0};
-    {
-        auto guard = pool.launch(3, [&](size_t) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            finished.fetch_add(1, std::memory_order_relaxed);
-        });
-        EXPECT_TRUE(guard.active());
-    }
-    EXPECT_EQ(3u, finished.load());
 }
 
 }  // namespace mooncake

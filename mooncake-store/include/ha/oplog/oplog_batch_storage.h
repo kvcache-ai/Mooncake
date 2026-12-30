@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -12,8 +13,8 @@
 #include "common/noncopyable.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
+#include "ha/oplog/oplog_batch_committer.h"
 #include "ha/oplog/oplog_batch_types.h"
-#include "ha/oplog/ordered_oplog_writer.h"
 #include "types.h"
 
 namespace mooncake {
@@ -25,8 +26,10 @@ class OpLogBatchStorage : private NonMovable {
    public:
     // RAII streaming scanner over OpLog batches in strictly ascending batch_id
     // order. When external batch pointers ("MCOP") are encountered, bounded
-    // concurrent download/decode overlaps transparently with Next(). Destroying
-    // the stream early cancels and joins any in-flight prefetch workers.
+    // concurrent download/decode tasks overlap transparently with Next().
+    // Destroying the stream early cancels pending prefetch and drains any
+    // in-flight tasks.
+    // Precondition: the owning OpLogBatchStorage must outlive the BatchStream.
     class BatchStream : private NonCopyable {
        public:
         ~BatchStream();
@@ -99,6 +102,13 @@ class OpLogBatchStorage : private NonMovable {
     ErrorCode DeleteBatchesInRange(uint64_t first_id, uint64_t last_id);
 
    private:
+    enum class TxnState {
+        kStaged,
+        kCommitAmbiguous,
+        kCommitted,
+        kCleanedUp,
+    };
+
     struct StagedBatch {
         uint64_t batch_id{0};
         uint64_t first_seq{0};
@@ -119,9 +129,8 @@ class OpLogBatchStorage : private NonMovable {
     ErrorCode CommitPreparedBatch(
         const OpLogBatchRecord& batch, const StagedBatch& staged,
         const DurablePrefix& expected_prefix,
-        std::optional<ViewVersionId> producer_view_version,
-        bool& cleaned_up_on_error);
-    void CleanupStagedBatch(const StagedBatch& staged,
+        std::optional<ViewVersionId> producer_view_version, TxnState& state);
+    bool CleanupStagedBatch(const StagedBatch& staged,
                             bool check_if_committed = false) const;
     ErrorCode DecodeStoredRecord(std::string_view raw_value,
                                  uint64_t expected_batch_id,
@@ -135,6 +144,7 @@ class OpLogBatchStorage : private NonMovable {
     std::optional<size_t> external_body_threshold_bytes_;
     OpLogBatchEncoding batch_encoding_{OpLogBatchEncoding::kJsonV1};
     bool cluster_id_valid_{false};
+    std::once_flag io_pool_once_;
     std::unique_ptr<ThreadPool> io_pool_;
 };
 

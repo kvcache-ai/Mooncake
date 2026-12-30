@@ -46,53 +46,62 @@ tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
     using Legacy = S3ClientEnvironmentVariables;
     S3AdapterConfig config;
 
-    config.endpoint = ReadPrimaryOrAlias(Variables::MOONCAKE_S3_ENDPOINT,
-                                         Variables::AWS_ENDPOINT_URL);
-    if (config.endpoint.empty() &&
-        !Environ::Read(Variables::MOONCAKE_S3_ENDPOINT).has_value()) {
-        config.endpoint =
-            Environ::Read(Legacy::MOONCAKE_AWS_S3_ENDPOINT).value_or("");
-        if (!config.endpoint.empty() &&
-            !boost::algorithm::istarts_with(config.endpoint, "http://") &&
+    // Endpoint: MOONCAKE_S3_ENDPOINT, then legacy MOONCAKE_AWS_S3_ENDPOINT,
+    // then AWS_ENDPOINT_URL.
+    if (auto endpoint = Environ::Read(Variables::MOONCAKE_S3_ENDPOINT)) {
+        config.endpoint = std::move(*endpoint);
+    } else if (auto legacy_endpoint =
+                   Environ::Read(Legacy::MOONCAKE_AWS_S3_ENDPOINT);
+               legacy_endpoint && !legacy_endpoint->empty()) {
+        config.endpoint = std::move(*legacy_endpoint);
+        if (!boost::algorithm::istarts_with(config.endpoint, "http://") &&
             !boost::algorithm::istarts_with(config.endpoint, "https://")) {
             const bool https =
                 Environ::ReadOr(Legacy::MOONCAKE_AWS_USE_HTTPS, true);
             config.endpoint =
                 (https ? "https://" : "http://") + config.endpoint;
         }
+    } else {
+        config.endpoint =
+            Environ::Read(Variables::AWS_ENDPOINT_URL).value_or("");
     }
     config.bucket = ReadPrimaryOrAlias(Variables::MOONCAKE_S3_BUCKET,
                                        Legacy::MOONCAKE_AWS_BUCKET_NAME);
 
-    // Region: MOONCAKE_S3_REGION, then AWS_REGION, then AWS_DEFAULT_REGION
-    // (the order the AWS CLI and SDKs use), then MOONCAKE_AWS_REGION, then
-    // us-east-1.
+    // Region: MOONCAKE_S3_REGION, then legacy MOONCAKE_AWS_REGION, then
+    // AWS_REGION, then AWS_DEFAULT_REGION, then us-east-1.
     if (auto region = Environ::Read(Variables::MOONCAKE_S3_REGION)) {
         config.region = *region;
+    } else if (auto legacy_region = Environ::Read(Legacy::MOONCAKE_AWS_REGION);
+               legacy_region && !legacy_region->empty()) {
+        config.region = *legacy_region;
     } else if (auto aws_region = Environ::Read(Variables::AWS_REGION)) {
         config.region = *aws_region;
     } else if (auto aws_default_region =
                    Environ::Read(Variables::AWS_DEFAULT_REGION)) {
         config.region = *aws_default_region;
-    } else if (auto legacy_region =
-                   Environ::Read(Legacy::MOONCAKE_AWS_REGION)) {
-        config.region = *legacy_region;
     } else {
-        LOG(WARNING) << "S3 region not set (MOONCAKE_S3_REGION, AWS_REGION or "
+        LOG(WARNING) << "S3 region not set (MOONCAKE_S3_REGION, "
+                        "MOONCAKE_AWS_REGION, AWS_REGION or "
                         "AWS_DEFAULT_REGION); signing for "
                      << config.region
                      << ". Requests to a bucket in another AWS region will "
                         "fail.";
     }
 
-    // Credentials come from one source as a set. If either MOONCAKE_S3_ key
-    // variable is set, the key, secret and session token are all read from
-    // MOONCAKE_S3_*; otherwise all three come from AWS_*. Mixing sources would
-    // let an unrelated AWS_SESSION_TOKEN (for example from aws sso) ride along
-    // with static keys and fail every request.
+    // Credentials come from one source as a set: MOONCAKE_S3_*, then legacy
+    // MOONCAKE_AWS_*, then AWS_*. Mixing sources would let an unrelated
+    // AWS_SESSION_TOKEN (for example from aws sso) ride along with static keys
+    // and fail every request.
     const bool mooncake_credentials =
         Environ::Read(Variables::MOONCAKE_S3_ACCESS_KEY_ID).has_value() ||
         Environ::Read(Variables::MOONCAKE_S3_SECRET_ACCESS_KEY).has_value();
+    const auto legacy_access_key_id =
+        Environ::Read(Legacy::MOONCAKE_AWS_ACCESS_KEY_ID).value_or("");
+    const auto legacy_secret_access_key =
+        Environ::Read(Legacy::MOONCAKE_AWS_SECRET_ACCESS_KEY).value_or("");
+    const bool legacy_credentials =
+        !legacy_access_key_id.empty() || !legacy_secret_access_key.empty();
     if (mooncake_credentials) {
         config.access_key_id =
             Environ::Read(Variables::MOONCAKE_S3_ACCESS_KEY_ID).value_or("");
@@ -101,6 +110,10 @@ tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
                 .value_or("");
         config.security_token =
             Environ::Read(Variables::MOONCAKE_S3_SESSION_TOKEN).value_or("");
+    } else if (legacy_credentials) {
+        config.access_key_id = legacy_access_key_id;
+        config.access_key_secret = legacy_secret_access_key;
+        config.security_token.clear();
     } else {
         config.access_key_id =
             Environ::Read(Variables::AWS_ACCESS_KEY_ID).value_or("");
@@ -108,14 +121,6 @@ tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
             Environ::Read(Variables::AWS_SECRET_ACCESS_KEY).value_or("");
         config.security_token =
             Environ::Read(Variables::AWS_SESSION_TOKEN).value_or("");
-        if (config.access_key_id.empty() && config.access_key_secret.empty()) {
-            config.access_key_id =
-                Environ::Read(Legacy::MOONCAKE_AWS_ACCESS_KEY_ID).value_or("");
-            config.access_key_secret =
-                Environ::Read(Legacy::MOONCAKE_AWS_SECRET_ACCESS_KEY)
-                    .value_or("");
-            config.security_token.clear();
-        }
     }
     boost::algorithm::trim(config.security_token);
 

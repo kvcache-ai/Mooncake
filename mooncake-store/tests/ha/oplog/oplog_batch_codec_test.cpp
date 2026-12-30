@@ -303,11 +303,17 @@ TEST(OpLogBatchRecordCodecTest, EncodesCompactArraySchemaInJsonV1) {
     EXPECT_EQ(std::string("\0binary", 7), out.entries[0].payload);
 }
 
-TEST(OpLogBatchRecordCodecTest, EncodesBinaryV2FrameByDefault) {
+TEST(OpLogBatchRecordCodecTest, EncodesBinaryV2Frame) {
     const std::string raw_payload("\0binary\xFF\x01payload", 16);
     const auto batch =
         MakeBatch(3, {MakeEntry(10, OpType::PUT_END, "key", raw_payload)});
-    const auto encoded = EncodeOpLogBatchRecord(batch);
+    // Default encoding remains legacy json_v1 for backward compatibility.
+    const auto default_encoded = EncodeOpLogBatchRecord(batch);
+    ASSERT_FALSE(default_encoded.empty());
+    EXPECT_EQ('[', default_encoded.front());
+
+    const auto encoded =
+        EncodeOpLogBatchRecord(batch, OpLogBatchEncoding::kBinaryV2);
 
     ASSERT_GE(encoded.size(), 14u);
     EXPECT_EQ("MCOB", encoded.substr(0, 4));
@@ -360,7 +366,8 @@ TEST(OpLogBatchRecordCodecTest, RoundTripsMultiEntryBatch) {
 }
 
 TEST(OpLogBatchRecordCodecTest, RejectsCorruptedBinaryV2ChecksumAndHeader) {
-    auto encoded = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}));
+    auto encoded = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}),
+                                          OpLogBatchEncoding::kBinaryV2);
 
     // Flip a payload byte without updating checksum.
     auto bad_payload = encoded;
@@ -391,11 +398,44 @@ TEST(OpLogBatchRecordCodecTest, RejectsCorruptedBinaryV2ChecksumAndHeader) {
         zero_id[zero_id.size() - 4 + i] =
             static_cast<char>((csum >> (i * 8)) & 0xFFu);
     EXPECT_FALSE(DecodeOpLogBatchRecord(zero_id, &out, &reason));
+
+    // Crafted frame with valid checksum whose entry_count exceeds the body size
+    // must fail cleanly without reserving gigabytes.
+    std::string oversized(44, '\0');
+    oversized[0] = 'M';
+    oversized[1] = 'C';
+    oversized[2] = 'O';
+    oversized[3] = 'B';
+    oversized[4] = 2;
+    oversized[5] = 0;
+    oversized[6] = 30;   // body_len = 30
+    oversized[10] = 30;  // header_len = 30
+    oversized[12] = 1;   // batch_id = 1
+    oversized[20] = 1;   // first_seq = 1
+    // last_seq = 0xFFFFFFFF (matches entry_count = 0xFFFFFFFF)
+    oversized[28] = static_cast<char>(0xFF);
+    oversized[29] = static_cast<char>(0xFF);
+    oversized[30] = static_cast<char>(0xFF);
+    oversized[31] = static_cast<char>(0xFF);
+    oversized[36] = static_cast<char>(0xFF);
+    oversized[37] = static_cast<char>(0xFF);
+    oversized[38] = static_cast<char>(0xFF);
+    oversized[39] = static_cast<char>(0xFF);
+    const uint32_t oversized_csum =
+        static_cast<uint32_t>(XXH32(oversized.data(), 40, 0));
+    for (int i = 0; i < 4; ++i) {
+        oversized[40 + i] =
+            static_cast<char>((oversized_csum >> (i * 8)) & 0xFFu);
+    }
+    EXPECT_NO_THROW(
+        EXPECT_FALSE(DecodeOpLogBatchRecord(oversized, &out, &reason)));
+    EXPECT_NE(std::string::npos, reason.find("entry_count"));
 }
 
 TEST(OpLogBatchRecordCodecTest,
      BinaryV2SkipsOptionalTlvAndRejectsCriticalTlvExtensions) {
-    auto base = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}));
+    auto base = EncodeOpLogBatchRecord(MakeBatch(3, {MakeEntry(10)}),
+                                       OpLogBatchEncoding::kBinaryV2);
     // Strip 4-byte checksum trailer so we can append a TLV extension into the
     // batch header (offset 10 is header_len = 30, body starts at 10).
     auto build_with_header_tlv = [&](uint8_t tag, std::string ext_val) {

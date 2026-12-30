@@ -6,6 +6,7 @@
 #include <json/json.h>  // CentOS
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -18,6 +19,7 @@
 
 #include "etcd_helper.h"
 #include "ha/kv/etcd_ha_kv_backend.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
@@ -45,7 +47,29 @@ void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program
               << " <verify|summary|wait|dump> --cluster_id=ID "
                  "[--endpoints=HOST:PORT] "
-                 "[--snapshot_object_store_type=local|s3]\n";
+                 "[--snapshot_object_store_type=local|s3 (verify|wait|dump)]\n";
+}
+
+bool CreateOptionalExternalBodyStore(
+    std::unique_ptr<SnapshotObjectStore>& external_body_store) {
+    external_body_store.reset();
+    if (FLAGS_snapshot_object_store_type.empty()) {
+        return true;
+    }
+    try {
+        const auto type =
+            ParseSnapshotObjectStoreType(FLAGS_snapshot_object_store_type);
+        external_body_store = SnapshotObjectStore::Create(type);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to initialize snapshot object store: "
+                   << e.what();
+        return false;
+    }
+    if (!external_body_store) {
+        LOG(ERROR) << "Snapshot object store creation returned null";
+        return false;
+    }
+    return true;
 }
 
 void PrintTextReport(const OpLogAuditReport& report) {
@@ -90,6 +114,49 @@ int RunAudit(const std::string& command, const std::string& cluster_id,
             report.truncated_errors = true;
         }
     }
+    if (command == "verify") {
+        if (!FLAGS_snapshot_object_store_type.empty()) {
+            std::unique_ptr<SnapshotObjectStore> external_body_store;
+            if (!CreateOptionalExternalBodyStore(external_body_store)) {
+                return 1;
+            }
+            OpLogBatchStorage storage(cluster_id, backend,
+                                      *external_body_store);
+            auto stream = storage.ScanBatchesAfter(
+                0, static_cast<size_t>(FLAGS_max_batches));
+            uint64_t last_verified_batch_id = 0;
+            while (auto batch = stream.Next()) {
+                last_verified_batch_id = batch->batch_id;
+            }
+            if (stream.status() != ErrorCode::OK) {
+                report.ok = false;
+                const std::string detail =
+                    "external batch body verification failed after batch " +
+                    std::to_string(last_verified_batch_id) + ": " +
+                    toString(stream.status());
+                if (report.errors.size() < 100) {
+                    report.errors.push_back(detail);
+                } else {
+                    report.truncated_errors = true;
+                }
+            }
+        } else {
+            const bool has_external_pointer = std::any_of(
+                input.kvs.begin(), input.kvs.end(),
+                [](const KvPair& kv) { return IsOpLogBatchPointer(kv.value); });
+            if (has_external_pointer) {
+                report.ok = false;
+                if (report.errors.size() < 100) {
+                    report.errors.push_back(
+                        "external OpLog batch bodies detected; pass "
+                        "--snapshot_object_store_type to verify external "
+                        "payloads");
+                } else {
+                    report.truncated_errors = true;
+                }
+            }
+        }
+    }
     if (FLAGS_json) {
         std::cout << OpLogAuditReportToJson(report) << '\n';
     } else {
@@ -132,20 +199,8 @@ int RunDump(const std::string& cluster_id, HaKvBackend& backend) {
     }
 
     std::unique_ptr<SnapshotObjectStore> external_body_store;
-    if (!FLAGS_snapshot_object_store_type.empty()) {
-        try {
-            const auto type =
-                ParseSnapshotObjectStoreType(FLAGS_snapshot_object_store_type);
-            external_body_store = SnapshotObjectStore::Create(type);
-        } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to initialize snapshot object store: "
-                       << e.what();
-            return 1;
-        }
-        if (!external_body_store) {
-            LOG(ERROR) << "Snapshot object store creation returned null";
-            return 1;
-        }
+    if (!CreateOptionalExternalBodyStore(external_body_store)) {
+        return 1;
     }
 
     auto storage =
@@ -213,6 +268,11 @@ int main(int argc, char** argv) {
     if (command != "verify" && command != "summary" && command != "wait" &&
         command != "dump") {
         mooncake::PrintUsage(argv[0]);
+        return 1;
+    }
+    if (command == "summary" && !FLAGS_snapshot_object_store_type.empty()) {
+        LOG(ERROR) << "--snapshot_object_store_type is only supported for "
+                      "'verify', 'wait', and 'dump' commands";
         return 1;
     }
     if (FLAGS_max_batches == 0 ||

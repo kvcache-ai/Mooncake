@@ -19,6 +19,7 @@
 
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "test_batch_committer.h"
 
 namespace mooncake::test {
 namespace {
@@ -562,8 +563,8 @@ TEST(OrderedOpLogWriterPipelineTest, DecoupledPendingQueueAndByteCapSealing) {
 
     OrderedOpLogWriter writer(
         cfg,
-        [&](const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) -> ErrorCode {
+        MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                            const DurablePrefix& expected_prefix) -> ErrorCode {
             std::unique_lock<std::mutex> lock(mu);
             EXPECT_EQ(batch.batch_id, expected_prefix.batch_id + 1);
             EXPECT_EQ(batch.first_seq, expected_prefix.last_seq + 1);
@@ -573,7 +574,7 @@ TEST(OrderedOpLogWriterPipelineTest, DecoupledPendingQueueAndByteCapSealing) {
             written.push_back(batch);
             cv.notify_all();
             return ErrorCode::OK;
-        });
+        }));
     std::shared_ptr<void> unblock_guard(nullptr, [&](void*) {
         std::lock_guard<std::mutex> lock(mu);
         block_writes = false;
@@ -644,13 +645,13 @@ TEST(OrderedOpLogWriterPipelineTest,
     cfg.batch_linger = std::chrono::milliseconds(5000);
 
     OrderedOpLogWriter writer(
-        cfg,
-        [&](const OpLogBatchRecord& batch, const DurablePrefix&) -> ErrorCode {
+        cfg, MakeFnCommitter([&](const OpLogBatchRecord& batch,
+                                 const DurablePrefix&) -> ErrorCode {
             std::lock_guard<std::mutex> lock(mu);
             batch_sizes.push_back(batch.entries.size());
             cv.notify_all();
             return ErrorCode::OK;
-        });
+        }));
     writer.Start();
 
     // Filling max_entries_per_batch=4 flushes immediately despite 5s linger.
@@ -1058,6 +1059,63 @@ TEST(HaJournalTest, ValidatesUploadLimitEncodingAndExternalBodyRollback) {
               ErrorCode::ETCD_KEY_NOT_EXIST);
     EXPECT_FALSE(fs::exists(dir / ptr.body_key));
     j.Stop();
+}
+
+TEST(HaJournalTest, ToleratesUnusableExternalStoreWhenExternalBodyDisabled) {
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    HaJournalConfig cfg{
+        .enabled = true,
+        .cluster_id = "tolerate_store",
+        .enable_external_body = false,
+        .external_body_object_store_type = "invalid_store_type",
+    };
+
+    // Residual/unusable snapshot_object_store_type must not block pure-OpLog
+    // startup when enable_external_body=false (matching StandbyController).
+    {
+        HaJournal journal(cfg);
+        ASSERT_EQ(journal.Initialize(backend), ErrorCode::OK);
+        auto seq =
+            journal.Append(MakeEntry(OpType::PUT_END, "default", "k1", "v1"));
+        ASSERT_TRUE(seq.has_value());
+        auto done = std::make_shared<std::promise<ErrorCode>>();
+        auto fut = done->get_future();
+        [[maybe_unused]] auto w = journal.AwaitDurable(*seq).thenValue(
+            [done](ErrorCode err) { done->set_value(err); });
+        ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        EXPECT_EQ(fut.get(), ErrorCode::OK);
+        journal.Stop();
+    }
+
+    // Enabling external offload with the same invalid store type still fails
+    // closed.
+    cfg.enable_external_body = true;
+    EXPECT_EQ(HaJournal(cfg).Prepare(backend), ErrorCode::INVALID_PARAMS);
+
+    // Historical MCOP pointers in etcd still fail closed on startup when the
+    // external store could not be instantiated.
+    auto mcop_backend = std::make_shared<InMemoryHaKvBackend>();
+    ASSERT_EQ(mcop_backend->Put(BuildDurablePrefixKey("mcop_fail_closed"),
+                                EncodeDurablePrefix({1, 1})),
+              ErrorCode::OK);
+    ASSERT_EQ(mcop_backend->Put(BuildBatchRecordKey("mcop_fail_closed", 1),
+                                EncodeOpLogBatchPointer(
+                                    {.batch_id = 1,
+                                     .first_seq = 1,
+                                     .last_seq = 1,
+                                     .body_size = 64,
+                                     .body_checksum = 1,
+                                     .body_key = "mcop_fail_closed/1.mcob"})),
+              ErrorCode::OK);
+    HaJournalConfig mcop_cfg{
+        .enabled = true,
+        .cluster_id = "mcop_fail_closed",
+        .enable_external_body = false,
+        .external_body_object_store_type = "invalid_store_type",
+    };
+    EXPECT_EQ(HaJournal(mcop_cfg).Prepare(mcop_backend),
+              ErrorCode::INTERNAL_ERROR);
 }
 
 }  // namespace

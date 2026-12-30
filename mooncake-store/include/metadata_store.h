@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "replica.h"
@@ -124,7 +125,7 @@ struct MetadataPayload {
              kv_cache_kind);
 
     // Convert to StandbyObjectMetadata
-    StandbyObjectMetadata ToStandbyMetadata() const {
+    StandbyObjectMetadata ToStandbyMetadata() const& {
         StandbyObjectMetadata meta;
         meta.client_id = client_id;
         meta.size = size;
@@ -135,6 +136,26 @@ struct MetadataPayload {
         meta.data_type = data_type.value_or(ObjectDataType::UNKNOWN);
         meta.hard_pinned = hard_pinned.value_or(false);
         meta.residency_affinity_id = residency_affinity_id.value_or("");
+        meta.kv_cache_kind = kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED);
+        return meta;
+    }
+
+    StandbyObjectMetadata ToStandbyMetadata() && {
+        StandbyObjectMetadata meta;
+        meta.client_id = client_id;
+        meta.size = size;
+        meta.replicas = std::move(replicas);
+        meta.group_id =
+            group_id.has_value() ? std::move(group_id.value()) : std::string{};
+        meta.session_id = session_id.has_value() ? std::move(session_id.value())
+                                                 : std::string{};
+        meta.object_checksum = object_checksum;
+        meta.data_type = data_type.value_or(ObjectDataType::UNKNOWN);
+        meta.hard_pinned = hard_pinned.value_or(false);
+        meta.residency_affinity_id =
+            residency_affinity_id.has_value()
+                ? std::move(residency_affinity_id.value())
+                : std::string{};
         meta.kv_cache_kind = kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED);
         return meta;
     }
@@ -194,13 +215,7 @@ class MetadataStore {
     // NEW: tenant-aware methods (primary API)
     virtual bool PutMetadata(const std::string& tenant_id,
                              const std::string& key,
-                             const StandbyObjectMetadata& metadata) = 0;
-    virtual bool PutMetadata(const std::string& tenant_id,
-                             const std::string& key,
-                             StandbyObjectMetadata&& metadata) {
-        return PutMetadata(tenant_id, key,
-                           static_cast<const StandbyObjectMetadata&>(metadata));
-    }
+                             StandbyObjectMetadata metadata) = 0;
     virtual bool SupportsConcurrentShardApply() const noexcept { return false; }
     virtual size_t ShardIndexForKey(std::string_view /*key*/) const noexcept {
         return 0;
@@ -228,8 +243,8 @@ class MetadataStore {
 
     // DEPRECATED: key-only overloads delegate to tenant-aware with "default"
     virtual bool PutMetadata(const std::string& key,
-                             const StandbyObjectMetadata& metadata) {
-        return PutMetadata("default", key, metadata);
+                             StandbyObjectMetadata metadata) {
+        return PutMetadata("default", key, std::move(metadata));
     }
     virtual std::optional<StandbyObjectMetadata> GetMetadata(
         const std::string& key) const {

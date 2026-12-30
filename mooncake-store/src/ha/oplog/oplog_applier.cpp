@@ -46,6 +46,76 @@ bool IsKeyScopedOp(OpType op_type) noexcept {
            op_type == OpType::REMOVE;
 }
 
+size_t FindContiguousKeyScopedRunEnd(const std::vector<OpLogEntry>& entries,
+                                     size_t start, uint64_t max_seq) {
+    size_t run_end = start + 1;
+    uint64_t prev_seq = entries[start].sequence_id;
+    while (run_end < entries.size() &&
+           prev_seq != std::numeric_limits<uint64_t>::max()) {
+        const auto& next = entries[run_end];
+        if (next.sequence_id > max_seq || next.sequence_id != prev_seq + 1 ||
+            !IsKeyScopedOp(next.op_type)) {
+            break;
+        }
+        prev_seq = next.sequence_id;
+        ++run_end;
+    }
+    return run_end;
+}
+
+struct PutEndDecodeStatus {
+    enum class Kind : uint8_t {
+        kOk = 0,
+        kEmptyPayload,
+        kDeserializeFailed,
+    };
+    Kind kind{Kind::kOk};
+    int error_code{0};
+};
+
+PutEndDecodeStatus DecodePutEndPayload(const OpLogEntry& entry,
+                                       StandbyObjectMetadata& metadata) {
+    if (entry.payload.empty()) {
+        return {.kind = PutEndDecodeStatus::Kind::kEmptyPayload};
+    }
+    MetadataPayload payload;
+    const auto result = struct_pack::deserialize_to(payload, entry.payload);
+    if (result != struct_pack::errc::ok) {
+        return {.kind = PutEndDecodeStatus::Kind::kDeserializeFailed,
+                .error_code = static_cast<int>(result)};
+    }
+    metadata = std::move(payload).ToStandbyMetadata();
+    return {};
+}
+
+void LogPutEndDecodeIssue(const OpLogEntry& entry,
+                          const PutEndDecodeStatus& status) {
+    if (status.kind == PutEndDecodeStatus::Kind::kEmptyPayload) {
+        LOG(WARNING) << "OpLogApplier: PUT_END without payload, key="
+                     << entry.object_key
+                     << ", sequence_id=" << entry.sequence_id;
+    } else if (status.kind == PutEndDecodeStatus::Kind::kDeserializeFailed) {
+        LOG(ERROR) << "OpLogApplier: failed to deserialize payload for key="
+                   << entry.object_key << ", sequence_id=" << entry.sequence_id
+                   << ", payload_size=" << entry.payload.size()
+                   << ", error_code=" << status.error_code;
+    }
+}
+
+void LogRemoveMissed(const OpLogEntry& entry) {
+    if (entry.op_type == OpType::PUT_REVOKE) {
+        LOG(WARNING) << "OpLogApplier: failed to Remove key="
+                     << entry.object_key
+                     << " in PUT_REVOKE, sequence_id=" << entry.sequence_id
+                     << " (key may not exist)";
+    } else {
+        LOG(WARNING) << "OpLogApplier: failed to Remove key="
+                     << entry.object_key
+                     << ", sequence_id=" << entry.sequence_id
+                     << " (key may not exist)";
+    }
+}
+
 }  // namespace
 
 OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
@@ -166,32 +236,127 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         return false;
     }
 
-    // Update expected sequence ID
-    expected_sequence_id_.store(entry.sequence_id + 1);
-
-    // Update metrics
-    HAMetricManager::instance().inc_oplog_applied_entries();
-    HAMetricManager::instance().set_oplog_applied_sequence_id(
-        static_cast<int64_t>(entry.sequence_id));
-
+    AdvanceAppliedSequence(entry.sequence_id, 1);
     return true;
 }
 
-size_t OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries) {
-    size_t applied_count = 0;
-    for (const auto& entry : entries) {
-        if (ApplyOpLogEntry(entry)) {
-            applied_count++;
+void OpLogApplier::AdvanceAppliedSequence(uint64_t last_seq, size_t count) {
+    expected_sequence_id_.store(last_seq + 1);
+    HAMetricManager::instance().inc_oplog_applied_entries(
+        static_cast<int64_t>(count));
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
+        static_cast<int64_t>(last_seq));
+}
+
+bool OpLogApplier::ApplySerialRange(const std::vector<OpLogEntry>& entries,
+                                    size_t begin, size_t end,
+                                    size_t& applied_entries) {
+    for (size_t i = begin; i < end; ++i) {
+        if (!ApplyOpLogEntry(entries[i])) {
+            return false;
         }
+        ++applied_entries;
     }
-    return applied_count;
+    return true;
+}
+
+bool OpLogApplier::ApplyKeyScopedRun(const std::vector<OpLogEntry>& entries,
+                                     size_t begin, size_t end,
+                                     size_t& applied_entries) {
+    const size_t run_len = end - begin;
+    if (!metadata_store_->SupportsConcurrentShardApply() ||
+        run_len < kMinParallelApplyRun) {
+        return ApplySerialRange(entries, begin, end, applied_entries);
+    }
+
+    auto& pool = EnsureWorkerPool();
+    const size_t workers =
+        std::max<size_t>(1, std::min(pool.size() + 1, run_len / 32));
+
+    std::vector<MetadataStore::BatchKeyMutation> mutations(run_len);
+    std::vector<uint8_t> buckets(run_len, 0);
+    std::vector<PutEndDecodeStatus> decode_status(run_len);
+    std::atomic<size_t> first_error{run_len};
+
+    // Phase 1: validate size/checksum, decode payload, and map shard bucket.
+    pool.parallelFor(workers, [&](size_t w) {
+        const size_t slice_begin = (run_len * w) / workers;
+        const size_t slice_end = (run_len * (w + 1)) / workers;
+        for (size_t k = slice_begin; k < slice_end; ++k) {
+            if (k >= first_error.load(std::memory_order_relaxed)) {
+                break;
+            }
+            const auto& entry = entries[begin + k];
+            std::string size_reason;
+            if (!ValidateOpLogEntrySize(entry, &size_reason) ||
+                !VerifyOpLogChecksum(entry)) {
+                size_t observed = first_error.load(std::memory_order_relaxed);
+                while (k < observed &&
+                       !first_error.compare_exchange_weak(
+                           observed, k, std::memory_order_release,
+                           std::memory_order_relaxed)) {
+                }
+                break;
+            }
+            auto& mut = mutations[k];
+            mut.tenant_id = &entry.tenant_id;
+            mut.key = &entry.object_key;
+            mut.is_put = (entry.op_type == OpType::PUT_END);
+            buckets[k] = static_cast<uint8_t>(
+                metadata_store_->ShardIndexForKey(entry.object_key) % workers);
+            if (mut.is_put) {
+                decode_status[k] = DecodePutEndPayload(entry, mut.metadata);
+            }
+        }
+    });
+
+    const size_t err_offset = first_error.load(std::memory_order_acquire);
+    if (err_offset < run_len) {
+        // Replay up to the first failing entry serially to preserve exact
+        // prefix semantics, error logs, and checksum metrics.
+        ApplySerialRange(entries, begin, begin + err_offset + 1,
+                         applied_entries);
+        return false;
+    }
+
+    // Phase 2: scatter into per-worker disjoint-shard buckets in sequence
+    // order and emit any decode warnings in deterministic order.
+    std::vector<std::vector<size_t>> worker_indices(workers);
+    const size_t reserve_hint = run_len / workers + 32;
+    for (auto& slice : worker_indices) {
+        slice.reserve(reserve_hint);
+    }
+    for (size_t k = 0; k < run_len; ++k) {
+        if (decode_status[k].kind != PutEndDecodeStatus::Kind::kOk) {
+            LogPutEndDecodeIssue(entries[begin + k], decode_status[k]);
+        }
+        worker_indices[buckets[k]].push_back(k);
+    }
+
+    // Phase 3: apply disjoint shard slices with zero cross-worker contention.
+    pool.parallelFor(workers, [&](size_t w) {
+        const auto& slice = worker_indices[w];
+        if (slice.empty()) {
+            return;
+        }
+        metadata_store_->ApplyBatchKeyMutations(mutations.data(), slice.data(),
+                                                slice.size());
+        for (size_t k : slice) {
+            if (mutations[k].remove_missed) {
+                LogRemoveMissed(entries[begin + k]);
+            }
+        }
+    });
+
+    AdvanceAppliedSequence(entries[end - 1].sequence_id, run_len);
+    applied_entries += run_len;
+    return true;
 }
 
 bool OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries,
                                      uint64_t max_seq,
-                                     size_t& applied_entries) {
-    applied_entries = 0;
-    const bool can_parallel = metadata_store_->SupportsConcurrentShardApply();
+                                     size_t* applied_entries) {
+    size_t applied = 0;
     size_t idx = 0;
     while (idx < entries.size()) {
         const auto& head = entries[idx];
@@ -204,174 +369,31 @@ bool OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries,
             ++idx;
             continue;
         }
-        if (IsSequenceNewer(head.sequence_id, expected)) {
-            return ApplyOpLogEntry(head);
-        }
-        if (!can_parallel || !IsKeyScopedOp(head.op_type)) {
+        if (IsSequenceNewer(head.sequence_id, expected) ||
+            !IsKeyScopedOp(head.op_type)) {
             if (!ApplyOpLogEntry(head)) {
+                if (applied_entries != nullptr) {
+                    *applied_entries = applied;
+                }
                 return false;
             }
-            ++applied_entries;
+            ++applied;
             ++idx;
             continue;
         }
 
-        // Collect a maximal contiguous run of key-scoped entries with strictly
-        // increasing sequence_ids starting at `expected`.
-        size_t run_end = idx + 1;
-        uint64_t prev_seq = head.sequence_id;
-        while (run_end < entries.size() &&
-               prev_seq != std::numeric_limits<uint64_t>::max()) {
-            const auto& next = entries[run_end];
-            if (next.sequence_id > max_seq ||
-                next.sequence_id != prev_seq + 1 ||
-                !IsKeyScopedOp(next.op_type)) {
-                break;
-            }
-            prev_seq = next.sequence_id;
-            ++run_end;
-        }
-
-        const size_t run_len = run_end - idx;
-        if (run_len < kMinParallelApplyRun) {
-            for (size_t j = idx; j < run_end; ++j) {
-                if (!ApplyOpLogEntry(entries[j])) {
-                    return false;
-                }
-                ++applied_entries;
-            }
-            idx = run_end;
-            continue;
-        }
-
-        auto& pool = EnsureWorkerPool();
-        const size_t workers = std::min(pool.size() + 1, run_len / 32);
-
-        std::vector<MetadataStore::BatchKeyMutation> mutations(run_len);
-        std::vector<uint8_t> buckets(run_len, 0);
-        std::vector<uint8_t> warn_flags(run_len, 0);
-        std::atomic<size_t> first_error{run_len};
-
-        // Phase 1 (parallel, read-only): validate size, verify checksum,
-        // deserialize PUT_END payload, and compute target shard bucket.
-        pool.parallelFor(workers, [&](size_t w) {
-            const size_t begin = (run_len * w) / workers;
-            const size_t end = (run_len * (w + 1)) / workers;
-            for (size_t k = begin; k < end; ++k) {
-                if (k >= first_error.load(std::memory_order_relaxed)) {
-                    break;
-                }
-                const auto& e = entries[idx + k];
-                std::string size_reason;
-                if (!ValidateOpLogEntrySize(e, &size_reason) ||
-                    !VerifyOpLogChecksum(e)) {
-                    size_t observed =
-                        first_error.load(std::memory_order_relaxed);
-                    while (k < observed &&
-                           !first_error.compare_exchange_weak(
-                               observed, k, std::memory_order_release,
-                               std::memory_order_relaxed)) {
-                    }
-                    break;
-                }
-                auto& mut = mutations[k];
-                mut.tenant_id = &e.tenant_id;
-                mut.key = &e.object_key;
-                buckets[k] = static_cast<uint8_t>(
-                    metadata_store_->ShardIndexForKey(e.object_key) % workers);
-                if (e.op_type == OpType::PUT_END) {
-                    mut.is_put = true;
-                    if (e.payload.empty()) {
-                        warn_flags[k] = 1;
-                    } else {
-                        MetadataPayload payload;
-                        if (struct_pack::deserialize_to(payload, e.payload) ==
-                            struct_pack::errc::ok) {
-                            mut.metadata = payload.ToStandbyMetadata();
-                        } else {
-                            warn_flags[k] = 2;
-                        }
-                    }
-                } else {
-                    mut.is_put = false;
-                }
-            }
-        });
-
-        const size_t err_offset = first_error.load(std::memory_order_acquire);
-        if (err_offset < run_len) {
-            // Preserve exact serial prefix semantics, error logs, and checksum
-            // metrics up to the first failing entry.
-            for (size_t k = 0; k <= err_offset; ++k) {
-                if (!ApplyOpLogEntry(entries[idx + k])) {
-                    return false;
-                }
-                ++applied_entries;
+        const size_t run_end =
+            FindContiguousKeyScopedRunEnd(entries, idx, max_seq);
+        if (!ApplyKeyScopedRun(entries, idx, run_end, applied)) {
+            if (applied_entries != nullptr) {
+                *applied_entries = applied;
             }
             return false;
         }
-
-        // Phase 2: scatter into per-worker disjoint-shard buckets in strictly
-        // ascending sequence_id order.
-        std::vector<std::vector<size_t>> worker_indices(workers);
-        const size_t reserve_hint = run_len / workers + 32;
-        for (auto& vec : worker_indices) {
-            vec.reserve(reserve_hint);
-        }
-        for (size_t k = 0; k < run_len; ++k) {
-            if (warn_flags[k] != 0) {
-                const auto& e = entries[idx + k];
-                if (warn_flags[k] == 1) {
-                    LOG(WARNING)
-                        << "OpLogApplier: PUT_END without payload, key="
-                        << e.object_key << ", sequence_id=" << e.sequence_id;
-                } else {
-                    LOG(ERROR)
-                        << "OpLogApplier: failed to deserialize payload for "
-                           "key="
-                        << e.object_key << ", sequence_id=" << e.sequence_id
-                        << ", payload_size=" << e.payload.size();
-                }
-            }
-            worker_indices[buckets[k]].push_back(k);
-        }
-
-        // Phase 3 (parallel, disjoint shards): apply mutations directly to
-        // StandbyMetadataStore shards with zero cross-worker lock contention.
-        pool.parallelFor(workers, [&](size_t w) {
-            const auto& slice = worker_indices[w];
-            if (slice.empty()) {
-                return;
-            }
-            metadata_store_->ApplyBatchKeyMutations(mutations.data(),
-                                                    slice.data(), slice.size());
-            for (size_t k : slice) {
-                if (mutations[k].remove_missed) {
-                    const auto& e = entries[idx + k];
-                    if (e.op_type == OpType::PUT_REVOKE) {
-                        LOG(WARNING)
-                            << "OpLogApplier: failed to Remove key="
-                            << e.object_key
-                            << " in PUT_REVOKE, sequence_id=" << e.sequence_id
-                            << " (key may not exist)";
-                    } else {
-                        LOG(WARNING)
-                            << "OpLogApplier: failed to Remove key="
-                            << e.object_key << ", sequence_id=" << e.sequence_id
-                            << " (key may not exist)";
-                    }
-                }
-            }
-        });
-
-        const uint64_t last_seq = entries[run_end - 1].sequence_id;
-        expected_sequence_id_.store(last_seq + 1);
-        HAMetricManager::instance().inc_oplog_applied_entries(
-            static_cast<int64_t>(run_len));
-        HAMetricManager::instance().set_oplog_applied_sequence_id(
-            static_cast<int64_t>(last_seq));
-        applied_entries += run_len;
         idx = run_end;
+    }
+    if (applied_entries != nullptr) {
+        *applied_entries = applied;
     }
     return true;
 }
@@ -388,51 +410,22 @@ void OpLogApplier::Recover(uint64_t last_applied_sequence_id) {
 }
 
 void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
-    // Payload contains serialized metadata (replicas, size, etc.) in JSON
-    // format. Deserialize the payload immediately and store structured
-    // metadata. This allows Standby to serve requests immediately after
-    // promotion.
-
-    if (entry.payload.empty()) {
-        // No payload - create empty metadata (legacy compatibility)
-        LOG(WARNING) << "OpLogApplier: PUT_END without payload, key="
-                     << entry.object_key
-                     << ", sequence_id=" << entry.sequence_id;
-        StandbyObjectMetadata empty_metadata;
-        if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                          empty_metadata)) {
-            LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
-                       << entry.object_key
-                       << ", sequence_id=" << entry.sequence_id;
-        }
-        return;
+    // Deserialize payload immediately and store structured metadata so Standby
+    // can serve requests immediately after promotion. Empty or malformed
+    // payloads fall back to empty metadata for legacy compatibility.
+    StandbyObjectMetadata metadata;
+    const auto status = DecodePutEndPayload(entry, metadata);
+    if (status.kind != PutEndDecodeStatus::Kind::kOk) {
+        LogPutEndDecodeIssue(entry, status);
     }
 
-    // Deserialize payload using struct_pack (msgpack binary format)
-    MetadataPayload payload;
-    auto result = struct_pack::deserialize_to(payload, entry.payload);
-    if (result != struct_pack::errc::ok) {
-        LOG(ERROR) << "OpLogApplier: failed to deserialize payload for key="
-                   << entry.object_key << ", sequence_id=" << entry.sequence_id
-                   << ", payload_size=" << entry.payload.size()
-                   << ", error_code=" << static_cast<int>(result);
-        // Fallback to empty metadata if parsing fails
-        StandbyObjectMetadata empty_metadata;
-        metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                     empty_metadata);
-        return;
-    }
-
-    // Convert to StandbyObjectMetadata and store
-    StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
     const size_t replica_count = metadata.replicas.size();
     const size_t object_size = metadata.size;
-
     if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
                                       std::move(metadata))) {
         LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
-    } else {
+    } else if (status.kind == PutEndDecodeStatus::Kind::kOk) {
         VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
                 << ", sequence_id=" << entry.sequence_id
                 << ", replicas=" << replica_count << ", size=" << object_size;
@@ -445,10 +438,7 @@ void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
     // Current implementation removes the entire key; if we later support
     // partial replica revocation this logic will need to be refined.
     if (!metadata_store_->Remove(entry.tenant_id, entry.object_key)) {
-        LOG(WARNING) << "OpLogApplier: failed to Remove key="
-                     << entry.object_key
-                     << " in PUT_REVOKE, sequence_id=" << entry.sequence_id
-                     << " (key may not exist)";
+        LogRemoveMissed(entry);
     } else {
         VLOG(1) << "OpLogApplier: applied PUT_REVOKE, key=" << entry.object_key
                 << ", sequence_id=" << entry.sequence_id;
@@ -457,10 +447,7 @@ void OpLogApplier::ApplyPutRevoke(const OpLogEntry& entry) {
 
 void OpLogApplier::ApplyRemove(const OpLogEntry& entry) {
     if (!metadata_store_->Remove(entry.tenant_id, entry.object_key)) {
-        LOG(WARNING) << "OpLogApplier: failed to Remove key="
-                     << entry.object_key
-                     << ", sequence_id=" << entry.sequence_id
-                     << " (key may not exist)";
+        LogRemoveMissed(entry);
     } else {
         VLOG(1) << "OpLogApplier: applied REMOVE, key=" << entry.object_key
                 << ", sequence_id=" << entry.sequence_id;

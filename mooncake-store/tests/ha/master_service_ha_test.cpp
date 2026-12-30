@@ -209,10 +209,20 @@ class TrackingWeightRpcService {
 class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
    public:
     GatedOrderedOpLogWriter(OrderedOpLogWriterConfig config,
-                            WriteBatchFn write_batch)
-        : OrderedOpLogWriter(std::move(config), std::move(write_batch)) {}
+                            std::unique_ptr<OpLogBatchCommitter> committer)
+        : OrderedOpLogWriter(std::move(config), std::move(committer)) {}
 
     ~GatedOrderedOpLogWriter() override { Stop(); }
+
+    tl::expected<PendingHandle, ErrorCode> Append(
+        OpLogEntry entry, DurableCallback callback) override {
+        auto reservation = Reserve();
+        if (!reservation) {
+            return tl::make_unexpected(reservation.error());
+        }
+        return Commit(std::move(*reservation), std::move(entry),
+                      std::move(callback));
+    }
 
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
@@ -338,8 +348,18 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
 class RejectingOrderedOpLogWriter : public OrderedOpLogWriter {
    public:
     RejectingOrderedOpLogWriter(OrderedOpLogWriterConfig config,
-                                WriteBatchFn write_batch)
-        : OrderedOpLogWriter(std::move(config), std::move(write_batch)) {}
+                                std::unique_ptr<OpLogBatchCommitter> committer)
+        : OrderedOpLogWriter(std::move(config), std::move(committer)) {}
+
+    tl::expected<PendingHandle, ErrorCode> Append(
+        OpLogEntry entry, DurableCallback callback) override {
+        auto reservation = Reserve();
+        if (!reservation) {
+            return tl::make_unexpected(reservation.error());
+        }
+        return Commit(std::move(*reservation), std::move(entry),
+                      std::move(callback));
+    }
 
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
@@ -375,13 +395,23 @@ class RejectingOrderedOpLogWriter : public OrderedOpLogWriter {
 class RejectOnceOrderedOpLogWriter : public OrderedOpLogWriter {
    public:
     RejectOnceOrderedOpLogWriter(OrderedOpLogWriterConfig config,
-                                 WriteBatchFn write_batch)
-        : OrderedOpLogWriter(std::move(config), std::move(write_batch)) {}
+                                 std::unique_ptr<OpLogBatchCommitter> committer)
+        : OrderedOpLogWriter(std::move(config), std::move(committer)) {}
 
     void RejectNextCommit() { reject_next_.store(true); }
 
     void RejectNextSegmentUnmount() {
         reject_next_segment_unmount_.store(true);
+    }
+
+    tl::expected<PendingHandle, ErrorCode> Append(
+        OpLogEntry entry, DurableCallback callback) override {
+        auto reservation = Reserve();
+        if (!reservation) {
+            return tl::make_unexpected(reservation.error());
+        }
+        return Commit(std::move(*reservation), std::move(entry),
+                      std::move(callback));
     }
 
     tl::expected<PendingHandle, ErrorCode> Commit(
@@ -530,7 +560,8 @@ class MasterServiceHATest : public ::testing::Test {
         StandbyMetadataStore standby;
         ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
         OpLogApplier applier(&standby, cluster_id);
-        OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+        OpLogBatchStorage reader_storage(cluster_id, *backend);
+        OpLogBatchStandbyReader reader(reader_storage, applier);
         const auto replayed = reader.PollOnce();
         EXPECT_EQ(ErrorCode::OK, replayed.error);
         ASSERT_TRUE(replayed.durable_prefix_present);
@@ -721,9 +752,9 @@ class MasterServiceHATest : public ::testing::Test {
         MasterService& service, std::shared_ptr<HaKvBackend> backend) {
         MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
             [](OrderedOpLogWriterConfig config,
-               OrderedOpLogWriter::WriteBatchFn write_batch) {
+               std::unique_ptr<OpLogBatchCommitter> committer) {
                 return std::make_unique<GatedOrderedOpLogWriter>(
-                    std::move(config), std::move(write_batch));
+                    std::move(config), std::move(committer));
             });
         EXPECT_EQ(ErrorCode::OK,
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
@@ -736,9 +767,9 @@ class MasterServiceHATest : public ::testing::Test {
         MasterService& service, std::shared_ptr<HaKvBackend> backend) {
         MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
             [](OrderedOpLogWriterConfig config,
-               OrderedOpLogWriter::WriteBatchFn write_batch) {
+               std::unique_ptr<OpLogBatchCommitter> committer) {
                 return std::make_unique<RejectingOrderedOpLogWriter>(
-                    std::move(config), std::move(write_batch));
+                    std::move(config), std::move(committer));
             });
         EXPECT_EQ(ErrorCode::OK,
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
@@ -751,9 +782,9 @@ class MasterServiceHATest : public ::testing::Test {
         MasterService& service, std::shared_ptr<HaKvBackend> backend) {
         MasterServiceTestPeer(service).SetBatchOpLogWriterFactoryForTesting(
             [](OrderedOpLogWriterConfig config,
-               OrderedOpLogWriter::WriteBatchFn write_batch) {
+               std::unique_ptr<OpLogBatchCommitter> committer) {
                 return std::make_unique<RejectOnceOrderedOpLogWriter>(
-                    std::move(config), std::move(write_batch));
+                    std::move(config), std::move(committer));
             });
         EXPECT_EQ(ErrorCode::OK,
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
@@ -3577,9 +3608,9 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     standby_metadata.PutMetadata(kDefaultTenant.value(),
                                  "standby_repair_replay_lost", lost.metadata);
     OpLogApplier applier(&standby_metadata, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
-
     OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(storage, applier);
+
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
     ASSERT_EQ(2u, prefix.last_seq);
@@ -3697,7 +3728,8 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     standby_metadata.PutMetadata(kDefaultTenant.value(),
                                  "standby_repair_reuse_lost", lost.metadata);
     OpLogApplier applier(&standby_metadata, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
 
     size_t applied = 0;
     for (int i = 0; i < 50 && applied < prefix.last_seq; ++i) {
@@ -5520,7 +5552,8 @@ TEST_F(MasterServiceBatchRecordE2ETest, StandbyAppliesPrimaryBatchRecords) {
 
     MockMetadataStore standby_metadata;
     OpLogApplier applier(&standby_metadata, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
 
     auto result = reader.PollOnce();
     ASSERT_EQ(ErrorCode::OK, result.error);
@@ -7195,7 +7228,8 @@ TEST_F(MasterServiceHATest, FullWriterMustNotLeaveRetiredOwnerInStandby) {
 
     StandbyMetadataStore standby;
     OpLogApplier applier(&standby, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
     ASSERT_EQ(ErrorCode::OK, reader.PollOnce(10).error);
     const auto& registry = applier.GetSegmentRegistry();
     EXPECT_FALSE(registry.HasSegment(old_owner.te_endpoint))
@@ -8884,7 +8918,8 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
     StandbyMetadataStore standby_metadata;
     ASSERT_TRUE(standby_metadata.RestoreWeightMetadata(baseline));
     OpLogApplier applier(&standby_metadata, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
     const auto replayed = reader.PollOnce();
     EXPECT_EQ(ErrorCode::OK, replayed.error)
         << "acquired expiry=" << acquired->expires_at_ms
@@ -9092,7 +9127,8 @@ TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
     StandbyMetadataStore standby;
     ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
     OpLogApplier applier(&standby, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
     const auto replayed = reader.PollOnce();
     ASSERT_EQ(ErrorCode::OK, replayed.error);
     EXPECT_EQ(1u, replayed.applied_entries);
@@ -9230,8 +9266,8 @@ TEST_F(MasterServiceHATest,
     {
         StandbyMetadataStore policy_standby;
         OpLogApplier policy_applier(&policy_standby, cluster_id);
-        OpLogBatchStandbyReader policy_reader(cluster_id, *backend,
-                                              policy_applier);
+        OpLogBatchStorage policy_storage(cluster_id, *backend);
+        OpLogBatchStandbyReader policy_reader(policy_storage, policy_applier);
         const auto replayed = policy_reader.PollOnce();
         ASSERT_EQ(ErrorCode::OK, replayed.error);
         ASSERT_TRUE(replayed.durable_prefix_present);
@@ -9276,7 +9312,8 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(active);
     StandbyMetadataStore standby;
     OpLogApplier applier(&standby, cluster_id);
-    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    OpLogBatchStorage reader_storage(cluster_id, *backend);
+    OpLogBatchStandbyReader reader(reader_storage, applier);
     const auto verify_restored =
         [&](const WeightResidencyOperation& operation) {
             const auto replayed = reader.PollOnce();

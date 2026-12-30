@@ -10,17 +10,19 @@ namespace mooncake {
 
 class S3SnapshotObjectStore::Impl {
    public:
-    Impl() : initialized_(InitializeOnce()), s3_helper_("", "", "") {}
-
-    ~Impl() { S3Helper::ShutdownAPI(); }
+    Impl() : api_guard_(), s3_helper_("", "", "") {}
 
    private:
-    static bool InitializeOnce() {
-        S3Helper::InitAPI();
-        return true;
-    }
+    struct ApiGuard {
+        ApiGuard() { S3Helper::InitAPI(); }
+        ~ApiGuard() { S3Helper::ShutdownAPI(); }
+        ApiGuard(const ApiGuard&) = delete;
+        ApiGuard& operator=(const ApiGuard&) = delete;
+    };
 
-    bool initialized_;
+    // Declared before s3_helper_ so AWS SDK is initialized before
+    // s3_helper_ is constructed.
+    ApiGuard api_guard_;
 
    public:
     S3Helper s3_helper_;
@@ -33,31 +35,19 @@ S3SnapshotObjectStore::S3SnapshotObjectStore()
     LOG(INFO) << "S3SnapshotObjectStore initialized";
 }
 
-tl::expected<void, std::string> S3SnapshotObjectStore::UploadBuffer(
-    const std::string& key, const std::vector<uint8_t>& buffer) {
-    return impl_->s3_helper_.UploadBufferMultipart(key, buffer);
-}
-
 tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
     const std::string& key, std::string_view data) {
-    const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
-    std::vector<uint8_t> buffer(begin, begin + data.size());
-    return impl_->s3_helper_.UploadBufferMultipart(key, buffer);
+    return impl_->s3_helper_.UploadBytes(key, data);
+}
+
+tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBytes(
+    const std::string& key, std::string& data) {
+    return impl_->s3_helper_.DownloadBytes(key, data);
 }
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBuffer(
     const std::string& key, std::vector<uint8_t>& buffer) {
     return impl_->s3_helper_.DownloadBufferMultipart(key, buffer);
-}
-
-tl::expected<void, std::string> S3SnapshotObjectStore::UploadString(
-    const std::string& key, const std::string& data) {
-    return impl_->s3_helper_.UploadString(key, data);
-}
-
-tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
-    const std::string& key, std::string& data) {
-    return impl_->s3_helper_.DownloadString(key, data);
 }
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObject(
@@ -144,7 +134,7 @@ tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
     return {};
 }
 
-tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
+tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBytes(
     const std::string& key, std::string& data) {
     auto res = impl_->adapter_.GetObjectRaw(key, data);
     if (!res) {
@@ -155,6 +145,11 @@ tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
                                    toString(res.error()));
     }
     return {};
+}
+
+tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBuffer(
+    const std::string& key, std::vector<uint8_t>& buffer) {
+    return SnapshotObjectStore::DownloadBuffer(key, buffer);
 }
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObject(
