@@ -650,6 +650,11 @@ def main() -> None:
     )
     if expanded_actual != route_plan.expected_recv_tokens:
         raise AssertionError(f"rank={rank}: expanded dispatch received-token mismatch")
+    if (
+        expanded_handle.num_recv_tokens_per_expert_list
+        != handle0.num_recv_tokens_per_expert_list
+    ):
+        raise AssertionError(f"rank={rank}: expanded and compact expert counts differ")
     # The expanded psum holds each expert's end, then the aligned total; the
     # output ends at the last expert's end.
     expanded_output = int(expanded_handle.psum_num_recv_tokens_per_expert[-2].item())
