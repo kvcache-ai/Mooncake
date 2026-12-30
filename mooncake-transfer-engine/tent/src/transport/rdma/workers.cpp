@@ -1530,6 +1530,14 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
                 *slice->target_machine_id, slice->target_nic_name,
                 slice->target_gpu_ordinal);
         }
+        // A remote access error is also what a stale key looks like: the
+        // peer registered this range again and its update notification was
+        // lost or is late. This thread routes the retry, so drop its cached
+        // copy of the peer's segment and let the retry read the keys again.
+        // Otherwise the retry goes out with an old key and is rejected too.
+        if (wc.status == IBV_WC_REM_ACCESS_ERR)
+            transport_->metadata_->segmentManager().invalidateRemote(
+                slice->task->request.target_id);
         slice->retry_count++;
         if (slice->retry_count >=
             transport_->params_->workers.max_retry_count) {
