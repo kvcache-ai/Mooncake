@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 
 from .contracts import (
-    _RangeBatch,
+    TransferRangeBatch,
     TransferBatchRange,
     TransferBatchReceipt,
     TransferDirection,
@@ -61,7 +61,7 @@ def bind_read_ranges(
 
 def _batches(
     endpoint: str, ranges: Sequence[TransferBatchRange], limit: int
-) -> Iterator[_RangeBatch]:
+) -> Iterator[TransferRangeBatch]:
     pending: list[TransferBatchRange] = []
     room = limit
     for bound in ranges:
@@ -83,11 +83,11 @@ def _batches(
             room -= stop - start
             start = stop
             if not room:
-                yield _RangeBatch(endpoint, tuple(pending))
+                yield TransferRangeBatch(endpoint, tuple(pending))
                 pending = []
                 room = limit
     if pending:
-        yield _RangeBatch(endpoint, tuple(pending))
+        yield TransferRangeBatch(endpoint, tuple(pending))
 
 
 def execute_read_ranges(

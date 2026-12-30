@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 
 from ...transfer_engine import TransferBatchRange
-from ...transfer_engine.contracts import _RangeBatch
+from ...transfer_engine.contracts import TransferRangeBatch
 from ..planner import BoundWeightFragment, LiveTransferOperation, TransferRegion
 
 
@@ -15,7 +15,7 @@ def iter_transfer_batches(
     *,
     max_batch_operations: int,
     max_region_segments: int,
-) -> Iterator[_RangeBatch]:
+) -> Iterator[TransferRangeBatch]:
     """Preserve allocation boundaries while bounding physical operations."""
 
     ranges: list[TransferBatchRange] = []
@@ -87,7 +87,7 @@ def iter_transfer_batches(
                         )
                         source_offsets = []
                         target_offsets = []
-                        yield _RangeBatch(endpoint, tuple(ranges))
+                        yield TransferRangeBatch(endpoint, tuple(ranges))
                         ranges = []
                         batch_operation_count = 0
                 # Carry the prefix without materializing any dimension's pool.
@@ -139,7 +139,7 @@ def iter_transfer_batches(
                         sizes,
                     )
                 )
-                yield _RangeBatch(endpoint, tuple(ranges))
+                yield TransferRangeBatch(endpoint, tuple(ranges))
                 ranges = []
                 batch_operation_count = 0
                 source_offsets = []
@@ -158,7 +158,7 @@ def iter_transfer_batches(
             )
 
     if ranges:
-        yield _RangeBatch(endpoint, tuple(ranges))
+        yield TransferRangeBatch(endpoint, tuple(ranges))
 
 
 def _range_from_fragments(

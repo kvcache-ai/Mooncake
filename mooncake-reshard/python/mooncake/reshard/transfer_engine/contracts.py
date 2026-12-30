@@ -134,7 +134,7 @@ class TransferBatchRange:
 
 
 @dataclass(frozen=True)
-class _RangeBatch:
+class TransferRangeBatch:
     """Validated scatter input without redundant absolute address arrays."""
 
     endpoint: str

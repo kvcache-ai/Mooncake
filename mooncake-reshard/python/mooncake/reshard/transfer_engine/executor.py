@@ -28,7 +28,7 @@ from .contracts import (
     TransferBatch,
     TransferBatchReceipt,
     TransferDirection,
-    _RangeBatch,
+    TransferRangeBatch,
 )
 from .lifetime import (
     AllocationLifetimeToken,
@@ -47,7 +47,7 @@ class _TransferSubmissionState(Enum):
 class _PreparedBatch:
     """Share arguments; synchronous paths use method names, async uses submit_method."""
 
-    batch: TransferBatch | _RangeBatch
+    batch: TransferBatch | TransferRangeBatch
     direction: TransferDirection
     ticket_method_name: str
     legacy_method_name: str
@@ -103,7 +103,7 @@ class TransferSubmission:
 
     def execute_batch(
         self,
-        batch: TransferBatch | _RangeBatch,
+        batch: TransferBatch | TransferRangeBatch,
         direction: TransferDirection,
     ) -> TransferBatchReceipt:
         if self._state is _TransferSubmissionState.CLOSED:
@@ -124,7 +124,7 @@ class TransferSubmission:
 
     def execute_batches(
         self,
-        batches: Iterable[TransferBatch | _RangeBatch],
+        batches: Iterable[TransferBatch | TransferRangeBatch],
         direction: TransferDirection,
         *,
         max_inflight_batches: int = 1,
@@ -210,7 +210,7 @@ class MooncakeTransferEngineExecutor:
 
     def _execute_batch(
         self,
-        batch: TransferBatch | _RangeBatch,
+        batch: TransferBatch | TransferRangeBatch,
         direction: TransferDirection,
         submission: TransferSubmission,
     ) -> TransferBatchReceipt:
@@ -243,12 +243,12 @@ class MooncakeTransferEngineExecutor:
 
     def _prepare_batch(
         self,
-        batch: TransferBatch | _RangeBatch,
+        batch: TransferBatch | TransferRangeBatch,
         direction: TransferDirection,
         *,
         require_async: bool,
     ) -> _PreparedBatch:
-        if not isinstance(batch, (TransferBatch, _RangeBatch)):
+        if not isinstance(batch, (TransferBatch, TransferRangeBatch)):
             raise TypeError("batch must be a TransferBatch")
         if not isinstance(direction, TransferDirection):
             raise TypeError("direction must be a TransferDirection")
@@ -317,7 +317,7 @@ class MooncakeTransferEngineExecutor:
                 if direction is TransferDirection.READ
                 else f"to {batch.endpoint}"
             )
-        elif isinstance(batch, _RangeBatch):
+        elif isinstance(batch, TransferRangeBatch):
             # Legacy engines require absolute addresses instead of offsets.
             return self._prepare_batch(
                 TransferBatch.from_ranges(endpoint=batch.endpoint, ranges=batch.ranges),
@@ -366,7 +366,7 @@ class MooncakeTransferEngineExecutor:
 
     def _execute_batches(
         self,
-        batches: Iterable[TransferBatch | _RangeBatch],
+        batches: Iterable[TransferBatch | TransferRangeBatch],
         direction: TransferDirection,
         *,
         max_inflight_batches: int,

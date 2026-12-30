@@ -5,7 +5,7 @@ from typing import Sequence, Union, cast
 
 from ...contracts import ParticipantId, RuntimeFragmentId, RuntimeInstanceId
 from ...transfer_engine import TransferBatchReceipt
-from ...transfer_engine.contracts import _RangeBatch
+from ...transfer_engine.contracts import TransferRangeBatch
 from ..manifest import (
     RuntimeBindingFragment,
     WeightPlacementManifest,
@@ -34,7 +34,7 @@ def iter_endpoint_batches(
     *,
     max_batch_operations: int,
     max_region_segments: int,
-) -> Iterator[_RangeBatch]:
+) -> Iterator[TransferRangeBatch]:
     for endpoint in sorted(operations_by_endpoint):
         operations = sorted(
             operations_by_endpoint[endpoint],
