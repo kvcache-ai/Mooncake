@@ -56,6 +56,9 @@
 #include "tent/platform/cuda.h"
 #include "tent/platform/cuda_utils.h"
 #endif
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
+#include "tent/platform/ascend.h"
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -1266,6 +1269,12 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         if (cuda) {
             entries = cuda->getLocation(addr_list[i], size_list[i],
                                         pages_pinned, pointer_info);
+        } else
+#endif
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
+            if (auto* ascend = dynamic_cast<AscendPlatform*>(&platform)) {
+            entries = ascend->getLocation(addr_list[i], size_list[i],
+                                          pages_pinned, options.location);
         } else
 #endif
         {
