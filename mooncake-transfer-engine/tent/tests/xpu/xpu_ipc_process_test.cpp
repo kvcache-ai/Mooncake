@@ -280,7 +280,7 @@ class XpuIpcProcessTest : public ::testing::TestWithParam<bool> {
         opts.location = location;
         ASSERT_TRUE(engine_->allocateLocalMemory(out, kLength, opts).ok());
         ASSERT_NE(*out, nullptr);
-        if (std::string(location) == "cpu:0") opts.type = UNSPEC;
+        EXPECT_EQ(opts.type, UNSPEC);
         ASSERT_TRUE(engine_->registerLocalMemory({*out}, {kLength}, opts).ok());
     }
     TransferStatus wait(BatchID batch) {

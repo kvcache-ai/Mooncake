@@ -83,7 +83,7 @@ fn review_bounded_gc_advances_wraps_and_keeps_device_scans_independent() {
 }
 
 fn review_owner(
-    metadata: Arc<dyn MetadataBackend>,
+    metadata: Arc<impl mooncake_store_core::MetadataBackend + RouteStore + 'static>,
     id: &str,
     root: &std::path::Path,
 ) -> StoreClient {

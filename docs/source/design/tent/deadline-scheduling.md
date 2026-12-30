@@ -267,12 +267,13 @@ on every call.
 
 ### Promotion
 
-`promotion_slack_ns`, when positive, moves any queued owner whose remaining
-slack (`deadline_ns - now`) has fallen below that value to the front of the
-queue, ahead of owners with more slack or none. A stable partition keeps EDF
-order inside each group. This is how a request that was comfortable when it
-was admitted but has since become urgent overtakes the ones admitted before
-it. It requires `deadline_aware`.
+`promotion_slack_ns`, when positive, moves any queued owner with positive
+remaining slack below that threshold (`0 < deadline_ns - now < promotion_slack_ns`)
+to the front of the queue, ahead of owners with more slack or none. Owners whose
+deadline has already expired (`deadline_ns <= now`) are excluded from promotion.
+A stable partition keeps EDF order inside each group. This is how a request that
+was comfortable when it was admitted but has since become urgent overtakes the
+ones admitted before it. It requires `deadline_aware`.
 
 ### Deadline-Infeasible Drop
 
@@ -488,7 +489,7 @@ Device selection is documented in [Slice Spraying](slice-spraying.md).
 | `max_dispatch_owners` | int | `64` | Owners in flight at the transports at once |
 | `max_dispatch_bytes` | int | `67108864` (64 MiB) | Bytes in flight at the transports at once; a single request longer than this is rejected at submit |
 | `deadline_aware` | bool | `false` | Earliest-deadline-first dispatch; owners without a deadline keep FIFO order behind those with one. Required by promotion and drop |
-| `promotion_slack_ns` | int | `0` | Owners with less remaining slack than this move to the front of the queue. `0` disables promotion |
+| `promotion_slack_ns` | int | `0` | Owners with positive remaining slack below this (`0 < deadline_ns - now < promotion_slack_ns`) move to the front of the queue; already-expired deadlines are excluded. `0` disables promotion |
 | `mlu_local_threshold` | float | `0.0` | θ_local. Eligible owners whose predicted MLU reaches this value are canceled instead of dispatched. `0` disables the drop. Values below `1.0` cancel requests predicted to succeed |
 | `progress_fallback_interval_us` | int | `50000` | Timer on which the progress worker refills the dispatch window when no completion wake arrives. `0` disables the timer |
 
@@ -558,8 +559,11 @@ comparable and will be read as a deadline far in the past or future.
 | `tent_deadline_mlu_permille` | Histogram | Measured MLU at completion, times 1000: submit-to-completion latency over the window the transfer had at submit. `1000` is the met/missed boundary. Recorded only for transfers that reached `COMPLETED` with a deadline still ahead at submit; this is the measured ratio, not the predictor's estimate |
 | `tent_deadline_infeasible_total` | Counter | Transfers whose deadline was already in the past at submit time. Kept separate from the histogram so they are not read as high-MLU samples |
 
-A dropped owner surfaces as a `CANCELED` task; it produces neither metric,
-because it never ran. See [Metrics](metrics.md) for labels and export.
+A dropped owner surfaces as a `CANCELED` task and never records
+`tent_deadline_mlu_permille` because it never ran. However, if its deadline was
+already in the past at submit time (`deadline_ns <= start_ns`),
+`recordTaskCompletionMetrics` still increments `tent_deadline_infeasible_total`
+(under `transport="unspec"`). See [Metrics](metrics.md) for labels and export.
 
 ## Where Each Effect Is Observable
 
@@ -595,12 +599,11 @@ misconfiguration.
   recovered over TCP keeps its bytes in `dispatching_bytes_` until it
   completes, so the drop predictor is pessimistic by one transfer's length for
   the duration of that recovery.
-- **One provider, one transport.** The only bandwidth provider is the RDMA
-  transport's, and `bytes_ahead` is a single sum, so only RDMA-routed,
-  non-staged requests can be predicted and dropped. Extending the drop to
-  another transport would need a provider per transport and a queue-ahead
-  term per transport, with each owner recording which one predicts it. The
-  structure allows this; nothing implements it.
+- **Shared `bytes_ahead` across RDMA and UB.** Both `RDMA` and `UB` register
+  bandwidth providers via `setTransportDegradationPolicy(...)`, and each owner
+  records its planned transport for drop prediction. However, `dispatching_bytes_`
+  remains a single shared counter across eligible `RDMA` and `UB` owners rather
+  than separate per-transport queue-ahead totals.
 
 ## References
 

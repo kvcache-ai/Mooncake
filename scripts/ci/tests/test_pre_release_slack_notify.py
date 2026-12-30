@@ -21,17 +21,7 @@ CORE_JOBS = [
     "consume-testpypi",
     "tone-integration",
 ]
-NPU_JOBS = ["build-npu", "publish-npu-wheels"]
-ALL_JOBS = [
-    "version-stamp",
-    "build",
-    "build-npu",
-    "publish-github-release",
-    "publish-testpypi",
-    "publish-npu-wheels",
-    "consume-testpypi",
-    "tone-integration",
-]
+ALL_JOBS = list(CORE_JOBS)
 
 
 class PreReleaseSlackNotifyTest(unittest.TestCase):
@@ -137,7 +127,7 @@ class PreReleaseSlackNotifyTest(unittest.TestCase):
         blocks = attachment["blocks"]
         self.assertEqual(
             [block["type"] for block in blocks],
-            ["header", "section", "section", "section"],
+            ["header", "section", "section"],
         )
         self.assertEqual(blocks[0]["text"]["type"], "plain_text")
         self.assertLessEqual(len(blocks[0]["text"]["text"]), 150)
@@ -191,21 +181,16 @@ class PreReleaseSlackNotifyTest(unittest.TestCase):
             "Pre-Release: passed", parsed["attachments"][0]["blocks"][0]["text"]["text"]
         )
         core = parsed["attachments"][0]["blocks"][2]["text"]["text"]
-        npu = parsed["attachments"][0]["blocks"][3]["text"]["text"]
         self.assertTrue(core.startswith("*Core*\n"))
-        self.assertTrue(npu.startswith("*NPU*\n"))
         for job in CORE_JOBS:
             self.assertIn(f"`{job}`: success", core)
-        for job in NPU_JOBS:
-            self.assertIn(f"`{job}`: success", npu)
 
-    def test_core_failure_keeps_npu_separate(self):
+    def test_core_failure_reports_failed_and_skipped_jobs(self):
         result = self.run_step(
             **{
                 "build": "failure",
                 "publish-github-release": "skipped",
                 "publish-testpypi": "skipped",
-                "publish-npu-wheels": "skipped",
                 "consume-testpypi": "skipped",
                 "tone-integration": "skipped",
             }
@@ -217,29 +202,9 @@ class PreReleaseSlackNotifyTest(unittest.TestCase):
             "Pre-Release: failed", parsed["attachments"][0]["blocks"][0]["text"]["text"]
         )
         core = parsed["attachments"][0]["blocks"][2]["text"]["text"]
-        npu = parsed["attachments"][0]["blocks"][3]["text"]["text"]
         self.assertIn("`build`: failure", core)
         self.assertIn("`publish-github-release`: skipped", core)
         self.assertIn("`tone-integration`: skipped", core)
-        self.assertIn("`build-npu`: success", npu)
-        self.assertIn("`publish-npu-wheels`: skipped", npu)
-
-    def test_npu_only_failure_stays_distinct_from_core_failure(self):
-        result = self.run_step(
-            **{"build-npu": "failure", "publish-npu-wheels": "success"}
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        parsed = self.payload()
-        self.assertEqual(parsed["attachments"][0]["color"], "warning")
-        header = parsed["attachments"][0]["blocks"][0]["text"]["text"]
-        self.assertEqual(header, "Pre-Release: core passed, NPU failed")
-        core = parsed["attachments"][0]["blocks"][2]["text"]["text"]
-        npu = parsed["attachments"][0]["blocks"][3]["text"]["text"]
-        for job in CORE_JOBS:
-            self.assertIn(f"`{job}`: success", core)
-        self.assertIn("`build-npu`: failure", npu)
-        self.assertIn("`publish-npu-wheels`: success", npu)
-        self.assertIn("core passed, NPU failed", parsed["text"])
 
     def test_cancelled_job_result_is_reported_as_failure(self):
         result = self.run_step(**{"tone-integration": "cancelled"})

@@ -245,5 +245,137 @@
       "token_ids": [1, 2, 3],
       "expected": []
     }
+  ],
+  "lookahead_cases": [
+    {
+      "name": "one_token",
+      "lookahead_tokens": 1,
+      "block_size": 4,
+      "cache_salt": null,
+      "token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+      "expected": [
+        {
+          "digest": "f704a80ba2a74ec7082ce3c7104f18cf9418abca1327bdbf15971069d3caa375",
+          "projected_hex": "15971069d3caa375",
+          "projected_decimal": "1555730242990678901"
+        },
+        {
+          "digest": "c89086f266b347818cdfb98df388ecc2edcf4c8ed7179fa73f5329de2689f0d7",
+          "projected_hex": "3f5329de2689f0d7",
+          "projected_decimal": "4563036881562497239"
+        },
+        {
+          "digest": "67718793280ead64fc06dcca9552a1ff3c075c0f5c1e988fb7b8cf7fbdc37642",
+          "projected_hex": "b7b8cf7fbdc37642",
+          "projected_decimal": "13238559252207072834"
+        }
+      ]
+    },
+    {
+      "name": "last_block_lacks_lookahead",
+      "lookahead_tokens": 1,
+      "block_size": 4,
+      "cache_salt": null,
+      "token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      "expected": [
+        {
+          "digest": "f704a80ba2a74ec7082ce3c7104f18cf9418abca1327bdbf15971069d3caa375",
+          "projected_hex": "15971069d3caa375",
+          "projected_decimal": "1555730242990678901"
+        },
+        {
+          "digest": "c89086f266b347818cdfb98df388ecc2edcf4c8ed7179fa73f5329de2689f0d7",
+          "projected_hex": "3f5329de2689f0d7",
+          "projected_decimal": "4563036881562497239"
+        }
+      ]
+    },
+    {
+      "name": "shorter_than_lookahead",
+      "lookahead_tokens": 3,
+      "block_size": 1,
+      "cache_salt": null,
+      "token_ids": [1, 2],
+      "expected": []
+    },
+    {
+      "name": "two_tokens",
+      "lookahead_tokens": 2,
+      "block_size": 4,
+      "cache_salt": null,
+      "token_ids": [1, 2, 3, 4, 255, 256, 65535, 65536, 151643, 24],
+      "expected": [
+        {
+          "digest": "e148b99fd53c87e55c9f66c018adcdc194958d20b55b66dbf3647f0e2d272499",
+          "projected_hex": "f3647f0e2d272499",
+          "projected_decimal": "17538282547751363737"
+        },
+        {
+          "digest": "7bef1f6fe2f4b7a6c6b753aeabfd04358c1741ab7396f54425ad93601eab91fc",
+          "projected_hex": "25ad93601eab91fc",
+          "projected_decimal": "2714988191414981116"
+        }
+      ]
+    },
+    {
+      "name": "three_tokens",
+      "lookahead_tokens": 3,
+      "block_size": 4,
+      "cache_salt": null,
+      "token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+      "expected": [
+        {
+          "digest": "cc4490b5e0765f81ab34029ec8cdfa747d8694d8cc7c3045e286ce7c2bd0e04e",
+          "projected_hex": "e286ce7c2bd0e04e",
+          "projected_decimal": "16322960932157317198"
+        },
+        {
+          "digest": "52c596d676875134870bfcc1251f22cace01f358333c508b72b99c85f1e586fa",
+          "projected_hex": "72b99c85f1e586fa",
+          "projected_decimal": "8266810690118190842"
+        }
+      ]
+    },
+    {
+      "name": "salt_first_block_only",
+      "lookahead_tokens": 1,
+      "block_size": 4,
+      "cache_salt": "tenant-salt",
+      "token_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+      "expected": [
+        {
+          "digest": "0d3a195dc67fab867799a24e287ba3b6e120cac4c0ab040cf330ea4697a26d07",
+          "projected_hex": "f330ea4697a26d07",
+          "projected_decimal": "17523763739011214599"
+        },
+        {
+          "digest": "5b7c300ed4142e1cddf5f9427f6748c6d712f11533052aa34cdec654490020a4",
+          "projected_hex": "4cdec654490020a4",
+          "projected_decimal": "5539082657016586404"
+        },
+        {
+          "digest": "76058a6baac47429fd6c220515809e8636b255cd036f24a0e0754348836ac4c1",
+          "projected_hex": "e0754348836ac4c1",
+          "projected_decimal": "16173907615492523201"
+        }
+      ]
+    },
+    {
+      "name": "frame_boundary_token_stream",
+      "lookahead_tokens": 4,
+      "block_size": 22000,
+      "cache_salt": null,
+      "token_ids_repeat": {
+        "value": 256,
+        "count": 22004
+      },
+      "expected": [
+        {
+          "digest": "0b1fdb4b845f4cde07fe6a5a1be9a8d886b624976f8c36dbb168157e34e4d718",
+          "projected_hex": "b168157e34e4d718",
+          "projected_decimal": "12783491174088627992"
+        }
+      ]
+    }
   ]
 }

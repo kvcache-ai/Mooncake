@@ -4,7 +4,7 @@ use super::super::{
 };
 use std::sync::Arc;
 
-pub(in super::super) struct AsyncOffloadHandle {
+pub(super) struct AsyncOffloadHandle {
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -71,7 +71,7 @@ impl Drop for AsyncOffloadHandle {
     }
 }
 
-pub(in super::super) struct AsyncRestorePromotionHandle {
+pub(super) struct AsyncRestorePromotionHandle {
     queue: SharedRestorePromotionQueue,
 }
 

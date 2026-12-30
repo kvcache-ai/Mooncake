@@ -42,11 +42,7 @@ use mooncake_store_test_utils::transport::TestTransport;
 
 use crate::{MooncakeCompatibilityFacade, PlacementPlanner, ReplicationPolicy, StoreClientBuilder};
 
-mod helpers {
-    include!("perf_invariant_helpers.rs");
-}
-
-use helpers::build_perf_client;
+use super::perf_invariant_helpers::{build_perf_client, perf_storage_config};
 
 // ===========================================================================
 // Invariant 1: default-scope put hot path is hot-cache friendly
@@ -177,13 +173,13 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
     let metadata = backend.clone() as Arc<dyn MetadataBackend>;
 
     let storage_transport = Arc::new(TestTransport::new("perf-target-storage-segment"));
-    let storage = StoreClientBuilder::new(metadata.clone(), "perf-target-storage")
+    let storage = StoreClientBuilder::new_embedded(metadata.clone(), "perf-target-storage")
         .state(ClientLifecycleState::Active)
         .tenant("tenant-target")
         .label("pool", "perf-target-pool")
         .label("storage", "true")
         .transport(storage_transport.clone())
-        .local_memory(helpers::perf_storage_config())
+        .local_memory(perf_storage_config())
         .build(test_future_expiry_ms())
         .expect("storage build should succeed");
     storage
@@ -191,13 +187,13 @@ fn routed_put_reuses_prewarmed_segment_target_chunks() {
         .expect("storage memory should register");
 
     let writer_transport = Arc::new(storage_transport.peer("perf-target-writer-segment"));
-    let writer = StoreClientBuilder::new(metadata.clone(), "perf-target-writer")
+    let writer = StoreClientBuilder::new_embedded(metadata.clone(), "perf-target-writer")
         .state(ClientLifecycleState::Active)
         .tenant("tenant-target")
         .label("pool", "perf-target-pool")
         .label("storage", "false")
         .transport(writer_transport)
-        .local_memory(helpers::perf_storage_config())
+        .local_memory(perf_storage_config())
         .routed_writes(
             PlacementPlanner::new(metadata.clone()).require_label("storage", "true"),
             1,
