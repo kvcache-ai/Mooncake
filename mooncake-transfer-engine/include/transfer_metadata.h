@@ -221,6 +221,10 @@ class TransferMetadata {
         int tmp_sockfd{-1};
 #endif
         int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
+        // Local-only: true when TransferEngineImpl::init() fell back to
+        // findLocalIpAddresses()[0] under the new RPC mapping
+        // (MC_TCP_BIND_ADDRESS unset).
+        bool ip_auto_selected{false};
     };
 
     struct HandShakeDesc {
@@ -236,6 +240,9 @@ class TransferMetadata {
         uint16_t barex_port = 0;
 #endif
         std::vector<uint32_t> qp_num;
+        // Tells the sender's QPs from earlier ones with the same numbers, which
+        // a NIC hands out again. Older peers omit this field.
+        uint64_t qp_generation = 0;
         bool ready_ack = false;
         // Capability marker. Encoded only by transports that opt into
         // ready_ack; decoded from field presence to detect peer support.

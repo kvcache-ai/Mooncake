@@ -149,8 +149,25 @@ static inline std::string genCpuNodeName(int node) {
 
 const std::vector<RangeLocation> AscendPlatform::getLocation(
     void* start, size_t len, bool skip_prefault) {
+    return getLocation(start, len, skip_prefault, kWildcardLocation);
+}
+
+std::vector<RangeLocation> AscendPlatform::getLocation(
+    void* start, size_t len, bool skip_prefault, const std::string& location) {
     const static size_t kPageSize = 4096;
     std::vector<RangeLocation> entries;
+
+    if (!location.empty() && location != kWildcardLocation) {
+        const auto parsed_type = LocationParser(location).type();
+        if (parsed_type == "npu" || parsed_type == "cpu") {
+            entries.push_back({(uint64_t)start, len, location});
+            return entries;
+        }
+        if (location == "npu" || location == "cpu") {
+            entries.push_back({(uint64_t)start, len, location + ":0"});
+            return entries;
+        }
+    }
 
     aclrtPtrAttributes attributes;
     auto ret = aclrtPointerGetAttributes(start, &attributes);

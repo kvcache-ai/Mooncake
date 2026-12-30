@@ -198,68 +198,16 @@ pub struct ListTenantQuotaReservationsResponse {
     pub reservations: Vec<TenantQuotaReservation>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteMigrationMode {
-    Copy,
-    Move,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteMigrationTaskState {
-    Pending,
-    Dispatching,
-    Running,
-    RetryWait,
-    Succeeded,
-    Failed,
-    Cancelled,
-}
+pub use mooncake_store_client::migration::{
+    RouteMigrationMode, RouteMigrationTaskListResponse, RouteMigrationTaskState,
+    RouteMigrationTaskStatusResponse, RouteMigrationTaskSubmitRequest,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteMigrationTaskSubmitRequest {
-    pub authority: String,
-    pub tenant: String,
-    #[serde(default)]
-    pub domain: Option<String>,
-    #[serde(default)]
-    pub object_set: Option<String>,
-    pub key: String,
-    pub source_segment: String,
-    pub target_segments: Vec<String>,
-    pub task_executor: String,
-    pub max_retries: Option<u32>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RouteMigrationTaskStatusResponse {
-    pub task_id: String,
-    pub namespace: String,
-    pub authority: String,
-    pub tenant: String,
-    pub domain: Option<String>,
-    pub object_set: Option<String>,
-    pub key: String,
-    pub mode: RouteMigrationMode,
-    pub source_segment: String,
-    pub target_segments: Vec<String>,
-    pub task_executor: String,
-    pub state: RouteMigrationTaskState,
-    pub attempts: u32,
-    pub max_retries: u32,
-    pub execution_id: Option<String>,
-    pub next_retry_at_ms: Option<u64>,
-    pub last_error: String,
-    pub created_at_ms: u64,
-    pub updated_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RouteMigrationTaskListResponse {
+pub struct RouteMigrationTaskPage {
     pub count: usize,
     pub tasks: Vec<RouteMigrationTaskStatusResponse>,
+    pub next_cursor: Option<String>,
 }
 
 pub use mooncake_store_core::{ColdTierDeviceState, ColdTierTargetSpec};
@@ -432,17 +380,19 @@ pub struct ColdTierBlockersResponse {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ColdTierDrainResponse {
-    pub device_id: String,
-    pub state: ColdTierDeviceState,
-    pub schedulable: bool,
-    pub dry_run: bool,
-    pub blocked_objects: u64,
-    pub reclaimable_objects: u64,
-    pub marked_pending_delete: u64,
-    pub collected_pending_delete: u64,
-    pub migration_tasks_submitted: u64,
-    pub message: String,
+#[serde(untagged)]
+pub enum ColdTierDrainResponse {
+    Preview {
+        dry_run: bool,
+        #[serde(flatten)]
+        summary: ColdTierBlockersResponse,
+    },
+    Accepted {
+        device_id: String,
+        dry_run: bool,
+        task_id: String,
+        task_state: RouteMigrationTaskState,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -1,3 +1,4 @@
+use super::capi::*;
 use super::*;
 
 #[test]

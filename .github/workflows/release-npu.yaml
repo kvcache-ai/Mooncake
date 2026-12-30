@@ -6,12 +6,16 @@ on:
       - 'v*'
       - '!v*-*'
       - '!v*.post*'
+      - 'v*-rc*'
+      - 'v*-alpha*'
+      - 'v*-beta*'
+      - 'v*-pre*'
       - 'npu-v*'
       - '!npu-v*-*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.14, v0.3.14.post1, or npu-v0.3.14.post1)'
+        description: 'Release or pre-release tag (e.g. v0.3.14, v0.3.14.post1, npu-v0.3.14.post1, or v0.3.15-rc1)'
         required: true
         type: string
 
@@ -21,13 +25,15 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         ((startsWith(github.ref_name, 'v') && !contains(github.ref_name, '-') && !contains(github.ref_name, '.post')) ||
+         (startsWith(github.ref_name, 'v') && (contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-pre'))) ||
          startsWith(github.ref_name, 'npu-v')))
 
     strategy:
+      fail-fast: false
       max-parallel: 2
       matrix:
         arch: [aarch64, x86_64]
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
         include:
           - arch: aarch64
             runner: ubuntu-22.04-arm
@@ -52,26 +58,6 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
           fetch-depth: 0
 
-      - name: Align wheel version with release tag
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ ! "${RELEASE_TAG}" =~ ^(npu-)?v([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)$ ]]; then
-            echo "::error::Invalid release tag '${RELEASE_TAG}'"
-            exit 1
-          fi
-          VERSION="${BASH_REMATCH[2]}"
-          CUR="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' mooncake-wheel/pyproject.toml | head -n 1)"
-          if [[ "${RELEASE_TAG}" == npu-v* ]]; then
-            [[ "${VERSION%%.post*}" == "${CUR%%.post*}" ]] || { echo "::error::Tag ${VERSION} does not match pyproject base ${CUR}"; exit 1; }
-            sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
-          elif [[ "${CUR}" != "${VERSION}" ]]; then
-            echo "::error::Tag ${VERSION} does not match pyproject ${CUR}"
-            exit 1
-          fi
-
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
@@ -85,6 +71,34 @@ jobs:
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Align wheel version with release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ]]; then
+            "${PYTHON_BIN}" -c "import packaging" 2>/dev/null || "${PYTHON_BIN}" -m pip install --quiet packaging
+            VERSION="$("${PYTHON_BIN}" scripts/ci/testpypi_wheel_gate.py normalize-version --tag "${RELEASE_TAG}")"
+            sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+            grep -Fxq "version = \"${VERSION}\"" mooncake-wheel/pyproject.toml
+            echo "Patched mooncake-wheel/pyproject.toml version to: ${VERSION}"
+            exit 0
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^(npu-)?v([0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?)$ ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}'"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[2]}"
+          CUR="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' mooncake-wheel/pyproject.toml | head -n 1)"
+          if [[ "${RELEASE_TAG}" == npu-v* ]]; then
+            [[ "${VERSION%%.post*}" == "${CUR%%.post*}" ]] || { echo "::error::Tag ${VERSION} does not match pyproject base ${CUR}"; exit 1; }
+            sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+          elif [[ "${CUR}" != "${VERSION}" ]]; then
+            echo "::error::Tag ${VERSION} does not match pyproject ${CUR}"
+            exit 1
+          fi
 
       - name: Install CANN Toolkit
         shell: bash
@@ -141,6 +155,10 @@ jobs:
             -DUSE_TENT=ON
             -DUSE_ETCD=ON
             -DSTORE_USE_ETCD=ON
+            -DENABLE_KV_EVENTS=ON
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
+            -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
             -DBUILD_UNIT_TESTS=OFF
             -DCMAKE_BUILD_TYPE=Release
             -DPython3_EXECUTABLE="${PYTHON_BIN}"
@@ -188,6 +206,9 @@ jobs:
           path: mooncake-wheel/dist-npu-py${{ steps.generate_tag_release.outputs.python_version_tag }}/*.whl
 
   publish-release:
+    if: >-
+      ${{ startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'npu-v') ||
+          !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     needs: build
     runs-on: ubuntu-22.04
     environment: pypi
@@ -231,3 +252,25 @@ jobs:
         with:
           packages-dir: mooncake-wheel/dist-release/
           skip-existing: ${{ github.event_name == 'workflow_dispatch' }}
+
+  publish-prerelease:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          needs.build.result != 'skipped' &&
+          startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'v') &&
+          (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-pre')) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-prerelease-hardware.yaml
+    with:
+      tag-name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      label: NPU
+      artifact-pattern: mooncake-wheel-npu-*
+      expected-count: 10
+      build-result: ${{ needs.build.result }}
+      publish-testpypi: true
+    secrets: inherit

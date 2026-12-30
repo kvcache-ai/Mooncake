@@ -171,6 +171,7 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
                      TransferMetadata::HandShakeDesc& local) {
                       local.payload = "reply:" + peer.payload;
                       local.auto_gid_reprobe_from = peer.auto_gid_reprobe_from;
+                      local.qp_generation = peer.qp_generation;
                       return 0;
                   },
                   port, sockfd),
@@ -200,10 +201,12 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
     TransferMetadata::HandShakeDesc request;
     request.payload = "bootstrap";
     request.auto_gid_reprobe_from = "gid-before-reprobe";
+    request.qp_generation = 1798000000000000001;  // Not exact as a double.
     TransferMetadata::HandShakeDesc response;
     ASSERT_EQ(client.sendHandshake(server_name, request, response), 0);
     EXPECT_EQ(response.payload, "reply:bootstrap");
     EXPECT_EQ(response.auto_gid_reprobe_from, "gid-before-reprobe");
+    EXPECT_EQ(response.qp_generation, 1798000000000000001U);
 
     TransferMetadata::HandShakeDesc legacy_request;
     legacy_request.payload = "legacy";
