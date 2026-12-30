@@ -306,8 +306,11 @@ JSON object or a file path:
 ```
 
 Strict mode causes native MNNVL loading without needing `MC_ENABLE_MNNVL`.
-For non-strict native use, set `MC_ENABLE_MNNVL=1`; the `enable` key alone is
-not a substitute for the current loader's activation condition.
+For non-strict native use, set `MC_ENABLE_MNNVL=1` or set
+`transports/mnnvl/enable` to `true` (the classic `protocol=mnnvl` wrapper sets
+the latter). `MC_ENABLE_MNNVL` stays presence-based: the document cannot
+disable that trigger, but an explicit `transports/mnnvl/enable: false` still
+keeps the MNNVL transport from loading.
 
 ### Metrics
 
