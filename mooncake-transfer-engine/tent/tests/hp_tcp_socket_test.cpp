@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "tent/transport/hp_tcp/hp_tcp_client.h"
 #include "tent/transport/hp_tcp/hp_tcp_server.h"
@@ -70,7 +71,8 @@ __attribute__((no_sanitize("thread"))) bool SocketOrderedEqual(
 class Runtime {
    public:
     explicit Runtime(size_t max_connections = 16, uint64_t timeout_ms = 500,
-                     uint64_t idle_timeout_ms = 60000)
+                     uint64_t idle_timeout_ms = 60000,
+                     std::string bind_address = "127.0.0.1")
         : workers({.worker_count = 2}),
           client({.max_transfer_bytes = 1 << 20,
                   .chunk_size = 128,
@@ -79,7 +81,7 @@ class Runtime {
                   .connections_per_peer = 2,
                   .idle_connection_timeout_ms = idle_timeout_ms},
                  &workers),
-          server({.bind_address = "127.0.0.1",
+          server({.bind_address = std::move(bind_address),
                   .port = 0,
                   .max_transfer_bytes = 1 << 20,
                   .chunk_size = 128,
@@ -178,6 +180,74 @@ TEST(HighPerformanceTcpSocketTest, WriteReadAndReuseConnection) {
     EXPECT_EQ(read.status, COMPLETED);
     EXPECT_TRUE(SocketOrderedEqual(destination, source));
     EXPECT_EQ(runtime.client.connectionsCreatedForTest(), 1u);
+}
+
+bool HostHasIpv6Loopback() {
+    asio::io_context io;
+    asio::ip::tcp::acceptor probe(io);
+    std::error_code error;
+    probe.open(asio::ip::tcp::v6(), error);
+    if (!error) probe.bind({asio::ip::address_v6::loopback(), 0}, error);
+    return !error;
+}
+
+// Writes through a server that has no bind_address, dialing it at host.
+void WriteThroughDefaultListener(const std::string& host) {
+    Runtime runtime(/*max_connections=*/16, /*timeout_ms=*/500,
+                    /*idle_timeout_ms=*/60000, /*bind_address=*/"");
+    runtime.start();
+    std::array<uint8_t, 1024> remote{};
+    std::array<uint8_t, 1024> source{};
+    source.fill(0x5a);
+    uint64_t registration = 0;
+    ASSERT_TRUE(runtime.registry
+                    .add(reinterpret_cast<uint64_t>(remote.data()),
+                         remote.size(), kGlobalReadWrite, &registration)
+                    .ok());
+    Completion write;
+    auto operation =
+        Operation(source.data(), source.size(),
+                  reinterpret_cast<uint64_t>(remote.data()), registration, 1,
+                  HighPerformanceTcpOpcode::kWrite, &write, runtime.port);
+    operation.host = host;
+    ASSERT_TRUE(runtime.submit(std::move(operation)).ok());
+    ASSERT_TRUE(write.wait());
+    EXPECT_EQ(write.status, COMPLETED);
+    EXPECT_TRUE(SocketOrderedEqual(remote, source));
+}
+
+TEST(HighPerformanceTcpSocketTest, DefaultListenerAcceptsIpv4) {
+    WriteThroughDefaultListener("127.0.0.1");
+}
+
+TEST(HighPerformanceTcpSocketTest, DefaultListenerAcceptsIpv6) {
+    if (!HostHasIpv6Loopback()) GTEST_SKIP() << "no IPv6 loopback";
+    WriteThroughDefaultListener("::1");
+}
+
+TEST(HighPerformanceTcpSocketTest, DefaultListenerRejectsPortBusyOnIpv6) {
+    asio::io_context io;
+    asio::ip::tcp::acceptor holder(io);
+    std::error_code error;
+    holder.open(asio::ip::tcp::v6(), error);
+    if (error) GTEST_SKIP() << "no IPv6 sockets";
+    // Leaves the IPv4 side of the port free.
+    holder.set_option(asio::ip::v6_only(true));
+    holder.bind({asio::ip::tcp::v6(), 0});
+    holder.listen();
+
+    HighPerformanceTcpWorkers workers({.worker_count = 1});
+    ASSERT_TRUE(workers.start().ok());
+    HighPerformanceTcpBufferRegistry registry;
+    HighPerformanceTcpServer server({.port = holder.local_endpoint().port()},
+                                    &registry, &workers);
+    uint16_t port = 0;
+    const Status status = server.start(&port);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find("bind: "), std::string::npos)
+        << status.ToString();
+    (void)server.stop();
+    (void)workers.stop();
 }
 
 #if defined(__linux__)

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <system_error>
 #include <utility>
 
 #include <glog/logging.h>
@@ -13,6 +14,38 @@
 #include "tent/transport/hp_tcp/hp_tcp_protocol.h"
 
 namespace mooncake::tent {
+namespace {
+
+// Throws std::system_error naming the step that failed.
+void ListenOn(asio::ip::tcp::acceptor& acceptor,
+              const asio::ip::tcp::endpoint& endpoint, bool dual_stack) {
+    acceptor.open(endpoint.protocol());
+    acceptor.set_option(asio::socket_base::reuse_address(true));
+    if (dual_stack) acceptor.set_option(asio::ip::v6_only(false));
+    acceptor.bind(endpoint);
+    acceptor.listen(asio::socket_base::max_listen_connections);
+}
+
+// The advertised host comes from the RPC address and may be IPv4 or IPv6, so
+// the default listener has to accept both.
+void ListenOnAllAddresses(asio::ip::tcp::acceptor& acceptor, uint16_t port) {
+    try {
+        ListenOn(acceptor, {asio::ip::tcp::v6(), port}, /*dual_stack=*/true);
+        return;
+    } catch (const std::system_error& error) {
+        // IPv4 only is for hosts without IPv6. A port that is busy over IPv6
+        // stays an error even when its IPv4 side is free.
+        if (error.code() == asio::error::address_in_use) throw;
+        LOG(WARNING) << "HP TCP dual-stack listener unavailable, using IPv4 "
+                        "only: "
+                     << error.what();
+    }
+    std::error_code ignored;
+    acceptor.close(ignored);
+    ListenOn(acceptor, {asio::ip::tcp::v4(), port}, /*dual_stack=*/false);
+}
+
+}  // namespace
 
 class HighPerformanceTcpServer::Session
     : public std::enable_shared_from_this<HighPerformanceTcpServer::Session> {
@@ -381,19 +414,15 @@ Status HighPerformanceTcpServer::start(uint16_t* bound_port) {
     }
 
     try {
-        asio::ip::tcp::endpoint endpoint;
-        if (config_.bind_address.empty()) {
-            endpoint =
-                asio::ip::tcp::endpoint(asio::ip::tcp::v4(), config_.port);
-        } else {
-            endpoint = asio::ip::tcp::endpoint(
-                asio::ip::make_address(config_.bind_address), config_.port);
-        }
         acceptor_ = std::make_unique<asio::ip::tcp::acceptor>(accept_io_);
-        acceptor_->open(endpoint.protocol());
-        acceptor_->set_option(asio::socket_base::reuse_address(true));
-        acceptor_->bind(endpoint);
-        acceptor_->listen(asio::socket_base::max_listen_connections);
+        if (config_.bind_address.empty()) {
+            ListenOnAllAddresses(*acceptor_, config_.port);
+        } else {
+            ListenOn(
+                *acceptor_,
+                {asio::ip::make_address(config_.bind_address), config_.port},
+                /*dual_stack=*/false);
+        }
         *bound_port = acceptor_->local_endpoint().port();
         accept_guard_.emplace(asio::make_work_guard(accept_io_));
         stopping_.store(false, std::memory_order_release);

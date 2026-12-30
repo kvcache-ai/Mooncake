@@ -136,7 +136,7 @@ The transport is configured under `transports.hp_tcp`:
 | Field | Meaning |
 | --- | --- |
 | `enable` | Enable `hp_tcp`; set `transports.tcp.enable` to `false`. The two transports cannot be enabled together because control-plane notification ownership is singular. |
-| `bind_address`, `advertise_address`, `port` | Listener and published endpoint. |
+| `bind_address`, `advertise_address`, `port` | Listener and published endpoint. An empty `bind_address` accepts IPv4 and IPv6, or only IPv4 on hosts without IPv6. |
 | `rail_addresses` | Ordered numeric IPv4 source addresses for static lane-to-rail routing. The list must be unique, no longer than `connections_per_peer`, and have the same length on both peers. A non-wildcard `bind_address` must equal the sole rail address; multiple rails require it to be empty or `0.0.0.0`. |
 | `worker_count` | ASIO event-loop threads. |
 | `connections_per_peer` | Persistent lanes per peer. |
