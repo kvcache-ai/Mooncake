@@ -11,6 +11,9 @@
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #endif
+#ifdef USE_VRAM_SEGMENT
+#include <ylt/util/tl/expected.hpp>
+#endif
 #ifdef USE_INTRA_NVLINK
 #include "gpu_vendor/intra_nvlink.h"
 #endif
