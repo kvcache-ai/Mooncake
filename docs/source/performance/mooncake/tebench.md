@@ -453,8 +453,9 @@ Example:
   e.g. `dram,vram`. When set, the target registers buffers of each listed
   type in one segment, and initiator threads round-robin across them so a
   single tebench process drives traffic over multiple memory types
-  concurrently. Empty falls back to `--seg_type`. See Section 5.8 for
-  transport configuration examples.
+  concurrently. TENT trims spaces, tabs, CR and LF around each type and
+  skips empty entries. An empty list falls back to `--seg_type`.
+  See Section 5.8 for transport configuration examples.
 * `--target_seg_name` : target segment name (empty → Target mode).
   A comma-separated list enables multi-target initiator mode, and worker
   threads are distributed across all listed target segments.

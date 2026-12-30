@@ -147,7 +147,7 @@ TEST_F(TENTConfigTest, NetworkSelectionRetainsMluHostCopies) {
     for (const auto* transport : {"tcp", "hp_tcp"}) {
         SCOPED_TRACE(transport);
         XferBenchConfig::xport_type = transport;
-        for (const auto* mix : {"", " DRAM, VRAM "}) {
+        for (const auto* mix : {"", " DRAM, VRAM ", "dram,vRaM\r\n"}) {
             SCOPED_TRACE(mix);
             XferBenchConfig::seg_type = "VRAM";
             XferBenchConfig::seg_type_mix = mix;

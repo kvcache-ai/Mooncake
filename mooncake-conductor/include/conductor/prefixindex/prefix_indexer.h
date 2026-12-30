@@ -252,6 +252,9 @@ struct ContextState {
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
+    // Only nonzero lookahead lengths learned from vLLM events. Guarded by
+    // mutex. An absent instance hashes just the tokens inside each block.
+    std::map<std::string, size_t> instance_lookahead;
     // Dense per-context slot assignment for registered (instance_id, dp_rank)
     // endpoints, guarded by mutex. Unregister clears the slot from every
     // block's bitset before releasing it, trims contiguous trailing free slots
@@ -277,10 +280,11 @@ struct ContextState {
 };
 
 // Returns the cached immutable kRaw HashStrategy on `state` for `format`,
-// falling back to CreateHashStrategy only if the cached strategy is absent.
+// falling back to CreateHashStrategy for lookahead or a missing strategy.
 const HashStrategy* SelectRawHashStrategy(
     const ContextState& state, VllmExtraKeyFormat format,
-    std::unique_ptr<HashStrategy>* fallback, std::string* error);
+    std::unique_ptr<HashStrategy>* fallback, std::string* error,
+    size_t hash_lookahead_tokens = 0);
 
 struct RankCacheHitResult {
     int64_t device = 0;
@@ -373,6 +377,15 @@ class PrefixCacheTable {
         const ContextKey& context) const;
     std::string StoreSharedWithState(const std::shared_ptr<ContextState>& state,
                                      const SharedMutation& mutation);
+
+    // Query instances with the same hash lookahead using one chain.
+    static std::map<std::string, CacheHitResult> QueryInstances(
+        const std::shared_ptr<ContextState>& state, const ContextKey& context,
+        std::span<const int32_t> token_ids,
+        std::optional<std::string> cache_salt,
+        const std::optional<std::string>& instance_filter,
+        VllmExtraKeyFormat extra_key_format, size_t hash_lookahead_tokens,
+        bool blocks_empty);
 
     mutable std::shared_mutex context_map_mutex_;
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;

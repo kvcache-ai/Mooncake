@@ -270,45 +270,58 @@ std::optional<uint32_t> FindEngineSlot(const ContextState& state,
     return rank->second;
 }
 
+size_t InstanceLookahead(const ContextState& state, const std::string& id) {
+    if (state.instance_lookahead.empty()) return 0;
+    auto it = state.instance_lookahead.find(id);
+    return it == state.instance_lookahead.end() ? 0 : it->second;
+}
+
+// Resolve slots under the probe lock: ranks can unregister and slots can be
+// recycled while hashing. Zero hits and shared tiers use the same selection.
+struct InstanceSelection {
+    const std::optional<std::string>& filter;
+    size_t lookahead;
+
+    template <typename Visit>
+    void ForEach(const ContextState& state, Visit visit) const {
+        if (filter) {
+            auto it = state.instance_rank_slots.find(*filter);
+            if (it != state.instance_rank_slots.end() &&
+                InstanceLookahead(state, it->first) == lookahead) {
+                visit(it->first, it->second);
+            }
+            return;
+        }
+        for (const auto& [id, slots] : state.instance_rank_slots) {
+            if (InstanceLookahead(state, id) == lookahead) visit(id, slots);
+        }
+    }
+};
+
 std::map<std::string, CacheHitResult> BuildZeroHitResults(
-    const ContextState& state,
-    const std::optional<std::string>& instance_filter) {
+    const ContextState& state, const InstanceSelection& selection) {
     std::map<std::string, CacheHitResult> results;
-    auto emit_instance = [&](const std::string& instance_id,
-                             const std::set<int64_t>& ranks) {
+    selection.ForEach(state, [&](const std::string& instance_id,
+                                 const auto& rank_slots) {
         auto it =
             results.emplace_hint(results.end(), instance_id, CacheHitResult{});
         auto& result = it->second;
-        for (int64_t rank : ranks) {
+        for (const auto& [rank, slot] : rank_slots) {
+            (void)slot;
             result.dp.emplace_hint(result.dp.end(), rank, 0);
             result.rank_matches.emplace_hint(result.rank_matches.end(), rank,
                                              RankCacheHitResult{});
         }
-    };
-    if (instance_filter.has_value()) {
-        auto it = state.instance_ranks.find(*instance_filter);
-        if (it != state.instance_ranks.end()) {
-            emit_instance(it->first, it->second);
-        }
-        return results;
-    }
-    for (const auto& [instance_id, ranks] : state.instance_ranks) {
-        emit_instance(instance_id, ranks);
-    }
+    });
     return results;
 }
 
 // Match all selected (instance_id, dp_rank) candidates in a single pass using
 // per-block engine slot bitsets. Caller holds state.mutex (shared or unique).
 std::map<std::string, CacheHitResult> MatchCandidatesBitset(
-    const ContextState& state,
-    const std::optional<std::string>& instance_filter, HashChain& chain,
-    size_t block_count, int64_t block_size, size_t queried_tokens,
-    std::string* chain_error) {
-    if (instance_filter.has_value() &&
-        !state.instance_ranks.contains(*instance_filter)) {
-        return {};
-    }
+    const ContextState& state, const InstanceSelection& selection,
+    HashChain& chain, size_t block_count, int64_t block_size,
+    size_t queried_tokens, std::string* chain_error) {
     if (state.instance_ranks.empty()) {
         return {};
     }
@@ -321,13 +334,13 @@ std::map<std::string, CacheHitResult> MatchCandidatesBitset(
         if (!chain_error->empty()) {
             return {};
         }
-        return BuildZeroHitResults(state, instance_filter);
+        return BuildZeroHitResults(state, selection);
     }
 
     const uint32_t slot_space = state.next_engine_slot;
     const size_t word_count = (static_cast<size_t>(slot_space) + 63) / 64;
     if (word_count == 0) {
-        return BuildZeroHitResults(state, instance_filter);
+        return BuildZeroHitResults(state, selection);
     }
 
     // Stack-backed mask and active-word arrays cover up to 1024 slots
@@ -357,10 +370,8 @@ std::map<std::string, CacheHitResult> MatchCandidatesBitset(
         dsk_masks = heap_dsk.data();
     }
 
-    auto enable_instance_slots = [&](const std::string& instance_id) {
-        auto it = state.instance_rank_slots.find(instance_id);
-        if (it == state.instance_rank_slots.end()) return;
-        for (const auto& [unused_rank, slot] : it->second) {
+    selection.ForEach(state, [&](const std::string&, const auto& rank_slots) {
+        for (const auto& [unused_rank, slot] : rank_slots) {
             (void)unused_rank;
             const size_t w = static_cast<size_t>(slot >> 6);
             const uint64_t bit = uint64_t{1} << (slot & 63);
@@ -369,15 +380,7 @@ std::map<std::string, CacheHitResult> MatchCandidatesBitset(
             shr_masks[w] |= bit;
             dsk_masks[w] |= bit;
         }
-    };
-    if (instance_filter.has_value()) {
-        enable_instance_slots(*instance_filter);
-    } else {
-        for (const auto& [instance_id, unused_ranks] : state.instance_ranks) {
-            (void)unused_ranks;
-            enable_instance_slots(instance_id);
-        }
-    }
+    });
 
     std::array<size_t, kInlineWords> inline_active{};
     std::vector<size_t> heap_active;
@@ -494,8 +497,8 @@ std::map<std::string, CacheHitResult> MatchCandidatesBitset(
     }
 
     std::map<std::string, CacheHitResult> results;
-    auto emit_instance = [&](const std::string& instance_id,
-                             const std::map<int64_t, uint32_t>& rank_slots) {
+    selection.ForEach(state, [&](const std::string& instance_id,
+                                 const auto& rank_slots) {
         auto it =
             results.emplace_hint(results.end(), instance_id, CacheHitResult{});
         auto& result = it->second;
@@ -515,19 +518,7 @@ std::map<std::string, CacheHitResult> MatchCandidatesBitset(
             result.disk = std::max(result.disk, match.disk);
         }
         result.longest_match_tokens = result.disk;
-    };
-
-    if (instance_filter.has_value()) {
-        auto it = state.instance_rank_slots.find(*instance_filter);
-        if (it != state.instance_rank_slots.end()) {
-            emit_instance(it->first, it->second);
-        }
-    } else {
-        for (const auto& [instance_id, rank_slots] :
-             state.instance_rank_slots) {
-            emit_instance(instance_id, rank_slots);
-        }
-    }
+    });
     return results;
 }
 
@@ -542,15 +533,16 @@ VllmExtraKeyFormat ResolveEffectiveExtraKeyFormat(const ContextState& state,
 
 const HashStrategy* SelectRawHashStrategy(
     const ContextState& state, VllmExtraKeyFormat format,
-    std::unique_ptr<HashStrategy>* fallback, std::string* error) {
+    std::unique_ptr<HashStrategy>* fallback, std::string* error,
+    size_t hash_lookahead_tokens) {
     const HashStrategy* cached = format == VllmExtraKeyFormat::kTagged
                                      ? state.raw_strategy_tagged.get()
                                      : state.raw_strategy_untagged.get();
-    if (cached != nullptr) {
+    if (cached != nullptr && hash_lookahead_tokens == 0) {
         return cached;
     }
     *fallback = CreateHashStrategy(state.profile, error, HashDomain::kRaw,
-                                   std::nullopt, format);
+                                   std::nullopt, format, hash_lookahead_tokens);
     return fallback->get();
 }
 
@@ -803,6 +795,7 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
         instance->second.erase(dp_rank);
         if (instance->second.empty()) {
             state->instance_ranks.erase(instance);
+            state->instance_lookahead.erase(instance_id);
         }
     }
     auto publisher = state->instance_publishers.find(instance_id);
@@ -898,6 +891,24 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
                                      mutation.owner.dp_rank);
     if (!slot.has_value()) {
         return "engine owner instance/rank is not registered";
+    }
+    // KV connectors may announce blocks without their lookahead tokens. Only
+    // device blocks prove that the engine hashes without lookahead.
+    if (mutation.hash_lookahead_tokens > 0 ||
+        (mutation.tier == StorageTier::kDevice && !mutation.prefixes.empty())) {
+        const auto& id = mutation.owner.instance_id;
+        const size_t known = InstanceLookahead(*state, id);
+        if (known != mutation.hash_lookahead_tokens) {
+            if (mutation.hash_lookahead_tokens == 0) {
+                state->instance_lookahead.erase(id);
+            } else {
+                state->instance_lookahead[id] = mutation.hash_lookahead_tokens;
+            }
+            LOG(INFO) << "vLLM hash lookahead changed model="
+                      << mutation.context.model_name << " instance=" << id
+                      << " previous=" << known
+                      << " current=" << mutation.hash_lookahead_tokens;
+        }
     }
     const bool vllm_local =
         mutation.tier == StorageTier::kCpuLocal &&
@@ -1212,20 +1223,56 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
         DependsOnExtraKeyFormat(state->profile, context, cache_salt);
     auto extra_key_format = VllmExtraKeyFormat::kUntagged;
     bool blocks_empty = false;
+    size_t lookahead = 0;
+    std::set<size_t> other_lookaheads;
     {
         std::shared_lock select_lock(state->mutex);
         if (instance_filter.has_value()) {
             if (!state->instance_ranks.contains(*instance_filter)) {
                 return results;
             }
+            lookahead = InstanceLookahead(*state, *instance_filter);
         } else if (state->instance_ranks.empty()) {
             return results;
+        } else if (!state->instance_lookahead.empty()) {
+            // The sparse map omits engines without lookahead. Keep a single
+            // length inline so uniform contexts need no group allocation.
+            if (state->instance_lookahead.size() ==
+                state->instance_ranks.size()) {
+                lookahead = state->instance_lookahead.begin()->second;
+            }
+            for (const auto& [id, count] : state->instance_lookahead) {
+                (void)id;
+                if (count != lookahead) other_lookaheads.insert(count);
+            }
         }
         blocks_empty = state->blocks.empty();
         extra_key_format =
             ResolveEffectiveExtraKeyFormat(*state, needs_extra_key_format);
     }
 
+    auto primary = QueryInstances(
+        state, context, token_ids,
+        other_lookaheads.empty() ? std::move(cache_salt) : cache_salt,
+        instance_filter, extra_key_format, lookahead, blocks_empty);
+    for (size_t count : other_lookaheads) {
+        primary.merge(QueryInstances(state, context, token_ids, cache_salt,
+                                     instance_filter, extra_key_format, count,
+                                     blocks_empty));
+    }
+    return primary;
+}
+
+std::map<std::string, CacheHitResult> PrefixCacheTable::QueryInstances(
+    const std::shared_ptr<ContextState>& state, const ContextKey& context,
+    std::span<const int32_t> token_ids, std::optional<std::string> cache_salt,
+    const std::optional<std::string>& instance_filter,
+    VllmExtraKeyFormat extra_key_format, size_t hash_lookahead_tokens,
+    bool blocks_empty) {
+    const InstanceSelection selection{instance_filter, hash_lookahead_tokens};
+    std::map<std::string, CacheHitResult> results;
+    const bool needs_extra_key_format =
+        DependsOnExtraKeyFormat(state->profile, context, cache_salt);
     // Reusable logical KV positions carried by this query. The bigram chains
     // hash token pairs, so n raw tokens cover n - 1 positions and the chain is
     // built over that length. Capping at the raw count there would still let a
@@ -1244,8 +1291,9 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
     for (int attempt = 0; attempt < kMaxFormatRetries; ++attempt) {
         std::string strategy_error;
         std::unique_ptr<HashStrategy> fallback_strategy;
-        const HashStrategy* strategy_ptr = SelectRawHashStrategy(
-            *state, extra_key_format, &fallback_strategy, &strategy_error);
+        const HashStrategy* strategy_ptr =
+            SelectRawHashStrategy(*state, extra_key_format, &fallback_strategy,
+                                  &strategy_error, hash_lookahead_tokens);
         if (strategy_ptr == nullptr) {
             LOG(ERROR) << "Registered hash profile became invalid: "
                        << strategy_error;
@@ -1268,7 +1316,7 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
         if (block_count == 0 || blocks_empty) {
             std::shared_lock state_lock(state->mutex);
             if (block_count == 0 || state->blocks.empty()) {
-                return BuildZeroHitResults(*state, instance_filter);
+                return BuildZeroHitResults(*state, selection);
             }
             blocks_empty = false;
             if (needs_extra_key_format) {
@@ -1336,9 +1384,9 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                     return {};
                 }
                 if (probe_depth == 0) {
-                    return BuildZeroHitResults(*state, instance_filter);
+                    return BuildZeroHitResults(*state, selection);
                 }
-                results = MatchCandidatesBitset(*state, instance_filter, *chain,
+                results = MatchCandidatesBitset(*state, selection, *chain,
                                                 probe_depth, context.block_size,
                                                 queried_tokens, &chain_error);
                 if (!chain_error.empty()) {
