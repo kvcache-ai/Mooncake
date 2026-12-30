@@ -20,6 +20,9 @@
 #include "device/accelerator_registry.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
+#ifdef USE_TCP
+#include "transport/tcp_transport/tcp_transport.h"
+#endif
 #ifdef USE_TENT
 #include "tent/transfer_engine.h"
 #endif
@@ -993,12 +996,28 @@ void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
 }
 
 void TransferEngineOperationState::wait_for_completion() {
+    wait_for_completion_impl(60 * 1000);
+}
+
+void TransferEngineOperationState::wait_for_completion_impl(
+    int64_t timeout_milliseconds) {
     if (is_completed()) {
         return;
     }
 
-    // 60 seconds
-    constexpr int64_t timeout_milliseconds = 60 * 1000;
+    auto timeout = [this] {
+#ifdef USE_TCP
+        if (!engine_.isUsingTent()) {
+            // The Store owns the batch until the last waiter releases it.
+            // Closing a socket alone does not release Asio's buffer.
+            auto* tcp =
+                dynamic_cast<TcpTransport*>(engine_.getTransport("tcp"));
+            if (tcp) tcp->cancelAndDrainBatch(batch_id_);
+        }
+#endif
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!result_) set_result_internal(ErrorCode::TRANSFER_FAIL);
+    };
 
 #ifdef USE_EVENT_DRIVEN_COMPLETION
     // TENT batches do not use the classic transport BatchDesc layout.
@@ -1008,7 +1027,6 @@ void TransferEngineOperationState::wait_for_completion() {
         // Wait directly on BatchDesc's condition variable.
         auto& batch_desc = Transport::toBatchDesc(batch_id_);
         bool completed;
-        bool failed = false;
 
         // Fast path: if already finished, avoid taking the mutex and waiting.
         // Use acquire here to pair with the writer's release-store, because
@@ -1035,22 +1053,18 @@ void TransferEngineOperationState::wait_for_completion() {
             }
         }  // Explicitly release completion_mutex before acquiring mutex_
 
-        // Once completion is observed, read failure flag.
         if (completed) {
-            failed = batch_desc.has_failure.load(std::memory_order_relaxed);
-        }
-        ErrorCode error_code =
-            completed ? (failed ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK)
-                      : ErrorCode::TRANSFER_FAIL;
-        {
+            const bool failed =
+                batch_desc.has_failure.load(std::memory_order_relaxed);
+            const auto error_code =
+                failed ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK;
             std::lock_guard<std::mutex> lock(mutex_);
-            set_result_internal(error_code);
-        }
-        if (completed) {
+            if (!result_) set_result_internal(error_code);
             VLOG(1) << "Transfer engine operation completed for batch "
                     << batch_id_
                     << " with result: " << static_cast<int>(error_code);
         } else {
+            timeout();
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
@@ -1065,16 +1079,7 @@ void TransferEngineOperationState::wait_for_completion() {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
-            {
-                // result_ is shared with concurrent completion paths
-                // (is_completed()/check_task_status() hold mutex_ when they
-                // set it, and the event-driven branch below wraps its
-                // set_result_internal() in the same lock). Lock this path
-                // too, or a late completion racing the timeout is a data
-                // race on result_.
-                std::lock_guard<std::mutex> lock(mutex_);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
-            }
+            timeout();
             return;
         }
 

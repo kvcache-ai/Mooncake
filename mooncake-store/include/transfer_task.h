@@ -302,6 +302,9 @@ class TransferEngineOperationState : public OperationState {
      */
     void check_task_status();
 
+    friend class TransferTaskTest;
+    void wait_for_completion_impl(int64_t timeout_milliseconds);
+
     void set_result_internal(ErrorCode error_code);
 
     TransferEngine& engine_;

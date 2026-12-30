@@ -762,6 +762,31 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         writeHeader();
     }
 
+    void startOneShot(const Transport::Slice& slice) noexcept {
+        if (!progress_timeout_committed_) {
+            try {
+                initiate(slice.source_addr, slice.tcp.dest_addr, slice.length,
+                         slice.opcode);
+                return;
+            } catch (const std::exception& e) {
+                LOG(ERROR) << "TCP one-shot initiation failed: " << e.what();
+            } catch (...) {
+                LOG(ERROR) << "TCP one-shot initiation failed";
+            }
+        }
+        expire();
+        finalize(TransferStatusEnum::FAILED, false);
+    }
+
+    // Runs on the socket executor. A completion already queued when the
+    // socket closes must not resume the transfer or reuse a retired socket.
+    void expire() noexcept {
+        if (terminal_reported_) return;
+        progress_timeout_committed_ = true;
+        write_abort_requested_ = true;
+        cancel();
+    }
+
     void cancel() noexcept {
         cancelStatusDeadline();
         cancelProgressDeadline();
