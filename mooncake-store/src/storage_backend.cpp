@@ -4778,6 +4778,12 @@ BucketStorageBackend::ReserveAndEvict(
                     excluded.insert(id);
                     retained.oversized_buckets.insert(id);
                     ++oversized;
+                    // The master may match fewer keys than the store sent.
+                    // The cooldown already limits warnings per bucket.
+                    LOG(WARNING)
+                        << "[Evict] Skipping oversized bucket: bucket_id=" << id
+                        << " disk_index=" << pending.disk_index
+                        << " keys_sent=" << (pending.bucket_ends[i] - next);
                 } else if (error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED) {
                     // Earlier buckets may have consumed the journal slots.
                     // Retry that suffix without changing LRU or FIFO order.
