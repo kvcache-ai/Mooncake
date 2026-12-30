@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <future>
+#include <shared_mutex>
 #include <string_view>
 #include <thread>
 
@@ -20,8 +21,13 @@ class RealClientHeartbeatTestPeer {
     using RegistrationGuard = RealClient::DummyRegistrationGuard;
     using RequestGuard = RealClient::DummyRequestGuard;
     static auto& Mutex(RealClient& c) { return c.dummy_heartbeat_mutex_; }
+    static auto& ShmMutex(RealClient& c) { return c.dummy_client_mutex_; }
     static auto& Heartbeats(RealClient& c) { return c.dummy_heartbeats_; }
     static auto& PingClient(RealClient& c) { return c.dummy_ping_client_; }
+    static bool HasInflightRequest(RealClient& c, const UUID& id) {
+        std::lock_guard lock(c.dummy_heartbeat_mutex_);
+        return c.inflight_dummy_requests_.contains(id);
+    }
     static bool TryExpire(RealClient& c, const UUID& id) {
         return c.try_expire_dummy_client(id);
     }
@@ -132,6 +138,53 @@ TEST(RealClientHeartbeatTest, RequestAfterExpiryKeepsRemountPending) {
     }
     EXPECT_TRUE(NeedsRemount(client, id));
     EXPECT_TRUE(RealClientHeartbeatTestPeer::Heartbeats(client).empty());
+}
+
+// Block the real handler on the SHM lock with an already-stale heartbeat
+// to exercise the expiry recheck without a transfer or a real SHM mapping.
+TEST(RealClientHeartbeatTest, BlockedHandlerKeepsClientAlivePastTtl) {
+    RealClient client;
+    const UUID blocked{3, 1}, idle{3, 2};
+    Expire(client, blocked);
+    Expire(client, idle);
+
+    std::unique_lock<std::shared_mutex> shm_lock(
+        RealClientHeartbeatTestPeer::ShmMutex(client));
+
+    std::thread handler(
+        [&] { (void)client.acquire_buffer_dummy("key", blocked); });
+    if (!Eventually([&] {
+            return RealClientHeartbeatTestPeer::HasInflightRequest(client,
+                                                                   blocked);
+        })) {
+        shm_lock.unlock();
+        handler.join();
+        FAIL() << "handler never reached the guarded entry point";
+    }
+
+    std::promise<void> monitor_started;
+    auto started = monitor_started.get_future();
+    auto expiry = std::async(std::launch::async, [&] {
+        monitor_started.set_value();
+        return RealClientHeartbeatTestPeer::TryExpire(client, blocked);
+    });
+    if (started.wait_for(5s) != std::future_status::ready) {
+        shm_lock.unlock();
+        handler.join();
+        FAIL() << "monitor never started";
+    }
+
+    // Whichever of the two wins the lock, the client has to survive: the
+    // monitor either sees the request in flight, or the heartbeat that the
+    // request renewed when it returned.
+    shm_lock.unlock();
+    handler.join();
+
+    EXPECT_FALSE(expiry.get());
+    EXPECT_FALSE(NeedsRemount(client, blocked));
+    // Only the in-flight request protected it: an equally stale client
+    // without one still expires.
+    EXPECT_TRUE(RealClientHeartbeatTestPeer::TryExpire(client, idle));
 }
 
 TEST(RealClientHeartbeatTest, InvalidRegistrationDoesNotTrackClient) {
