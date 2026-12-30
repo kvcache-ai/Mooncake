@@ -71,7 +71,7 @@ ctest_timeout=600
 
 case "$profile" in
   cuda-off)
-    extra_flags=(-DUSE_CUDA=OFF -DUSE_EVENT_DRIVEN_COMPLETION=ON)
+    extra_flags=(-DUSE_CUDA=OFF -DUSE_EVENT_DRIVEN_COMPLETION=ON -DPARALLEL_HEAVY_COMPILE_JOBS=1)
     build_targets=(mooncake-transfer-engine/all transfer_task_test standalone_client_test)
     ;;
   cuda-off-metrics-on)
