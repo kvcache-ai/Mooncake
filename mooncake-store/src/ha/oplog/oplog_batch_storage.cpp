@@ -14,12 +14,12 @@
 #include <glog/logging.h>
 #include <xxhash.h>
 
-#include "common/fork_join_pool.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "random.h"
+#include "thread_pool.h"
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
 #include "ha_metric_manager.h"
 #endif
@@ -103,14 +103,24 @@ bool IsRetryableCommitError(ErrorCode error) {
 
 }  // namespace
 
+OpLogBatchStorage::OpLogBatchStorage(std::string cluster_id,
+                                     HaKvBackend& backend,
+                                     OpLogBatchEncoding batch_encoding)
+    : cluster_id_(std::move(cluster_id)),
+      backend_(backend),
+      batch_encoding_(batch_encoding) {
+    cluster_id_valid_ =
+        NormalizeAndValidateClusterId(cluster_id_) && !cluster_id_.empty();
+}
+
 OpLogBatchStorage::OpLogBatchStorage(
     std::string cluster_id, HaKvBackend& backend,
-    SnapshotObjectStore* external_body_store,
+    SnapshotObjectStore& external_body_store,
     std::optional<size_t> external_body_threshold_bytes,
     OpLogBatchEncoding batch_encoding)
     : cluster_id_(std::move(cluster_id)),
       backend_(backend),
-      external_body_store_(external_body_store),
+      external_body_store_(&external_body_store),
       external_body_threshold_bytes_(external_body_threshold_bytes),
       batch_encoding_(batch_encoding) {
     cluster_id_valid_ =
@@ -119,9 +129,9 @@ OpLogBatchStorage::OpLogBatchStorage(
 
 OpLogBatchStorage::~OpLogBatchStorage() = default;
 
-ForkJoinPool& OpLogBatchStorage::EnsureIoPool() {
+ThreadPool& OpLogBatchStorage::EnsureIoPool() {
     if (!io_pool_) {
-        io_pool_ = std::make_unique<ForkJoinPool>(kMaxExternalIoWorkers);
+        io_pool_ = std::make_unique<ThreadPool>(kMaxExternalIoWorkers);
     }
     return *io_pool_;
 }
@@ -396,6 +406,44 @@ ErrorCode OpLogBatchStorage::ValidateBatchAdvance(
     return ErrorCode::OK;
 }
 
+class OpLogBatchStorage::StorageWriteTxn final : public OpLogBatchWriteTxn {
+   public:
+    StorageWriteTxn(OpLogBatchStorage& storage, StagedBatch staged,
+                    std::optional<ViewVersionId> producer_view_version)
+        : storage_(storage),
+          staged_(std::move(staged)),
+          producer_view_version_(producer_view_version) {}
+
+    ~StorageWriteTxn() override {
+        if (!committed_ && !cleaned_up_) {
+            storage_.CleanupStagedBatch(staged_, commit_attempted_);
+        }
+    }
+
+    ErrorCode Commit(const OpLogBatchRecord& batch,
+                     const DurablePrefix& expected_prefix) override {
+        commit_attempted_ = true;
+        bool cleaned_up = false;
+        const ErrorCode err =
+            storage_.CommitPreparedBatch(batch, staged_, expected_prefix,
+                                         producer_view_version_, cleaned_up);
+        if (err == ErrorCode::OK) {
+            committed_ = true;
+        } else if (cleaned_up) {
+            cleaned_up_ = true;
+        }
+        return err;
+    }
+
+   private:
+    OpLogBatchStorage& storage_;
+    StagedBatch staged_;
+    std::optional<ViewVersionId> producer_view_version_;
+    bool committed_{false};
+    bool commit_attempted_{false};
+    bool cleaned_up_{false};
+};
+
 ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefix(
     const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
     std::optional<ViewVersionId> producer_view_version) {
@@ -404,22 +452,26 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefix(
     if (valid != ErrorCode::OK) {
         return valid;
     }
-    auto staged = PrepareBatchPayload(batch);
-    if (!staged) {
-        return staged.error();
+    auto txn = PrepareWriteTxn(batch, producer_view_version);
+    if (!txn) {
+        return txn.error();
     }
-    const ErrorCode err = CommitPreparedBatch(batch, *staged, expected_prefix,
-                                              producer_view_version);
-    if (err != ErrorCode::OK && IsRetryableCommitError(err)) {
-        // One-shot WriteBatchAndAdvancePrefix does not retain `staged` across
-        // caller retries; fail safe if etcd cannot be read to confirm whether
-        // our pointer committed.
-        CleanupStagedBatch(*staged, /*check_if_committed=*/true);
-    }
-    return err;
+    return (*txn)->Commit(batch, expected_prefix);
 }
 
-tl::expected<StagedOpLogBatch, ErrorCode>
+tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode>
+OpLogBatchStorage::PrepareWriteTxn(
+    const OpLogBatchRecord& batch,
+    std::optional<ViewVersionId> producer_view_version) {
+    auto staged = PrepareBatchPayload(batch);
+    if (!staged) {
+        return tl::make_unexpected(staged.error());
+    }
+    return std::make_unique<StorageWriteTxn>(*this, std::move(*staged),
+                                             producer_view_version);
+}
+
+tl::expected<OpLogBatchStorage::StagedBatch, ErrorCode>
 OpLogBatchStorage::PrepareBatchPayload(const OpLogBatchRecord& batch) const {
     if (!IsValidClusterId()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -443,7 +495,7 @@ OpLogBatchStorage::PrepareBatchPayload(const OpLogBatchRecord& batch) const {
         encoded_batch.size());
 #endif
 
-    StagedOpLogBatch staged;
+    StagedBatch staged;
     staged.batch_id = batch.batch_id;
     staged.first_seq = batch.first_seq;
     staged.last_seq = batch.last_seq;
@@ -480,7 +532,7 @@ OpLogBatchStorage::PrepareBatchPayload(const OpLogBatchRecord& batch) const {
     return staged;
 }
 
-void OpLogBatchStorage::CleanupStagedBatch(const StagedOpLogBatch& staged,
+void OpLogBatchStorage::CleanupStagedBatch(const StagedBatch& staged,
                                            bool check_if_committed) const {
     if (staged.uploaded_body_key.empty() || external_body_store_ == nullptr) {
         return;
@@ -507,9 +559,11 @@ void OpLogBatchStorage::CleanupStagedBatch(const StagedOpLogBatch& staged,
 }
 
 ErrorCode OpLogBatchStorage::CommitPreparedBatch(
-    const OpLogBatchRecord& batch, const StagedOpLogBatch& staged,
+    const OpLogBatchRecord& batch, const StagedBatch& staged,
     const DurablePrefix& expected_prefix,
-    std::optional<ViewVersionId> producer_view_version) {
+    std::optional<ViewVersionId> producer_view_version,
+    bool& cleaned_up_on_error) {
+    cleaned_up_on_error = false;
     const ErrorCode valid =
         ValidateBatchAdvance(batch, expected_prefix, producer_view_version);
     if (valid != ErrorCode::OK) {
@@ -572,11 +626,11 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
     }
     if (err != ErrorCode::ETCD_TRANSACTION_FAIL && !IsAmbiguousTxnError(err)) {
         // Preserve staged external bodies across retryable errors: pipelined
-        // callers reuse `staged` on Stage-2 retry and clean up with
-        // check_if_committed=true on stop/terminal, while one-shot callers
-        // clean up safely upon return.
+        // callers reuse the transaction on Stage-2 retry, and ~StorageWriteTxn
+        // cleans up safely if the transaction is abandoned.
         if (!IsRetryableCommitError(err)) {
             CleanupStagedBatch(staged, /*check_if_committed=*/true);
+            cleaned_up_on_error = true;
         }
         return err;
     }
@@ -590,11 +644,13 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
             // Our Txn may have committed right before a newer leader bumped
             // producer_view; verify etcd before deleting the external body.
             CleanupStagedBatch(staged, /*check_if_committed=*/true);
+            cleaned_up_on_error = true;
             return ErrorCode::ETCD_TRANSACTION_FAIL;
         }
         if (view_err != ErrorCode::OK) {
             if (!IsRetryableCommitError(view_err)) {
                 CleanupStagedBatch(staged, /*check_if_committed=*/true);
+                cleaned_up_on_error = true;
             }
             return view_err;
         }
@@ -609,6 +665,7 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
         // our committed batch or the prefix read itself may have failed.
         if (!IsRetryableCommitError(err)) {
             CleanupStagedBatch(staged, /*check_if_committed=*/true);
+            cleaned_up_on_error = true;
         }
         return err;
     }
@@ -616,6 +673,7 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
     if (backend_.Get(batch_record_key, committed_raw) != ErrorCode::OK) {
         if (!IsRetryableCommitError(err)) {
             CleanupStagedBatch(staged, /*check_if_committed=*/true);
+            cleaned_up_on_error = true;
         }
         return err;
     }
@@ -633,6 +691,7 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
         // != staged.kv_value; only delete on non-retryable failures.
         if (!IsRetryableCommitError(err)) {
             CleanupStagedBatch(staged, /*check_if_committed=*/false);
+            cleaned_up_on_error = true;
         }
         return err;
     }
@@ -750,173 +809,261 @@ ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,
     return DecodeStoredRecord(value, batch_id, batch);
 }
 
-ErrorCode OpLogBatchStorage::ForEachBatchAfter(
-    uint64_t after_batch_id, size_t limit, bool serializable,
-    size_t& fetched_count,
-    const std::function<bool(OpLogBatchRecord&&)>& consumer) {
-    fetched_count = 0;
-    if (!IsValidClusterId() || !consumer) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    auto range = BuildBatchRecordRange(cluster_id_, after_batch_id);
-    std::string begin_key = range.begin_key;
-    do {
-        std::vector<KvPair> kvs;
-        const size_t remaining = limit == 0 ? 0 : limit - fetched_count;
-        ErrorCode err =
-            serializable
-                ? backend_.RangeSerializable(begin_key, range.end_key,
-                                             remaining, kvs)
-                : backend_.Range(begin_key, range.end_key, remaining, kvs);
-        if (err != ErrorCode::OK) {
-            return err;
+struct OpLogBatchStorage::BatchStream::Impl {
+    struct PageItem {
+        size_t kv_index{0};
+        uint64_t batch_id{0};
+    };
+    struct PrefetchSlot {
+        OpLogBatchRecord batch;
+        ErrorCode error{ErrorCode::OK};
+        bool ready{false};
+    };
+
+    Impl(OpLogBatchStorage& storage_ref, uint64_t after_batch_id,
+         size_t max_limit, bool use_serializable)
+        : storage(storage_ref),
+          limit(max_limit),
+          serializable(use_serializable) {
+        if (!storage.IsValidClusterId()) {
+            status = ErrorCode::INVALID_PARAMS;
+            done = true;
+            return;
         }
-        struct PageItem {
-            size_t kv_index{0};
-            uint64_t batch_id{0};
-        };
-        std::vector<PageItem> items;
-        items.reserve(kvs.size());
-        size_t external_count = 0;
-        for (size_t i = 0; i < kvs.size(); ++i) {
-            uint64_t key_batch_id = 0;
-            if (!TryParseBatchIdFromKey(kvs[i].key, key_batch_id)) {
+        auto range = BuildBatchRecordRange(storage.cluster_id_, after_batch_id);
+        begin_key = std::move(range.begin_key);
+        end_key = std::move(range.end_key);
+        if (begin_key >= end_key) {
+            done = true;
+        }
+    }
+
+    ~Impl() { StopPrefetch(); }
+
+    void StopPrefetch() {
+        if (!page_prefetching) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            cancelled = true;
+        }
+        worker_cv.notify_all();
+        job_guard.wait();
+        page_prefetching = false;
+        slots.clear();
+    }
+
+    bool LoadNextPage() {
+        StopPrefetch();
+        while (!done && begin_key < end_key) {
+            kvs.clear();
+            items.clear();
+            page_pos = 0;
+            const size_t remaining = limit == 0 ? 0 : limit - fetched_count;
+            ErrorCode err = serializable
+                                ? storage.backend_.RangeSerializable(
+                                      begin_key, end_key, remaining, kvs)
+                                : storage.backend_.Range(begin_key, end_key,
+                                                         remaining, kvs);
+            if (err != ErrorCode::OK) {
+                status = err;
+                done = true;
+                return false;
+            }
+            items.reserve(kvs.size());
+            size_t external_count = 0;
+            for (size_t i = 0; i < kvs.size(); ++i) {
+                uint64_t key_batch_id = 0;
+                if (!TryParseBatchIdFromKey(kvs[i].key, key_batch_id)) {
+                    continue;
+                }
+                if (IsOpLogBatchPointer(kvs[i].value)) {
+                    ++external_count;
+                }
+                items.push_back({i, key_batch_id});
+            }
+            fetched_count += items.size();
+
+            more_pages_after_current = limit != 0 && fetched_count < limit &&
+                                       !kvs.empty() && kvs.size() >= remaining;
+            if (more_pages_after_current) {
+                begin_key = kvs.back().key + '\0';
+                if (begin_key >= end_key) {
+                    more_pages_after_current = false;
+                }
+            }
+            if (items.empty()) {
+                if (!more_pages_after_current) {
+                    done = true;
+                    return false;
+                }
                 continue;
             }
-            if (IsOpLogBatchPointer(kvs[i].value)) {
-                ++external_count;
-            }
-            items.push_back({i, key_batch_id});
-        }
-        fetched_count += items.size();
-
-        bool consumer_stopped = false;
-        if (external_count >= 2) {
-            const size_t window =
-                std::min(kExternalPrefetchWindow, items.size());
-            const size_t workers =
-                std::min(kMaxExternalIoWorkers, items.size());
-            struct PrefetchSlot {
-                OpLogBatchRecord batch;
-                ErrorCode error{ErrorCode::OK};
-                bool ready{false};
-            };
-            std::vector<PrefetchSlot> slots(window);
-            std::mutex state_mutex;
-            std::condition_variable worker_cv;
-            std::condition_variable consumer_cv;
-            size_t next_dispatch = 0;
-            size_t next_consume = 0;
-            bool cancelled = false;
-
-            auto& pool = EnsureIoPool();
-            // Declared before CancelGuard so cancellation always wakes blocked
-            // workers before JobGuard waits for them to exit.
-            auto job_guard = pool.Launch(workers, [&] {
-                while (true) {
-                    size_t idx = 0;
-                    {
-                        std::unique_lock<std::mutex> lock(state_mutex);
-                        worker_cv.wait(lock, [&] {
-                            return cancelled || next_dispatch >= items.size() ||
-                                   next_dispatch - next_consume < window;
-                        });
-                        if (cancelled || next_dispatch >= items.size()) {
-                            return;
+            if (external_count >= 2) {
+                window = std::min(kExternalPrefetchWindow, items.size());
+                const size_t workers =
+                    std::min(kMaxExternalIoWorkers, items.size());
+                slots.assign(window, PrefetchSlot{});
+                next_dispatch = 0;
+                next_consume = 0;
+                cancelled = false;
+                auto& pool = storage.EnsureIoPool();
+                job_guard = pool.launch(workers, [this](size_t) {
+                    while (true) {
+                        size_t idx = 0;
+                        {
+                            std::unique_lock<std::mutex> lock(state_mutex);
+                            worker_cv.wait(lock, [&] {
+                                return cancelled ||
+                                       next_dispatch >= items.size() ||
+                                       next_dispatch - next_consume < window;
+                            });
+                            if (cancelled || next_dispatch >= items.size()) {
+                                return;
+                            }
+                            idx = next_dispatch++;
                         }
-                        idx = next_dispatch++;
+                        const auto& item = items[idx];
+                        OpLogBatchRecord decoded;
+                        ErrorCode dec_err = storage.DecodeStoredRecord(
+                            kvs[item.kv_index].value, item.batch_id, decoded);
+                        bool wake_consumer = false;
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex);
+                            auto& slot = slots[idx % window];
+                            slot.batch = std::move(decoded);
+                            slot.error = dec_err;
+                            slot.ready = true;
+                            wake_consumer = (idx == next_consume);
+                        }
+                        if (wake_consumer) {
+                            consumer_cv.notify_one();
+                        }
                     }
-                    const auto& item = items[idx];
-                    OpLogBatchRecord decoded;
-                    ErrorCode dec_err = DecodeStoredRecord(
-                        kvs[item.kv_index].value, item.batch_id, decoded);
-                    bool wake_consumer = false;
-                    {
-                        std::lock_guard<std::mutex> lock(state_mutex);
-                        auto& slot = slots[idx % window];
-                        slot.batch = std::move(decoded);
-                        slot.error = dec_err;
-                        slot.ready = true;
-                        wake_consumer = (idx == next_consume);
-                    }
-                    if (wake_consumer) {
-                        consumer_cv.notify_one();
-                    }
-                }
-            });
-            struct CancelGuard {
-                std::mutex& mutex;
-                std::condition_variable& cv;
-                bool& cancelled;
-                ~CancelGuard() {
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        cancelled = true;
-                    }
-                    cv.notify_all();
-                }
-            } cancel_guard{state_mutex, worker_cv, cancelled};
+                });
+                page_prefetching = true;
+            }
+            return true;
+        }
+        done = true;
+        return false;
+    }
 
-            ErrorCode stream_err = ErrorCode::OK;
-            for (size_t idx = 0; idx < items.size(); ++idx) {
-                OpLogBatchRecord batch;
-                ErrorCode dec_err = ErrorCode::OK;
-                {
-                    std::unique_lock<std::mutex> lock(state_mutex);
-                    auto& slot = slots[idx % window];
-                    consumer_cv.wait(lock, [&] { return slot.ready; });
-                    batch = std::move(slot.batch);
-                    dec_err = slot.error;
-                    slot.ready = false;
-                    slot.error = ErrorCode::OK;
-                    next_consume = idx + 1;
-                }
-                worker_cv.notify_one();
-                if (dec_err != ErrorCode::OK) {
-                    stream_err = dec_err;
-                    break;
-                }
-                if (!consumer(std::move(batch))) {
-                    consumer_stopped = true;
-                    break;
-                }
-            }
-            if (stream_err != ErrorCode::OK) {
-                return stream_err;
-            }
-        } else {
-            for (const auto& item : items) {
-                OpLogBatchRecord batch;
-                ErrorCode dec_err = DecodeStoredRecord(kvs[item.kv_index].value,
-                                                       item.batch_id, batch);
-                if (dec_err != ErrorCode::OK) {
-                    return dec_err;
-                }
-                if (!consumer(std::move(batch))) {
-                    consumer_stopped = true;
-                    break;
-                }
+    std::optional<OpLogBatchRecord> Next() {
+        if (status != ErrorCode::OK) {
+            return std::nullopt;
+        }
+        while (page_pos >= items.size()) {
+            if (done || !LoadNextPage()) {
+                return std::nullopt;
             }
         }
-        if (consumer_stopped || limit == 0 || fetched_count >= limit ||
-            kvs.size() < remaining) {
-            break;
+        if (page_prefetching) {
+            OpLogBatchRecord batch;
+            ErrorCode dec_err = ErrorCode::OK;
+            {
+                std::unique_lock<std::mutex> lock(state_mutex);
+                auto& slot = slots[page_pos % window];
+                consumer_cv.wait(lock, [&] { return slot.ready; });
+                batch = std::move(slot.batch);
+                dec_err = slot.error;
+                slot.ready = false;
+                slot.error = ErrorCode::OK;
+                ++page_pos;
+                next_consume = page_pos;
+            }
+            worker_cv.notify_one();
+            if (dec_err != ErrorCode::OK) {
+                StopPrefetch();
+                status = dec_err;
+                done = true;
+                return std::nullopt;
+            }
+            if (page_pos >= items.size()) {
+                StopPrefetch();
+                if (!more_pages_after_current) {
+                    done = true;
+                }
+            }
+            return batch;
         }
-        begin_key = kvs.back().key + '\0';
-    } while (begin_key < range.end_key);
-    return ErrorCode::OK;
+        const auto& item = items[page_pos++];
+        OpLogBatchRecord batch;
+        const ErrorCode dec_err = storage.DecodeStoredRecord(
+            kvs[item.kv_index].value, item.batch_id, batch);
+        if (dec_err != ErrorCode::OK) {
+            status = dec_err;
+            done = true;
+            return std::nullopt;
+        }
+        if (page_pos >= items.size() && !more_pages_after_current) {
+            done = true;
+        }
+        return batch;
+    }
+
+    OpLogBatchStorage& storage;
+    std::string begin_key;
+    std::string end_key;
+    size_t limit{0};
+    bool serializable{false};
+    ErrorCode status{ErrorCode::OK};
+    size_t fetched_count{0};
+    bool done{false};
+    bool more_pages_after_current{false};
+
+    std::vector<KvPair> kvs;
+    std::vector<PageItem> items;
+    size_t page_pos{0};
+
+    bool page_prefetching{false};
+    size_t window{0};
+    std::vector<PrefetchSlot> slots;
+    std::mutex state_mutex;
+    std::condition_variable worker_cv;
+    std::condition_variable consumer_cv;
+    size_t next_dispatch{0};
+    size_t next_consume{0};
+    bool cancelled{false};
+    ThreadPool::JobGuard job_guard;
+};
+
+OpLogBatchStorage::BatchStream::BatchStream(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+OpLogBatchStorage::BatchStream::~BatchStream() = default;
+OpLogBatchStorage::BatchStream::BatchStream(BatchStream&&) noexcept = default;
+OpLogBatchStorage::BatchStream& OpLogBatchStorage::BatchStream::operator=(
+    BatchStream&&) noexcept = default;
+
+std::optional<OpLogBatchRecord> OpLogBatchStorage::BatchStream::Next() {
+    return impl_ ? impl_->Next() : std::nullopt;
+}
+
+ErrorCode OpLogBatchStorage::BatchStream::status() const noexcept {
+    return impl_ ? impl_->status : ErrorCode::OK;
+}
+
+size_t OpLogBatchStorage::BatchStream::fetched_count() const noexcept {
+    return impl_ ? impl_->fetched_count : 0;
+}
+
+OpLogBatchStorage::BatchStream OpLogBatchStorage::ScanBatchesAfter(
+    uint64_t after_batch_id, size_t limit, bool serializable) {
+    return BatchStream(std::make_unique<BatchStream::Impl>(
+        *this, after_batch_id, limit, serializable));
 }
 
 ErrorCode OpLogBatchStorage::ReadBatchesAfter(
     uint64_t after_batch_id, size_t limit,
     std::vector<OpLogBatchRecord>& batches, bool serializable) {
     batches.clear();
-    size_t fetched_count = 0;
-    return ForEachBatchAfter(after_batch_id, limit, serializable, fetched_count,
-                             [&](OpLogBatchRecord&& batch) {
-                                 batches.push_back(std::move(batch));
-                                 return true;
-                             });
+    auto stream = ScanBatchesAfter(after_batch_id, limit, serializable);
+    while (auto batch = stream.Next()) {
+        batches.push_back(std::move(*batch));
+    }
+    return stream.status();
 }
 
 ErrorCode OpLogBatchStorage::FindOldestBatchId(
@@ -986,7 +1133,7 @@ ErrorCode OpLogBatchStorage::DeleteBatchesInRange(uint64_t first_id,
             if (body_keys.size() == 1) {
                 delete_one(0);
             } else {
-                EnsureIoPool().ParallelFor(body_keys.size(), delete_one);
+                EnsureIoPool().parallelFor(body_keys.size(), delete_one);
             }
             if (failed.load(std::memory_order_acquire)) {
                 return ErrorCode::PERSISTENT_FAIL;

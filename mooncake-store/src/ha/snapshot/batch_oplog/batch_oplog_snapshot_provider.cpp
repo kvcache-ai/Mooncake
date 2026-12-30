@@ -153,7 +153,7 @@ bool WaitForCancellation(
 
 AttemptResult ReplaySuffix(
     const std::string& cluster_id, HaKvBackend& backend,
-    SnapshotObjectStore* external_body_store, OpLogApplier& applier,
+    SnapshotObjectStore& object_store, OpLogApplier& applier,
     const DurablePrefix* baseline, size_t max_batches_per_poll,
     std::chrono::milliseconds poll_interval,
     std::chrono::milliseconds no_progress_timeout,
@@ -161,8 +161,8 @@ AttemptResult ReplaySuffix(
     const BatchOpLogSnapshotProvider::CancellationWait& wait_cancelled) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Replay);
-    OpLogBatchStandbyReader reader(cluster_id, backend, applier,
-                                   external_body_store);
+    OpLogBatchStorage storage(cluster_id, backend, object_store);
+    OpLogBatchStandbyReader reader(storage, applier);
     const DurablePrefix start =
         baseline == nullptr ? DurablePrefix{} : *baseline;
     if (reader.SetBaselineCursor(start) != ErrorCode::OK) {
@@ -410,7 +410,7 @@ AttemptResult RestorePointer(
         }
     }
 
-    auto suffix = ReplaySuffix(cluster_id, backend, &object_store, *applier,
+    auto suffix = ReplaySuffix(cluster_id, backend, object_store, *applier,
                                &baseline, max_batches_per_poll, poll_interval,
                                no_progress_timeout, cancelled, wait_cancelled);
     if (suffix.disposition != AttemptDisposition::kSuccess) {
@@ -462,14 +462,14 @@ AttemptResult RestoreCompleteOpLog(
     }
     applier->Recover(0);
     applier->LoadSegmentRegistry({});
-    OpLogBatchStorage storage(cluster_id, backend, &object_store);
+    OpLogBatchStorage storage(cluster_id, backend, object_store);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
     if (init_error != ErrorCode::OK) {
         return IsRetryableBackendError(init_error) ? Infrastructure(init_error)
                                                    : Invalid(init_error);
     }
-    auto replay = ReplaySuffix(cluster_id, backend, &object_store, *applier,
+    auto replay = ReplaySuffix(cluster_id, backend, object_store, *applier,
                                nullptr, max_batches_per_poll, poll_interval,
                                no_progress_timeout, cancelled, wait_cancelled);
     if (replay.disposition != AttemptDisposition::kSuccess) {

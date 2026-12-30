@@ -116,6 +116,36 @@ OrderedOpLogWriterTerminalReason TerminalReasonForError(ErrorCode error) {
                : OrderedOpLogWriterTerminalReason::kNonRetryableWriteError;
 }
 
+class FnBatchWriteTxn final : public OpLogBatchWriteTxn {
+   public:
+    explicit FnBatchWriteTxn(const OrderedOpLogWriter::WriteBatchFn& fn)
+        : fn_(fn) {}
+
+    ErrorCode Commit(const OpLogBatchRecord& batch,
+                     const DurablePrefix& expected_prefix) override {
+        return fn_(batch, expected_prefix);
+    }
+
+   private:
+    const OrderedOpLogWriter::WriteBatchFn& fn_;
+};
+
+class FnBatchCommitter final : public OpLogBatchCommitter {
+   public:
+    explicit FnBatchCommitter(OrderedOpLogWriter::WriteBatchFn fn)
+        : fn_(std::move(fn)) {}
+
+    bool SupportsParallelPrepare() const noexcept override { return false; }
+
+    tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+        const OpLogBatchRecord&) override {
+        return std::make_unique<FnBatchWriteTxn>(fn_);
+    }
+
+   private:
+    OrderedOpLogWriter::WriteBatchFn fn_;
+};
+
 }  // namespace
 
 struct OrderedOpLogWriter::Impl {
@@ -172,10 +202,9 @@ struct OrderedOpLogWriter::Impl {
         OpLogBatchRecord batch;
         std::vector<PendingEntry> entries;
         SlotState state{SlotState::kPendingPrepare};
-        std::optional<StagedOpLogBatch> staged;
+        std::unique_ptr<OpLogBatchWriteTxn> txn;
         ErrorCode error{ErrorCode::OK};
         bool retryable{false};
-        bool commit_attempted{false};
     };
 
     static size_t EstimateEntryBytes(const OpLogEntry& entry) noexcept {
@@ -186,7 +215,7 @@ struct OrderedOpLogWriter::Impl {
     }
 
     explicit Impl(OrderedOpLogWriterConfig config,
-                  OpLogBatchCommitter committer,
+                  std::unique_ptr<OpLogBatchCommitter> committer,
                   TerminalCallback terminal_callback)
         : config(std::move(config)),
           committer(std::move(committer)),
@@ -204,10 +233,12 @@ struct OrderedOpLogWriter::Impl {
             std::max(this->config.max_entries_per_batch,
                      this->config.max_pending_entries);
         use_prepare_workers = this->config.max_inflight_batches > 1 &&
-                              static_cast<bool>(this->committer.prepare);
+                              this->committer != nullptr &&
+                              this->committer->SupportsParallelPrepare();
         effective_max_inflight =
             use_prepare_workers ? this->config.max_inflight_batches : 1u;
-        if (this->config.initial_durable_prefix.last_seq == UINT64_MAX ||
+        if (!this->committer ||
+            this->config.initial_durable_prefix.last_seq == UINT64_MAX ||
             this->config.initial_durable_prefix.batch_id == UINT64_MAX) {
             accepting = false;
             last_error = ErrorCode::INVALID_PARAMS;
@@ -349,8 +380,7 @@ struct OrderedOpLogWriter::Impl {
             }
             const size_t count = SelectBatchCountLocked();
             auto slot = std::make_shared<InflightSlot>();
-            slot->state = committer.prepare ? SlotState::kPendingPrepare
-                                            : SlotState::kPrepared;
+            slot->state = SlotState::kPendingPrepare;
             slot->entries.reserve(count);
             slot->batch.batch_id = next_seal_batch_id++;
             slot->batch.entries.reserve(count);
@@ -378,6 +408,7 @@ struct OrderedOpLogWriter::Impl {
 
     struct CommitSuccessResult {
         TakenWaiters waiters;
+        std::unique_ptr<OpLogBatchWriteTxn> committed_txn;
         size_t sealed_slots{0};
         bool wake_callbacks{false};
     };
@@ -498,7 +529,7 @@ struct OrderedOpLogWriter::Impl {
             ++pushed_callbacks;
         }
         result.wake_callbacks = callback_was_empty && pushed_callbacks > 0;
-        inflight_slots.front()->staged.reset();
+        result.committed_txn = std::move(inflight_slots.front()->txn);
         inflight_slots.pop_front();
         result.sealed_slots = SealSlotsLocked(Clock::now());
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
@@ -517,30 +548,20 @@ struct OrderedOpLogWriter::Impl {
     }
 
     void CleanupInflightSlots(bool clear_slots = false) {
-        if (!committer.cleanup) {
-            if (clear_slots) {
-                std::lock_guard<std::mutex> lock(mutex);
-                inflight_slots.clear();
-            }
-            return;
-        }
-        std::vector<std::pair<StagedOpLogBatch, bool>> to_clean;
+        std::vector<std::unique_ptr<OpLogBatchWriteTxn>> to_clean;
         {
             std::lock_guard<std::mutex> lock(mutex);
             for (auto& slot : inflight_slots) {
-                if (slot->staged.has_value()) {
-                    to_clean.emplace_back(std::move(*slot->staged),
-                                          slot->commit_attempted);
-                    slot->staged.reset();
+                if (slot->txn) {
+                    to_clean.push_back(std::move(slot->txn));
                 }
             }
             if (clear_slots) {
                 inflight_slots.clear();
             }
         }
-        for (const auto& [staged, attempted] : to_clean) {
-            committer.cleanup(staged, attempted);
-        }
+        // Destroying `to_clean` outside `mutex` runs RAII cleanup for any
+        // uncommitted transactions without blocking writer state transitions.
     }
 
     // Sleeps up to min(retry_delay, remaining_until_deadline) on a retryable
@@ -698,36 +719,35 @@ struct OrderedOpLogWriter::Impl {
                 }
             }
 
-            auto prepared = committer.prepare(slot->batch);
-            std::optional<StagedOpLogBatch> orphan_to_cleanup;
+            auto prepared = committer->Prepare(slot->batch);
+            std::unique_ptr<OpLogBatchWriteTxn> orphan_txn;
             bool wake_writer = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                if (prepared) {
+                if (prepared && *prepared) {
                     if (stop_requested || callback_stop_requested ||
                         terminal_state.has_value()) {
-                        orphan_to_cleanup = std::move(*prepared);
+                        orphan_txn = std::move(*prepared);
                         slot->state = SlotState::kFailed;
                         slot->error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
                         slot->retryable = false;
                     } else {
-                        slot->staged = std::move(*prepared);
+                        slot->txn = std::move(*prepared);
                         slot->error = ErrorCode::OK;
                         slot->retryable = false;
                         slot->state = SlotState::kPrepared;
                     }
                 } else {
-                    slot->error = prepared.error();
-                    slot->retryable = IsRetryableWriteError(prepared.error());
+                    const ErrorCode err =
+                        prepared ? ErrorCode::INTERNAL_ERROR : prepared.error();
+                    slot->error = err;
+                    slot->retryable = IsRetryableWriteError(err);
                     slot->state = SlotState::kFailed;
                 }
                 wake_writer =
                     !inflight_slots.empty() && inflight_slots.front() == slot;
             }
-            if (orphan_to_cleanup && committer.cleanup) {
-                committer.cleanup(*orphan_to_cleanup,
-                                  /*commit_attempted=*/false);
-            }
+            orphan_txn.reset();
             if (wake_writer) {
                 writer_cv.notify_one();
             }
@@ -790,24 +810,40 @@ struct OrderedOpLogWriter::Impl {
                 }
             }
 
-            // Inline Stage 1 when max_inflight_batches == 1 and prepare is set.
+            // Inline Stage 1 when max_inflight_batches == 1 or committer does
+            // not use parallel prepare workers.
             if (front_state == SlotState::kPendingPrepare) {
-                auto prepared = committer.prepare(front->batch);
-                std::lock_guard<std::mutex> lock(mutex);
-                if (prepared) {
-                    front->staged = std::move(*prepared);
-                    front->error = ErrorCode::OK;
-                    front->retryable = false;
-                    front->state = SlotState::kPrepared;
-                    if (stop_requested || terminal_state.has_value()) {
-                        return;
+                auto prepared = committer->Prepare(front->batch);
+                std::unique_ptr<OpLogBatchWriteTxn> orphan_txn;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (prepared && *prepared) {
+                        if (stop_requested || terminal_state.has_value()) {
+                            orphan_txn = std::move(*prepared);
+                            front->error =
+                                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                            front->retryable = false;
+                            front->state = SlotState::kFailed;
+                        } else {
+                            front->txn = std::move(*prepared);
+                            front->error = ErrorCode::OK;
+                            front->retryable = false;
+                            front->state = SlotState::kPrepared;
+                            front_state = SlotState::kPrepared;
+                        }
+                    } else {
+                        const ErrorCode err = prepared
+                                                  ? ErrorCode::INTERNAL_ERROR
+                                                  : prepared.error();
+                        front->error = err;
+                        front->retryable = IsRetryableWriteError(err);
+                        front->state = SlotState::kFailed;
+                        front_state = SlotState::kFailed;
                     }
-                    front_state = SlotState::kPrepared;
-                } else {
-                    front->error = prepared.error();
-                    front->retryable = IsRetryableWriteError(prepared.error());
-                    front->state = SlotState::kFailed;
-                    front_state = SlotState::kFailed;
+                }
+                if (orphan_txn) {
+                    orphan_txn.reset();
+                    return;
                 }
             }
 
@@ -862,17 +898,11 @@ struct OrderedOpLogWriter::Impl {
                     return;
                 }
             }
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                front->commit_attempted = true;
-            }
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
             const auto txn_started_at = Clock::now();
 #endif
-            static const StagedOpLogBatch kEmptyStaged{};
-            const ErrorCode err = committer.commit(
-                front->batch, front->staged ? *front->staged : kEmptyStaged,
-                expected_prefix);
+            const ErrorCode err =
+                front->txn->Commit(front->batch, expected_prefix);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
             HAMetricManager::instance().observe_batch_record_txn_latency_us(
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -888,13 +918,6 @@ struct OrderedOpLogWriter::Impl {
             }
 
             if (!IsRetryableWriteError(err)) {
-                if (err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    // CommitPreparedBatch already cleaned up front on
-                    // non-retryable errors; prevent double-delete during
-                    // trailing cleanup.
-                    front->staged.reset();
-                }
                 EnterTerminalState(err, TerminalReasonForError(err));
                 CleanupInflightSlots();
                 return;
@@ -1002,7 +1025,7 @@ struct OrderedOpLogWriter::Impl {
     }
 
     OrderedOpLogWriterConfig config;
-    OpLogBatchCommitter committer;
+    std::unique_ptr<OpLogBatchCommitter> committer;
     TerminalCallback terminal_callback;
     size_t effective_max_pending_entries{1024};
     size_t effective_max_inflight{1};
@@ -1095,9 +1118,10 @@ uint64_t OrderedOpLogWriter::PendingHandle::sequence_id() const {
     return sequence_id_;
 }
 
-OrderedOpLogWriter::OrderedOpLogWriter(OrderedOpLogWriterConfig config,
-                                       OpLogBatchCommitter committer,
-                                       TerminalCallback terminal_callback)
+OrderedOpLogWriter::OrderedOpLogWriter(
+    OrderedOpLogWriterConfig config,
+    std::unique_ptr<OpLogBatchCommitter> committer,
+    TerminalCallback terminal_callback)
     : impl_(std::make_unique<Impl>(std::move(config), std::move(committer),
                                    std::move(terminal_callback))) {}
 
@@ -1106,13 +1130,7 @@ OrderedOpLogWriter::OrderedOpLogWriter(OrderedOpLogWriterConfig config,
                                        TerminalCallback terminal_callback)
     : OrderedOpLogWriter(
           std::move(config),
-          OpLogBatchCommitter{.commit =
-                                  [fn = std::move(write_batch)](
-                                      const OpLogBatchRecord& batch,
-                                      const StagedOpLogBatch&,
-                                      const DurablePrefix& expected_prefix) {
-                                      return fn(batch, expected_prefix);
-                                  }},
+          std::make_unique<FnBatchCommitter>(std::move(write_batch)),
           std::move(terminal_callback)) {}
 
 void OrderedOpLogWriter::ActivateRuntimeMetrics() {

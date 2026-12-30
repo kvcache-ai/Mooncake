@@ -30,6 +30,7 @@ class BatchOpLogSnapshotCoordinator;
 class MasterService;
 class HaKvBackend;
 class OpLogBatchStandbyReader;
+class OpLogBatchStorage;
 class SnapshotObjectStore;
 enum class OpLogBatchStandbyPollDisposition;
 struct OpLogBatchStandbyPollResult;
@@ -276,10 +277,13 @@ class HotStandbyService {
     std::unique_ptr<StandbyMetadataStore> metadata_store_;
     std::shared_ptr<BatchOpLogSnapshotProvider> batch_oplog_snapshot_provider_;
 
-    // OpLog replication components
+    // OpLog replication components (declared in strict dependency order so
+    // batch_standby_reader_ destroys before batch_standby_storage_ and
+    // underlying backends).
     std::unique_ptr<OpLogApplier> oplog_applier_;
     std::shared_ptr<HaKvBackend> batch_standby_kv_backend_;
     std::shared_ptr<SnapshotObjectStore> batch_oplog_object_store_;
+    std::unique_ptr<OpLogBatchStorage> batch_standby_storage_;
     std::unique_ptr<OpLogBatchStandbyReader> batch_standby_reader_;
     std::optional<DurablePrefix> batch_snapshot_baseline_;
     ViewVersionId batch_snapshot_producer_view_version_{0};

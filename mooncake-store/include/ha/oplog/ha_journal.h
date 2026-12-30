@@ -12,6 +12,7 @@
 #include <async_simple/Future.h>
 #include <ylt/util/tl/expected.hpp>
 
+#include "common/noncopyable.h"
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
@@ -35,7 +36,7 @@ struct HaJournalConfig {
     uint32_t max_entries_per_batch{1024};
     size_t max_pending_entries{0};
     size_t max_batch_bytes{0};
-    uint32_t batch_linger_ms{0};
+    std::chrono::milliseconds batch_linger{0};
     uint32_t max_inflight_uploads{0};
     ViewVersionId view_version{0};
     std::string ha_backend_type;
@@ -53,7 +54,7 @@ struct HaJournalConfig {
 // BatchOpLogPruningWorker with zero global state RWLock and zero Observability
 // coupling. Construction spawns no background threads; standalone / disabled
 // mode is a zero-thread fast-path no-op.
-class HaJournal {
+class HaJournal : private NonMovable {
    public:
     using DurableCallback = OrderedOpLogWriter::DurableCallback;
     using TerminalCallback = OrderedOpLogWriter::TerminalCallback;
@@ -61,13 +62,11 @@ class HaJournal {
         OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
 
     // Lightweight RAII reservation bound to the owning HaJournal instance.
-    class Reservation {
+    class Reservation : private NonCopyable {
        public:
         Reservation() = default;
         Reservation(Reservation&& other) noexcept;
         Reservation& operator=(Reservation&& other) noexcept;
-        Reservation(const Reservation&) = delete;
-        Reservation& operator=(const Reservation&) = delete;
         ~Reservation() = default;
 
         tl::expected<uint64_t, ErrorCode> Commit(
@@ -88,8 +87,6 @@ class HaJournal {
 
     explicit HaJournal(HaJournalConfig config,
                        WriterFactory writer_factory = {});
-    HaJournal(const HaJournal&) = delete;
-    HaJournal& operator=(const HaJournal&) = delete;
     ~HaJournal();
 
     bool IsEnabled() const noexcept { return config_.enabled; }

@@ -7,10 +7,10 @@
 
 #include <glog/logging.h>
 
-#include "common/fork_join_pool.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "thread_pool.h"
 
 namespace mooncake {
 namespace {
@@ -64,14 +64,14 @@ OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
 
 OpLogApplier::~OpLogApplier() = default;
 
-ForkJoinPool& OpLogApplier::EnsureWorkerPool() {
+ThreadPool& OpLogApplier::EnsureWorkerPool() {
     if (!worker_pool_) {
         const size_t hw =
             std::max<size_t>(1, std::thread::hardware_concurrency());
         const size_t total_workers =
             std::clamp<size_t>(hw, 2, kMaxApplyWorkers);
         // Caller runs lane 0, so spawn `total_workers - 1` background threads.
-        worker_pool_ = std::make_unique<ForkJoinPool>(total_workers - 1);
+        worker_pool_ = std::make_unique<ThreadPool>(total_workers - 1);
     }
     return *worker_pool_;
 }
@@ -187,8 +187,9 @@ size_t OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries) {
     return applied_count;
 }
 
-bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
-                                   uint64_t max_seq, size_t& applied_entries) {
+bool OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries,
+                                     uint64_t max_seq,
+                                     size_t& applied_entries) {
     applied_entries = 0;
     const bool can_parallel = metadata_store_->SupportsConcurrentShardApply();
     size_t idx = 0;
@@ -244,7 +245,7 @@ bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
         }
 
         auto& pool = EnsureWorkerPool();
-        const size_t workers = std::min(pool.WorkerCount() + 1, run_len / 32);
+        const size_t workers = std::min(pool.size() + 1, run_len / 32);
 
         std::vector<MetadataStore::BatchKeyMutation> mutations(run_len);
         std::vector<uint8_t> buckets(run_len, 0);
@@ -253,7 +254,7 @@ bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
 
         // Phase 1 (parallel, read-only): validate size, verify checksum,
         // deserialize PUT_END payload, and compute target shard bucket.
-        pool.ParallelFor(workers, [&](size_t w) {
+        pool.parallelFor(workers, [&](size_t w) {
             const size_t begin = (run_len * w) / workers;
             const size_t end = (run_len * (w + 1)) / workers;
             for (size_t k = begin; k < end; ++k) {
@@ -337,7 +338,7 @@ bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
 
         // Phase 3 (parallel, disjoint shards): apply mutations directly to
         // StandbyMetadataStore shards with zero cross-worker lock contention.
-        pool.ParallelFor(workers, [&](size_t w) {
+        pool.parallelFor(workers, [&](size_t w) {
             const auto& slice = worker_indices[w];
             if (slice.empty()) {
                 return;

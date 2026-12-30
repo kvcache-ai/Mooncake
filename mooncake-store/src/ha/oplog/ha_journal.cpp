@@ -13,6 +13,25 @@
 #include "ha/snapshot/object/snapshot_object_store.h"
 
 namespace mooncake {
+namespace {
+
+class StorageBatchCommitter final : public OpLogBatchCommitter {
+   public:
+    StorageBatchCommitter(OpLogBatchStorage& storage,
+                          std::optional<ViewVersionId> producer_view)
+        : storage_(storage), producer_view_(producer_view) {}
+
+    tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+        const OpLogBatchRecord& batch) override {
+        return storage_.PrepareWriteTxn(batch, producer_view_);
+    }
+
+   private:
+    OpLogBatchStorage& storage_;
+    std::optional<ViewVersionId> producer_view_;
+};
+
+}  // namespace
 
 HaJournal::Reservation::Reservation(HaJournal* journal,
                                     OrderedOpLogWriter::Reservation inner,
@@ -179,9 +198,13 @@ ErrorCode HaJournal::Prepare(
         config_.enable_external_body
             ? std::optional<size_t>(config_.external_body_threshold_bytes)
             : std::nullopt;
-    auto storage = std::make_unique<OpLogBatchStorage>(
-        config_.cluster_id, *backend, external_body_store.get(),
-        offload_threshold, config_.batch_encoding);
+    auto storage =
+        external_body_store
+            ? std::make_unique<OpLogBatchStorage>(
+                  config_.cluster_id, *backend, *external_body_store,
+                  offload_threshold, config_.batch_encoding)
+            : std::make_unique<OpLogBatchStorage>(config_.cluster_id, *backend,
+                                                  config_.batch_encoding);
     DurablePrefix durable_prefix;
     ErrorCode err = storage->InitDurablePrefix(durable_prefix);
     if (err != ErrorCode::OK) {
@@ -199,8 +222,7 @@ ErrorCode HaJournal::Prepare(
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = config_.max_entries_per_batch;
     writer_config.max_batch_bytes = config_.max_batch_bytes;
-    writer_config.batch_linger =
-        std::chrono::milliseconds(config_.batch_linger_ms);
+    writer_config.batch_linger = config_.batch_linger;
     if (config_.enable_external_body) {
         writer_config.max_pending_entries =
             config_.max_pending_entries > 0
@@ -233,27 +255,9 @@ ErrorCode HaJournal::Prepare(
             };
         writer = writer_factory_(writer_config, std::move(write_batch));
     } else {
-        OpLogBatchCommitter committer{
-            .prepare =
-                [storage_ptr](const OpLogBatchRecord& batch) {
-                    return storage_ptr->PrepareBatchPayload(batch);
-                },
-            .commit =
-                [storage_ptr, producer_view](
-                    const OpLogBatchRecord& batch,
-                    const StagedOpLogBatch& staged,
-                    const DurablePrefix& expected_prefix) {
-                    return storage_ptr->CommitPreparedBatch(
-                        batch, staged, expected_prefix, producer_view);
-                },
-            .cleanup =
-                [storage_ptr](const StagedOpLogBatch& staged,
-                              bool commit_attempted) {
-                    storage_ptr->CleanupStagedBatch(staged, commit_attempted);
-                },
-        };
-        writer = std::make_unique<OrderedOpLogWriter>(writer_config,
-                                                      std::move(committer));
+        writer = std::make_unique<OrderedOpLogWriter>(
+            writer_config,
+            std::make_unique<StorageBatchCommitter>(*storage, producer_view));
     }
     if (!writer) {
         return ErrorCode::INVALID_PARAMS;

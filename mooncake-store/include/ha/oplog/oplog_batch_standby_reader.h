@@ -2,9 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
+#include "common/noncopyable.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "types.h"
@@ -13,7 +15,6 @@ namespace mooncake {
 
 class HaKvBackend;
 class OpLogApplier;
-class SnapshotObjectStore;
 
 enum class OpLogBatchStandbyPollDisposition {
     OK,
@@ -45,11 +46,16 @@ struct OpLogBatchStandbyPollResult {
     uint64_t compaction_floor{0};
 };
 
-class OpLogBatchStandbyReader {
+class OpLogBatchStandbyReader : private NonMovable {
    public:
+    // Preferred constructor: borrows a preconfigured OpLogBatchStorage whose
+    // lifetime strictly encloses this reader, keeping storage details (such as
+    // external object stores) decoupled from standby replication logic.
+    OpLogBatchStandbyReader(OpLogBatchStorage& storage, OpLogApplier& applier);
+
+    // Convenience constructor for pure KV-backed standby readers.
     OpLogBatchStandbyReader(std::string cluster_id, HaKvBackend& backend,
-                            OpLogApplier& applier,
-                            SnapshotObjectStore* external_body_store = nullptr);
+                            OpLogApplier& applier);
 
     OpLogBatchStandbyPollResult PollOnce(
         size_t max_batches = kDefaultOpLogStandbyMaxBatchesPerPoll,
@@ -69,7 +75,8 @@ class OpLogBatchStandbyReader {
     OpLogBatchStandbyPollResult PollBatches(
         size_t max_batches, uint64_t floor,
         OpLogBatchStandbyReadMode read_mode);
-    OpLogBatchStorage storage_;
+    std::unique_ptr<OpLogBatchStorage> owned_storage_;
+    OpLogBatchStorage& storage_;
     OpLogApplier& applier_;
     bool batch_format_seen_{false};
     std::optional<DurablePrefix> last_observed_prefix_;

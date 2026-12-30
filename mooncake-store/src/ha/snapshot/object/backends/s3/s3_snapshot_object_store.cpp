@@ -106,8 +106,8 @@ std::string S3SnapshotObjectStore::GetConnectionInfo() const {
 
 #include <glog/logging.h>
 
-#include "common/fork_join_pool.h"
 #include "storage/distributed/s3_adapter.h"
+#include "thread_pool.h"
 
 namespace mooncake {
 
@@ -188,22 +188,18 @@ tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObjectsWithPrefix(
 
     constexpr size_t kMaxDeleteWorkers = 8;
     const size_t workers = std::min(kMaxDeleteWorkers, keys.size());
-    std::atomic<size_t> next_idx{0};
     std::atomic<bool> failed{false};
     std::string first_error;
-    RunParallelThreads(workers, [&](size_t) {
-        while (!failed.load(std::memory_order_acquire)) {
-            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= keys.size()) {
-                break;
-            }
-            auto del = impl_->adapter_.DeleteObjectRaw(keys[idx]);
-            if (!del) {
-                if (!failed.exchange(true, std::memory_order_acq_rel)) {
-                    first_error = "S3 DELETE failed for key=" + keys[idx] +
-                                  ": " + toString(del.error());
-                }
-                break;
+    ThreadPool delete_pool(workers - 1);
+    delete_pool.parallelFor(keys.size(), [&](size_t idx) {
+        if (failed.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto del = impl_->adapter_.DeleteObjectRaw(keys[idx]);
+        if (!del) {
+            if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                first_error = "S3 DELETE failed for key=" + keys[idx] + ": " +
+                              toString(del.error());
             }
         }
     });

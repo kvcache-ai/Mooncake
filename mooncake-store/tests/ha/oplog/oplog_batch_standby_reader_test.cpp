@@ -1178,7 +1178,7 @@ TEST(OpLogBatchStandbyReaderTest,
     OpLogApplier applier(&metadata_store, "clusterA");
     size_t applied = 0;
     EXPECT_FALSE(
-        applier.ApplyOpLogBatch(batch.entries, batch.last_seq, applied));
+        applier.ApplyOpLogEntries(batch.entries, batch.last_seq, applied));
     EXPECT_EQ(kCorruptSeq - 1, applied);
     EXPECT_EQ(kCorruptSeq, applier.GetExpectedSequenceId());
     EXPECT_EQ(kCorruptSeq - 1, metadata_store.GetKeyCount());

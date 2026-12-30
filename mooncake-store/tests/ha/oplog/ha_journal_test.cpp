@@ -711,40 +711,82 @@ TEST(OrderedOpLogWriterPipelineTest,
     cfg.max_pending_entries = 16;
     cfg.max_inflight_batches = 4;
 
-    OpLogBatchCommitter committer;
-    committer.prepare = [&](const OpLogBatchRecord& batch)
-        -> tl::expected<StagedOpLogBatch, ErrorCode> {
-        std::unique_lock<std::mutex> lock(mu);
-        ++active_prepares;
-        peak_prepares = std::max(peak_prepares, active_prepares);
-        cv.notify_all();
-        if (batch.batch_id == 1) {
-            // Hold batch 1 in Stage 1 until batches 2 and 3 finish Stage 1
-            // out-of-order, proving concurrent uploads and ordered Stage-2
-            // commits.
-            cv.wait(lock, [&] { return batch1_release; });
-        } else {
-            ++completed_later_batches;
-            if (completed_later_batches >= 2) {
-                batch1_release = true;
-                cv.notify_all();
-            }
+    class ConcurrentPrepareTxn final : public OpLogBatchWriteTxn {
+       public:
+        ConcurrentPrepareTxn(uint64_t expected_batch_id, std::mutex& mu,
+                             std::vector<uint64_t>& committed_batch_ids)
+            : expected_batch_id_(expected_batch_id),
+              mu_(mu),
+              committed_batch_ids_(committed_batch_ids) {}
+
+        ErrorCode Commit(const OpLogBatchRecord& batch,
+                         const DurablePrefix& expected) override {
+            EXPECT_EQ(expected_batch_id_, batch.batch_id);
+            EXPECT_EQ(batch.batch_id, expected.batch_id + 1);
+            EXPECT_EQ(batch.first_seq, expected.last_seq + 1);
+            std::lock_guard<std::mutex> lock(mu_);
+            committed_batch_ids_.push_back(batch.batch_id);
+            return ErrorCode::OK;
         }
-        --active_prepares;
-        return StagedOpLogBatch{.batch_id = batch.batch_id};
-    };
-    committer.commit = [&](const OpLogBatchRecord& batch,
-                           const StagedOpLogBatch& staged,
-                           const DurablePrefix& expected) -> ErrorCode {
-        EXPECT_EQ(staged.batch_id, batch.batch_id);
-        EXPECT_EQ(batch.batch_id, expected.batch_id + 1);
-        EXPECT_EQ(batch.first_seq, expected.last_seq + 1);
-        std::lock_guard<std::mutex> lock(mu);
-        committed_batch_ids.push_back(batch.batch_id);
-        return ErrorCode::OK;
+
+       private:
+        uint64_t expected_batch_id_;
+        std::mutex& mu_;
+        std::vector<uint64_t>& committed_batch_ids_;
     };
 
-    OrderedOpLogWriter writer(cfg, std::move(committer));
+    class ConcurrentPrepareCommitter final : public OpLogBatchCommitter {
+       public:
+        ConcurrentPrepareCommitter(std::mutex& mu, std::condition_variable& cv,
+                                   int& active_prepares, int& peak_prepares,
+                                   bool& batch1_release,
+                                   int& completed_later_batches,
+                                   std::vector<uint64_t>& committed_batch_ids)
+            : mu_(mu),
+              cv_(cv),
+              active_prepares_(active_prepares),
+              peak_prepares_(peak_prepares),
+              batch1_release_(batch1_release),
+              completed_later_batches_(completed_later_batches),
+              committed_batch_ids_(committed_batch_ids) {}
+
+        tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+            const OpLogBatchRecord& batch) override {
+            std::unique_lock<std::mutex> lock(mu_);
+            ++active_prepares_;
+            peak_prepares_ = std::max(peak_prepares_, active_prepares_);
+            cv_.notify_all();
+            if (batch.batch_id == 1) {
+                // Hold batch 1 in Stage 1 until batches 2 and 3 finish Stage 1
+                // out-of-order, proving concurrent uploads and ordered Stage-2
+                // commits.
+                cv_.wait(lock, [&] { return batch1_release_; });
+            } else {
+                ++completed_later_batches_;
+                if (completed_later_batches_ >= 2) {
+                    batch1_release_ = true;
+                    cv_.notify_all();
+                }
+            }
+            --active_prepares_;
+            return std::make_unique<ConcurrentPrepareTxn>(batch.batch_id, mu_,
+                                                          committed_batch_ids_);
+        }
+
+       private:
+        std::mutex& mu_;
+        std::condition_variable& cv_;
+        int& active_prepares_;
+        int& peak_prepares_;
+        bool& batch1_release_;
+        int& completed_later_batches_;
+        std::vector<uint64_t>& committed_batch_ids_;
+    };
+
+    OrderedOpLogWriter writer(
+        cfg, std::make_unique<ConcurrentPrepareCommitter>(
+                 mu, cv, active_prepares, peak_prepares, batch1_release,
+                 completed_later_batches, committed_batch_ids));
     std::shared_ptr<void> release_guard(nullptr, [&](void*) {
         std::lock_guard<std::mutex> lock(mu);
         batch1_release = true;
@@ -796,39 +838,90 @@ TEST(OrderedOpLogWriterPipelineTest,
     cfg.max_pending_entries = 8;
     cfg.max_inflight_batches = 4;
 
-    OpLogBatchCommitter committer;
-    committer.prepare = [&](const OpLogBatchRecord& batch)
-        -> tl::expected<StagedOpLogBatch, ErrorCode> {
-        std::lock_guard<std::mutex> lock(mu);
-        ++prepare_counts[batch.batch_id];
-        if (batch.batch_id == 3) {
-            batch3_prepared = true;
-            cv.notify_all();
-        }
-        return StagedOpLogBatch{.batch_id = batch.batch_id};
-    };
-    committer.commit = [&](const OpLogBatchRecord& batch,
-                           const StagedOpLogBatch&,
-                           const DurablePrefix&) -> ErrorCode {
-        std::unique_lock<std::mutex> lock(mu);
-        if (batch.batch_id == 1) {
-            ++batch1_commit_attempts;
-            if (batch1_commit_attempts == 1) {
-                // Retryable Stage-2 error: must retry commit without re-running
-                // Stage-1 prepare.
-                return ErrorCode::ETCD_OPERATION_ERROR;
+    class RetryAndFenceTxn final : public OpLogBatchWriteTxn {
+       public:
+        RetryAndFenceTxn(uint64_t batch_id, std::mutex& mu,
+                         std::condition_variable& cv,
+                         int& batch1_commit_attempts, bool& batch3_prepared,
+                         std::vector<uint64_t>& cleaned_batch_ids)
+            : batch_id_(batch_id),
+              mu_(mu),
+              cv_(cv),
+              batch1_commit_attempts_(batch1_commit_attempts),
+              batch3_prepared_(batch3_prepared),
+              cleaned_batch_ids_(cleaned_batch_ids) {}
+
+        ~RetryAndFenceTxn() override {
+            if (!committed_) {
+                std::lock_guard<std::mutex> lock(mu_);
+                cleaned_batch_ids_.push_back(batch_id_);
             }
-            return ErrorCode::OK;
         }
-        // Wait for batch 3 to be pre-staged before fencing batch 2 so batch 3
-        // must be cleaned up as an uncommitted orphan.
-        cv.wait_for(lock, std::chrono::seconds(5),
-                    [&] { return batch3_prepared; });
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
+
+        ErrorCode Commit(const OpLogBatchRecord& batch,
+                         const DurablePrefix&) override {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (batch.batch_id == 1) {
+                ++batch1_commit_attempts_;
+                if (batch1_commit_attempts_ == 1) {
+                    // Retryable Stage-2 error: must retry commit without
+                    // re-running Stage-1 prepare.
+                    return ErrorCode::ETCD_OPERATION_ERROR;
+                }
+                committed_ = true;
+                return ErrorCode::OK;
+            }
+            // Wait for batch 3 to be pre-staged before fencing batch 2 so
+            // batch 3 must be cleaned up via RAII as an uncommitted orphan.
+            cv_.wait_for(lock, std::chrono::seconds(5),
+                         [&] { return batch3_prepared_; });
+            return ErrorCode::ETCD_TRANSACTION_FAIL;
+        }
+
+       private:
+        uint64_t batch_id_;
+        std::mutex& mu_;
+        std::condition_variable& cv_;
+        int& batch1_commit_attempts_;
+        bool& batch3_prepared_;
+        std::vector<uint64_t>& cleaned_batch_ids_;
+        bool committed_{false};
     };
-    committer.cleanup = [&](const StagedOpLogBatch& staged, bool) {
-        std::lock_guard<std::mutex> lock(mu);
-        cleaned_batch_ids.push_back(staged.batch_id);
+
+    class RetryAndFenceCommitter final : public OpLogBatchCommitter {
+       public:
+        RetryAndFenceCommitter(std::mutex& mu, std::condition_variable& cv,
+                               std::map<uint64_t, int>& prepare_counts,
+                               int& batch1_commit_attempts,
+                               bool& batch3_prepared,
+                               std::vector<uint64_t>& cleaned_batch_ids)
+            : mu_(mu),
+              cv_(cv),
+              prepare_counts_(prepare_counts),
+              batch1_commit_attempts_(batch1_commit_attempts),
+              batch3_prepared_(batch3_prepared),
+              cleaned_batch_ids_(cleaned_batch_ids) {}
+
+        tl::expected<std::unique_ptr<OpLogBatchWriteTxn>, ErrorCode> Prepare(
+            const OpLogBatchRecord& batch) override {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++prepare_counts_[batch.batch_id];
+            if (batch.batch_id == 3) {
+                batch3_prepared_ = true;
+                cv_.notify_all();
+            }
+            return std::make_unique<RetryAndFenceTxn>(
+                batch.batch_id, mu_, cv_, batch1_commit_attempts_,
+                batch3_prepared_, cleaned_batch_ids_);
+        }
+
+       private:
+        std::mutex& mu_;
+        std::condition_variable& cv_;
+        std::map<uint64_t, int>& prepare_counts_;
+        int& batch1_commit_attempts_;
+        bool& batch3_prepared_;
+        std::vector<uint64_t>& cleaned_batch_ids_;
     };
 
     auto terminal_promise =
@@ -836,7 +929,10 @@ TEST(OrderedOpLogWriterPipelineTest,
     auto terminal_future = terminal_promise->get_future();
 
     OrderedOpLogWriter writer(
-        cfg, std::move(committer),
+        cfg,
+        std::make_unique<RetryAndFenceCommitter>(
+            mu, cv, prepare_counts, batch1_commit_attempts, batch3_prepared,
+            cleaned_batch_ids),
         [terminal_promise](const OrderedOpLogWriterTerminalState& state) {
             terminal_promise->set_value(state);
         });

@@ -1273,7 +1273,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
     prefix = {.batch_id = 1, .last_seq = 2};
 
     // Batches 2..6 offloaded to external object store.
-    OpLogBatchStorage ext_writer("clusterA", backend, &object_store,
+    OpLogBatchStorage ext_writer("clusterA", backend, object_store,
                                  /*external_body_threshold_bytes=*/0);
     std::vector<OpLogBatchRecord> expected{b1};
     for (uint64_t id = 2; id <= 6; ++id) {
@@ -1292,7 +1292,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
 
     // Reader without write threshold reads both inline and external batches
     // (including parallel external download path for >=2 pointers).
-    OpLogBatchStorage reader("clusterA", backend, &object_store);
+    OpLogBatchStorage reader("clusterA", backend, object_store);
     std::vector<OpLogBatchRecord> batches;
     ASSERT_EQ(ErrorCode::OK, reader.ReadBatchesAfter(0, 10, batches));
     ASSERT_EQ(expected.size(), batches.size());
@@ -1315,7 +1315,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
      FailsClosedOnCorruptedOrMissingExternalBody) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore object_store;
-    OpLogBatchStorage storage("clusterA", backend, &object_store,
+    OpLogBatchStorage storage("clusterA", backend, object_store,
                               /*external_body_threshold_bytes=*/0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
@@ -1348,7 +1348,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
      CleansUpUncommittedBodyOnFenceAndPreservesWinnerOnAmbiguousCommit) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore object_store;
-    OpLogBatchStorage storage("clusterA", backend, &object_store,
+    OpLogBatchStorage storage("clusterA", backend, object_store,
                               /*external_body_threshold_bytes=*/0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
@@ -1375,7 +1375,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
      DeleteBatchesInRangeDeletesExternalBodiesBeforeKvPointers) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore object_store;
-    OpLogBatchStorage storage("clusterA", backend, &object_store,
+    OpLogBatchStorage storage("clusterA", backend, object_store,
                               /*external_body_threshold_bytes=*/0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
@@ -1413,28 +1413,26 @@ TEST(OpLogBatchStorageExternalBodyTest,
      TwoStagePrepareCommitAndSafeCleanupPreserveCommittedWinner) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore object_store;
-    OpLogBatchStorage storage("clusterA", backend, &object_store,
+    OpLogBatchStorage storage("clusterA", backend, object_store,
                               /*external_body_threshold_bytes=*/0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
 
     const auto batch1 = MakeBatch(/*batch_id=*/1, /*first_seq=*/1, /*count=*/2);
     const auto batch2 = MakeBatch(/*batch_id=*/2, /*first_seq=*/3, /*count=*/2);
-    auto staged1 = storage.PrepareBatchPayload(batch1);
-    auto staged2 = storage.PrepareBatchPayload(batch2);
-    ASSERT_TRUE(staged1.has_value());
-    ASSERT_TRUE(staged2.has_value());
+    auto txn1 = storage.PrepareWriteTxn(batch1);
+    auto txn2 = storage.PrepareWriteTxn(batch2);
+    ASSERT_TRUE(txn1.has_value());
+    ASSERT_TRUE(txn2.has_value());
     EXPECT_EQ(2u, object_store.ObjectCount());
 
-    // Commit batch 1 cleanly; check_if_committed=true must NOT delete it.
-    ASSERT_EQ(ErrorCode::OK,
-              storage.CommitPreparedBatch(batch1, *staged1, prefix));
-    storage.CleanupStagedBatch(*staged1, /*check_if_committed=*/true);
-    EXPECT_TRUE(object_store.HasObject(staged1->uploaded_body_key));
+    // Commit batch 1 cleanly; destroying txn1 must NOT delete its object.
+    ASSERT_EQ(ErrorCode::OK, (*txn1)->Commit(batch1, prefix));
+    txn1->reset();
+    EXPECT_EQ(2u, object_store.ObjectCount());
 
-    // Uncommitted batch 2 is safely cleaned up.
-    storage.CleanupStagedBatch(*staged2, /*check_if_committed=*/true);
-    EXPECT_FALSE(object_store.HasObject(staged2->uploaded_body_key));
+    // Destroying uncommitted txn2 automatically cleans up its external body.
+    txn2->reset();
     EXPECT_EQ(1u, object_store.ObjectCount());
 
     OpLogBatchRecord read_back;
@@ -1443,10 +1441,10 @@ TEST(OpLogBatchStorageExternalBodyTest,
 }
 
 TEST(OpLogBatchStorageTest,
-     ForEachBatchAfterStreamsExternalBatchesInOrderWithEarlyStop) {
+     ScanBatchesAfterStreamsExternalBatchesInOrderWithEarlyStop) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore object_store;
-    OpLogBatchStorage storage("clusterA", backend, &object_store,
+    OpLogBatchStorage storage("clusterA", backend, object_store,
                               /*external_body_threshold_bytes=*/0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
@@ -1462,21 +1460,23 @@ TEST(OpLogBatchStorageTest,
     // Stream all 24 external batches across the bounded sliding window (> 16)
     // and verify strict ascending batch_id order.
     std::vector<uint64_t> seen_all;
-    size_t fetched = 0;
-    ASSERT_EQ(ErrorCode::OK,
-              storage.ForEachBatchAfter(0, /*limit=*/64, /*serializable=*/false,
-                                        fetched, [&](OpLogBatchRecord&& batch) {
-                                            seen_all.push_back(batch.batch_id);
-                                            return true;
-                                        }));
-    EXPECT_EQ(kTotalBatches, fetched);
+    {
+        auto stream = storage.ScanBatchesAfter(0, /*limit=*/64,
+                                               /*serializable=*/false);
+        while (auto batch = stream.Next()) {
+            seen_all.push_back(batch->batch_id);
+        }
+        ASSERT_EQ(ErrorCode::OK, stream.status());
+        EXPECT_EQ(kTotalBatches, stream.fetched_count());
+    }
     ASSERT_EQ(kTotalBatches, seen_all.size());
     for (uint64_t b = 1; b <= kTotalBatches; ++b) {
         EXPECT_EQ(b, seen_all[b - 1]);
     }
 
     // Delete batch 20's external object, then stop cleanly at batch 10: early
-    // cancellation must succeed without surfacing trailing slot errors.
+    // stream destruction must cancel prefetch without surfacing trailing
+    // errors.
     std::string raw_ptr20;
     ASSERT_EQ(ErrorCode::OK,
               backend.Get(BuildBatchRecordKey("clusterA", 20), raw_ptr20));
@@ -1485,14 +1485,18 @@ TEST(OpLogBatchStorageTest,
     ASSERT_TRUE(object_store.DeleteObject(ptr20.body_key).has_value());
 
     std::vector<uint64_t> seen_prefix;
-    fetched = 0;
-    ASSERT_EQ(ErrorCode::OK, storage.ForEachBatchAfter(
-                                 0, /*limit=*/64, /*serializable=*/false,
-                                 fetched, [&](OpLogBatchRecord&& batch) {
-                                     seen_prefix.push_back(batch.batch_id);
-                                     return batch.batch_id < 10;
-                                 }));
-    EXPECT_EQ(kTotalBatches, fetched);
+    {
+        auto stream = storage.ScanBatchesAfter(0, /*limit=*/64,
+                                               /*serializable=*/false);
+        while (auto batch = stream.Next()) {
+            seen_prefix.push_back(batch->batch_id);
+            if (batch->batch_id >= 10) {
+                break;
+            }
+        }
+        ASSERT_EQ(ErrorCode::OK, stream.status());
+        EXPECT_EQ(kTotalBatches, stream.fetched_count());
+    }
     ASSERT_EQ(10u, seen_prefix.size());
     EXPECT_EQ(10u, seen_prefix.back());
 }
@@ -1501,7 +1505,7 @@ TEST(OpLogBatchStorageExternalBodyTest,
      PreservesCommittedBodyAcrossTransientErrorsAndUploadFailure) {
     FakeHaKvBackend backend;
     InMemorySnapshotObjectStore store;
-    OpLogBatchStorage storage("clusterA", backend, &store, 0);
+    OpLogBatchStorage storage("clusterA", backend, store, 0);
     DurablePrefix prefix;
     ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
     ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
@@ -1513,38 +1517,40 @@ TEST(OpLogBatchStorageExternalBodyTest,
               storage.WriteBatchAndAdvancePrefix(b1, prefix, 8));
     EXPECT_EQ(0u, store.ObjectCount());
 
-    auto s1 = storage.PrepareBatchPayload(b1);
-    ASSERT_TRUE(s1.has_value());
+    auto txn1 = storage.PrepareWriteTxn(b1, 8);
+    ASSERT_TRUE(txn1.has_value());
+    EXPECT_EQ(1u, store.ObjectCount());
 
     // Retryable Txn error and retryable ReadProducerView keep staged body.
     backend.FailNextTxn(ErrorCode::ETCD_CTX_CANCELLED);
-    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED,
-              storage.CommitPreparedBatch(b1, *s1, prefix, 8));
-    EXPECT_TRUE(store.HasObject(s1->uploaded_body_key));
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED, (*txn1)->Commit(b1, prefix));
+    EXPECT_EQ(1u, store.ObjectCount());
 
     backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
     backend.FailNextGetForKey(BuildProducerViewKey("clusterA"),
                               ErrorCode::ETCD_OPERATION_ERROR);
-    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
-              storage.CommitPreparedBatch(b1, *s1, prefix, 8));
-    EXPECT_TRUE(store.HasObject(s1->uploaded_body_key));
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, (*txn1)->Commit(b1, prefix));
+    EXPECT_EQ(1u, store.ObjectCount());
 
     // Stage-2 idempotent retry skips S3 GET via exact kv_value fast path.
     store.FailNextDownload();
     const size_t dl_before = store.DownloadCount();
-    EXPECT_EQ(ErrorCode::OK, storage.CommitPreparedBatch(b1, *s1, prefix, 8));
+    EXPECT_EQ(ErrorCode::OK, (*txn1)->Commit(b1, prefix));
     EXPECT_EQ(dl_before, store.DownloadCount());
     store.FailNextDownload(false);
+    txn1->reset();
 
     // Fencing after our batch committed must NOT delete the committed object.
     const auto b2 = MakeBatch(2, 3, 2);
-    auto s2 = storage.PrepareBatchPayload(b2);
-    ASSERT_TRUE(s2.has_value());
-    ASSERT_EQ(ErrorCode::OK, storage.CommitPreparedBatch(b2, *s2, {1, 2}, 8));
+    auto txn2 = storage.PrepareWriteTxn(b2, 8);
+    ASSERT_TRUE(txn2.has_value());
+    ASSERT_EQ(ErrorCode::OK, (*txn2)->Commit(b2, {1, 2}));
     ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(9));
-    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
-              storage.CommitPreparedBatch(b2, *s2, {1, 2}, 8));
-    EXPECT_TRUE(store.HasObject(s2->uploaded_body_key));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, (*txn2)->Commit(b2, {1, 2}));
+    txn2->reset();
+    OpLogBatchRecord b2_read;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(2, b2_read));
+    EXPECT_EQ(2u, b2_read.entries.size());
 
     // One-shot WriteBatchAndAdvancePrefix fails safe if Get fails after Txn.
     backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);

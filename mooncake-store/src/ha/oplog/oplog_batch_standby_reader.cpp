@@ -26,10 +26,16 @@ void SetPollError(OpLogBatchStandbyPollResult& result, ErrorCode error,
 
 }  // namespace
 
-OpLogBatchStandbyReader::OpLogBatchStandbyReader(
-    std::string cluster_id, HaKvBackend& backend, OpLogApplier& applier,
-    SnapshotObjectStore* external_body_store)
-    : storage_(std::move(cluster_id), backend, external_body_store),
+OpLogBatchStandbyReader::OpLogBatchStandbyReader(OpLogBatchStorage& storage,
+                                                 OpLogApplier& applier)
+    : storage_(storage), applier_(applier) {}
+
+OpLogBatchStandbyReader::OpLogBatchStandbyReader(std::string cluster_id,
+                                                 HaKvBackend& backend,
+                                                 OpLogApplier& applier)
+    : owned_storage_(
+          std::make_unique<OpLogBatchStorage>(std::move(cluster_id), backend)),
+      storage_(*owned_storage_),
       applier_(applier) {}
 
 ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
@@ -172,88 +178,74 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
     const size_t read_limit = max_batches == 0
                                   ? remaining_limit
                                   : std::min(max_batches, remaining_limit);
-    size_t fetched_count = 0;
-    bool consumer_failed = false;
-    err = storage_.ForEachBatchAfter(
-        last_applied_batch_id_, read_limit, serializable, fetched_count,
-        [&](OpLogBatchRecord&& batch) -> bool {
-            if (batch.batch_id > prefix.batch_id) {
-                // Reached a newer batch before seeing prefix.batch_id; fail
-                // closed so PollOnce classifies compaction instead of
-                // reporting more pages.
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            // Every batch after this one must contain a higher sequence.
-            if (batch.last_seq > prefix.last_seq ||
-                (batch.batch_id < prefix.batch_id &&
-                 batch.last_seq == prefix.last_seq)) {
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            if (last_applied_batch_id_ == UINT64_MAX ||
-                (last_applied_batch_id_ != 0 &&
-                 batch.batch_id != last_applied_batch_id_ + 1) ||
-                (last_applied_batch_id_ == 0 && require_complete_history_ &&
-                 batch.batch_id != 1)) {
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            if (batch.batch_id == prefix.batch_id &&
-                batch.last_seq != prefix.last_seq) {
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            const std::optional<uint64_t> expected_first_seq =
-                last_scanned_batch_last_seq_
-                    ? std::optional<uint64_t>(
-                          *last_scanned_batch_last_seq_ == UINT64_MAX
-                              ? 0
-                              : *last_scanned_batch_last_seq_ + 1)
-                    : (require_complete_history_ ? std::optional<uint64_t>(1)
-                                                 : std::nullopt);
-            if (expected_first_seq &&
-                (*expected_first_seq == 0 ||
-                 batch.first_seq != *expected_first_seq)) {
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            size_t applied_in_batch = 0;
-            const bool ok = applier_.ApplyOpLogBatch(
-                batch.entries, prefix.last_seq, applied_in_batch);
-            result.applied_entries += applied_in_batch;
-            if (!ok) {
-                SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
-                             false);
-                consumer_failed = true;
-                return false;
-            }
-            ++result.applied_batches;
-            last_applied_batch_id_ = batch.batch_id;
-            last_scanned_batch_last_seq_ = batch.last_seq;
-            last_applied_durable_prefix_ = {
-                .batch_id = batch.batch_id,
-                .last_seq = batch.last_seq,
-            };
-            return last_applied_batch_id_ < prefix.batch_id;
-        });
-    if (consumer_failed) {
-        return result;
+    auto stream = storage_.ScanBatchesAfter(last_applied_batch_id_, read_limit,
+                                            serializable);
+    while (auto batch = stream.Next()) {
+        if (batch->batch_id > prefix.batch_id) {
+            // Reached a newer batch before seeing prefix.batch_id; fail closed
+            // so PollOnce classifies compaction instead of reporting more
+            // pages.
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        // Every batch after this one must contain a higher sequence.
+        if (batch->last_seq > prefix.last_seq ||
+            (batch->batch_id < prefix.batch_id &&
+             batch->last_seq == prefix.last_seq)) {
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        if (last_applied_batch_id_ == UINT64_MAX ||
+            (last_applied_batch_id_ != 0 &&
+             batch->batch_id != last_applied_batch_id_ + 1) ||
+            (last_applied_batch_id_ == 0 && require_complete_history_ &&
+             batch->batch_id != 1)) {
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        if (batch->batch_id == prefix.batch_id &&
+            batch->last_seq != prefix.last_seq) {
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        const std::optional<uint64_t> expected_first_seq =
+            last_scanned_batch_last_seq_
+                ? std::optional<uint64_t>(
+                      *last_scanned_batch_last_seq_ == UINT64_MAX
+                          ? 0
+                          : *last_scanned_batch_last_seq_ + 1)
+                : (require_complete_history_ ? std::optional<uint64_t>(1)
+                                             : std::nullopt);
+        if (expected_first_seq && (*expected_first_seq == 0 ||
+                                   batch->first_seq != *expected_first_seq)) {
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        size_t applied_in_batch = 0;
+        const bool ok = applier_.ApplyOpLogEntries(
+            batch->entries, prefix.last_seq, applied_in_batch);
+        result.applied_entries += applied_in_batch;
+        if (!ok) {
+            SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
+            return result;
+        }
+        ++result.applied_batches;
+        last_applied_batch_id_ = batch->batch_id;
+        last_scanned_batch_last_seq_ = batch->last_seq;
+        last_applied_durable_prefix_ = {
+            .batch_id = batch->batch_id,
+            .last_seq = batch->last_seq,
+        };
+        if (last_applied_batch_id_ >= prefix.batch_id) {
+            break;
+        }
     }
+    err = stream.status();
     if (err != ErrorCode::OK) {
         SetPollError(result, err, IsRetryableBackendError(err));
         return result;
     }
+    const size_t fetched_count = stream.fetched_count();
     result.has_more_pages = max_batches != 0 && fetched_count >= max_batches &&
                             last_applied_batch_id_ < prefix.batch_id;
     if (!result.has_more_pages && last_applied_batch_id_ < prefix.batch_id) {

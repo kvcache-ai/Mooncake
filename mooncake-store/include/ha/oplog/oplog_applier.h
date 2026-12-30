@@ -6,12 +6,13 @@
 #include <string>
 #include <vector>
 
+#include "common/noncopyable.h"
 #include "ha/oplog/oplog_types.h"
 #include "metadata_store.h"
 
 namespace mooncake {
 
-class ForkJoinPool;
+class ThreadPool;
 
 /**
  * @brief Apply OpLog entries to Standby metadata store with ordering guarantee
@@ -19,7 +20,7 @@ class ForkJoinPool;
  * This class applies OpLog entries to the Standby metadata store,
  * ensuring both global and per-key ordering.
  */
-class OpLogApplier {
+class OpLogApplier : private NonMovable {
    public:
     /**
      * @brief Constructor
@@ -30,8 +31,6 @@ class OpLogApplier {
                           const std::string& cluster_id = std::string());
 
     ~OpLogApplier();
-    OpLogApplier(const OpLogApplier&) = delete;
-    OpLogApplier& operator=(const OpLogApplier&) = delete;
 
     /**
      * @brief Apply a single OpLog entry (with ordering checks)
@@ -54,8 +53,8 @@ class OpLogApplier {
      * concurrent shard apply, while preserving exact serial prefix semantics
      * on barriers and validation/checksum failures.
      */
-    bool ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
-                         uint64_t max_seq, size_t& applied_entries);
+    bool ApplyOpLogEntries(const std::vector<OpLogEntry>& entries,
+                           uint64_t max_seq, size_t& applied_entries);
 
     /**
      * @brief Get the expected global sequence ID
@@ -81,7 +80,7 @@ class OpLogApplier {
     void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
 
    private:
-    ForkJoinPool& EnsureWorkerPool();
+    ThreadPool& EnsureWorkerPool();
 
     /**
      * @brief Apply PUT_END operation
@@ -117,7 +116,7 @@ class OpLogApplier {
     // Standby segment registry
     StandbySegmentRegistry segment_registry_;
 
-    std::unique_ptr<ForkJoinPool> worker_pool_;
+    std::unique_ptr<ThreadPool> worker_pool_;
 };
 
 }  // namespace mooncake

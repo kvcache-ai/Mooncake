@@ -148,10 +148,14 @@ int RunDump(const std::string& cluster_id, HaKvBackend& backend) {
         }
     }
 
-    OpLogBatchStorage storage(cluster_id, backend, external_body_store.get());
+    auto storage =
+        external_body_store
+            ? std::make_unique<OpLogBatchStorage>(cluster_id, backend,
+                                                  *external_body_store)
+            : std::make_unique<OpLogBatchStorage>(cluster_id, backend);
     std::vector<OpLogBatchRecord> batches;
     const ErrorCode err =
-        storage.ReadBatchesAfter(FLAGS_from_batch - 1, *requested, batches);
+        storage->ReadBatchesAfter(FLAGS_from_batch - 1, *requested, batches);
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "Failed to read batches: " << toString(err);
         return 1;

@@ -133,6 +133,40 @@ TEST_F(ThreadPoolTest, StressTest) {
     EXPECT_EQ(counter.load(), num_tasks);
 }
 
+TEST_F(ThreadPoolTest, ParallelForCoversAllIndicesAndPropagatesException) {
+    ThreadPool pool(3);
+    constexpr size_t kCount = 257;
+    std::vector<std::atomic<int>> hits(kCount);
+    for (auto& h : hits) h.store(0);
+    pool.parallelFor(kCount, [&](size_t i) {
+        hits[i].fetch_add(1, std::memory_order_relaxed);
+    });
+    for (size_t i = 0; i < kCount; ++i) {
+        EXPECT_EQ(1, hits[i].load());
+    }
+
+    EXPECT_THROW(pool.parallelFor(16,
+                                  [](size_t i) {
+                                      if (i == 7) {
+                                          throw std::runtime_error("boom");
+                                      }
+                                  }),
+                 std::runtime_error);
+}
+
+TEST_F(ThreadPoolTest, LaunchGuardJoinsBackgroundWorkersOnDestruction) {
+    ThreadPool pool(4);
+    std::atomic<size_t> finished{0};
+    {
+        auto guard = pool.launch(3, [&](size_t) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            finished.fetch_add(1, std::memory_order_relaxed);
+        });
+        EXPECT_TRUE(guard.active());
+    }
+    EXPECT_EQ(3u, finished.load());
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

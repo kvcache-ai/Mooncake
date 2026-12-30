@@ -918,7 +918,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
           .max_entries_per_batch = config.oplog_batch_max_entries,
           .max_pending_entries = config.oplog_max_pending_entries,
           .max_batch_bytes = config.oplog_batch_max_bytes,
-          .batch_linger_ms = config.oplog_batch_linger_ms,
+          .batch_linger =
+              std::chrono::milliseconds(config.oplog_batch_linger_ms),
           .max_inflight_uploads = config.oplog_max_inflight_uploads,
           .view_version = config.view_version,
           .ha_backend_type = config.ha_backend_type,

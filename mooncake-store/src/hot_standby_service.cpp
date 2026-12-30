@@ -16,6 +16,19 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 
 namespace mooncake {
+namespace {
+
+std::unique_ptr<OpLogBatchStorage> CreateStandbyBatchStorage(
+    const std::string& cluster_id, HaKvBackend& backend,
+    const std::shared_ptr<SnapshotObjectStore>& external_body_store) {
+    if (external_body_store) {
+        return std::make_unique<OpLogBatchStorage>(cluster_id, backend,
+                                                   *external_body_store);
+    }
+    return std::make_unique<OpLogBatchStorage>(cluster_id, backend);
+}
+
+}  // namespace
 
 HotStandbyService::HotStandbyService(const HotStandbyConfig& config)
     : config_(config) {
@@ -94,6 +107,7 @@ ErrorCode HotStandbyService::Start(const std::string& primary_address,
     }
     const bool preserve_baseline = preserve_promotion_baseline_;
     batch_standby_reader_.reset();
+    batch_standby_storage_.reset();
     if (!preserve_baseline) {
         batch_standby_kv_backend_.reset();
         batch_snapshot_baseline_.reset();
@@ -298,9 +312,11 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
         LOG(ERROR) << "Batch-record OpLog backend was not opened";
         return ErrorCode::INTERNAL_ERROR;
     }
+    batch_standby_reader_.reset();
+    batch_standby_storage_ = CreateStandbyBatchStorage(
+        cluster_id_, *batch_standby_kv_backend_, batch_oplog_object_store_);
     batch_standby_reader_ = std::make_unique<OpLogBatchStandbyReader>(
-        cluster_id_, *batch_standby_kv_backend_, *oplog_applier_,
-        batch_oplog_object_store_.get());
+        *batch_standby_storage_, *oplog_applier_);
     if (batch_snapshot_baseline_) {
         const ErrorCode cursor_error =
             batch_standby_reader_->SetBaselineCursor(*batch_snapshot_baseline_);
@@ -521,12 +537,14 @@ ErrorCode HotStandbyService::FinalCatchUpForPromotionLocked(
 
 ErrorCode HotStandbyService::FinalCatchUpBatchRecordsLocked(
     HaKvBackend& backend, PromotionCatchUpPolicy policy) {
+    std::unique_ptr<OpLogBatchStorage> local_storage;
     std::unique_ptr<OpLogBatchStandbyReader> local_reader;
     OpLogBatchStandbyReader* reader = batch_standby_reader_.get();
     if (reader == nullptr) {
+        local_storage = CreateStandbyBatchStorage(cluster_id_, backend,
+                                                  batch_oplog_object_store_);
         local_reader = std::make_unique<OpLogBatchStandbyReader>(
-            cluster_id_, backend, *oplog_applier_,
-            batch_oplog_object_store_.get());
+            *local_storage, *oplog_applier_);
         reader = local_reader.get();
     }
     const auto initial_retry_delay =
@@ -925,6 +943,7 @@ HotStandbyService::PromoteAndDetachBatchOpLogStore() {
         .max_replica_id = max_replica_id,
     };
     batch_standby_reader_.reset();
+    batch_standby_storage_.reset();
     oplog_applier_.reset();
 
     lock.unlock();
@@ -1068,9 +1087,9 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
             return WaitForRestoreCancellation(delay, cancelled);
         });
     if (!restored) return restored.error();
-    auto reader = std::make_unique<OpLogBatchStandbyReader>(
-        cluster_id_, *batch_standby_kv_backend_, *applier,
-        external_body_store.get());
+    auto storage = CreateStandbyBatchStorage(
+        cluster_id_, *batch_standby_kv_backend_, external_body_store);
+    auto reader = std::make_unique<OpLogBatchStandbyReader>(*storage, *applier);
     const DurablePrefix baseline{.batch_id = restored->last_applied_batch_id,
                                  .last_seq = restored->last_applied_seq};
     auto err = reader->SetBaselineCursor(baseline);
@@ -1125,9 +1144,7 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     }
     TestFailPoint::Wait("standby_rebootstrap_before_swap");
     uint64_t current_floor = 0;
-    OpLogBatchStorage storage(cluster_id_, *batch_standby_kv_backend_,
-                              external_body_store.get());
-    err = storage.ReadCompactionFloor(current_floor);
+    err = storage->ReadCompactionFloor(current_floor);
     if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST)
         return err;
     if (err == ErrorCode::OK) {
@@ -1145,9 +1162,11 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
         return ErrorCode::ETCD_CTX_CANCELLED;
     }
     // Swapping preserves old state until all replacement references exist.
-    // Locals destroy the old reader before its applier and metadata store.
+    // Locals destroy the old reader before its storage, applier, and metadata
+    // store.
     metadata_store_.swap(metadata);
     oplog_applier_.swap(applier);
+    batch_standby_storage_.swap(storage);
     batch_standby_reader_.swap(reader);
     batch_snapshot_baseline_ = *cursor;
     batch_snapshot_producer_view_version_ = restored->producer_view_version;
