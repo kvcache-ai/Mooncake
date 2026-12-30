@@ -225,7 +225,7 @@ Important limitation:
 
 #### `get_hostname() -> Result<String, StoreError>`
 
-Returns the hostname (and potentially port) that the store client is registered under.
+Returns the registered segment name. With `P2PHANDSHAKE` over TCP or RDMA, the name is `host@client_id` and changes when the client restarts.
 
 #### `remove(key, force) -> Result<(), StoreError>`
 

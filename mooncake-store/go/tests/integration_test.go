@@ -16,6 +16,7 @@ package tests
 
 import (
 	"os"
+	"regexp"
 	"testing"
 
 	store "github.com/kvcache-ai/Mooncake/mooncake-store/go/mooncakestore"
@@ -173,6 +174,25 @@ func TestHostname(t *testing.T) {
 		t.Fatal("expected non-empty hostname")
 	}
 	t.Logf("Store hostname: %s", hostname)
+}
+
+func TestP2PHostnameWithIP(t *testing.T) {
+	s, err := store.New()
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer s.Close()
+	if err := s.Setup("127.0.0.1", "P2PHANDSHAKE", 0, 4<<20, "tcp", "",
+		envOrDefault("MOONCAKE_MASTER", "localhost:50051")); err != nil {
+		t.Fatalf("Setup() failed: %v", err)
+	}
+	name, err := s.Hostname()
+	if err != nil {
+		t.Fatalf("Hostname() failed: %v", err)
+	}
+	if !regexp.MustCompile(`^127\.0\.0\.1@[0-9a-f]{32}$`).MatchString(name) {
+		t.Fatalf("Hostname() = %q, want 127.0.0.1@ followed by 32 lowercase hex digits", name)
+	}
 }
 
 func TestReplicateConfig(t *testing.T) {

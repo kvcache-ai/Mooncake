@@ -51,8 +51,18 @@ def client_process_main(config_dict: dict, ready_q: MpQueue, stop_ev: MpEvent):
     # Setup store
     store = create_store_instance(config)
 
-    # Notify main process this client is ready
-    ready_q.put({"local_hostname": config.local_hostname})
+    # Learn the registered name and its data-plane endpoint separately.
+    name = store.get_hostname()
+    placement = ReplicateConfig()
+    placement.preferred_segment = name
+    key = f"copy_move_endpoint_{os.getpid()}"
+    if store.put(key, b"x", placement) != 0:
+        raise RuntimeError(f"Cannot place endpoint probe on {name}")
+    try:
+        (endpoint,) = get_descriptor_transport_endpoints(store, key)
+    finally:
+        store.remove(key, True)
+    ready_q.put((name, endpoint))
 
     # Keep process alive to maintain heartbeats/leases
     while not stop_ev.is_set():
@@ -85,7 +95,7 @@ def get_descriptor_transport_endpoints(
     resp = store.get_replica_desc(key)
     transport_endpoints = []
     for replica_descriptor in resp:
-        if replica_descriptor.is_memory_replica:
+        if replica_descriptor.is_memory_replica():
             mem_descriptor = replica_descriptor.get_memory_descriptor()
             transport_endpoints.append(
                 mem_descriptor.buffer_descriptor.transport_endpoint
@@ -140,17 +150,17 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
             cls.process.append(p)
 
         # Wait for all clients to be ready
-        ready_clients = []
+        ready_clients = {}
         for _ in clients:
             try:
-                info = cls.ready_q.get(timeout=30)
-                ready_clients.append(info["local_hostname"])
-                print(f"[main] Client ready: {info['local_hostname']}")
+                name, endpoint = cls.ready_q.get(timeout=30)
+                ready_clients[name] = endpoint
+                print(f"[main] Client ready: {name} ({endpoint})")
             except queue.Empty:
                 print("[main] Timeout waiting for clients to start")
                 break
 
-        if len(ready_clients) != len(clients):
+        if len(set(ready_clients.values())) != len(clients):
             print("[main] Not all clients started. Exiting.")
             cls.stop_ev.set()
             for p in cls.process:
@@ -167,6 +177,7 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
 
         cls.coord_store = create_store_instance(MooncakeConfig(**coordinator_config))
         cls.client_segments = list(ready_clients)
+        cls.endpoints = ready_clients
 
     @classmethod
     def tearDownClass(cls):
@@ -221,7 +232,9 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
         # localhost:10002 and localhost:10003
         transport_endpoints = get_descriptor_transport_endpoints(self.coord_store, key)
         print(f"[main] key: {key} is in transport_endpoints: {transport_endpoints}")
-        self.assertListEqual(sorted(transport_endpoints), sorted(self.client_segments))
+        self.assertListEqual(
+            sorted(transport_endpoints), sorted(self.endpoints.values())
+        )
 
     def test_basic_move_operation(self):
         """
@@ -268,7 +281,9 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
         transport_endpoints = get_descriptor_transport_endpoints(self.coord_store, key)
         print(f"[main] key: {key} is in transport_endpoints: {transport_endpoints}")
         self.assertEqual(len(transport_endpoints), 1)
-        self.assertEqual(transport_endpoints[0], self.client_segments[1])
+        self.assertEqual(
+            transport_endpoints[0], self.endpoints[self.client_segments[1]]
+        )
 
     def test_copy_nonexistent_key(self):
         """
@@ -418,7 +433,8 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
         transport_endpoints = get_descriptor_transport_endpoints(self.coord_store, key)
         print(f"[main] key: {key} is in transport_endpoints: {transport_endpoints}")
         self.assertListEqual(
-            sorted(transport_endpoints), sorted(self.client_segments[:2])
+            sorted(transport_endpoints),
+            sorted(self.endpoints[s] for s in self.client_segments[:2]),
         )
 
     def test_move_to_same_segment(self):
@@ -524,7 +540,7 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
                 self.coord_store, key
             )
             self.assertListEqual(
-                sorted(transport_endpoints), sorted(self.client_segments)
+                sorted(transport_endpoints), sorted(self.endpoints.values())
             )
 
     def test_concurrent_move_operations(self):
@@ -585,9 +601,7 @@ class MooncakeCopyMoveAPITest(unittest.TestCase):
             transport_endpoints = get_descriptor_transport_endpoints(
                 self.coord_store, key
             )
-            dest_te_endpoint = self.client_segments[
-                self.client_segments.index(dest_segment)
-            ]
+            dest_te_endpoint = self.endpoints[dest_segment]
             self.assertEqual(len(transport_endpoints), 1)
             self.assertEqual(transport_endpoints[0], dest_te_endpoint)
 

@@ -168,8 +168,21 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(retrieved_data, test_data)
 
     def test_basic_get_hostname(self):
-        # No port is set in the config, so it should pick a random one between 12300 and 14300
         hostname = self.store.get_hostname()
+        self.assertIsInstance(hostname, str)
+        self.assertTrue(hostname)
+        self.assertEqual(hostname, self.store.get_hostname())
+        if os.getenv("MOONCAKE_STORE_BACKEND", "cpp") != "cpp":
+            return
+        if os.getenv("MC_METADATA_SERVER") == "P2PHANDSHAKE" and os.getenv(
+            "PROTOCOL", "tcp"
+        ) in ("tcp", "rdma"):
+            host, separator, client_id = hostname.rpartition("@")
+            self.assertEqual(separator, "@")
+            self.assertTrue(host)
+            self.assertRegex(client_id, r"^[0-9a-f]{32}$")
+            return
+        # With HTTP metadata the default setup still chooses a logical port.
         self.assertTrue(hostname.startswith("localhost:"))
         port = int(hostname.split(":")[1])
         self.assertTrue(12300 <= port <= 14300)

@@ -1154,7 +1154,8 @@ TEST_F(ClientIntegrationTest, LocalPreferredAllocationTest) {
     // Although there is only one segment now, in order to test the preferred
     // allocation logic, we still set it. This will prevent potential
     // compatibility issues in the future.
-    config.preferred_segment = "localhost:17812";  // Local segment
+    config.preferred_segment =
+        segment_provider_client_->GetSegmentName();  // Local segment
 
     auto put_result = test_client_->Put(key, slices, config);
     ASSERT_TRUE(put_result.has_value())
@@ -1224,7 +1225,7 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
     };
 
     ReplicateConfig config;
-    config.preferred_segment = "localhost:17813";
+    config.preferred_segment = test_client_->GetSegmentName();
     size_t expected_stage_calls =
         test_client_->CanUseLocalMemcpy(test_client_->GetTransportEndpoint())
             ? 0
@@ -1236,7 +1237,7 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
     EXPECT_EQ(stage_calls, expected_stage_calls);
 
     config.prefer_alloc_in_same_node = true;
-    config.preferred_segment = "localhost:17812";
+    config.preferred_segment = segment_provider_client_->GetSegmentName();
     std::string remote_value = "remote staged write";
     auto remote_result =
         write("batch_write_actual_remote", remote_value, config, false);
@@ -1430,7 +1431,7 @@ TEST_F(ClientIntegrationTest, BatchGetChecksLeasesWithPreferredNode) {
     ReplicateConfig config;
     config.replica_num = 1;
     // Keep both readable keys in the same transfer batch.
-    config.preferred_segment = "localhost:17812";
+    config.preferred_segment = segment_provider_client_->GetSegmentName();
     for (const auto& key : keys) {
         ASSERT_TRUE(test_client_->Put(key, source, config).has_value());
     }
@@ -2083,14 +2084,13 @@ TEST_F(ClientIntegrationTest, ReplicaCopyAndMoveOperations) {
     // Create two extra clients:
     // - target_small: small segment to force allocation failure
     // - target_big: normal segment for copy/move verification
-    const std::string target_small_name = "localhost:17814";
-    const std::string target_big_name = "localhost:17815";
-
-    auto target_small = CreateClient(target_small_name);
+    auto target_small = CreateClient("localhost:17814");
     ASSERT_TRUE(target_small != nullptr);
 
-    auto target_big = CreateClient(target_big_name);
+    auto target_big = CreateClient("localhost:17815");
     ASSERT_TRUE(target_big != nullptr);
+    const auto target_small_name = target_small->GetSegmentName();
+    const auto target_big_name = target_big->GetSegmentName();
 
     // Mount segments for the extra clients
     constexpr size_t kSegAlign = 16 * 1024 * 1024;  // 16MB alignment
@@ -2126,7 +2126,7 @@ TEST_F(ClientIntegrationTest, ReplicaCopyAndMoveOperations) {
         // Put source object onto the source segment (test_client_ segment).
         ReplicateConfig cfg;
         cfg.replica_num = 1;
-        cfg.preferred_segment = "localhost:17813";  // test_client_ name
+        cfg.preferred_segment = test_client_->GetSegmentName();
 
         void* buf = client_buffer_allocator_->allocate(payload.size());
         ASSERT_NE(buf, nullptr);
@@ -2176,7 +2176,7 @@ TEST_F(ClientIntegrationTest, ReplicaCopyAndMoveOperations) {
 
         ReplicateConfig cfg;
         cfg.replica_num = 1;
-        cfg.preferred_segment = "localhost:17813";
+        cfg.preferred_segment = test_client_->GetSegmentName();
 
         void* buf = client_buffer_allocator_->allocate(payload.size());
         ASSERT_NE(buf, nullptr);
@@ -2212,7 +2212,7 @@ TEST_F(ClientIntegrationTest, ReplicaCopyAndMoveOperations) {
 
         ReplicateConfig cfg;
         cfg.replica_num = 1;
-        cfg.preferred_segment = "localhost:17813";
+        cfg.preferred_segment = test_client_->GetSegmentName();
 
         // Put keys on source segment
         for (int i = 0; i < kNumKeys; ++i) {
@@ -2255,8 +2255,8 @@ TEST_F(ClientIntegrationTest, ReplicaCopyAndMoveOperations) {
         std::vector<UUID> move_task_ids;
 
         for (int i = 0; i < 5; ++i) {
-            auto t = test_client_->CreateMoveTask(keys[i], "localhost:17813",
-                                                  target_big_name);
+            auto t = test_client_->CreateMoveTask(
+                keys[i], test_client_->GetSegmentName(), target_big_name);
             ASSERT_TRUE(t.has_value())
                 << "CreateMoveTask failed: " << toString(t.error());
             move_task_ids.push_back(t.value());

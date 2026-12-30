@@ -121,9 +121,10 @@ TEST(NonHAReconnectTest, ClientAutoReconnectAndRemount) {
     auto mount_res = client->MountSegment(seg_ptr, ram_buffer_size);
     ASSERT_TRUE(mount_res.has_value()) << toString(mount_res.error());
 
+    const auto segment_name = client->GetSegmentName();
     // Verify segment is visible via helper (expected-based)
     {
-        auto vis = CheckSegmentVisible(master, local_hostname);
+        auto vis = CheckSegmentVisible(master, segment_name);
         if (!vis.has_value()) {
             LOG(INFO) << "Initial segment not visible: " << vis.error();
         }
@@ -134,7 +135,7 @@ TEST(NonHAReconnectTest, ClientAutoReconnectAndRemount) {
     master.Stop();
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
-    auto vis_result = CheckSegmentVisible(master, local_hostname);
+    auto vis_result = CheckSegmentVisible(master, segment_name);
     ASSERT_FALSE(vis_result.has_value())
         << "Segment should not be visible after master stop";
 
@@ -148,7 +149,7 @@ TEST(NonHAReconnectTest, ClientAutoReconnectAndRemount) {
     // Wait until remount is reflected in master
     bool found = false;
     for (int i = 0; i < 30; ++i) {  // up to ~15s
-        auto vis = CheckSegmentVisible(master, local_hostname);
+        auto vis = CheckSegmentVisible(master, segment_name);
         if (vis.value()) {
             LOG(INFO) << "Segment found in master after restart in " << i
                       << " attempts";
