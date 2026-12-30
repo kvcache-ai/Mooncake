@@ -212,6 +212,11 @@ if(USE_CUDA)
   # then pass through auditwheel while this library is injected afterwards.
   add_library(mooncake_ep_device SHARED ${MOONCAKE_EP_DEVICE_SOURCES}
                                         ${MOONCAKE_EP_JIT_SOURCES})
+  if(USE_NCCL_DEVICE AND NCCL_DEVICE_INCLUDE_DIR)
+    # EP kernels include the transport headers and need the same NCCL version.
+    target_include_directories(mooncake_ep_device BEFORE
+                               PRIVATE ${NCCL_DEVICE_INCLUDE_DIR})
+  endif()
   set_target_properties(mooncake_ep_device PROPERTIES POSITION_INDEPENDENT_CODE
                                                       ON)
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
