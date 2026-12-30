@@ -6,9 +6,25 @@ import pytest
 
 from mooncake.reshard.transfer_engine import (
     MooncakeTransferEngineExecutor,
+    TransferBatchRange,
     bind_read_ranges,
     execute_read_ranges,
 )
+
+
+def test_storage_and_fragment_columns_bind_identically():
+    fragment = TransferBatchRange.bind(
+        100, 32, 200, 32, (0, 6), (1, 7), 3, source_origin=4, target_origin=5
+    )
+    (packed,) = bind_read_ranges(
+        {"data": (100, 32)}, 200, 32, [("data", 4, 3, 6), ("data", 10, 3, 12)]
+    )
+    assert fragment == packed
+    for offset in (-1, False, 26):
+        with pytest.raises(ValueError):
+            TransferBatchRange.bind(
+                100, 32, 200, 32, (offset,), (0,), 3, source_origin=4
+            )
 
 
 class Engine:

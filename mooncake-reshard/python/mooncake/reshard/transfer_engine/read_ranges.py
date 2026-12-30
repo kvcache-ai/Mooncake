@@ -47,13 +47,13 @@ def bind_read_ranges(
             targets.append(dst)
             sizes.append(size)
     return tuple(
-        TransferBatchRange(
+        TransferBatchRange.bind(
             *members[name],
             target_address,
             target_capacity,
-            tuple(sources),
-            tuple(targets),
-            tuple(sizes),
+            sources,
+            targets,
+            sizes,
         )
         for name, (sources, targets, sizes) in columns.items()
     )

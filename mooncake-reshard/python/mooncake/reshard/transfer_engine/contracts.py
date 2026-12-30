@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 
 
 _MAX_U64 = (1 << 64) - 1
+
+
+def _storage_offsets(origin: int, offsets: Iterable[int]) -> tuple[int, ...]:
+    if type(origin) is not int or origin < 0:
+        raise ValueError("invalid fragment storage offset")
+    if not origin:
+        return tuple(offsets)
+    result: list[int] = []
+    for offset in offsets:
+        if type(offset) is not int or offset < 0:
+            raise ValueError("invalid fragment-relative offset")
+        result.append(origin + offset)
+    return tuple(result)
 
 
 class TransferDirection(str, Enum):
@@ -25,6 +39,38 @@ class TransferBatchRange:
     source_offsets: tuple[int, ...]
     target_offsets: tuple[int, ...]
     sizes: tuple[int, ...]
+
+    @classmethod
+    def bind(
+        cls,
+        source_base: int,
+        source_capacity: int,
+        target_base: int,
+        target_capacity: int,
+        source_offsets: Iterable[int],
+        target_offsets: Iterable[int],
+        sizes: Iterable[int] | int,
+        *,
+        source_origin: int = 0,
+        target_origin: int = 0,
+    ) -> TransferBatchRange:
+        """Bind fragment-relative columns to the live storage on both sides.
+
+        Precomputed storage offsets use zero origins. A scalar size describes
+        equal-width segments, including the innermost runs of strided tensors.
+        """
+        sources = _storage_offsets(source_origin, source_offsets)
+        targets = _storage_offsets(target_origin, target_offsets)
+        lengths = (sizes,) * len(sources) if isinstance(sizes, int) else tuple(sizes)
+        return cls(
+            source_base,
+            source_capacity,
+            target_base,
+            target_capacity,
+            sources,
+            targets,
+            lengths,
+        )
 
     def __post_init__(self) -> None:
         for name in (
@@ -109,6 +155,22 @@ class _RangeBatch:
     @property
     def nbytes(self) -> int:
         return sum(sum(r.sizes) for r in self.ranges)
+
+    @property
+    def source_addresses(self) -> tuple[int, ...]:
+        return tuple(
+            r.source_base_address + x for r in self.ranges for x in r.source_offsets
+        )
+
+    @property
+    def target_addresses(self) -> tuple[int, ...]:
+        return tuple(
+            r.target_base_address + x for r in self.ranges for x in r.target_offsets
+        )
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        return tuple(n for r in self.ranges for n in r.sizes)
 
 
 @dataclass(frozen=True)

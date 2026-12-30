@@ -383,6 +383,19 @@ Live TE adapters accept runtime-bound source fragments. Store-backed restore
 continues through `WeightStore.load()`, which uses the same target placement and
 binding contracts with `get_into_ranges`.
 
+### Physical range binding
+
+Live weight reads and writes and the optional byte-range API share
+`TransferBatchRange.bind`. The weight planner still binds logical fragments
+and validates their layout, generation and lease. At submission, the Reader
+or Sink verifies the pinned allocation and registration before lowering
+the selected segments. Fragment offsets include the current storage origin.
+Packed buffers and precomputed strided runs already use storage offsets.
+
+Scatter consumes these validated columns directly. Legacy batch engines
+receive absolute addresses. The weight path preserves operation order, segment
+budgets and receipt counts, even for adjacent segments.
+
 ### Optional reads from registered byte ranges
 
 Adapters that already know the byte windows can submit them directly. The
