@@ -233,12 +233,13 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
     SubmitJob([client = std::move(client),
                file_storage = std::move(file_storage),
                client_requester = std::move(client_requester), throttle,
-               local_rpc_addr, reserved_at, keys = std::move(reserved)]() {
+               local_rpc_addr, reserved_at, ignore_cooldown,
+               keys = std::move(reserved)]() {
         std::unordered_map<std::string, std::vector<std::string>> remote_keys;
         std::unordered_map<std::string, std::vector<int64_t>> remote_sizes;
 
         // Keep classifying remote holders even after local DRAM fills up.
-        bool local_pressure = false;
+        bool local_pressure = !ignore_cooldown && throttle->inCooldown();
         for (size_t offset = 0; offset < keys.size();
              offset += kPrefetchMetadataChunkSize) {
             const size_t end =

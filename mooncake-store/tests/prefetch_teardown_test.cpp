@@ -234,6 +234,7 @@ TEST_F(PrefetchPressureTest, LocalPressureStopsAcrossMetadataChunks) {
                             }),
               1);
     for (const auto& key : keys) {
+        EXPECT_GE(throttle->triggeredAt(key), 0);
         EXPECT_EQ(throttle->stateOf(key), PrefetchThrottle::State::kFailed);
     }
 }
