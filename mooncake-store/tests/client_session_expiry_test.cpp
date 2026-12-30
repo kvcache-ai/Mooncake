@@ -102,6 +102,41 @@ TEST(ClientSessionExpiryTest, RefreshDefersRetirement) {
     EXPECT_EQ(retired->incarnation, record);
 }
 
+TEST(ClientSessionExpiryTest, RequestStopKeepsFinalRetirementUntilDrained) {
+    using WaitResult = ClientSessionRegistry::WaitResult;
+    std::promise<void> entered, resume;
+    auto release = resume.get_future();
+    bool pause = false;
+    ClientSessionRegistry registry(0s, 0s, [&] {
+        if (!std::exchange(pause, false)) return true;
+        entered.set_value();
+        return release.wait_for(5s) == std::future_status::ready;
+    });
+    auto record = Register(registry);
+    ASSERT_TRUE(record);
+    Poll(registry, kInitial);
+    ASSERT_EQ(State::SUSPECTED, record->state());
+
+    pause = true;
+    registry.Start();
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(5s));
+    auto signal =
+        std::async(std::launch::async, [&] { registry.RequestStop(); });
+    EXPECT_EQ(std::future_status::ready, signal.wait_for(1s));
+    EXPECT_EQ(WaitResult::TimedOut, registry.WaitForExpiredUntil(Clock::now()));
+    resume.set_value();
+    signal.get();
+    registry.Stop();
+
+    EXPECT_EQ(WaitResult::Ready, registry.WaitForExpiredUntil(Clock::now()));
+    auto retired = registry.PopExpired();
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(record, retired->incarnation);
+    EXPECT_EQ(State::OFFLINE, record->state());
+    EXPECT_EQ(WaitResult::Closed, registry.WaitForExpiredUntil(Clock::now()));
+    EXPECT_TRUE(registry.Remove(kClient, record));
+}
+
 TEST(ClientSessionExpiryTest, StopDrainsAllRetirementsFromFinalPass) {
     using WaitResult = ClientSessionRegistry::WaitResult;
     constexpr size_t kSessions = 1025;

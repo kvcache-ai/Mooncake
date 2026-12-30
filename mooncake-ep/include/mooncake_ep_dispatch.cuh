@@ -146,11 +146,13 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     // Message package: hidden data, FP8 scales, index at source
     // NOTES: currently we have 3 reserved int fields for future use
     using vec_t = typename std::conditional<kUseFP8, int2, int4>::type;
-    const size_t num_bytes_per_msg =
-        sizeof(int4) + (kUseFP8 ? (kHidden + num_scales * sizeof(float))
-                                : (kHidden * EP_BF16_SIZE));
+    const size_t payload_bytes = sizeof(int4) + hidden_bytes +
+                                 (kUseFP8 ? num_scales * sizeof(float) : 0);
+    // Keep every slot int4-aligned when FP8 scales end in a partial vector.
+    const size_t num_bytes_per_msg = align(payload_bytes, sizeof(int4));
     const size_t num_int4_per_msg = num_bytes_per_msg / sizeof(int4);
-    EP_DEVICE_ASSERT(num_bytes_per_msg % sizeof(int4) == 0);
+    const int num_padding_scales =
+        (num_bytes_per_msg - payload_bytes) / sizeof(float);
 
     // Communication context — platform dispatch is inside comm_device.cuh
     const CommCtx comm_ctx =
@@ -197,6 +199,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                           __ldg(topk_idx + token_idx * num_topk + warp_id))
                     : -1;
             thread_id == 0 ? (*rdma_x_src_idx = token_idx) : 0;
+            if (thread_id < num_padding_scales)
+                rdma_x_scales[num_scales + thread_id] = 0.0f;
 
 // FP8 cast
 #pragma unroll
@@ -296,8 +300,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                                                           num_qp_per_rank,
                                                           active_qps_per_rank),
                                             dst_rank, num_qp_per_rank, src_ptr,
-                                            dst_ptr, num_bytes_per_msg,
-                                            lane_id);
+                                            dst_ptr, payload_bytes, lane_id);
 #if defined(MOONCAKE_EP_USE_MACA) || defined(MOONCAKE_EP_USE_MUSA)
                             }
                             __syncwarp();

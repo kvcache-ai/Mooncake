@@ -988,8 +988,10 @@ struct ObjectMetadata {
         const bool has_viable_replica =
             HasReplica([&eligible](const Replica& replica) {
                 const bool belongs_to_write = eligible.contains(replica.id());
-                const bool valid_handle = !replica.has_invalid_mem_handle() &&
-                                          !replica.has_invalid_nof_handle();
+                const bool valid_handle =
+                    !replica.has_invalid_mem_handle() &&
+                    !replica.has_invalid_nof_handle() &&
+                    !replica.has_invalid_local_disk_handle();
                 return belongs_to_write && replica.is_processing() &&
                        valid_handle;
             });

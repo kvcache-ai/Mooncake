@@ -40,9 +40,16 @@ void DynamicReplicationController::Start(SubmitFn submit) {
     VLOG(1) << "action=start_dynamic_replication_admission_thread";
 }
 
-void DynamicReplicationController::Stop() {
-    admission_running_ = false;
+void DynamicReplicationController::RequestStop() {
+    {
+        std::lock_guard<std::mutex> lock(admission_mutex_);
+        admission_running_ = false;
+    }
     admission_cv_.notify_all();
+}
+
+void DynamicReplicationController::Stop() {
+    RequestStop();
     if (admission_thread_.joinable()) {
         admission_thread_.join();
     }

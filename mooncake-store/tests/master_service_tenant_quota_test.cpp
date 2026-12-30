@@ -189,7 +189,7 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
     void ReloadTenantQuotaPolicyFromStore(MasterService& service) {
         MasterServiceTestPeer(service)
             .LoadTenantQuotaPoliciesFromStoreOrThrow();
-        service.tenant_quota_policy()->OnRestored();
+        MasterServiceTestPeer(service).NotifyPolicyRestored();
     }
 
     void ReplaceTenantQuotaPolicyStore(
@@ -302,9 +302,9 @@ class MasterServiceTenantQuotaTest : public ::testing::Test {
             MasterServiceTestPeer::TenantQuotaRecomputeMutex(service));
     }
 
-    std::unique_lock<std::mutex> LockTenantQuotaPolicyForTest(
+    std::unique_lock<std::shared_mutex> LockTenantQuotaPolicyForTest(
         MasterService& service) {
-        return std::unique_lock<std::mutex>(
+        return std::unique_lock<std::shared_mutex>(
             MasterServiceTestPeer::TenantQuotaPolicyMutex(service));
     }
 
@@ -916,15 +916,14 @@ TEST_F(MasterServiceTenantQuotaTest, DeletePolicyRequiresTenantWithoutObjects) {
     PutComplete(service, client_id, "key", TenantId("tenant-a"), 100);
 
     auto delete_non_empty =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a"));
+        service.DeleteTenantQuotaPolicy(TenantId("tenant-a"));
     ASSERT_FALSE(delete_non_empty.has_value());
     EXPECT_EQ(delete_non_empty.error(), ErrorCode::TENANT_NOT_EMPTY);
 
     auto upsert =
         service.tenant_quota_policy()->UpsertPolicy(TenantId("tenant-b"), 100);
     ASSERT_TRUE(upsert.has_value()) << toString(upsert.error());
-    auto delete_empty =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-b"));
+    auto delete_empty = service.DeleteTenantQuotaPolicy(TenantId("tenant-b"));
     ASSERT_TRUE(delete_empty.has_value()) << toString(delete_empty.error());
     EXPECT_FALSE(delete_empty.value().has_value());
 }
@@ -947,7 +946,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     std::optional<DeleteResult> delete_result;
     std::thread delete_thread([&] {
         delete_result.emplace(
-            service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a")));
+            service.DeleteTenantQuotaPolicy(TenantId("tenant-a")));
     });
 
     if (save_started.wait_for(std::chrono::seconds(5)) !=
@@ -957,6 +956,11 @@ TEST_F(MasterServiceTenantQuotaTest,
         FAIL() << "timed out waiting for connector save";
     }
 
+    auto admission = std::async(std::launch::async, [&] {
+        return service.tenant_quota_policy()->AdmitWrite(TenantId("tenant-a"));
+    });
+    EXPECT_EQ(admission.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
     auto charge = ChargeTenantQuotaForTest(service, TenantId("tenant-a"), 1);
     EXPECT_FALSE(charge.has_value());
     EXPECT_EQ(charge.error(), ErrorCode::TENANT_NOT_REGISTERED);
@@ -968,6 +972,7 @@ TEST_F(MasterServiceTenantQuotaTest,
 
     blocking_store_ptr->AllowSave();
     delete_thread.join();
+    EXPECT_FALSE(admission.get());
 
     ASSERT_TRUE(delete_result.has_value());
     ASSERT_TRUE(delete_result->has_value()) << toString(delete_result->error());
@@ -1011,7 +1016,7 @@ TEST_F(MasterServiceTenantQuotaTest,
     std::optional<DeleteResult> delete_result;
     std::thread delete_thread([&] {
         delete_result.emplace(
-            service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a")));
+            service.DeleteTenantQuotaPolicy(TenantId("tenant-a")));
     });
 
     const auto premature_save =
@@ -1087,8 +1092,7 @@ TEST_F(MasterServiceTenantQuotaTest,
 
     // The write charges nothing and has not published its object, yet it
     // keeps the tenant from being deleted.
-    auto delete_result =
-        service.tenant_quota_policy()->DeletePolicy(TenantId("tenant-a"));
+    auto delete_result = service.DeleteTenantQuotaPolicy(TenantId("tenant-a"));
 
     allocator->AllowAllocation();
     put_thread.join();

@@ -130,7 +130,7 @@ Server and migration knobs:
 | `migrate copy --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENTS` | required | comma-separated copy target segments |
 | `migrate move --target-segment` | `MC_STORE_ADMIN_TARGET_SEGMENT` | required | move target segment |
 | `migrate --task-executor` | `MC_STORE_ADMIN_TASK_EXECUTOR` | required | executor runtime id |
-| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | admin queue default | per-task retry override |
+| `migrate --max-retries` | `MC_STORE_ADMIN_MIGRATION_TASK_MAX_RETRIES` | coordinator default | per-task retry override |
 | `migrate task get --task-id` | `MC_STORE_ADMIN_TASK_ID` | required | route-migration task id |
 
 Policy and quota knobs:
@@ -145,7 +145,6 @@ Policy and quota knobs:
 | `policy set --updated-by` | `MC_STORE_ADMIN_UPDATED_BY` | `admin` | policy audit author |
 | `policy list --tenant` | `MC_STORE_ADMIN_TENANT` | none | optional tenant filter |
 | `policy set --route-topk` | `MC_STORE_ADMIN_ROUTE_TOPK` | unchanged | WRH route-authority fanout |
-| `policy set --route-control` | `MC_STORE_ADMIN_ROUTE_CONTROL` | unchanged | route control mode |
 | `policy set --max-bytes` | `MC_STORE_ADMIN_MAX_BYTES` | unchanged | tenant quota byte limit |
 | `policy set --max-objects` | `MC_STORE_ADMIN_MAX_OBJECTS` | unchanged | tenant quota object limit |
 | `policy set --max-remote-batch-items-per-tenant` | `MC_STORE_ADMIN_MAX_REMOTE_BATCH_ITEMS_PER_TENANT` | unchanged | routed batch per-tenant item cap |
@@ -169,24 +168,26 @@ Policy and quota knobs:
 Boolean admin environment variables use falsey parsing: `0`, `false`, `no`,
 and `off` disable the flag; other non-empty values enable it.
 
-## Admin route-migration queue
+## Store migration queue
 
-The standalone admin HTTP server keeps explicit route-migration tasks in process memory and retries transient executor failures automatically while the server remains alive.
-
-Environment knobs:
+Set these environment variables on the Store runtime that coordinates the
+task. The runtime reads them when it creates its queue on first submission.
+Each setting accepts an unsigned 32-bit integer. Zero is raised to one.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `MC_STORE_ADMIN_MIGRATION_MAX_RETRIES` | `5` | default retry budget for tasks that do not override `max_retries` |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the admin retry backoff |
-| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | background admin polling interval for task dispatch and executor status refresh |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_BASE_DELAY_MS` | `3000` | base delay used by the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_RETRY_MAX_DELAY_MS` | `30000` | maximum delay cap for the coordinator retry backoff |
+| `MC_STORE_ADMIN_MIGRATION_POLL_INTERVAL_MS` | `100` | coordinator polling interval for task dispatch and executor status refresh |
 
-Notes:
-
-- these knobs are read by `mooncake-store-rs-admin server` through `AdminService::from_config(...)`
-- the same defaults apply to tasks submitted through the long-lived admin HTTP server
-- task state is not persisted in metadata, so these settings control a live in-memory queue rather than a durable scheduler
+Each coordinator retains at most 1,024 tasks in memory. At capacity, a new
+submission evicts the oldest finished task. If all slots are active, submission
+returns a backpressure error. Restarting the Store coordinator clears its queue.
+One device drain uses one coordinator slot and a window of at most 16 object
+moves, independent of the number of objects on the device. The executor retains
+the most recent 1,024 completed attempts. It rejects new work when active
+attempts and retained results together occupy 2,048 slots.
 
 ## `StoreClientBuilder`
 
@@ -343,12 +344,12 @@ Startup bootstrap is metadata-authoritative:
 
 - admin-managed tenant policy is the preferred source for tenant-scoped routing
 - runtime-local `route_topk` is a bootstrap/compatibility fallback (tenant policy overrides it)
-- `route_control` is always determined by the CLI setting (cluster-level, not per-tenant)
+- `route_control` is fixed by the client's `--route-control` startup setting (cluster-level, not per-tenant)
 - if the metadata keyspace has no default route policy yet, the first successful client writes it with create-if-absent semantics
 - startup then resolves the effective policy for the client's default tenant: tenant override first, otherwise the default cluster policy
 - later clients must match that effective policy or startup fails immediately
 
-Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n> --route-control <mode>` when one tenant in a shared metadata keyspace needs a different route-authority policy.
+Use `mooncake-store-rs-admin policy set --tenant <tenant> --route-topk <n>` when one tenant in a shared metadata keyspace needs a different route-authority fanout. `route_control` is a cluster-level startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL` on the client) and is not part of the tenant policy patch.
 
 ## Routed Placement
 
@@ -510,7 +511,7 @@ no arguments still renders help.
 | `--request-timeout-ms` | `MC_STORE_RS_REQUEST_TIMEOUT_MS` | `65000` | dispatcher and routed operation timeout |
 | `--startup-timeout-ms` | `MC_STORE_RS_STARTUP_TIMEOUT_MS` | adaptive | compatibility-managed registration timeout override |
 | `--heartbeat-timeout-ms` | `MC_STORE_RS_HEARTBEAT_TIMEOUT_MS` | `15000` | heartbeat publish timeout |
-| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | transfer no-progress timeout |
+| `--transfer-stall-timeout-ms` | `MC_STORE_RS_TRANSFER_STALL_TIMEOUT_MS` | `10000` | With classic RDMA auto GID, a value of `10000` allows `30000` ms without progress until the first successful remote read or write to each peer runtime. A mixed batch uses the longer window if any peer is new. Other values and the overall request deadline remain unchanged. |
 | `--metrics-addr` | `MC_STORE_RS_METRICS_ADDR` | disabled | in-process metrics bind address |
 | `--client-server-address` | `MC_STORE_RS_CLIENT_SERVER_ADDRESS` | disabled | dummy compatibility gRPC server address |
 | `--use-hugepage` | `MC_STORE_USE_HUGEPAGE` | disabled | use reserved HugeTLB pages for local memory. The standalone client accepts `0`, `false`, `no`, or `off` to disable HugeTLB |

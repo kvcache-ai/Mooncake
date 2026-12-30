@@ -95,8 +95,7 @@ class PrefetchTaskMasterTest;
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
  * 1. the session registry mutex
- * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
- *    the tenant quota policy's policy lock)
+ * 2. the policy read lock held by TenantQuotaPolicy::AdmitWrite
  * 3. master_state_mutex_
  * 4. local_ssd_mount_lock_ (per-client shared/exclusive mount lock)
  * 5. one key of a namespace (additional bucket keys by try-lock only)
@@ -133,13 +132,64 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    /**
+     * @brief Unified startup, restore, and shutdown lifecycle state.
+     *
+     *   kInit --Restore()--> kRestoring --ok--> kInit (retryable Restore)
+     *     ^                     |
+     *     |                     +--err--> kRestoreFailed (blocks Start)
+     *     +-------Restore()---------------------+
+     *
+     *   kInit --Start()--> kRunning (one-way gate; blocks Restore)
+     *   {kInit, kRestoring, kRestoreFailed, kRunning}
+     *         --RequestStop()--> kStopping (monotonic; wakes AwaitDurable)
+     *         --Stop()---------> kStopped  (all workers & publisher joined)
+     */
+    enum class LifecycleState {
+        kInit,           // constructed or cleanly restored; ready to Start()
+        kRestoring,      // HA restore in flight; Start() & Restore() refused
+        kRestoreFailed,  // restore failed; retry must succeed before Start()
+        kRunning,        // Start() committed; workers active; Restore() refused
+        kStopping,       // RequestStop() latched; Start() & Restore() refused
+        kStopped,        // Stop() completed; workers & publisher joined
+    };
+
+    enum class StopMode {
+        kImmediate,      // Close OpLog writer admission & fail waits now
+        kGracefulDrain,  // Stop workers/pruner; let healthy admitted RPCs
+                         // persist, but abort OpLog retry waits immediately
+    };
+
+    // Call after the last restore and before opening ingress. Returns OK iff
+    // background workers started (IsStarted() == true) and non-OK iff startup
+    // was refused or rolled back (IsStarted() == false). If only the KV event
+    // publisher fails to start, Start() logs the error, continues serving with
+    // publishing disabled, returns OK, and writes the publisher error to
+    // `kv_event_error` when non-null.
+    ErrorCode Start(ErrorCode* kv_event_error = nullptr);
+    // Signal producers, timers, and the journal without joining threads. Once
+    // requested, shutdown permanently excludes startup and restore.
+    void RequestStop(StopMode mode = StopMode::kImmediate);
+    // Quiesces background workers and drains the KV event publisher before
+    // destruction. Idempotent.
+    void Stop();
+    LifecycleState GetLifecycleState() const noexcept {
+        return state_.load(std::memory_order_acquire);
+    }
+    bool IsStarted() const noexcept {
+        return state_.load(std::memory_order_acquire) ==
+               LifecycleState::kRunning;
+    }
+
     [[nodiscard]] KVCacheEvictControl EvictControlForKind(
         KVCacheKind kind) const {
         return kv_cache_kind_policy_.ControlFor(kind);
     }
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
-    // Whether requests name their tenant, which multi-tenancy turns on.
+    tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+    DeleteTenantQuotaPolicy(const TenantId& tenant_id);
+    // Multi-tenancy enables named tenants and their quota policies.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
     }
@@ -167,6 +217,22 @@ class MasterService {
 
     WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
         const UpdateWeightPolicyRequest& request);
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request) {
+        return weight_manager_.BeginWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request) {
+        return weight_manager_.CommitWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request) {
+        return weight_manager_.AbortWeightUpsert(request);
+    }
+    WeightMetadataStore::Result<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request) const {
+        return weight_manager_.GetWeightLineage(request);
+    }
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
@@ -180,11 +246,6 @@ class MasterService {
 
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
-    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
-                                           uint64_t max_batches_per_second);
-    void RequestStopBatchOpLogPruningWorker();
-    void StopBatchOpLogPruningWorker();
-    void StopBatchOpLogWriter();
 
     /**
      * @brief Mount a memory segment for buffer allocation. This function is
@@ -531,7 +592,8 @@ class MasterService {
         const TenantId& tenant_id, ReplicaType replica_type,
         uint32_t part_index = 0,
         std::optional<std::vector<ReplicaID>> replica_ids = std::nullopt,
-        uint64_t expected_shared_allocation_id = 0)
+        uint64_t expected_shared_allocation_id = 0,
+        std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -557,6 +619,10 @@ class MasterService {
         std::optional<std::vector<uint32_t>> part_indices = std::nullopt,
         std::optional<std::vector<std::vector<ReplicaID>>> replica_ids =
             std::nullopt);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit, const TenantId& tenant_id);
 
     /**
      * @brief Start an upsert operation. If the key does not exist, behaves
@@ -1053,75 +1119,6 @@ class MasterService {
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     /**
-     * @brief Restore lifecycle state machine (RFC #4700, slice 1).
-     *
-     * The machine below is the one proposed by the RFC:
-     *
-     *   Constructed -> Recovering -> Ready -> Serving
-     *        |              |           (non-HA: Constructed -> Ready)
-     *        +----------> Failed
-     *
-     * The absence of a Serving -> Recovering edge is a proposed constraint,
-     * not an established API guarantee. Slice 1 wires the transitions that
-     * exist today and uses the state to pause business workers while a
-     * promotion restore is in flight; the master_state_mutex_ stays in
-     * place, so this slice changes no locking behavior. The Stopping state
-     * and the RPC-level admission gate land with the follow-up slices that
-     * actually remove the global lock from ordinary paths.
-     *
-     * Serving is a commitment about restore, not an observation about
-     * reachability. It marks the point after which this instance refuses
-     * restore; it does NOT mean the RPC endpoint is already accepting
-     * requests. Each entry point commits at the moment its instance stops
-     * needing restore, which lands on both sides of the publish boundary:
-     *
-     *   non-HA master    Constructed -> Ready -> Serving, then register RPC.
-     *                    There is no restore path, so committing early is free.
-     *   EmbeddedMaster   Constructed -> Ready -> Serving, then register RPC.
-     *                    Same reasoning, aligned with the non-HA path so that
-     *                    the contract does not depend on the entry point.
-     *   HA supervisor    promotion restore -> Ready, publish readiness, then
-     *                    Ready -> Serving. The commit is last because the term
-     *                    is only committed once readiness is out; a failed
-     *                    publication destroys the instance (release_service)
-     *                    rather than reusing it, so the retry builds a fresh
-     *                    service and no Serving -> Recovering edge is needed.
-     *
-     * The invariant the follow-up admission work can rely on is the same on
-     * every path: once Serving is observed, restore cannot happen for this
-     * instance, so an admission decision taken in that state needs no
-     * restore-window reasoning. Callers that need "is it reachable yet" must
-     * consult the transport, not this state machine.
-     */
-    enum class RestoreLifecycleState {
-        kConstructed,  // components built; workers admitted (see below)
-        kRecovering,   // HA promotion restore in flight; workers paused
-        kReady,        // restore + durable repair done; serving not activated
-        kServing,      // committed to normal operation; restore refused
-        kFailed,       // restore failed; the candidate must be destroyed
-    };
-
-    /// Current lifecycle state; safe to call from any thread.
-    RestoreLifecycleState GetRestoreLifecycleState() const;
-
-    /**
-     * @brief Non-HA initialization step: Constructed -> Ready.
-     * The non-HA and embedded paths have no restore, so they open the
-     * lifecycle directly. Refuses (logs) any other source state.
-     */
-    void MarkReadyForServing();
-
-    /**
-     * @brief Activate serving: Ready -> Serving.
-     * The commit point: after this, restore is refused for the lifetime of
-     * this instance. Whether it runs before or after the transport starts
-     * accepting requests depends on the entry point -- see the contract
-     * above. Refuses (logs) any other source state: serving must never be
-     * activated on a service whose restore did not succeed.
-     */
-    void ActivateServing();
-
-    /**
      * @brief Query the status of a task
      * @return Task basic info
      */
@@ -1169,25 +1166,11 @@ class MasterService {
      */
     void setHttpMetadataRemoteUrl(const std::string& metadata_connstring);
 
-    /**
-     * @brief Stop the remote HTTP metadata cleanup worker: drop queued work,
-     * skip the rest of a running batch and join. Returns after at most one
-     * in-flight DELETE completes or times out: the wait is the HTTP client's
-     * connect and request timeouts (name resolution included), and the
-     * shutdown watchdog bounds the process. Later cleanup requests are
-     * ignored. Safe when the worker never started. Call from one thread;
-     * sequential calls are safe.
-     */
-    void StopHttpMetadataCleanup();
-
    private:
     // Lifecycle wrapper around the restore implementation: performs the
-    // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
-    // transitions so a promotion restore has an explicit lifecycle
-    // bookkeeping point (RFC #4700, slice 1). Entry from Serving is
-    // refused per the RFC's proposed no-cycles constraint; the existing
-    // restore retry semantics (replacement restore from Ready or Failed)
-    // are unchanged and remain covered by the HA tests.
+    // {kInit, kRestoreFailed} -> kRestoring -> {kInit, kRestoreFailed}
+    // transitions while refusing entry once Start() or RequestStop() has run.
+    // Concurrent RequestStop() monotonically latches kStopping.
     tl::expected<void, ErrorCode> RestoreFromStandbyState(
         const std::vector<StandbyObjectEntry>* legacy_objects,
         const StandbyMetadataStore* metadata_store,
@@ -1278,10 +1261,14 @@ class MasterService {
                                 bool queue_offloads = true);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
-    using NamespaceEvictionResult = StoreControl::EvictionResult;
+    void RunTenantEviction();
+    struct NamespaceEvictionResult {
+        uint64_t freed_bytes{0};
+        uint64_t evicted_objects{0};
+    };
     // Evicts memory replicas of one namespace's objects, oldest lease first,
     // until `target_bytes` are freed or nothing more qualifies (see
-    // eviction::Evictor); what a policy asks for through StoreControl.
+    // eviction::Evictor).
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes);
 
@@ -1321,48 +1308,13 @@ class MasterService {
         std::string user_key;
     };
 
-    // What the namespace policy may see and ask of this service.
-    class PolicyStoreAccess final : public StoreControl {
-       public:
-        explicit PolicyStoreAccess(MasterService& service)
-            : service_(service) {}
-        void VisitNamespaces(
-            const std::function<void(const TenantId&, route::ObjectRoute&)>& fn)
-            override;
-        size_t ObjectCount(const TenantId& tenant_id) const override;
-        uint64_t AllocatableMemoryBytes() const override;
-        EvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
-                                            uint64_t target_bytes) override;
-
-       private:
-        MasterService& service_;
-    };
-    PolicyStoreAccess policy_store_access_{*this};
-    // Multi-tenancy, when enabled; the namespace policy below points at it.
+    // Multi-tenancy, when enabled; declared before `namespaces_` so it
+    // outlives every namespace created under it.
     std::unique_ptr<TenantQuotaPolicy> tenant_quota_policy_;
-    // The policy every namespace is created under; null without one. Set in
-    // the constructor, before any namespace is created, and declared before
-    // the namespaces so that it outlives them.
-    NamespacePolicy* policy_ = nullptr;
 
-    // Subscribes KV event state transitions to every namespace's object route.
+    // Owns the KV event publisher, tenant clear epochs, and clear counters.
     // Declared before `namespaces_` so it outlives every namespace.
-    class KvRouteObserver final : public metadata::NamespaceObserver {
-       public:
-        explicit KvRouteObserver(MasterService& service) : service_(service) {}
-        void OnBeforeTearDown(const TenantId& tenant_id,
-                              const route::WriteGuard& guard) override {
-            service_.OnKvBeforeTearDown(tenant_id, guard);
-        }
-        void OnWriteRelease(const TenantId& tenant_id,
-                            const route::WriteGuard& guard) override {
-            service_.OnKvWriteRelease(tenant_id, guard);
-        }
-
-       private:
-        MasterService& service_;
-    };
-    KvRouteObserver kv_route_observer_{*this};
+    KvEventPublisher kv_event_publisher_;
 
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable). When
@@ -1372,14 +1324,15 @@ class MasterService {
     // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
-            tenant_id, policy_,
-            policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id),
+            tenant_id, tenant_quota_policy_.get(),
+            tenant_quota_policy_
+                ? tenant_quota_policy_->OnNamespaceCreated(tenant_id)
+                : nullptr,
             std::make_unique<metadata::LeaseEvictionIndex>(
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
                         !allow_evict_soft_pinned_objects_}),
-            &kv_route_observer_);
+            &kv_event_publisher_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1483,9 +1436,6 @@ class MasterService {
         kFull,
         kReplace,
     };
-    // The memory every segment mounted on this service adds up to,
-    // saturating at the 64-bit range; what tenant quotas are carved from.
-    uint64_t AllocatableMemoryBytes();
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
@@ -1519,6 +1469,7 @@ class MasterService {
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
         bool would_invalidate{false};
+        bool has_removed_complete{false};
     };
     // Whether a replica's handle is dead, or the client that owns its local
     // disk entry no longer holds it. A dropped handle is not stale: the segment
@@ -1587,6 +1538,7 @@ class MasterService {
     bool CleanupStaleHandles(
         MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
+    static void ClearProcessingIfAllCompleted(MetadataAccessorRW& accessor);
 
     // True when client_id currently has a LOCAL_DISK registration.
     // Momentarily takes the LocalSsdManager registry lock, so callers must not
@@ -1635,6 +1587,24 @@ class MasterService {
                         size_t part_count = 1, size_t part_index = 0)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
+    // What PutStart and UpsertStart settle before they take the key.
+    struct WriteStartPlan {
+        struct LocalDiskAllocSpec {
+            LocalDiskCapacityPolicy capacity_policy{
+                LocalDiskCapacityPolicy::kAllowEviction};
+            LocalDiskOwnerScope owner_scope{LocalDiskOwnerScope::kWriterOnly};
+            bool fallback_to_memory{false};
+        };
+
+        ResolvedSoftPinRequest soft_pin_request;
+        // The writer's host, for same-node placement; empty when unused.
+        std::string writer_host_id;
+        std::string group_id;
+        std::string residency_affinity_id;
+        std::optional<LocalDiskAllocSpec> local_disk_alloc;
+        bool reject_unready_duplicate{false};
+    };
+
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
     // PutStart and UpsertStart.
@@ -1647,17 +1617,18 @@ class MasterService {
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
-        size_t part_count = 1, size_t part_index = 0)
+        size_t part_count = 1, size_t part_index = 0,
+        std::optional<WriteStartPlan::LocalDiskAllocSpec> local_disk_alloc =
+            std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, AllocationError>;
 
-    // What PutStart and UpsertStart settle before they take the key.
-    struct WriteStartPlan {
-        ResolvedSoftPinRequest soft_pin_request;
-        // The writer's host, for same-node placement; empty when unused.
-        std::string writer_host_id;
-        std::string group_id;
-        std::string residency_affinity_id;
-    };
+    tl::expected<void, ErrorCode> PopulateWriteSpecs(
+        const ReplicateConfig& config, WeightResidencyState member_tier,
+        WriteStartPlan& plan, uint32_t part_count = 1) const;
+    auto UpsertLocalDiskReplicaLocked(MetadataAccessorRW& accessor,
+                                      const UUID& client_id, Replica& replica,
+                                      bool persist_for_ha)
+        -> tl::expected<bool, ErrorCode>;
 
     // One part's write, with the key held and the tenant admitted. The batch
     // call cleans the key's stale handles once and reaches this for every part
@@ -1693,11 +1664,12 @@ class MasterService {
     // One part's Revoke, with the key held: the replicas that part's write
     // handed out go. The answer says whether the object-level step is still
     // owed, which the durable path settles in its finalize callback.
-    auto PutRevokePartLocked(MetadataAccessorRW& accessor,
-                             const UUID& client_id, const std::string& key,
-                             ReplicaType replica_type, uint32_t part_index,
-                             std::optional<std::vector<ReplicaID>> replica_ids,
-                             uint64_t expected_shared_allocation_id = 0)
+    auto PutRevokePartLocked(
+        MetadataAccessorRW& accessor, const UUID& client_id,
+        const std::string& key, ReplicaType replica_type, uint32_t part_index,
+        std::optional<std::vector<ReplicaID>> replica_ids,
+        uint64_t expected_shared_allocation_id = 0,
+        std::optional<ReplicaID> cold_reservation = std::nullopt)
         -> tl::expected<bool, ErrorCode>;
 
     // What the object as a whole owes the Revokes just run: it goes when they
@@ -1882,7 +1854,8 @@ class MasterService {
     // registers/unregisters a client across LocalSsdManager and
     // LocalSsdTaskDispatcher under local_ssd_mount_lock_.LockExclusive.
     void RegisterLocalSsdClient(const UUID& client_id, bool enable_offloading,
-                                const std::string& write_endpoint);
+                                const std::string& write_endpoint,
+                                ClientSessionSharedPtr owner_session);
     std::optional<LocalSsdUnregisterResult> UnregisterLocalSsdClient(
         const UUID& client_id);
     TimerScheduler::Duration RunNofHeartbeatTick();
@@ -1983,6 +1956,7 @@ class MasterService {
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
+    const std::chrono::milliseconds weight_reconciliation_interval_;
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
 
@@ -1995,6 +1969,15 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+    const double eviction_age_ms_per_prefix_token_;
+
+    uint32_t PrefixEvictionAgeMs(const ReplicateConfig& config) const {
+        // Clamp before conversion, including when the product overflows.
+        const double age_ms = static_cast<double>(config.PrefixPosition()) *
+                              eviction_age_ms_per_prefix_token_;
+        return static_cast<uint32_t>(
+            std::min<double>(age_ms, std::numeric_limits<uint32_t>::max()));
+    }
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
@@ -2125,6 +2108,11 @@ class MasterService {
 
         // Get metadata (only call when IsPublished() is true)
         ObjectMetadata& Get() { return guard_->metadata(); }
+
+        void SetEvictionAgeMs(uint32_t age_ms) {
+            assert(IsPublished());
+            guard_->owner_state().eviction_age_ms = age_ms;
+        }
 
         // The held key's guard and namespace, for eviction's index and
         // reclaimers (only call when IsPublished() is true).
@@ -2406,7 +2394,11 @@ class MasterService {
         const std::vector<std::string>& target_segments);
 
     const bool enable_oplog_;
+    const bool enable_oplog_snapshot_;
+    const uint64_t oplog_prune_chunk_batch_count_;
+    const uint64_t oplog_prune_max_batches_per_second_;
     const bool weight_management_mutations_enabled_;
+    const bool weight_lineage_mutations_enabled_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
     // cluster id for persistent sub directory
@@ -2452,6 +2444,7 @@ class MasterService {
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
+    bool direct_ssd_mode_{false};
     SegmentPool segment_pool_;
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
@@ -2476,23 +2469,14 @@ class MasterService {
 
     mutable std::shared_mutex master_state_mutex_;
 
-    // Restore lifecycle state (RFC #4700, slice 1). Declared next to
-    // master_state_mutex_ because the follow-up slices replace that lock's
-    // restore-window protection with this state machine. kConstructed keeps
-    // business workers admitted so direct construction in tests keeps the
-    // constructor-starts-workers behavior; tightening that to "paused until
-    // activation" is part of the later slices once callers carry explicit
-    // activation. The embedded master no longer relies on this: it commits
-    // Constructed -> Ready -> Serving before it serves RPCs.
-    std::atomic<RestoreLifecycleState> lifecycle_state_{
-        RestoreLifecycleState::kConstructed};
+    // Restore admission, worker launch, and final joins are serialized by
+    // lifecycle_control_mutex_. RequestStop() latches kStopping without that
+    // lock and is never overwritten by Start() or Restore().
+    std::atomic<LifecycleState> state_{LifecycleState::kInit};
+    std::mutex lifecycle_control_mutex_;
 
-    // True in every lifecycle state except the restore windows
-    // (kRecovering / kFailed). Background workers that mutate business
-    // metadata consult this at the top of each loop iteration so a
-    // promotion restore never races them, independent of
-    // master_state_mutex_.
-    bool AdmitsBusinessWorkers() const;
+    void StopHttpMetadataCleanupLocked();
+    void StopWorkersAndPublisherLocked();
 
     // Discarded replicas management
     const std::chrono::seconds put_start_discard_timeout_sec_;
@@ -2640,7 +2624,6 @@ class MasterService {
         const std::string& source_segment, const CreateDrainJobRequest& request,
         const std::unordered_set<std::string>* failed_targets);
 
-    std::atomic<bool> job_dispatch_active_{false};
     TimerScheduler::TimerPtr job_dispatch_timer_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
     std::mutex job_mutex_;
@@ -2648,80 +2631,11 @@ class MasterService {
         GUARDED_BY(job_mutex_);
     DeadlineQueue<std::weak_ptr<DrainJob>> drain_job_deadlines_;
 
-    std::unique_ptr<KvEventPublisher> kv_event_publisher_;
-    bool kv_events_enabled_{false};
-
-    // RemoveAll holds no lock across its walk, so a concurrent commit can land
-    // in a tenant or stripe it already passed. Publishing `cleared` from the
-    // scan's own bookkeeping would then order it after that commit's `stored`
-    // and tell subscribers to drop a live object. Every announcement of a new
-    // or recovered tier bumps its tenant's atomic epoch before taking the
-    // publisher's queue lock, and `cleared` re-checks that epoch under the same
-    // queue lock before enqueuing.
-    //
-    // Slots are a fixed hashed array rather than a per-tenant map so the
-    // structure cannot grow with tenant churn. A hash collision makes two
-    // tenants share an epoch, which can only suppress a clear that was safe to
-    // send — never publish one that was not.
-    static constexpr size_t kKvTenantEpochSlots = 1024;
-    std::array<std::atomic<uint64_t>, kKvTenantEpochSlots> kv_tenant_epochs_{};
-    // Set from KvEventsEnabled() at construction. Kept separate so tests can
-    // exercise the ordering rule without a live ZMQ publisher.
-    bool kv_track_tenant_epochs_{false};
-    std::atomic<uint64_t> kv_cleared_published_{0};
-    std::atomic<uint64_t> kv_cleared_suppressed_by_epoch_{0};
     // Fires once per tenant whose objects a RemoveAll has finished removing,
     // so a test can commit into a tenant the walk already passed.
     std::function<void(const TenantId&)> kv_remove_all_tenant_hook_;
 
-    static size_t KvTenantEpochSlot(const std::string& tenant) {
-        return std::hash<std::string>{}(tenant) % kKvTenantEpochSlots;
-    }
-    void BumpKvTenantEpoch(const std::string& tenant) {
-        if (!kv_track_tenant_epochs_) {
-            return;
-        }
-        kv_tenant_epochs_[KvTenantEpochSlot(tenant)].fetch_add(
-            1, std::memory_order_acq_rel);
-    }
-    uint64_t ReadKvTenantEpoch(const std::string& tenant) const {
-        if (!kv_track_tenant_epochs_) {
-            return 0;
-        }
-        return kv_tenant_epochs_[KvTenantEpochSlot(tenant)].load(
-            std::memory_order_acquire);
-    }
-    std::array<uint64_t, kKvTenantEpochSlots> SnapshotKvTenantEpochs(
-        bool needed) const {
-        std::array<uint64_t, kKvTenantEpochSlots> snapshot{};
-        if (!needed || !kv_track_tenant_epochs_) {
-            return snapshot;
-        }
-        for (size_t i = 0; i < kKvTenantEpochSlots; ++i) {
-            snapshot[i] = kv_tenant_epochs_[i].load(std::memory_order_acquire);
-        }
-        return snapshot;
-    }
-    void PublishKvClearedIfEpochUnchanged(const TenantId& tenant_id,
-                                          uint64_t expected_epoch);
-
-    struct KvMediaMasks {
-        // COMPLETE replicas whose handles are still valid (eligible to be
-        // announced as `stored`).
-        uint8_t live{0};
-        // COMPLETE and pending REMOVED replicas still resident in `metadata`.
-        // Keep already-announced tiers until cleanup or durable finalization
-        // erases their records; REMOVED replicas cannot announce new tiers.
-        uint8_t retained{0};
-    };
-
     static KvEventConfig BuildKvEventConfig(const MasterServiceConfig& config);
-    static KvMediaMasks KvMediaMasksForMetadata(const ObjectMetadata& metadata);
-    void OnKvBeforeTearDown(const TenantId& tenant_id,
-                            const route::WriteGuard& guard);
-    void OnKvWriteRelease(const TenantId& tenant_id,
-                          const route::WriteGuard& guard);
-    void PublishKvCleared(const TenantId& tenant_id);
 
     // OpLog publishing substrate (Layer 0)
     HaJournal ha_journal_;
@@ -2861,7 +2775,7 @@ class MasterService {
 
     // Declared last so exception unwinding in MasterService's ctor destroys
     // and joins these background-thread managers before any host member
-    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
+    // (namespaces_, memory_eviction_, master_state_mutex_, state_,
     // kv_event_publisher_, etc.) is torn down.
     DfsManager dfs_manager_;
     KvcsManager kvcs_manager_;

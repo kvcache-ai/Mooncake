@@ -107,7 +107,7 @@ void DfsManager::Start() {
         return;
     }
     std::lock_guard<std::mutex> lock(thread_mutex_);
-    if (running_) {
+    if (maintenance_thread_.joinable()) {
         return;
     }
     running_ = true;
@@ -115,15 +115,16 @@ void DfsManager::Start() {
     VLOG(1) << "action=start_dfs_maintenance_thread";
 }
 
-void DfsManager::Stop() {
+void DfsManager::RequestStop() {
     {
         std::lock_guard<std::mutex> lock(thread_mutex_);
-        if (!running_ && !maintenance_thread_.joinable()) {
-            return;
-        }
         running_ = false;
     }
     thread_cv_.notify_all();
+}
+
+void DfsManager::Stop() {
+    RequestStop();
     if (maintenance_thread_.joinable()) {
         maintenance_thread_.join();
         VLOG(1) << "action=stop_dfs_maintenance_thread";
