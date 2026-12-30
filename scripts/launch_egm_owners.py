@@ -94,17 +94,24 @@ def run_owner(args):
             raise RuntimeError(f"owner cleanup failed: {rc}")
 
 
+def check_owners(children):
+    for process, log_path in children:
+        rc = process.poll()
+        if rc is not None:
+            raise RuntimeError(f"owner exited with status {rc}; see {log_path}")
+
+
 def wait_ready(children, deadline, stopped):
     pending = list(children)
     while pending:
         if stopped.is_set():
             return False
         for process, log_path in list(pending):
-            if process.poll() is not None:
-                raise RuntimeError(f"owner exited before readiness; see {log_path}")
             content = log_path.read_text(errors="replace")
             if "MNNVL_SEGMENT_READY" in content and "OWNER_READY" in content:
                 pending.remove((process, log_path))
+        # A child that reported readiness earlier can exit while its peers start.
+        check_owners(children)
         if pending and time.monotonic() >= deadline:
             raise TimeoutError(f"owners not ready: {[str(p) for _, p in pending]}")
         if pending:
@@ -158,23 +165,34 @@ def supervise(args):
             return
         print(f"All {len(children)} owners ready; logs: {args.log_dir}", flush=True)
         while not stopped.wait(1):
-            for process, log_path in children:
-                if process.poll() is not None:
-                    raise RuntimeError(f"owner exited; see {log_path}")
+            check_owners(children)
     finally:
         # Terminate only children owned by this supervisor. Do not use pkill,
         # persistent PID files, or force-kill owners with live fabric mappings.
-        for process, _ in children:
-            if process.poll() is None:
-                process.terminate()
+        failures = []
         for process, log_path in children:
             try:
-                process.wait(timeout=60)
+                if process.poll() is None:
+                    process.terminate()
+            except OSError as exc:
+                failures.append(f"{log_path}: terminate failed ({exc})")
+        for process, log_path in children:
+            try:
+                rc = process.wait(timeout=60)
+                if rc != 0:
+                    failures.append(f"{log_path}: exit {rc}")
             except subprocess.TimeoutExpired:
-                print(
-                    f"Owner cleanup still running (pid {process.pid}); see {log_path}",
-                    file=sys.stderr,
+                failures.append(
+                    f"{log_path}: timeout (pid {process.pid} still running)"
                 )
+            except OSError as exc:
+                failures.append(f"{log_path}: wait failed ({exc})")
+        if failures:
+            message = "Owner cleanup failed: " + "; ".join(failures)
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(message)
+            # Preserve the primary startup or monitoring exception.
+            print(message, file=sys.stderr)
 
 
 def main():

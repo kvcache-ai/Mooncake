@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <cstdlib>
 #include <cstring>
@@ -180,6 +182,19 @@ class EgmStoreLifecycleTestPeer {
     }
     static const auto& Owners(RealClient& real) {
         return real.engine_egm_segment_ptrs_;
+    }
+    static void TrackDynamic(
+        RealClient& real, const std::string& id,
+        const std::shared_ptr<EngineEgmAllocation>& owner) {
+        real.allocated_segments_->Insert(
+            id, {owner->base(), owner->length(), "mnnvl", {}, owner});
+    }
+    static bool ReleaseDynamic(RealClient& real, const std::string& id) {
+        return real.allocated_segments_->Release(id);
+    }
+    static size_t DynamicCount(RealClient& real) {
+        std::lock_guard lock(real.allocated_segments_->mutex);
+        return real.allocated_segments_->records.size();
     }
     static bool HasPublishedMount(const Client& client,
                                   const EngineEgmAllocation& owner) {
@@ -740,6 +755,64 @@ TEST(EgmStoreLifecycleTest, RejectedSetupPreservesLiveAndPendingOwners) {
     EXPECT_EQ(owner->Release(), 0);
 }
 
+TEST(EgmStoreLifecycleTest, ConcurrentDynamicRecordsReleaseOnce) {
+    RealClient real;
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    std::vector<std::future<void>> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back(std::async(std::launch::async, [&, ready, i] {
+            auto faults = std::make_shared<Peer::Faults>();
+            ready.wait();
+            for (int j = 0; j < 32; ++j) {
+                auto owner = Peer::MakeOwner(faults);
+                const auto id = UuidToString({i + 1, j + 1});
+                Peer::TrackDynamic(real, id, owner);
+                EXPECT_TRUE(Peer::ReleaseDynamic(real, id));
+                EXPECT_TRUE(Peer::ReleaseDynamic(real, id));
+                EXPECT_EQ(faults->freed, j + 1);
+            }
+        }));
+    }
+    start.set_value();
+    for (auto& worker : workers) worker.get();
+    EXPECT_EQ(Peer::DynamicCount(real), 0u);
+}
+
+TEST(EgmStoreLifecycleTest, GracefulDynamicRecordRemovedOnlyAfterFree) {
+    for (bool fail_first : {false, true}) {
+        SCOPED_TRACE(fail_first);
+        auto faults = std::make_shared<Peer::Faults>();
+        auto client = Peer::MakeClient(faults);
+        auto owner = Peer::MakeOwner(faults);
+        auto id = client->MountSegmentAndGetId(owner->base(), owner->length(),
+                                               "mnnvl", "cpu:0",
+                                               owner->mount_state());
+        ASSERT_TRUE(id);
+        const auto key = UuidToString(*id);
+        RealClient real;
+        Peer::SetSetupState(real, client, nullptr);
+        Peer::TrackDynamic(real, key, owner);
+        // Stage master acceptance without a timer, then attach the real
+        // callback through a repeated graceful request.
+        Peer::StageGraceful(*client, *id, {});
+        EXPECT_EQ(real.unmountAndFreeSegment({key}, 1), 0);
+        EXPECT_EQ(Peer::DynamicCount(real), 1u);
+        faults->free_result = fail_first ? -1 : 0;
+        EXPECT_TRUE(client->UnmountSegmentById(*id));
+        if (fail_first) {
+            EXPECT_EQ(Peer::DynamicCount(real), 1u);
+            EXPECT_EQ(faults->freed, 0);
+            faults->free_result = 0;
+            EXPECT_EQ(real.unmountAndFreeSegment({key}), 0);
+        }
+        EXPECT_EQ(Peer::DynamicCount(real), 0u);
+        EXPECT_EQ(faults->freed, 1);
+        EXPECT_EQ(CountCalls(*faults, "unregister"), 1u);
+        Peer::SetSetupState(real, nullptr, nullptr);
+    }
+}
+
 TEST(EgmStoreLifecycleTest, FailedExportRollbackRequiresConfirmedCleanup) {
     auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
     // A failed registration acquired nothing. Exercise an acquired range
@@ -960,6 +1033,31 @@ TEST(EgmStoreLifecycleTest,
 }
 
 #ifdef MOONCAKE_TEST_STORE_MNNVL
+// Keep the producer pending until the writer has entered the Store. The
+// callback never calls CUDA, and failure paths unblock it before leaving.
+struct ProducerGate {
+    explicit ProducerGate(cudaStream_t stream) : stream(stream) {}
+    static void CUDART_CB Wait(void* context) {
+        auto& gate = *static_cast<ProducerGate*>(context);
+        gate.expired = gate.ready.wait_for(std::chrono::seconds(10)) !=
+                       std::future_status::ready;
+    }
+    void Open() {
+        if (!opened) release.set_value();
+        opened = true;
+    }
+    ~ProducerGate() {
+        Open();
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        EXPECT_FALSE(expired.load());
+    }
+    cudaStream_t stream;
+    std::promise<void> release;
+    std::future<void> ready = release.get_future();
+    bool opened = false;
+    std::atomic<bool> expired{false};
+};
+
 TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
     if (!std::getenv("MOONCAKE_RUN_STORE_MNNVL"))
         GTEST_SKIP() << "Fabric opt-in required";
@@ -989,8 +1087,12 @@ TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
         auto engine = storage_client->GetTransferEngine();
         ASSERT_TRUE(engine->isUsingTent());
         ASSERT_FALSE(Peer::Owners(*store).empty());
-        for (const auto& owner : Peer::Owners(*store))
+        for (const auto& owner : Peer::Owners(*store)) {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(owner->base()) %
+                          facebook::cachelib::Slab::kSize,
+                      0u);
             ASSERT_TRUE(Peer::HasPublishedMount(*storage_client, *owner));
+        }
         EXPECT_FALSE(store->setup_internal(config));
         ASSERT_EQ(Peer::GetClient(*store), storage_client);
         for (const auto& owner : Peer::Owners(*store))
@@ -1060,9 +1162,19 @@ TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
         ASSERT_EQ(
             cudaEventCreateWithFlags(&producer_event, cudaEventDisableTiming),
             cudaSuccess);
+        int device = -1;
+        ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
         for (bool group_by_target : {false, true}) {
             SCOPED_TRACE(group_by_target);
-            ASSERT_EQ(cudaMemsetAsync(gpu, 0x5a, bytes, producer_stream),
+            const int pattern = group_by_target ? 0x5a : 0x37;
+            ASSERT_EQ(cudaMemsetAsync(gpu, 0, bytes, producer_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(producer_stream), cudaSuccess);
+            ProducerGate gate(producer_stream);
+            ASSERT_EQ(
+                cudaLaunchHostFunc(producer_stream, ProducerGate::Wait, &gate),
+                cudaSuccess);
+            ASSERT_EQ(cudaMemsetAsync(gpu, pattern, bytes, producer_stream),
                       cudaSuccess);
             ASSERT_EQ(cudaEventRecord(producer_event, producer_stream),
                       cudaSuccess);
@@ -1072,14 +1184,28 @@ TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
                 group_by_target
                     ? std::vector<std::string>{"gpu", "gpu-group"}
                     : std::vector<std::string>{"gpu-single-a", "gpu-single-b"};
-            auto event_results = initiator->batch_put_from_multi_buffers(
-                event_keys, {{gpu}, {gpu}}, {{bytes}, {bytes}}, write_config,
-                false, producer_event);
+            std::promise<void> started;
+            auto entered = started.get_future();
+            auto writer = std::async(std::launch::async, [&] {
+                const auto rc = cudaSetDevice(device);
+                started.set_value();
+                if (rc != cudaSuccess) return std::vector<int>{};
+                return initiator->batch_put_from_multi_buffers(
+                    event_keys, {{gpu}, {gpu}}, {{bytes}, {bytes}},
+                    write_config, false, producer_event);
+            });
+            EXPECT_EQ(entered.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            const auto before_release =
+                writer.wait_for(std::chrono::milliseconds(100));
+            gate.Open();
+            EXPECT_EQ(before_release, std::future_status::timeout);
+            auto event_results = writer.get();
             ASSERT_EQ(event_results, (std::vector<int>{0, 0}));
             for (const auto& event_key : event_keys) {
                 std::memset(local, 0, bytes);
                 ASSERT_TRUE(client->Get(event_key, slices));
-                for (size_t i = 0; i < bytes; ++i) ASSERT_EQ(local[i], 0x5a);
+                for (size_t i = 0; i < bytes; ++i) ASSERT_EQ(local[i], pattern);
             }
         }
         ASSERT_EQ(cudaEventDestroy(producer_event), cudaSuccess);
@@ -1112,6 +1238,14 @@ TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
         ASSERT_EQ(external.Release(), 0);
         std::vector<std::string> ids;
         size_t allocated = 0;
+        // The Python binding passes an empty location when omitted.
+        ASSERT_EQ(store->allocateAndMountSegment(128 << 20, protocol, "", ids,
+                                                 &allocated),
+                  0);
+        ASSERT_GT(allocated, 0);
+        EXPECT_EQ(Peer::DynamicCount(*store), ids.size());
+        ASSERT_EQ(store->unmountAndFreeSegment(ids), 0);
+        EXPECT_EQ(Peer::DynamicCount(*store), 0u);
         if (std::string(protocol) == "nvlink_host") {
             EgmEnvGuard numa("MC_FABRIC_NUMA", "invalid");
             ASSERT_EQ(store->allocateAndMountSegment(

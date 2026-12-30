@@ -1206,9 +1206,10 @@ class RealClient : public PyClient {
     /**
      * @brief Allocate memory internally and mount segments to master.
      *        Protocols with a registration limit split larger regions.
-     *        Memory is allocated via allocate_buffer_allocator_memory.
-     *        The actual allocated size (aligned up to Slab::kSize) is written
-     *        to out_allocated_size if non-null.
+     *        MNNVL rounds down to whole units satisfying both CUDA and slab
+     *        alignment. An empty location uses the configured host NUMA nodes.
+     *        Other protocols round up to Slab::kSize. If non-null,
+     *        out_allocated_size receives the actual allocated size.
      */
     int allocateAndMountSegment(size_t size, const std::string &protocol,
                                 const std::string &location,
@@ -1246,7 +1247,7 @@ class RealClient : public PyClient {
         std::shared_ptr<EngineEgmAllocation> egm_owner;
     };
 
-    bool FreeAllocatedStoreSegment(AllocatedSegmentRecord &record);
+    static bool FreeAllocatedStoreSegment(AllocatedSegmentRecord &record);
 
     std::vector<tl::expected<void, ErrorCode>>
     batch_write_from_cuda_ipc_dummy_helper(
@@ -1614,7 +1615,8 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> InitFileStorageAndOpenOffloadAdmission(
         std::chrono::milliseconds drain_log_interval = std::chrono::seconds(5));
 
-    // Register and unregister share this lock while using the backends.
+    // Registration and dynamic segment operations share this lock while
+    // using the backends.
     // Teardown takes it exclusively before destroying the client.
     std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
@@ -1757,9 +1759,17 @@ class RealClient : public PyClient {
         mounted_segment_records_;
     std::mutex mounted_segment_records_mutex_;
 
-    std::unordered_map<std::string, AllocatedSegmentRecord>
-        allocated_segment_records_;
-    std::mutex allocated_segment_records_mutex_;
+    // A graceful callback can outlive RealClient. It retains just the records,
+    // never a pointer to the client. The mutex protects the map, not TE calls.
+    struct AllocatedSegments {
+        std::mutex mutex;
+        std::unordered_map<std::string, AllocatedSegmentRecord> records;
+
+        void Insert(const std::string &id, AllocatedSegmentRecord record);
+        bool Release(const std::string &id);
+    };
+    std::shared_ptr<AllocatedSegments> allocated_segments_ =
+        std::make_shared<AllocatedSegments>();
 
     // An EGM VMM allocation together with the mount bookkeeping that says
     // whether its cleanup was confirmed. Teardown needs both: a confirmed
@@ -1771,16 +1781,18 @@ class RealClient : public PyClient {
     };
     // Owners awaiting teardown, including mounts without a Client record.
     std::vector<EgmSegmentRecord> egm_segments_;
-    // Includes failed/uncertain setup and dynamic mounts awaiting
-    // reconciliation.
+    // Setup owners and failed mounts without a usable ID. Successful dynamic
+    // mounts belong only to allocated_segments_. Concurrent appends on failure
+    // use its mutex. Teardown holds teardown_mutex_ exclusively.
     std::vector<std::shared_ptr<EngineEgmAllocation>> engine_egm_segment_ptrs_;
     std::vector<int> engine_egm_numa_nodes_;
     friend class EgmStoreLifecycleTestPeer;
 
     void ReleaseMountedSegmentRecord(const std::string &segment_id);
     void ReleaseAllMountedSegmentRecords();
-    void ReleaseAllocatedSegmentRecord(const std::string &segment_id);
-    void ReleaseAllAllocatedSegmentRecords();
+    bool ReleaseAllAllocatedSegmentRecords();
+    int UnmountAndFreeSegmentsImpl(const std::vector<std::string> &segment_ids,
+                                   uint64_t grace_period_seconds);
 
     // MappedShm whose spdk_mem_unregister() (spdk_registered) or transfer
     // engine unregisterLocalMemory() (te_unregister_pending) failed during

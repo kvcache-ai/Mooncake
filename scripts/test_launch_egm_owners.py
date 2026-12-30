@@ -92,6 +92,23 @@ class OwnerLauncherTest(unittest.TestCase):
         stopped.set()
         self.assertFalse(launcher.wait_ready([(mock.Mock(), mock.Mock())], 0, stopped))
 
+    def test_ready_owner_exits_while_another_is_starting(self):
+        first, second = mock.Mock(), mock.Mock()
+        first.poll.side_effect = [None, 1]
+        second.poll.return_value = None
+        ready = "MNNVL_SEGMENT_READY\nOWNER_READY"
+        first_log, second_log = mock.Mock(), mock.Mock()
+        first_log.read_text.return_value = ready
+        second_log.read_text.side_effect = ["", ready]
+        stopped = mock.Mock()
+        stopped.is_set.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "owner exited"):
+            launcher.wait_ready(
+                [(first, first_log), (second, second_log)],
+                time.monotonic() + 10,
+                stopped,
+            )
+
     def test_owner_requires_gpu_pin_before_native_import(self):
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):
             with self.assertRaises(RuntimeError):
@@ -142,6 +159,7 @@ class OwnerLauncherTest(unittest.TestCase):
         children = [mock.Mock(), mock.Mock()]
         for process in children:
             process.poll.return_value = None
+            process.wait.return_value = 0
         with tempfile.TemporaryDirectory() as directory:
             args = self.args(gpus=[3, 7], log_dir=Path(directory))
             with (
@@ -165,6 +183,31 @@ class OwnerLauncherTest(unittest.TestCase):
                 process.terminate.assert_called_once()
                 process.wait.assert_called_once_with(timeout=60)
                 process.kill.assert_not_called()
+
+    def test_shutdown_reports_failures_after_waiting_for_all_owners(self):
+        first, second = mock.Mock(), mock.Mock()
+        first.poll.return_value = second.poll.return_value = None
+        first.wait.return_value = 1
+        second.wait.side_effect = launcher.subprocess.TimeoutExpired("owner", 60)
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.args(gpus=[3, 7], log_dir=Path(directory))
+            with (
+                mock.patch.object(launcher.Path, "exists", return_value=True),
+                mock.patch.object(launcher.signal, "signal"),
+                mock.patch.object(
+                    launcher.subprocess, "Popen", side_effect=[first, second]
+                ),
+                mock.patch.object(launcher, "wait_ready", return_value=False),
+                self.assertRaises(RuntimeError) as error,
+            ):
+                launcher.supervise(args)
+        self.assertIn("owner_gpu3.log", str(error.exception))
+        self.assertIn("exit 1", str(error.exception))
+        self.assertIn("owner_gpu7.log", str(error.exception))
+        self.assertIn("timeout", str(error.exception))
+        for child in (first, second):
+            child.wait.assert_called_once_with(timeout=60)
+            child.kill.assert_not_called()
 
     def test_missing_imex_never_spawns_owner(self):
         with (

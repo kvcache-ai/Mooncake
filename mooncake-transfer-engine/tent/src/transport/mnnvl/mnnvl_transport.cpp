@@ -1401,7 +1401,7 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     void *ptr = nullptr;
     auto result = MOONCAKE_CUDA_SYMBOL(cuMemCreate)(&handle, size, &prop, 0);
     if (result != CUDA_SUCCESS) {
-        if (is_host && egm_strict_)
+        if (is_host && (egm_strict_ || options.require_remote_export))
             return Status::InternalError(
                 std::string("MnnvlTransport: strict EGM cuMemCreate on NUMA "
                             "node ") +
@@ -1433,8 +1433,15 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
             failed_allocations_.push_back(allocation);
         }
     };
+    // Store exports whole 16 MiB CacheLib slabs. Their virtual base must
+    // also be slab-aligned, even when the CUDA allocation unit is smaller.
+    constexpr size_t kSlabSize = 16ULL << 20;
+    const size_t alignment =
+        is_host && options.require_remote_export && size % kSlabSize == 0
+            ? std::max(granularity, kSlabSize)
+            : granularity;
     result = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)((CUdeviceptr *)&ptr,
-                                                       size, granularity, 0, 0);
+                                                       size, alignment, 0, 0);
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(

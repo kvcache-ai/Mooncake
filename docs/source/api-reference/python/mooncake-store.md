@@ -155,7 +155,9 @@ for both native export/metadata/master-mount completion and successful Store
 setup/health checks. Owners maintain mounted capacity; workers perform direct
 MNNVL transfers without a retrieve-RPC data-plane hop. Keep owners running
 until workers have drained their transfers. Shutdown only signals supervised
-children and does not force-kill live fabric mappings.
+children and does not force-kill live fabric mappings. The launcher exits
+with a nonzero status if an owner exits unexpectedly, reports a cleanup
+error, or fails to stop within 60 seconds of waiting for that child.
 
 Worker setup can use `global_segment_size=0`, `local_buffer_size=0`, and
 `protocol="mnnvl"`. Its physical placement defaults from the environment and
@@ -2272,10 +2274,13 @@ def allocate_and_mount_segment(
 
 **Parameters:**
 - `size` (int): Number of bytes requested. The allocated size may be rounded up
-  for alignment.
+  for alignment. MNNVL rounds down to whole units aligned to both CUDA and
+  the Store slab size. Request at least one unit per selected NUMA node.
 - `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
-  string.
+  string. For `"mnnvl"` and `"nvlink_host"`, an empty string, `"*"`, `"cpu"`
+  or `"host"` uses the configured host NUMA selection. Use `"cpu:N"` to
+  choose one node.
 
 **Returns:**
 - `dict`: A result dictionary with:

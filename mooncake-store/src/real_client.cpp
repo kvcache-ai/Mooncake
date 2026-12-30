@@ -1251,6 +1251,11 @@ int EngineEgmAllocation::Allocate(int node, size_t size) {
                    << status.ToString();
         return -1;
     }
+    if (reinterpret_cast<uintptr_t>(base_) % facebook::cachelib::Slab::kSize !=
+        0) {
+        LOG(ERROR) << "EGM allocation is not slab-aligned: " << base_;
+        return -1;
+    }
     size_ = size;
     mount_state_->allocation_base = reinterpret_cast<uint64_t>(base_);
     mount_state_->allocation_length = size_;
@@ -1376,9 +1381,12 @@ void RealClient::SetTeUnregisterHookForTesting(
 
 bool RealClient::HasMnnvlSetupConflict(
     const std::string &requested_protocol) const {
-    return (NormalizeEgmStoreProtocol(requested_protocol) == "mnnvl" ||
-            protocol == "mnnvl") &&
-           (client_ || !engine_egm_segment_ptrs_.empty());
+    if (NormalizeEgmStoreProtocol(requested_protocol) != "mnnvl" &&
+        protocol != "mnnvl")
+        return false;
+    std::lock_guard lock(allocated_segments_->mutex);
+    return client_ || !engine_egm_segment_ptrs_.empty() ||
+           !allocated_segments_->records.empty();
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -2624,7 +2632,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
     egm_segments_.clear();
     ReleaseAllMountedSegmentRecords();
-    ReleaseAllAllocatedSegmentRecords();
+    if (!ReleaseAllAllocatedSegmentRecords() && cleanup_error == ErrorCode::OK)
+        cleanup_error = ErrorCode::INTERNAL_ERROR;
     client_buffer_allocator_.reset();
     port_binder_.reset();
     const bool setup_segments_safe_to_free = ReleasePinnedRegionsForFree(
@@ -2940,38 +2949,40 @@ bool RealClient::FreeAllocatedStoreSegment(AllocatedSegmentRecord &record) {
     return !record.base;
 }
 
-void RealClient::ReleaseAllocatedSegmentRecord(const std::string &segment_id) {
-    AllocatedSegmentRecord record;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-        auto it = allocated_segment_records_.find(segment_id);
-        if (it != allocated_segment_records_.end()) {
-            record = it->second;
-            allocated_segment_records_.erase(it);
-            found = true;
-        }
-    }
-    if (found && record.base && !FreeAllocatedStoreSegment(record) &&
-        record.egm_owner) {
-        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-        allocated_segment_records_[segment_id] = std::move(record);
-    }
+void RealClient::AllocatedSegments::Insert(const std::string &id,
+                                           AllocatedSegmentRecord record) {
+    std::lock_guard lock(mutex);
+    records.emplace(id, std::move(record));
 }
 
-void RealClient::ReleaseAllAllocatedSegmentRecords() {
-    std::unordered_map<std::string, AllocatedSegmentRecord> records;
+bool RealClient::AllocatedSegments::Release(const std::string &id) {
+    // Claim the record once. A timer, immediate unmount and close can all
+    // observe the same confirmed cleanup. Never drain or free under the lock.
+    decltype(records)::node_type node;
     {
-        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-        records.swap(allocated_segment_records_);
+        std::lock_guard lock(mutex);
+        node = records.extract(id);
     }
-    for (auto &entry : records) {
-        if (!FreeAllocatedStoreSegment(entry.second) &&
-            entry.second.egm_owner) {
-            std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-            allocated_segment_records_[entry.first] = std::move(entry.second);
-        }
+    if (node.empty() || FreeAllocatedStoreSegment(node.mapped())) return true;
+    if (node.mapped().egm_owner) {
+        std::lock_guard lock(mutex);
+        records.insert(std::move(node));
     }
+    return false;
+}
+
+bool RealClient::ReleaseAllAllocatedSegmentRecords() {
+    std::vector<std::string> ids;
+    {
+        std::lock_guard lock(allocated_segments_->mutex);
+        ids.reserve(allocated_segments_->records.size());
+        for (const auto &entry : allocated_segments_->records)
+            ids.push_back(entry.first);
+    }
+    bool ok = true;
+    for (const auto &id : ids)
+        if (!allocated_segments_->Release(id)) ok = false;
+    return ok;
 }
 
 int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
@@ -3116,7 +3127,8 @@ int RealClient::allocateAndMountSegment(
     const auto protocol = NormalizeEgmStoreProtocol(requested_protocol);
     out_segment_ids.clear();
     if (out_allocated_size) *out_allocated_size = 0;
-    if (!client_) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
+    if (!client_ || closed_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
@@ -3136,8 +3148,8 @@ int RealClient::allocateAndMountSegment(
                 TryParseInteger<int>(std::string_view(location).substr(4));
             if (!node || *node < 0) return -1;
             nodes = {*node};
-        } else if (location != kWildcardLocation && location != "cpu" &&
-                   location != "host") {
+        } else if (!location.empty() && location != kWildcardLocation &&
+                   location != "cpu" && location != "host") {
             return -1;  // Store backing capacity cannot be GPU memory.
         }
         ConfigDict alias_config;
@@ -3169,8 +3181,6 @@ int RealClient::allocateAndMountSegment(
             size, granularities, facebook::cachelib::Slab::kSize,
             static_cast<size_t>(globalConfig().max_mr_size));
         if (!capacity) return -1;
-        std::erase_if(engine_egm_segment_ptrs_,
-                      [](const auto &owner) { return !owner->base(); });
         std::vector<std::string> ids;
         size_t allocated = 0;
         bool failed = false;
@@ -3180,36 +3190,34 @@ int RealClient::allocateAndMountSegment(
                 size_t chunk = GetNextSegmentSize(
                     remaining, capacity->max_chunk_size, capacity->alignment);
                 auto owner = std::make_shared<EngineEgmAllocation>(engine);
-                engine_egm_segment_ptrs_.push_back(owner);
-                if (owner->Allocate(nodes[n], chunk) != 0) {
-                    failed = true;
-                    break;
+                tl::expected<UUID, ErrorCode> result =
+                    tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                if (owner->Allocate(nodes[n], chunk) == 0) {
+                    result = client_->MountSegmentAndGetId(
+                        owner->base(), chunk, protocol,
+                        "cpu:" + std::to_string(nodes[n]),
+                        owner->mount_state());
                 }
-                auto result = client_->MountSegmentAndGetId(
-                    owner->base(), chunk, protocol,
-                    "cpu:" + std::to_string(nodes[n]), owner->mount_state());
                 if (!result) {
-                    // Only confirmed cleanup permits immediate release. Pending
-                    // UUID/state remains in Client and the owner vector for
-                    // close.
-                    (void)owner->Release();
+                    // No ID was returned. Keep uncertain mounts and failed
+                    // frees for the next close, without publishing a record.
+                    if (owner->Release() != 0) {
+                        std::lock_guard lock(allocated_segments_->mutex);
+                        engine_egm_segment_ptrs_.push_back(std::move(owner));
+                    }
                     failed = true;
                     break;
                 }
                 auto id = UuidToString(*result);
-                {
-                    std::lock_guard<std::mutex> lock(
-                        allocated_segment_records_mutex_);
-                    allocated_segment_records_[id] = {
-                        owner->base(), chunk, protocol, {}, owner};
-                }
+                allocated_segments_->Insert(
+                    id, {owner->base(), chunk, protocol, {}, owner});
                 ids.push_back(id);
                 allocated += chunk;
                 remaining -= chunk;
             }
         }
         if (failed) {
-            (void)unmountAndFreeSegment(ids);
+            (void)UnmountAndFreeSegmentsImpl(ids, 0);
             return -1;
         }
         if (out_allocated_size) *out_allocated_size = allocated;
@@ -3276,22 +3284,17 @@ int RealClient::allocateAndMountSegment(
             if (result) {
                 FreeAllocatedStoreSegment(allocated_records[i]);
             } else {
-                std::lock_guard<std::mutex> lock(
-                    allocated_segment_records_mutex_);
-                allocated_segment_records_[mounted_ids[i]] =
-                    allocated_records[i];
+                allocated_segments_->Insert(mounted_ids[i],
+                                            std::move(allocated_records[i]));
             }
         }
         out_segment_ids.clear();
         return -1;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-        for (size_t i = 0; i < mounted_ids.size(); ++i) {
-            allocated_segment_records_[mounted_ids[i]] = allocated_records[i];
-        }
-    }
+    for (size_t i = 0; i < mounted_ids.size(); ++i)
+        allocated_segments_->Insert(mounted_ids[i],
+                                    std::move(allocated_records[i]));
     if (out_allocated_size) {
         *out_allocated_size = aligned_total_size;
     }
@@ -3302,93 +3305,64 @@ int RealClient::allocateAndMountSegment(
 int RealClient::unmountAndFreeSegment(
     const std::vector<std::string> &segment_ids,
     uint64_t grace_period_seconds) {
-    if (!client_) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
+    if (!client_ || closed_.load(std::memory_order_acquire)) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
+    return UnmountAndFreeSegmentsImpl(segment_ids, grace_period_seconds);
+}
 
-    uint64_t grace_period_ms = grace_period_seconds * 1000;
+int RealClient::UnmountAndFreeSegmentsImpl(
+    const std::vector<std::string> &segment_ids,
+    uint64_t grace_period_seconds) {
+    const uint64_t grace_period_ms = grace_period_seconds * 1000;
     int first_error = 0;
-    struct SegmentToUnmount {
-        std::string segment_id;
+    for (const auto &segment_id : segment_ids) {
         UUID id;
-        std::shared_ptr<EngineEgmAllocation> egm_owner;
-    };
-    std::vector<SegmentToUnmount> to_unmount;
-    std::vector<std::pair<std::string, AllocatedSegmentRecord>> to_cleanup;
-    std::unordered_set<std::string> already_clean;
-    {
-        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-        for (const auto &segment_id : segment_ids) {
-            UUID id;
-            if (!StringToUuid(segment_id, id)) {
-                LOG(ERROR) << "Invalid segment_id: " << segment_id;
-                if (first_error == 0) first_error = -1;
-                continue;
-            }
-
-            auto it = allocated_segment_records_.find(segment_id);
-            if (it == allocated_segment_records_.end()) {
+        if (!StringToUuid(segment_id, id)) {
+            LOG(ERROR) << "Invalid segment_id: " << segment_id;
+            if (first_error == 0) first_error = -1;
+            continue;
+        }
+        bool already_clean;
+        {
+            std::lock_guard lock(allocated_segments_->mutex);
+            auto it = allocated_segments_->records.find(segment_id);
+            if (it == allocated_segments_->records.end()) {
                 LOG(ERROR) << "segment_id not found in allocated records: "
                            << segment_id;
                 if (first_error == 0) first_error = -1;
                 continue;
             }
-            if (it->second.egm_owner &&
-                it->second.egm_owner->mount_state()->cleanup_confirmed.load())
-                already_clean.insert(segment_id);
-            to_unmount.push_back({segment_id, id, it->second.egm_owner});
+            const auto &owner = it->second.egm_owner;
+            already_clean =
+                owner && owner->mount_state()->cleanup_confirmed.load(
+                             std::memory_order_acquire);
         }
-    }
-
-    for (auto &entry : to_unmount) {
-        std::function<void(const UUID &)> cleanup_callback;
-        if (grace_period_ms > 0) {
-            if (entry.egm_owner) {
-                // An externally shared Client may outlive this RealClient.
-                // Keep only allocation/engine ownership in the callback;
-                // the record remains available for a failed-free retry.
-                cleanup_callback = [owner = entry.egm_owner](const UUID &) {
-                    if (owner->Release() != 0)
-                        LOG(ERROR) << "Graceful EGM free pending retry";
-                };
-            } else {
-                cleanup_callback = [this](const UUID &cleanup_id) {
-                    ReleaseAllocatedSegmentRecord(UuidToString(cleanup_id));
+        if (!already_clean) {
+            std::function<void(const UUID &)> cleanup;
+            if (grace_period_ms) {
+                cleanup = [segments =
+                               allocated_segments_](const UUID &removed) {
+                    if (!segments->Release(UuidToString(removed)))
+                        LOG(ERROR) << "Graceful segment free failed: "
+                                   << UuidToString(removed);
                 };
             }
-        }
-        auto result =
-            already_clean.contains(entry.segment_id)
-                ? tl::expected<void, ErrorCode>{}
-                : client_->UnmountSegmentById(entry.id, grace_period_ms,
-                                              std::move(cleanup_callback));
-        if (!result.has_value()) {
-            LOG(ERROR) << "UnmountSegmentById failed for " << entry.segment_id;
-            if (first_error == 0) {
-                first_error = static_cast<int>(result.error());
+            auto result = client_->UnmountSegmentById(id, grace_period_ms,
+                                                      std::move(cleanup));
+            if (!result) {
+                LOG(ERROR) << "UnmountSegmentById failed for " << segment_id;
+                if (first_error == 0)
+                    first_error = static_cast<int>(result.error());
+                continue;
             }
-            continue;  // Don't release local resources on failure
+            if (grace_period_ms) continue;
         }
-
-        if (grace_period_ms == 0 || already_clean.contains(entry.segment_id)) {
-            std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-            auto it = allocated_segment_records_.find(entry.segment_id);
-            if (it != allocated_segment_records_.end()) {
-                to_cleanup.emplace_back(entry.segment_id, it->second);
-                allocated_segment_records_.erase(it);
-            }
-        }
+        if (!allocated_segments_->Release(segment_id) && first_error == 0)
+            first_error = -1;
     }
-
-    for (auto &p : to_cleanup) {
-        if (!FreeAllocatedStoreSegment(p.second) && p.second.egm_owner) {
-            std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
-            allocated_segment_records_[p.first] = std::move(p.second);
-            if (first_error == 0) first_error = -1;
-        }
-    }
-
     return first_error;
 }
 
