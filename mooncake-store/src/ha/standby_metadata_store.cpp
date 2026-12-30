@@ -1,11 +1,21 @@
 #include "ha/standby_metadata_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <thread>
 #include <unordered_set>
 
 namespace mooncake {
 namespace {
+
+constexpr size_t kParallelThreshold = 65536;
+constexpr size_t kMaxParallelWorkers = 32;
+
+size_t ResolveParallelWorkerCount(size_t task_count) {
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    return std::min({kMaxParallelWorkers, task_count, hw});
+}
 
 bool ValidTarget(const ObjectReplicaTarget& target) {
     return (target.provider == "oss" || target.provider == "s3") &&
@@ -16,7 +26,23 @@ bool ValidTarget(const ObjectReplicaTarget& target) {
 bool ValidateMetadataReplicaIds(
     const std::vector<Replica::Descriptor>& replicas,
     ReplicaID& max_replica_id) {
+    if (replicas.size() <= 4) {
+        for (size_t i = 0; i < replicas.size(); ++i) {
+            const ReplicaID id = replicas[i].id;
+            if (id == 0 || id == std::numeric_limits<ReplicaID>::max()) {
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (replicas[j].id == id) {
+                    return false;
+                }
+            }
+            max_replica_id = std::max(max_replica_id, id);
+        }
+        return true;
+    }
     std::unordered_set<ReplicaID> object_ids;
+    object_ids.reserve(replicas.size());
     for (const auto& replica : replicas) {
         if (replica.id == 0 ||
             replica.id == std::numeric_limits<ReplicaID>::max() ||
@@ -43,6 +69,52 @@ bool ValidateObjectUploadRecord(const ObjectUploadRecord& record) {
 }
 
 }  // namespace
+
+StandbyMetadataStore::~StandbyMetadataStore() {
+    if (total_key_count_.load(std::memory_order_acquire) < kParallelThreshold) {
+        return;
+    }
+    std::vector<TenantStore> non_empty;
+    non_empty.reserve(kShardCount);
+    for (auto& shard : shards_) {
+        if (!shard.store.empty()) {
+            non_empty.push_back(std::move(shard.store));
+            shard.key_count = 0;
+        }
+    }
+    total_key_count_.store(0, std::memory_order_release);
+    ReleaseStoresParallel(std::move(non_empty));
+}
+
+void StandbyMetadataStore::ReleaseStoresParallel(
+    std::vector<TenantStore>&& stores) {
+    if (stores.empty()) {
+        return;
+    }
+    const size_t workers = ResolveParallelWorkerCount(stores.size());
+    if (workers <= 1) {
+        stores.clear();
+        return;
+    }
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+        threads.emplace_back([&] {
+            while (true) {
+                const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= stores.size()) {
+                    break;
+                }
+                TenantStore drop = std::move(stores[idx]);
+                (void)drop;
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+}
 
 bool StandbyMetadataStore::ApplyObjectReplicaMutation(
     const std::string& tenant_id, const std::string& key,
@@ -75,7 +147,7 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
     for (const auto& name : mutation.forget) {
         if (name.empty() || !changed.insert(name).second) return false;
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> aux_lock(aux_mutex_);
     if (object_storage_target_ && *object_storage_target_ != mutation.target) {
         return false;
     }
@@ -130,13 +202,29 @@ bool StandbyMetadataStore::ApplyObjectReplicaMutation(
         object_uploads_.erase(name);
     }
     if (mutation.remove_value) {
-        auto stored_tenant = store_.find(tenant);
-        if (stored_tenant != store_.end()) {
-            stored_tenant->second.erase(key);
-            if (stored_tenant->second.empty()) store_.erase(stored_tenant);
+        auto& shard = shards_[ShardIndex(key)];
+        std::lock_guard<std::mutex> shard_lock(shard.mutex);
+        auto stored_tenant = shard.store.find(tenant);
+        if (stored_tenant != shard.store.end()) {
+            if (stored_tenant->second.erase(key) > 0) {
+                --shard.key_count;
+                total_key_count_.fetch_sub(1, std::memory_order_relaxed);
+            }
+            if (stored_tenant->second.empty()) {
+                shard.store.erase(stored_tenant);
+            }
         }
     } else if (!mutation.metadata_payload.empty()) {
-        store_[tenant][key] = payload.ToStandbyMetadata();
+        auto& shard = shards_[ShardIndex(key)];
+        std::lock_guard<std::mutex> shard_lock(shard.mutex);
+        auto& tenant_objects = shard.store[tenant];
+        auto [it, inserted] =
+            tenant_objects.insert_or_assign(key, payload.ToStandbyMetadata());
+        (void)it;
+        if (inserted) {
+            ++shard.key_count;
+            total_key_count_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     return true;
 }
@@ -155,7 +243,7 @@ bool StandbyMetadataStore::RestoreObjectReplicas(
             return false;
         }
     }
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     object_storage_target_ = snapshot.target;
     object_uploads_ = std::move(records);
     object_upload_names_ = std::move(ids);
@@ -163,12 +251,12 @@ bool StandbyMetadataStore::RestoreObjectReplicas(
 }
 
 bool StandbyMetadataStore::HasObjectReplicaState() const {
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     return object_storage_target_.has_value();
 }
 
 ObjectReplicaSnapshot StandbyMetadataStore::SnapshotObjectReplicas() const {
-    std::lock_guard lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     ObjectReplicaSnapshot snapshot;
     snapshot.target = object_storage_target_;
     snapshot.records.reserve(object_uploads_.size());
@@ -181,16 +269,30 @@ ObjectReplicaSnapshot StandbyMetadataStore::SnapshotObjectReplicas() const {
 bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
                                        const std::string& key,
                                        const StandbyObjectMetadata& metadata) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    store_[NormalizeTenantId(tenant_id)][key] = metadata;
+    const auto tenant = NormalizeTenantId(tenant_id);
+    auto& shard = shards_[ShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto [it, inserted] = shard.store[tenant].insert_or_assign(key, metadata);
+    (void)it;
+    if (inserted) {
+        ++shard.key_count;
+        total_key_count_.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
 bool StandbyMetadataStore::RestoreMetadata(
     const std::string& tenant_id, const std::string& key,
     const StandbyObjectMetadata& metadata) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return store_[NormalizeTenantId(tenant_id)].emplace(key, metadata).second;
+    const auto tenant = NormalizeTenantId(tenant_id);
+    auto& shard = shards_[ShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    const bool inserted = shard.store[tenant].emplace(key, metadata).second;
+    if (inserted) {
+        ++shard.key_count;
+        total_key_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return inserted;
 }
 
 bool StandbyMetadataStore::Put(const std::string& key,
@@ -201,80 +303,111 @@ bool StandbyMetadataStore::Put(const std::string& key,
 
 std::optional<StandbyObjectMetadata> StandbyMetadataStore::GetMetadata(
     const std::string& tenant_id, const std::string& key) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    if (tenant == store_.end()) {
+    const auto tenant = NormalizeTenantId(tenant_id);
+    const auto& shard = shards_[ShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto tenant_it = shard.store.find(tenant);
+    if (tenant_it == shard.store.end()) {
         return std::nullopt;
     }
-    auto object = tenant->second.find(key);
-    return object == tenant->second.end()
+    auto object = tenant_it->second.find(key);
+    return object == tenant_it->second.end()
                ? std::nullopt
                : std::optional<StandbyObjectMetadata>(object->second);
 }
 
 bool StandbyMetadataStore::Remove(const std::string& tenant_id,
                                   const std::string& key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    if (tenant == store_.end() || tenant->second.erase(key) == 0) {
+    const auto tenant = NormalizeTenantId(tenant_id);
+    auto& shard = shards_[ShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto tenant_it = shard.store.find(tenant);
+    if (tenant_it == shard.store.end() || tenant_it->second.erase(key) == 0) {
         return false;
     }
-    if (tenant->second.empty()) {
-        store_.erase(tenant);
+    --shard.key_count;
+    total_key_count_.fetch_sub(1, std::memory_order_relaxed);
+    if (tenant_it->second.empty()) {
+        shard.store.erase(tenant_it);
     }
     return true;
 }
 
 bool StandbyMetadataStore::Exists(const std::string& tenant_id,
                                   const std::string& key) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    return tenant != store_.end() && tenant->second.contains(key);
+    const auto tenant = NormalizeTenantId(tenant_id);
+    const auto& shard = shards_[ShardIndex(key)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto tenant_it = shard.store.find(tenant);
+    return tenant_it != shard.store.end() && tenant_it->second.contains(key);
 }
 
 size_t StandbyMetadataStore::GetKeyCountForTenant(
     const std::string& tenant_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant = store_.find(NormalizeTenantId(tenant_id));
-    return tenant == store_.end() ? 0 : tenant->second.size();
-}
-
-size_t StandbyMetadataStore::GetKeyCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    const auto tenant = NormalizeTenantId(tenant_id);
     size_t count = 0;
-    for (const auto& [tenant_id, objects] : store_) {
-        (void)tenant_id;
-        count += objects.size();
+    for (const auto& shard : shards_) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto tenant_it = shard.store.find(tenant);
+        if (tenant_it != shard.store.end()) {
+            count += tenant_it->second.size();
+        }
     }
     return count;
 }
 
+size_t StandbyMetadataStore::GetKeyCount() const {
+    return total_key_count_.load(std::memory_order_acquire);
+}
+
 void StandbyMetadataStore::Clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    store_.clear();
-    object_storage_target_.reset();
-    object_uploads_.clear();
-    object_upload_names_.clear();
-    weight_metadata_.clear();
-    weight_metadata_tombstones_.clear();
-    weight_leases_.clear();
-    weight_lease_tombstones_.clear();
-    weight_operations_.clear();
-    weight_lineages_.clear();
-    next_weight_lease_id_ = 1;
-    next_weight_operation_id_ = 1;
+    std::vector<TenantStore> detached;
+    const bool parallel =
+        total_key_count_.load(std::memory_order_acquire) >= kParallelThreshold;
+    {
+        std::lock_guard<std::mutex> aux_lock(aux_mutex_);
+        if (parallel) {
+            detached.reserve(kShardCount);
+        }
+        for (auto& shard : shards_) {
+            std::lock_guard<std::mutex> shard_lock(shard.mutex);
+            if (!shard.store.empty()) {
+                if (parallel) {
+                    detached.push_back(std::move(shard.store));
+                } else {
+                    shard.store.clear();
+                }
+                shard.key_count = 0;
+            }
+        }
+        total_key_count_.store(0, std::memory_order_release);
+        object_storage_target_.reset();
+        object_uploads_.clear();
+        object_upload_names_.clear();
+        weight_metadata_.clear();
+        weight_metadata_tombstones_.clear();
+        weight_leases_.clear();
+        weight_lease_tombstones_.clear();
+        weight_operations_.clear();
+        weight_lineages_.clear();
+        next_weight_lease_id_ = 1;
+        next_weight_operation_id_ = 1;
+    }
+    if (parallel) {
+        ReleaseStoresParallel(std::move(detached));
+    }
 }
 
 bool StandbyMetadataStore::PutWeightMetadata(
     const WeightRevisionMetadata& metadata) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_metadata_[metadata.identity] = metadata;
     return true;
 }
 
 std::optional<WeightRevisionMetadata> StandbyMetadataStore::GetWeightMetadata(
     const WeightRevisionIdentity& identity) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     const auto it = weight_metadata_.find(identity);
     return it == weight_metadata_.end()
                ? std::nullopt
@@ -284,7 +417,7 @@ std::optional<WeightRevisionMetadata> StandbyMetadataStore::GetWeightMetadata(
 bool StandbyMetadataStore::PutWeightMetadataAndOperation(
     const WeightRevisionMetadata& metadata,
     const std::optional<WeightResidencyOperation>& operation) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_metadata_[metadata.identity] = metadata;
     if (operation.has_value()) {
         weight_operations_[operation->operation_id] = *operation;
@@ -299,7 +432,7 @@ bool StandbyMetadataStore::PutWeightMetadataAndOperation(
 std::optional<uint64_t>
 StandbyMetadataStore::GetWeightMetadataTombstoneGeneration(
     const WeightRevisionIdentity& identity) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     const auto it = weight_metadata_tombstones_.find(identity);
     return it == weight_metadata_tombstones_.end()
                ? std::nullopt
@@ -308,14 +441,14 @@ StandbyMetadataStore::GetWeightMetadataTombstoneGeneration(
 
 bool StandbyMetadataStore::RemoveWeightMetadata(
     const WeightRevisionIdentity& identity, uint64_t metadata_generation) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_metadata_.erase(identity);
     weight_metadata_tombstones_[identity] = metadata_generation;
     return true;
 }
 
 bool StandbyMetadataStore::PutWeightLease(const WeightRevisionLease& lease) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_leases_[lease.lease_id] = lease;
     if (lease.lease_id < std::numeric_limits<uint64_t>::max()) {
         next_weight_lease_id_ =
@@ -326,7 +459,7 @@ bool StandbyMetadataStore::PutWeightLease(const WeightRevisionLease& lease) {
 
 std::optional<WeightRevisionLease> StandbyMetadataStore::GetWeightLease(
     uint64_t lease_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     const auto it = weight_leases_.find(lease_id);
     return it == weight_leases_.end()
                ? std::nullopt
@@ -335,7 +468,7 @@ std::optional<WeightRevisionLease> StandbyMetadataStore::GetWeightLease(
 
 std::optional<WeightRevisionLease>
 StandbyMetadataStore::GetWeightLeaseTombstone(uint64_t lease_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     const auto it = weight_lease_tombstones_.find(lease_id);
     return it == weight_lease_tombstones_.end()
                ? std::nullopt
@@ -345,7 +478,7 @@ StandbyMetadataStore::GetWeightLeaseTombstone(uint64_t lease_id) const {
 bool StandbyMetadataStore::RemoveWeightLease(
     uint64_t lease_id, const WeightRevisionIdentity& identity,
     uint64_t fenced_metadata_generation) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     auto it = weight_leases_.find(lease_id);
     WeightRevisionLease tombstone{
         .lease_id = lease_id,
@@ -364,7 +497,7 @@ bool StandbyMetadataStore::RemoveWeightLease(
 
 bool StandbyMetadataStore::PutWeightOperation(
     const WeightResidencyOperation& operation) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_operations_[operation.operation_id] = operation;
     if (operation.operation_id < std::numeric_limits<uint64_t>::max()) {
         next_weight_operation_id_ =
@@ -375,7 +508,7 @@ bool StandbyMetadataStore::PutWeightOperation(
 
 std::optional<WeightResidencyOperation>
 StandbyMetadataStore::GetWeightOperation(uint64_t operation_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     const auto it = weight_operations_.find(operation_id);
     return it == weight_operations_.end()
                ? std::nullopt
@@ -407,7 +540,7 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
         }
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     weight_metadata_ = std::move(metadata);
     weight_metadata_tombstones_.clear();
     weight_leases_ = std::move(leases);
@@ -420,7 +553,7 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
 }
 
 WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     WeightMetadataSnapshot snapshot{
         .schema_version = kWeightMetadataSchemaVersion,
         .metadata = {},
@@ -465,31 +598,96 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
 
 void StandbyMetadataStore::Snapshot(
     std::vector<StandbyObjectEntry>& out) const {
-    std::lock_guard<std::mutex> lock(mutex_);
     out.clear();
-    for (const auto& [tenant_id, objects] : store_) {
-        for (const auto& [key, metadata] : objects) {
-            out.push_back({tenant_id, key, metadata});
+    out.reserve(total_key_count_.load(std::memory_order_acquire));
+    for (const auto& shard : shards_) {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const auto& [tenant_id, objects] : shard.store) {
+            for (const auto& [key, metadata] : objects) {
+                out.push_back({tenant_id, key, metadata});
+            }
         }
     }
 }
 
-bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+bool StandbyMetadataStore::ValidateAuxReplicaIds(
+    ReplicaID& max_replica_id) const {
+    std::lock_guard<std::mutex> lock(aux_mutex_);
     max_replica_id = 0;
     for (const auto& [name, record] : object_uploads_) {
+        (void)name;
         if (record.replica_id == 0 ||
-            record.replica_id == std::numeric_limits<ReplicaID>::max())
+            record.replica_id == std::numeric_limits<ReplicaID>::max()) {
             return false;
+        }
         max_replica_id = std::max(max_replica_id, record.replica_id);
     }
-    for (const auto& [tenant_id, objects] : store_) {
-        (void)tenant_id;
-        for (const auto& [key, metadata] : objects) {
-            (void)key;
-            if (!ValidateMetadataReplicaIds(metadata.replicas, max_replica_id))
-                return false;
+    return true;
+}
+
+bool StandbyMetadataStore::ValidateReplicaIds(ReplicaID& max_replica_id) const {
+    if (!ValidateAuxReplicaIds(max_replica_id)) {
+        return false;
+    }
+
+    auto validate_shard = [&](size_t shard_index, ReplicaID& shard_max) {
+        const auto& shard = shards_[shard_index];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        for (const auto& [tenant_id, objects] : shard.store) {
+            (void)tenant_id;
+            for (const auto& [key, metadata] : objects) {
+                (void)key;
+                if (!ValidateMetadataReplicaIds(metadata.replicas, shard_max)) {
+                    return false;
+                }
+            }
         }
+        return true;
+    };
+
+    const size_t total = total_key_count_.load(std::memory_order_acquire);
+    const size_t workers = total >= kParallelThreshold
+                               ? ResolveParallelWorkerCount(kShardCount)
+                               : 1;
+    if (workers <= 1) {
+        for (size_t s = 0; s < kShardCount; ++s) {
+            if (!validate_shard(s, max_replica_id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::atomic<size_t> next_shard{0};
+    std::atomic<bool> failed{false};
+    std::vector<ReplicaID> worker_max(workers, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w] {
+            ReplicaID local_max = 0;
+            while (!failed.load(std::memory_order_relaxed)) {
+                const size_t s =
+                    next_shard.fetch_add(1, std::memory_order_relaxed);
+                if (s >= kShardCount) {
+                    break;
+                }
+                if (!validate_shard(s, local_max)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+            worker_max[w] = local_max;
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    if (failed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    for (const ReplicaID m : worker_max) {
+        max_replica_id = std::max(max_replica_id, m);
     }
     return true;
 }
@@ -501,15 +699,22 @@ bool StandbyMetadataStore::DrainChunk(size_t count,
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
     out.reserve(count);
-    while (!store_.empty() && out.size() < count) {
-        auto tenant = store_.begin();
-        auto object = tenant->second.extract(tenant->second.begin());
-        out.push_back({tenant->first, std::move(object.key()),
-                       std::move(object.mapped())});
-        if (tenant->second.empty()) {
-            store_.erase(tenant);
+    for (auto& shard : shards_) {
+        if (out.size() >= count) {
+            break;
+        }
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        while (!shard.store.empty() && out.size() < count) {
+            auto tenant = shard.store.begin();
+            auto object = tenant->second.extract(tenant->second.begin());
+            out.push_back({tenant->first, std::move(object.key()),
+                           std::move(object.mapped())});
+            --shard.key_count;
+            total_key_count_.fetch_sub(1, std::memory_order_relaxed);
+            if (tenant->second.empty()) {
+                shard.store.erase(tenant);
+            }
         }
     }
     return true;
@@ -517,12 +722,21 @@ bool StandbyMetadataStore::DrainChunk(size_t count,
 
 StandbyMetadataStore::SnapshotCursor
 StandbyMetadataStore::BeginSnapshotTraversal() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto tenant = store_.cbegin();
-    const bool done = tenant == store_.cend();
-    return SnapshotCursor(
-        this, tenant, store_.cend(),
-        done ? ObjectStore::const_iterator() : tenant->second.cbegin(), done);
+    for (size_t s = 0; s < kShardCount; ++s) {
+        const auto& shard = shards_[s];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto tenant = shard.store.cbegin();
+        while (tenant != shard.store.cend() && tenant->second.empty()) {
+            ++tenant;
+        }
+        if (tenant != shard.store.cend()) {
+            return SnapshotCursor(this, s, tenant, shard.store.cend(),
+                                  tenant->second.cbegin(), false);
+        }
+    }
+    return SnapshotCursor(this, kShardCount, TenantStore::const_iterator(),
+                          TenantStore::const_iterator(),
+                          ObjectStore::const_iterator(), true);
 }
 
 bool StandbyMetadataStore::CopyNextSnapshotChunk(
@@ -533,20 +747,51 @@ bool StandbyMetadataStore::CopyNextSnapshotChunk(
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
     out.reserve(count);
     while (!cursor.done_ && out.size() < count) {
-        const auto& objects = cursor.tenant_->second;
-        while (cursor.object_ != objects.cend() && out.size() < count) {
-            out.push_back({cursor.tenant_->first, cursor.object_->first,
-                           cursor.object_->second});
-            ++cursor.object_;
+        bool reached_shard_end = false;
+        {
+            const auto& shard = shards_[cursor.shard_index_];
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            while (cursor.tenant_ != cursor.tenant_end_ && out.size() < count) {
+                const auto& objects = cursor.tenant_->second;
+                while (cursor.object_ != objects.cend() && out.size() < count) {
+                    out.push_back({cursor.tenant_->first, cursor.object_->first,
+                                   cursor.object_->second});
+                    ++cursor.object_;
+                }
+                if (cursor.object_ == objects.cend()) {
+                    ++cursor.tenant_;
+                    while (cursor.tenant_ != cursor.tenant_end_ &&
+                           cursor.tenant_->second.empty()) {
+                        ++cursor.tenant_;
+                    }
+                    if (cursor.tenant_ != cursor.tenant_end_) {
+                        cursor.object_ = cursor.tenant_->second.cbegin();
+                    }
+                }
+            }
+            reached_shard_end = (cursor.tenant_ == cursor.tenant_end_);
         }
-        if (cursor.object_ == objects.cend()) {
-            ++cursor.tenant_;
-            cursor.done_ = cursor.tenant_ == cursor.tenant_end_;
-            if (!cursor.done_) {
-                cursor.object_ = cursor.tenant_->second.cbegin();
+        if (reached_shard_end) {
+            size_t next_shard = cursor.shard_index_ + 1;
+            cursor.done_ = true;
+            for (; next_shard < kShardCount; ++next_shard) {
+                const auto& candidate = shards_[next_shard];
+                std::lock_guard<std::mutex> next_lock(candidate.mutex);
+                auto tenant = candidate.store.cbegin();
+                while (tenant != candidate.store.cend() &&
+                       tenant->second.empty()) {
+                    ++tenant;
+                }
+                if (tenant != candidate.store.cend()) {
+                    cursor.shard_index_ = next_shard;
+                    cursor.tenant_ = tenant;
+                    cursor.tenant_end_ = candidate.store.cend();
+                    cursor.object_ = tenant->second.cbegin();
+                    cursor.done_ = false;
+                    break;
+                }
             }
         }
     }
