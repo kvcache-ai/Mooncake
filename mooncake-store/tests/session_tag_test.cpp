@@ -96,10 +96,12 @@ TEST(SessionTagTest, RpcCompatibilityAndBatchValidation) {
     auto decoded = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(legacy));
     ASSERT_TRUE(decoded);
+    EXPECT_FALSE(decoded->prefix_positions);
     EXPECT_FALSE(decoded->session_ids);
     EXPECT_EQ(decoded->group_ids, legacy.group_ids);
 
     auto config = Tagged("session");
+    config.prefix_positions = std::vector<uint64_t>{256};
     config.group_ids = legacy.group_ids;
     auto old_reader = struct_pack::deserialize<LegacyReplicateConfig>(
         struct_pack::serialize(config));
@@ -109,6 +111,8 @@ TEST(SessionTagTest, RpcCompatibilityAndBatchValidation) {
         struct_pack::serialize(config));
     ASSERT_TRUE(new_reader);
     EXPECT_EQ(new_reader->SessionId(), "session");
+    EXPECT_EQ(new_reader->PrefixPosition(), 256u);
+    config.prefix_positions.reset();
     config.session_ids = std::vector<std::string>{"a", "", "b"};
     config.group_ids = std::vector<std::string>{"g1", "g2", "g3"};
     EXPECT_TRUE(config.ValidSessionIds(3));

@@ -748,8 +748,8 @@ void launch_mooncake_elastic_dispatch(
             ctx.scaleup_rank_idx,
         };
         jit::launch_elastic_dispatch_jit(
-            ctx.backend, reuse_slot_indices, num_notify_warps,
-            num_dispatch_warps, num_sms, ctx.num_scaleup_ranks,
+            ctx.backend, ctx.is_scaleup_nvlink, reuse_slot_indices,
+            num_notify_warps, num_dispatch_warps, num_sms, ctx.num_scaleup_ranks,
             hidden * elem_size, num_sf_packs, num_max_tokens_per_rank,
             num_experts, num_topk, smem_bytes, &args, stream);
         return;
@@ -778,10 +778,10 @@ void launch_mooncake_elastic_dispatch(
 
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     jit::launch_elastic_dispatch_jit(
-        ctx.backend, reuse_slot_indices, num_notify_warps, num_dispatch_warps,
-        num_sms, ctx.num_scaleup_ranks, hidden * elem_size, num_sf_packs,
-        num_max_tokens_per_rank, num_experts, num_topk, smem_bytes, &args,
-        stream);
+        ctx.backend, ctx.is_scaleup_nvlink, reuse_slot_indices, num_notify_warps,
+        num_dispatch_warps, num_sms, ctx.num_scaleup_ranks, hidden * elem_size,
+        num_sf_packs, num_max_tokens_per_rank, num_experts, num_topk, smem_bytes,
+        &args, stream);
 #else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
     // MUSA / MACA builds have no NCCL backend.
     using Ops = IbgdaOps;

@@ -227,6 +227,14 @@ impl MetadataKeyspace {
         )
     }
 
+    pub fn object_cold_tier_device_route_index(&self, device_id: &str, key: &ObjectKey) -> String {
+        format!(
+            "{}/{}",
+            self.object_cold_tier_device_index(device_id),
+            encode_key_component(&key.0)
+        )
+    }
+
     /// Marker written after a device index has been rebuilt to include replica targets.
     pub fn object_cold_tier_device_replica_epoch(&self, device_id: &str) -> String {
         format!(
@@ -587,7 +595,7 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
+pub(crate) fn decode_key_component_checked(value: &str) -> Option<Cow<'_, str>> {
     if !value.contains('%') {
         return Some(Cow::Borrowed(value));
     }

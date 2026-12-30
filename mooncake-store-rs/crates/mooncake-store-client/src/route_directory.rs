@@ -2,10 +2,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ClientStableId, MetadataBackend, ObjectKey, ObjectRoute, Result,
-    RouteCasRequest, RouteControlMode, RouteDirectory, RouteVersion,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ClientStableId, MetadataBackend, ObjectKey, ObjectRoute, Result,
+    RouteControlMode, RouteUpdate as RouteCasRequest, RouteUpdateResult as CasResult, RouteVersion,
 };
+use mooncake_store_route::RouteDirectory;
 use mooncake_store_route::{
     set_route_metrics_sink, LocalRouteAuthority, RouteAuthorityPresence, RouteAuthorityRecord,
     RouteAuthorityService, RouteMembershipProvider, RouteMetricsSink, RouteOwnerPage,
@@ -15,8 +16,8 @@ use crate::client::{
     cached_live_client_snapshot, cached_retained_live_client_snapshot, refresh_live_client_cache,
     SharedLiveClientCache, SharedSuspectRuntimeCache,
 };
-use crate::control_plane::ControlPlaneClient;
 use crate::observability::{registry, OperationTracker};
+use mooncake_store_route::RouteControlTransport;
 
 pub(crate) struct RouteDirectoryBuildConfig {
     pub(crate) mode: RouteControlMode,
@@ -27,26 +28,41 @@ pub(crate) struct RouteDirectoryBuildConfig {
 pub(crate) fn build_route_directory(
     config: RouteDirectoryBuildConfig,
     metadata: Arc<dyn MetadataBackend>,
+    routes: Option<Arc<dyn mooncake_store_core::RouteStore>>,
     lease: &ClientLease,
-    control_plane: Arc<ControlPlaneClient>,
+    control_plane: Arc<dyn RouteControlTransport>,
     live_client_cache: SharedLiveClientCache,
     suspect_runtime_cache: SharedSuspectRuntimeCache,
-) -> Arc<dyn RouteDirectory> {
-    set_route_metrics_sink(Arc::new(ClientRouteMetricsSink));
-    let membership = Arc::new(ClientRouteMembership {
-        metadata: metadata.clone(),
-        live_client_cache,
-        suspect_runtime_cache,
-    });
-    mooncake_store_route::build_route_directory(
-        config.mode,
-        config.route_topk,
-        config.delete_marker_budget_bytes,
-        metadata,
-        lease,
-        control_plane,
-        membership,
-    )
+) -> Result<Arc<dyn RouteDirectory>> {
+    match config.mode {
+        RouteControlMode::MetadataOnly => {
+            let routes = routes.ok_or_else(|| {
+                mooncake_store_core::StoreError::Unsupported(
+                    "MetadataOnly requires a route store".into(),
+                )
+            })?;
+            Ok(mooncake_store_route::build_metadata_route_directory(
+                metadata, routes,
+            ))
+        }
+        RouteControlMode::EmbeddedWrh => {
+            set_route_metrics_sink(Arc::new(ClientRouteMetricsSink));
+            let membership = Arc::new(ClientRouteMembership {
+                nodes: mooncake_store_lifecycle::NodeRegistry::new(metadata.clone()),
+                live_client_cache,
+                suspect_runtime_cache,
+            });
+            Ok(mooncake_store_route::build_embedded_wrh_route_directory(
+                config.route_topk,
+                config.delete_marker_budget_bytes,
+                metadata,
+                routes,
+                lease,
+                control_plane,
+                membership,
+            ))
+        }
+    }
 }
 
 pub(crate) fn bind_local_authority_service(
@@ -139,6 +155,20 @@ pub(crate) fn authority_list_routes_by_replica_owner_page(
     )
 }
 
+pub(crate) fn authority_list_routes_by_cold_backing_page(
+    namespace: &str,
+    authority: &ClientStableId,
+    cold_tier_id: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<RouteOwnerPage> {
+    LocalRouteAuthority::new(namespace, authority.clone()).list_routes_by_cold_backing_page(
+        cold_tier_id,
+        cursor,
+        limit,
+    )
+}
+
 pub(crate) fn authority_compare_and_swap(
     namespace: &str,
     authority: &ClientStableId,
@@ -147,7 +177,7 @@ pub(crate) fn authority_compare_and_swap(
     next: Option<&ObjectRoute>,
 ) -> Result<CasResult> {
     LocalRouteAuthority::new(namespace, authority.clone())
-        .compare_and_swap_route(key, expected, next)
+        .compare_and_swap_object_route(key, expected, next)
 }
 
 pub(crate) fn authority_compare_and_swap_many(
@@ -176,7 +206,7 @@ pub(crate) fn authority_replace_many(
 }
 
 struct ClientRouteMembership {
-    metadata: Arc<dyn MetadataBackend>,
+    nodes: mooncake_store_lifecycle::NodeRegistry,
     live_client_cache: SharedLiveClientCache,
     suspect_runtime_cache: SharedSuspectRuntimeCache,
 }
@@ -188,11 +218,7 @@ impl RouteMembershipProvider for ClientRouteMembership {
         operation: &'static str,
     ) -> Result<Vec<ClientLease>> {
         if force_refresh {
-            return refresh_live_client_cache(
-                self.metadata.as_ref(),
-                &self.live_client_cache,
-                operation,
-            );
+            return refresh_live_client_cache(&self.nodes, &self.live_client_cache, operation);
         }
         cached_live_client_snapshot(&self.live_client_cache)
     }
@@ -230,6 +256,11 @@ impl RouteMetricsSink for ClientRouteMetricsSink {
     fn record_route_repair(&self, operation: &'static str) {
         let result: Result<()> = Ok(());
         OperationTracker::new(operation).finish(&result, 0);
+    }
+
+    fn start_batch_publication_retry(&self) -> Option<Box<dyn FnOnce(Result<()>)>> {
+        let tracker = OperationTracker::new("batch_put_stage_route_cas_floor_retry");
+        Some(Box::new(move |result| tracker.finish(&result, 0)))
     }
 
     fn record_route_cas(&self, outcome: &'static str) {

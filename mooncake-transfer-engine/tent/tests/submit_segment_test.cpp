@@ -15,8 +15,10 @@
 // A direct-mode submit larger than "submit_segment_size" reaches the transport
 // segment by segment. These tests check what the caller can observe: the
 // transport sees the segments in order, every public task completes, requests
-// merge exactly as in a single submit, and a list that a single submit would
-// reject is still rejected whole, before any segment is published.
+// merge as in a single submit (except that, in a list already in merge order,
+// a merged request takes at most a segment's worth of inputs), and a list that
+// a single submit would reject is still rejected whole, before any segment is
+// published.
 
 #include <gtest/gtest.h>
 
@@ -71,12 +73,25 @@ class RecordingTransport : public Transport {
         {
             std::lock_guard<std::mutex> lk(mu_);
             calls_.push_back(requests);
+            pools_.push_back(batch->qp_pool);
+            if (calls_.size() == fail_call) {
+                return Status::InternalError("injected failure" LOC_MARK);
+            }
         }
         auto* sub = static_cast<RecordingSubBatch*>(batch);
         for (const auto& request : requests)
             sub->statuses.push_back({COMPLETED, request.length});
         batch->notifyProgress();
         return Status::OK();
+    }
+
+    Status submitTransferRange(SubBatchRef batch,
+                               std::span<const Request> requests) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ranges_.push_back(requests.data());
+        }
+        return Transport::submitTransferRange(batch, requests);
     }
 
     Status getTransferStatus(SubBatchRef batch, int task_id,
@@ -125,9 +140,26 @@ class RecordingTransport : public Transport {
         return calls_;
     }
 
+    // Where the requests of each submitTransferRange() call were read from.
+    std::vector<const Request*> ranges() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ranges_;
+    }
+
+    // The QP pool of each call.
+    std::vector<std::string> pools() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pools_;
+    }
+
+    // Rejects this call, counted from 1.
+    size_t fail_call = 0;
+
    private:
     std::mutex mu_;
     std::vector<std::vector<Request>> calls_;
+    std::vector<const Request*> ranges_;
+    std::vector<std::string> pools_;
 };
 
 constexpr size_t kLen = 4096;
@@ -154,9 +186,21 @@ std::shared_ptr<Config> makeConfig(size_t segment_size, bool merge) {
 
 class SubmitSegmentTest : public ::testing::Test {
    protected:
-    void start(size_t segment_size, bool merge = true) {
-        engine_ = std::make_unique<TransferEngineImpl>(
-            makeConfig(segment_size, merge));
+    void start(size_t segment_size, bool merge = true,
+               const std::vector<std::string>& pools = {}) {
+        auto config = makeConfig(segment_size, merge);
+        // One policy per QP pool, both with the pool's name.
+        json policies = json::array();
+        for (const auto& pool : pools) {
+            json policy;
+            policy["name"] = pool;
+            policy["segment_type"] = "memory";
+            policy["transports"] = {"rdma"};
+            policy["qp_pool"] = pool;
+            policies.push_back(policy);
+        }
+        if (!pools.empty()) config->set("policy", policies);
+        engine_ = std::make_unique<TransferEngineImpl>(config);
         ASSERT_TRUE(engine_->available());
         xport_ = std::make_shared<RecordingTransport>();
         std::string name = engine_->getSegmentName();
@@ -267,12 +311,64 @@ TEST_F(SubmitSegmentTest, ZeroDisablesSplitting) {
     EXPECT_TRUE(engine_->freeBatch(batch).ok());
 }
 
-TEST_F(SubmitSegmentTest, KeepsAMergeLongerThanASegment) {
+// A list in merge order is merged a segment at a time, so the transport can
+// start before the rest is merged: a run longer than a segment reaches it as
+// merged requests of a segment's worth of inputs.
+TEST_F(SubmitSegmentTest, EndsAnOrderedMergeAtASegmentOfInputs) {
     start(4);
+    auto list = contiguous(10);
     BatchID batch = engine_->allocateBatch(16);
-    ASSERT_TRUE(engine_->submitTransfer(batch, contiguous(8)).ok());
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{1, 1, 1}));
+    const auto calls = xport_->calls();
+    const std::vector<size_t> firsts{0, 4, 8}, lengths{4, 4, 2};
+    for (size_t c = 0; c < calls.size(); ++c) {
+        EXPECT_EQ(calls[c].front().source, list[firsts[c]].source) << c;
+        EXPECT_EQ(calls[c].front().target_offset, list[firsts[c]].target_offset)
+            << c;
+        EXPECT_EQ(calls[c].front().length, lengths[c] * kLen) << c;
+    }
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// The cap counts the inputs of one merged request; a segment ends where a
+// merged request ends once it holds a segment's worth of inputs.
+TEST_F(SubmitSegmentTest, SplitsAnOrderedRunAfterASegmentOfInputs) {
+    start(4);
+    // Targets in order: A and B merge with nothing, C0..C5 continue each
+    // other, D merges with nothing.
+    std::vector<Request> list = {write(0, 20 * kLen),
+                                 write(2 * kLen, 22 * kLen)};
+    for (size_t i = 0; i < 6; ++i)
+        list.push_back(write((4 + i) * kLen, (24 + i) * kLen));
+    list.push_back(write(12 * kLen, 32 * kLen));
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{3, 2}));
+    const auto calls = xport_->calls();
+    EXPECT_EQ(calls[0][0].length, kLen);
+    EXPECT_EQ(calls[0][1].length, kLen);
+    EXPECT_EQ(calls[0][2].source, list[2].source);
+    EXPECT_EQ(calls[0][2].length, 4 * kLen);
+    EXPECT_EQ(calls[1][0].source, list[6].source);
+    EXPECT_EQ(calls[1][0].length, 2 * kLen);
+    EXPECT_EQ(calls[1][1].source, list[8].source);
+    EXPECT_EQ(calls[1][1].length, kLen);
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// Out of merge order, the list is merged whole first, as before.
+TEST_F(SubmitSegmentTest, KeepsAMergeLongerThanASegmentOutOfOrder) {
+    start(4);
+    auto ordered = contiguous(8);
+    std::vector<Request> list(ordered.rbegin(), ordered.rend());
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
     ASSERT_EQ(callSizes(), (std::vector<size_t>{1}));
     EXPECT_EQ(xport_->calls().front().front().length, 8 * kLen);
+    EXPECT_EQ(xport_->calls().front().front().source, ordered.front().source);
     expectAllCompleted(batch, 8);
     EXPECT_TRUE(engine_->freeBatch(batch).ok());
 }
@@ -372,6 +468,122 @@ TEST_F(SubmitSegmentTest, KeepsTaskIdsContiguousAcrossSubmits) {
     expectAllCompleted(batch, 12);
     TransferStatus status{};
     EXPECT_FALSE(engine_->getTransferStatus(batch, 12, status).ok());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// Requests that do not merge reach the transport from the caller's list, in
+// any order.
+TEST_F(SubmitSegmentTest, ReadsUnmergedRequestsFromTheCallersList) {
+    for (const bool ordered : {true, false}) {
+        start(4);
+        auto list = fragmented(10);
+        if (!ordered) std::swap(list[1], list[8]);
+        BatchID batch = engine_->allocateBatch(16);
+        ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+        EXPECT_EQ(xport_->ranges(),
+                  (std::vector<const Request*>{&list[0], &list[4], &list[8]}));
+        const auto calls = xport_->calls();
+        ASSERT_EQ(callSizes(), (std::vector<size_t>{4, 4, 2}));
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& request = calls[i / 4][i % 4];
+            EXPECT_EQ(request.source, list[i].source) << i;
+            EXPECT_EQ(request.target_offset, list[i].target_offset) << i;
+        }
+        expectAllCompleted(batch, list.size());
+        EXPECT_TRUE(engine_->freeBatch(batch).ok());
+    }
+}
+
+// A segment boundary may not cut a merged request in two: the last request
+// of the first segment continues into the next one.
+TEST_F(SubmitSegmentTest, KeepsAMergeAcrossTheEndOfAnUnmergedSegment) {
+    start(4);
+    auto list = fragmented(3);
+    for (size_t i = 0; i < 2; ++i)
+        list.push_back(write((10 + i) * kLen, (20 + i) * kLen));
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    ASSERT_EQ(callSizes(), (std::vector<size_t>{4}));
+    EXPECT_TRUE(xport_->ranges().empty());
+    EXPECT_EQ(xport_->calls()[0][3].length, 2 * kLen);
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// Neighbours that take different QP pools go to the transport in calls of
+// their own, and every task keeps its own route.
+TEST_F(SubmitSegmentTest, SplitsAnUnmergedSegmentWhereThePolicyChanges) {
+    start(6, true, {"pool-a", "pool-b"});
+    auto list = fragmented(8);
+    for (size_t i = 0; i < list.size(); ++i)
+        list[i].policy_name = i == 2 || i == 3 ? "pool-b" : "pool-a";
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{2, 2, 2, 2}));
+    EXPECT_EQ(xport_->pools(), (std::vector<std::string>{"pool-a", "pool-b",
+                                                         "pool-a", "pool-a"}));
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// Policies that alternate all the time would leave a request per call; they
+// are still grouped by policy.
+TEST_F(SubmitSegmentTest, GroupsAlternatingPoliciesOfAnUnmergedSegment) {
+    start(20, true, {"pool-a", "pool-b"});
+    auto list = fragmented(24);
+    for (size_t i = 0; i < list.size(); ++i)
+        list[i].policy_name = i % 2 ? "pool-b" : "pool-a";
+    BatchID batch = engine_->allocateBatch(32);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{10, 10, 1, 1, 1, 1}));
+    expectAllCompleted(batch, list.size());
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// A rejected call fails its own tasks only, and later calls still get the
+// transport task ids they are polled with.
+TEST_F(SubmitSegmentTest, ARejectedUnmergedCallFailsOnlyItsOwnTasks) {
+    start(4, true, {"pool-a", "pool-b"});
+    xport_->fail_call = 2;
+    auto list = fragmented(8);
+    for (size_t i = 0; i < list.size(); ++i) {
+        list[i].policy_name = i == 2 || i == 3 ? "pool-b" : "pool-a";
+        list[i].length = (i + 1) * 64;
+    }
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{2, 2, 4}));
+    for (size_t i = 0; i < list.size(); ++i) {
+        TransferStatus status{};
+        ASSERT_TRUE(engine_->getTransferStatus(batch, i, status).ok()) << i;
+        if (i == 2 || i == 3) {
+            EXPECT_EQ(status.s, FAILED) << i;
+        } else {
+            EXPECT_EQ(status.s, COMPLETED) << i;
+            EXPECT_EQ(status.transferred_bytes, list[i].length) << i;
+        }
+    }
+    TransferStatus overall{};
+    ASSERT_TRUE(engine_->getTransferStatus(batch, overall).ok());
+    EXPECT_EQ(overall.s, FAILED);
+    EXPECT_TRUE(engine_->freeBatch(batch).ok());
+}
+
+// A request outside the registered memory has no route. It fails alone; the
+// rest of its segment is submitted as before.
+TEST_F(SubmitSegmentTest, AnUnroutableRequestFailsAlone) {
+    start(4);
+    auto list = fragmented(8);
+    std::vector<uint8_t> other(2 * kLen);
+    list[5].target_offset = reinterpret_cast<uint64_t>(other.data());
+    BatchID batch = engine_->allocateBatch(16);
+    ASSERT_TRUE(engine_->submitTransfer(batch, list).ok());
+    EXPECT_EQ(callSizes(), (std::vector<size_t>{4, 3}));
+    for (size_t i = 0; i < list.size(); ++i) {
+        TransferStatus status{};
+        ASSERT_TRUE(engine_->getTransferStatus(batch, i, status).ok()) << i;
+        EXPECT_EQ(status.s, i == 5 ? FAILED : COMPLETED) << i;
+    }
     EXPECT_TRUE(engine_->freeBatch(batch).ok());
 }
 

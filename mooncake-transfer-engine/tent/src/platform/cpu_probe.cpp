@@ -134,7 +134,8 @@ static bool isIbDeviceAvailable(struct ibv_device* device) {
     return has_active_port;
 }
 
-static std::vector<Topology::NicEntry> listInfiniBandDevices() {
+static std::vector<Topology::NicEntry> listInfiniBandDevices(
+    const Platform::RdmaFilters& filters) {
     int num_devices = 0;
     std::vector<Topology::NicEntry> devices;
 
@@ -151,6 +152,7 @@ static std::vector<Topology::NicEntry> listInfiniBandDevices() {
 
     for (int i = 0; i < num_devices; ++i) {
         std::string device_name = ibv_get_device_name(device_list[i]);
+        if (!filters.selects(device_name)) continue;
         if (!isIbDeviceAvailable(device_list[i])) {
             LOG(WARNING) << "Skipping unavailable device: " << device_name;
             continue;
@@ -180,31 +182,6 @@ static std::vector<Topology::NicEntry> listInfiniBandDevices() {
     }
     ibv_free_device_list(device_list);
     return devices;
-}
-
-static void filterInfiniBandDevices(std::vector<Topology::NicEntry>& devices,
-                                    std::shared_ptr<Config> conf) {
-    auto whitelist = conf->getArray<std::string>("topology/rdma_whitelist");
-    auto blacklist = conf->getArray<std::string>("topology/rdma_blacklist");
-    std::vector<Topology::NicEntry> new_devices;
-    if (!whitelist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(whitelist.begin(), whitelist.end(), entry.name) !=
-                whitelist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
-    if (!blacklist.empty()) {
-        for (auto& entry : devices) {
-            if (std::find(blacklist.begin(), blacklist.end(), entry.name) ==
-                blacklist.end())
-                new_devices.push_back(entry);
-        }
-        devices.swap(new_devices);
-        return;
-    }
 }
 
 static void discoverCpuTopology(std::vector<Topology::NicEntry>& nic_list,
@@ -261,8 +238,7 @@ static void insertFallbackMemEntry(int nic_list_count,
 
 Status CpuPlatform::probe(std::vector<Topology::NicEntry>& nic_list,
                           std::vector<Topology::MemEntry>& mem_list) {
-    auto detected_nic = listInfiniBandDevices();
-    filterInfiniBandDevices(detected_nic, conf);
+    auto detected_nic = listInfiniBandDevices(rdmaFilters());
     for (auto& entry : detected_nic) nic_list.push_back(entry);
     insertFallbackMemEntry((int)nic_list.size(), mem_list);
     discoverCpuTopology(nic_list, mem_list);

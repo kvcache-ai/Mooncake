@@ -155,7 +155,6 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
               int qp_num_ranks, bool use_fp8,
               void* workspace, cudaStream_t stream,
               int64_t timeout_ticks, int phases, int active_qps_per_rank) {
-    constexpr int kNumMaxTopK = 17;
     constexpr int kNumWarpsPerGroup = 4;
     int num_warp_groups = 8;
 #ifdef MOONCAKE_EP_USE_MUSA
@@ -170,11 +169,11 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
     num_warp_groups = max(num_warp_groups,
                           cell_div(num_topk, kNumWarpsPerGroup) + 1);
 #endif
-    EP_HOST_ASSERT(kNumMaxTopK + 1 <= num_warp_groups * kNumWarpsPerGroup &&
+    EP_HOST_ASSERT(kEpKernelMaxTopk + 1 <= num_warp_groups * kNumWarpsPerGroup &&
                    "Too many top-k selections");
 
     const auto num_sms = max(2, cell_div(num_experts, num_warp_groups));
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
 
     // Workspace checks
     auto atomic_counter_per_expert = reinterpret_cast<int*>(workspace);
@@ -266,14 +265,13 @@ void combine(void* combined_x, int32_t* active_ranks,
              int active_qps_per_rank) {
     constexpr int kNumWarpsPerGroup = 4;
     constexpr int kNumWarpGroups = 8;
-    constexpr int kNumMaxTopk = 17;
 
     const auto num_sms = cell_div(num_experts, kNumWarpGroups);
 
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
     EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
 
     const CombineKernelArgs args {
         combined_x,
@@ -310,16 +308,16 @@ void combine(void* combined_x, int32_t* active_ranks,
 
 #if !defined(MOONCAKE_EP_USE_MACA)
 #ifdef MOONCAKE_EP_USE_MUSA
-    jit::launch_combine_jit_musa(hidden, kNumMaxTopk, kNumWarpGroups,
+    jit::launch_combine_jit_musa(hidden, kEpKernelMaxTopk, kNumWarpGroups,
                                  kNumWarpsPerGroup, num_sms, args,
                                  reinterpret_cast<void*>(stream));
 #else
-    jit::launch_combine_jit(hidden, kNumMaxTopk,
+    jit::launch_combine_jit(hidden, kEpKernelMaxTopk,
                             kNumWarpGroups, kNumWarpsPerGroup, num_sms, args, stream);
 #endif
 #else // MACA-only AOT launch
 #define COMBINE_LAUNCH_CASE(hidden) { \
-auto combine_func = combine<kNumWarpGroups, kNumWarpsPerGroup, hidden, kNumMaxTopk>; \
+auto combine_func = combine<kNumWarpGroups, kNumWarpsPerGroup, hidden, kEpKernelMaxTopk>; \
 LAUNCH_KERNEL(&cfg, combine_func, args); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, kNumWarpGroups * kNumWarpsPerGroup * 32, stream);

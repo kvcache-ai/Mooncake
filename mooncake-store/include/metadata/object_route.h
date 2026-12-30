@@ -100,18 +100,25 @@ struct ObjectRef {
 // before taking the shard lock).
 struct SlotEvictionState {
     bool filed{false};
+    // True if initially queued by lease. A scan can since have drained it.
+    bool filed_by_lease{false};
     uint16_t shard{0};
+    // Buckets from the adjusted rank to the actual lease, under the shard lock
+    // (written only under key write lock + shard lock, so key-lock reads are
+    // race-free).
+    uint32_t lease_delay{0};
     std::atomic<int64_t> rank{0};
     uint64_t identity{0};
     uint64_t born_seq{0};
     uint64_t refile_seq{0};
     // Group* when filed in a group, or non-owning const Lease* (guaranteed
     // alive until OnBeforeTearDown unfiles the slot) when filed standalone for
-    // an ungrouped object; nullptr otherwise.
+    // an ungrouped object with eviction_age_ms == 0; nullptr otherwise.
     const void* group_or_lease{nullptr};
 
     bool operator==(const SlotEvictionState& other) const noexcept {
-        return filed == other.filed && shard == other.shard &&
+        return filed == other.filed && filed_by_lease == other.filed_by_lease &&
+               shard == other.shard && lease_delay == other.lease_delay &&
                rank.load(std::memory_order_relaxed) ==
                    other.rank.load(std::memory_order_relaxed) &&
                identity == other.identity && born_seq == other.born_seq &&
@@ -123,7 +130,9 @@ struct SlotEvictionState {
                         uint64_t entry_identity, uint64_t born,
                         const void* lease_ptr = nullptr) noexcept {
         filed = true;
+        filed_by_lease = false;
         shard = chosen_shard;
+        lease_delay = 0;
         rank.store(at_rank, std::memory_order_relaxed);
         identity = entry_identity;
         born_seq = born;
@@ -134,7 +143,9 @@ struct SlotEvictionState {
     void FileGroup(uint16_t group_shard, int64_t at_rank,
                    uint64_t entry_identity, void* group_ptr) noexcept {
         filed = true;
+        filed_by_lease = false;
         shard = group_shard;
+        lease_delay = 0;
         rank.store(at_rank, std::memory_order_relaxed);
         identity = entry_identity;
         born_seq = 0;
@@ -144,7 +155,9 @@ struct SlotEvictionState {
 
     void Clear() noexcept {
         filed = false;
+        filed_by_lease = false;
         shard = 0;
+        lease_delay = 0;
         rank.store(0, std::memory_order_relaxed);
         identity = 0;
         born_seq = 0;
@@ -161,6 +174,9 @@ static_assert(sizeof(SlotEvictionState) == 48);
 struct SlotOwnerState {
     // Whether the owner's in-flight list holds the slot.
     bool in_flight_listed{false};
+    // Prefix age belongs to this publication, even while it is unfiled.
+    // Protected by the key lock and cleared before teardown.
+    uint32_t eviction_age_ms{0};
     // Where the owner's eviction index has filed the slot, if at all.
     SlotEvictionState eviction{};
     // Two words for the owner's namespace policy.
