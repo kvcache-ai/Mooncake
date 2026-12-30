@@ -166,6 +166,36 @@ TEST_F(StrictPlacementRpc, ExhaustionDoesNotSpillOrStopTheBatch) {
     ExpectEndpoint(*soft, kOtherEndpoint);
 }
 
+TEST_F(StrictPlacementRpc, ReplicaCountIsBestEffortWithinAllowedSegments) {
+    ASSERT_NO_FATAL_FAILURE(Start());
+    ASSERT_NO_FATAL_FAILURE(Mount("spare", 0x500000000, "127.0.0.1:21003"));
+    ReplicateConfig config;
+    config.allowed_memory_segments = std::vector<std::string>{"other"};
+    ASSERT_TRUE(client.PutStart("fill", {kCapacity}, config));
+    ASSERT_TRUE(client.PutEnd({"fill", std::nullopt}, ReplicaType::MEMORY));
+
+    config.allowed_memory_segments = std::vector<std::string>{"home", "other"};
+    config.replica_num = 2;
+    auto partial = client.PutStart("partial", {kCapacity}, config);
+    ASSERT_TRUE(partial);
+    ExpectEndpoint(*partial, kHomeEndpoint);
+    ASSERT_TRUE(client.PutEnd({"partial", std::nullopt}, ReplicaType::MEMORY));
+    const auto stored = client.GetReplicaList("partial");
+    ASSERT_TRUE(stored);
+    ExpectEndpoint(stored->replicas, kHomeEndpoint);
+    ExpectUsage("spare", 0);
+
+    auto blocked = client.PutStart("next", {kMiB}, config);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    ASSERT_TRUE(client.Remove("fill", /*force=*/true));
+    auto retry = client.PutStart("next", {kMiB}, config);
+    ASSERT_TRUE(retry);
+    ExpectEndpoint(*retry, kOtherEndpoint);
+    ASSERT_TRUE(client.PutEnd({"next", std::nullopt}, ReplicaType::MEMORY));
+    ExpectUsage("spare", 0);
+}
+
 TEST_F(StrictPlacementRpc, SinglePutUsesLogicalNamesAndValidatesTheList) {
     ASSERT_NO_FATAL_FAILURE(Start());
     ReplicateConfig config;

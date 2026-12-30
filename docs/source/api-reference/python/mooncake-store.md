@@ -680,12 +680,13 @@ config = ReplicateConfig()
 #### replica_num
 **Type:** `int`
 **Default:** `1`
-**Description:** Specifies the number of memory replicas to create for the
-stored object.
+**Description:** Requests this many memory replicas. For memory-only puts,
+allocation is best effort. A put can succeed with fewer replicas if at least
+one can be allocated.
 
 ```python
 config = ReplicateConfig()
-config.replica_num = 3  # Store 3 memory replicas
+config.replica_num = 3  # Request 3 memory replicas
 ```
 
 #### nof_replica_num
@@ -860,11 +861,18 @@ tried. Strict names take precedence over soft segment and writer-locality hints.
 When using `batch_put_from`, leave `prefer_alloc_in_same_node` unset (or `False`):
 that API rejects `True` even when an allowlist is set. In the native C++
 `Client::BatchPut` API, enabling that hint still requires `replica_num == 1`.
-This option does not change replica-count policy, migrate existing keys, pin
-objects against eviction, or disable a globally configured disk mirror.
+This option does not migrate existing keys, pin objects against eviction,
+or disable a globally configured disk mirror.
 
-A full allowed segment does not trigger pool-wide eviction. The normal
-memory high watermark still applies.
+The list restricts where replicas can go. For example, with `replica_num = 2`,
+if only `home-a` has room, the put can succeed with one replica on `home-a`.
+It never uses an unlisted segment for the second replica.
+
+A failed allocation on the allowed segments does not trigger pool-wide
+eviction. Below the global memory high watermark, retries can keep returning
+`NO_AVAILABLE_HANDLE` until space becomes available on a listed segment,
+for example after the caller removes an object. Normal high-watermark
+eviction still applies.
 
 The field uses version 8 of the compatible RPC extensions.
 Use it with memory-only put requests. `batch_piece_put` returns
