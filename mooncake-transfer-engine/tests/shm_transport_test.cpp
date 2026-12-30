@@ -1211,7 +1211,6 @@ TEST_F(ShmRoutingTest, ReuseLoopDoesNotSkipMixedProtocolOffsets) {
 }
 #endif
 
-
 TEST(ShmTransportTest, SubmitTransferNullPointerIsAtomicAndBatchFreeable) {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     ScopedShmFile shm_file(page_size);
