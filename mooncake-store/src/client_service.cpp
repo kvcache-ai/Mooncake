@@ -672,10 +672,15 @@ Client::~Client() {
         if (!result) {
             LOG(ERROR) << "Failed to unmount segment in destructor: "
                        << toString(result.error());
+            // The caller frees the segment next, and a shared engine outlives
+            // this client. MNNVL keeps the backing when its cleanup fails.
+            if (protocol_ != "mnnvl")
+                gracefully_unmounting_segments_copy.emplace_back(segment);
         }
     }
 
-    // Unregister gracefully unmounting segments: master already has timer
+    // Unregister gracefully unmounting segments (master already has timer) and
+    // segments whose unmount failed above
     std::unordered_set<UUID, boost::hash<UUID>> failed_mnnvl_cleanup;
     for (auto& segment : gracefully_unmounting_segments_copy) {
         if (protocol_ == "mnnvl") {
