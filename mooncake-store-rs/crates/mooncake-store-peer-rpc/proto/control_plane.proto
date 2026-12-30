@@ -17,12 +17,17 @@ service ControlPlaneService {
   rpc Release(ReleaseRequest) returns (ReleaseReply);
   rpc BatchRelease(BatchReleaseRequest) returns (BatchReleaseReply);
   rpc ListRoutesByReplicaOwner(ListRoutesByReplicaOwnerRequest) returns (ListRoutesByReplicaOwnerReply);
+  rpc ListRoutesByColdBacking(ListRoutesByColdBackingRequest) returns (ListRoutesByReplicaOwnerReply);
   rpc GetAllocationRouteReferences(GetAllocationRouteReferencesRequest) returns (GetAllocationRouteReferencesReply);
   rpc BatchReportRouteHits(BatchReportRouteHitsRequest) returns (BatchReportRouteHitsReply);
   rpc BatchTrackReplicaRoutes(BatchTrackReplicaRoutesRequest) returns (BatchTrackReplicaRoutesReply);
   rpc BatchNotifyDeletePending(BatchNotifyDeletePendingRequest) returns (BatchNotifyDeletePendingReply);
   rpc SubmitMigrationTask(SubmitMigrationTaskRequest) returns (SubmitMigrationTaskReply);
   rpc GetMigrationExecutionStatus(GetMigrationExecutionStatusRequest) returns (GetMigrationExecutionStatusReply);
+  rpc SubmitRouteMigration(SubmitMigrationTaskRequest) returns (RouteMigrationTask);
+  rpc GetRouteMigration(GetRouteMigrationRequest) returns (RouteMigrationTask);
+  rpc CancelRouteMigration(GetRouteMigrationRequest) returns (RouteMigrationTask);
+  rpc ListRouteMigrations(ListRouteMigrationsRequest) returns (ListRouteMigrationsReply);
   rpc TriggerColdTierOffload(TriggerColdTierOffloadRequest) returns (TriggerColdTierOffloadReply);
   rpc ManualColdTierGc(ManualColdTierGcRequest) returns (ManualColdTierGcReply);
   rpc ManualColdTierFree(ManualColdTierFreeRequest) returns (ManualColdTierFreeReply);
@@ -87,6 +92,9 @@ enum MigrationMode {
   MIGRATION_MODE_UNSPECIFIED = 0;
   MIGRATION_MODE_COPY = 1;
   MIGRATION_MODE_MOVE = 2;
+  MIGRATION_MODE_DRAIN = 3;
+  // Executor-only move. source_segment identifies the device being drained.
+  MIGRATION_MODE_DRAIN_MOVE = 4;
 }
 
 enum MigrationExecutionState {
@@ -97,7 +105,7 @@ enum MigrationExecutionState {
   MIGRATION_EXECUTION_STATE_DISPATCHING = 2;
   // Executor helper runtime is actively executing migration work.
   MIGRATION_EXECUTION_STATE_RUNNING = 3;
-  // Reserved for future executor-local retry support. P1 retries are admin-owned.
+  // The coordinating Store node schedules another attempt after backoff.
   MIGRATION_EXECUTION_STATE_RETRY_WAIT = 4;
   MIGRATION_EXECUTION_STATE_SUCCEEDED = 5;
   MIGRATION_EXECUTION_STATE_FAILED = 6;
@@ -384,6 +392,14 @@ message ListRoutesByReplicaOwnerRequest {
   optional uint64 snapshot_epoch = 6;
 }
 
+message ListRoutesByColdBackingRequest {
+  string namespace = 1;
+  string authority = 2;
+  string cold_tier_id = 3;
+  optional string cursor = 4;
+  uint32 limit = 5;
+}
+
 message ListRoutesByReplicaOwnerReply {
   repeated ObjectRoute routes = 1;
   ErrorDetail error = 2;
@@ -465,7 +481,7 @@ message SubmitMigrationTaskRequest {
   string source_segment = 6;
   repeated string target_segments = 7;
   string task_executor = 8;
-  // Admin-owned retry budget. P1 executor implementations do not retry a submitted execution.
+  // Maximum retries for the Store-node migration task. Zero uses the node default.
   uint64 max_retries = 9;
   // Optional domain scope. Empty means the default domain.
   string domain = 10;
@@ -487,10 +503,47 @@ message GetMigrationExecutionStatusRequest {
 message GetMigrationExecutionStatusReply {
   string execution_id = 1;
   MigrationExecutionState state = 2;
-  // Executor-local attempt count. P1 reports 0 before dispatch and 1 after dispatch.
+  // Executor-local attempt count for one dispatched execution.
   uint32 attempts = 3;
   string last_error = 4;
   ErrorDetail error = 5;
+}
+
+message GetRouteMigrationRequest {
+  string task_id = 1;
+}
+
+message ListRouteMigrationsRequest {
+  string after_id = 1;
+  uint32 limit = 2;
+}
+
+message DrainProgress {
+  string phase = 1;
+  uint64 scanned = 2;
+  uint64 migrated = 3;
+  uint64 reclaimed = 4;
+  uint64 in_flight = 5;
+}
+
+message RouteMigrationTask {
+  string task_id = 1;
+  SubmitMigrationTaskRequest request = 2;
+  MigrationExecutionState state = 3;
+  uint32 attempts = 4;
+  string execution_id = 5;
+  uint64 next_retry_at_ms = 6;
+  string last_error = 7;
+  uint64 created_at_ms = 8;
+  uint64 updated_at_ms = 9;
+  ErrorDetail error = 10;
+  DrainProgress drain = 11;
+}
+
+message ListRouteMigrationsReply {
+  repeated RouteMigrationTask tasks = 1;
+  ErrorDetail error = 2;
+  string next_cursor = 3;
 }
 
 message SegmentTargetChunk {

@@ -3759,6 +3759,8 @@ class _StructuredObjectLayer:
         """
 
         resolved = []
+        validated = []
+        range_count = 0
         results: list[StructuredObjectResult] = []
         occupied: list[tuple[int, int]] = []
         for spec, ranges, destinations in requests:
@@ -3766,7 +3768,7 @@ class _StructuredObjectLayer:
             metadata, buffers, selected = self._range_read_inputs(spec, destinations)
             # Validate the complete request before any transfer. The range
             # budget below only limits execution and must not weaken checks.
-            _prepare_member_ranges(
+            plans = _prepare_member_ranges(
                 metadata,
                 buffers,
                 selected,
@@ -3774,6 +3776,14 @@ class _StructuredObjectLayer:
                 destinations,
                 seen_intervals=occupied,
             )
+            # Only keep plans for a single transfer. Larger batches need
+            # chunk-specific plans and must not retain all of them at once.
+            range_count += len(ranged)
+            if range_count <= MAX_MATRIX_RANGES:
+                validated.append(plans)
+            else:
+                validated.clear()
+                del plans
             resolved.append((metadata, buffers, selected, ranged, destinations))
             results.append(
                 StructuredObjectResult(
@@ -3781,6 +3791,7 @@ class _StructuredObjectLayer:
                 )
             )
         _reject_overlapping_destinations(occupied)
+        del occupied
         prepared: list[tuple[Any, list[str], PreparedStructuredMemberRanges]] = []
         pending = 0
 
@@ -3794,21 +3805,26 @@ class _StructuredObjectLayer:
             prepared.clear()
             pending = 0
 
-        for metadata, buffers, selected, ranged, destinations in resolved:
+        for index, (metadata, buffers, selected, ranged, destinations) in enumerate(
+            resolved
+        ):
             offset = 0
             total = len(ranged)
             while offset < total:
                 count = min(MAX_MATRIX_RANGES - pending, total - offset)
-                chunk = ranged[offset : offset + count]
-                members = {span.member_name for span in chunk}
-                plans = _prepare_member_ranges(
-                    metadata,
-                    buffers,
-                    selected,
-                    chunk,
-                    {name: destinations[name] for name in members},
-                    seen_intervals=[],
-                )
+                if validated:
+                    plans = validated[index]
+                else:
+                    chunk = ranged[offset : offset + count]
+                    members = {span.member_name for span in chunk}
+                    plans = _prepare_member_ranges(
+                        metadata,
+                        buffers,
+                        selected,
+                        chunk,
+                        {name: destinations[name] for name in members},
+                        seen_intervals=[],
+                    )
                 for name, plan in plans.items():
                     prepared.append(
                         (

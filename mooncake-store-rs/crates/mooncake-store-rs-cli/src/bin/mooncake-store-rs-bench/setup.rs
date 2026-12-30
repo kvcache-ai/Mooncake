@@ -6,7 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mooncake_store_client::{MooncakeCompatibilityFacade, StoreClient};
-use mooncake_store_core::{ClientLease, ClientLifecycleState, MetadataBackend, RouteControlMode};
+use mooncake_store_core::MetadataBackend;
+use mooncake_store_core::{ClientLease, ClientLifecycleState, RouteControlMode};
 use mooncake_store_rs_metadata::{MetadataKeyspace, RedisMetadataBackend, RedisMetadataConfig};
 use mooncake_store_rs_runtime::{CompatRuntime, CompatRuntimeArgs, CompatSetupArgs};
 use tracing::{debug, info, trace, warn};
