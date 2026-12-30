@@ -9434,6 +9434,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
     auto* writer = InstallGatedWriter(service, backend);
     ASSERT_NE(nullptr, writer);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     auto acquired =
         service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
             .identity = identity,
@@ -9560,6 +9561,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_EQ(ErrorCode::OK,
               MasterServiceTestPeer(*service).SetBatchOpLogBackendForTesting(
                   backend));
+    ASSERT_EQ(ErrorCode::OK, service->Start());
     const auto acquired =
         service->AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
             .identity = identity,
