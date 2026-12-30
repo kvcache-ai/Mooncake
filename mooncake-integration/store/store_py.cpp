@@ -64,6 +64,26 @@ std::string compressed_storage_key(const std::string &key) {
     return "__mc_codec__/deflate-raw-v1/" + key;
 }
 
+bool valid_host_destination(const device::RuntimeAccelerator &devices,
+                            uintptr_t ptr, size_t capacity) {
+    if (!ptr) return capacity == 0;
+    return !devices.FindDeviceForPointer(reinterpret_cast<void *>(ptr));
+}
+
+int64_t decode_compressed_into(const std::shared_ptr<BufferHandle> &handle,
+                               const device::RuntimeAccelerator &devices,
+                               compression::Backend backend, uintptr_t ptr,
+                               size_t capacity) {
+    if (!handle) return toInt(ErrorCode::OBJECT_NOT_FOUND);
+    if (devices.FindDeviceForPointer(handle->ptr()))
+        return toInt(ErrorCode::INVALID_PARAMS);
+    auto result = compression::DecodeInto(
+        {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
+        reinterpret_cast<void *>(ptr), capacity);
+    if (!result) return toInt(result.error());
+    return static_cast<int64_t>(*result);
+}
+
 std::string compression_result(compression::Result result,
                                std::optional<size_t> index = std::nullopt) {
     if (result) return std::move(*result);
@@ -1481,11 +1501,12 @@ class MooncakeStorePyWrapper {
         const std::string &key, py::object tensor,
         const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Group and HCA hints are per shard. Session, residency affinity and
-        // KV cache kind describe the source tensor.
+        // Group and HCA hints are per shard. Session, prefix position,
+        // residency affinity and KV cache kind describe the source tensor.
         if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
             (config.residency_affinity_ids &&
-             config.residency_affinity_ids->size() != 1))
+             config.residency_affinity_ids->size() != 1) ||
+            (config.prefix_positions && config.prefix_positions->size() != 1))
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         try {
             ReplicateConfig tp_config = config;
@@ -1496,6 +1517,10 @@ class MooncakeStorePyWrapper {
             if (config.residency_affinity_ids) {
                 tp_config.residency_affinity_ids = std::vector<std::string>(
                     tp_size, config.residency_affinity_ids->front());
+            }
+            if (config.prefix_positions) {
+                tp_config.prefix_positions =
+                    std::vector<uint64_t>(tp_size, config.PrefixPosition());
             }
             if (!tp_config.HasValidKeyHints(tp_size))
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -3155,6 +3180,21 @@ NB_MODULE(_store, m) {
                 config.session_ids = std::move(session_ids);
             })
         .def_prop_rw(
+            "prefix_positions",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<uint64_t>> {
+                if (!config.prefix_positions) return std::nullopt;
+                return *config.prefix_positions;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<uint64_t>> positions) {
+                if (!positions) {
+                    config.prefix_positions.reset();
+                    return;
+                }
+                config.prefix_positions = std::move(*positions);
+            })
+        .def_prop_rw(
             "residency_affinity_ids",
             [](const ReplicateConfig &config)
                 -> std::optional<std::vector<std::string>> {
@@ -3660,6 +3700,72 @@ NB_MODULE(_store, m) {
                 return decode_compressed(handle, engine, max_output);
             },
             py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
+        .def(
+            "get_compressed_into",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               uintptr_t buffer_ptr, size_t capacity,
+               const std::string &backend) -> int64_t {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                auto engine = compression_backend(backend);
+                auto physical = compressed_storage_key(key);
+                py::gil_scoped_release release;
+                auto devices =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                if (!valid_host_destination(devices, buffer_ptr, capacity))
+                    return toInt(ErrorCode::INVALID_PARAMS);
+                return decode_compressed_into(op.client->get_buffer(physical),
+                                              devices, engine, buffer_ptr,
+                                              capacity);
+            },
+            py::arg("key"), py::arg("buffer_ptr"), py::arg("capacity"),
+            py::arg("backend") = "cpu")
+        .def(
+            "batch_get_compressed_into",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<uintptr_t> &buffer_ptrs,
+               const std::vector<size_t> &capacities,
+               const std::string &backend) {
+                MooncakeStorePyWrapper::KvOperation op(self);
+                if (keys.size() != buffer_ptrs.size() ||
+                    keys.size() != capacities.size())
+                    throw std::invalid_argument("KV batch length mismatch");
+                auto engine = compression_backend(backend);
+                py::gil_scoped_release release;
+                std::vector<int64_t> results(keys.size(),
+                                             toInt(ErrorCode::INVALID_PARAMS));
+                auto devices =
+                    device::GetAcceleratorRegistry().RuntimeAccelerators();
+                std::vector<std::string> physical;
+                std::vector<size_t> indices;
+                physical.reserve(keys.size());
+                indices.reserve(keys.size());
+                for (size_t index = 0; index < keys.size(); ++index) {
+                    auto key = compressed_storage_key(keys[index]);
+                    if (!valid_host_destination(devices, buffer_ptrs[index],
+                                                capacities[index]))
+                        continue;
+                    indices.push_back(index);
+                    physical.push_back(std::move(key));
+                }
+                if (physical.empty()) return results;
+                auto handles = op.client->batch_get_buffer(physical);
+                if (handles.size() != indices.size()) {
+                    for (auto index : indices)
+                        results[index] = toInt(ErrorCode::INTERNAL_ERROR);
+                    return results;
+                }
+                for (size_t item = 0; item < handles.size(); ++item) {
+                    const auto index = indices[item];
+                    results[index] = decode_compressed_into(
+                        handles[item], devices, engine, buffer_ptrs[index],
+                        capacities[index]);
+                    handles[item].reset();
+                }
+                return results;
+            },
+            py::arg("keys"), py::arg("buffer_ptrs"), py::arg("capacities"),
+            py::arg("backend") = "cpu")
         .def(
             "put_compressed_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,

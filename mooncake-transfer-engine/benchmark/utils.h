@@ -103,6 +103,7 @@ struct XferBenchConfig {
     static std::string target_access;
     static size_t target_window_size;
     static std::string addr_layout;
+    static std::string write_layout;
     static std::string qos_classes;
     static std::string qos_classes_json;
     static std::string workload_classes_json;
@@ -131,6 +132,32 @@ struct XferBenchConfig {
     // TENT DRAM allocation: -1 retains all configured nodes, >=0 selects one.
     static int local_numa_id;
     static int target_gpu_id;
+};
+
+struct WriteRange {
+    uint64_t source_offset;
+    uint64_t target_offset;
+    uint64_t length;
+};
+
+struct WriteLayout {
+    std::vector<WriteRange> ranges;
+    uint64_t source_span = 0;
+    uint64_t target_span = 0;
+    uint64_t payload_bytes = 0;
+};
+
+// Non-owning view for one submission. Parallel builders use the original
+// batch index even when the engine asks for a subrange.
+struct BatchLayout {
+    const uint64_t* offsets = nullptr;
+    const WriteRange* ranges = nullptr;
+
+    WriteRange at(size_t i, uint64_t block_size) const {
+        if (ranges) return ranges[i];
+        const uint64_t offset = offsets ? offsets[i] : block_size * i;
+        return {offset, offset, block_size};
+    }
 };
 
 struct XferMetricStats {
@@ -241,7 +268,8 @@ std::string coldPhaseLine(const std::string& role);
 void printStatsHeader();
 
 void printStats(size_t block_size, size_t batch_size,
-                const XferBenchStats& stats, int num_threads);
+                const XferBenchStats& stats, int num_threads,
+                uint64_t layout_payload = 0);
 
 void printDeadlineGroupStats(const char* group, size_t block_size,
                              size_t batch_size, const XferBenchStats& stats,

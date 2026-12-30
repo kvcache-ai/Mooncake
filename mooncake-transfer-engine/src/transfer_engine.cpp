@@ -350,6 +350,10 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
     return impl_->getBatchTransferStatus(batch_id, status);
 }
 
+Status TransferEngine::waitBatchOnStream(BatchID, void*) {
+    return Status::NotImplemented("waitBatchOnStream requires TENT");
+}
+
 int TransferEngine::completionFd() const { return impl_->completionFd(); }
 
 Status TransferEngine::enableBatchCompletionNotification(BatchID batch_id) {
@@ -1209,6 +1213,19 @@ Status TransferEngine::getBatchTransferStatus(BatchID batch_id,
             return Status::OK();
     } else
         return impl_->getBatchTransferStatus(batch_id, status);
+}
+
+Status TransferEngine::waitBatchOnStream(BatchID batch_id, void* stream) {
+    if (!use_tent_ || !impl_tent_) {
+        return Status::NotImplemented("waitBatchOnStream requires TENT");
+    }
+    auto status = impl_tent_->waitBatchOnStream(batch_id, stream);
+    if (status.ok()) return Status::OK();
+    if (status.IsInvalidArgument())
+        return Status::InvalidArgument(status.message());
+    if (status.IsNotImplemented())
+        return Status::NotImplemented(status.message());
+    return Status::Context(status.ToString());
 }
 
 int TransferEngine::completionFd() const {

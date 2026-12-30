@@ -283,7 +283,7 @@ impl RouteDirectory for LostColdCasReply {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         if let (Some(delayed), Some(route)) = (&self.delayed, next) {
             if self
                 .inner
@@ -307,8 +307,7 @@ impl RouteDirectory for LostColdCasReply {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let results = requests
             .iter()
             .map(|r| {
@@ -379,8 +378,9 @@ fn check_cold_cas_reply(delay_restore: bool) {
         );
         assert_eq!(backend.get_object(backing).unwrap(), Some(vec![17; 32]));
         let usage = client
-            .metadata
-            .get_cold_tier_device(&device)
+            .storage_owner
+            .cold_tier_devices
+            .get_device(&device)
             .unwrap()
             .unwrap();
         assert_eq!((usage.used_bytes, usage.reserved_bytes), (0, 32));

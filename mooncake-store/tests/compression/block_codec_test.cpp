@@ -11,6 +11,7 @@
 using mooncake::ErrorCode;
 using mooncake::compression::Backend;
 using mooncake::compression::Decode;
+using mooncake::compression::DecodeInto;
 
 namespace {
 void Require(bool condition, const char* what) {
@@ -75,6 +76,32 @@ int main(int argc, char** argv) {
         value.append("partial block");
 
         const auto frame = Encode(value, backend).value();
+        std::string target(value.size() + 2, '#');
+        auto short_read =
+            DecodeInto(frame, backend, target.data() + 1, value.size() - 1);
+        Require(!short_read &&
+                    short_read.error() == ErrorCode::BUFFER_OVERFLOW &&
+                    target.find_first_not_of('#') == std::string::npos,
+                "short destination modified");
+        Require(DecodeInto(frame, backend, target.data() + 1,
+                           value.size() + 1) == value.size() &&
+                    target == "#" + value + "#",
+                "direct decode mismatch");
+        for (size_t capacity : {size_t{0}, value.size() - 1, value.size()}) {
+            auto invalid = DecodeInto(frame, backend, nullptr, capacity);
+            Require(!invalid && invalid.error() == ErrorCode::INVALID_PARAMS,
+                    "null output must take precedence over capacity");
+        }
+        Require(
+            DecodeInto(Encode("", backend).value(), backend, nullptr, 0) == 0,
+            "empty output");
+        auto bad_crc = frame;
+        bad_crc[12] ^= 1;
+        auto crc_result =
+            DecodeInto(bad_crc, backend, target.data(), target.size());
+        Require(
+            !crc_result && crc_result.error() == ErrorCode::CHECKSUM_MISMATCH,
+            "direct decode skipped checksum");
         Require(frame[6] == 0, "unexpected checksum flag");
         auto legacy = frame;
         legacy[6] = 0;

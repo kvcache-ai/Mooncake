@@ -19,10 +19,12 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,6 +40,7 @@
 
 namespace mooncake {
 namespace tent {
+class BootstrapConfig;
 class RdmaContext;
 class RdmaEndPoint;
 class Workers;
@@ -69,7 +72,14 @@ class RdmaTransport : public Transport {
     virtual Status install(std::string& local_segment_name,
                            std::shared_ptr<ControlService> metadata,
                            std::shared_ptr<Topology> local_topology,
-                           std::shared_ptr<Config> conf = nullptr);
+                           std::shared_ptr<Config> conf = nullptr) override;
+
+    Status installWithConfig(std::string& local_segment_name,
+                             std::shared_ptr<ControlService> metadata,
+                             std::shared_ptr<Topology> local_topology,
+                             std::shared_ptr<Config> conf,
+                             const TentConfigBundle& bundle,
+                             ConfigResolver& resolver) override;
 
     virtual Status uninstall();
 
@@ -81,6 +91,9 @@ class RdmaTransport : public Transport {
 
     virtual Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list);
+
+    Status submitTransferRange(SubBatchRef batch,
+                               std::span<const Request> request_list) override;
 
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus& status);
@@ -137,6 +150,13 @@ class RdmaTransport : public Transport {
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
+    Status configureLaneCount(const BootstrapConfig& config,
+                              ConfigResolver& resolver);
+    Status convertConfToRdmaParams(const TentConfigBundle& bundle,
+                                   ConfigResolver& resolver);
+    void observeDeviceSettings(ConfigResolver& resolver) const;
+    void recordSettings(ConfigResolver& resolver) const;
+
     // Builds context_set_ with one slot per NicID; returns how many RNICs
     // came up. Remaining slots hold inert contexts.
     size_t initializeContexts();
@@ -236,8 +256,16 @@ class RdmaTransport : public Transport {
 
     // Notification worker thread
     void notifyWorkerThread();
+    bool canSleepOnNotifyEvents();
+    bool waitForNotifyCompletions();
+    void fallBackToNotifyPolling(const std::string& reason);
+    void drainNotifyEvents();
     std::thread notify_worker_;
     std::atomic<bool> notify_worker_running_;
+    int notify_wakeup_fd_ = -1;
+    bool notify_sleep_on_events_ = false;
+    static constexpr auto kNotifyIdleSpin = std::chrono::milliseconds(100);
+    static constexpr int kNotifyWaitTimeoutMs = 100;
     int notify_poll_interval_us_;                   // Adaptive polling interval
     static constexpr int kNotifyMinPollUs = 100;    // 100us
     static constexpr int kNotifyMaxPollUs = 10000;  // 10ms

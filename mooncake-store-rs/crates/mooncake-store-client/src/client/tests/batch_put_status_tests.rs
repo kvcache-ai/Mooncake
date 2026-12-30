@@ -6,7 +6,7 @@ fn routed_status_writer(
 ) -> (StoreClient, StoreClient, Arc<TestTransport>) {
     let storage_transport = Arc::new(TestTransport::new(&format!("{name}-storage-segment")));
     let writer_transport = Arc::new(storage_transport.peer(&format!("{name}-writer-segment")));
-    let storage = StoreClientBuilder::new(metadata.clone(), format!("{name}-storage"))
+    let storage = StoreClientBuilder::new_embedded(metadata.clone(), format!("{name}-storage"))
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -17,7 +17,7 @@ fn routed_status_writer(
     storage
         .register_local_memory()
         .expect("storage should register");
-    let writer = StoreClientBuilder::new(metadata.clone(), name)
+    let writer = StoreClientBuilder::new_embedded(metadata.clone(), name)
         .state(ClientLifecycleState::Active)
         .label("storage", "false")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -399,7 +399,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
+    ) -> mooncake_store_core::Result<CasResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(delayed) = &self.delayed {
             if *key == self.key && delayed.set(next.unwrap().clone()).is_ok() {
@@ -423,8 +423,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.delayed.is_some() || (self.version_retry && call > 0) {
             self.inner
@@ -435,7 +434,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
             .iter()
             .map(|request| {
                 if request.key == self.key && self.version_retry {
-                    Ok(mooncake_store_core::CasResult {
+                    Ok(CasResult {
                         applied: false,
                         current: None,
                         delete_version: None,
@@ -662,7 +661,10 @@ fn delayed_unknown_put() -> (
         replica.allocation_id
     );
     assert_eq!(client.allocator.lock().unknown_bytes, 64);
-    assert_eq!(client.next_pending_publish_deadline_ms(), None);
+    assert_eq!(
+        client.allocator.lock().next_pending_deadline_ms(now_ms()),
+        None
+    );
     assert!(client.put("blocked", b"x").is_err());
     (client, metadata, route, span)
 }
@@ -682,7 +684,7 @@ fn wait_for_unknown_put(mut done: impl FnMut() -> bool) {
 fn route_cas_unknown_preserves_delayed_publication_after_missing_reads() {
     let (client, metadata, route, span) = delayed_unknown_put();
     let result = metadata
-        .compare_and_swap_object_route(&route.key, None, Some(&route))
+        .compare_exchange(&route.key, None, Some(&route))
         .unwrap();
     assert!(result.applied);
     let replica = &route.replicas[0];
@@ -709,7 +711,7 @@ fn route_cas_unknown_survives_intervening_insert_and_delete() {
     competing.replicas = client.query_route("donor").unwrap().unwrap().replicas;
     let cas = |expected, next| {
         metadata
-            .compare_and_swap_object_route(&route.key, expected, next)
+            .compare_exchange(&route.key, expected, next)
             .unwrap()
             .applied
     };
