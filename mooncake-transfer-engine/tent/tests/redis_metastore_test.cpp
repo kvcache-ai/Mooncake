@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -149,7 +150,8 @@ TEST(RedisMetaStore, ConcurrentAccessIsSerialized) {
 class FakeRedisServer {
    public:
     // kError answers every command with an error, kSilent does not answer.
-    enum class Mode { kAnswer, kError, kSilent };
+    // kReset closes and resets a connection when a command begins to arrive.
+    enum class Mode { kAnswer, kError, kSilent, kReset };
 
     ~FakeRedisServer() { stop(); }
 
@@ -190,6 +192,17 @@ class FakeRedisServer {
         for (auto &[fd, input] : inputs_) ::shutdown(fd, SHUT_RDWR);
     }
 
+    // Sends an error to every connection and closes it, as a server does that
+    // gives up on a client. Returns once that is done: the client then has the
+    // error and the end of the stream before it sends its next command.
+    bool closeWithError() { return closeAll(Close::kWithError); }
+
+    // Closes every connection and then resets it. A client is left like this
+    // when the server closed its connection a while ago and has forgotten it,
+    // and a TCP keepalive probe of the client has been answered with a reset.
+    // Returns once that is done.
+    bool closeThenReset() { return closeAll(Close::kThenReset); }
+
     // Closes every connection and ignores new ones, as if the host were gone:
     // once the accept queue is full, the kernel drops further SYNs. Returns
     // false if that did not happen.
@@ -222,7 +235,21 @@ class FakeRedisServer {
     }
 
    private:
+    enum class Close { kNone, kWithError, kThenReset };
+
     sockaddr *address() { return reinterpret_cast<sockaddr *>(&address_); }
+
+    // Has the worker close every connection, and waits until it has.
+    bool closeAll(Close how) {
+        close_request_ = how;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (close_request_ != Close::kNone) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
 
     void stopServing() {
         serving_ = false;
@@ -235,6 +262,20 @@ class FakeRedisServer {
             for (auto &[fd, input] : inputs_) fds.push_back({fd, POLLIN, 0});
             ::poll(fds.data(), fds.size(), 10);
             std::lock_guard<std::mutex> lock(mutex_);
+            if (close_request_ != Close::kNone) {
+                const std::string reply = "-ERR closed by the test\r\n";
+                for (auto &[fd, input] : inputs_) {
+                    if (close_request_ == Close::kWithError) {
+                        ::send(fd, reply.data(), reply.size(), MSG_NOSIGNAL);
+                    } else {
+                        endStream(fd);
+                    }
+                    ::close(fd);
+                }
+                inputs_.clear();
+                close_request_ = Close::kNone;
+                continue;
+            }
             if (fds[0].revents) {
                 inputs_.emplace(::accept(listen_fd_, nullptr, nullptr), "");
                 ++accepted_;
@@ -250,8 +291,20 @@ class FakeRedisServer {
         inputs_.clear();
     }
 
-    // Returns false once the connection is closed.
+    // Ends the stream to the client. The close() that has to follow then resets
+    // the connection.
+    static void endStream(int fd) {
+        ::shutdown(fd, SHUT_WR);
+        const linger reset{1, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+    }
+
+    // Returns false if the connection has to be closed.
     bool handleInput(int fd) {
+        if (mode_ == Mode::kReset) {
+            endStream(fd);
+            return false;
+        }
         char chunk[4096];
         const ssize_t received = ::recv(fd, chunk, sizeof(chunk), 0);
         if (received < 0) commands_.push_back("(reset)");
@@ -291,6 +344,7 @@ class FakeRedisServer {
     std::atomic<bool> serving_{false};
     std::atomic<Mode> mode_{Mode::kAnswer};
     std::atomic<int> accepted_{0};
+    std::atomic<Close> close_request_{Close::kNone};
     std::mutex mutex_;                           // guards the rest
     std::map<int, std::string> inputs_;          // changed by worker_ only
     std::map<std::string, std::string> values_;  // as the reply to GET
@@ -330,6 +384,31 @@ class LogCollector : public google::LogSink {
     std::vector<std::string> messages_;
 };
 
+// Puts the action for SIGPIPE and this thread's signal mask back when a test
+// ends, also when a failed assertion ends it early. A SIGPIPE that is still
+// pending then is taken first, so that restoring the mask does not deliver it.
+class SigpipeStateRestorer {
+   public:
+    SigpipeStateRestorer() {
+        sigaction(SIGPIPE, nullptr, &action_);
+        pthread_sigmask(SIG_SETMASK, nullptr, &mask_);
+    }
+    ~SigpipeStateRestorer() {
+        sigset_t sigpipe;
+        sigemptyset(&sigpipe);
+        sigaddset(&sigpipe, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &sigpipe, nullptr);
+        const timespec no_wait{0, 0};
+        sigtimedwait(&sigpipe, nullptr, &no_wait);
+        sigaction(SIGPIPE, &action_, nullptr);
+        pthread_sigmask(SIG_SETMASK, &mask_, nullptr);
+    }
+
+   private:
+    struct sigaction action_{};
+    sigset_t mask_;
+};
+
 class RedisMetaStoreReconnectTest : public ::testing::Test {
    protected:
     using Clock = std::chrono::steady_clock;
@@ -337,13 +416,7 @@ class RedisMetaStoreReconnectTest : public ::testing::Test {
 
     static constexpr const char *kKey = "segment/key";
 
-    void SetUp() override {
-        // hiredis writes without MSG_NOSIGNAL, so using a connection that the
-        // server has reset raises SIGPIPE. The engine ignores it process-wide
-        // through its RPC library, which this test does not link.
-        std::signal(SIGPIPE, SIG_IGN);
-        ASSERT_TRUE(server_.start());
-    }
+    void SetUp() override { ASSERT_TRUE(server_.start()); }
 
     void connectStore(const std::string &username = "",
                       const std::string &password = "", uint8_t db_index = 0) {
@@ -358,6 +431,36 @@ class RedisMetaStoreReconnectTest : public ::testing::Test {
         std::string value;
         return store_.get(kKey, value).ok() && value == "value";
     }
+
+    // Installs a handler for SIGPIPE, as an application may have one, that
+    // notes whether the signal reached it.
+    void watchSigpipe() {
+        struct sigaction watch{};
+        watch.sa_handler = noteSigpipe;
+        sigemptyset(&watch.sa_mask);
+        sigpipe_delivered_ = 0;
+        ASSERT_EQ(sigaction(SIGPIPE, &watch, nullptr), 0);
+    }
+
+    // The signal did not reach the application, its handler is still the one
+    // installed, and the caller is left with the signal mask it had and with
+    // no SIGPIPE pending.
+    void expectSigpipeKeptAway(const sigset_t &mask_before) {
+        EXPECT_EQ(sigpipe_delivered_, 0);
+        struct sigaction now{};
+        ASSERT_EQ(sigaction(SIGPIPE, nullptr, &now), 0);
+        EXPECT_TRUE(now.sa_handler == noteSigpipe);
+        sigset_t mask_after;
+        sigset_t pending;
+        ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &mask_after), 0);
+        EXPECT_EQ(sigismember(&mask_after, SIGPIPE),
+                  sigismember(&mask_before, SIGPIPE));
+        ASSERT_EQ(sigpending(&pending), 0);
+        EXPECT_EQ(sigismember(&pending, SIGPIPE), 0);
+    }
+
+    static void noteSigpipe(int) { sigpipe_delivered_ = 1; }
+    static inline volatile std::sig_atomic_t sigpipe_delivered_ = 0;
 
     // Seconds a get() took that is expected to fail.
     double timeFailingGet() {
@@ -522,6 +625,100 @@ TEST_F(RedisMetaStoreReconnectTest, ErrorOnNewConnectionThenSuccess) {
     EXPECT_TRUE(getSucceeds());
     EXPECT_EQ(server_.acceptedConnections(), 3);
     EXPECT_EQ(log.count("Reconnected to Redis"), 2u);
+}
+
+// hiredis writes without MSG_NOSIGNAL, so a write to a connection that the
+// server has closed can raise SIGPIPE. In the tests below it does. The signal
+// must not reach the application: not a handler of its own, and not the
+// default action, which would end the process. Nor may the store change the
+// handler or the caller's signal mask to get there.
+
+// The server sends an error and closes the connection while the store is idle.
+// The next command reads that error, so the store keeps the connection, and
+// the command after it is written to a closed socket.
+TEST_F(RedisMetaStoreReconnectTest, WriteToClosedConnectionKeepsSigpipeAway) {
+    SigpipeStateRestorer restorer;
+    // Taken before the store has done anything, connect() included.
+    sigset_t mask_before;
+    ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &mask_before), 0);
+    ASSERT_NO_FATAL_FAILURE(watchSigpipe());
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+
+    ASSERT_TRUE(server_.closeWithError());
+    EXPECT_FALSE(getSucceeds());  // reads the error that was waiting
+    EXPECT_TRUE(getSucceeds());   // the write fails, the store reconnects
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+    expectSigpipeKeptAway(mask_before);
+}
+
+// The server closes the connection while the store is idle, and the connection
+// is reset before the store uses it again, as a keepalive probe leaves it. The
+// first command is then written to a closed socket already.
+TEST_F(RedisMetaStoreReconnectTest, FirstWriteAfterResetKeepsSigpipeAway) {
+    SigpipeStateRestorer restorer;
+    sigset_t mask_before;
+    ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &mask_before), 0);
+    ASSERT_NO_FATAL_FAILURE(watchSigpipe());
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+
+    ASSERT_TRUE(server_.closeThenReset());
+    EXPECT_TRUE(getSucceeds());  // the write fails, the store reconnects
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+    expectSigpipeKeptAway(mask_before);
+
+    // Once more for a caller that has blocked SIGPIPE itself. The signal must
+    // not be left pending for it either.
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &sigpipe, nullptr), 0);
+    ASSERT_TRUE(server_.closeThenReset());
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 3);
+    expectSigpipeKeptAway(sigpipe);
+}
+
+// AUTH and SELECT are not sent by runCommand(). This password does not fit into
+// the socket buffers, so the store is still writing AUTH when the server, which
+// has seen the beginning of it, closes and resets the connection. The rest of
+// AUTH is then written to a closed socket.
+TEST_F(RedisMetaStoreReconnectTest, AuthToClosedConnectionKeepsSigpipeAway) {
+    SigpipeStateRestorer restorer;
+    sigset_t mask_before;
+    ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &mask_before), 0);
+    ASSERT_NO_FATAL_FAILURE(watchSigpipe());
+
+    server_.setMode(FakeRedisServer::Mode::kReset);
+    const std::string password(16 << 20, 'x');
+    const Status status = store_.connect(server_.endpoint(), password, 0);
+    EXPECT_NE(status.ToString().find("did not answer AUTH"), std::string::npos)
+        << status.ToString();
+    expectSigpipeKeptAway(mask_before);
+}
+
+// A SIGPIPE that the application has blocked and not taken yet is its own: the
+// store must leave it pending.
+TEST_F(RedisMetaStoreReconnectTest, PendingSigpipeOfTheApplicationIsKept) {
+    SigpipeStateRestorer restorer;
+    ASSERT_NO_FATAL_FAILURE(connectStore());
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &sigpipe, nullptr), 0);
+    ASSERT_EQ(pthread_kill(pthread_self(), SIGPIPE), 0);
+
+    // This command raises no signal itself, so what is pending after it can
+    // only be the one from above.
+    EXPECT_TRUE(getSucceeds());
+    sigset_t pending;
+    ASSERT_EQ(sigpending(&pending), 0);
+    EXPECT_EQ(sigismember(&pending, SIGPIPE), 1);
+
+    ASSERT_TRUE(server_.closeThenReset());
+    EXPECT_TRUE(getSucceeds());
+    EXPECT_EQ(server_.acceptedConnections(), 2);
+    ASSERT_EQ(sigpending(&pending), 0);
+    EXPECT_EQ(sigismember(&pending, SIGPIPE), 1);
 }
 
 // connect() after disconnect() is not a reconnect, whatever the state of the

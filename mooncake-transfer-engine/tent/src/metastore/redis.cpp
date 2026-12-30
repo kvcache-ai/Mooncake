@@ -15,9 +15,12 @@
 #include "tent/metastore/redis.h"
 
 #include <glog/logging.h>
+#include <signal.h>
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <ctime>
 #include <memory>
 
 namespace mooncake {
@@ -31,6 +34,54 @@ constexpr timeval kRedisTimeout{3, 0};
 
 constexpr std::chrono::seconds kMinReconnectDelay{1};
 constexpr std::chrono::seconds kMaxReconnectDelay{30};
+
+// hiredis writes to the socket without MSG_NOSIGNAL. A command on a connection
+// that the server has closed can therefore raise SIGPIPE, and the default
+// action for that signal ends the process. The store does not rely on the
+// application, or on another part of the engine, to ignore it: while an object
+// of this class exists, SIGPIPE is blocked for the calling thread, so the write
+// just fails with EPIPE, and the destructor takes the SIGPIPE that is pending
+// for the thread by then. The signal action of the process and the masks of
+// other threads stay as they are.
+//
+// A SIGPIPE that was pending before is left alone, and the one from the write
+// then stays pending as well. One that somebody sends to this thread or to the
+// whole process during the call may be taken too.
+class SigpipeBlock {
+   public:
+    SigpipeBlock() {
+        sigemptyset(&sigpipe_);
+        sigaddset(&sigpipe_, SIGPIPE);
+        blocked_ = pthread_sigmask(SIG_BLOCK, &sigpipe_, &old_mask_) == 0;
+        // Only a signal that was blocked before can be pending already.
+        if (blocked_ && sigismember(&old_mask_, SIGPIPE) == 1) {
+            sigset_t pending;
+            was_pending_ = sigpending(&pending) == 0 &&
+                           sigismember(&pending, SIGPIPE) == 1;
+        }
+    }
+
+    ~SigpipeBlock() {
+        if (!blocked_) return;
+        const int saved_errno = errno;
+        if (!was_pending_) {
+            // Takes the signal if there is one, and never waits for one.
+            const timespec no_wait{0, 0};
+            sigtimedwait(&sigpipe_, nullptr, &no_wait);
+        }
+        pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
+        errno = saved_errno;
+    }
+
+    SigpipeBlock(const SigpipeBlock &) = delete;
+    SigpipeBlock &operator=(const SigpipeBlock &) = delete;
+
+   private:
+    sigset_t sigpipe_;
+    sigset_t old_mask_;
+    bool blocked_ = false;
+    bool was_pending_ = false;
+};
 
 }  // namespace
 
@@ -121,6 +172,7 @@ void RedisMetaStore::deferReconnect(const Status &reason) {
 
 redisReply *RedisMetaStore::runCommand(const char *format, va_list ap) {
     if (!client_) return nullptr;
+    SigpipeBlock sigpipe_block;
     return static_cast<redisReply *>(redisvCommand(client_, format, ap));
 }
 
@@ -172,6 +224,8 @@ Status RedisMetaStore::connect(const std::string &endpoint,
 }
 
 Status RedisMetaStore::openConnection(bool reconnecting) {
+    // For AUTH and SELECT below.
+    SigpipeBlock sigpipe_block;
     auto hostname_port = parseHostNameWithPort(endpoint_, REDIS_DEFAULT_PORT);
     // The first connection has no time limit, because the process exits when it
     // fails (MetaStore::Create()) and a slow server is no reason for that.
@@ -242,8 +296,7 @@ Status RedisMetaStore::openConnection(bool reconnecting) {
     //
     // With keepalive, a command on a connection that the server closed while it
     // was idle can raise SIGPIPE, since hiredis writes without MSG_NOSIGNAL.
-    // The RPC library of the engine ignores that signal process-wide
-    // (coro_io.hpp).
+    // SigpipeBlock keeps that signal away from the application.
     if (!reconnecting && redisSetTimeout(client_, kRedisTimeout) != REDIS_OK) {
         LOG(WARNING) << "Redis command timeout could not be set";
         client_->err = 0;

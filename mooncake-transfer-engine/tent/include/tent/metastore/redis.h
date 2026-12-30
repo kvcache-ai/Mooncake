@@ -35,6 +35,9 @@ constexpr uint8_t REDIS_MAX_DB_INDEX = 255;
 constexpr uint8_t REDIS_DEFAULT_DB_INDEX = 0;
 constexpr int REDIS_DEFAULT_PORT = 6379;
 
+// A write of the store can raise SIGPIPE. The store takes that signal itself,
+// so an application does not have to ignore SIGPIPE to use this class (see
+// SigpipeBlock in redis.cpp).
 class RedisMetaStore : public MetaStore {
    public:
     RedisMetaStore();
