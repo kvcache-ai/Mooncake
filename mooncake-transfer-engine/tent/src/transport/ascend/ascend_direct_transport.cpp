@@ -477,7 +477,8 @@ Status AscendDirectTransport::initEngines() {
             LOG(WARNING) << "HIXL initialization failed for " << name
                          << "; retrying with a different listen port";
         }
-        auto local_copy = std::make_shared<LocalCopyEngine>();
+        auto local_copy = std::make_shared<LocalCopyEngine>(
+            options_.completion_event_pool_capacity);
         auto copy_status = local_copy->initialize(engine->context(), device_id,
                                                   local_engine_count,
                                                   options_.transfer_timeout_ms);
@@ -801,8 +802,15 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
         }
     }
     // Sub-batches are pooled, so their destructor need not run on free.
+    const bool completed =
+        options_.completion_event_pool_capacity &&
+        std::all_of(hixl_batch->task_list.begin(), hixl_batch->task_list.end(),
+                    [](const auto& task) {
+                        return LoadTaskStatus(task) ==
+                               TransferStatusEnum::COMPLETED;
+                    });
     for (auto& [owner, events] : hixl_batch->completion_groups) {
-        owner->destroyEvents(events);
+        owner->releaseEvents(events, completed);
     }
     hixl_batch->completion_groups.clear();
     hixl_batch->task_list.clear();
@@ -1909,7 +1917,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
             return;
         }
         if (completion_group != HixlTask::kNoCompletionGroup) {
-            local_copies_[local_engine_idx]->destroyEvents(events);
+            local_copies_[local_engine_idx]->releaseEvents(events);
             batch->completion_groups.pop_back();
         }
         local_copies_[local_engine_idx]->release(req);

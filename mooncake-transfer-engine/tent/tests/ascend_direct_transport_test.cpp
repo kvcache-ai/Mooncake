@@ -78,6 +78,8 @@ bool g_defer_copies = false;
 std::mutex g_copy_mutex;
 std::map<aclrtStream, CopyQueue> g_copies;
 std::atomic<int> g_event_waits{0};
+bool g_record_pending = false;
+int g_ex_creates = 0;
 std::atomic<int> g_live_events{0};
 std::atomic<int> g_fail_create_at{0};
 thread_local aclrtContext g_destroy_context = nullptr;
@@ -131,6 +133,8 @@ void ResetAcl() {
     g_defer_copies = false;
     g_copies.clear();
     g_event_waits = 0;
+    g_record_pending = false;
+    g_ex_creates = 0;
     g_live_events = 0;
     g_fail_create_at = 0;
     g_destroy_context = nullptr;
@@ -163,6 +167,17 @@ aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     const auto& [producer, sequence] = *static_cast<MockEvent*>(event);
     if (!g_stuck_streams) RunCopies(producer, sequence);
     ++g_event_waits;
+    return ACL_ERROR_NONE;
+}
+
+aclError aclrtCreateEventExWithFlag(aclrtEvent* event, uint32_t flag) {
+    ++g_ex_creates;
+    return aclrtCreateEventWithFlag(event, flag);
+}
+
+aclError aclrtQueryEventStatus(aclrtEvent, aclrtEventRecordedStatus* status) {
+    *status = g_record_pending ? ACL_EVENT_RECORDED_STATUS_NOT_READY
+                               : ACL_EVENT_RECORDED_STATUS_COMPLETE;
     return ACL_ERROR_NONE;
 }
 
@@ -1017,6 +1032,32 @@ void CompleteDeferredCopies() {
         ASSERT_EQ(aclrtSynchronizeStreamWithTimeout(stream, 1), ACL_ERROR_NONE);
 }
 
+TEST_F(AscendDirectTransportTest, ReuseOnlyCompletedCopyEvents) {
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/ascend_direct/completion_event_pool", true);
+    conf->set("transports/ascend_direct/completion_event_pool_capacity", 1LL);
+    ASSERT_TRUE(Install(conf).ok());
+    g_defer_copies = true;
+    for (uint8_t tag : {1, 2, 3}) {
+        uint8_t dst[3]{};
+        ASSERT_TRUE(transport_->allocateSubBatch(batch_, 2).ok());
+        auto write = [&](int i) {
+            return MakeWrite(&tag, reinterpret_cast<uintptr_t>(&dst[i]), 1);
+        };
+        ASSERT_TRUE(
+            transport_->submitTransferTasks(batch_, {write(0), write(2)}).ok());
+        ASSERT_TRUE(WaitOnConsumer().ok());
+        EXPECT_EQ(dst[0], tag);
+        EXPECT_EQ(dst[2], tag);
+        CompleteDeferredCopies();
+        for (int i : {0, 1}) WaitUntilTerminal(*transport_, batch_, i);
+        g_record_pending = tag == 1;
+        ASSERT_TRUE(transport_->freeSubBatch(batch_).ok());
+        EXPECT_EQ(g_live_events.load(), tag == 1 ? 0 : 1);
+    }
+    EXPECT_EQ(g_ex_creates, 5);  // Two per batch, one reused on the third.
+}
+
 TEST_F(AscendDirectTransportTest, EventAllocationFailureLeavesPriorCopyQueued) {
     ASSERT_TRUE(Install().ok());
     ASSERT_TRUE(transport_->allocateSubBatch(batch_, 3).ok());
@@ -1115,7 +1156,7 @@ TEST_F(AscendDirectTransportTest,
     EXPECT_EQ(engine.poll(requests[1]), TransferStatusEnum::TIMEOUT);
     for (int i = 0; i < 2; ++i) {
         engine.release(requests[i]);
-        engine.destroyEvents(events[i]);
+        engine.releaseEvents(events[i]);
     }
 }
 
@@ -1191,7 +1232,7 @@ TEST_F(AscendDirectTransportTest, LocalCopyEngineCustomTimeoutPropagation) {
         EXPECT_EQ(engine.poll(req), TransferStatusEnum::COMPLETED);
         EXPECT_EQ(std::memcmp(dst, src, sizeof(src)), 0);
         engine.release(req);
-        engine.destroyEvents(events);
+        engine.releaseEvents(events);
         engine.finalize();
     }
 }

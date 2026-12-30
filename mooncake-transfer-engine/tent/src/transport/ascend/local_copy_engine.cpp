@@ -92,8 +92,24 @@ LocalCopyEngine::ContextGuard::~ContextGuard() {
 
 LocalCopyEngine::~LocalCopyEngine() { finalize(); }
 
-void LocalCopyEngine::destroyEvents(std::vector<aclrtEvent>& events) {
+void LocalCopyEngine::releaseEvents(std::vector<aclrtEvent>& events,
+                                    bool completed) {
     ContextGuard guard(context_);
+    if (completed && event_pool_capacity_ && guard.ok()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Ex events preserve the record captured by already submitted waits.
+        if (initialized_ && !acl_disabled_) {
+            std::erase_if(events, [&](aclrtEvent event) {
+                aclrtEventRecordedStatus status{};
+                if (!event || idle_events_.size() >= event_pool_capacity_ ||
+                    aclrtQueryEventStatus(event, &status) != ACL_ERROR_NONE ||
+                    status != ACL_EVENT_RECORDED_STATUS_COMPLETE)
+                    return false;
+                idle_events_.push_back(event);
+                return true;
+            });
+        }
+    }
     if (guard.ok()) std::erase_if(events, DestroyEventInContext);
     if (events.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -249,6 +265,9 @@ void LocalCopyEngine::finalize() {
     initialized_ = false;
     // Keep both ends of outstanding flag writes until teardown succeeds.
     if (!streams_.empty()) return;
+    deferred_events_.insert(deferred_events_.end(), idle_events_.begin(),
+                            idle_events_.end());
+    idle_events_.clear();
     if (guard.ok()) std::erase_if(deferred_events_, DestroyEventInContext);
     retried_events_ = 0;
     for (auto& [handle, group] : groups_) {
@@ -566,10 +585,17 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     // Reserve all events before issuing DMA so allocation failure stays local.
     completion_events.resize(stream_count);
     for (auto& event : completion_events) {
-        auto ret = aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC);
+        if (!idle_events_.empty()) {
+            event = idle_events_.back();
+            idle_events_.pop_back();
+            continue;
+        }
+        auto ret = event_pool_capacity_
+                       ? aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC)
+                       : aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC);
         if (ret != ACL_ERROR_NONE) {
             event = nullptr;
-            LOG(ERROR) << "aclrtCreateEventWithFlag failed on device "
+            LOG(ERROR) << "Create ACL copy event failed on device "
                        << device_id_ << ", ret=" << ret;
             return discard_group("Create ACL copy event failed" LOC_MARK);
         }

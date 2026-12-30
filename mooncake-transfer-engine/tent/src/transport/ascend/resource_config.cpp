@@ -270,6 +270,13 @@ AscendDirectOptions LoadAscendDirectOptions(
     AscendDirectOptions options;
     options.native_stream_wait =
         conf && conf->get("transports/ascend_direct/native_stream_wait", false);
+    if (conf &&
+        conf->get("transports/ascend_direct/completion_event_pool", false)) {
+        options.completion_event_pool_capacity = std::max(
+            0LL,
+            conf->get("transports/ascend_direct/completion_event_pool_capacity",
+                      256LL));
+    }
     options.store_te_init =
         conf && conf->get("transports/ascend_direct/store_te_init", false);
     options.agent_mode =

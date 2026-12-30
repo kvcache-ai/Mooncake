@@ -44,7 +44,8 @@ class LocalCopyEngine {
     // spread over several streams does not issue one stream at a time.
     using TaskRunner = std::function<void(std::function<void()>)>;
 
-    LocalCopyEngine() = default;
+    explicit LocalCopyEngine(size_t event_pool_capacity = 0)
+        : event_pool_capacity_(event_pool_capacity) {}
     ~LocalCopyEngine();
 
     LocalCopyEngine(const LocalCopyEngine&) = delete;
@@ -72,7 +73,7 @@ class LocalCopyEngine {
 
     TransferStatusEnum poll(void* req);
     bool release(void* req);
-    void destroyEvents(std::vector<aclrtEvent>& events);
+    void releaseEvents(std::vector<aclrtEvent>& events, bool completed = false);
     bool aclWaitAllowed() const { return !acl_disabled_.load(); }
     std::vector<void*> failAndRecreate(
         void* failed_req,
@@ -127,6 +128,8 @@ class LocalCopyEngine {
     std::vector<aclrtStream> streams_;
     std::atomic<bool> acl_disabled_{false};
     std::vector<void*> deferred_flags_;
+    const size_t event_pool_capacity_;
+    std::vector<aclrtEvent> idle_events_;
     std::vector<aclrtEvent> deferred_events_;
     // Under mutex_, entries before this index wait for finalize().
     size_t retried_events_{0};
