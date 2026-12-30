@@ -4642,6 +4642,9 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     UUID segment_id;
     {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        if (segment_shutdown_started_) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
 
         // Check if the segment overlaps with any existing segment
         for (auto& it : mounted_segments_) {
@@ -4766,6 +4769,31 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     mounted_segments_.erase(segment);
     StartGracefulUnmountTimer(segment_id, grace_period_ms);
     return {};
+}
+
+tl::expected<void, ErrorCode> Client::StopAllocationOnMountedSegments(
+    uint64_t grace_period_ms) {
+    std::vector<std::pair<UUID, std::string>> segments;
+    {
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        segment_shutdown_started_ = true;
+        segments.reserve(mounted_segments_.size());
+        for (const auto& [id, segment] : mounted_segments_) {
+            segments.emplace_back(id, segment.name);
+        }
+    }
+
+    tl::expected<void, ErrorCode> first_error{};
+    for (const auto& [segment_id, name] : segments) {
+        auto result =
+            master_client_.GracefulUnmountSegment(segment_id, grace_period_ms);
+        if (!result) {
+            LOG(ERROR) << "Failed to stop allocation on segment " << name
+                       << ": " << toString(result.error());
+            if (first_error) first_error = tl::unexpected(result.error());
+        }
+    }
+    return first_error;
 }
 
 bool Client::WaitForGracefulUnmountDelay(std::chrono::milliseconds delay) {
@@ -6687,15 +6715,18 @@ TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
     auto& state = *storage_heartbeat_state_;
 
     auto remount_segment = [this]() {
-        // This lock must be held until the remount rpc is finished,
-        // otherwise there will be corner cases, e.g., a segment is
-        // unmounted successfully first, and then remounted again in
-        // this thread.
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        // Keep live segments locked through the RPC so unmount cannot race
+        // their publication. During shutdown, acknowledge NEED_REMOUNT with
+        // an empty list so the master won't restore the closing segments.
+        std::unique_lock<std::mutex> lock(mounted_segments_mutex_);
         std::vector<Segment> segments;
-        for (auto it : mounted_segments_) {
-            auto& segment = it.second;
-            segments.emplace_back(segment);
+        if (segment_shutdown_started_) {
+            lock.unlock();
+        } else {
+            segments.reserve(mounted_segments_.size());
+            for (const auto& [id, segment] : mounted_segments_) {
+                segments.push_back(segment);
+            }
         }
         auto remount_result = master_client_.ReMountSegment(segments);
         if (!remount_result) {

@@ -116,6 +116,7 @@ SegmentPool::WriteAccess::BeginGracefulUnmount(const UUID& segment_id,
     }
     if (mounted->status != SegmentStatus::OK &&
         mounted->status != SegmentStatus::DRAINING &&
+        mounted->status != SegmentStatus::DRAINED &&
         mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }

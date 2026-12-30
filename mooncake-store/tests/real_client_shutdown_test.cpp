@@ -7,7 +7,11 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <filesystem>
 #include <future>
+#include <functional>
 #include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "file_storage.h"
 #include "real_client.h"
@@ -241,6 +245,141 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {
     ASSERT_TRUE(client->setup_internal(config));
     auto inflight = RealClientShutdownTestPeer::Enter(*client);
     EXPECT_TRUE(inflight->ok());
+}
+
+bool WaitUntil(const std::function<bool()>& done,
+               std::chrono::seconds timeout = 5s) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
+bool AcceptsNewWrite(WrappedMasterService& service, const UUID& writer) {
+    if (!service.PutStart(writer, "probe", 1024, ReplicateConfig{})) {
+        return false;
+    }
+    EXPECT_TRUE(service.PutRevoke(writer, "probe"));
+    return true;
+}
+
+bool HasNoSegments(WrappedMasterService& service) {
+    // GetAllSegmentsForAdmin only lists writable segments.
+    auto segments = service.GetSegmentsDetailForAdmin();
+    return segments && segments->empty();
+}
+
+TEST_F(RealClientShutdownTest, CloseStopsNewWritesBeforeItsDrains) {
+    const std::string value(1024, 'v');
+    ASSERT_EQ(client->put("kept", value), 0);
+    const UUID writer = client->client_->getClientId();
+    auto service = master.service();
+    ASSERT_TRUE(AcceptsNewWrite(*service, writer));
+
+    auto inflight = RealClientShutdownTestPeer::Enter(*client);
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const bool stopped =
+        WaitUntil([&] { return !AcceptsNewWrite(*service, writer); });
+    const auto kept = service->ProbeKey("kept");
+    const auto closing = closed.wait_for(0ms);
+    inflight.reset();
+
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(closing, std::future_status::timeout);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_TRUE(*kept);
+    EXPECT_TRUE(HasNoSegments(*service));
+}
+
+TEST_F(RealClientShutdownTest, MasterUnmountsAfterTheGraceWhenCloseStalls) {
+    const std::string value(1024, 'v');
+    ASSERT_EQ(client->put("dropped", value), 0);
+    client->set_shutdown_unmount_grace_ms(100);
+    auto service = master.service();
+
+    auto inflight = RealClientShutdownTestPeer::Enter(*client);
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const bool unmounted = WaitUntil([&] { return HasNoSegments(*service); });
+    const bool dropped = WaitUntil([&] {
+        auto exists = service->ProbeKey("dropped");
+        return exists && !*exists;
+    });
+    const auto closing = closed.wait_for(0ms);
+    inflight.reset();
+
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_TRUE(unmounted);
+    EXPECT_TRUE(dropped);
+    EXPECT_EQ(closing, std::future_status::timeout);
+}
+
+TEST_F(RealClientShutdownTest, StoppedSegmentsStayUnmountedAfterMasterRestart) {
+    const auto id = client->client_->getClientId();
+    ASSERT_TRUE(AcceptsNewWrite(*master.service(), id));
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(30000));
+
+    master.Stop();
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_rpc_port(master.rpc_port()).build()));
+    auto service = master.service();
+    // An empty catalog alone could mean the heartbeat hasn't run yet.
+    ASSERT_TRUE(WaitUntil(
+        [&] {
+            auto ping = service->Ping(id);
+            return ping && ping->client_status == ClientStatus::OK;
+        },
+        15s));
+    EXPECT_TRUE(HasNoSegments(*service));
+    EXPECT_FALSE(AcceptsNewWrite(*service, id));
+}
+
+TEST_F(RealClientShutdownTest, ShutdownRejectsLateSegmentMounts) {
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(30000));
+    std::vector<std::string> ids;
+    EXPECT_NE(client->allocateAndMountSegment(16 * 1024 * 1024, "tcp", "", ids),
+              0);
+    EXPECT_FALSE(
+        AcceptsNewWrite(*master.service(), client->client_->getClientId()));
+}
+
+TEST_F(RealClientShutdownTest, MasterUnmountsDrainedSegmentAfterShutdownGrace) {
+    auto service = master.service();
+    auto segments = service->GetAllSegmentsForAdmin();
+    ASSERT_TRUE(segments);
+    ASSERT_EQ(segments->size(), 1u);
+    CreateDrainJobRequest request;
+    request.segments = *segments;
+    ASSERT_TRUE(service->CreateDrainJob(request));
+    ASSERT_TRUE(WaitUntil([&] {
+        auto status = service->QuerySegmentStatus(segments->front());
+        return status && *status == SegmentStatus::DRAINED;
+    }));
+
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(100));
+    EXPECT_TRUE(WaitUntil([&] { return HasNoSegments(*service); }));
+}
+
+TEST_F(RealClientShutdownTest, ZeroGraceKeepsSegmentsWritableUntilUnmount) {
+    client->set_shutdown_unmount_grace_ms(0);
+    const UUID writer = client->client_->getClientId();
+    auto service = master.service();
+
+    auto inflight = RealClientShutdownTestPeer::Enter(*client);
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    const auto closing = closed.wait_for(100ms);
+    const bool writable = AcceptsNewWrite(*service, writer);
+    inflight.reset();
+
+    EXPECT_EQ(closed.get(), 0);
+    EXPECT_EQ(closing, std::future_status::timeout);
+    EXPECT_TRUE(writable);
+    EXPECT_TRUE(HasNoSegments(*service));
 }
 
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {

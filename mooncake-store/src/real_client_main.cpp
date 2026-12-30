@@ -46,6 +46,12 @@ DEFINE_int64(ssd_prefetch_cooldown_sec, DEFAULT_SSD_PREFETCH_COOLDOWN_SEC,
              "SSD prefetch memory-pressure backoff in seconds; 0 disables.");
 DEFINE_int64(ssd_prefetch_dedup_ttl_sec, DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC,
              "SSD prefetch per-key dedup TTL in seconds; 0 disables.");
+DEFINE_uint64(shutdown_unmount_grace_ms,
+              mooncake::DEFAULT_SHUTDOWN_UNMOUNT_GRACE_MS,
+              "When teardown starts, stop new writes to this client's "
+              "segments at once and have the master unmount them after this "
+              "many ms if the client exits before unmounting them; 0 keeps "
+              "them writable until the unmount at the end of teardown.");
 DECLARE_bool(enable_http_server);
 DECLARE_int32(http_port);
 
@@ -173,6 +179,7 @@ int main(int argc, char *argv[]) {
 #endif
 
     auto client_inst = RealClient::create();
+    client_inst->set_shutdown_unmount_grace_ms(FLAGS_shutdown_unmount_grace_ms);
     const std::string ipc_socket_path =
         resolveClientIpcSocketName(FLAGS_ipc_socket_path, FLAGS_port);
     LOG(INFO) << "IPC socket for dummy clients: " << ipc_socket_path;
