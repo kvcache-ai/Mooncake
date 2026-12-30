@@ -592,21 +592,29 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocateAllowedEntries(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto& scratch = GetPlacementScratch();
+    const auto excluded = request.placement.excluded_segment_names;
+    bool any_resolved = false;
     for (const auto& name : names) {
         if (name.empty()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        const auto excluded = request.placement.excluded_segment_names;
+        const auto* entry = index.Find(name, kind);
+        if (!entry) {
+            continue;
+        }
+        any_resolved = true;
         if (std::find(excluded.begin(), excluded.end(), name) ==
             excluded.end()) {
-            scratch.preferred.Add(index.Find(name, kind));
+            scratch.preferred.Add(entry);
         }
     }
     tl::expected<std::vector<Replica>, ErrorCode> result(tl::in_place);
     AllocatePreferredEntries(request.replicas, request.placement, scratch,
                              *result);
     if (result->empty()) {
-        result = tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        result =
+            tl::make_unexpected(any_resolved ? ErrorCode::NO_AVAILABLE_HANDLE
+                                             : ErrorCode::INVALID_PARAMS);
     }
     UpdateDiagnostics(scratch.preferred.Entries(), request, result,
                       diagnostics);

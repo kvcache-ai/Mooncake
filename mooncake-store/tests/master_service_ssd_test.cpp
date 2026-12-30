@@ -1381,7 +1381,7 @@ TEST_F(MasterServiceSSDTest, DirectSsdRespectsAllowedMemorySegments) {
     const auto result =
         service->PutStart(writer, "strict", tenant, 4096, strict);
     ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(SsdUsedBytes(*service, writer), used);
 }
 

@@ -852,12 +852,18 @@ rebuild native clients against matching headers and libraries.
 On the native Store client, set `config.allowed_memory_segments = ["home-a", "home-b"]`
 to restrict **new memory allocations** for a put to these logical segment names.
 Use the mounted names, not transfer endpoints or host IDs. `None` (the default)
-keeps existing best-effort placement. An empty list or an empty name is invalid.
+keeps existing best-effort placement.
 
-If no listed segment can fit a key, `PutStart` returns `NO_AVAILABLE_HANDLE`
-even when an unlisted segment has room. `BatchPutStart` decides independently
-for each key; an earlier success is not rolled back and later keys are still
-tried. Strict names take precedence over soft segment and writer-locality hints.
+`PutStart` returns `INVALID_PARAMS` for an empty list, an empty name, or a
+list where no name resolves to a mounted segment of the requested memory
+kind. Check the names and mounts before retrying. If at least one name
+resolves, unknown names are ignored. If none of the known segments can
+serve the allocation (for example, all are full or temporarily unavailable),
+`PutStart` returns `NO_AVAILABLE_HANDLE` even when an unlisted segment has room.
+
+`BatchPutStart` decides independently for each key. An earlier success is
+not rolled back and later keys are still tried. Strict names take precedence
+over soft segment and writer-locality hints.
 When using `batch_put_from`, leave `prefer_alloc_in_same_node` unset (or `False`):
 that API rejects `True` even when an allowlist is set. In the native C++
 `Client::BatchPut` API, enabling that hint still requires `replica_num == 1`.
@@ -875,11 +881,12 @@ for example after the caller removes an object. Normal high-watermark
 eviction still applies.
 
 The field uses version 8 of the compatible RPC extensions.
-Use it with memory-only put requests. `batch_piece_put` returns
-`NOT_SUPPORTED` when `allowed_memory_segments` is set, including when
-joining an existing write. Upserts, NoF, DFS, shared NVMe KV, and the
-dummy-client proxy do not support this option. A master without strict-placement
-RPC support returns an RPC error instead of silently placing the key elsewhere.
+Use it with memory-only put requests. Single and batch upserts return
+`NOT_SUPPORTED` when `allowed_memory_segments` is set. So does
+`batch_piece_put`, including when joining an existing write. NoF, DFS,
+shared NVMe KV, and the dummy-client proxy do not support this option.
+A master without strict-placement RPC support returns an RPC error instead
+of silently placing the key elsewhere.
 
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`

@@ -1100,7 +1100,7 @@ MasterClient::UpsertStart(const std::string& key,
                           const ReplicateConfig& config) {
     ScopedVLogTimer timer(1, "MasterClient::UpsertStart");
     if (config.allowed_memory_segments) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
     timer.LogRequest("key=", key, ", slice_count=", slice_lengths.size());
 
@@ -1123,7 +1123,7 @@ MasterClient::BatchUpsertStart(
     const ReplicateConfig& config) {
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertStart");
     if (config.allowed_memory_segments) {
-        return {keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS)};
+        return {keys.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED)};
     }
     timer.LogRequest("keys_count=", keys.size());
 

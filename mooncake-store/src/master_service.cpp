@@ -7264,10 +7264,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
-    if (config.allowed_memory_segments) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (config.shared_nvme_kv_replica_num > 0) {
+    if (config.allowed_memory_segments ||
+        config.shared_nvme_kv_replica_num > 0) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 

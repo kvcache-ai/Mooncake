@@ -177,7 +177,7 @@ TEST(ReplicaAllocatorTest, StrictNamesBoundFallbackAndEvictionDiagnostics) {
         auto access = state.Access();
         auto miss = allocator.Allocate(access, request, &diag);
         ASSERT_FALSE(miss);
-        EXPECT_EQ(miss.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+        EXPECT_EQ(miss.error(), ErrorCode::INVALID_PARAMS);
         EXPECT_FALSE(diag.has_sufficient_active_entry_count);
         EXPECT_FALSE(diag.has_serving_capacity_for_size);
     }
@@ -221,7 +221,9 @@ TEST(ReplicaAllocatorTest, StrictNamesKeepCandidateKindAndExclusions) {
     auto access = state.Access();
     ReplicaAllocator allocator(
         PreferredOnlyPlacementPolicy{AllocationCandidateKind::CXL});
-    EXPECT_FALSE(allocator.Allocate(access, request));
+    auto blocked = allocator.Allocate(access, request);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     request.placement.excluded_segment_names = {};
     auto result = allocator.Allocate(access, request);
     ASSERT_TRUE(result);
@@ -576,6 +578,13 @@ TEST(ReplicaAllocatorTest,
     EXPECT_EQ(Endpoints(*two), (std::set<std::string>{"ep-2"}));
     EXPECT_FALSE(diag.has_sufficient_active_entry_count);
     EXPECT_TRUE(diag.has_serving_capacity_for_size);
+
+    std::vector<std::string> names{"missing", "seg-1"};
+    auto strict = Request();
+    strict.placement.allowed_segment_names = names;
+    auto unavailable = allocator.Allocate(access, strict, &diag);
+    ASSERT_FALSE(unavailable);
+    EXPECT_EQ(unavailable.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
     // Transition s2 -> SUSPECTED too: no serving candidate exists.
     ASSERT_EQ(s2->Evaluate(t0 + std::chrono::seconds(2),

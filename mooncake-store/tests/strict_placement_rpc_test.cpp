@@ -204,9 +204,7 @@ TEST_F(StrictPlacementRpc, SinglePutUsesLogicalNamesAndValidatesTheList) {
         config.allowed_memory_segments = names;
         auto result = client.PutStart("key", {kMiB}, config);
         ASSERT_FALSE(result);
-        EXPECT_EQ(result.error(), names.empty() || names.back().empty()
-                                      ? ErrorCode::INVALID_PARAMS
-                                      : ErrorCode::NO_AVAILABLE_HANDLE);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     }
     ExpectUsage("home", 0);
     ExpectUsage("other", 0);
@@ -222,12 +220,50 @@ TEST_F(StrictPlacementRpc, SinglePutUsesLogicalNamesAndValidatesTheList) {
     ASSERT_FALSE(shared_kv);
     EXPECT_EQ(shared_kv.error(), ErrorCode::INVALID_PARAMS);
     config.shared_nvme_kv_replica_num = 0;
-    auto upsert = client.UpsertStart("key", {kMiB}, config);
-    ASSERT_FALSE(upsert);
-    EXPECT_EQ(upsert.error(), ErrorCode::INVALID_PARAMS);
     auto placed = client.PutStart("key", {kMiB}, config);
     ASSERT_TRUE(placed);
     ExpectEndpoint(*placed, kOtherEndpoint);
+}
+
+TEST_F(StrictPlacementRpc, UnknownNamesBecomeUsableAfterMount) {
+    ASSERT_NO_FATAL_FAILURE(Start());
+    ReplicateConfig config;
+    config.allowed_memory_segments =
+        std::vector<std::string>{"missing", "late"};
+    const auto results =
+        client.BatchPutStart({"a", "b"}, {{kMiB}, {kMiB}}, config);
+    ASSERT_EQ(results.size(), 2u);
+    for (const auto& result : results) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+
+    const std::string endpoint = "127.0.0.1:21003";
+    ASSERT_NO_FATAL_FAILURE(Mount("late", 0x500000000, endpoint));
+    auto retry = client.PutStart("a", {kMiB}, config);
+    ASSERT_TRUE(retry);
+    ExpectEndpoint(*retry, endpoint);
+    ASSERT_TRUE(client.PutEnd({"a", std::nullopt}, ReplicaType::MEMORY));
+}
+
+TEST_F(StrictPlacementRpc, UpsertRejectsAllowlistOnClientAndMaster) {
+    ASSERT_NO_FATAL_FAILURE(Start(/*legacy=*/true));
+    ReplicateConfig config;
+    config.allowed_memory_segments = std::vector<std::string>{"home"};
+    auto single = client.UpsertStart("a", {kMiB}, config);
+    ASSERT_FALSE(single);
+    EXPECT_EQ(single.error(), ErrorCode::NOT_SUPPORTED);
+    const auto batch =
+        client.BatchUpsertStart({"a", "b"}, {{kMiB}, {kMiB}}, config);
+    ASSERT_EQ(batch.size(), 2u);
+    for (const auto& result : batch) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::NOT_SUPPORTED);
+    }
+    auto direct = service->UpsertStart(writer, "a", kMiB, config);
+    ASSERT_FALSE(direct);
+    EXPECT_EQ(direct.error(), ErrorCode::NOT_SUPPORTED);
+    ExpectUsage("home", 0);
 }
 
 TEST_F(StrictPlacementRpc, RejectsDiskBackedWeightImport) {
