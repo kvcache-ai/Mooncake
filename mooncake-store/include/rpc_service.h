@@ -481,6 +481,8 @@ class WrappedMasterService {
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
+    std::optional<KvRecoveryPage> RecoverKvEvents(
+        const KvRecoveryRequest& request);
 
    private:
     MasterService master_service_;

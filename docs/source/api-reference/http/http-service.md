@@ -235,6 +235,35 @@ curl http://localhost:9003/kv_events/status
 - `dropped_events` (integer): Events dropped due to queue pressure
 - `skipped_unparsed_keys` (integer): Events skipped because the key could not be parsed
 
+#### `POST /kv_events/recover`
+
+Request a paged snapshot or changes since a previously applied cursor.
+Enable `--kv_events_recovery=true` with KV events and object keys enabled.
+Restrict the admin listener to trusted clients. Returned events can include
+object keys, group IDs and session IDs. The tenant and prefix are filters.
+
+```bash
+curl -X POST http://localhost:9003/kv_events/recover \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"default","prefix":"model_","epoch":0,"sequence":0,"snapshot_id":0,"offset":0,"probe":false}'
+```
+
+An epoch of zero requests a snapshot. For incremental recovery, send the
+last applied `epoch` and `sequence` for the same scope. Set `probe` to
+`true` to read only the current cursor. Requests require a nonempty
+`tenant_id` and accept up to 16 KiB of JSON.
+
+A successful response includes `epoch`, `sequence`, `snapshot`,
+`snapshot_id`, `next_offset` and an ordered `events` array. If
+`next_offset` is nonzero, repeat the same scope, echo the returned
+epoch, sequence and snapshot ID, and pass `next_offset` as `offset`.
+See the [subscriber guide](../../design/conductor/subscriber-guide.md#recover-a-subscriber-index)
+for the handoff to live events.
+
+Invalid requests return HTTP 400. Disabled recovery, an expired page cursor,
+a failed scan or an unavailable master returns HTTP 503. Retry from the last
+complete cursor after a transient failure.
+
 ### Data Management Endpoints
 
 #### `/query_key`

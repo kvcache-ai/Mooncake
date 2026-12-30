@@ -664,6 +664,58 @@ void MasterAdminServer::HandleHaStatus(coro_http::coro_http_request&,
                                 ha::MasterRuntimeStateToString(snapshot.state));
 }
 
+YLT_REFL(KvRecoveryRequest, tenant_id, prefix, epoch, sequence, snapshot_id,
+         offset, probe);
+YLT_REFL(KvRecoveryEvent, event_type, object_key, medium, tenant_id, group_id,
+         session_id);
+YLT_REFL(KvRecoveryPage, epoch, sequence, snapshot_id, next_offset, snapshot,
+         events);
+
+async_simple::coro::Lazy<void> MasterAdminServer::HandleKvRecovery(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    KvRecoveryRequest query;
+    try {
+        if (req.get_body().size() <= 16384) {
+            struct_json::from_json(query, req.get_body());
+        }
+    } catch (const std::exception&) {
+        query.tenant_id.clear();
+    }
+    if (query.tenant_id.empty() || !TenantId(query.tenant_id).IsValid() ||
+        (query.snapshot_id == 0) != (query.offset == 0)) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Invalid KV recovery query");
+        co_return;
+    }
+    auto service = AcquireActiveService();
+    if (!service) {
+        SetServiceUnavailable(resp, "Master service is not available");
+        co_return;
+    }
+    // Keep scans and publisher fences off the admin HTTP executor.
+    const auto io_executor =
+        req.get_conn()->get_executor()->get_asio_executor();
+    auto work = asio::make_work_guard(io_executor);
+    auto recover = [service, query = std::move(query)] {
+        return service->RecoverKvEvents(query);
+    };
+    auto completion = co_await coro_io::post(std::move(recover));
+    co_await coro_io::dispatch(io_executor);
+    if (completion.hasError()) {
+        WriteErrorResponse(resp, coro_http::status_type::internal_server_error,
+                           ErrorCode::INTERNAL_ERROR);
+        co_return;
+    }
+    auto page = std::move(completion).value();
+    if (!page || AcquireActiveService() != service) {
+        SetServiceUnavailable(resp,
+                              "KV recovery unavailable or cursor expired");
+        co_return;
+    }
+    WriteJsonResponse(resp, coro_http::status_type::ok, *page);
+}
+
 struct HttpKvEventsStatusResponse {
     bool enabled{false};
     uint64_t published_batches{0};
@@ -1593,6 +1645,11 @@ void MasterAdminServer::RegisterHandler() {
     http_server_.set_http_handler<GET>(
         "/ha_status", [this](coro_http_request& req, coro_http_response& resp) {
             HandleHaStatus(req, resp);
+        });
+    http_server_.set_http_handler<POST>(
+        "/kv_events/recover",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            return HandleKvRecovery(req, resp);
         });
     http_server_.set_http_handler<GET>(
         "/kv_events/status",

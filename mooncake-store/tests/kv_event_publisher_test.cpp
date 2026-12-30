@@ -895,6 +895,35 @@ TEST(KvEventPublisherTest,
     }
 }
 
+TEST(KvEventPublisherTest,
+     MasterSnapshotFiltersByPrefixAndIncludesLiveMetadata) {
+    auto config = MakeKvMasterConfig(MakeIpcEndpoint(), "recovery");
+    config.kv_events_recovery = true;
+    MasterService service(config);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    const auto client = MountTestSegment(service);
+    PutCompletedCpuObject(service, client, "model_page");
+    PutCompletedCpuObject(service, client, "other_page");
+    KvRecoveryRequest req{"default", "model_"};
+    auto page = service.RecoverKvEvents(req);
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(page->snapshot);
+    ASSERT_FALSE(page->events.empty());
+    for (const auto& event : page->events) {
+        EXPECT_EQ(event.event_type, "stored");
+        EXPECT_EQ(event.object_key, "model_page");
+        EXPECT_EQ(event.medium, "cpu");
+    }
+    req.sequence = page->sequence;
+    req.epoch = page->epoch;
+    auto delta = service.RecoverKvEvents(req);
+    ASSERT_TRUE(delta);
+    EXPECT_FALSE(delta->snapshot);
+    EXPECT_TRUE(delta->events.empty());
+    req.tenant_id = "unconfigured";
+    EXPECT_FALSE(service.RecoverKvEvents(req));
+}
+
 // A tier that survives a partial eviction must stay announced; only the evicted
 // tier is retracted, and tearing down the object later retracts the survivor.
 TEST(KvEventPublisherTest, SurvivingTierIsNotRetractedOnPartialEviction) {

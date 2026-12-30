@@ -5,7 +5,7 @@
 The master publishes logical cache availability for external indexers while
 keeping physical replica management internal. The implementation uses the
 existing RFC #1527 map protocol and supports `stored`, `removed`, and
-`cleared`. It does not include an indexer, replay service, or Conductor.
+`cleared`. Subscribers can optionally recover missed batches through the master admin API.
 
 ## Transport
 
@@ -30,6 +30,7 @@ master flags are:
 - `kv_events_emit_object_key`
 - `kv_events_emit_legacy_compat`
 - `kv_events_queue_capacity`
+- `kv_events_recovery` (default `false`)
 
 The feature is compiled only when `ENABLE_KV_EVENTS=ON`; public client APIs
 remain available and become no-ops for event metadata in builds without ZMQ.
@@ -144,9 +145,10 @@ append.
 
 ## Limitations
 
-The publisher is PUB-only. It does not replay missed events, publish a startup
-snapshot, or persist its compact context cache. Subscribers must detect
-transport sequence gaps and recover through their own reconciliation path.
+The PUB socket only sends live events. Subscribers must detect gaps.
+The [recovery protocol](subscriber-guide.md#recover-a-subscriber-index)
+lets them request a snapshot or recent batches from the same master.
+The journal and page cursors are local to one publisher lifetime.
 Because the compact context is per-process and not persisted, a master restart
 resets it: the first event for a previously known object is a fresh `stored`
 rather than a delta. Objects restored before the publisher starts are only

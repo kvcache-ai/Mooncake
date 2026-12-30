@@ -98,7 +98,19 @@ struct KvEventPublisher::Transport {
     };
 
     Transport(KvEventPublisher& owner, const KvEventConfig& config)
-        : owner_(owner), config_(config) {}
+        : owner_(owner), config_(config) {
+        if (config.recovery && config.emit_object_key)
+            recovery_ = std::make_unique<KvEventRecovery>();
+    }
+
+    std::optional<KvRecoveryPage> Recover(const KvRecoveryRequest& request,
+                                          const Scan& scan) {
+        if (!recovery_) return std::nullopt;
+        return recovery_->Recover(request, scan, [this] {
+            std::lock_guard lock(queue_mutex_);
+            return enqueued_;
+        });
+    }
 
     ~Transport() { Stop(); }
 
@@ -258,10 +270,20 @@ struct KvEventPublisher::Transport {
             queue_.size() >= config_.queue_capacity) {
             queue_.pop_front();
             owner_.dropped_events_.fetch_add(1, std::memory_order_relaxed);
-            // Reserve a ZMQ sequence gap so consumers can detect loss.
-            next_zmq_sequence_.fetch_add(1, std::memory_order_relaxed);
+            // The gap belongs after any batch already being encoded.
+            ++pending_drops_;
         }
         queue_.push_back(std::move(event));
+        ++enqueued_;
+    }
+
+    void TakeBatchLocked(std::vector<PendingEvent>& batch) {
+        next_zmq_sequence_ += std::exchange(pending_drops_, 0);
+        while (!queue_.empty() && batch.size() < kMaxBatchSize) {
+            batch.push_back(std::move(queue_.front()));
+            queue_.pop_front();
+        }
+        taken_ = enqueued_ - queue_.size();
     }
 
     void DrainRemainingQueue(std::vector<PendingEvent>& batch) {
@@ -272,10 +294,7 @@ struct KvEventPublisher::Transport {
                 if (queue_.empty()) {
                     break;
                 }
-                while (!queue_.empty() && batch.size() < kMaxBatchSize) {
-                    batch.push_back(std::move(queue_.front()));
-                    queue_.pop_front();
-                }
+                TakeBatchLocked(batch);
             }
             PublishBatch(batch);
         }
@@ -314,10 +333,7 @@ struct KvEventPublisher::Transport {
                                            });
                     });
                 }
-                while (!queue_.empty() && batch.size() < kMaxBatchSize) {
-                    batch.push_back(std::move(queue_.front()));
-                    queue_.pop_front();
-                }
+                TakeBatchLocked(batch);
             }
             if (!batch.empty()) {
                 PublishBatch(batch);
@@ -447,7 +463,22 @@ struct KvEventPublisher::Transport {
 
         packer.pack(config_.dp_rank);
 
-        const uint64_t seq = next_zmq_sequence_.fetch_add(1);
+        const uint64_t seq = next_zmq_sequence_++;
+        if (recovery_) {
+            std::vector<KvRecoveryEvent> events;
+            events.reserve(encoded.size());
+            for (auto& item : encoded) {
+                auto& p = item.pending;
+                const char* type = p.kind == EventKind::kStored    ? "stored"
+                                   : p.kind == EventKind::kRemoved ? "removed"
+                                                                   : "cleared";
+                events.push_back({type, std::move(p.object_key),
+                                  std::move(p.medium), std::move(p.tenant_id),
+                                  std::move(p.group_id),
+                                  std::move(p.session_id)});
+            }
+            recovery_->Record(seq, taken_, std::move(events));
+        }
         const uint64_t seq_be = htobe64(seq);
 
         zmq_msg_t topic_msg;
@@ -493,7 +524,9 @@ struct KvEventPublisher::Transport {
     std::atomic<bool> stop_{false};
 
     std::atomic<uint64_t> next_event_id_{1};
-    std::atomic<uint64_t> next_zmq_sequence_{1};
+    std::unique_ptr<KvEventRecovery> recovery_;
+    uint64_t enqueued_{0}, pending_drops_{0};   // queue_mutex_
+    uint64_t taken_{0}, next_zmq_sequence_{1};  // worker only
 };
 
 #else
@@ -529,12 +562,15 @@ ErrorCode KvEventPublisher::Start() {
         return ErrorCode::INVALID_PARAMS;
     }
 
-    auto transport = std::make_unique<Transport>(*this, config_);
+    auto transport = std::make_shared<Transport>(*this, config_);
     if (const ErrorCode err = transport->Start(); err != ErrorCode::OK) {
         return err;
     }
 
-    transport_ = std::move(transport);
+    {
+        std::lock_guard lock(recovery_mutex_);
+        transport_ = std::move(transport);
+    }
     publishing_.store(true, std::memory_order_release);
     tracking_epochs_.store(true, std::memory_order_release);
     return ErrorCode::OK;
@@ -545,11 +581,32 @@ void KvEventPublisher::Stop() {
     publishing_.store(false, std::memory_order_release);
     tracking_epochs_.store(test_epoch_tracking_, std::memory_order_release);
 #if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
-    if (transport_) {
-        transport_->Stop();
-        transport_.reset();
+    std::shared_ptr<Transport> transport;
+    {
+        std::lock_guard lock(recovery_mutex_);
+        transport = std::move(transport_);
     }
+    if (transport) transport->Stop();
 #endif
+}
+
+std::optional<KvRecoveryPage> KvEventPublisher::Recover(
+    const KvRecoveryRequest& request, const Scan& scan) {
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+    std::shared_ptr<Transport> transport;
+    {
+        std::lock_guard lock(recovery_mutex_);
+        transport = transport_;
+    }
+    if (!transport) return std::nullopt;
+    auto page = transport->Recover(request, scan);
+    std::lock_guard lock(recovery_mutex_);
+    if (transport_ == transport) return page;
+#else
+    (void)request;
+    (void)scan;
+#endif
+    return std::nullopt;
 }
 
 KvEventPublisher::Stats KvEventPublisher::GetStats() const noexcept {

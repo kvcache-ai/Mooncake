@@ -38,6 +38,8 @@ struct KvEventConfig {
     // Zero means unknown and is emitted as nil.
     uint32_t block_size{0};
     uint32_t dp_rank{0};
+    // Retain a replay journal for trusted admin requests.
+    bool recovery{false};
 };
 
 }  // namespace mooncake

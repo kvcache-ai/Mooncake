@@ -405,6 +405,9 @@ DEFINE_uint32(kv_events_dp_rank, 0,
               "Fixed data-parallel rank for published KV events");
 DEFINE_bool(kv_events_emit_legacy_compat, true,
             "Include vLLM/SGLang-compatible type/block_hashes fields");
+DEFINE_bool(kv_events_recovery, false,
+            "Expose tenant-scoped KV recovery on the trusted admin port "
+            "(requires KV events with object keys).");
 DEFINE_bool(kv_events_emit_object_key, true,
             "Include Mooncake object_key in published KV events");
 DEFINE_uint32(kv_events_queue_capacity, 65536,
@@ -794,6 +797,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("kv_events_emit_legacy_compat",
                            &master_config.kv_events_emit_legacy_compat,
                            FLAGS_kv_events_emit_legacy_compat);
+    default_config.GetBool("kv_events_recovery",
+                           &master_config.kv_events_recovery,
+                           FLAGS_kv_events_recovery);
     default_config.GetBool("kv_events_emit_object_key",
                            &master_config.kv_events_emit_object_key,
                            FLAGS_kv_events_emit_object_key);
@@ -1257,6 +1263,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.kv_events_emit_legacy_compat =
             FLAGS_kv_events_emit_legacy_compat;
+    }
+    if ((google::GetCommandLineFlagInfo("kv_events_recovery", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.kv_events_recovery = FLAGS_kv_events_recovery;
     }
     if ((google::GetCommandLineFlagInfo("kv_events_emit_object_key", &info) &&
          !info.is_default) ||
