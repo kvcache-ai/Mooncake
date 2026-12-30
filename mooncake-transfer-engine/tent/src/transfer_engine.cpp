@@ -286,6 +286,11 @@ Status TransferEngine::transferSyncArrays(
 
 bool TransferEngine::available() const { return impl_->available(); }
 
+bool TransferEngine::isTransportInstalled(TransportType type) const {
+    return available() && type > UNSPEC && type < kNumTransportTypes &&
+           impl_->transport_list_[type] != nullptr;
+}
+
 const std::string TransferEngine::getSegmentName() const {
     return impl_->getSegmentName();
 }

@@ -462,6 +462,7 @@ class TransferEngine {
 
    private:
     struct TentSubBatchAdapter;
+    bool isTransportInstalled(TransportType type) const;
     void initialize(std::shared_ptr<Config> config, bool loaded);
     Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
                           std::chrono::steady_clock::time_point deadline,

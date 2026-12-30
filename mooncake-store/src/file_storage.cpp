@@ -2596,6 +2596,8 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
 }
 
 tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+    if (staging_registered_) return {};
+
     // The buffer pool backs SSD-offload read results that are fetched by
     // remote peers via RDMA READ.  It must therefore be registered with
     // remote_accessible=true so its BufferDesc publishes an rkey; otherwise

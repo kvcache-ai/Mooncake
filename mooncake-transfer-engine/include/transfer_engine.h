@@ -143,6 +143,7 @@ class TransferEngine {
     int getRpcPort();
 
     bool isUsingTent() const { return use_tent_; }
+    bool isUsingTentMemFabric() const;
     // Expose the internal TENT engine so callers (Store, TransferSubmitter)
     // can call tent::TransferEngine native API directly, bypassing the
     // compat-layer type conversion. Returns nullptr when not in TENT mode.

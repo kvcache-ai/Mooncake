@@ -1459,6 +1459,15 @@ void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
         impl_->releaseFailedRegistrationBuffer(std::move(buffer));
 }
 
+bool TransferEngine::isUsingTentMemFabric() const {
+#if defined(USE_TENT) && defined(USE_MEMFABRIC)
+    return use_tent_ && impl_tent_ &&
+           impl_tent_->isTransportInstalled(tent::MEMFABRIC);
+#else
+    return false;
+#endif
+}
+
 bool TransferEngine::isBatchSubmitEligible(size_t count) const {
 #ifdef USE_TENT
     if (use_tent_)
