@@ -839,6 +839,69 @@ TEST_F(TransferTaskTest, WriteReadHookRoutesOffsetsAndBoundsBatches) {
     EXPECT_EQ(engine.freeEngine(), 0);
 }
 
+TEST_F(TransferTaskTest, OwnerPushBatchBoundsBytesBeforeSubmittingWrites) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar strict("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedGatherConfigReset reset;
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    std::vector<uint64_t> bytes;
+    bool reject_second = false;
+    submitter.setWriteReadBatchSubmitter(
+        [&](const auto&, const auto& targets,
+            const auto& fallback) -> std::optional<TransferFuture> {
+            EXPECT_FALSE(fallback);
+            uint64_t total = 0;
+            for (const auto& target : targets) total += target.length;
+            bytes.push_back(total);
+            if (reject_second && bytes.size() == 2) return std::nullopt;
+            return store::MakeFailedReadFuture(ErrorCode::OK);
+        });
+    Replica::Descriptor replica;
+    replica.status = ReplicaStatus::COMPLETE;
+    auto& handle = replica.get_memory_descriptor().buffer_descriptor;
+    handle.transport_endpoint_ = "owner";
+    handle.protocol_ = "rdma";
+    handle.buffer_address_ = 4096;
+    // The hook records lengths only, without dereferencing the destination.
+    char destination = 0;
+    auto submit = [&](std::initializer_list<size_t> lengths) {
+        bytes.clear();
+        handle.size_ = 0;
+        std::vector<std::vector<Slice>> batch(1);
+        for (auto length : lengths) {
+            batch[0].push_back({&destination, length});
+            handle.size_ += length;
+        }
+        return submitter.submit_batch({replica}, batch, TransferRequest::READ);
+    };
+
+    constexpr auto limit = store::kMaxGatherBatchBytes;
+    auto exact = submit({limit - 1, 1});
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(exact->get(), ErrorCode::OK);
+    EXPECT_EQ(bytes, (std::vector<uint64_t>{limit}));
+
+    auto split = submit({limit - 1, 2});
+    ASSERT_TRUE(split);
+    EXPECT_EQ(split->get(), ErrorCode::OK);
+    EXPECT_EQ(bytes, (std::vector<uint64_t>{limit - 1, 2}));
+
+    auto oversized = submit({1, limit + 1});
+    ASSERT_TRUE(oversized);
+    EXPECT_EQ(oversized->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_TRUE(bytes.empty());
+
+    reject_second = true;
+    auto unavailable = submit({limit, limit, 1});
+    ASSERT_TRUE(unavailable);
+    EXPECT_EQ(unavailable->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(bytes, (std::vector<uint64_t>{limit, limit}));
+}
+
 TEST_F(TransferTaskTest, StrictRangeValidationPrecedesRouting) {
     ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
     ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", "1");

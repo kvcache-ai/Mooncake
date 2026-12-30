@@ -15,6 +15,7 @@
 
 namespace mooncake::store {
 inline constexpr size_t kOwnerPushTargetsPerRpc = 1024;
+inline constexpr uint64_t kMaxGatherBatchBytes = 8ULL << 30;
 class OwnerPushBudgetLease;
 
 struct GatherReadRange {
@@ -145,7 +146,7 @@ struct GatherReadOptions {
     size_t chunk_bytes = 512 * 1024;
     size_t pipeline_depth = 2;
     size_t max_ranges = 131072;
-    size_t max_bytes = 8ULL * 1024 * 1024 * 1024;
+    size_t max_bytes = kMaxGatherBatchBytes;
     // Unset uses MC_STORE_OWNER_PUSH_QUEUE_MS (default 3000 ms).
     std::optional<std::chrono::milliseconds> queue_timeout;
     // Upper bound on targets accepted in one batch RPC and on the aggregate

@@ -1287,6 +1287,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         write_targets.reserve(operation_count);
         std::string endpoint;
         bool same_endpoint = true;
+        bool oversized_target = false;
         for (size_t i = 0; i < replicas.size(); ++i) {
             const auto& handle =
                 replicas[i].get_memory_descriptor().buffer_descriptor;
@@ -1308,6 +1309,8 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                         UINT64_MAX - (offset + slice.size) ||
                     (!slice.ptr && slice.size))
                     return std::nullopt;
+                if (slice.size > store::kMaxGatherBatchBytes)
+                    oversized_target = true;
                 if (slice.size)
                     write_targets.push_back({handle.buffer_address_ + offset,
                                              slice.size, slice.ptr});
@@ -1316,11 +1319,19 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         }
         if (same_endpoint && !write_targets.empty()) {
             const bool strict = store::ForceReadViaWriteNoFallback();
+            // Reject an indivisible target before any sibling can write.
+            if (oversized_target)
+                return store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
             std::vector<TransferFuture> chunks;
-            for (size_t i = 0; i < write_targets.size();
-                 i += store::kOwnerPushTargetsPerRpc) {
-                const auto end = std::min(write_targets.size(),
-                                          i + store::kOwnerPushTargetsPerRpc);
+            for (size_t i = 0; i < write_targets.size();) {
+                size_t end = i;
+                uint64_t bytes = 0;
+                while (end < write_targets.size() &&
+                       end - i < store::kOwnerPushTargetsPerRpc &&
+                       write_targets[end].length <=
+                           store::kMaxGatherBatchBytes - bytes) {
+                    bytes += write_targets[end++].length;
+                }
                 std::vector<WriteReadBatchTarget> part(
                     write_targets.begin() + i, write_targets.begin() + end);
                 WriteReadFallback fallback;
@@ -1356,6 +1367,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                         store::MakeFailedReadFuture(ErrorCode::TRANSFER_FAIL);
                 chunks.push_back(std::move(*future));
                 if (strict && chunks.back().hasError()) break;
+                i = end;
             }
             if (!strict || std::none_of(chunks.begin(), chunks.end(),
                                         [](const auto& chunk) {

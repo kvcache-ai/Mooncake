@@ -259,7 +259,7 @@ std::vector<GatherReadPlan> PlanGatherReads(
         uint64_t previous_source_end = 0;
         for (const auto& fragment : fragments) {
             if (fragment.target != next ||
-                fragment.bytes > (8ULL << 30) - plan.bytes) {
+                fragment.bytes > kMaxGatherBatchBytes - plan.bytes) {
                 valid = false;
                 break;
             }
@@ -338,7 +338,8 @@ class GatherReadService::Impl {
             options.chunk_bytes > (16ULL << 20) || !options.pipeline_depth ||
             options.pipeline_depth > 8 || !options.max_ranges ||
             options.max_ranges > 131072 || !options.max_bytes ||
-            options.max_bytes > (8ULL << 30) || !options.max_batch_targets) {
+            options.max_bytes > kMaxGatherBatchBytes ||
+            !options.max_batch_targets) {
             throw std::invalid_argument(
                 "invalid gather service configuration (classic TE required)");
         }
@@ -1391,7 +1392,7 @@ GatherReadOperation GatherReadClient::submitReservedGatherRead(
             return fail("invalid gather range or destination capacity");
         bytes += range.length;
     }
-    if (ranges.size() > 131072 || bytes > (8ULL << 30) ||
+    if (ranges.size() > 131072 || bytes > kMaxGatherBatchBytes ||
         reinterpret_cast<uintptr_t>(destination) > UINT64_MAX - bytes ||
         (bytes && (!destination || !lifetime)))
         return fail("invalid gather destination or request size");
@@ -1518,7 +1519,7 @@ GatherReadBatchOperation GatherReadClient::submitBatch(
             target_bytes += range.length;
         }
         if (target.ranges.size() > 131072 ||
-            target_bytes > (8ULL << 30) - total_bytes ||
+            target_bytes > kMaxGatherBatchBytes - total_bytes ||
             (target_bytes && !target.destination) ||
             target.destination > UINT64_MAX - target_bytes)
             return reject_batch("invalid gather target or request size");
