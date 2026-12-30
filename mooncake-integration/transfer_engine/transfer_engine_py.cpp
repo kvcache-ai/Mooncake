@@ -856,45 +856,60 @@ std::vector<int64_t> matrixFromIntegerBuffer(py::handle source, size_t columns,
     return values;
 }
 
-// Expand (fields x pages) into flat descriptor columns, field-major.
-BatchArrays batchArraysFromPages(py::handle src_pages, py::handle dst_pages,
+// Own the inputs across transfers, which release the GIL.
+struct PageLayout {
+    static constexpr size_t kColumns = 5;
+    std::vector<int64_t> src;
+    std::vector<int64_t> dst;
+    std::vector<int64_t> table;
+
+    size_t size() const { return table.size() / kColumns * src.size(); }
+
+    // A batch can start or end in the middle of a field.
+    BatchArrays expand(size_t start, size_t count) const {
+        BatchArrays arrays;
+        arrays.buffers.reserve(count);
+        arrays.peer_buffer_addresses.reserve(count);
+        arrays.lengths.reserve(count);
+        size_t field = start / src.size();
+        size_t page = start % src.size();
+        while (count) {
+            const auto* row = table.data() + field * kColumns;
+            const size_t take = std::min(count, src.size() - page);
+            for (size_t i = page; i < page + take; ++i) {
+                arrays.buffers.push_back(row[0] + src[i] * row[1]);
+                arrays.peer_buffer_addresses.push_back(row[2] +
+                                                       dst[i] * row[3]);
+                arrays.lengths.push_back(row[4]);
+            }
+            count -= take;
+            ++field;
+            page = 0;
+        }
+        return arrays;
+    }
+};
+
+PageLayout pageLayoutFromBuffers(py::handle src_pages, py::handle dst_pages,
                                  py::handle fields) {
-    const std::vector<int64_t> src =
-        vectorFromIntegerBuffer<int64_t>(src_pages, "src_pages");
-    const std::vector<int64_t> dst =
-        vectorFromIntegerBuffer<int64_t>(dst_pages, "dst_pages");
-    if (src.size() != dst.size()) {
+    PageLayout layout;
+    layout.src = vectorFromIntegerBuffer<int64_t>(src_pages, "src_pages");
+    layout.dst = vectorFromIntegerBuffer<int64_t>(dst_pages, "dst_pages");
+    if (layout.src.size() != layout.dst.size()) {
         throw py::value_error(
             "src_pages and dst_pages must have the same length");
     }
-    constexpr size_t kColumns = 5;
-    const std::vector<int64_t> table =
-        matrixFromIntegerBuffer(fields, kColumns, "fields");
-    const size_t num_fields = table.size() / kColumns;
-    const size_t num_pages = src.size();
-    BatchArrays arrays;
-    arrays.buffers.reserve(num_fields * num_pages);
-    arrays.peer_buffer_addresses.reserve(num_fields * num_pages);
-    arrays.lengths.reserve(num_fields * num_pages);
-    for (size_t f = 0; f < num_fields; ++f) {
-        const int64_t src_base = table[f * kColumns + 0];
-        const int64_t src_stride = table[f * kColumns + 1];
-        const int64_t dst_base = table[f * kColumns + 2];
-        const int64_t dst_stride = table[f * kColumns + 3];
-        const int64_t length = table[f * kColumns + 4];
-        if (length <= 0 || src_stride < 0 || dst_stride < 0) {
+    layout.table =
+        matrixFromIntegerBuffer(fields, PageLayout::kColumns, "fields");
+    // Reject invalid fields before submitting even the first batch.
+    for (size_t i = 0; i < layout.table.size(); i += PageLayout::kColumns) {
+        const auto* row = layout.table.data() + i;
+        if (row[4] <= 0 || row[1] < 0 || row[3] < 0) {
             throw py::value_error(
                 "fields rows need a positive length and non-negative strides");
         }
-        for (size_t i = 0; i < num_pages; ++i) {
-            arrays.buffers.push_back(
-                static_cast<uintptr_t>(src_base + src[i] * src_stride));
-            arrays.peer_buffer_addresses.push_back(
-                static_cast<uintptr_t>(dst_base + dst[i] * dst_stride));
-            arrays.lengths.push_back(static_cast<size_t>(length));
-        }
     }
-    return arrays;
+    return layout;
 }
 
 }  // namespace
@@ -921,22 +936,18 @@ int TransferEnginePy::batchTransferSyncPages(
     const char* target_hostname, py::handle src_pages, py::handle dst_pages,
     py::handle fields, size_t max_batch_size, TransferOpcode opcode,
     const std::string& transport_hint, const std::string& nic_hint) {
-    BatchArrays arrays = batchArraysFromPages(src_pages, dst_pages, fields);
-    const size_t total = arrays.buffers.size();
-    if (total == 0) return 0;
+    const auto layout = pageLayoutFromBuffers(src_pages, dst_pages, fields);
+    const size_t total = layout.size();
     const size_t step = max_batch_size == 0 ? total : max_batch_size;
-    for (size_t start = 0; start < total; start += step) {
-        const size_t stop = std::min(total, start + step);
-        int ret = batchTransferSync(
-            target_hostname,
-            std::vector<uintptr_t>(arrays.buffers.begin() + start,
-                                   arrays.buffers.begin() + stop),
-            std::vector<uintptr_t>(arrays.peer_buffer_addresses.begin() + start,
-                                   arrays.peer_buffer_addresses.begin() + stop),
-            std::vector<size_t>(arrays.lengths.begin() + start,
-                                arrays.lengths.begin() + stop),
-            opcode, nullptr, transport_hint, nic_hint);
+    for (size_t start = 0; start < total;) {
+        const size_t count = std::min(step, total - start);
+        auto arrays = layout.expand(start, count);
+        int ret = batchTransferSync(target_hostname, std::move(arrays.buffers),
+                                    std::move(arrays.peer_buffer_addresses),
+                                    std::move(arrays.lengths), opcode, nullptr,
+                                    transport_hint, nic_hint);
         if (ret != 0) return ret;
+        start += count;
     }
     return 0;
 }

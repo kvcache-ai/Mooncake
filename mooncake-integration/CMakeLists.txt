@@ -144,6 +144,14 @@ if(WITH_TE)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
     set_tests_properties(classic_python_batch_status_timeout_test
                          PROPERTIES TIMEOUT 60)
+    add_test(
+      NAME classic_python_page_batches_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_FORCE_TCP=1
+        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_page_batches.py)
+    set_tests_properties(classic_python_page_batches_test PROPERTIES TIMEOUT 60)
   endif()
 
   if(BUILD_UNIT_TESTS AND USE_TENT)
