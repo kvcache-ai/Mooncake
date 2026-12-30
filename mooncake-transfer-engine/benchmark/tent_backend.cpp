@@ -36,6 +36,14 @@
 namespace mooncake {
 namespace tent {
 
+static std::vector<std::string> parseSegTypeMix(const std::string& mix) {
+    auto types = splitCommaSeparated(mix);
+    for (auto& type : types) {
+        for (auto& c : type) c = to_lower(c);
+    }
+    return types;
+}
+
 std::shared_ptr<Config> loadConfig() {
     auto config = std::make_shared<Config>();
     config->set("local_segment_name", XferBenchConfig::seg_name);

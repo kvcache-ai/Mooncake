@@ -14,6 +14,7 @@
 
 #include "common.h"
 #include "bench_config.h"
+#include "utils.h"
 
 #include <gtest/gtest.h>
 
@@ -164,6 +165,17 @@ TEST(BenchConfigTest, ColdPathRejectsUnsupportedInitiatorFlags) {
         EXPECT_NE(error.find(expected), std::string::npos) << error;
     }
     XferBenchConfig::loadFromFlags();
+}
+
+TEST(BenchConfigTest, SplitCommaSeparatedSkipsEmptyFields) {
+    EXPECT_TRUE(splitCommaSeparated("").empty());
+    EXPECT_TRUE(splitCommaSeparated(", \t,\r\n,,").empty());
+}
+
+TEST(BenchConfigTest, SplitCommaSeparatedPreservesNamesAndOrder) {
+    const std::vector<std::string> expected{"NodeA", "node B", "NodeA"};
+    EXPECT_EQ(splitCommaSeparated(" \tNodeA\r\n,, node B ,\nNodeA\t,"),
+              expected);
 }
 
 }  // namespace
