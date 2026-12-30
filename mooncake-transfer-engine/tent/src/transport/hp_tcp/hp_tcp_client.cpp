@@ -39,6 +39,8 @@ class HighPerformanceTcpClient::Lane
         if (!current_) startNext();
     }
 
+    bool idle() const { return !current_ && queue_.empty(); }
+
     void cancelAll(TransferStatusEnum terminal) {
         cancelTimer();
         while (!queue_.empty()) {
@@ -583,10 +585,15 @@ void HighPerformanceTcpClient::enqueueOnOwner(size_t owner_worker,
             return;
         }
 
+        // Remote descriptors are cached per thread, so after a peer restart
+        // operations of both incarnations reach this worker for a while and
+        // the arriving one may be the stale one. Only retire idle lanes: a
+        // busy lane settles its own work, and is retired by a later arrival.
         auto& lanes = worker_states_[owner_worker].lanes;
         for (auto it = lanes.begin(); it != lanes.end();) {
             if (it->first.peer_id == operation.peer_id &&
-                it->first.incarnation != operation.incarnation) {
+                it->first.incarnation != operation.incarnation &&
+                it->second->idle()) {
                 it->second->cancelAll(CANCELED);
                 it = lanes.erase(it);
             } else {
