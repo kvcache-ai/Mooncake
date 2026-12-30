@@ -156,6 +156,9 @@ jobs:
             -DUSE_ETCD=ON
             -DSTORE_USE_ETCD=ON
             -DENABLE_KV_EVENTS=ON
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
+            -DCMAKE_MODULE_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lgcc_s -Wl,--as-needed"
             -DBUILD_UNIT_TESTS=OFF
             -DCMAKE_BUILD_TYPE=Release
             -DPython3_EXECUTABLE="${PYTHON_BIN}"
