@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -73,6 +74,7 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<void, ErrorCode> DeleteObjectRaw(const std::string& raw_key);
     tl::expected<size_t, ErrorCode> GetObjectSizeRaw(
         const std::string& raw_key);
+    tl::expected<void, ErrorCode> HeadBucketRaw();
     tl::expected<std::vector<std::string>, ErrorCode> ListObjectsRawPrefix(
         const std::string& raw_prefix);
     std::string GetConnectionSummary() const;
@@ -162,6 +164,10 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<std::string, ErrorCode> PhysicalToLogicalKey(
         const std::string& physical_key) const;
     std::string PhysicalPrefix() const;
+    tl::expected<void, ErrorCode> ListPhysicalPrefix(
+        const std::string& physical_prefix,
+        const std::function<tl::expected<void, ErrorCode>(
+            std::string&& physical_key, size_t size)>& on_object) const;
 
     // Lightweight CURL* handle pool so sequential/concurrent single-object
     // requests reuse open HTTP/TLS keep-alive connections across calls.

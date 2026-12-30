@@ -104,10 +104,29 @@ std::optional<std::chrono::steady_clock::time_point> ComputeWaitDeadline(
     return now + timeout;
 }
 
+bool IsRetryableWriteError(ErrorCode error) {
+    return error == ErrorCode::ETCD_OPERATION_ERROR ||
+           error == ErrorCode::ETCD_CTX_CANCELLED ||
+           error == ErrorCode::PERSISTENT_FAIL;
+}
+
+OrderedOpLogWriterTerminalReason TerminalReasonForError(ErrorCode error) {
+    return error == ErrorCode::ETCD_TRANSACTION_FAIL
+               ? OrderedOpLogWriterTerminalReason::kFenced
+               : OrderedOpLogWriterTerminalReason::kNonRetryableWriteError;
+}
+
 }  // namespace
 
 struct OrderedOpLogWriter::Impl {
     static constexpr size_t kTimerPoolThreads = 4;
+    static constexpr auto kInitialRetryDelay = std::chrono::milliseconds(1);
+    static constexpr auto kMaxRetryDelay = std::chrono::milliseconds(1000);
+
+    struct EnqueueNotification {
+        size_t sealed_batches{0};
+        bool arm_linger_timer{false};
+    };
 
     struct TimedWaiter;
     using UntimedWaiters =
@@ -153,7 +172,7 @@ struct OrderedOpLogWriter::Impl {
         OpLogBatchRecord batch;
         std::vector<PendingEntry> entries;
         SlotState state{SlotState::kPendingPrepare};
-        std::shared_ptr<void> staged;
+        std::optional<StagedOpLogBatch> staged;
         ErrorCode error{ErrorCode::OK};
         bool retryable{false};
         bool commit_attempted{false};
@@ -166,13 +185,12 @@ struct OrderedOpLogWriter::Impl {
                entry.payload.size();
     }
 
-    explicit Impl(OrderedOpLogWriterConfig config, WriteBatchFn write_batch,
-                  TerminalCallback terminal_callback,
-                  PipelineHooks pipeline_hooks)
+    explicit Impl(OrderedOpLogWriterConfig config,
+                  OpLogBatchCommitter committer,
+                  TerminalCallback terminal_callback)
         : config(std::move(config)),
-          write_batch(std::move(write_batch)),
-          terminal_callback(std::move(terminal_callback)),
-          pipeline_hooks(std::move(pipeline_hooks)) {
+          committer(std::move(committer)),
+          terminal_callback(std::move(terminal_callback)) {
         if (this->config.max_entries_per_batch == 0) {
             this->config.max_entries_per_batch = 1;
         }
@@ -185,9 +203,10 @@ struct OrderedOpLogWriter::Impl {
         effective_max_pending_entries =
             std::max(this->config.max_entries_per_batch,
                      this->config.max_pending_entries);
-        use_pipeline = this->config.max_inflight_batches > 1 &&
-                       static_cast<bool>(this->pipeline_hooks.prepare_batch) &&
-                       static_cast<bool>(this->pipeline_hooks.commit_prepared);
+        use_prepare_workers = this->config.max_inflight_batches > 1 &&
+                              static_cast<bool>(this->committer.prepare);
+        effective_max_inflight =
+            use_prepare_workers ? this->config.max_inflight_batches : 1u;
         if (this->config.initial_durable_prefix.last_seq == UINT64_MAX ||
             this->config.initial_durable_prefix.batch_id == UINT64_MAX) {
             accepting = false;
@@ -217,7 +236,7 @@ struct OrderedOpLogWriter::Impl {
     }
 
     size_t CommittedAndInflightEntriesLocked() const noexcept {
-        size_t total = committed_entries.size() + ready_entries.size();
+        size_t total = committed_entries.size();
         for (const auto& slot : inflight_slots) {
             total += slot->entries.size();
         }
@@ -320,16 +339,18 @@ struct OrderedOpLogWriter::Impl {
         return count;
     }
 
-    size_t SealPipelineSlotsLocked(Clock::time_point now) {
+    size_t SealSlotsLocked(Clock::time_point now = Clock::now()) {
         size_t sealed_count = 0;
         while (!stop_requested && !terminal_state.has_value() &&
-               inflight_slots.size() < config.max_inflight_batches &&
+               inflight_slots.size() < effective_max_inflight &&
                ShouldSealCommittedEntriesLocked(now)) {
             if (next_seal_batch_id == 0) {
                 break;
             }
             const size_t count = SelectBatchCountLocked();
             auto slot = std::make_shared<InflightSlot>();
+            slot->state = committer.prepare ? SlotState::kPendingPrepare
+                                            : SlotState::kPrepared;
             slot->entries.reserve(count);
             slot->batch.batch_id = next_seal_batch_id++;
             slot->batch.entries.reserve(count);
@@ -355,39 +376,534 @@ struct OrderedOpLogWriter::Impl {
         return sealed_count;
     }
 
-    size_t SealCommittedEntriesIfIdle(Clock::time_point now = Clock::now()) {
-        if (use_pipeline) {
-            return SealPipelineSlotsLocked(now);
-        }
-        if (batch_busy || !ShouldSealCommittedEntriesLocked(now)) {
-            return 0;
-        }
-        const size_t count = SelectBatchCountLocked();
-        ready_entries.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            committed_bytes -= committed_entries.front().estimated_bytes;
-            ready_entries.push_back(std::move(committed_entries.front()));
-            committed_entries.pop_front();
-        }
+    struct CommitSuccessResult {
+        TakenWaiters waiters;
+        size_t sealed_slots{0};
+        bool wake_callbacks{false};
+    };
+
+    EnqueueNotification FinalizeEnqueueLocked(bool was_empty,
+                                              Clock::time_point now) {
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
         HAMetricManager::instance().set_batch_record_committed_queue_depth(
             CommittedAndInflightEntriesLocked());
 #endif
-        open_waiting_slots -= count;
-        batch_busy = true;
-        return 1;
+        const size_t sealed = SealSlotsLocked(now);
+        const bool arm_linger =
+            was_empty && !committed_entries.empty() &&
+            config.batch_linger > std::chrono::milliseconds::zero() &&
+            inflight_slots.size() < effective_max_inflight;
+        PublishQueueDepths();
+        return {.sealed_batches = sealed, .arm_linger_timer = arm_linger};
     }
 
-    void NotifyAfterCommit(size_t sealed_batches, bool arm_linger_timer) {
-        if (use_pipeline) {
-            for (size_t i = 0; i < sealed_batches; ++i) {
+    EnqueueNotification EnqueueAndSealLocked(OpLogEntry&& entry,
+                                             uint32_t checksum,
+                                             size_t est_bytes,
+                                             DurableCallback&& callback,
+                                             uint64_t& out_sequence_id) {
+        const bool was_empty = committed_entries.empty();
+        const auto now = Clock::now();
+        entry.timestamp_ms = 0;
+        entry.checksum = checksum;
+        entry.prefix_hash = 0;
+        entry.sequence_id = next_sequence_id++;
+        out_sequence_id = entry.sequence_id;
+        PendingEntry pending{.entry = std::move(entry),
+                             .callback = std::move(callback),
+                             .estimated_bytes = est_bytes,
+                             .enqueued_at = now};
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        pending.committed_at = now;
+#endif
+        committed_bytes += est_bytes;
+        committed_entries.push_back(std::move(pending));
+        return FinalizeEnqueueLocked(was_empty, now);
+    }
+
+    void NotifyAfterCommit(const EnqueueNotification& notify) {
+        if (use_prepare_workers) {
+            for (size_t i = 0; i < notify.sealed_batches; ++i) {
                 prepare_cv.notify_one();
             }
-            if (arm_linger_timer) {
+            if (notify.arm_linger_timer) {
                 writer_cv.notify_one();
             }
-        } else if (sealed_batches > 0 || arm_linger_timer) {
+        } else if (notify.sealed_batches > 0 || notify.arm_linger_timer) {
             writer_cv.notify_one();
+        }
+    }
+
+    void HandleCommitSuccess(OpLogBatchRecord& batch,
+                             std::vector<PendingEntry>& entries) {
+        TestFailPoint::Wait("batch_txn_succeeded_before_callback");
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        const auto durable_at = Clock::now();
+        for (const auto& entry : entries) {
+            HAMetricManager::instance()
+                .observe_batch_record_commit_to_durable_us(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        durable_at - entry.committed_at)
+                        .count());
+        }
+#endif
+        CommitSuccessResult result;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            result = RecordCommitSuccessLocked(batch, entries
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+                                               ,
+                                               durable_at
+#endif
+            );
+        }
+        if (use_prepare_workers) {
+            for (size_t i = 0; i < result.sealed_slots; ++i) {
+                prepare_cv.notify_one();
+            }
+        }
+        if (result.wake_callbacks) {
+            callback_cv.notify_one();
+        }
+        CompleteWaiters(std::move(result.waiters), ErrorCode::OK);
+    }
+
+    CommitSuccessResult RecordCommitSuccessLocked(
+        OpLogBatchRecord& batch, std::vector<PendingEntry>& entries
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        ,
+        Clock::time_point durable_at
+#endif
+    ) {
+        CommitSuccessResult result;
+        durable_prefix = {.batch_id = batch.batch_id,
+                          .last_seq = batch.last_seq};
+        result.waiters = TakeCoveredWaiters();
+        last_error = ErrorCode::OK;
+        in_retry = false;
+        accepting = !stop_requested;
+        retry_delay_ms = 0;
+        stuck_range.reset();
+        const bool callback_was_empty = callback_entries.empty();
+        size_t pushed_callbacks = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!entries[i].callback) {
+                continue;
+            }
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+            entries[i].durable_at = durable_at;
+#endif
+            entries[i].entry = std::move(batch.entries[i]);
+            callback_entries.push_back(std::move(entries[i]));
+            ++pushed_callbacks;
+        }
+        result.wake_callbacks = callback_was_empty && pushed_callbacks > 0;
+        inflight_slots.front()->staged.reset();
+        inflight_slots.pop_front();
+        result.sealed_slots = SealSlotsLocked(Clock::now());
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+        auto& metrics = HAMetricManager::instance();
+        metrics.inc_batch_record_durable_batches();
+        metrics.inc_batch_record_durable_entries(batch.entries.size());
+        metrics.observe_batch_record_batch_entries(batch.entries.size());
+        metrics.set_batch_record_last_batch_id(batch.batch_id);
+        metrics.set_batch_record_durable_sequence(batch.last_seq);
+        metrics.set_batch_record_callback_queue_depth(callback_entries.size());
+        metrics.set_batch_record_committed_queue_depth(
+            CommittedAndInflightEntriesLocked());
+#endif
+        PublishRuntime();
+        return result;
+    }
+
+    void CleanupInflightSlots(bool clear_slots = false) {
+        if (!committer.cleanup) {
+            if (clear_slots) {
+                std::lock_guard<std::mutex> lock(mutex);
+                inflight_slots.clear();
+            }
+            return;
+        }
+        std::vector<std::pair<StagedOpLogBatch, bool>> to_clean;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto& slot : inflight_slots) {
+                if (slot->staged.has_value()) {
+                    to_clean.emplace_back(std::move(*slot->staged),
+                                          slot->commit_attempted);
+                    slot->staged.reset();
+                }
+            }
+            if (clear_slots) {
+                inflight_slots.clear();
+            }
+        }
+        for (const auto& [staged, attempted] : to_clean) {
+            committer.cleanup(staged, attempted);
+        }
+    }
+
+    // Sleeps up to min(retry_delay, remaining_until_deadline) on a retryable
+    // error. Returns true if the caller should retry now, or false if the
+    // writer stopped or transitioned into kRetryTimeout terminal state.
+    bool RunRetryBackoff(ErrorCode err, std::chrono::milliseconds& retry_delay,
+                         std::optional<Clock::time_point>& retry_deadline) {
+        bool timed_out = false;
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (stop_requested) {
+                return false;
+            }
+            if (graceful_drain) {
+                RequestStopLocked();
+                lock.unlock();
+                NotifyAllWorkers();
+                return false;
+            }
+            const auto now = Clock::now();
+            if (!retry_deadline.has_value() &&
+                config.retry_timeout.count() > 0) {
+                retry_deadline = now + config.retry_timeout;
+            }
+            if (retry_deadline.has_value() && now >= *retry_deadline) {
+                timed_out = true;
+            } else {
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+                HAMetricManager::instance().inc_batch_record_retries();
+#endif
+                ++retry_count;
+                in_retry = true;
+                last_error = err;
+                accepting = false;
+                // Cap wait_for to the remaining retry_timeout budget so backoff
+                // never overshoots retry_deadline or schedules an attempt past
+                // it.
+                Clock::duration wait_duration = retry_delay;
+                if (retry_deadline.has_value()) {
+                    const auto remaining = *retry_deadline - now;
+                    if (remaining < wait_duration) {
+                        wait_duration = remaining;
+                    }
+                }
+                retry_delay_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        wait_duration)
+                        .count());
+                PublishRuntime();
+                if (stop_requested || graceful_drain ||
+                    writer_cv.wait_for(lock, wait_duration, [this] {
+                        return stop_requested || graceful_drain;
+                    })) {
+                    if (!stop_requested) {
+                        RequestStopLocked();
+                        lock.unlock();
+                        NotifyAllWorkers();
+                    }
+                    return false;
+                }
+                if (retry_deadline.has_value() &&
+                    Clock::now() >= *retry_deadline) {
+                    timed_out = true;
+                }
+            }
+        }
+        if (timed_out) {
+            EnterTerminalState(err,
+                               OrderedOpLogWriterTerminalReason::kRetryTimeout);
+            CleanupInflightSlots();
+            return false;
+        }
+        retry_delay = std::min(retry_delay * 2, kMaxRetryDelay);
+        return true;
+    }
+
+    void RunCallbackLoop() {
+        WriterWorkerScope worker_scope(this);
+        while (true) {
+            PendingEntry callback_entry;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                callback_cv.wait(lock, [this] {
+                    return callback_stop_requested || !callback_entries.empty();
+                });
+                if (callback_stop_requested && callback_entries.empty()) {
+                    return;
+                }
+                callback_entry = std::move(callback_entries.front());
+                callback_entries.pop_front();
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+                HAMetricManager::instance()
+                    .set_batch_record_callback_queue_depth(
+                        callback_entries.size());
+#endif
+                PublishQueueDepths();
+            }
+            if (callback_entry.callback) {
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+                const auto latency_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - callback_entry.durable_at)
+                        .count();
+                HAMetricManager::instance()
+                    .observe_batch_record_callback_latency_us(latency_us);
+#endif
+                callback_entry.callback(callback_entry.entry);
+            }
+        }
+    }
+
+    void RunCancellationLoop() {
+        WriterWorkerScope worker_scope(this);
+        std::unique_lock<std::mutex> lock(mutex);
+        stop_cv.wait(
+            lock, [this] { return stop_requested || callback_stop_requested; });
+        if (!stop_requested) return;  // Startup rolled back.
+        auto waiters = TakeAllWaiters();
+        lock.unlock();
+        CompleteWaiters(std::move(waiters),
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    void RunPrepareLoop() {
+        WriterWorkerScope worker_scope(this);
+        while (true) {
+            std::shared_ptr<InflightSlot> slot;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                prepare_cv.wait(lock, [this] {
+                    if (stop_requested || callback_stop_requested ||
+                        terminal_state.has_value()) {
+                        return true;
+                    }
+                    for (const auto& candidate : inflight_slots) {
+                        if (candidate->state == SlotState::kPendingPrepare) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+                if (stop_requested || callback_stop_requested ||
+                    terminal_state.has_value()) {
+                    return;
+                }
+                for (const auto& candidate : inflight_slots) {
+                    if (candidate->state == SlotState::kPendingPrepare) {
+                        candidate->state = SlotState::kPreparing;
+                        slot = candidate;
+                        break;
+                    }
+                }
+                if (!slot) {
+                    continue;
+                }
+            }
+
+            auto prepared = committer.prepare(slot->batch);
+            std::optional<StagedOpLogBatch> orphan_to_cleanup;
+            bool wake_writer = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (prepared) {
+                    if (stop_requested || callback_stop_requested ||
+                        terminal_state.has_value()) {
+                        orphan_to_cleanup = std::move(*prepared);
+                        slot->state = SlotState::kFailed;
+                        slot->error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                        slot->retryable = false;
+                    } else {
+                        slot->staged = std::move(*prepared);
+                        slot->error = ErrorCode::OK;
+                        slot->retryable = false;
+                        slot->state = SlotState::kPrepared;
+                    }
+                } else {
+                    slot->error = prepared.error();
+                    slot->retryable = IsRetryableWriteError(prepared.error());
+                    slot->state = SlotState::kFailed;
+                }
+                wake_writer =
+                    !inflight_slots.empty() && inflight_slots.front() == slot;
+            }
+            if (orphan_to_cleanup && committer.cleanup) {
+                committer.cleanup(*orphan_to_cleanup,
+                                  /*commit_attempted=*/false);
+            }
+            if (wake_writer) {
+                writer_cv.notify_one();
+            }
+        }
+    }
+
+    void RunWriterLoop() {
+        WriterWorkerScope worker_scope(this);
+        auto retry_delay = kInitialRetryDelay;
+        std::optional<Clock::time_point> retry_deadline;
+        bool retry_attempt = false;
+
+        while (true) {
+            std::shared_ptr<InflightSlot> front;
+            DurablePrefix expected_prefix;
+            SlotState front_state = SlotState::kPendingPrepare;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                while (true) {
+                    const size_t sealed = SealSlotsLocked(Clock::now());
+                    if (sealed > 0) {
+                        PublishRuntime();
+                        if (use_prepare_workers) {
+                            for (size_t i = 0; i < sealed; ++i) {
+                                prepare_cv.notify_one();
+                            }
+                        }
+                    }
+                    if (stop_requested || terminal_state.has_value()) {
+                        return;
+                    }
+                    if (!inflight_slots.empty()) {
+                        const auto st = inflight_slots.front()->state;
+                        const bool ready_for_writer =
+                            st == SlotState::kPrepared ||
+                            st == SlotState::kFailed ||
+                            (!use_prepare_workers &&
+                             st == SlotState::kPendingPrepare);
+                        if (ready_for_writer) {
+                            front = inflight_slots.front();
+                            front_state = st;
+                            expected_prefix = durable_prefix;
+                            stuck_range = std::make_pair(front->batch.first_seq,
+                                                         front->batch.last_seq);
+                            PublishRuntime();
+                            break;
+                        }
+                    }
+                    if (inflight_slots.size() < effective_max_inflight &&
+                        !committed_entries.empty() &&
+                        config.batch_linger >
+                            std::chrono::milliseconds::zero()) {
+                        const auto deadline =
+                            committed_entries.front().enqueued_at +
+                            config.batch_linger;
+                        writer_cv.wait_until(lock, deadline);
+                    } else {
+                        writer_cv.wait(lock);
+                    }
+                }
+            }
+
+            // Inline Stage 1 when max_inflight_batches == 1 and prepare is set.
+            if (front_state == SlotState::kPendingPrepare) {
+                auto prepared = committer.prepare(front->batch);
+                std::lock_guard<std::mutex> lock(mutex);
+                if (prepared) {
+                    front->staged = std::move(*prepared);
+                    front->error = ErrorCode::OK;
+                    front->retryable = false;
+                    front->state = SlotState::kPrepared;
+                    if (stop_requested || terminal_state.has_value()) {
+                        return;
+                    }
+                    front_state = SlotState::kPrepared;
+                } else {
+                    front->error = prepared.error();
+                    front->retryable = IsRetryableWriteError(prepared.error());
+                    front->state = SlotState::kFailed;
+                    front_state = SlotState::kFailed;
+                }
+            }
+
+            if (front_state == SlotState::kFailed) {
+                const ErrorCode err = front->error;
+                if (!front->retryable) {
+                    EnterTerminalState(err, TerminalReasonForError(err));
+                    CleanupInflightSlots();
+                    return;
+                }
+                if (!RunRetryBackoff(err, retry_delay, retry_deadline)) {
+                    return;
+                }
+                retry_attempt = true;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    front->error = ErrorCode::OK;
+                    front->retryable = false;
+                    front->state = SlotState::kPendingPrepare;
+                }
+                if (use_prepare_workers) {
+                    prepare_cv.notify_one();
+                }
+                continue;
+            }
+
+            // Stage 2: strictly ordered commit of front slot.
+            TestFailPoint::Wait("batch_before_txn");
+            if (retry_attempt) {
+                std::optional<ErrorCode> timeout_error;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (stop_requested) {
+                        return;
+                    }
+                    if (graceful_drain) {
+                        RequestStopLocked();
+                        lock.unlock();
+                        NotifyAllWorkers();
+                        return;
+                    }
+                    if (retry_deadline.has_value() &&
+                        Clock::now() >= *retry_deadline) {
+                        timeout_error = last_error;
+                    }
+                }
+                if (timeout_error.has_value()) {
+                    EnterTerminalState(
+                        *timeout_error,
+                        OrderedOpLogWriterTerminalReason::kRetryTimeout);
+                    CleanupInflightSlots();
+                    return;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                front->commit_attempted = true;
+            }
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+            const auto txn_started_at = Clock::now();
+#endif
+            static const StagedOpLogBatch kEmptyStaged{};
+            const ErrorCode err = committer.commit(
+                front->batch, front->staged ? *front->staged : kEmptyStaged,
+                expected_prefix);
+#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+            HAMetricManager::instance().observe_batch_record_txn_latency_us(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    Clock::now() - txn_started_at)
+                    .count());
+#endif
+            if (err == ErrorCode::OK) {
+                HandleCommitSuccess(front->batch, front->entries);
+                retry_delay = kInitialRetryDelay;
+                retry_deadline.reset();
+                retry_attempt = false;
+                continue;
+            }
+
+            if (!IsRetryableWriteError(err)) {
+                if (err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    // CommitPreparedBatch already cleaned up front on
+                    // non-retryable errors; prevent double-delete during
+                    // trailing cleanup.
+                    front->staged.reset();
+                }
+                EnterTerminalState(err, TerminalReasonForError(err));
+                CleanupInflightSlots();
+                return;
+            }
+
+            if (!RunRetryBackoff(err, retry_delay, retry_deadline)) {
+                return;
+            }
+            retry_attempt = true;
         }
     }
 
@@ -486,11 +1002,11 @@ struct OrderedOpLogWriter::Impl {
     }
 
     OrderedOpLogWriterConfig config;
-    WriteBatchFn write_batch;
+    OpLogBatchCommitter committer;
     TerminalCallback terminal_callback;
-    PipelineHooks pipeline_hooks;
     size_t effective_max_pending_entries{1024};
-    bool use_pipeline{false};
+    size_t effective_max_inflight{1};
+    bool use_prepare_workers{false};
     std::optional<OrderedOpLogWriterTerminalState> terminal_state;
     mutable std::mutex mutex;
     std::condition_variable writer_cv;
@@ -523,9 +1039,7 @@ struct OrderedOpLogWriter::Impl {
     size_t committed_bytes{0};
     std::unordered_set<uint64_t> active_reservations;
     std::deque<PendingEntry> committed_entries;
-    std::vector<PendingEntry> ready_entries;
     std::deque<std::shared_ptr<InflightSlot>> inflight_slots;
-    bool batch_busy{false};
     std::deque<PendingEntry> callback_entries;
     std::vector<std::thread> prepare_threads;
     std::thread writer_thread;
@@ -536,16 +1050,6 @@ struct OrderedOpLogWriter::Impl {
     std::mutex timer_pool_init_mutex;
     std::unique_ptr<DurableWaitTimerPool> timer_pool;
 };
-
-namespace {
-
-bool IsRetryableWriteError(ErrorCode error) {
-    return error == ErrorCode::ETCD_OPERATION_ERROR ||
-           error == ErrorCode::ETCD_CTX_CANCELLED ||
-           error == ErrorCode::PERSISTENT_FAIL;
-}
-
-}  // namespace
 
 OrderedOpLogWriter::Reservation::Reservation() = default;
 
@@ -592,12 +1096,24 @@ uint64_t OrderedOpLogWriter::PendingHandle::sequence_id() const {
 }
 
 OrderedOpLogWriter::OrderedOpLogWriter(OrderedOpLogWriterConfig config,
+                                       OpLogBatchCommitter committer,
+                                       TerminalCallback terminal_callback)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(committer),
+                                   std::move(terminal_callback))) {}
+
+OrderedOpLogWriter::OrderedOpLogWriter(OrderedOpLogWriterConfig config,
                                        WriteBatchFn write_batch,
-                                       TerminalCallback terminal_callback,
-                                       PipelineHooks pipeline_hooks)
-    : impl_(std::make_unique<Impl>(std::move(config), std::move(write_batch),
-                                   std::move(terminal_callback),
-                                   std::move(pipeline_hooks))) {}
+                                       TerminalCallback terminal_callback)
+    : OrderedOpLogWriter(
+          std::move(config),
+          OpLogBatchCommitter{.commit =
+                                  [fn = std::move(write_batch)](
+                                      const OpLogBatchRecord& batch,
+                                      const StagedOpLogBatch&,
+                                      const DurablePrefix& expected_prefix) {
+                                      return fn(batch, expected_prefix);
+                                  }},
+          std::move(terminal_callback)) {}
 
 void OrderedOpLogWriter::ActivateRuntimeMetrics() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -648,8 +1164,7 @@ OrderedOpLogWriter::Append(OpLogEntry entry, DurableCallback callback) {
     const uint32_t checksum =
         valid_entry ? ComputeOpLogChecksum(entry.payload) : 0;
     const size_t est_bytes = valid_entry ? Impl::EstimateEntryBytes(entry) : 0;
-    size_t sealed = 0;
-    bool arm_linger = false;
+    Impl::EnqueueNotification notify;
     uint64_t sequence_id = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -666,45 +1181,19 @@ OrderedOpLogWriter::Append(OpLogEntry entry, DurableCallback callback) {
         if (!valid_entry) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        const bool was_empty = impl_->committed_entries.empty();
-        entry.timestamp_ms = 0;
-        entry.checksum = checksum;
-        entry.prefix_hash = 0;
-        entry.sequence_id = impl_->next_sequence_id++;
-        sequence_id = entry.sequence_id;
-        const auto now = Impl::Clock::now();
-        Impl::PendingEntry pending{.entry = std::move(entry),
-                                   .callback = std::move(callback),
-                                   .estimated_bytes = est_bytes,
-                                   .enqueued_at = now};
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        pending.committed_at = now;
-#endif
         ++impl_->open_waiting_slots;
-        impl_->committed_bytes += est_bytes;
-        impl_->committed_entries.push_back(std::move(pending));
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        HAMetricManager::instance().set_batch_record_committed_queue_depth(
-            impl_->CommittedAndInflightEntriesLocked());
-#endif
-        sealed = impl_->SealCommittedEntriesIfIdle(now);
-        arm_linger =
-            was_empty && !impl_->committed_entries.empty() &&
-            impl_->config.batch_linger > std::chrono::milliseconds::zero() &&
-            (impl_->use_pipeline ? impl_->inflight_slots.size() <
-                                       impl_->config.max_inflight_batches
-                                 : !impl_->batch_busy);
-        impl_->PublishQueueDepths();
+        notify =
+            impl_->EnqueueAndSealLocked(std::move(entry), checksum, est_bytes,
+                                        std::move(callback), sequence_id);
     }
-    impl_->NotifyAfterCommit(sealed, arm_linger);
+    impl_->NotifyAfterCommit(notify);
     return PendingHandle(sequence_id);
 }
 
 tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode>
 OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
                            DurableCallback callback) {
-    size_t sealed = 0;
-    bool arm_linger = false;
+    Impl::EnqueueNotification notify;
     uint64_t sequence_id = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -737,37 +1226,13 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
         reservation.writer_ = nullptr;
         reservation.id_ = 0;
         reservation.slots_ = 0;
-        const bool was_empty = impl_->committed_entries.empty();
-        entry.timestamp_ms = 0;
-        entry.checksum = ComputeOpLogChecksum(entry.payload);
-        entry.prefix_hash = 0;
-        entry.sequence_id = impl_->next_sequence_id++;
-        sequence_id = entry.sequence_id;
-        const auto now = Impl::Clock::now();
+        const uint32_t checksum = ComputeOpLogChecksum(entry.payload);
         const size_t est_bytes = Impl::EstimateEntryBytes(entry);
-        Impl::PendingEntry pending{.entry = std::move(entry),
-                                   .callback = std::move(callback),
-                                   .estimated_bytes = est_bytes,
-                                   .enqueued_at = now};
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        pending.committed_at = now;
-#endif
-        impl_->committed_bytes += est_bytes;
-        impl_->committed_entries.push_back(std::move(pending));
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        HAMetricManager::instance().set_batch_record_committed_queue_depth(
-            impl_->CommittedAndInflightEntriesLocked());
-#endif
-        sealed = impl_->SealCommittedEntriesIfIdle(now);
-        arm_linger =
-            was_empty && !impl_->committed_entries.empty() &&
-            impl_->config.batch_linger > std::chrono::milliseconds::zero() &&
-            (impl_->use_pipeline ? impl_->inflight_slots.size() <
-                                       impl_->config.max_inflight_batches
-                                 : !impl_->batch_busy);
-        impl_->PublishQueueDepths();
+        notify =
+            impl_->EnqueueAndSealLocked(std::move(entry), checksum, est_bytes,
+                                        std::move(callback), sequence_id);
     }
-    impl_->NotifyAfterCommit(sealed, arm_linger);
+    impl_->NotifyAfterCommit(notify);
     return PendingHandle(sequence_id);
 }
 
@@ -775,8 +1240,7 @@ tl::expected<std::vector<OrderedOpLogWriter::PendingHandle>, ErrorCode>
 OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
                                 std::vector<OpLogEntry> entries,
                                 DurableCallback callback) {
-    size_t sealed = 0;
-    bool arm_linger = false;
+    Impl::EnqueueNotification notify;
     std::vector<PendingHandle> handles;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -833,20 +1297,9 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
             impl_->committed_bytes += est_bytes;
             impl_->committed_entries.push_back(std::move(pending));
         }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-        HAMetricManager::instance().set_batch_record_committed_queue_depth(
-            impl_->CommittedAndInflightEntriesLocked());
-#endif
-        sealed = impl_->SealCommittedEntriesIfIdle(now);
-        arm_linger =
-            was_empty && !impl_->committed_entries.empty() &&
-            impl_->config.batch_linger > std::chrono::milliseconds::zero() &&
-            (impl_->use_pipeline ? impl_->inflight_slots.size() <
-                                       impl_->config.max_inflight_batches
-                                 : !impl_->batch_busy);
-        impl_->PublishQueueDepths();
+        notify = impl_->FinalizeEnqueueLocked(was_empty, now);
     }
-    impl_->NotifyAfterCommit(sealed, arm_linger);
+    impl_->NotifyAfterCommit(notify);
     return handles;
 }
 
@@ -1015,644 +1468,22 @@ void OrderedOpLogWriter::Start() {
             }
         }
     } rollback{impl_.get(), &lock};
-    impl_->callback_thread = std::thread([this] {
-        current_writer_worker = impl_.get();
-        while (true) {
-            Impl::PendingEntry callback_entry;
-            {
-                std::unique_lock<std::mutex> lock(impl_->mutex);
-                impl_->callback_cv.wait(lock, [&] {
-                    return impl_->callback_stop_requested ||
-                           !impl_->callback_entries.empty();
-                });
-                if (impl_->callback_stop_requested &&
-                    impl_->callback_entries.empty()) {
-                    return;
-                }
-                callback_entry = std::move(impl_->callback_entries.front());
-                impl_->callback_entries.pop_front();
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                HAMetricManager::instance()
-                    .set_batch_record_callback_queue_depth(
-                        impl_->callback_entries.size());
-#endif
-                impl_->PublishQueueDepths();
-            }
-            if (callback_entry.callback) {
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                const auto callback_started_at = Impl::Clock::now();
-                const auto latency_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        callback_started_at - callback_entry.durable_at)
-                        .count();
-                HAMetricManager::instance()
-                    .observe_batch_record_callback_latency_us(latency_us);
-#endif
-                callback_entry.callback(callback_entry.entry);
-            }
-        }
-    });
+    impl_->callback_thread =
+        std::thread([impl = impl_.get()] { impl->RunCallbackLoop(); });
     // Both the backend and a prior durable callback may be blocked during
     // RPC drain. Reserve a worker at Start so cancellation depends on neither
     // and never runs continuations on the thread signaling step-down.
-    impl_->cancellation_thread = std::thread([this] {
-        WriterWorkerScope worker_scope(impl_.get());
-        std::unique_lock<std::mutex> lock(impl_->mutex);
-        impl_->stop_cv.wait(lock, [this] {
-            return impl_->stop_requested || impl_->callback_stop_requested;
-        });
-        if (!impl_->stop_requested) return;  // Startup rolled back.
-        auto waiters = impl_->TakeAllWaiters();
-        lock.unlock();
-        Impl::CompleteWaiters(std::move(waiters),
-                              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    });
-    if (impl_->use_pipeline) {
+    impl_->cancellation_thread =
+        std::thread([impl = impl_.get()] { impl->RunCancellationLoop(); });
+    if (impl_->use_prepare_workers) {
         impl_->prepare_threads.reserve(impl_->config.max_inflight_batches);
         for (size_t w = 0; w < impl_->config.max_inflight_batches; ++w) {
-            impl_->prepare_threads.emplace_back([this] {
-                current_writer_worker = impl_.get();
-                while (true) {
-                    std::shared_ptr<Impl::InflightSlot> slot;
-                    {
-                        std::unique_lock<std::mutex> lock(impl_->mutex);
-                        impl_->prepare_cv.wait(lock, [&] {
-                            if (impl_->stop_requested ||
-                                impl_->callback_stop_requested ||
-                                impl_->terminal_state.has_value()) {
-                                return true;
-                            }
-                            for (const auto& candidate :
-                                 impl_->inflight_slots) {
-                                if (candidate->state ==
-                                    Impl::SlotState::kPendingPrepare) {
-                                    return true;
-                                }
-                            }
-                            return false;
-                        });
-                        if (impl_->stop_requested ||
-                            impl_->callback_stop_requested ||
-                            impl_->terminal_state.has_value()) {
-                            return;
-                        }
-                        for (const auto& candidate : impl_->inflight_slots) {
-                            if (candidate->state ==
-                                Impl::SlotState::kPendingPrepare) {
-                                candidate->state = Impl::SlotState::kPreparing;
-                                slot = candidate;
-                                break;
-                            }
-                        }
-                        if (!slot) {
-                            continue;
-                        }
-                    }
-
-                    auto prepared =
-                        impl_->pipeline_hooks.prepare_batch(slot->batch);
-                    std::shared_ptr<void> orphan_to_cleanup;
-                    bool wake_writer = false;
-                    {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
-                        if (prepared) {
-                            if (impl_->stop_requested ||
-                                impl_->callback_stop_requested ||
-                                impl_->terminal_state.has_value()) {
-                                orphan_to_cleanup = std::move(*prepared);
-                                slot->state = Impl::SlotState::kFailed;
-                                slot->error =
-                                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-                                slot->retryable = false;
-                            } else {
-                                slot->staged = std::move(*prepared);
-                                slot->error = ErrorCode::OK;
-                                slot->retryable = false;
-                                slot->state = Impl::SlotState::kPrepared;
-                            }
-                        } else {
-                            slot->error = prepared.error();
-                            slot->retryable =
-                                IsRetryableWriteError(prepared.error());
-                            slot->state = Impl::SlotState::kFailed;
-                        }
-                        wake_writer = !impl_->inflight_slots.empty() &&
-                                      impl_->inflight_slots.front() == slot;
-                    }
-                    if (orphan_to_cleanup &&
-                        impl_->pipeline_hooks.cleanup_prepared) {
-                        impl_->pipeline_hooks.cleanup_prepared(
-                            orphan_to_cleanup, /*commit_attempted=*/false);
-                    }
-                    if (wake_writer) {
-                        impl_->writer_cv.notify_one();
-                    }
-                }
-            });
+            impl_->prepare_threads.emplace_back(
+                [impl = impl_.get()] { impl->RunPrepareLoop(); });
         }
-        impl_->writer_thread = std::thread([this] {
-            current_writer_worker = impl_.get();
-            constexpr auto kInitialRetryDelay = std::chrono::milliseconds(1);
-            constexpr auto kMaxRetryDelay = std::chrono::milliseconds(1000);
-            auto retry_delay = kInitialRetryDelay;
-            std::optional<std::chrono::steady_clock::time_point> retry_deadline;
-
-            auto cleanup_trailing_prepared = [&] {
-                if (!impl_->pipeline_hooks.cleanup_prepared) {
-                    return;
-                }
-                std::vector<std::pair<std::shared_ptr<void>, bool>> to_clean;
-                {
-                    std::lock_guard<std::mutex> lock(impl_->mutex);
-                    for (auto& s : impl_->inflight_slots) {
-                        if (s->staged) {
-                            to_clean.emplace_back(std::move(s->staged),
-                                                  s->commit_attempted);
-                        }
-                    }
-                }
-                for (const auto& [staged, attempted] : to_clean) {
-                    impl_->pipeline_hooks.cleanup_prepared(staged, attempted);
-                }
-            };
-
-            while (true) {
-                std::shared_ptr<Impl::InflightSlot> front;
-                DurablePrefix expected_prefix;
-                Impl::SlotState front_state = Impl::SlotState::kPendingPrepare;
-                {
-                    std::unique_lock<std::mutex> lock(impl_->mutex);
-                    while (true) {
-                        const auto now = Impl::Clock::now();
-                        const size_t sealed =
-                            impl_->SealPipelineSlotsLocked(now);
-                        if (sealed > 0) {
-                            impl_->PublishRuntime();
-                            for (size_t i = 0; i < sealed; ++i) {
-                                impl_->prepare_cv.notify_one();
-                            }
-                        }
-                        if (impl_->stop_requested ||
-                            impl_->terminal_state.has_value()) {
-                            return;
-                        }
-                        if (!impl_->inflight_slots.empty()) {
-                            const auto st =
-                                impl_->inflight_slots.front()->state;
-                            if (st == Impl::SlotState::kPrepared ||
-                                st == Impl::SlotState::kFailed) {
-                                front = impl_->inflight_slots.front();
-                                front_state = st;
-                                expected_prefix = impl_->durable_prefix;
-                                impl_->stuck_range =
-                                    std::make_pair(front->batch.first_seq,
-                                                   front->batch.last_seq);
-                                impl_->PublishRuntime();
-                                break;
-                            }
-                        }
-                        if (impl_->inflight_slots.size() <
-                                impl_->config.max_inflight_batches &&
-                            !impl_->committed_entries.empty() &&
-                            impl_->config.batch_linger >
-                                std::chrono::milliseconds::zero()) {
-                            const auto deadline =
-                                impl_->committed_entries.front().enqueued_at +
-                                impl_->config.batch_linger;
-                            impl_->writer_cv.wait_until(lock, deadline);
-                        } else {
-                            impl_->writer_cv.wait(lock);
-                        }
-                    }
-                }
-
-                auto handle_retryable_failure = [&](ErrorCode err) -> bool {
-                    std::optional<ErrorCode> timeout_error;
-                    {
-                        std::unique_lock<std::mutex> lock(impl_->mutex);
-                        if (impl_->stop_requested) {
-                            return false;
-                        }
-                        if (impl_->graceful_drain) {
-                            impl_->RequestStopLocked();
-                            lock.unlock();
-                            impl_->NotifyAllWorkers();
-                            return false;
-                        }
-                        if (!retry_deadline.has_value() &&
-                            impl_->config.retry_timeout.count() > 0) {
-                            retry_deadline = std::chrono::steady_clock::now() +
-                                             impl_->config.retry_timeout;
-                        }
-                        if (retry_deadline.has_value() &&
-                            std::chrono::steady_clock::now() >=
-                                *retry_deadline) {
-                            timeout_error = err;
-                        } else {
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                            HAMetricManager::instance()
-                                .inc_batch_record_retries();
-#endif
-                            ++impl_->retry_count;
-                            impl_->in_retry = true;
-                            impl_->last_error = err;
-                            impl_->accepting = false;
-                            impl_->retry_delay_ms = retry_delay.count();
-                            impl_->PublishRuntime();
-                            if (impl_->stop_requested ||
-                                impl_->graceful_drain ||
-                                impl_->writer_cv.wait_for(
-                                    lock, retry_delay, [this] {
-                                        return impl_->stop_requested ||
-                                               impl_->graceful_drain;
-                                    })) {
-                                if (!impl_->stop_requested) {
-                                    impl_->RequestStopLocked();
-                                    lock.unlock();
-                                    impl_->NotifyAllWorkers();
-                                }
-                                return false;
-                            }
-                        }
-                    }
-                    if (timeout_error.has_value()) {
-                        impl_->EnterTerminalState(
-                            *timeout_error,
-                            OrderedOpLogWriterTerminalReason::kRetryTimeout);
-                        cleanup_trailing_prepared();
-                        return false;
-                    }
-                    retry_delay = std::min(retry_delay * 2, kMaxRetryDelay);
-                    return true;
-                };
-
-                if (front_state == Impl::SlotState::kFailed) {
-                    const ErrorCode err = front->error;
-                    if (!front->retryable) {
-                        const auto reason =
-                            err == ErrorCode::ETCD_TRANSACTION_FAIL
-                                ? OrderedOpLogWriterTerminalReason::kFenced
-                                : OrderedOpLogWriterTerminalReason::
-                                      kNonRetryableWriteError;
-                        impl_->EnterTerminalState(err, reason);
-                        cleanup_trailing_prepared();
-                        return;
-                    }
-                    if (!handle_retryable_failure(err)) {
-                        return;
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
-                        front->error = ErrorCode::OK;
-                        front->retryable = false;
-                        front->state = Impl::SlotState::kPendingPrepare;
-                    }
-                    impl_->prepare_cv.notify_one();
-                    continue;
-                }
-
-                // Stage 2: strictly ordered commit of front slot.
-                TestFailPoint::Wait("batch_before_txn");
-                {
-                    std::lock_guard<std::mutex> lock(impl_->mutex);
-                    front->commit_attempted = true;
-                }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                const auto txn_started_at = Impl::Clock::now();
-#endif
-                const ErrorCode err = impl_->pipeline_hooks.commit_prepared(
-                    front->batch, front->staged, expected_prefix);
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                const auto txn_latency_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        Impl::Clock::now() - txn_started_at)
-                        .count();
-                HAMetricManager::instance().observe_batch_record_txn_latency_us(
-                    txn_latency_us);
-#endif
-                if (err == ErrorCode::OK) {
-                    Impl::TakenWaiters waiters;
-                    size_t sealed_after = 0;
-                    bool wake_callbacks = false;
-                    TestFailPoint::Wait("batch_txn_succeeded_before_callback");
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                    const auto durable_at = Impl::Clock::now();
-                    for (const auto& entry : front->entries) {
-                        HAMetricManager::instance()
-                            .observe_batch_record_commit_to_durable_us(
-                                std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    durable_at - entry.committed_at)
-                                    .count());
-                    }
-#endif
-                    {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
-                        impl_->durable_prefix = {
-                            .batch_id = front->batch.batch_id,
-                            .last_seq = front->batch.last_seq};
-                        waiters = impl_->TakeCoveredWaiters();
-                        impl_->last_error = ErrorCode::OK;
-                        impl_->in_retry = false;
-                        impl_->accepting = !impl_->stop_requested;
-                        impl_->retry_delay_ms = 0;
-                        impl_->stuck_range.reset();
-                        const bool callback_was_empty =
-                            impl_->callback_entries.empty();
-                        size_t pushed_callbacks = 0;
-                        for (size_t i = 0; i < front->entries.size(); ++i) {
-                            if (!front->entries[i].callback) {
-                                continue;
-                            }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                            front->entries[i].durable_at = durable_at;
-#endif
-                            front->entries[i].entry =
-                                std::move(front->batch.entries[i]);
-                            impl_->callback_entries.push_back(
-                                std::move(front->entries[i]));
-                            ++pushed_callbacks;
-                        }
-                        wake_callbacks =
-                            callback_was_empty && pushed_callbacks > 0;
-                        front->staged.reset();
-                        impl_->inflight_slots.pop_front();
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                        auto& metrics = HAMetricManager::instance();
-                        metrics.inc_batch_record_durable_batches();
-                        metrics.inc_batch_record_durable_entries(
-                            front->batch.entries.size());
-                        metrics.observe_batch_record_batch_entries(
-                            front->batch.entries.size());
-                        metrics.set_batch_record_last_batch_id(
-                            front->batch.batch_id);
-                        metrics.set_batch_record_durable_sequence(
-                            front->batch.last_seq);
-                        metrics.set_batch_record_callback_queue_depth(
-                            impl_->callback_entries.size());
-                        metrics.set_batch_record_committed_queue_depth(
-                            impl_->CommittedAndInflightEntriesLocked());
-#endif
-                        sealed_after =
-                            impl_->SealPipelineSlotsLocked(Impl::Clock::now());
-                        impl_->PublishRuntime();
-                    }
-                    retry_delay = kInitialRetryDelay;
-                    retry_deadline.reset();
-                    for (size_t i = 0; i < sealed_after; ++i) {
-                        impl_->prepare_cv.notify_one();
-                    }
-                    if (wake_callbacks) {
-                        impl_->callback_cv.notify_one();
-                    }
-                    Impl::CompleteWaiters(std::move(waiters), ErrorCode::OK);
-                    continue;
-                }
-
-                if (!IsRetryableWriteError(err)) {
-                    {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
-                        // CommitPreparedBatch already cleaned up front if it
-                        // did not win; prevent double-delete during trailing
-                        // cleanup.
-                        front->staged.reset();
-                    }
-                    const auto reason =
-                        err == ErrorCode::ETCD_TRANSACTION_FAIL
-                            ? OrderedOpLogWriterTerminalReason::kFenced
-                            : OrderedOpLogWriterTerminalReason::
-                                  kNonRetryableWriteError;
-                    impl_->EnterTerminalState(err, reason);
-                    cleanup_trailing_prepared();
-                    return;
-                }
-
-                if (!handle_retryable_failure(err)) {
-                    return;
-                }
-            }
-        });
-        rollback.committed = true;
-        return;
     }
-    impl_->writer_thread = std::thread([this] {
-        current_writer_worker = impl_.get();
-        while (true) {
-            std::vector<Impl::PendingEntry> entries;
-            DurablePrefix expected_prefix;
-            {
-                std::unique_lock<std::mutex> lock(impl_->mutex);
-                while (!impl_->stop_requested && impl_->ready_entries.empty()) {
-                    if (!impl_->batch_busy &&
-                        !impl_->committed_entries.empty()) {
-                        const auto now = Impl::Clock::now();
-                        if (impl_->ShouldSealCommittedEntriesLocked(now)) {
-                            impl_->SealCommittedEntriesIfIdle(now);
-                            if (!impl_->ready_entries.empty()) {
-                                break;
-                            }
-                        }
-                        if (impl_->config.batch_linger >
-                            std::chrono::milliseconds::zero()) {
-                            const auto deadline =
-                                impl_->committed_entries.front().enqueued_at +
-                                impl_->config.batch_linger;
-                            impl_->writer_cv.wait_until(lock, deadline);
-                            continue;
-                        }
-                    }
-                    impl_->writer_cv.wait(lock);
-                }
-                if (impl_->stop_requested && impl_->ready_entries.empty()) {
-                    return;
-                }
-                entries = std::move(impl_->ready_entries);
-                impl_->ready_entries.clear();
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                HAMetricManager::instance()
-                    .set_batch_record_committed_queue_depth(
-                        impl_->CommittedAndInflightEntriesLocked());
-#endif
-                expected_prefix = impl_->durable_prefix;
-                impl_->stuck_range =
-                    std::make_pair(expected_prefix.last_seq + 1,
-                                   expected_prefix.last_seq + entries.size());
-                impl_->PublishRuntime();
-            }
-
-            OpLogBatchRecord batch;
-            batch.batch_id = expected_prefix.batch_id + 1;
-            batch.first_seq = entries.front().entry.sequence_id;
-            batch.last_seq = entries.back().entry.sequence_id;
-            batch.entries.reserve(entries.size());
-            for (auto& entry : entries) {
-                batch.entries.push_back(std::move(entry.entry));
-            }
-
-            constexpr auto kInitialRetryDelay = std::chrono::milliseconds(1);
-            constexpr auto kMaxRetryDelay = std::chrono::milliseconds(1000);
-            auto retry_delay = kInitialRetryDelay;
-            std::optional<std::chrono::steady_clock::time_point> retry_deadline;
-            bool retry_attempt = false;
-
-            while (true) {
-                TestFailPoint::Wait("batch_before_txn");
-                if (retry_attempt) {
-                    std::optional<ErrorCode> timeout_error;
-                    {
-                        std::unique_lock<std::mutex> lock(impl_->mutex);
-                        if (impl_->stop_requested) {
-                            return;
-                        }
-                        if (impl_->graceful_drain) {
-                            impl_->RequestStopLocked();
-                            lock.unlock();
-                            impl_->NotifyAllWorkers();
-                            return;
-                        }
-                        if (retry_deadline.has_value() &&
-                            std::chrono::steady_clock::now() >=
-                                *retry_deadline) {
-                            timeout_error = impl_->last_error;
-                        }
-                    }
-                    if (timeout_error.has_value()) {
-                        impl_->EnterTerminalState(
-                            *timeout_error,
-                            OrderedOpLogWriterTerminalReason::kRetryTimeout);
-                        return;
-                    }
-                }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                const auto txn_started_at = Impl::Clock::now();
-#endif
-                ErrorCode err = impl_->write_batch(batch, expected_prefix);
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                const auto txn_latency_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        Impl::Clock::now() - txn_started_at)
-                        .count();
-                HAMetricManager::instance().observe_batch_record_txn_latency_us(
-                    txn_latency_us);
-#endif
-                if (err == ErrorCode::OK) {
-                    Impl::TakenWaiters waiters;
-                    bool wake_callbacks = false;
-                    TestFailPoint::Wait("batch_txn_succeeded_before_callback");
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                    const auto durable_at = Impl::Clock::now();
-                    for (const auto& entry : entries) {
-                        HAMetricManager::instance()
-                            .observe_batch_record_commit_to_durable_us(
-                                std::chrono::duration_cast<
-                                    std::chrono::microseconds>(
-                                    durable_at - entry.committed_at)
-                                    .count());
-                    }
-#endif
-                    {
-                        std::lock_guard<std::mutex> lock(impl_->mutex);
-                        impl_->durable_prefix = {.batch_id = batch.batch_id,
-                                                 .last_seq = batch.last_seq};
-                        waiters = impl_->TakeCoveredWaiters();
-                        impl_->last_error = ErrorCode::OK;
-                        impl_->in_retry = false;
-                        impl_->accepting = !impl_->stop_requested;
-                        impl_->retry_delay_ms = 0;
-                        impl_->stuck_range.reset();
-                        const bool callback_was_empty =
-                            impl_->callback_entries.empty();
-                        size_t pushed_callbacks = 0;
-                        for (size_t i = 0; i < entries.size(); ++i) {
-                            if (!entries[i].callback) {
-                                continue;
-                            }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                            entries[i].durable_at = durable_at;
-#endif
-                            entries[i].entry = std::move(batch.entries[i]);
-                            impl_->callback_entries.push_back(
-                                std::move(entries[i]));
-                            ++pushed_callbacks;
-                        }
-                        wake_callbacks =
-                            callback_was_empty && pushed_callbacks > 0;
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                        auto& metrics = HAMetricManager::instance();
-                        metrics.inc_batch_record_durable_batches();
-                        metrics.inc_batch_record_durable_entries(
-                            batch.entries.size());
-                        metrics.observe_batch_record_batch_entries(
-                            batch.entries.size());
-                        metrics.set_batch_record_last_batch_id(batch.batch_id);
-                        metrics.set_batch_record_durable_sequence(
-                            batch.last_seq);
-                        metrics.set_batch_record_callback_queue_depth(
-                            impl_->callback_entries.size());
-#endif
-                        impl_->batch_busy = false;
-                        impl_->SealCommittedEntriesIfIdle();
-                        impl_->PublishRuntime();
-                    }
-                    if (wake_callbacks) {
-                        impl_->callback_cv.notify_one();
-                    }
-                    Impl::CompleteWaiters(std::move(waiters), ErrorCode::OK);
-                    break;
-                }
-
-                if (!IsRetryableWriteError(err)) {
-                    const auto reason =
-                        err == ErrorCode::ETCD_TRANSACTION_FAIL
-                            ? OrderedOpLogWriterTerminalReason::kFenced
-                            : OrderedOpLogWriterTerminalReason::
-                                  kNonRetryableWriteError;
-                    impl_->EnterTerminalState(err, reason);
-                    return;
-                }
-                {
-                    std::unique_lock<std::mutex> lock(impl_->mutex);
-                    if (impl_->stop_requested) {
-                        return;
-                    }
-                    if (impl_->graceful_drain) {
-                        impl_->RequestStopLocked();
-                        lock.unlock();
-                        impl_->NotifyAllWorkers();
-                        return;
-                    }
-#ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
-                    HAMetricManager::instance().inc_batch_record_retries();
-#endif
-                    ++impl_->retry_count;
-                    impl_->in_retry = true;
-                    impl_->last_error = err;
-                    impl_->accepting = false;
-                    impl_->retry_delay_ms = retry_delay.count();
-                    impl_->PublishRuntime();
-                    if (!retry_deadline.has_value() &&
-                        impl_->config.retry_timeout.count() > 0) {
-                        retry_deadline = std::chrono::steady_clock::now() +
-                                         impl_->config.retry_timeout;
-                    }
-                    if (impl_->stop_requested || impl_->graceful_drain ||
-                        impl_->writer_cv.wait_for(lock, retry_delay, [this] {
-                            return impl_->stop_requested ||
-                                   impl_->graceful_drain;
-                        })) {
-                        if (!impl_->stop_requested) {
-                            impl_->RequestStopLocked();
-                            lock.unlock();
-                            impl_->NotifyAllWorkers();
-                        }
-                        return;
-                    }
-                }
-                retry_delay = std::min(retry_delay * 2, kMaxRetryDelay);
-                retry_attempt = true;
-            }
-        }
-    });
+    impl_->writer_thread =
+        std::thread([impl = impl_.get()] { impl->RunWriterLoop(); });
     rollback.committed = true;
 }
 
@@ -1671,7 +1502,7 @@ void OrderedOpLogWriter::RequestGracefulDrain() {
         if (impl_->in_retry) {
             impl_->RequestStopLocked();
         } else {
-            impl_->SealCommittedEntriesIfIdle();
+            impl_->SealSlotsLocked();
         }
     }
     impl_->NotifyAllWorkers();
@@ -1728,22 +1559,7 @@ void OrderedOpLogWriter::Stop() {
     if (running && impl_->writer_thread.joinable()) {
         impl_->writer_thread.join();
     }
-    if (impl_->pipeline_hooks.cleanup_prepared) {
-        std::vector<std::pair<std::shared_ptr<void>, bool>> to_clean;
-        {
-            std::lock_guard<std::mutex> lock(impl_->mutex);
-            for (auto& s : impl_->inflight_slots) {
-                if (s->staged) {
-                    to_clean.emplace_back(std::move(s->staged),
-                                          s->commit_attempted);
-                }
-            }
-            impl_->inflight_slots.clear();
-        }
-        for (const auto& [staged, attempted] : to_clean) {
-            impl_->pipeline_hooks.cleanup_prepared(staged, attempted);
-        }
-    }
+    impl_->CleanupInflightSlots(/*clear_slots=*/true);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->callback_stop_requested = true;

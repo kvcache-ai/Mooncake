@@ -40,10 +40,9 @@ tl::expected<void, std::string> S3SnapshotObjectStore::UploadBuffer(
 
 tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
     const std::string& key, std::string_view data) {
-    std::vector<uint8_t> buffer(
-        reinterpret_cast<const uint8_t*>(data.data()),
-        reinterpret_cast<const uint8_t*>(data.data()) + data.size());
-    return UploadBuffer(key, buffer);
+    const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+    std::vector<uint8_t> buffer(begin, begin + data.size());
+    return impl_->s3_helper_.UploadBufferMultipart(key, buffer);
 }
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBuffer(
@@ -63,7 +62,7 @@ tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObject(
     const std::string& key) {
-    return impl_->s3_helper_.DeleteObjectsWithPrefix(key);
+    return impl_->s3_helper_.DeleteObject(key);
 }
 
 tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObjectsWithPrefix(
@@ -99,12 +98,15 @@ std::string S3SnapshotObjectStore::GetConnectionInfo() const {
 
 #elif defined(HAVE_S3_ADAPTER)
 
-#include <cstring>
+#include <algorithm>
+#include <atomic>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 #include <glog/logging.h>
 
+#include "common/fork_join_pool.h"
 #include "storage/distributed/s3_adapter.h"
 
 namespace mooncake {
@@ -131,13 +133,6 @@ S3SnapshotObjectStore::S3SnapshotObjectStore()
               << impl_->adapter_.GetConnectionSummary() << ")";
 }
 
-tl::expected<void, std::string> S3SnapshotObjectStore::UploadBuffer(
-    const std::string& key, const std::vector<uint8_t>& buffer) {
-    return UploadBytes(
-        key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
-                              buffer.size()));
-}
-
 tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
     const std::string& key, std::string_view data) {
     auto res = impl_->adapter_.PutObjectRaw(
@@ -149,35 +144,6 @@ tl::expected<void, std::string> S3SnapshotObjectStore::UploadBytes(
     return {};
 }
 
-tl::expected<void, std::string> S3SnapshotObjectStore::DownloadBuffer(
-    const std::string& key, std::vector<uint8_t>& buffer) {
-    std::string raw;
-    auto res = impl_->adapter_.GetObjectRaw(key, raw);
-    if (!res) {
-        if (res.error() == ErrorCode::FILE_NOT_FOUND) {
-            return tl::make_unexpected("S3 object not found: " + key);
-        }
-        return tl::make_unexpected("S3 GET failed for key=" + key + ": " +
-                                   toString(res.error()));
-    }
-    buffer.resize(raw.size());
-    if (!raw.empty()) {
-        std::memcpy(buffer.data(), raw.data(), raw.size());
-    }
-    return {};
-}
-
-tl::expected<void, std::string> S3SnapshotObjectStore::UploadString(
-    const std::string& key, const std::string& data) {
-    auto res = impl_->adapter_.PutObjectRaw(
-        key, std::span<const char>(data.data(), data.size()));
-    if (!res) {
-        return tl::make_unexpected("S3 PUT string failed for key=" + key +
-                                   ": " + toString(res.error()));
-    }
-    return {};
-}
-
 tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
     const std::string& key, std::string& data) {
     auto res = impl_->adapter_.GetObjectRaw(key, data);
@@ -185,8 +151,8 @@ tl::expected<void, std::string> S3SnapshotObjectStore::DownloadString(
         if (res.error() == ErrorCode::FILE_NOT_FOUND) {
             return tl::make_unexpected("S3 object not found: " + key);
         }
-        return tl::make_unexpected("S3 GET string failed for key=" + key +
-                                   ": " + toString(res.error()));
+        return tl::make_unexpected("S3 GET failed for key=" + key + ": " +
+                                   toString(res.error()));
     }
     return {};
 }
@@ -208,12 +174,41 @@ tl::expected<void, std::string> S3SnapshotObjectStore::DeleteObjectsWithPrefix(
         return tl::make_unexpected("S3 LIST failed for prefix=" + prefix +
                                    ": " + toString(listed.error()));
     }
-    for (const auto& key : *listed) {
-        auto del = impl_->adapter_.DeleteObjectRaw(key);
-        if (!del) {
-            return tl::make_unexpected("S3 DELETE failed for key=" + key +
-                                       ": " + toString(del.error()));
+    const auto& keys = *listed;
+    if (keys.size() <= 4) {
+        for (const auto& key : keys) {
+            auto del = impl_->adapter_.DeleteObjectRaw(key);
+            if (!del) {
+                return tl::make_unexpected("S3 DELETE failed for key=" + key +
+                                           ": " + toString(del.error()));
+            }
         }
+        return {};
+    }
+
+    constexpr size_t kMaxDeleteWorkers = 8;
+    const size_t workers = std::min(kMaxDeleteWorkers, keys.size());
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> failed{false};
+    std::string first_error;
+    RunParallelThreads(workers, [&](size_t) {
+        while (!failed.load(std::memory_order_acquire)) {
+            const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= keys.size()) {
+                break;
+            }
+            auto del = impl_->adapter_.DeleteObjectRaw(keys[idx]);
+            if (!del) {
+                if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                    first_error = "S3 DELETE failed for key=" + keys[idx] +
+                                  ": " + toString(del.error());
+                }
+                break;
+            }
+        }
+    });
+    if (failed.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(std::move(first_error));
     }
     return {};
 }
@@ -234,6 +229,18 @@ S3SnapshotObjectStore::InspectObject(const std::string& key) {
     auto size = impl_->adapter_.GetObjectSizeRaw(key);
     if (!size) {
         if (size.error() == ErrorCode::FILE_NOT_FOUND) {
+            // A bodyless HEAD 404 cannot distinguish a missing key from a
+            // missing/inaccessible bucket; verify the bucket on this cold path.
+            auto bucket = impl_->adapter_.HeadBucketRaw();
+            if (!bucket) {
+                if (bucket.error() == ErrorCode::FILE_NOT_FOUND) {
+                    return tl::make_unexpected(
+                        "S3 bucket not found while inspecting key=" + key);
+                }
+                return tl::make_unexpected(
+                    "S3 bucket check failed while inspecting key=" + key +
+                    ": " + toString(bucket.error()));
+            }
             return tl::make_unexpected("S3 object not found: " + key);
         }
         return tl::make_unexpected("S3 HEAD failed for key=" + key + ": " +
@@ -244,9 +251,7 @@ S3SnapshotObjectStore::InspectObject(const std::string& key) {
 }
 
 bool S3SnapshotObjectStore::IsNotFoundError(const std::string& error) const {
-    return error.find("not found") != std::string::npos ||
-           error.find("NotFound") != std::string::npos ||
-           error.find("NoSuchKey") != std::string::npos;
+    return error.starts_with("S3 object not found: ");
 }
 
 std::string S3SnapshotObjectStore::GetConnectionInfo() const {

@@ -38,6 +38,23 @@ constexpr size_t kBinaryEntryFixedSize =
 constexpr uint8_t kEntryFlagHasTlvExt = 0x01;
 constexpr uint8_t kTlvCriticalBit = 0x80;
 
+bool EqualsIgnoreCaseAscii(std::string_view lhs,
+                           std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(lhs[i]);
+        unsigned char b = static_cast<unsigned char>(rhs[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void SetReason(std::string* reason, const std::string& value) {
     if (reason != nullptr) {
         *reason = value;
@@ -106,25 +123,74 @@ bool SkipUnknownTlvExtensions(const char* data, size_t pos, size_t end,
     return true;
 }
 
+char* WriteBinaryFrameHeader(std::string& out, const char (&magic)[4],
+                             uint8_t version, size_t body_len) {
+    out.resize(kBinaryOuterHeaderSize + body_len + kBinaryTrailerSize, '\0');
+    char* p = out.data();
+    std::memcpy(p, magic, sizeof(magic));
+    p[4] = static_cast<char>(version);
+    p[5] = static_cast<char>(kBinaryFlagsNone);
+    WriteLe32(p + 6, static_cast<uint32_t>(body_len));
+    return p + kBinaryOuterHeaderSize;
+}
+
+void FinalizeBinaryFrame(std::string& out) {
+    const size_t payload_len = out.size() - kBinaryTrailerSize;
+    const uint32_t checksum =
+        static_cast<uint32_t>(XXH32(out.data(), payload_len, 0));
+    WriteLe32(out.data() + payload_len, checksum);
+}
+
+bool UnwrapBinaryFrame(std::string_view value, const char (&expected_magic)[4],
+                       uint8_t expected_version, const char* kind,
+                       std::string_view* body, uint32_t* checksum,
+                       std::string* reason) {
+    if (value.size() < kBinaryMinFrameSize ||
+        std::memcmp(value.data(), expected_magic, sizeof(expected_magic)) !=
+            0) {
+        SetReason(reason, std::string("invalid or truncated ") + kind);
+        return false;
+    }
+    const char* data = value.data();
+    if (static_cast<uint8_t>(data[4]) != expected_version) {
+        SetReason(reason,
+                  std::string("unsupported ") + kind + " format version");
+        return false;
+    }
+    if (static_cast<uint8_t>(data[5]) != kBinaryFlagsNone) {
+        SetReason(reason, std::string("unsupported ") + kind + " flags");
+        return false;
+    }
+    const uint32_t body_len = ReadLe32(data + 6);
+    if (static_cast<size_t>(body_len) != value.size() - kBinaryMinFrameSize) {
+        SetReason(reason, std::string(kind) + " length mismatch");
+        return false;
+    }
+    const uint32_t stored_checksum =
+        ReadLe32(data + value.size() - kBinaryTrailerSize);
+    const uint32_t computed_checksum = static_cast<uint32_t>(
+        XXH32(data, value.size() - kBinaryTrailerSize, 0));
+    if (stored_checksum != computed_checksum) {
+        SetReason(reason, std::string(kind) + " checksum mismatch");
+        return false;
+    }
+    *body = value.substr(kBinaryOuterHeaderSize, body_len);
+    if (checksum != nullptr) {
+        *checksum = stored_checksum;
+    }
+    return true;
+}
+
 std::string EncodeOpLogBatchRecordBinaryV2(const OpLogBatchRecord& batch) {
     size_t body_len = kBinaryBatchHeaderMinLen;
     for (const auto& entry : batch.entries) {
         body_len += 4 + kBinaryEntryFixedSize + entry.tenant_id.size() +
                     entry.object_key.size() + entry.payload.size();
     }
-    const size_t total_len =
-        kBinaryOuterHeaderSize + body_len + kBinaryTrailerSize;
 
-    std::string out(total_len, '\0');
-    char* p = out.data();
-
-    // Outer frame header (10 bytes): magic(4) + version(1) + flags(1) +
-    // body_len(4).
-    std::memcpy(p, kBinaryMagic, sizeof(kBinaryMagic));
-    p[4] = static_cast<char>(kBinaryFormatVersion);
-    p[5] = static_cast<char>(kBinaryFlagsNone);
-    WriteLe32(p + 6, static_cast<uint32_t>(body_len));
-    p += kBinaryOuterHeaderSize;
+    std::string out;
+    char* p = WriteBinaryFrameHeader(out, kBinaryMagic, kBinaryFormatVersion,
+                                     body_len);
 
     // Batch header (30 bytes): header_len(2) + batch_id(8) + first_seq(8) +
     // last_seq(8) + entry_count(4).
@@ -163,47 +229,25 @@ std::string EncodeOpLogBatchRecordBinaryV2(const OpLogBatchRecord& batch) {
         }
     }
 
-    const uint32_t checksum = static_cast<uint32_t>(
-        XXH32(out.data(), total_len - kBinaryTrailerSize, 0));
-    WriteLe32(p, checksum);
+    FinalizeBinaryFrame(out);
     return out;
 }
 
 bool DecodeOpLogBatchRecordBinaryV2(std::string_view value,
                                     OpLogBatchRecord* batch,
                                     std::string* reason) {
-    if (value.size() < kBinaryMinFrameSize) {
-        SetReason(reason, "binary batch record is truncated");
-        return false;
-    }
-    const char* data = value.data();
-    const uint8_t version = static_cast<uint8_t>(data[4]);
-    if (version != kBinaryFormatVersion) {
-        SetReason(reason, "unsupported binary batch record format version");
-        return false;
-    }
-    const uint8_t flags = static_cast<uint8_t>(data[5]);
-    if (flags != kBinaryFlagsNone) {
-        SetReason(reason, "unsupported binary batch record flags");
-        return false;
-    }
-    const uint32_t body_len = ReadLe32(data + 6);
-    if (static_cast<size_t>(body_len) != value.size() - kBinaryMinFrameSize) {
-        SetReason(reason, "binary batch record length mismatch");
+    std::string_view body;
+    uint32_t stored_checksum = 0;
+    if (!UnwrapBinaryFrame(value, kBinaryMagic, kBinaryFormatVersion,
+                           "binary batch record", &body, &stored_checksum,
+                           reason)) {
         return false;
     }
 
-    const uint32_t stored_checksum =
-        ReadLe32(data + value.size() - kBinaryTrailerSize);
-    const uint32_t computed_checksum = static_cast<uint32_t>(
-        XXH32(data, value.size() - kBinaryTrailerSize, 0));
-    if (stored_checksum != computed_checksum) {
-        SetReason(reason, "batch record checksum mismatch");
-        return false;
-    }
-
-    const size_t body_begin = kBinaryOuterHeaderSize;
-    const size_t body_end = body_begin + body_len;
+    const char* data = body.data();
+    const size_t body_len = body.size();
+    const size_t body_begin = 0;
+    const size_t body_end = body_len;
     if (body_len < kBinaryBatchHeaderMinLen) {
         SetReason(reason, "binary batch header is truncated");
         return false;
@@ -222,6 +266,10 @@ bool DecodeOpLogBatchRecordBinaryV2(std::string_view value,
     const uint32_t entry_count = ReadLe32(data + body_begin + 26);
     decoded.checksum = stored_checksum;
 
+    if (decoded.batch_id == 0) {
+        SetReason(reason, "batch_id must be non-zero");
+        return false;
+    }
     if (entry_count == 0 || decoded.first_seq == 0 ||
         decoded.last_seq < decoded.first_seq ||
         decoded.last_seq - decoded.first_seq !=
@@ -305,9 +353,6 @@ bool DecodeOpLogBatchRecordBinaryV2(std::string_view value,
 
     if (pos != body_end) {
         SetReason(reason, "unexpected trailing bytes in binary batch record");
-        return false;
-    }
-    if (!ValidateOpLogBatchRecordShape(decoded, reason)) {
         return false;
     }
     *batch = std::move(decoded);
@@ -493,6 +538,29 @@ bool DecodeOpLogBatchRecordJsonV1(std::string_view value,
 
 }  // namespace
 
+std::optional<OpLogBatchEncoding> ParseOpLogBatchEncoding(
+    std::string_view value) noexcept {
+    if (EqualsIgnoreCaseAscii(value, "json_v1") ||
+        EqualsIgnoreCaseAscii(value, "v1")) {
+        return OpLogBatchEncoding::kJsonV1;
+    }
+    if (EqualsIgnoreCaseAscii(value, "binary_v2") ||
+        EqualsIgnoreCaseAscii(value, "v2")) {
+        return OpLogBatchEncoding::kBinaryV2;
+    }
+    return std::nullopt;
+}
+
+std::string_view ToString(OpLogBatchEncoding encoding) noexcept {
+    switch (encoding) {
+        case OpLogBatchEncoding::kJsonV1:
+            return "json_v1";
+        case OpLogBatchEncoding::kBinaryV2:
+            return "binary_v2";
+    }
+    return "unknown";
+}
+
 std::string EncodeDurablePrefix(const DurablePrefix& prefix) {
     Json::Value root;
     root["schema_version"] =
@@ -571,16 +639,10 @@ bool IsOpLogBatchPointer(std::string_view value) noexcept {
 std::string EncodeOpLogBatchPointer(const OpLogBatchPointer& pointer) {
     const size_t key_len = pointer.body_key.size();
     const size_t body_len = kPointerFixedMinLen + key_len;
-    const size_t total_len =
-        kBinaryOuterHeaderSize + body_len + kBinaryTrailerSize;
 
-    std::string out(total_len, '\0');
-    char* p = out.data();
-    std::memcpy(p, kPointerMagic, sizeof(kPointerMagic));
-    p[4] = static_cast<char>(kPointerFormatVersion);
-    p[5] = static_cast<char>(kBinaryFlagsNone);
-    WriteLe32(p + 6, static_cast<uint32_t>(body_len));
-    p += kBinaryOuterHeaderSize;
+    std::string out;
+    char* p = WriteBinaryFrameHeader(out, kPointerMagic, kPointerFormatVersion,
+                                     body_len);
 
     WriteLe16(p, kPointerFixedMinLen);
     WriteLe64(p + 2, pointer.batch_id);
@@ -592,11 +654,8 @@ std::string EncodeOpLogBatchPointer(const OpLogBatchPointer& pointer) {
     p += kPointerFixedMinLen;
     if (key_len > 0) {
         std::memcpy(p, pointer.body_key.data(), key_len);
-        p += key_len;
     }
-    const uint32_t checksum = static_cast<uint32_t>(
-        XXH32(out.data(), total_len - kBinaryTrailerSize, 0));
-    WriteLe32(p, checksum);
+    FinalizeBinaryFrame(out);
     return out;
 }
 
@@ -609,40 +668,19 @@ bool DecodeOpLogBatchPointer(std::string_view value, OpLogBatchPointer* pointer,
         SetReason(reason, "pointer output is null");
         return false;
     }
-    if (!IsOpLogBatchPointer(value) || value.size() < kBinaryMinFrameSize) {
-        SetReason(reason, "invalid or truncated OpLog batch pointer");
+    std::string_view body;
+    if (!UnwrapBinaryFrame(value, kPointerMagic, kPointerFormatVersion,
+                           "OpLog batch pointer", &body, nullptr, reason)) {
         return false;
     }
-    const char* data = value.data();
-    const uint8_t version = static_cast<uint8_t>(data[4]);
-    if (version != kPointerFormatVersion) {
-        SetReason(reason, "unsupported OpLog batch pointer format version");
-        return false;
-    }
-    const uint8_t flags = static_cast<uint8_t>(data[5]);
-    if (flags != kBinaryFlagsNone) {
-        SetReason(reason, "unsupported OpLog batch pointer flags");
-        return false;
-    }
-    const uint32_t body_len = ReadLe32(data + 6);
-    if (static_cast<size_t>(body_len) != value.size() - kBinaryMinFrameSize) {
-        SetReason(reason, "OpLog batch pointer length mismatch");
-        return false;
-    }
-    const uint32_t stored_checksum =
-        ReadLe32(data + value.size() - kBinaryTrailerSize);
-    const uint32_t computed_checksum = static_cast<uint32_t>(
-        XXH32(data, value.size() - kBinaryTrailerSize, 0));
-    if (stored_checksum != computed_checksum) {
-        SetReason(reason, "OpLog batch pointer checksum mismatch");
-        return false;
-    }
+    const char* data = body.data();
+    const size_t body_len = body.size();
     if (body_len < kPointerFixedMinLen) {
         SetReason(reason, "OpLog batch pointer body is truncated");
         return false;
     }
-    const size_t body_begin = kBinaryOuterHeaderSize;
-    const size_t body_end = body_begin + body_len;
+    const size_t body_begin = 0;
+    const size_t body_end = body_len;
     const uint16_t fixed_len = ReadLe16(data + body_begin);
     if (fixed_len < kPointerFixedMinLen || fixed_len > body_len) {
         SetReason(reason, "invalid OpLog batch pointer fixed_len");

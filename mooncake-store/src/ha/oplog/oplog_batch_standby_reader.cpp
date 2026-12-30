@@ -1,5 +1,7 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -162,10 +164,18 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
     TestFailPoint::Wait("standby_prefix_read_before_batch");
     const bool serializable =
         read_mode == OpLogBatchStandbyReadMode::SERIALIZABLE;
+    // Cap the range query to the observed durable prefix so external-body
+    // prefetching does not fetch newer batches beyond prefix.batch_id.
+    const uint64_t remaining = prefix.batch_id - last_applied_batch_id_;
+    const size_t remaining_limit = static_cast<size_t>(
+        std::min<uint64_t>(remaining, std::numeric_limits<size_t>::max()));
+    const size_t read_limit = max_batches == 0
+                                  ? remaining_limit
+                                  : std::min(max_batches, remaining_limit);
     size_t fetched_count = 0;
     bool consumer_failed = false;
     err = storage_.ForEachBatchAfter(
-        last_applied_batch_id_, max_batches, serializable, fetched_count,
+        last_applied_batch_id_, read_limit, serializable, fetched_count,
         [&](OpLogBatchRecord&& batch) -> bool {
             if (batch.batch_id > prefix.batch_id) {
                 // Reached a newer batch before seeing prefix.batch_id; fail

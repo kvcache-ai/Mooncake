@@ -31,12 +31,6 @@ class LocalFileSnapshotObjectStore final : public SnapshotObjectStore {
     tl::expected<void, std::string> UploadBytes(const std::string& key,
                                                 std::string_view data) override;
 
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& buffer) override;
-
-    tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) override;
-
     tl::expected<void, std::string> DownloadString(const std::string& key,
                                                    std::string& data) override;
 

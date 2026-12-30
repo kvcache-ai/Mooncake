@@ -1,15 +1,13 @@
 #include "ha/oplog/oplog_applier.h"
 
 #include <algorithm>
-#include <condition_variable>
-#include <functional>
 #include <limits>
-#include <mutex>
 #include <thread>
 #include <utility>
 
 #include <glog/logging.h>
 
+#include "common/fork_join_pool.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
@@ -50,101 +48,6 @@ bool IsKeyScopedOp(OpType op_type) noexcept {
 
 }  // namespace
 
-class OpLogApplier::ApplyWorkerPool {
-   public:
-    explicit ApplyWorkerPool(size_t total_workers)
-        : total_workers_(std::max<size_t>(1, total_workers)) {
-        if (total_workers_ > 1) {
-            workers_.reserve(total_workers_ - 1);
-            for (size_t w = 1; w < total_workers_; ++w) {
-                workers_.emplace_back([this, w] { WorkerLoop(w); });
-            }
-        }
-    }
-
-    ~ApplyWorkerPool() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        worker_cv_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-    }
-
-    size_t WorkerCount() const noexcept { return total_workers_; }
-
-    void ParallelFor(size_t num_workers,
-                     const std::function<void(size_t)>& fn) {
-        const size_t n = std::min(num_workers, total_workers_);
-        if (n <= 1) {
-            if (n == 1) {
-                fn(0);
-            }
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            current_fn_ = &fn;
-            requested_workers_ = n;
-            remaining_bg_ = n - 1;
-            ++epoch_;
-        }
-        worker_cv_.notify_all();
-        fn(0);
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_cv_.wait(lock, [this] { return remaining_bg_ == 0; });
-        current_fn_ = nullptr;
-    }
-
-   private:
-    void WorkerLoop(size_t worker_id) {
-        uint64_t seen_epoch = 0;
-        while (true) {
-            const std::function<void(size_t)>* fn = nullptr;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                worker_cv_.wait(lock, [&] {
-                    return stop_ || (epoch_ != seen_epoch &&
-                                     worker_id < requested_workers_);
-                });
-                if (stop_) {
-                    return;
-                }
-                seen_epoch = epoch_;
-                fn = current_fn_;
-            }
-            if (fn != nullptr) {
-                (*fn)(worker_id);
-            }
-            bool notify = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (--remaining_bg_ == 0) {
-                    notify = true;
-                }
-            }
-            if (notify) {
-                done_cv_.notify_one();
-            }
-        }
-    }
-
-    size_t total_workers_{1};
-    std::mutex mutex_;
-    std::condition_variable worker_cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> workers_;
-    uint64_t epoch_{0};
-    size_t requested_workers_{0};
-    size_t remaining_bg_{0};
-    const std::function<void(size_t)>* current_fn_{nullptr};
-    bool stop_{false};
-};
-
 OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
                            const std::string& cluster_id)
     : metadata_store_(metadata_store),
@@ -161,12 +64,14 @@ OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
 
 OpLogApplier::~OpLogApplier() = default;
 
-OpLogApplier::ApplyWorkerPool& OpLogApplier::EnsureWorkerPool() {
+ForkJoinPool& OpLogApplier::EnsureWorkerPool() {
     if (!worker_pool_) {
         const size_t hw =
             std::max<size_t>(1, std::thread::hardware_concurrency());
-        const size_t workers = std::clamp<size_t>(hw, 2, kMaxApplyWorkers);
-        worker_pool_ = std::make_unique<ApplyWorkerPool>(workers);
+        const size_t total_workers =
+            std::clamp<size_t>(hw, 2, kMaxApplyWorkers);
+        // Caller runs lane 0, so spawn `total_workers - 1` background threads.
+        worker_pool_ = std::make_unique<ForkJoinPool>(total_workers - 1);
     }
     return *worker_pool_;
 }
@@ -339,18 +244,7 @@ bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
         }
 
         auto& pool = EnsureWorkerPool();
-        const size_t workers =
-            std::min(pool.WorkerCount(), std::max<size_t>(1, run_len / 32));
-        if (workers <= 1) {
-            for (size_t j = idx; j < run_end; ++j) {
-                if (!ApplyOpLogEntry(entries[j])) {
-                    return false;
-                }
-                ++applied_entries;
-            }
-            idx = run_end;
-            continue;
-        }
+        const size_t workers = std::min(pool.WorkerCount() + 1, run_len / 32);
 
         std::vector<MetadataStore::BatchKeyMutation> mutations(run_len);
         std::vector<uint8_t> buckets(run_len, 0);

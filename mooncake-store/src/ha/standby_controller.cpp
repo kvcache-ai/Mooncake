@@ -175,6 +175,26 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                                 "store: ") +
                     e.what());
             }
+        } else if (capabilities_.has_oplog_following &&
+                   !snapshot_object_store_ &&
+                   !config_.snapshot_object_store_type.empty()) {
+            // Keep read-side external body access wired during rollback when
+            // both snapshot and external-body writes are disabled, so standbys
+            // can still decode historical MCOP pointers. Ignore invalid or
+            // unconfigured store types when neither feature is enabled so
+            // unused settings do not break pure-OpLog startup.
+            try {
+                auto type = ParseSnapshotObjectStoreType(
+                    config_.snapshot_object_store_type);
+                snapshot_object_store_ = SnapshotObjectStore::Create(type);
+            } catch (const std::exception& e) {
+                LOG(WARNING)
+                    << "Ignoring unavailable snapshot_object_store_type='"
+                    << config_.snapshot_object_store_type
+                    << "' while enable_oplog_snapshot and "
+                       "enable_oplog_external_body are both disabled: "
+                    << e.what();
+            }
         }
         if (snapshot_object_store_) {
             standby_service_->SetBatchOpLogObjectStore(snapshot_object_store_);

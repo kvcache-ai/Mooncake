@@ -49,30 +49,23 @@ class FakeBackend final : public HaKvBackend {
 
 class RecordingObjectStore final : public SnapshotObjectStore {
    public:
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string&, const std::vector<uint8_t>&) override {
-        return {};
-    }
-
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& bytes) override {
-        auto it = objects.find(key);
-        if (it == objects.end()) return tl::make_unexpected("missing");
-        bytes = it->second;
-        return {};
-    }
-
-    tl::expected<void, std::string> UploadString(const std::string&,
-                                                 const std::string&) override {
+    tl::expected<void, std::string> UploadBytes(const std::string&,
+                                                std::string_view) override {
         return {};
     }
 
     tl::expected<void, std::string> DownloadString(
         const std::string& key, std::string& value) override {
-        std::vector<uint8_t> bytes;
-        auto result = DownloadBuffer(key, bytes);
-        if (!result) return result;
-        value.assign(bytes.begin(), bytes.end());
+        auto it = objects.find(key);
+        if (it == objects.end()) return tl::make_unexpected("missing");
+        value.assign(it->second.begin(), it->second.end());
+        return {};
+    }
+
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override {
+        objects.erase(key);
+        deleted.push_back(key);
         return {};
     }
 

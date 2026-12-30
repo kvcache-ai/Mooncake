@@ -11,6 +11,8 @@
 
 namespace mooncake {
 
+class ForkJoinPool;
+
 /**
  * @brief Apply OpLog entries to Standby metadata store with ordering guarantee
  *
@@ -79,8 +81,7 @@ class OpLogApplier {
     void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
 
    private:
-    class ApplyWorkerPool;
-    ApplyWorkerPool& EnsureWorkerPool();
+    ForkJoinPool& EnsureWorkerPool();
 
     /**
      * @brief Apply PUT_END operation
@@ -116,7 +117,7 @@ class OpLogApplier {
     // Standby segment registry
     StandbySegmentRegistry segment_registry_;
 
-    std::unique_ptr<ApplyWorkerPool> worker_pool_;
+    std::unique_ptr<ForkJoinPool> worker_pool_;
 };
 
 }  // namespace mooncake

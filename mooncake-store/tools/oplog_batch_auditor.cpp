@@ -114,7 +114,12 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
     const std::string prefix = "/oplog/" + normalized + "/";
     const std::string batch_prefix = prefix + "batches/";
     const std::string durable_key = prefix + "durable_prefix";
-    std::map<uint64_t, OpLogBatchRecord> batches;
+    struct AuditedBatchMeta {
+        uint64_t first_seq{0};
+        uint64_t last_seq{0};
+        uint64_t entry_count{0};
+    };
+    std::map<uint64_t, AuditedBatchMeta> batches;
     size_t raw_batch_count = 0;
 
     for (const auto& kv : kvs) {
@@ -138,6 +143,28 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
                 AddError(&report, "malformed batch key: " + kv.key);
                 continue;
             }
+            if (IsOpLogBatchPointer(kv.value)) {
+                OpLogBatchPointer pointer;
+                std::string reason;
+                if (!DecodeOpLogBatchPointer(kv.value, &pointer, &reason)) {
+                    AddError(&report, "invalid batch pointer " +
+                                          std::to_string(key_id) + ": " +
+                                          reason);
+                    continue;
+                }
+                if (pointer.batch_id != key_id) {
+                    AddError(&report, "batch id does not match key: " + kv.key);
+                    continue;
+                }
+                batches.emplace(
+                    key_id,
+                    AuditedBatchMeta{
+                        .first_seq = pointer.first_seq,
+                        .last_seq = pointer.last_seq,
+                        .entry_count = pointer.last_seq - pointer.first_seq + 1,
+                    });
+                continue;
+            }
             OpLogBatchRecord batch;
             std::string reason;
             if (!DecodeOpLogBatchRecord(kv.value, &batch, &reason)) {
@@ -149,7 +176,11 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
                 AddError(&report, "batch id does not match key: " + kv.key);
                 continue;
             }
-            batches.emplace(key_id, std::move(batch));
+            batches.emplace(key_id, AuditedBatchMeta{
+                                        .first_seq = batch.first_seq,
+                                        .last_seq = batch.last_seq,
+                                        .entry_count = batch.entries.size(),
+                                    });
             continue;
         }
 
@@ -178,7 +209,7 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
     if (!batches.empty() && !report.durable_prefix.has_value()) {
         for (const auto& [batch_id, batch] : batches) {
             report.orphan_batches.push_back(batch_id);
-            report.entry_count += batch.entries.size();
+            report.entry_count += batch.entry_count;
         }
         AddError(&report, "batch records exist without durable_prefix");
         return report;
@@ -202,7 +233,7 @@ OpLogAuditReport AuditOpLogNamespace(const std::string& cluster_id,
                      "sequence gap before batch " + std::to_string(batch_id));
             break;
         }
-        report.entry_count += batch.entries.size();
+        report.entry_count += batch.entry_count;
         expected_batch_id = batch_id + 1;
         expected_first_seq = batch.last_seq + 1;
     }

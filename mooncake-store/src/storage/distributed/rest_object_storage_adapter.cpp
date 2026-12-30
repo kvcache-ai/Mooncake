@@ -928,11 +928,7 @@ tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetV(
 
 tl::expected<void, ErrorCode> RestObjectStorageAdapter::Delete(
     const std::string& logical_key) {
-    auto response = Request("DELETE", LogicalToPhysicalKey(logical_key));
-    if (!response) return tl::make_unexpected(response.error());
-    if (!IsSuccess(response->status) && response->status != 404)
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-    return {};
+    return DeleteObjectRaw(LogicalToPhysicalKey(logical_key));
 }
 
 tl::expected<bool, ErrorCode> RestObjectStorageAdapter::Exists(
@@ -947,35 +943,19 @@ tl::expected<bool, ErrorCode> RestObjectStorageAdapter::Exists(
 
 tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetSize(
     const std::string& logical_key) {
-    auto response = Request("HEAD", LogicalToPhysicalKey(logical_key));
-    if (!response) return tl::make_unexpected(response.error());
-    if (response->status == 404)
-        return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
-    if (!IsSuccess(response->status))
-        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    auto it = response->headers.find("content-length");
-    if (it == response->headers.end())
-        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    try {
-        const auto value = std::stoull(it->second);
-        if (value > std::numeric_limits<size_t>::max())
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-        return static_cast<size_t>(value);
-    } catch (...) {
-        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    }
+    return GetObjectSizeRaw(LogicalToPhysicalKey(logical_key));
 }
 
-tl::expected<std::vector<KeyInfo>, ErrorCode>
-RestObjectStorageAdapter::ListKeys() {
-    const std::string prefix = PhysicalPrefix();
-    std::vector<KeyInfo> keys;
+tl::expected<void, ErrorCode> RestObjectStorageAdapter::ListPhysicalPrefix(
+    const std::string& physical_prefix,
+    const std::function<tl::expected<void, ErrorCode>(
+        std::string&& physical_key, size_t size)>& on_object) const {
     std::string token;
     do {
         std::map<std::string, std::string> query{{"encoding-type", "url"},
                                                  {"list-type", "2"},
                                                  {"max-keys", "1000"},
-                                                 {"prefix", prefix}};
+                                                 {"prefix", physical_prefix}};
         if (!token.empty()) query["continuation-token"] = token;
         auto response = Request("GET", "", query);
         if (!response) return tl::make_unexpected(response.error());
@@ -993,9 +973,8 @@ RestObjectStorageAdapter::ListKeys() {
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
         }
         for (auto& object : page->objects) {
-            auto logical_key = PhysicalToLogicalKey(UriDecode(object.key));
-            if (!logical_key) return tl::make_unexpected(logical_key.error());
-            keys.push_back({std::move(*logical_key), object.size});
+            auto accepted = on_object(UriDecode(object.key), object.size);
+            if (!accepted) return tl::make_unexpected(accepted.error());
         }
         token = std::move(page->next_continuation_token);
         if (ContinuationTokenIsUrlEncoded()) token = UriDecode(token);
@@ -1003,6 +982,22 @@ RestObjectStorageAdapter::ListKeys() {
         if (page->is_truncated && token.empty())
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     } while (!token.empty());
+    return {};
+}
+
+tl::expected<std::vector<KeyInfo>, ErrorCode>
+RestObjectStorageAdapter::ListKeys() {
+    std::vector<KeyInfo> keys;
+    auto listed = ListPhysicalPrefix(
+        PhysicalPrefix(),
+        [&](std::string&& physical_key,
+            size_t size) -> tl::expected<void, ErrorCode> {
+            auto logical_key = PhysicalToLogicalKey(physical_key);
+            if (!logical_key) return tl::make_unexpected(logical_key.error());
+            keys.push_back({std::move(*logical_key), size});
+            return {};
+        });
+    if (!listed) return tl::make_unexpected(listed.error());
     return keys;
 }
 
@@ -1019,8 +1014,34 @@ tl::expected<void, ErrorCode> RestObjectStorageAdapter::GetObjectRaw(
     const std::string& raw_key, std::string& out) {
     auto response = Request("GET", raw_key);
     if (!response) return tl::make_unexpected(response.error());
-    if (response->status == 404)
+    if (response->status == 404) {
+        const std::string summary =
+            object_storage_xml::ErrorCodeAndMessage(response->body);
+        const bool no_such_bucket =
+            summary.starts_with("NoSuchBucket:") ||
+            response->body.find("<Code>NoSuchBucket</Code>") !=
+                std::string::npos;
+        if (no_such_bucket) {
+            LOG(ERROR) << LogName()
+                       << " GET returned 404 NoSuchBucket for key=" << raw_key;
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        const bool explicit_no_such_key =
+            summary.starts_with("NoSuchKey:") ||
+            response->body.find("<Code>NoSuchKey</Code>") != std::string::npos;
+        if (!explicit_no_such_key) {
+            // A bodyless/ambiguous 404 cannot distinguish a missing object from
+            // a missing bucket; verify bucket existence on this cold path.
+            auto bucket = HeadBucketRaw();
+            if (!bucket) {
+                return tl::make_unexpected(bucket.error() ==
+                                                   ErrorCode::FILE_NOT_FOUND
+                                               ? ErrorCode::FILE_READ_FAIL
+                                               : bucket.error());
+            }
+        }
         return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+    }
     if (!IsSuccess(response->status))
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
     out = std::move(response->body);
@@ -1057,35 +1078,27 @@ tl::expected<size_t, ErrorCode> RestObjectStorageAdapter::GetObjectSizeRaw(
     }
 }
 
+tl::expected<void, ErrorCode> RestObjectStorageAdapter::HeadBucketRaw() {
+    auto response = Request("HEAD", "");
+    if (!response) return tl::make_unexpected(response.error());
+    if (response->status == 404)
+        return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
+    if (!IsSuccess(response->status))
+        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    return {};
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 RestObjectStorageAdapter::ListObjectsRawPrefix(const std::string& raw_prefix) {
     std::vector<std::string> keys;
-    std::string token;
-    do {
-        std::map<std::string, std::string> query{{"encoding-type", "url"},
-                                                 {"list-type", "2"},
-                                                 {"max-keys", "1000"},
-                                                 {"prefix", raw_prefix}};
-        if (!token.empty()) query["continuation-token"] = token;
-        auto response = Request("GET", "", query);
-        if (!response) return tl::make_unexpected(response.error());
-        if (!IsSuccess(response->status))
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-        auto page = object_storage_xml::ParseListObjectsV2(response->body);
-        if (!page) {
-            LOG(ERROR) << LogName()
-                       << " LIST response rejected: " << page.error();
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-        }
-        for (auto& object : page->objects) {
-            keys.push_back(UriDecode(object.key));
-        }
-        token = std::move(page->next_continuation_token);
-        if (ContinuationTokenIsUrlEncoded()) token = UriDecode(token);
-        if (!page->is_truncated) token.clear();
-        if (page->is_truncated && token.empty())
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    } while (!token.empty());
+    auto listed =
+        ListPhysicalPrefix(raw_prefix,
+                           [&](std::string&& physical_key,
+                               size_t) -> tl::expected<void, ErrorCode> {
+                               keys.push_back(std::move(physical_key));
+                               return {};
+                           });
+    if (!listed) return tl::make_unexpected(listed.error());
     return keys;
 }
 

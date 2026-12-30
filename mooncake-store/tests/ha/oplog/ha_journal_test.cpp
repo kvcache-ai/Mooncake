@@ -1,17 +1,24 @@
 #include "ha/oplog/ha_journal.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "ha/oplog/oplog_batch_codec.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
 
 namespace mooncake::test {
 namespace {
@@ -567,6 +574,11 @@ TEST(OrderedOpLogWriterPipelineTest, DecoupledPendingQueueAndByteCapSealing) {
             cv.notify_all();
             return ErrorCode::OK;
         });
+    std::shared_ptr<void> unblock_guard(nullptr, [&](void*) {
+        std::lock_guard<std::mutex> lock(mu);
+        block_writes = false;
+        cv.notify_all();
+    });
     writer.Start();
 
     // First entry triggers write 1 and blocks in writer_thread.
@@ -699,9 +711,9 @@ TEST(OrderedOpLogWriterPipelineTest,
     cfg.max_pending_entries = 16;
     cfg.max_inflight_batches = 4;
 
-    OrderedOpLogWriter::PipelineHooks hooks;
-    hooks.prepare_batch = [&](const OpLogBatchRecord& batch)
-        -> tl::expected<std::shared_ptr<void>, ErrorCode> {
+    OpLogBatchCommitter committer;
+    committer.prepare = [&](const OpLogBatchRecord& batch)
+        -> tl::expected<StagedOpLogBatch, ErrorCode> {
         std::unique_lock<std::mutex> lock(mu);
         ++active_prepares;
         peak_prepares = std::max(peak_prepares, active_prepares);
@@ -719,13 +731,12 @@ TEST(OrderedOpLogWriterPipelineTest,
             }
         }
         --active_prepares;
-        return std::make_shared<uint64_t>(batch.batch_id);
+        return StagedOpLogBatch{.batch_id = batch.batch_id};
     };
-    hooks.commit_prepared = [&](const OpLogBatchRecord& batch,
-                                const std::shared_ptr<void>& token,
-                                const DurablePrefix& expected) -> ErrorCode {
-        const uint64_t token_id = *static_cast<const uint64_t*>(token.get());
-        EXPECT_EQ(token_id, batch.batch_id);
+    committer.commit = [&](const OpLogBatchRecord& batch,
+                           const StagedOpLogBatch& staged,
+                           const DurablePrefix& expected) -> ErrorCode {
+        EXPECT_EQ(staged.batch_id, batch.batch_id);
         EXPECT_EQ(batch.batch_id, expected.batch_id + 1);
         EXPECT_EQ(batch.first_seq, expected.last_seq + 1);
         std::lock_guard<std::mutex> lock(mu);
@@ -733,12 +744,12 @@ TEST(OrderedOpLogWriterPipelineTest,
         return ErrorCode::OK;
     };
 
-    OrderedOpLogWriter writer(
-        cfg,
-        [](const OpLogBatchRecord&, const DurablePrefix&) {
-            return ErrorCode::INTERNAL_ERROR;
-        },
-        {}, std::move(hooks));
+    OrderedOpLogWriter writer(cfg, std::move(committer));
+    std::shared_ptr<void> release_guard(nullptr, [&](void*) {
+        std::lock_guard<std::mutex> lock(mu);
+        batch1_release = true;
+        cv.notify_all();
+    });
     writer.Start();
 
     // Commit 8 entries as four 2-entry groups so batches 1..4 are sealed
@@ -785,26 +796,26 @@ TEST(OrderedOpLogWriterPipelineTest,
     cfg.max_pending_entries = 8;
     cfg.max_inflight_batches = 4;
 
-    OrderedOpLogWriter::PipelineHooks hooks;
-    hooks.prepare_batch = [&](const OpLogBatchRecord& batch)
-        -> tl::expected<std::shared_ptr<void>, ErrorCode> {
+    OpLogBatchCommitter committer;
+    committer.prepare = [&](const OpLogBatchRecord& batch)
+        -> tl::expected<StagedOpLogBatch, ErrorCode> {
         std::lock_guard<std::mutex> lock(mu);
         ++prepare_counts[batch.batch_id];
         if (batch.batch_id == 3) {
             batch3_prepared = true;
             cv.notify_all();
         }
-        return std::make_shared<uint64_t>(batch.batch_id);
+        return StagedOpLogBatch{.batch_id = batch.batch_id};
     };
-    hooks.commit_prepared = [&](const OpLogBatchRecord& batch,
-                                const std::shared_ptr<void>&,
-                                const DurablePrefix&) -> ErrorCode {
+    committer.commit = [&](const OpLogBatchRecord& batch,
+                           const StagedOpLogBatch&,
+                           const DurablePrefix&) -> ErrorCode {
         std::unique_lock<std::mutex> lock(mu);
         if (batch.batch_id == 1) {
             ++batch1_commit_attempts;
             if (batch1_commit_attempts == 1) {
                 // Retryable Stage-2 error: must retry commit without re-running
-                // Stage-1 prepare_batch.
+                // Stage-1 prepare.
                 return ErrorCode::ETCD_OPERATION_ERROR;
             }
             return ErrorCode::OK;
@@ -815,9 +826,9 @@ TEST(OrderedOpLogWriterPipelineTest,
                     [&] { return batch3_prepared; });
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     };
-    hooks.cleanup_prepared = [&](const std::shared_ptr<void>& token, bool) {
+    committer.cleanup = [&](const StagedOpLogBatch& staged, bool) {
         std::lock_guard<std::mutex> lock(mu);
-        cleaned_batch_ids.push_back(*static_cast<const uint64_t*>(token.get()));
+        cleaned_batch_ids.push_back(staged.batch_id);
     };
 
     auto terminal_promise =
@@ -825,16 +836,18 @@ TEST(OrderedOpLogWriterPipelineTest,
     auto terminal_future = terminal_promise->get_future();
 
     OrderedOpLogWriter writer(
-        cfg,
-        [](const OpLogBatchRecord&, const DurablePrefix&) {
-            return ErrorCode::INTERNAL_ERROR;
-        },
+        cfg, std::move(committer),
         [terminal_promise](const OrderedOpLogWriterTerminalState& state) {
             terminal_promise->set_value(state);
-        },
-        std::move(hooks));
-    writer.Start();
+        });
+    std::shared_ptr<void> release_guard(nullptr, [&](void*) {
+        std::lock_guard<std::mutex> lock(mu);
+        batch3_prepared = true;
+        cv.notify_all();
+    });
 
+    // Commit before Start() so batch-1 retry pausing admission cannot race
+    // with Reserve() for i=2,3.
     for (int i = 1; i <= 3; ++i) {
         auto r = writer.Reserve();
         ASSERT_TRUE(r.has_value());
@@ -845,6 +858,7 @@ TEST(OrderedOpLogWriterPipelineTest,
                                 nullptr)
                         .has_value());
     }
+    writer.Start();
 
     ASSERT_EQ(terminal_future.wait_for(std::chrono::seconds(5)),
               std::future_status::ready);
@@ -857,6 +871,97 @@ TEST(OrderedOpLogWriterPipelineTest,
     EXPECT_EQ(batch1_commit_attempts, 2);
     EXPECT_NE(std::find(cleaned_batch_ids.begin(), cleaned_batch_ids.end(), 3u),
               cleaned_batch_ids.end());
+}
+
+TEST(HaJournalTest, ValidatesUploadLimitEncodingAndExternalBodyRollback) {
+    namespace fs = std::filesystem;
+    auto write_and_wait = [](HaJournal& j, const char* k) {
+        auto seq = j.Append(MakeEntry(OpType::PUT_END, "default", k, "v"));
+        ASSERT_TRUE(seq.has_value());
+        auto p = std::make_shared<std::promise<ErrorCode>>();
+        auto f = p->get_future();
+        [[maybe_unused]] auto w = j.AwaitDurable(*seq).thenValue(
+            [p](ErrorCode e) { p->set_value(e); });
+        ASSERT_EQ(f.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        ASSERT_EQ(f.get(), ErrorCode::OK);
+    };
+
+    auto b0 = std::make_shared<InMemoryHaKvBackend>();
+    HaJournalConfig cfg{
+        .enabled = true, .cluster_id = "lim", .max_inflight_uploads = 65};
+    EXPECT_EQ(HaJournal(cfg).Prepare(b0), ErrorCode::INVALID_PARAMS);
+    cfg.max_inflight_uploads = 64;
+    EXPECT_EQ(HaJournal(cfg).Prepare(b0), ErrorCode::OK);
+
+    for (auto enc :
+         {OpLogBatchEncoding::kJsonV1, OpLogBatchEncoding::kBinaryV2}) {
+        auto b = std::make_shared<InMemoryHaKvBackend>();
+        HaJournal j(HaJournalConfig{
+            .enabled = true, .cluster_id = "enc", .batch_encoding = enc});
+        ASSERT_EQ(j.Initialize(b), ErrorCode::OK);
+        write_and_wait(j, "k");
+        j.Stop();
+        std::string raw;
+        ASSERT_EQ(b->Get(BuildBatchRecordKey("enc", 1), raw), ErrorCode::OK);
+        EXPECT_EQ(enc == OpLogBatchEncoding::kJsonV1 ? '[' : 'M', raw.front());
+    }
+
+    const fs::path dir =
+        fs::temp_directory_path() / ("ha_j_rb_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    ASSERT_FALSE(ec);
+    const char* old = std::getenv("MOONCAKE_SNAPSHOT_LOCAL_PATH");
+    const std::optional<std::string> saved =
+        old ? std::optional<std::string>(old) : std::nullopt;
+    setenv("MOONCAKE_SNAPSHOT_LOCAL_PATH", dir.c_str(), 1);
+    std::shared_ptr<void> guard(nullptr, [&](void*) {
+        saved ? setenv("MOONCAKE_SNAPSHOT_LOCAL_PATH", saved->c_str(), 1)
+              : unsetenv("MOONCAKE_SNAPSHOT_LOCAL_PATH");
+        std::error_code rm_ec;
+        fs::remove_all(dir, rm_ec);
+    });
+
+    auto backend = std::make_shared<InMemoryHaKvBackend>();
+    OpLogBatchPointer ptr;
+    HaJournalConfig rb{.enabled = true,
+                       .cluster_id = "rb",
+                       .enable_external_body = true,
+                       .external_body_threshold_bytes = 0,
+                       .external_body_object_store_type = "local"};
+    {
+        HaJournal j(rb);
+        ASSERT_EQ(j.Initialize(backend), ErrorCode::OK);
+        write_and_wait(j, "k1");
+        j.Stop();
+        std::string raw;
+        ASSERT_EQ(backend->Get(BuildBatchRecordKey("rb", 1), raw),
+                  ErrorCode::OK);
+        ASSERT_TRUE(DecodeOpLogBatchPointer(raw, &ptr));
+        ASSERT_TRUE(fs::exists(dir / ptr.body_key));
+    }
+    rb.enable_external_body = false;
+    HaJournal j(rb);
+    ASSERT_EQ(j.Initialize(backend), ErrorCode::OK);
+    write_and_wait(j, "k2");
+    std::string raw;
+    ASSERT_EQ(backend->Get(BuildBatchRecordKey("rb", 2), raw), ErrorCode::OK);
+    EXPECT_FALSE(IsOpLogBatchPointer(raw));
+    ASSERT_EQ(
+        backend->Put(ha::BuildBatchOpLogSnapshotCompactionFloorKey("rb"), "1"),
+        ErrorCode::OK);
+    ASSERT_EQ(j.StartPruning(16, 100), ErrorCode::OK);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline &&
+           backend->Get(BuildBatchRecordKey("rb", 1), raw) == ErrorCode::OK) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(backend->Get(BuildBatchRecordKey("rb", 1), raw),
+              ErrorCode::ETCD_KEY_NOT_EXIST);
+    EXPECT_FALSE(fs::exists(dir / ptr.body_key));
+    j.Stop();
 }
 
 }  // namespace

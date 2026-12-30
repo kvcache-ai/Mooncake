@@ -179,6 +179,11 @@ class FakeObjectStore final : public SnapshotObjectStore {
    public:
     std::function<void(const std::string&)> on_upload;
 
+    tl::expected<void, std::string> UploadBytes(
+        const std::string& key, std::string_view data) override {
+        return UploadBuffer(key, {data.begin(), data.end()});
+    }
+
     tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) override {
         if (on_upload) {
@@ -220,6 +225,12 @@ class FakeObjectStore final : public SnapshotObjectStore {
             return result;
         }
         data.assign(buffer.begin(), buffer.end());
+        return {};
+    }
+
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override {
+        objects_.erase(key);
         return {};
     }
 

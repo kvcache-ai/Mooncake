@@ -72,46 +72,16 @@ class SnapshotObjectStore {
     virtual ~SnapshotObjectStore() = default;
 
     /**
-     * @brief Upload binary data
+     * @brief Upload binary bytes directly from a contiguous view.
      * @param key Storage key (path)
-     * @param buffer Binary data
+     * @param data Byte view
      * @return Empty on success, error message on failure
      */
-    virtual tl::expected<void, std::string> UploadBuffer(
-        const std::string& key, const std::vector<uint8_t>& buffer) = 0;
+    virtual tl::expected<void, std::string> UploadBytes(
+        const std::string& key, std::string_view data) = 0;
 
     /**
-     * @brief Upload binary bytes directly from a contiguous view without
-     * forcing callers to copy into a std::vector<uint8_t>.
-     */
-    virtual tl::expected<void, std::string> UploadBytes(const std::string& key,
-                                                        std::string_view data) {
-        std::vector<uint8_t> buffer(
-            reinterpret_cast<const uint8_t*>(data.data()),
-            reinterpret_cast<const uint8_t*>(data.data()) + data.size());
-        return UploadBuffer(key, buffer);
-    }
-
-    /**
-     * @brief Download binary data (supports chunked download for large files)
-     * @param key Storage key (path)
-     * @param buffer Output buffer
-     * @return Empty on success, error message on failure
-     */
-    virtual tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& buffer) = 0;
-
-    /**
-     * @brief Upload string data
-     * @param key Storage key (path)
-     * @param data String data
-     * @return Empty on success, error message on failure
-     */
-    virtual tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) = 0;
-
-    /**
-     * @brief Download string data
+     * @brief Download object bytes into a string.
      * @param key Storage key (path)
      * @param data Output string
      * @return Empty on success, error message on failure
@@ -120,12 +90,45 @@ class SnapshotObjectStore {
         const std::string& key, std::string& data) = 0;
 
     /**
+     * @brief Upload binary data (defaults to UploadBytes; backends with large
+     * multipart upload paths may override).
+     */
+    virtual tl::expected<void, std::string> UploadBuffer(
+        const std::string& key, const std::vector<uint8_t>& buffer) {
+        return UploadBytes(
+            key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
+                                  buffer.size()));
+    }
+
+    /**
+     * @brief Upload string data (defaults to UploadBytes).
+     */
+    virtual tl::expected<void, std::string> UploadString(
+        const std::string& key, const std::string& data) {
+        return UploadBytes(key, data);
+    }
+
+    /**
+     * @brief Download binary data (defaults to DownloadString; backends with
+     * chunked/multipart download paths may override).
+     */
+    virtual tl::expected<void, std::string> DownloadBuffer(
+        const std::string& key, std::vector<uint8_t>& buffer) {
+        std::string raw;
+        auto result = DownloadString(key, raw);
+        if (!result) {
+            return tl::make_unexpected(std::move(result.error()));
+        }
+        const auto* begin = reinterpret_cast<const uint8_t*>(raw.data());
+        buffer.assign(begin, begin + raw.size());
+        return {};
+    }
+
+    /**
      * @brief Delete a single exact object key (idempotent when missing)
      */
     virtual tl::expected<void, std::string> DeleteObject(
-        const std::string& key) {
-        return DeleteObjectsWithPrefix(key);
-    }
+        const std::string& key) = 0;
 
     /**
      * @brief Delete all objects with specified prefix

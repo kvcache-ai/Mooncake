@@ -20,9 +20,8 @@ class StandbyMetadataStore final : public MetadataStore {
     using ObjectStore = std::unordered_map<std::string, StandbyObjectMetadata>;
     using TenantStore = std::unordered_map<std::string, ObjectStore>;
 
-    // Power-of-two shard count that divides ObjectRoute::kStripeCount (1024)
-    // using the same TransparentStringHash, so parallel shard-wise restore
-    // maps distinct standby shards onto disjoint ObjectRoute stripes.
+    // Power-of-two shard count using TransparentStringHash so parallel
+    // shard-partitioned OpLog apply operates on disjoint shard mutexes.
     static constexpr size_t kShardCount = 256;
 
     struct alignas(64) ObjectShard {
@@ -33,14 +32,6 @@ class StandbyMetadataStore final : public MetadataStore {
 
    public:
     ~StandbyMetadataStore() override;
-
-    static constexpr size_t ShardCount() noexcept { return kShardCount; }
-
-    size_t ShardKeyCount(size_t shard_index) const {
-        const auto& shard = shards_[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        return shard.key_count;
-    }
 
     class SnapshotCursor {
        public:
@@ -133,29 +124,14 @@ class StandbyMetadataStore final : public MetadataStore {
 
     void Snapshot(std::vector<StandbyObjectEntry>& out) const;
     bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
-    bool ValidateAuxReplicaIds(ReplicaID& max_replica_id) const;
     bool DrainChunk(size_t count, std::vector<StandbyObjectEntry>& out);
     // Mutations must remain frozen for the lifetime of the returned cursor.
     SnapshotCursor BeginSnapshotTraversal() const;
     bool CopyNextSnapshotChunk(size_t count, SnapshotCursor& cursor,
                                std::vector<StandbyObjectEntry>& out) const;
 
-    // Visits every object stored in `shard_index` without copying metadata.
-    // Callback returns bool: false stops traversal early.
-    template <typename Fn>
-    void ForEachInShard(size_t shard_index, Fn&& fn) const {
-        const auto& shard = shards_[shard_index];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        for (const auto& [tenant_id, objects] : shard.store) {
-            for (const auto& [key, metadata] : objects) {
-                if (!fn(tenant_id, key, metadata)) {
-                    return;
-                }
-            }
-        }
-    }
-
    private:
+    bool ValidateAuxReplicaIds(ReplicaID& max_replica_id) const;
     static size_t ShardIndex(std::string_view key) noexcept {
         return TransparentStringHash{}(key) & (kShardCount - 1);
     }

@@ -13,6 +13,7 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "ha/kv/ha_kv_backend.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "types.h"
@@ -43,6 +44,7 @@ struct HaJournalConfig {
     bool enable_external_body{false};
     size_t external_body_threshold_bytes{0};
     std::string external_body_object_store_type;
+    OpLogBatchEncoding batch_encoding{OpLogBatchEncoding::kJsonV1};
 };
 
 // Pure HA OpLog persistence substrate (Layer 0).

@@ -382,8 +382,15 @@ TEST(OpLogBatchRecordCodecTest, RejectsCorruptedBinaryV2ChecksumAndHeader) {
     EXPECT_FALSE(DecodeOpLogBatchRecord(bad_flags, &out, &reason));
     EXPECT_NE(std::string::npos, reason.find("flags"));
 
-    // Truncated frame.
+    // Truncated frame and zero batch_id.
     EXPECT_FALSE(DecodeOpLogBatchRecord(encoded.substr(0, 12), &out, &reason));
+    auto zero_id = encoded;
+    zero_id.replace(12, 8, 8, '\0');
+    const uint32_t csum = XXH32(zero_id.data(), zero_id.size() - 4, 0);
+    for (int i = 0; i < 4; ++i)
+        zero_id[zero_id.size() - 4 + i] =
+            static_cast<char>((csum >> (i * 8)) & 0xFFu);
+    EXPECT_FALSE(DecodeOpLogBatchRecord(zero_id, &out, &reason));
 }
 
 TEST(OpLogBatchRecordCodecTest,
@@ -659,6 +666,17 @@ TEST(OpLogBatchPointerCodecTest, RejectsCorruptionAndHandlesTlvExtensions) {
     EXPECT_FALSE(DecodeOpLogBatchPointer(
         build_with_trailing_tlv(0x82, "critical-meta"), &out, &reason));
     EXPECT_NE(std::string::npos, reason.find("critical"));
+}
+
+TEST(OpLogBatchRecordCodecTest, ParsesAndFormatsBatchEncoding) {
+    for (const char* v1 : {"json_v1", "JSON_V1", "v1", "V1"})
+        EXPECT_EQ(ParseOpLogBatchEncoding(v1), OpLogBatchEncoding::kJsonV1);
+    for (const char* v2 : {"binary_v2", "Binary_V2", "v2", "V2"})
+        EXPECT_EQ(ParseOpLogBatchEncoding(v2), OpLogBatchEncoding::kBinaryV2);
+    for (const char* bad : {"", "v3", "json", "binary"})
+        EXPECT_FALSE(ParseOpLogBatchEncoding(bad).has_value());
+    EXPECT_EQ(ToString(OpLogBatchEncoding::kJsonV1), "json_v1");
+    EXPECT_EQ(ToString(OpLogBatchEncoding::kBinaryV2), "binary_v2");
 }
 
 }  // namespace mooncake::test

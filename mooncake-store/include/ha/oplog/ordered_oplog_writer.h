@@ -31,10 +31,10 @@ struct OrderedOpLogWriterConfig {
     // 0 flushes immediately whenever a slot is available. When > 0, coalesces
     // small bursts up to batch_linger before sealing a partial batch.
     std::chrono::milliseconds batch_linger{0};
-    // 1 runs the single-flight writer loop. Values > 1 (with PipelineHooks
-    // installed) run Stage 1 (encode + external body upload) concurrently
-    // across up to max_inflight_batches slots while Stage 2 commits strictly
-    // in batch_id order.
+    // 1 runs Stage 1 (if configured) inline on the writer thread without
+    // spawning prepare worker threads. Values > 1 (with a prepare callback)
+    // run Stage 1 concurrently across up to max_inflight_batches slots while
+    // Stage 2 commits strictly in batch_id order.
     size_t max_inflight_batches{1};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
@@ -53,6 +53,28 @@ struct OrderedOpLogWriterTerminalState {
     uint64_t occurred_at_ms;
 };
 
+// Two-stage batch persistence callbacks for OrderedOpLogWriter.
+// When `prepare` is set and max_inflight_batches > 1, Stage 1 runs
+// concurrently across up to max_inflight_batches worker threads while Stage 2
+// commits strictly in batch_id order. When max_inflight_batches == 1, `prepare`
+// runs inline on the writer thread with zero prepare threads.
+struct OpLogBatchCommitter {
+    // Optional Stage 1 (stateless, thread-safe): encode + external upload.
+    // When empty, Stage 2 receives an empty StagedOpLogBatch directly.
+    std::function<tl::expected<StagedOpLogBatch, ErrorCode>(
+        const OpLogBatchRecord&)>
+        prepare;
+    // Stage 2 (strictly ordered by batch_id, runs on the writer thread).
+    std::function<ErrorCode(const OpLogBatchRecord&, const StagedOpLogBatch&,
+                            const DurablePrefix&)>
+        commit;
+    // Optional best-effort cleanup of a staged payload that will never commit.
+    // `commit_attempted` is true iff Stage 2 was already invoked for this
+    // payload (e.g. interrupted mid-retry); implementations must avoid
+    // deleting an object whose pointer already committed.
+    std::function<void(const StagedOpLogBatch&, bool commit_attempted)> cleanup;
+};
+
 class OrderedOpLogWriter {
    public:
     using DurableCallback = std::function<void(const OpLogEntry&)>;
@@ -60,28 +82,6 @@ class OrderedOpLogWriter {
         std::function<void(const OrderedOpLogWriterTerminalState&)>;
     using WriteBatchFn =
         std::function<ErrorCode(const OpLogBatchRecord&, const DurablePrefix&)>;
-
-    // Optional two-stage pipeline callbacks used when
-    // config.max_inflight_batches > 1. All three hooks must be provided
-    // together (cleanup_prepared may be empty if no external resource needs
-    // reclamation on abandonment).
-    struct PipelineHooks {
-        // Stage 1 (stateless, thread-safe, runs concurrently across slots).
-        std::function<tl::expected<std::shared_ptr<void>, ErrorCode>(
-            const OpLogBatchRecord&)>
-            prepare_batch;
-        // Stage 2 (strictly ordered by batch_id, runs on one committer thread).
-        std::function<ErrorCode(const OpLogBatchRecord&,
-                                const std::shared_ptr<void>&,
-                                const DurablePrefix&)>
-            commit_prepared;
-        // Best-effort cleanup of a staged payload that will never commit.
-        // `commit_attempted` is true iff Stage 2 was already invoked for this
-        // payload (e.g. interrupted mid-retry); implementations must avoid
-        // deleting an object whose pointer already committed.
-        std::function<void(const std::shared_ptr<void>&, bool commit_attempted)>
-            cleanup_prepared;
-    };
 
     class Reservation {
        public:
@@ -114,9 +114,11 @@ class OrderedOpLogWriter {
     };
 
     OrderedOpLogWriter(OrderedOpLogWriterConfig config,
+                       OpLogBatchCommitter committer,
+                       TerminalCallback terminal_callback = {});
+    OrderedOpLogWriter(OrderedOpLogWriterConfig config,
                        WriteBatchFn write_batch,
-                       TerminalCallback terminal_callback = {},
-                       PipelineHooks pipeline_hooks = {});
+                       TerminalCallback terminal_callback = {});
     virtual ~OrderedOpLogWriter();
 
     tl::expected<Reservation, ErrorCode> Reserve();
@@ -130,7 +132,7 @@ class OrderedOpLogWriter {
     // Single-lock fast path equivalent to Reserve() + Commit() for callers
     // that do not hold a reservation across external work. Avoids the
     // intermediate reservation table insert/erase and second mutex acquisition.
-    tl::expected<PendingHandle, ErrorCode> Append(
+    virtual tl::expected<PendingHandle, ErrorCode> Append(
         OpLogEntry entry, DurableCallback callback = nullptr);
     // Commit all entries as one indivisible group: they are sealed into a
     // single batch record, so the durable prefix either covers every entry

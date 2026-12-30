@@ -10,11 +10,11 @@
 #include <limits>
 #include <mutex>
 #include <string_view>
-#include <thread>
 
 #include <glog/logging.h>
 #include <xxhash.h>
 
+#include "common/fork_join_pool.h"
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
@@ -94,128 +94,34 @@ bool IsAmbiguousTxnError(ErrorCode error) {
     return error == ErrorCode::ETCD_OPERATION_ERROR;
 }
 
+bool IsRetryableCommitError(ErrorCode error) {
+    return error == ErrorCode::ETCD_OPERATION_ERROR ||
+           error == ErrorCode::ETCD_CTX_CANCELLED ||
+           error == ErrorCode::PERSISTENT_FAIL ||
+           error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+}
+
 }  // namespace
-
-class OpLogBatchStorage::ExternalIoPool {
-   public:
-    explicit ExternalIoPool(size_t num_workers) {
-        workers_.reserve(num_workers);
-        for (size_t w = 0; w < num_workers; ++w) {
-            workers_.emplace_back([this, w] { WorkerLoop(w); });
-        }
-    }
-
-    ~ExternalIoPool() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        worker_cv_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-    }
-
-    class JobGuard {
-       public:
-        explicit JobGuard(ExternalIoPool* pool) noexcept : pool_(pool) {}
-        JobGuard(const JobGuard&) = delete;
-        JobGuard& operator=(const JobGuard&) = delete;
-        ~JobGuard() {
-            if (pool_ != nullptr) {
-                pool_->Wait();
-            }
-        }
-
-       private:
-        ExternalIoPool* pool_;
-    };
-
-    JobGuard Launch(size_t worker_count, std::function<void()> task) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_cv_.wait(lock, [this] { return active_workers_ == 0; });
-        const size_t n = std::min(worker_count, workers_.size());
-        if (n == 0) {
-            return JobGuard(nullptr);
-        }
-        current_task_ = std::move(task);
-        requested_workers_ = n;
-        active_workers_ = n;
-        ++job_epoch_;
-        lock.unlock();
-        worker_cv_.notify_all();
-        return JobGuard(this);
-    }
-
-    void Wait() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_cv_.wait(lock, [this] { return active_workers_ == 0; });
-        current_task_ = nullptr;
-    }
-
-   private:
-    void WorkerLoop(size_t worker_id) {
-        uint64_t seen_epoch = 0;
-        while (true) {
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                worker_cv_.wait(lock, [&] {
-                    return stop_ || (job_epoch_ != seen_epoch &&
-                                     worker_id < requested_workers_);
-                });
-                if (stop_) {
-                    return;
-                }
-                seen_epoch = job_epoch_;
-                task = current_task_;
-            }
-            if (task) {
-                task();
-            }
-            bool all_done = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (--active_workers_ == 0) {
-                    all_done = true;
-                }
-            }
-            if (all_done) {
-                done_cv_.notify_all();
-            }
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable worker_cv_;
-    std::condition_variable done_cv_;
-    std::vector<std::thread> workers_;
-    uint64_t job_epoch_{0};
-    size_t requested_workers_{0};
-    size_t active_workers_{0};
-    std::function<void()> current_task_;
-    bool stop_{false};
-};
 
 OpLogBatchStorage::OpLogBatchStorage(
     std::string cluster_id, HaKvBackend& backend,
     SnapshotObjectStore* external_body_store,
-    std::optional<size_t> external_body_threshold_bytes)
+    std::optional<size_t> external_body_threshold_bytes,
+    OpLogBatchEncoding batch_encoding)
     : cluster_id_(std::move(cluster_id)),
       backend_(backend),
       external_body_store_(external_body_store),
-      external_body_threshold_bytes_(external_body_threshold_bytes) {
+      external_body_threshold_bytes_(external_body_threshold_bytes),
+      batch_encoding_(batch_encoding) {
     cluster_id_valid_ =
         NormalizeAndValidateClusterId(cluster_id_) && !cluster_id_.empty();
 }
 
 OpLogBatchStorage::~OpLogBatchStorage() = default;
 
-OpLogBatchStorage::ExternalIoPool& OpLogBatchStorage::EnsureIoPool() {
+ForkJoinPool& OpLogBatchStorage::EnsureIoPool() {
     if (!io_pool_) {
-        io_pool_ = std::make_unique<ExternalIoPool>(kMaxExternalIoWorkers);
+        io_pool_ = std::make_unique<ForkJoinPool>(kMaxExternalIoWorkers);
     }
     return *io_pool_;
 }
@@ -462,19 +368,55 @@ ErrorCode OpLogBatchStorage::ValidateDurablePrefixAtStartup(
     return ErrorCode::OK;
 }
 
-ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefix(
-    const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix) {
-    return WriteBatchAndAdvancePrefixImpl(batch, expected_prefix, nullptr);
+ErrorCode OpLogBatchStorage::ValidateBatchAdvance(
+    const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
+    std::optional<ViewVersionId> producer_view_version) const {
+    if (!IsValidClusterId() || !backend_.SupportsTxn()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (producer_view_version.has_value() && *producer_view_version <= 0) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (expected_prefix.batch_id == UINT64_MAX ||
+        expected_prefix.last_seq == UINT64_MAX) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    const uint64_t expected_batch_id = expected_prefix.batch_id + 1;
+    const uint64_t expected_first_seq = expected_prefix.last_seq + 1;
+    if (batch.batch_id != expected_batch_id ||
+        batch.first_seq != expected_first_seq) {
+        LOG(ERROR) << "OpLog batch does not advance durable prefix "
+                      "contiguously: expected_batch_id="
+                   << expected_batch_id
+                   << ", actual_batch_id=" << batch.batch_id
+                   << ", expected_first_seq=" << expected_first_seq
+                   << ", actual_first_seq=" << batch.first_seq;
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
 }
 
 ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefix(
     const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
-    ViewVersionId producer_view_version) {
-    if (producer_view_version <= 0) {
-        return ErrorCode::INVALID_PARAMS;
+    std::optional<ViewVersionId> producer_view_version) {
+    const ErrorCode valid =
+        ValidateBatchAdvance(batch, expected_prefix, producer_view_version);
+    if (valid != ErrorCode::OK) {
+        return valid;
     }
-    return WriteBatchAndAdvancePrefixImpl(batch, expected_prefix,
-                                          &producer_view_version);
+    auto staged = PrepareBatchPayload(batch);
+    if (!staged) {
+        return staged.error();
+    }
+    const ErrorCode err = CommitPreparedBatch(batch, *staged, expected_prefix,
+                                              producer_view_version);
+    if (err != ErrorCode::OK && IsRetryableCommitError(err)) {
+        // One-shot WriteBatchAndAdvancePrefix does not retain `staged` across
+        // caller retries; fail safe if etcd cannot be read to confirm whether
+        // our pointer committed.
+        CleanupStagedBatch(*staged, /*check_if_committed=*/true);
+    }
+    return err;
 }
 
 tl::expected<StagedOpLogBatch, ErrorCode>
@@ -491,7 +433,7 @@ OpLogBatchStorage::PrepareBatchPayload(const OpLogBatchRecord& batch) const {
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
     const auto encode_started_at = std::chrono::steady_clock::now();
 #endif
-    std::string encoded_batch = EncodeOpLogBatchRecord(batch);
+    std::string encoded_batch = EncodeOpLogBatchRecord(batch, batch_encoding_);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
     HAMetricManager::instance().observe_batch_record_encode_latency_us(
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -568,39 +510,16 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
     const OpLogBatchRecord& batch, const StagedOpLogBatch& staged,
     const DurablePrefix& expected_prefix,
     std::optional<ViewVersionId> producer_view_version) {
-    if (!IsValidClusterId() || !backend_.SupportsTxn()) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (producer_view_version.has_value() && *producer_view_version <= 0) {
-        return ErrorCode::INVALID_PARAMS;
+    const ErrorCode valid =
+        ValidateBatchAdvance(batch, expected_prefix, producer_view_version);
+    if (valid != ErrorCode::OK) {
+        return valid;
     }
     if (staged.batch_id != batch.batch_id ||
         staged.first_seq != batch.first_seq ||
         staged.last_seq != batch.last_seq) {
         return ErrorCode::INVALID_PARAMS;
     }
-    if (expected_prefix.batch_id == UINT64_MAX ||
-        expected_prefix.last_seq == UINT64_MAX) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    const uint64_t expected_batch_id = expected_prefix.batch_id + 1;
-    const uint64_t expected_first_seq = expected_prefix.last_seq + 1;
-    if (batch.batch_id != expected_batch_id ||
-        batch.first_seq != expected_first_seq) {
-        LOG(ERROR) << "OpLog batch does not advance durable prefix "
-                      "contiguously: expected_batch_id="
-                   << expected_batch_id
-                   << ", actual_batch_id=" << batch.batch_id
-                   << ", expected_first_seq=" << expected_first_seq
-                   << ", actual_first_seq=" << batch.first_seq;
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    auto cleanup_orphan_body = [&](bool committed_ours) {
-        if (!committed_ours) {
-            CleanupStagedBatch(staged);
-        }
-    };
 
     const std::string durable_key = BuildDurablePrefixKey(cluster_id_);
     const std::string batch_record_key =
@@ -652,7 +571,13 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
         return ErrorCode::OK;
     }
     if (err != ErrorCode::ETCD_TRANSACTION_FAIL && !IsAmbiguousTxnError(err)) {
-        cleanup_orphan_body(false);
+        // Preserve staged external bodies across retryable errors: pipelined
+        // callers reuse `staged` on Stage-2 retry and clean up with
+        // check_if_committed=true on stop/terminal, while one-shot callers
+        // clean up safely upon return.
+        if (!IsRetryableCommitError(err)) {
+            CleanupStagedBatch(staged, /*check_if_committed=*/true);
+        }
         return err;
     }
 
@@ -662,11 +587,15 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
         if (view_err == ErrorCode::ETCD_KEY_NOT_EXIST ||
             (view_err == ErrorCode::OK &&
              current_view != *producer_view_version)) {
-            cleanup_orphan_body(false);
+            // Our Txn may have committed right before a newer leader bumped
+            // producer_view; verify etcd before deleting the external body.
+            CleanupStagedBatch(staged, /*check_if_committed=*/true);
             return ErrorCode::ETCD_TRANSACTION_FAIL;
         }
         if (view_err != ErrorCode::OK) {
-            cleanup_orphan_body(false);
+            if (!IsRetryableCommitError(view_err)) {
+                CleanupStagedBatch(staged, /*check_if_committed=*/true);
+            }
             return view_err;
         }
     }
@@ -675,81 +604,42 @@ ErrorCode OpLogBatchStorage::CommitPreparedBatch(
     if (ReadDurablePrefix(current_prefix) != ErrorCode::OK ||
         current_prefix != DurablePrefix{.batch_id = batch.batch_id,
                                         .last_seq = batch.last_seq}) {
-        // On a retryable/ambiguous Txn failure where the prefix did NOT
-        // advance, preserve the staged external object only when the caller
-        // owns retry (CommitPreparedBatch callers retry Stage 2 without
-        // re-uploading; WriteBatchAndAdvancePrefixImpl cleans it up on return).
-        if (!IsAmbiguousTxnError(err)) {
-            cleanup_orphan_body(false);
+        // Never delete `staged` on a retryable error; on non-retryable errors
+        // check etcd before deleting because the prefix may have advanced past
+        // our committed batch or the prefix read itself may have failed.
+        if (!IsRetryableCommitError(err)) {
+            CleanupStagedBatch(staged, /*check_if_committed=*/true);
         }
         return err;
     }
     std::string committed_raw;
     if (backend_.Get(batch_record_key, committed_raw) != ErrorCode::OK) {
-        if (!IsAmbiguousTxnError(err)) {
-            cleanup_orphan_body(false);
+        if (!IsRetryableCommitError(err)) {
+            CleanupStagedBatch(staged, /*check_if_committed=*/true);
         }
         return err;
     }
-    const bool committed_ours =
-        !staged.uploaded_body_key.empty() && committed_raw == staged.kv_value;
+    // Fast path: our exact staged value won in etcd, so skip downloading and
+    // decoding the external body (avoiding extra S3 GETs or transient S3
+    // failures falsely fencing an already-committed Stage-2 retry).
+    if (!staged.kv_value.empty() && committed_raw == staged.kv_value) {
+        return ErrorCode::OK;
+    }
     OpLogBatchRecord current_batch;
     if (DecodeStoredRecord(committed_raw, batch.batch_id, current_batch) !=
             ErrorCode::OK ||
         !SameBatchRecord(batch, current_batch)) {
-        cleanup_orphan_body(committed_ours);
+        // committed_raw was just read from batch_record_key and proven
+        // != staged.kv_value; only delete on non-retryable failures.
+        if (!IsRetryableCommitError(err)) {
+            CleanupStagedBatch(staged, /*check_if_committed=*/false);
+        }
         return err;
     }
-    cleanup_orphan_body(committed_ours);
+    // Another attempt already committed an identical batch with a different
+    // raw value (e.g. a different external body key); reclaim our duplicate.
+    CleanupStagedBatch(staged, /*check_if_committed=*/false);
     return ErrorCode::OK;
-}
-
-ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
-    const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
-    const ViewVersionId* producer_view_version) {
-    if (!IsValidClusterId() || !backend_.SupportsTxn()) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (expected_prefix.batch_id == UINT64_MAX ||
-        expected_prefix.last_seq == UINT64_MAX) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    const uint64_t expected_batch_id = expected_prefix.batch_id + 1;
-    const uint64_t expected_first_seq = expected_prefix.last_seq + 1;
-    if (batch.batch_id != expected_batch_id ||
-        batch.first_seq != expected_first_seq) {
-        LOG(ERROR) << "OpLog batch does not advance durable prefix "
-                      "contiguously: expected_batch_id="
-                   << expected_batch_id
-                   << ", actual_batch_id=" << batch.batch_id
-                   << ", expected_first_seq=" << expected_first_seq
-                   << ", actual_first_seq=" << batch.first_seq;
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    auto staged = PrepareBatchPayload(batch);
-    if (!staged) {
-        return staged.error();
-    }
-    const ErrorCode err = CommitPreparedBatch(
-        batch, *staged, expected_prefix,
-        producer_view_version != nullptr
-            ? std::optional<ViewVersionId>(*producer_view_version)
-            : std::nullopt);
-    if (err != ErrorCode::OK && IsAmbiguousTxnError(err)) {
-        // One-shot WriteBatchAndAdvancePrefix does not retain `staged` across
-        // caller retries; clean up if it wasn't committed.
-        std::string committed_raw;
-        const bool committed_ours =
-            !staged->uploaded_body_key.empty() &&
-            backend_.Get(BuildBatchRecordKey(cluster_id_, batch.batch_id),
-                         committed_raw) == ErrorCode::OK &&
-            committed_raw == staged->kv_value;
-        if (!committed_ours) {
-            CleanupStagedBatch(*staged);
-        }
-    }
-    return err;
 }
 
 ErrorCode OpLogBatchStorage::DecodeStoredRecord(std::string_view raw_value,
@@ -1083,34 +973,20 @@ ErrorCode OpLogBatchStorage::DeleteBatchesInRange(uint64_t first_id,
             }
         }
         if (!body_keys.empty()) {
-            std::atomic<size_t> next_idx{0};
             std::atomic<bool> failed{false};
-            const size_t workers =
-                std::min(kMaxExternalIoWorkers, body_keys.size());
-            auto delete_fn = [&] {
-                while (true) {
-                    const size_t idx =
-                        next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= body_keys.size()) {
-                        break;
-                    }
-                    auto del =
-                        external_body_store_->DeleteObject(body_keys[idx]);
-                    if (!del &&
-                        !external_body_store_->IsNotFoundError(del.error())) {
-                        LOG(WARNING)
-                            << "Failed to delete external OpLog body key="
-                            << body_keys[idx] << ": " << del.error();
-                        failed.store(true, std::memory_order_release);
-                    }
+            auto delete_one = [&](size_t idx) {
+                auto del = external_body_store_->DeleteObject(body_keys[idx]);
+                if (!del &&
+                    !external_body_store_->IsNotFoundError(del.error())) {
+                    LOG(WARNING) << "Failed to delete external OpLog body key="
+                                 << body_keys[idx] << ": " << del.error();
+                    failed.store(true, std::memory_order_release);
                 }
             };
-            if (workers == 1) {
-                delete_fn();
+            if (body_keys.size() == 1) {
+                delete_one(0);
             } else {
-                auto& pool = EnsureIoPool();
-                auto job_guard = pool.Launch(workers, delete_fn);
-                (void)job_guard;
+                EnsureIoPool().ParallelFor(body_keys.size(), delete_one);
             }
             if (failed.load(std::memory_order_acquire)) {
                 return ErrorCode::PERSISTENT_FAIL;

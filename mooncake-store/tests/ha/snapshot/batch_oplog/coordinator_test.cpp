@@ -62,21 +62,16 @@ class EmptyBackend final : public HaKvBackend {
 
 class UnusedObjectStore final : public SnapshotObjectStore {
    public:
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string&, const std::vector<uint8_t>&) override {
-        return {};
-    }
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string&, std::vector<uint8_t>&) override {
-        return tl::make_unexpected("unused");
-    }
-    tl::expected<void, std::string> UploadString(const std::string&,
-                                                 const std::string&) override {
+    tl::expected<void, std::string> UploadBytes(const std::string&,
+                                                std::string_view) override {
         return {};
     }
     tl::expected<void, std::string> DownloadString(const std::string&,
                                                    std::string&) override {
         return tl::make_unexpected("unused");
+    }
+    tl::expected<void, std::string> DeleteObject(const std::string&) override {
+        return {};
     }
     tl::expected<void, std::string> DeleteObjectsWithPrefix(
         const std::string&) override {
@@ -186,6 +181,12 @@ class RecordingBackend final : public HaKvBackend {
 
 class RecordingObjectStore final : public SnapshotObjectStore {
    public:
+    tl::expected<void, std::string> UploadBytes(
+        const std::string& key, std::string_view data) override {
+        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+        objects_[key].assign(begin, begin + data.size());
+        return {};
+    }
     tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) override {
         if (on_upload) on_upload();
@@ -210,6 +211,11 @@ class RecordingObjectStore final : public SnapshotObjectStore {
         auto result = DownloadBuffer(key, bytes);
         if (!result) return result;
         value.assign(bytes.begin(), bytes.end());
+        return {};
+    }
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override {
+        objects_.erase(key);
         return {};
     }
     tl::expected<void, std::string> DeleteObjectsWithPrefix(

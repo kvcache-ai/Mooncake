@@ -10,6 +10,7 @@
 #include "config/metrics_bootstrap_config.h"
 #include "config/offload_config.h"
 #include "config_helper.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
 
@@ -101,6 +102,16 @@ inline std::string ResolveConfiguredHABackendConnstring(
                                          : std::string(ha_backend_connstring);
 }
 
+inline OpLogBatchEncoding ResolveOpLogBatchEncodingOrThrow(
+    std::string_view value) {
+    if (const auto parsed = ParseOpLogBatchEncoding(value)) {
+        return *parsed;
+    }
+    throw std::invalid_argument("Invalid oplog_batch_encoding: '" +
+                                std::string(value) +
+                                "' (expected json_v1, v1, binary_v2, or v2)");
+}
+
 // The configuration for the master server
 struct MasterConfig {
     MetricsBootstrapConfig metrics;
@@ -157,6 +168,7 @@ struct MasterConfig {
     uint64_t oplog_batch_max_bytes = 0;
     uint32_t oplog_batch_linger_ms = 0;
     uint32_t oplog_max_inflight_uploads = 0;
+    std::string oplog_batch_encoding = "json_v1";
     bool enable_oplog_external_body = false;
     size_t oplog_external_body_threshold_bytes = 0;
     uint32_t oplog_standby_max_batches_per_poll =
@@ -331,6 +343,7 @@ class MasterServiceSupervisorConfig {
     uint64_t oplog_batch_max_bytes = 0;
     uint32_t oplog_batch_linger_ms = 0;
     uint32_t oplog_max_inflight_uploads = 0;
+    OpLogBatchEncoding oplog_batch_encoding = OpLogBatchEncoding::kJsonV1;
     bool enable_oplog_external_body = false;
     size_t oplog_external_body_threshold_bytes = 0;
     uint32_t oplog_standby_max_batches_per_poll =
@@ -502,6 +515,8 @@ class MasterServiceSupervisorConfig {
         oplog_batch_max_bytes = config.oplog_batch_max_bytes;
         oplog_batch_linger_ms = config.oplog_batch_linger_ms;
         oplog_max_inflight_uploads = config.oplog_max_inflight_uploads;
+        oplog_batch_encoding =
+            ResolveOpLogBatchEncodingOrThrow(config.oplog_batch_encoding);
         enable_oplog_external_body = config.enable_oplog_external_body;
         oplog_external_body_threshold_bytes =
             config.oplog_external_body_threshold_bytes;
@@ -724,6 +739,7 @@ class WrappedMasterServiceConfig {
     uint64_t oplog_batch_max_bytes = 0;
     uint32_t oplog_batch_linger_ms = 0;
     uint32_t oplog_max_inflight_uploads = 0;
+    OpLogBatchEncoding oplog_batch_encoding = OpLogBatchEncoding::kJsonV1;
     bool enable_oplog_external_body = false;
     size_t oplog_external_body_threshold_bytes = 0;
     uint32_t oplog_standby_max_batches_per_poll =
@@ -848,6 +864,8 @@ class WrappedMasterServiceConfig {
         oplog_batch_max_bytes = config.oplog_batch_max_bytes;
         oplog_batch_linger_ms = config.oplog_batch_linger_ms;
         oplog_max_inflight_uploads = config.oplog_max_inflight_uploads;
+        oplog_batch_encoding =
+            ResolveOpLogBatchEncodingOrThrow(config.oplog_batch_encoding);
         enable_oplog_external_body = config.enable_oplog_external_body;
         oplog_external_body_threshold_bytes =
             config.oplog_external_body_threshold_bytes;
@@ -1001,6 +1019,7 @@ class WrappedMasterServiceConfig {
         oplog_batch_max_bytes = config.oplog_batch_max_bytes;
         oplog_batch_linger_ms = config.oplog_batch_linger_ms;
         oplog_max_inflight_uploads = config.oplog_max_inflight_uploads;
+        oplog_batch_encoding = config.oplog_batch_encoding;
         enable_oplog_external_body = config.enable_oplog_external_body;
         oplog_external_body_threshold_bytes =
             config.oplog_external_body_threshold_bytes;
@@ -1091,6 +1110,7 @@ class MasterServiceConfigBuilder {
     uint64_t oplog_batch_max_bytes_ = 0;
     uint32_t oplog_batch_linger_ms_ = 0;
     uint32_t oplog_max_inflight_uploads_ = 0;
+    OpLogBatchEncoding oplog_batch_encoding_ = OpLogBatchEncoding::kJsonV1;
     bool enable_oplog_external_body_ = false;
     size_t oplog_external_body_threshold_bytes_ = 0;
     uint32_t oplog_standby_max_batches_per_poll_ =
@@ -1354,6 +1374,12 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_oplog_batch_encoding(
+        OpLogBatchEncoding encoding) {
+        oplog_batch_encoding_ = encoding;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_enable_oplog_external_body(bool enable) {
         enable_oplog_external_body_ = enable;
         return *this;
@@ -1586,6 +1612,7 @@ class MasterServiceConfig {
     uint64_t oplog_batch_max_bytes = 0;
     uint32_t oplog_batch_linger_ms = 0;
     uint32_t oplog_max_inflight_uploads = 0;
+    OpLogBatchEncoding oplog_batch_encoding = OpLogBatchEncoding::kJsonV1;
     bool enable_oplog_external_body = false;
     size_t oplog_external_body_threshold_bytes = 0;
     uint32_t oplog_standby_max_batches_per_poll =
@@ -1710,6 +1737,7 @@ class MasterServiceConfig {
         oplog_batch_max_bytes = config.oplog_batch_max_bytes;
         oplog_batch_linger_ms = config.oplog_batch_linger_ms;
         oplog_max_inflight_uploads = config.oplog_max_inflight_uploads;
+        oplog_batch_encoding = config.oplog_batch_encoding;
         enable_oplog_external_body = config.enable_oplog_external_body;
         oplog_external_body_threshold_bytes =
             config.oplog_external_body_threshold_bytes;
@@ -1812,6 +1840,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.oplog_batch_max_bytes = oplog_batch_max_bytes_;
     config.oplog_batch_linger_ms = oplog_batch_linger_ms_;
     config.oplog_max_inflight_uploads = oplog_max_inflight_uploads_;
+    config.oplog_batch_encoding = oplog_batch_encoding_;
     config.enable_oplog_external_body = enable_oplog_external_body_;
     config.oplog_external_body_threshold_bytes =
         oplog_external_body_threshold_bytes_;

@@ -43,14 +43,30 @@ bool NeedsPathStyle(std::string_view host) {
 
 tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
     using Variables = S3AdapterEnvironmentVariables;
+    using Legacy = S3ClientEnvironmentVariables;
     S3AdapterConfig config;
 
     config.endpoint = ReadPrimaryOrAlias(Variables::MOONCAKE_S3_ENDPOINT,
                                          Variables::AWS_ENDPOINT_URL);
-    config.bucket = Environ::Read(Variables::MOONCAKE_S3_BUCKET).value_or("");
+    if (config.endpoint.empty() &&
+        !Environ::Read(Variables::MOONCAKE_S3_ENDPOINT).has_value()) {
+        config.endpoint =
+            Environ::Read(Legacy::MOONCAKE_AWS_S3_ENDPOINT).value_or("");
+        if (!config.endpoint.empty() &&
+            !boost::algorithm::istarts_with(config.endpoint, "http://") &&
+            !boost::algorithm::istarts_with(config.endpoint, "https://")) {
+            const bool https =
+                Environ::ReadOr(Legacy::MOONCAKE_AWS_USE_HTTPS, true);
+            config.endpoint =
+                (https ? "https://" : "http://") + config.endpoint;
+        }
+    }
+    config.bucket = ReadPrimaryOrAlias(Variables::MOONCAKE_S3_BUCKET,
+                                       Legacy::MOONCAKE_AWS_BUCKET_NAME);
 
     // Region: MOONCAKE_S3_REGION, then AWS_REGION, then AWS_DEFAULT_REGION
-    // (the order the AWS CLI and SDKs use), then us-east-1.
+    // (the order the AWS CLI and SDKs use), then MOONCAKE_AWS_REGION, then
+    // us-east-1.
     if (auto region = Environ::Read(Variables::MOONCAKE_S3_REGION)) {
         config.region = *region;
     } else if (auto aws_region = Environ::Read(Variables::AWS_REGION)) {
@@ -58,6 +74,9 @@ tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
     } else if (auto aws_default_region =
                    Environ::Read(Variables::AWS_DEFAULT_REGION)) {
         config.region = *aws_default_region;
+    } else if (auto legacy_region =
+                   Environ::Read(Legacy::MOONCAKE_AWS_REGION)) {
+        config.region = *legacy_region;
     } else {
         LOG(WARNING) << "S3 region not set (MOONCAKE_S3_REGION, AWS_REGION or "
                         "AWS_DEFAULT_REGION); signing for "
@@ -89,11 +108,20 @@ tl::expected<S3AdapterConfig, ErrorCode> S3AdapterConfig::FromEnvironment() {
             Environ::Read(Variables::AWS_SECRET_ACCESS_KEY).value_or("");
         config.security_token =
             Environ::Read(Variables::AWS_SESSION_TOKEN).value_or("");
+        if (config.access_key_id.empty() && config.access_key_secret.empty()) {
+            config.access_key_id =
+                Environ::Read(Legacy::MOONCAKE_AWS_ACCESS_KEY_ID).value_or("");
+            config.access_key_secret =
+                Environ::Read(Legacy::MOONCAKE_AWS_SECRET_ACCESS_KEY)
+                    .value_or("");
+            config.security_token.clear();
+        }
     }
     boost::algorithm::trim(config.security_token);
 
-    config.path_style =
-        Environ::ReadOr(Variables::MOONCAKE_S3_PATH_STYLE, false);
+    config.path_style = Environ::ReadOr(
+        Variables::MOONCAKE_S3_PATH_STYLE,
+        !Environ::ReadOr(Legacy::MOONCAKE_AWS_USE_VIRTUAL_ADDRESSING, true));
     config.anonymous = Environ::ReadOr(Variables::MOONCAKE_S3_ANONYMOUS, false);
     config.max_connections =
         std::max(1, Environ::ReadOr(Variables::MOONCAKE_S3_MAX_CONNECTIONS,

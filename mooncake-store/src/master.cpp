@@ -26,6 +26,7 @@
 #include "etcd_helper.h"
 #include "ha/ha_types.h"
 #include "ha/leadership/master_service_supervisor.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "ha/snapshot/batch_oplog/config.h"
 
@@ -510,6 +511,8 @@ DEFINE_uint32(oplog_max_inflight_uploads, 0,
               "Maximum concurrent Stage-1 OpLog batch encode/upload workers "
               "(0 = auto: 4 when enable_oplog_external_body is true, 1 "
               "otherwise).");
+DEFINE_string(oplog_batch_encoding, "json_v1",
+              "OpLog batch record wire encoding: json_v1 | binary_v2");
 DEFINE_bool(enable_oplog_external_body, false,
             "Offload OpLog batch bodies to the configured object store and "
             "store compact pointers in the HA KV backend.");
@@ -883,6 +886,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_max_inflight_uploads",
                              &master_config.oplog_max_inflight_uploads,
                              FLAGS_oplog_max_inflight_uploads);
+    default_config.GetString("oplog_batch_encoding",
+                             &master_config.oplog_batch_encoding,
+                             FLAGS_oplog_batch_encoding);
     default_config.GetBool("enable_oplog_external_body",
                            &master_config.enable_oplog_external_body,
                            FLAGS_enable_oplog_external_body);
@@ -1506,6 +1512,11 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.oplog_max_inflight_uploads =
             FLAGS_oplog_max_inflight_uploads;
     }
+    if ((google::GetCommandLineFlagInfo("oplog_batch_encoding", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_batch_encoding = FLAGS_oplog_batch_encoding;
+    }
     if ((google::GetCommandLineFlagInfo("enable_oplog_external_body", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1854,6 +1865,18 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << *error;
         return 1;
     }
+    if (!mooncake::ParseOpLogBatchEncoding(
+            master_config.oplog_batch_encoding)) {
+        LOG(FATAL) << "Invalid oplog_batch_encoding: '"
+                   << master_config.oplog_batch_encoding
+                   << "', expected json_v1, v1, binary_v2, or v2";
+        return 1;
+    }
+    if (master_config.oplog_max_inflight_uploads > 64) {
+        LOG(FATAL) << "oplog_max_inflight_uploads must be <= 64, got "
+                   << master_config.oplog_max_inflight_uploads;
+        return 1;
+    }
     if (master_config.oplog_standby_max_batches_per_poll == 0) {
         LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
@@ -1970,6 +1993,7 @@ int main(int argc, char* argv[]) {
         << ", weight_management_oplog_capability_confirmed="
         << master_config.weight_management_oplog_capability_confirmed
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
+        << ", oplog_batch_encoding=" << master_config.oplog_batch_encoding
         << ", enable_oplog_external_body="
         << master_config.enable_oplog_external_body
         << ", oplog_external_body_threshold_bytes="

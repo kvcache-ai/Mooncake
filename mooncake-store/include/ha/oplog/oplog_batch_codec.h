@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -69,6 +70,10 @@ enum class OpLogBatchEncoding : uint8_t {
     kJsonV1 = 1,
     kBinaryV2 = 2,
 };
+
+std::optional<OpLogBatchEncoding> ParseOpLogBatchEncoding(
+    std::string_view value) noexcept;
+std::string_view ToString(OpLogBatchEncoding encoding) noexcept;
 
 struct OpLogBatchPointer {
     uint64_t batch_id{0};

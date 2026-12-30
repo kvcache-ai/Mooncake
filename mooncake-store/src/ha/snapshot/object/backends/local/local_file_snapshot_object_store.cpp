@@ -84,17 +84,14 @@ bool LocalFileSnapshotObjectStore::IsPathWithinBase(
 
 tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBuffer(
     const std::string& key, const std::vector<uint8_t>& buffer) {
-    return UploadBytes(
-        key, std::string_view(reinterpret_cast<const char*>(buffer.data()),
-                              buffer.size()));
+    if (buffer.empty()) {
+        return tl::make_unexpected("Error: Buffer is empty");
+    }
+    return SnapshotObjectStore::UploadBuffer(key, buffer);
 }
 
 tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBytes(
     const std::string& key, std::string_view data) {
-    if (data.empty()) {
-        return tl::make_unexpected("Error: Buffer is empty");
-    }
-
     fs::path full_path = KeyToPath(key);
     if (!IsPathWithinBase(full_path)) {
         return tl::make_unexpected(
@@ -113,86 +110,17 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadBytes(
             "Failed to open file for writing: {}", full_path.string()));
     }
 
-    file.write(data.data(), static_cast<std::streamsize>(data.size()));
-    if (!file) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to write data to file: {}", full_path.string()));
+    if (!data.empty()) {
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!file) {
+            return tl::make_unexpected(fmt::format(
+                "Failed to write data to file: {}", full_path.string()));
+        }
     }
 
     file.close();
-    VLOG(1) << "Successfully uploaded buffer to: " << full_path
+    VLOG(1) << "Successfully uploaded object to: " << full_path
             << ", size: " << data.size();
-    return {};
-}
-
-tl::expected<void, std::string> LocalFileSnapshotObjectStore::DownloadBuffer(
-    const std::string& key, std::vector<uint8_t>& buffer) {
-    fs::path full_path = KeyToPath(key);
-    if (!IsPathWithinBase(full_path)) {
-        return tl::make_unexpected(
-            fmt::format("Security error: Path {} is outside base directory {}",
-                        full_path.string(), base_path_.string()));
-    }
-    if (!fs::exists(full_path)) {
-        return tl::make_unexpected(
-            fmt::format("File not found: {}", full_path.string()));
-    }
-
-    std::error_code ec;
-    auto file_size = fs::file_size(full_path, ec);
-    if (ec) {
-        return tl::make_unexpected(
-            fmt::format("Failed to get file size: {}, error: {}",
-                        full_path.string(), ec.message()));
-    }
-
-    std::ifstream file(full_path, std::ios::binary);
-    if (!file) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to open file for reading: {}", full_path.string()));
-    }
-
-    buffer.resize(file_size);
-    file.read(reinterpret_cast<char*>(buffer.data()),
-              static_cast<std::streamsize>(file_size));
-    if (!file) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to read data from file: {}", full_path.string()));
-    }
-
-    VLOG(1) << "Successfully downloaded buffer from: " << full_path
-            << ", size: " << buffer.size();
-    return {};
-}
-
-tl::expected<void, std::string> LocalFileSnapshotObjectStore::UploadString(
-    const std::string& key, const std::string& data) {
-    fs::path full_path = KeyToPath(key);
-    if (!IsPathWithinBase(full_path)) {
-        return tl::make_unexpected(
-            fmt::format("Security error: Path {} is outside base directory {}",
-                        full_path.string(), base_path_.string()));
-    }
-
-    auto dir_result = EnsureDirectoryExists(full_path.parent_path());
-    if (!dir_result) {
-        return dir_result;
-    }
-
-    std::ofstream file(full_path, std::ios::trunc);
-    if (!file) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to open file for writing: {}", full_path.string()));
-    }
-
-    file << data;
-    if (!file) {
-        return tl::make_unexpected(fmt::format(
-            "Failed to write string to file: {}", full_path.string()));
-    }
-
-    file.close();
-    VLOG(1) << "Successfully uploaded string to: " << full_path;
     return {};
 }
 
@@ -228,11 +156,12 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::DownloadString(
         file.read(data.data(), static_cast<std::streamsize>(file_size));
         if (!file) {
             return tl::make_unexpected(fmt::format(
-                "Failed to read string from file: {}", full_path.string()));
+                "Failed to read data from file: {}", full_path.string()));
         }
     }
 
-    VLOG(1) << "Successfully downloaded string from: " << full_path;
+    VLOG(1) << "Successfully downloaded object from: " << full_path
+            << ", size: " << data.size();
     return {};
 }
 

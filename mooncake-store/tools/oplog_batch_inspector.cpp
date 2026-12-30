@@ -8,8 +8,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,6 +20,7 @@
 #include "ha/kv/etcd_ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_types.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
 #include "tools/oplog_batch_auditor.h"
 
 DEFINE_string(endpoints, "127.0.0.1:2379", "Etcd endpoints");
@@ -31,6 +34,9 @@ DEFINE_uint64(batch_id, 0, "Wait for at least this durable batch ID");
 DEFINE_uint64(from_batch, 1, "First batch ID to dump");
 DEFINE_uint64(to_batch, 0, "Last batch ID to dump; zero means no limit");
 DEFINE_bool(entries, false, "Include entry details in dump output");
+DEFINE_string(snapshot_object_store_type, "",
+              "Optional snapshot object store type (local|s3) for reading "
+              "external OpLog batch bodies");
 
 namespace mooncake {
 namespace {
@@ -38,7 +44,8 @@ namespace {
 void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program
               << " <verify|summary|wait|dump> --cluster_id=ID "
-                 "[--endpoints=HOST:PORT]\n";
+                 "[--endpoints=HOST:PORT] "
+                 "[--snapshot_object_store_type=local|s3]\n";
 }
 
 void PrintTextReport(const OpLogAuditReport& report) {
@@ -124,7 +131,24 @@ int RunDump(const std::string& cluster_id, HaKvBackend& backend) {
         return 1;
     }
 
-    OpLogBatchStorage storage(cluster_id, backend);
+    std::unique_ptr<SnapshotObjectStore> external_body_store;
+    if (!FLAGS_snapshot_object_store_type.empty()) {
+        try {
+            const auto type =
+                ParseSnapshotObjectStoreType(FLAGS_snapshot_object_store_type);
+            external_body_store = SnapshotObjectStore::Create(type);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Failed to initialize snapshot object store: "
+                       << e.what();
+            return 1;
+        }
+        if (!external_body_store) {
+            LOG(ERROR) << "Snapshot object store creation returned null";
+            return 1;
+        }
+    }
+
+    OpLogBatchStorage storage(cluster_id, backend, external_body_store.get());
     std::vector<OpLogBatchRecord> batches;
     const ErrorCode err =
         storage.ReadBatchesAfter(FLAGS_from_batch - 1, *requested, batches);

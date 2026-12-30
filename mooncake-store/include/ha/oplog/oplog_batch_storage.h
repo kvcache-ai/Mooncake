@@ -9,24 +9,14 @@
 #include <vector>
 
 #include "ha/kv/ha_kv_backend.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "types.h"
 
 namespace mooncake {
 
+class ForkJoinPool;
 class SnapshotObjectStore;
-
-// Pre-encoded (and optionally pre-uploaded to external object storage) batch
-// payload produced in Stage 1 of the OpLog write pipeline. Immutable and safe
-// to create concurrently across multiple batches before Stage 2 commits them
-// strictly in batch_id order.
-struct StagedOpLogBatch {
-    uint64_t batch_id{0};
-    uint64_t first_seq{0};
-    uint64_t last_seq{0};
-    std::string kv_value;
-    std::string uploaded_body_key;
-};
 
 class OpLogBatchStorage {
    public:
@@ -39,7 +29,8 @@ class OpLogBatchStorage {
     OpLogBatchStorage(
         std::string cluster_id, HaKvBackend& backend,
         SnapshotObjectStore* external_body_store = nullptr,
-        std::optional<size_t> external_body_threshold_bytes = std::nullopt);
+        std::optional<size_t> external_body_threshold_bytes = std::nullopt,
+        OpLogBatchEncoding batch_encoding = OpLogBatchEncoding::kJsonV1);
     ~OpLogBatchStorage();
     OpLogBatchStorage(const OpLogBatchStorage&) = delete;
     OpLogBatchStorage& operator=(const OpLogBatchStorage&) = delete;
@@ -52,11 +43,9 @@ class OpLogBatchStorage {
     ErrorCode ReadProducerView(ViewVersionId& producer_view_version) const;
     ErrorCode ReadCompactionFloor(uint64_t& floor) const;
     ErrorCode ReadDurablePrefix(DurablePrefix& prefix);
-    ErrorCode WriteBatchAndAdvancePrefix(const OpLogBatchRecord& batch,
-                                         const DurablePrefix& expected_prefix);
-    ErrorCode WriteBatchAndAdvancePrefix(const OpLogBatchRecord& batch,
-                                         const DurablePrefix& expected_prefix,
-                                         ViewVersionId producer_view_version);
+    ErrorCode WriteBatchAndAdvancePrefix(
+        const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
+        std::optional<ViewVersionId> producer_view_version = std::nullopt);
     // Two-stage pipelined write API:
     // 1. PrepareBatchPayload() is stateless and thread-safe: it encodes the
     //    batch and, when external offload applies, uploads the immutable body
@@ -96,13 +85,12 @@ class OpLogBatchStorage {
     ErrorCode DeleteBatchesInRange(uint64_t first_id, uint64_t last_id);
 
    private:
-    class ExternalIoPool;
-    ExternalIoPool& EnsureIoPool();
+    ForkJoinPool& EnsureIoPool();
 
     bool IsValidClusterId() const;
-    ErrorCode WriteBatchAndAdvancePrefixImpl(
+    ErrorCode ValidateBatchAdvance(
         const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
-        const ViewVersionId* producer_view_version);
+        std::optional<ViewVersionId> producer_view_version) const;
     ErrorCode DecodeStoredRecord(std::string_view raw_value,
                                  uint64_t expected_batch_id,
                                  OpLogBatchRecord& batch) const;
@@ -113,8 +101,9 @@ class OpLogBatchStorage {
     HaKvBackend& backend_;
     SnapshotObjectStore* external_body_store_{nullptr};
     std::optional<size_t> external_body_threshold_bytes_;
+    OpLogBatchEncoding batch_encoding_{OpLogBatchEncoding::kJsonV1};
     bool cluster_id_valid_{false};
-    std::unique_ptr<ExternalIoPool> io_pool_;
+    std::unique_ptr<ForkJoinPool> io_pool_;
 };
 
 }  // namespace mooncake

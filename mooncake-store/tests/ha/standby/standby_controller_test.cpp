@@ -188,6 +188,13 @@ class InMemoryKvBackend final : public HaKvBackend {
 
 class InMemoryObjectStore final : public SnapshotObjectStore {
    public:
+    tl::expected<void, std::string> UploadBytes(
+        const std::string& key, std::string_view data) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+        objects_[key].assign(begin, begin + data.size());
+        return {};
+    }
     tl::expected<void, std::string> UploadBuffer(
         const std::string& key, const std::vector<uint8_t>& buffer) override {
         std::function<void(const std::string&)> hook;
@@ -227,6 +234,13 @@ class InMemoryObjectStore final : public SnapshotObjectStore {
         auto res = DownloadBuffer(key, bytes);
         if (!res) return res;
         value.assign(bytes.begin(), bytes.end());
+        return {};
+    }
+
+    tl::expected<void, std::string> DeleteObject(
+        const std::string& key) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        objects_.erase(key);
         return {};
     }
 

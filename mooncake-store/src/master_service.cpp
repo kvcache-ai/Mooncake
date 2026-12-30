@@ -929,6 +929,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
           .external_body_threshold_bytes =
               config.oplog_external_body_threshold_bytes,
           .external_body_object_store_type = config.snapshot_object_store_type,
+          .batch_encoding = config.oplog_batch_encoding,
       }),
       client_offboarding_worker_(client_sessions_,
                                  [this](ClientOffboardingJob& job) {

@@ -33,8 +33,10 @@ class FakeHaKvBackend : public HaKvBackend {
         if (next_get_key_error_ != ErrorCode::OK &&
             key == next_get_error_key_) {
             ErrorCode err = next_get_key_error_;
-            next_get_key_error_ = ErrorCode::OK;
-            next_get_error_key_.clear();
+            if (--next_get_key_error_count_ == 0) {
+                next_get_key_error_ = ErrorCode::OK;
+                next_get_error_key_.clear();
+            }
             return err;
         }
         if (next_get_error_ != ErrorCode::OK) {
@@ -143,9 +145,10 @@ class FakeHaKvBackend : public HaKvBackend {
         race_value_ = std::move(value);
     }
     void FailNextGet(ErrorCode err) { next_get_error_ = err; }
-    void FailNextGetForKey(std::string key, ErrorCode err) {
+    void FailNextGetForKey(std::string key, ErrorCode err, size_t count = 1) {
         next_get_error_key_ = std::move(key);
-        next_get_key_error_ = err;
+        next_get_key_error_ = count > 0 ? err : ErrorCode::OK;
+        next_get_key_error_count_ = count;
     }
     void FailNextRange(ErrorCode err) { next_range_error_ = err; }
     void FailNextTxn(ErrorCode err) { next_txn_error_ = err; }
@@ -163,6 +166,7 @@ class FakeHaKvBackend : public HaKvBackend {
     ErrorCode next_get_error_{ErrorCode::OK};
     std::string next_get_error_key_;
     ErrorCode next_get_key_error_{ErrorCode::OK};
+    size_t next_get_key_error_count_{0};
     ErrorCode next_range_error_{ErrorCode::OK};
     ErrorCode next_txn_error_{ErrorCode::OK};
     ErrorCode next_committed_txn_error_{ErrorCode::OK};
@@ -171,40 +175,32 @@ class FakeHaKvBackend : public HaKvBackend {
 
 class InMemorySnapshotObjectStore : public SnapshotObjectStore {
    public:
-    tl::expected<void, std::string> UploadBuffer(
-        const std::string& key, const std::vector<uint8_t>& buffer) override {
+    tl::expected<void, std::string> UploadBytes(
+        const std::string& key, std::string_view data) override {
         std::lock_guard<std::mutex> lock(mu_);
         if (fail_next_upload_) {
             fail_next_upload_ = false;
             return tl::make_unexpected("injected upload failure");
         }
-        objects_[key] = buffer;
+        const auto* begin = reinterpret_cast<const uint8_t*>(data.data());
+        objects_[key].assign(begin, begin + data.size());
         return {};
-    }
-
-    tl::expected<void, std::string> DownloadBuffer(
-        const std::string& key, std::vector<uint8_t>& buffer) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = objects_.find(key);
-        if (it == objects_.end()) {
-            return tl::make_unexpected("not_found: " + key);
-        }
-        buffer = it->second;
-        return {};
-    }
-
-    tl::expected<void, std::string> UploadString(
-        const std::string& key, const std::string& data) override {
-        return UploadBuffer(key,
-                            std::vector<uint8_t>(data.begin(), data.end()));
     }
 
     tl::expected<void, std::string> DownloadString(const std::string& key,
                                                    std::string& data) override {
-        std::vector<uint8_t> buf;
-        auto res = DownloadBuffer(key, buf);
-        if (!res) return tl::make_unexpected(res.error());
-        data.assign(reinterpret_cast<const char*>(buf.data()), buf.size());
+        std::lock_guard<std::mutex> lock(mu_);
+        ++download_count_;
+        if (fail_next_download_) {
+            fail_next_download_ = false;
+            return tl::make_unexpected("injected download failure");
+        }
+        auto it = objects_.find(key);
+        if (it == objects_.end()) {
+            return tl::make_unexpected("not_found: " + key);
+        }
+        data.assign(reinterpret_cast<const char*>(it->second.data()),
+                    it->second.size());
         return {};
     }
 
@@ -271,17 +267,27 @@ class InMemorySnapshotObjectStore : public SnapshotObjectStore {
         std::lock_guard<std::mutex> lock(mu_);
         fail_next_upload_ = true;
     }
-
     void FailNextDelete() {
         std::lock_guard<std::mutex> lock(mu_);
         fail_next_delete_ = true;
+    }
+
+    void FailNextDownload(bool enabled = true) {
+        std::lock_guard<std::mutex> lock(mu_);
+        fail_next_download_ = enabled;
+    }
+    size_t DownloadCount() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return download_count_;
     }
 
    private:
     mutable std::mutex mu_;
     std::map<std::string, std::vector<uint8_t>> objects_;
     bool fail_next_upload_{false};
+    bool fail_next_download_{false};
     bool fail_next_delete_{false};
+    size_t download_count_{0};
 };
 
 OpLogEntry MakeEntry(uint64_t seq) {
@@ -1489,6 +1495,66 @@ TEST(OpLogBatchStorageTest,
     EXPECT_EQ(kTotalBatches, fetched);
     ASSERT_EQ(10u, seen_prefix.size());
     EXPECT_EQ(10u, seen_prefix.back());
+}
+
+TEST(OpLogBatchStorageExternalBodyTest,
+     PreservesCommittedBodyAcrossTransientErrorsAndUploadFailure) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore store;
+    OpLogBatchStorage storage("clusterA", backend, &store, 0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(8));
+
+    // Stage-1 upload failure fails without advancing KV.
+    const auto b1 = MakeBatch(1, 1, 2);
+    store.FailNextUpload();
+    EXPECT_EQ(ErrorCode::PERSISTENT_FAIL,
+              storage.WriteBatchAndAdvancePrefix(b1, prefix, 8));
+    EXPECT_EQ(0u, store.ObjectCount());
+
+    auto s1 = storage.PrepareBatchPayload(b1);
+    ASSERT_TRUE(s1.has_value());
+
+    // Retryable Txn error and retryable ReadProducerView keep staged body.
+    backend.FailNextTxn(ErrorCode::ETCD_CTX_CANCELLED);
+    EXPECT_EQ(ErrorCode::ETCD_CTX_CANCELLED,
+              storage.CommitPreparedBatch(b1, *s1, prefix, 8));
+    EXPECT_TRUE(store.HasObject(s1->uploaded_body_key));
+
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.FailNextGetForKey(BuildProducerViewKey("clusterA"),
+                              ErrorCode::ETCD_OPERATION_ERROR);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              storage.CommitPreparedBatch(b1, *s1, prefix, 8));
+    EXPECT_TRUE(store.HasObject(s1->uploaded_body_key));
+
+    // Stage-2 idempotent retry skips S3 GET via exact kv_value fast path.
+    store.FailNextDownload();
+    const size_t dl_before = store.DownloadCount();
+    EXPECT_EQ(ErrorCode::OK, storage.CommitPreparedBatch(b1, *s1, prefix, 8));
+    EXPECT_EQ(dl_before, store.DownloadCount());
+    store.FailNextDownload(false);
+
+    // Fencing after our batch committed must NOT delete the committed object.
+    const auto b2 = MakeBatch(2, 3, 2);
+    auto s2 = storage.PrepareBatchPayload(b2);
+    ASSERT_TRUE(s2.has_value());
+    ASSERT_EQ(ErrorCode::OK, storage.CommitPreparedBatch(b2, *s2, {1, 2}, 8));
+    ASSERT_EQ(ErrorCode::OK, storage.ClaimProducerView(9));
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              storage.CommitPreparedBatch(b2, *s2, {1, 2}, 8));
+    EXPECT_TRUE(store.HasObject(s2->uploaded_body_key));
+
+    // One-shot WriteBatchAndAdvancePrefix fails safe if Get fails after Txn.
+    backend.FailNextCommittedTxn(ErrorCode::ETCD_OPERATION_ERROR);
+    backend.FailNextGetForKey(BuildBatchRecordKey("clusterA", 3),
+                              ErrorCode::ETCD_OPERATION_ERROR, 2);
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR,
+              storage.WriteBatchAndAdvancePrefix(MakeBatch(3, 5, 2), {2, 4}));
+    OpLogBatchRecord recovered;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(3, recovered));
+    EXPECT_EQ(2u, recovered.entries.size());
 }
 
 #ifdef STORE_USE_ETCD

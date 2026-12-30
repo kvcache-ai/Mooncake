@@ -115,9 +115,20 @@ ErrorCode HaJournal::Prepare(
                          "initialization; no HA backend connstring configured";
             return ErrorCode::OK;
         }
-        if (ordered_oplog_writer_ || batch_oplog_storage_) {
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-        }
+    } else if (!config_.enabled) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (ordered_oplog_writer_ || batch_oplog_storage_) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    constexpr uint32_t kMaxInflightUploadsLimit = 64;
+    if (config_.max_inflight_uploads > kMaxInflightUploadsLimit) {
+        LOG(ERROR) << "Invalid max_inflight_uploads="
+                   << config_.max_inflight_uploads
+                   << " (must be <= " << kMaxInflightUploadsLimit << ")";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    if (!backend) {
         auto backend_type = ha::ParseHABackendType(config_.ha_backend_type);
         if (!backend_type.has_value()) {
             LOG(ERROR) << "Failed to create HA batch-record OpLog writer: "
@@ -135,20 +146,19 @@ ErrorCode HaJournal::Prepare(
             return created.error();
         }
         backend = std::move(created.value());
-    } else {
-        if (!config_.enabled) {
-            return ErrorCode::INVALID_PARAMS;
-        }
-        if (ordered_oplog_writer_ || batch_oplog_storage_) {
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-        }
     }
 
     if (!backend->SupportsTxn()) {
         return ErrorCode::INVALID_PARAMS;
     }
 
-    if (config_.enable_external_body && !external_body_store) {
+    // Instantiate the external body store whenever external offload is enabled
+    // OR an object store type is configured, so rolling back
+    // enable_external_body=false still allows startup InitDurablePrefix and
+    // BatchOpLogPruningWorker to read/reclaim historical MCOP objects.
+    if (!external_body_store &&
+        (config_.enable_external_body ||
+         !config_.external_body_object_store_type.empty())) {
         try {
             const auto type = ParseSnapshotObjectStoreType(
                 config_.external_body_object_store_type);
@@ -171,7 +181,7 @@ ErrorCode HaJournal::Prepare(
             : std::nullopt;
     auto storage = std::make_unique<OpLogBatchStorage>(
         config_.cluster_id, *backend, external_body_store.get(),
-        offload_threshold);
+        offload_threshold, config_.batch_encoding);
     DurablePrefix durable_prefix;
     ErrorCode err = storage->InitDurablePrefix(durable_prefix);
     if (err != ErrorCode::OK) {
@@ -209,61 +219,41 @@ ErrorCode HaJournal::Prepare(
     }
     writer_config.initial_durable_prefix = durable_prefix;
     OpLogBatchStorage* storage_ptr = storage.get();
-    const ViewVersionId producer_view_version = config_.view_version;
-    OrderedOpLogWriter::WriteBatchFn write_batch =
-        [storage_ptr, require_fenced_writer, producer_view_version](
-            const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
-            if (require_fenced_writer) {
-                return storage_ptr->WriteBatchAndAdvancePrefix(
-                    batch, expected_prefix, producer_view_version);
-            }
-            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
-                                                           expected_prefix);
-        };
+    const std::optional<ViewVersionId> producer_view =
+        require_fenced_writer
+            ? std::optional<ViewVersionId>(config_.view_version)
+            : std::nullopt;
     std::unique_ptr<OrderedOpLogWriter> writer;
     if (writer_factory_) {
+        OrderedOpLogWriter::WriteBatchFn write_batch =
+            [storage_ptr, producer_view](const OpLogBatchRecord& batch,
+                                         const DurablePrefix& expected_prefix) {
+                return storage_ptr->WriteBatchAndAdvancePrefix(
+                    batch, expected_prefix, producer_view);
+            };
         writer = writer_factory_(writer_config, std::move(write_batch));
     } else {
-        OrderedOpLogWriter::PipelineHooks hooks;
-        if (writer_config.max_inflight_batches > 1) {
-            hooks.prepare_batch = [storage_ptr](const OpLogBatchRecord& batch)
-                -> tl::expected<std::shared_ptr<void>, ErrorCode> {
-                auto staged = storage_ptr->PrepareBatchPayload(batch);
-                if (!staged) {
-                    return tl::make_unexpected(staged.error());
-                }
-                return std::make_shared<StagedOpLogBatch>(std::move(*staged));
-            };
-            hooks.commit_prepared =
-                [storage_ptr, require_fenced_writer, producer_view_version](
+        OpLogBatchCommitter committer{
+            .prepare =
+                [storage_ptr](const OpLogBatchRecord& batch) {
+                    return storage_ptr->PrepareBatchPayload(batch);
+                },
+            .commit =
+                [storage_ptr, producer_view](
                     const OpLogBatchRecord& batch,
-                    const std::shared_ptr<void>& token,
-                    const DurablePrefix& expected_prefix) -> ErrorCode {
-                const auto* staged =
-                    static_cast<const StagedOpLogBatch*>(token.get());
-                if (staged == nullptr) {
-                    return ErrorCode::INVALID_PARAMS;
-                }
-                return storage_ptr->CommitPreparedBatch(
-                    batch, *staged, expected_prefix,
-                    require_fenced_writer
-                        ? std::optional<ViewVersionId>(producer_view_version)
-                        : std::nullopt);
-            };
-            hooks.cleanup_prepared = [storage_ptr](
-                                         const std::shared_ptr<void>& token,
-                                         bool commit_attempted) {
-                const auto* staged =
-                    static_cast<const StagedOpLogBatch*>(token.get());
-                if (staged != nullptr) {
-                    storage_ptr->CleanupStagedBatch(*staged, commit_attempted);
-                }
-            };
-        }
-        writer = std::make_unique<OrderedOpLogWriter>(
-            writer_config, std::move(write_batch),
-            OrderedOpLogWriter::TerminalCallback{}, std::move(hooks));
+                    const StagedOpLogBatch& staged,
+                    const DurablePrefix& expected_prefix) {
+                    return storage_ptr->CommitPreparedBatch(
+                        batch, staged, expected_prefix, producer_view);
+                },
+            .cleanup =
+                [storage_ptr](const StagedOpLogBatch& staged,
+                              bool commit_attempted) {
+                    storage_ptr->CleanupStagedBatch(staged, commit_attempted);
+                },
+        };
+        writer = std::make_unique<OrderedOpLogWriter>(writer_config,
+                                                      std::move(committer));
     }
     if (!writer) {
         return ErrorCode::INVALID_PARAMS;
@@ -412,20 +402,21 @@ tl::expected<uint64_t, ErrorCode> HaJournal::Append(
         return tl::unexpected(resolved_tenant.error());
     }
     entry.tenant_id = std::move(resolved_tenant.value());
-    if (!writer_factory_) {
-        auto pending = ordered_oplog_writer_->Append(std::move(entry),
-                                                     std::move(on_durable));
-        if (!pending) {
-            return tl::unexpected(pending.error());
+    // Test writer factories inject subclasses that override Commit() rather
+    // than Append(), so route through Reserve()+Commit() when one is installed.
+    auto pending =
+        [&]() -> tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode> {
+        if (!writer_factory_) {
+            return ordered_oplog_writer_->Append(std::move(entry),
+                                                 std::move(on_durable));
         }
-        return pending.value().sequence_id();
-    }
-    auto inner = ordered_oplog_writer_->Reserve();
-    if (!inner) {
-        return tl::unexpected(inner.error());
-    }
-    auto pending = ordered_oplog_writer_->Commit(
-        std::move(inner.value()), std::move(entry), std::move(on_durable));
+        auto inner = ordered_oplog_writer_->Reserve();
+        if (!inner) {
+            return tl::unexpected(inner.error());
+        }
+        return ordered_oplog_writer_->Commit(
+            std::move(inner.value()), std::move(entry), std::move(on_durable));
+    }();
     if (!pending) {
         return tl::unexpected(pending.error());
     }

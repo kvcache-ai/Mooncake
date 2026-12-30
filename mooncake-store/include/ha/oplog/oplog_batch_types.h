@@ -34,6 +34,18 @@ struct OpLogBatchRecord {
     uint32_t checksum{0};
 };
 
+// Pre-encoded (and optionally pre-uploaded to external object storage) batch
+// payload produced in Stage 1 of the OpLog write pipeline. Immutable and safe
+// to create concurrently across multiple batches before Stage 2 commits them
+// strictly in batch_id order.
+struct StagedOpLogBatch {
+    uint64_t batch_id{0};
+    uint64_t first_seq{0};
+    uint64_t last_seq{0};
+    std::string kv_value;
+    std::string uploaded_body_key;
+};
+
 bool ValidateOpLogBatchRecordShape(const OpLogBatchRecord& batch,
                                    std::string* reason = nullptr);
 

@@ -66,6 +66,7 @@ class FakeHaKvBackend : public HaKvBackend {
     int range_calls() const { return range_calls_; }
     int serializable_range_calls() const { return serializable_range_calls_; }
     int batch_get_calls() const { return batch_get_calls_; }
+    size_t last_range_limit{0};
     std::function<void()> before_range;
     std::function<void()> before_serializable_range;
     void Erase(std::string_view key) { values_.erase(std::string(key)); }
@@ -81,6 +82,7 @@ class FakeHaKvBackend : public HaKvBackend {
     ErrorCode RangeFrom(const std::map<std::string, std::string>& values,
                         std::string_view begin_key, std::string_view end_key,
                         size_t limit, std::vector<KvPair>& kvs) {
+        last_range_limit = limit;
         if (before_range) {
             auto callback = std::move(before_range);
             callback();
@@ -1183,6 +1185,50 @@ TEST(OpLogBatchStandbyReaderTest,
     EXPECT_TRUE(metadata_store.Exists("default", "k-149"));
     EXPECT_FALSE(metadata_store.Exists("default", "k-150"));
     EXPECT_FALSE(metadata_store.Exists("default", "k-240"));
+}
+
+TEST(OpLogBatchStandbyReaderTest, CapsRangeLimitToObservedDurablePrefix) {
+    FakeHaKvBackend backend;
+    auto put = [&](uint64_t id) {
+        backend.Put(BuildBatchRecordKey("clusterA", id),
+                    EncodeOpLogBatchRecord(MakeBatch(id, id, id)));
+    };
+    auto prefix = [&](uint64_t id) {
+        backend.Put(BuildDurablePrefixKey("clusterA"),
+                    EncodeDurablePrefix({id, id}));
+    };
+    put(1);
+    put(2);
+    // Corrupt newer batches beyond durable_prefix so any over-read fails.
+    backend.Put(BuildBatchRecordKey("clusterA", 3), "corrupt-3");
+    backend.Put(BuildBatchRecordKey("clusterA", 4), "corrupt-4");
+    prefix(2);
+
+    MockMetadataStore metadata_store;
+    OpLogApplier applier(&metadata_store, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+
+    const auto r1 = reader.PollOnce(/*max_batches=*/16);
+    EXPECT_EQ(ErrorCode::OK, r1.error);
+    EXPECT_EQ(2u, r1.applied_batches);
+    EXPECT_EQ(2u, backend.last_range_limit);
+
+    put(3);
+    prefix(3);
+    const auto r2 = reader.PollOnce(/*max_batches=*/0);
+    EXPECT_EQ(ErrorCode::OK, r2.error);
+    EXPECT_EQ(1u, backend.last_range_limit);
+
+    for (uint64_t id : {4u, 5u, 6u}) put(id);
+    backend.Put(BuildBatchRecordKey("clusterA", 7), "corrupt-7");
+    prefix(6);
+    const auto p1 = reader.PollOnce(/*max_batches=*/2);
+    EXPECT_TRUE(p1.error == ErrorCode::OK && p1.has_more_pages &&
+                backend.last_range_limit == 2u);
+    const auto p2 = reader.PollOnce(/*max_batches=*/2);
+    EXPECT_TRUE(p2.error == ErrorCode::OK && !p2.has_more_pages &&
+                backend.last_range_limit == 1u);
+    EXPECT_EQ(7u, applier.GetExpectedSequenceId());
 }
 
 }  // namespace mooncake::test
