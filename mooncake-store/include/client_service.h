@@ -31,6 +31,7 @@
 #include "count_min_sketch.h"
 #include "local_hot_cache.h"
 #include "pinned_buffer_pool.h"
+#include "device_relay.h"
 #include "gather_read.h"
 
 namespace mooncake {
@@ -1173,6 +1174,8 @@ class Client {
                                  const std::optional<std::string>& device_names,
                                  bool& retryable_on_new_endpoint);
     void InitTransferSubmitter();
+    // Starts the device relay when MC_STORE_DEVICE_RELAY_SIZE_MB asks for one.
+    void InitDeviceRelay();
     // Submits one transfer without waiting for it. The caller must get() the
     // returned future before it releases the slices or the replica.
     tl::expected<TransferFuture, ErrorCode> SubmitSingleTransfer(
@@ -1348,6 +1351,8 @@ class Client {
     MasterClient master_client_;
     ColdWriteHandler cold_write_handler_;
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
+    // Relays host memory through accelerator memory; null when it is off.
+    std::shared_ptr<store::DeviceRelay> device_relay_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
 

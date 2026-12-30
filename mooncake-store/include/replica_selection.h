@@ -68,12 +68,14 @@ inline void SetRemoteReplicaScorer(ReplicaScorer scorer) {
     detail::ScorerStorage() = std::move(scorer);
 }
 
-// Built-in remote-replica score: prefer RDMA over TCP. Purely a function of
-// info the replica already carries (protocol_), so it needs no topology.
+// Built-in remote-replica score: prefer GPU-to-GPU (hip) over RDMA over TCP.
+// Purely a function of info the replica already carries (protocol_), so it
+// needs no topology.
 inline double BuiltinRemoteReplicaScore(const Replica::Descriptor &r) {
     if (!r.is_memory_replica()) return 100.0;
     const std::string &proto =
         r.get_memory_descriptor().buffer_descriptor.protocol_;
+    if (proto == "hip") return -1.0;
     if (proto == "rdma") return 0.0;
     if (proto == "tcp") return 1.0;
     return 2.0;  // unknown protocol — least preferred, but still usable

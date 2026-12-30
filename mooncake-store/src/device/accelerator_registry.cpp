@@ -16,6 +16,9 @@ void EnsureCudaLikeAcceleratorDeviceLinked();
 #if defined(USE_XPU)
 void EnsureXpuAcceleratorDeviceLinked();
 #endif
+#if defined(USE_HIP)
+void EnsureHipAcceleratorDeviceLinked();
+#endif
 
 namespace {
 
@@ -107,6 +110,11 @@ const AcceleratorRegistry& GetAcceleratorRegistry() {
 #endif
 #if defined(USE_XPU)
     EnsureXpuAcceleratorDeviceLinked();
+#endif
+#if defined(USE_HIP)
+    // The device registers itself from a static initializer, which a static
+    // Store archive only links in when something refers to its object file.
+    EnsureHipAcceleratorDeviceLinked();
 #endif
     return MutableRegistry();
 }

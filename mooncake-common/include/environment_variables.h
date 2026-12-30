@@ -277,6 +277,17 @@ struct TransferSubmitterEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_MEMCPY);
 };
 
+struct DeviceRelayEnvironmentVariables {
+    // Device memory reserved on each relay device for relayed host-to-host
+    // transfers; unset or 0 leaves the relay off.
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_SIZE_MB);
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_SLOT_MB);
+    // Comma-separated device ids; unset uses every device the process sees.
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_DEVICE_RELAY_DEVICES);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_DEVICE_RELAY_SAME_HOST);
+    MC_DEFINE_ENV_VAR(uint64_t, MC_STORE_DEVICE_RELAY_MIN_BYTES);
+};
+
 struct FilereadWorkerPoolEnvironmentVariables {
     // Preserve the raw value in invalid-value warnings.
     MC_DEFINE_ENV_VAR(std::string, MC_FILEREAD_WORKERS);

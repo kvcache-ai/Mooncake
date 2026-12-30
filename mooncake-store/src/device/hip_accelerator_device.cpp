@@ -7,6 +7,9 @@
 
 namespace mooncake {
 namespace device {
+
+void EnsureHipAcceleratorDeviceLinked() {}
+
 namespace {
 
 void FreeHipPinnedHostBuffer(void* addr) { hipHostFree(addr); }

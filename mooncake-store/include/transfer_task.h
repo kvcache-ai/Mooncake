@@ -25,6 +25,10 @@
 
 namespace mooncake {
 
+namespace store {
+class DeviceRelay;
+}  // namespace store
+
 /**
  * @brief Transfer strategy enumeration
  */
@@ -33,7 +37,8 @@ enum class TransferStrategy {
     TRANSFER_ENGINE = 1,  // Remote transfer using transfer engine
     FILE_READ = 2,        // File read operation
     EMPTY = 3,
-    SPDK_NVMF = 4  // Spdk nvmf operation
+    SPDK_NVMF = 4,    // Spdk nvmf operation
+    DEVICE_RELAY = 5  // Host memory relayed through accelerator memory
 };
 
 enum class OffloadBufferAccess {
@@ -79,6 +84,8 @@ inline std::ostream& operator<<(std::ostream& os,
             return os << "FILE_READ";
         case TransferStrategy::EMPTY:
             return os << "EMPTY";
+        case TransferStrategy::DEVICE_RELAY:
+            return os << "DEVICE_RELAY";
         default:
             return os << "UNKNOWN";
     }
@@ -733,6 +740,11 @@ class TransferSubmitter {
     static bool isSameProcessEndpoint(const std::string& handle_endpoint,
                                       const std::string& local_endpoint);
 
+    // Sends host-to-host transfers through `relay` when the peer runs one
+    // too. Set it before the first transfer, and stop the relay before this
+    // object goes away: transfers the relay gives up on come back here.
+    void setDeviceRelay(std::shared_ptr<store::DeviceRelay> relay);
+
    private:
     TransferEngine& engine_;
     mooncake::tent::TransferEngine* tent_engine_ = nullptr;
@@ -819,6 +831,19 @@ class TransferSubmitter {
     std::optional<TransferFuture> submitTransfer(
         std::vector<TransferRequest>& requests,
         TransferIntent intent = TransferIntent::kUnspecified);
+
+    std::shared_ptr<store::DeviceRelay> device_relay_;
+
+    struct DeviceRelayPart {
+        const AllocatedBuffer::Descriptor* handle;
+        const std::vector<Slice>* slices;
+        uint64_t offset;
+    };
+    // Nullopt when the relay does not take the transfer, which then goes to
+    // the transfer engine as usual.
+    std::optional<TransferFuture> submitDeviceRelay(
+        const std::vector<DeviceRelayPart>& parts,
+        TransferRequest::OpCode op_code, TransferIntent intent);
 };
 
 }  // namespace mooncake

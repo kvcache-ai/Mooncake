@@ -256,6 +256,23 @@ TEST_F(ReplicaSelectionTest, BuiltinScorerPrefersRdmaOverTcp) {
         "nodeB");
 }
 
+TEST_F(ReplicaSelectionTest, BuiltinScorerPrefersHipOverRdma) {
+    SetRemoteReplicaScorer(BuiltinRemoteReplicaScore);
+    ASSERT_TRUE(RemoteReplicaScoringEnabled());
+
+    std::unordered_set<std::string> local;
+    std::vector<Replica::Descriptor> reps = {
+        MakeMemory("nodeA", "tcp"),   // first, but tcp
+        MakeMemory("nodeB", "rdma"),  // beats tcp
+        MakeMemory("nodeC", "hip"),   // GPU-to-GPU -> preferred
+    };
+    const auto* sel = SelectBestReplica(reps, local);
+    ASSERT_NE(sel, nullptr);
+    EXPECT_EQ(
+        sel->get_memory_descriptor().buffer_descriptor.transport_endpoint_,
+        "nodeC");
+}
+
 TEST_F(ReplicaSelectionTest, BuiltinScorerRanksUnknownAndNonMemory) {
     EXPECT_DOUBLE_EQ(BuiltinRemoteReplicaScore(MakeMemory("nodeA", "ucx")),
                      2.0);
