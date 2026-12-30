@@ -1211,4 +1211,89 @@ TEST_F(ShmRoutingTest, ReuseLoopDoesNotSkipMixedProtocolOffsets) {
 }
 #endif
 
+
+TEST(ShmTransportTest, SubmitTransferNullPointerIsAtomicAndBatchFreeable) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile shm_file(page_size);
+    std::memset(shm_file.addr(), 0x11, page_size);
+
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    addPeerSegment(*metadata, shm_file.name(), kRemoteAddress, page_size);
+
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    std::vector<char> src(page_size, 0x22);
+    Transport::TransferRequest ok;
+    ok.opcode = Transport::TransferRequest::WRITE;
+    ok.source = src.data();
+    ok.target_id = kPeerSegmentId;
+    ok.target_offset = kRemoteAddress;
+    ok.length = page_size;
+
+    Transport::TransferRequest bad_null = ok;
+    bad_null.source = nullptr;
+
+    // {ok, bad_null} must not partially copy ok or leak the batch.
+    auto batch1 = transport.allocateBatchID(2);
+    ASSERT_NE(batch1, static_cast<Transport::BatchID>(ERR_MEMORY));
+    auto st1 = transport.submitTransfer(batch1, {ok, bad_null});
+    EXPECT_TRUE(st1.IsInvalidArgument()) << st1.ToString();
+    EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x11);
+    EXPECT_TRUE(transport.freeBatchID(batch1).ok());
+
+    // {bad_null, ok} must not leave trailing tasks unfinished (BatchBusy).
+    auto batch2 = transport.allocateBatchID(2);
+    ASSERT_NE(batch2, static_cast<Transport::BatchID>(ERR_MEMORY));
+    auto st2 = transport.submitTransfer(batch2, {bad_null, ok});
+    EXPECT_TRUE(st2.IsInvalidArgument()) << st2.ToString();
+    EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x11);
+    EXPECT_TRUE(transport.freeBatchID(batch2).ok());
+}
+
+TEST_F(ShmRoutingTest, SubmitTransferTaskNullPointerFailsAllTasksAtomically) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile shm_file(page_size);
+    std::memset(shm_file.addr(), 0x33, page_size);
+    const auto peer_id = AddPeer("127.0.0.1:19099", shm_file.name());
+
+    std::vector<char> src(page_size, 0x55);
+    Transport::TransferRequest ok;
+    ok.opcode = Transport::TransferRequest::WRITE;
+    ok.source = src.data();
+    ok.target_id = peer_id;
+    ok.target_offset = kRemoteAddr;
+    ok.length = page_size;
+
+    Transport::TransferRequest bad_null = ok;
+    bad_null.source = nullptr;
+
+    // {bad_null, ok}: trailing task must be marked failed so batch is freeable.
+    auto batch1 = multi_->allocateBatchID(2);
+    ASSERT_NE(batch1, static_cast<Transport::BatchID>(ERR_MEMORY));
+    auto st1 = multi_->submitTransfer(batch1, {bad_null, ok});
+    EXPECT_TRUE(st1.IsInvalidArgument()) << st1.ToString();
+    EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x33);
+    for (size_t i = 0; i < 2; ++i) {
+        Transport::TransferStatus ts;
+        ASSERT_TRUE(multi_->getTransferStatus(batch1, i, ts).ok());
+        EXPECT_EQ(ts.s, Transport::TransferStatusEnum::FAILED) << "task " << i;
+    }
+    EXPECT_TRUE(multi_->freeBatchID(batch1).ok());
+
+    // {ok, bad_null}: must fail atomically without copying ok into peer SHM.
+    auto batch2 = multi_->allocateBatchID(2);
+    ASSERT_NE(batch2, static_cast<Transport::BatchID>(ERR_MEMORY));
+    auto st2 = multi_->submitTransfer(batch2, {ok, bad_null});
+    EXPECT_TRUE(st2.IsInvalidArgument()) << st2.ToString();
+    EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x33);
+    for (size_t i = 0; i < 2; ++i) {
+        Transport::TransferStatus ts;
+        ASSERT_TRUE(multi_->getTransferStatus(batch2, i, ts).ok());
+        EXPECT_EQ(ts.s, Transport::TransferStatusEnum::FAILED) << "task " << i;
+    }
+    EXPECT_TRUE(multi_->freeBatchID(batch2).ok());
+}
+
 }  // namespace mooncake
