@@ -41,18 +41,10 @@ func NewRegisteredMemory(transferEngine *TransferEngine, maxChunkSize uint64) *R
 	return &RegisteredMemory{engine: transferEngine, maxChunkSize: maxChunkSize}
 }
 
-// validShardSize reports whether maxShardSize is non-zero and evenly divides
-// maxChunkSize, so chunks never split a shard. A zero maxShardSize is rejected
-// before the modulo, which would otherwise panic with an integer divide by zero.
-func (memory *RegisteredMemory) validShardSize(maxShardSize uint64) bool {
-	return memory.maxChunkSize != 0 && maxShardSize != 0 &&
-		memory.maxChunkSize%maxShardSize == 0
-}
-
 // Register memory region [addr, addr + length]. If the address has been registered, the reference count is incremented.
 // Registration of intersecting (but inconsistent) memory regions is not supported.
-func (memory *RegisteredMemory) Add(addr uintptr, length uint64, maxShardSize uint64, location string) error {
-	if !memory.validShardSize(maxShardSize) {
+func (memory *RegisteredMemory) Add(addr uintptr, length uint64, location string) error {
+	if memory.maxChunkSize == 0 {
 		return ErrInvalidArgument
 	}
 
@@ -131,8 +123,8 @@ func (memory *RegisteredMemory) Add(addr uintptr, length uint64, maxShardSize ui
 	return nil
 }
 
-func (memory *RegisteredMemory) Remove(addr uintptr, length uint64, maxShardSize uint64) error {
-	if !memory.validShardSize(maxShardSize) {
+func (memory *RegisteredMemory) Remove(addr uintptr, length uint64) error {
+	if memory.maxChunkSize == 0 {
 		return ErrInvalidArgument
 	}
 

@@ -247,6 +247,9 @@ func TestGetReplicaRejectsCallerLayoutMismatch(t *testing.T) {
 	truncatedShards.Shards = truncatedShards.Shards[:1]
 	zeroShardSize := payloadWithLayout(4096, source)
 	zeroShardSize.MaxShardSize = 0
+	unevenShardSize := payloadWithLayout(4096, source)
+	unevenShardSize.MaxShardSize = 3000
+	unevenShardSize.Shards = []Shard{{Length: 3000}, {Length: 1096}}
 
 	tests := []struct {
 		name     string
@@ -259,6 +262,7 @@ func TestGetReplicaRejectsCallerLayoutMismatch(t *testing.T) {
 		{name: "extra buffer", payload: payloadWithLayout(4096, source), sizeList: []uint64{4096, 4096}},
 		{name: "shard list shorter than layout", payload: truncatedShards, sizeList: []uint64{8192}},
 		{name: "zero max shard size", payload: zeroShardSize, sizeList: []uint64{4096}},
+		{name: "shard size does not divide chunk size", payload: unevenShardSize, sizeList: []uint64{4096}},
 	}
 
 	for _, tt := range tests {

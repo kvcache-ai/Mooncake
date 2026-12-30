@@ -17,10 +17,9 @@ package p2pstore
 import "sync"
 
 type CatalogParams struct {
-	IsGold       bool
-	AddrList     []uintptr
-	SizeList     []uint64
-	MaxShardSize uint64
+	IsGold   bool
+	AddrList []uintptr
+	SizeList []uint64
 }
 
 type Catalog struct {

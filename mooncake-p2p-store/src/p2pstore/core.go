@@ -129,9 +129,9 @@ type Buffer struct {
 	size uint64
 }
 
-func (store *P2PStore) unregisterBuffers(bufferList []Buffer, maxShardSize uint64) {
+func (store *P2PStore) unregisterBuffers(bufferList []Buffer) {
 	for _, buffer := range bufferList {
-		err := store.memory.Remove(buffer.addr, buffer.size, maxShardSize)
+		err := store.memory.Remove(buffer.addr, buffer.size)
 		if err != nil {
 			log.Println("cascading error:", err)
 		}
@@ -148,6 +148,9 @@ func (store *P2PStore) Register(ctx context.Context,
 	if len(addrList) != len(sizeList) || len(addrList) == 0 {
 		return ErrInvalidArgument
 	}
+	if !store.validShardSize(maxShardSize) {
+		return ErrInvalidArgument
+	}
 
 	if store.catalog.Contains(name) {
 		return ErrPayloadOpened
@@ -162,9 +165,9 @@ func (store *P2PStore) Register(ctx context.Context,
 	for i := 0; i < len(addrList); i++ {
 		addr, size := addrList[i], sizeList[i]
 		payload.Size += size
-		err := store.memory.Add(addr, size, maxShardSize, location)
+		err := store.memory.Add(addr, size, location)
 		if err != nil {
-			store.unregisterBuffers(bufferList, maxShardSize)
+			store.unregisterBuffers(bufferList)
 			return err
 		}
 		bufferList = append(bufferList, Buffer{addr: addr, size: size})
@@ -195,15 +198,14 @@ func (store *P2PStore) Register(ctx context.Context,
 	}
 
 	if err != nil {
-		store.unregisterBuffers(bufferList, maxShardSize)
+		store.unregisterBuffers(bufferList)
 		return err
 	}
 
 	params := CatalogParams{
-		IsGold:       true,
-		AddrList:     addrList,
-		SizeList:     sizeList,
-		MaxShardSize: maxShardSize,
+		IsGold:   true,
+		AddrList: addrList,
+		SizeList: sizeList,
 	}
 	store.catalog.Add(name, params)
 	return nil
@@ -237,7 +239,7 @@ func (store *P2PStore) Unregister(ctx context.Context, name string) error {
 		if success {
 			store.catalog.Remove(name)
 			for index := 0; index < len(params.AddrList); index++ {
-				innerErr := store.memory.Remove(params.AddrList[index], params.SizeList[index], params.MaxShardSize)
+				innerErr := store.memory.Remove(params.AddrList[index], params.SizeList[index])
 				if innerErr != nil {
 					log.Println("cascading error:", innerErr)
 				}
@@ -283,12 +285,12 @@ func (store *P2PStore) doGetReplica(ctx context.Context, payload *Payload, addrL
 
 	for i := 0; i < len(addrList); i++ {
 		addr, size := addrList[i], sizeList[i]
-		err := store.memory.Add(addr, size, maxShardSize, "cpu:0")
+		err := store.memory.Add(addr, size, "cpu:0")
 		if err != nil {
 			// Wait for transfers already started in earlier iterations:
 			// unregistering memory that in-flight transfers still use is unsafe.
 			wg.Wait()
-			store.unregisterBuffers(registered, maxShardSize)
+			store.unregisterBuffers(registered)
 			return err
 		}
 		registered = append(registered, Buffer{addr: addr, size: size})
@@ -316,7 +318,7 @@ func (store *P2PStore) doGetReplica(ctx context.Context, payload *Payload, addrL
 	select {
 	case err := <-errChan:
 		if err != nil {
-			store.unregisterBuffers(registered, maxShardSize)
+			store.unregisterBuffers(registered)
 			return err
 		}
 	default:
@@ -378,13 +380,20 @@ func hasSameLayout(old *Payload, new *Payload) bool {
 	return true
 }
 
+// validShardSize reports whether maxShardSize is non-zero and evenly divides
+// the chunk size, so chunks never split a shard.
+func (store *P2PStore) validShardSize(maxShardSize uint64) bool {
+	maxChunkSize := store.memory.maxChunkSize
+	return maxChunkSize != 0 && maxShardSize != 0 && maxChunkSize%maxShardSize == 0
+}
+
 // validateReplicaLayout checks that the caller's buffers describe exactly the
 // registered layout. doGetReplica and updatePayloadMetadata walk the caller's
 // sizes in MaxShardSize steps and index payload.Shards by position, so a
 // mismatch would run past the shard list or transfer a stored shard length
 // into a shorter buffer.
-func validateReplicaLayout(payload *Payload, sizeList []uint64) error {
-	if payload.MaxShardSize == 0 || len(sizeList) != len(payload.SizeList) {
+func (store *P2PStore) validateReplicaLayout(payload *Payload, sizeList []uint64) error {
+	if !store.validShardSize(payload.MaxShardSize) || len(sizeList) != len(payload.SizeList) {
 		return ErrInvalidArgument
 	}
 	var shardCount uint64
@@ -439,12 +448,11 @@ func (store *P2PStore) GetReplica(ctx context.Context, name string, addrList []u
 	if payload == nil {
 		return ErrPayloadNotFound
 	}
-	if err := validateReplicaLayout(payload, sizeList); err != nil {
+	if err := store.validateReplicaLayout(payload, sizeList); err != nil {
 		return err
 	}
 	replicaBuffers := buffersFromLists(addrList, sizeList)
 	for {
-		registrationMaxShardSize := payload.MaxShardSize
 		err = store.doGetReplica(ctx, payload, addrList, sizeList)
 		if err != nil {
 			// doGetReplica rolls back the current round on failure.
@@ -452,14 +460,14 @@ func (store *P2PStore) GetReplica(ctx context.Context, name string, addrList []u
 		}
 		newPayload, newRevision, err := store.metadata.Get(ctx, name)
 		if err != nil {
-			store.unregisterBuffers(replicaBuffers, registrationMaxShardSize)
+			store.unregisterBuffers(replicaBuffers)
 			return err
 		}
 		var retry bool
 		payload, revision, retry, err = reconcilePayloadAfterTransfer(
 			payload, revision, newPayload, newRevision)
 		if err != nil {
-			store.unregisterBuffers(replicaBuffers, registrationMaxShardSize)
+			store.unregisterBuffers(replicaBuffers)
 			return err
 		}
 		if !retry {
@@ -467,11 +475,11 @@ func (store *P2PStore) GetReplica(ctx context.Context, name string, addrList []u
 		}
 		// The completed transfer used a source that disappeared. Drop this
 		// round's registration before retrying against the latest snapshot.
-		store.unregisterBuffers(replicaBuffers, registrationMaxShardSize)
+		store.unregisterBuffers(replicaBuffers)
 	}
 	err = store.updatePayloadMetadata(ctx, name, addrList, sizeList, payload, revision)
 	if err != nil {
-		store.unregisterBuffers(replicaBuffers, payload.MaxShardSize)
+		store.unregisterBuffers(replicaBuffers)
 		return err
 	}
 	return nil
@@ -640,10 +648,9 @@ func (store *P2PStore) updatePayloadMetadata(ctx context.Context, name string, a
 		}
 		if success {
 			params := CatalogParams{
-				IsGold:       false,
-				AddrList:     addrList,
-				SizeList:     sizeList,
-				MaxShardSize: maxShardSize,
+				IsGold:   false,
+				AddrList: addrList,
+				SizeList: sizeList,
 			}
 			store.catalog.Add(name, params)
 			return nil
@@ -656,7 +663,7 @@ func (store *P2PStore) updatePayloadMetadata(ctx context.Context, name string, a
 			if payload == nil {
 				return ErrPayloadNotFound
 			}
-			if err := validateReplicaLayout(payload, sizeList); err != nil {
+			if err := store.validateReplicaLayout(payload, sizeList); err != nil {
 				return err
 			}
 		}
@@ -694,7 +701,7 @@ func (store *P2PStore) DeleteReplica(ctx context.Context, name string) error {
 		if success {
 			store.catalog.Remove(name)
 			for index := 0; index < len(params.AddrList); index++ {
-				innerErr := store.memory.Remove(params.AddrList[index], params.SizeList[index], params.MaxShardSize)
+				innerErr := store.memory.Remove(params.AddrList[index], params.SizeList[index])
 				if innerErr != nil {
 					log.Println("cascading error:", innerErr)
 				}
