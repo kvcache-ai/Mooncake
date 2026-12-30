@@ -526,6 +526,46 @@ tl::expected<void, ErrorCode> StorageBackendInterface::BatchLoadSpans(
     return {};
 }
 
+tl::expected<void, ErrorCode> StorageBackendInterface::BatchLoadIndexedSpans(
+    std::vector<IndexedStorageValueSpan>& spans) {
+    if (spans.empty()) return {};
+
+    // Partition into rounds with unique keys so backends that only override
+    // map-based BatchLoadSpans still handle repeated keys without dropping
+    // ranges.
+    std::vector<size_t> remaining(spans.size());
+    for (size_t i = 0; i < spans.size(); ++i) remaining[i] = i;
+
+    std::vector<size_t> next_remaining;
+    std::vector<size_t> round_indices;
+    std::unordered_map<std::string, StorageValueSpan> round_spans;
+    while (!remaining.empty()) {
+        next_remaining.clear();
+        round_indices.clear();
+        round_spans.clear();
+        round_spans.reserve(remaining.size());
+
+        for (size_t idx : remaining) {
+            auto [it, inserted] =
+                round_spans.emplace(spans[idx].key, spans[idx].span);
+            if (inserted) {
+                round_indices.push_back(idx);
+            } else {
+                next_remaining.push_back(idx);
+            }
+        }
+
+        auto loaded = BatchLoadSpans(round_spans);
+        if (!loaded) return loaded;
+        for (size_t idx : round_indices) {
+            spans[idx].span.slice.ptr =
+                round_spans.at(spans[idx].key).slice.ptr;
+        }
+        remaining.swap(next_remaining);
+    }
+    return {};
+}
+
 tl::expected<void, ErrorCode> StorageBackend::LoadObject(
     const std::string& path, std::vector<Slice>& slices, int64_t length,
     int64_t file_offset) {
@@ -2248,9 +2288,37 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
     return ReadBucketValues(spans, false);
 }
 
+tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadIndexedSpans(
+    std::vector<IndexedStorageValueSpan>& spans) {
+    return ReadBucketValuesIndexed(spans, false);
+}
+
+tl::expected<void, ErrorCode>
+BucketStorageBackend::BatchLoadIndexedSpansWithStaging(
+    std::vector<IndexedStorageValueSpan>& spans,
+    const ReserveReadStaging& reserve) {
+    return ReadBucketValuesIndexed(spans, false, reserve);
+}
+
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size, const ReserveReadStaging& reserve) {
+    std::vector<IndexedStorageValueSpan> indexed;
+    indexed.reserve(spans.size());
+    for (const auto& [key, span] : spans) {
+        indexed.push_back(IndexedStorageValueSpan{key, span});
+    }
+    auto loaded = ReadBucketValuesIndexed(indexed, require_exact_size, reserve);
+    if (!loaded) return loaded;
+    for (const auto& entry : indexed) {
+        spans.at(entry.key).slice.ptr = entry.span.slice.ptr;
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValuesIndexed(
+    std::vector<IndexedStorageValueSpan>& spans, bool require_exact_size,
+    const ReserveReadStaging& reserve) {
     // Step 1: Build read plan by copying metadata under lock
     // BucketReadGuard increments inflight_reads_ to prevent deletion during IO.
     // When the guard goes out of scope, it decrements the counter.
@@ -2274,7 +2342,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
 
     {
         SharedMutexLocker lock(&mutex_, shared_lock);
-        for (auto& [key, span] : spans) {
+        for (auto& entry : spans) {
+            const std::string& key = entry.key;
+            StorageValueSpan& span = entry.span;
             const Slice& dest_slice = span.slice;
             // Lookup key -> metadata and bucket. A key whose eviction the
             // master has not answered yet is still served: until it answers,
@@ -2373,15 +2443,23 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         for (auto& [bucket_id, plans] : bucket_read_plans) {
             auto& reads = packed_reads[bucket_id];
             for (auto& plan : plans) {
-                if (plan.offset < 0 || plan.key_size < 0) {
+                if (plan.offset < 0 || plan.key_size < 0 ||
+                    plan.value_offset < 0) {
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
-                const uint64_t start =
-                    static_cast<uint64_t>(plan.offset) + plan.key_size;
                 constexpr uint64_t max_offset =
                     std::numeric_limits<int64_t>::max() - kDirectIOAlignment;
-                if (start > max_offset ||
-                    plan.dest_slice.size > max_offset - start) {
+                const uint64_t base_offset = static_cast<uint64_t>(plan.offset);
+                const uint64_t key_size = static_cast<uint64_t>(plan.key_size);
+                const uint64_t val_offset =
+                    static_cast<uint64_t>(plan.value_offset);
+                if (base_offset > max_offset ||
+                    key_size > max_offset - base_offset ||
+                    val_offset > max_offset - base_offset - key_size) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                const uint64_t start = base_offset + key_size + val_offset;
+                if (plan.dest_slice.size > max_offset - start) {
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
                 plan.staged_offset = start;

@@ -32,6 +32,7 @@
 #include "aligned_client_buffer.h"
 #include "allocator.h"
 #include "client_metric.h"
+#include "sparse_window_planner.h"
 #include "common/network.h"
 #include "config.h"
 #include "file_storage.h"
@@ -1802,6 +1803,20 @@ class FileStorageTest : public ::testing::Test {
         std::vector<int64_t> buckets;
         return BatchOffloadUtil(*fileStorage.storage_backend_, keys, sizes,
                                 batch_data, buckets);
+    }
+
+    tl::expected<int64_t, ErrorCode> OffloadSingleObject(
+        FileStorage& fileStorage, const std::string& key,
+        std::string& payload) {
+        auto init_res = fileStorage.storage_backend_->Init();
+        if (!init_res) return tl::make_unexpected(init_res.error());
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(
+            key, std::vector<Slice>{Slice{payload.data(), payload.size()}});
+        return fileStorage.storage_backend_->BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; });
     }
 
     tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
@@ -4868,6 +4883,124 @@ TEST_F(FileStorageTest, BatchGetRanges_RegistersReleasableStaging) {
     EXPECT_TRUE(ExpireClientBufferBatch(storage, result->batch_id));
     EXPECT_TRUE(storage.ReleaseBuffer(result->batch_id));
     EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+}
+
+TEST_F(FileStorageTest, PlanSparseValueWindows_MergesSplitsAndFallsBack) {
+    constexpr uint64_t kObjectSize = 10 * 1024 * 1024;
+    SparseWindowPlannerConfig cfg;
+    cfg.min_gap_bytes = 16 * 1024;
+    cfg.max_windows = 64;
+
+    // Unsorted ranges: two nearby (gap 8 KiB < 16 KiB) + one far away (gap > 8
+    // MiB).
+    std::vector<std::pair<size_t, size_t>> ranges = {
+        {8 * 1024 * 1024, 4096},
+        {0, 4096},
+        {12 * 1024, 4096},  // gap 8 KiB from [0, 4096) -> merged
+        {2048, 4096},       // overlaps [0, 4096) -> merged
+    };
+    auto plan = PlanSparseValueWindows(ranges, kObjectSize, cfg);
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->windows.size(), 2u);
+    EXPECT_EQ(plan->windows[0].offset, 0u);
+    EXPECT_EQ(plan->windows[0].length, 16 * 1024u);
+    EXPECT_EQ(plan->windows[1].offset, 8 * 1024 * 1024u);
+    EXPECT_EQ(plan->windows[1].length, 4096u);
+    EXPECT_EQ(plan->range_to_window[0], 1u);
+    EXPECT_EQ(plan->range_to_window[1], 0u);
+    EXPECT_EQ(plan->range_to_window[2], 0u);
+    EXPECT_EQ(plan->range_to_window[3], 0u);
+
+    // Exceeding max_windows collapses to one bounding window.
+    cfg.max_windows = 4;
+    std::vector<std::pair<size_t, size_t>> many;
+    for (size_t i = 0; i < 6; ++i) {
+        many.emplace_back(i * 64 * 1024, 4096);
+    }
+    auto collapsed = PlanSparseValueWindows(many, kObjectSize, cfg);
+    ASSERT_TRUE(collapsed.has_value());
+    ASSERT_EQ(collapsed->windows.size(), 1u);
+    EXPECT_EQ(collapsed->windows[0].offset, 0u);
+    EXPECT_EQ(collapsed->windows[0].length, 5 * 64 * 1024 + 4096u);
+    for (size_t idx : collapsed->range_to_window) {
+        EXPECT_EQ(idx, 0u);
+    }
+
+    // Out-of-bounds range is rejected.
+    auto invalid =
+        PlanSparseValueWindows({{kObjectSize - 10, 20}}, kObjectSize);
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(FileStorageTest, BatchGetRanges_RepeatedKeySparseMultiWindow) {
+    constexpr int64_t kObjectSize = 8 * 1024 * 1024;
+    constexpr size_t kWindowCount = 42;
+    constexpr int64_t kWindowLen = 4096;
+    constexpr int64_t kStride = 192 * 1024;
+
+    for (bool use_uring : {false, true}) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + (use_uring ? "/uring" : "/posix");
+        std::filesystem::create_directories(config.storage_filepath);
+        config.local_buffer_size = 64 * 1024 * 1024;
+        config.total_keys_limit = 1000;
+        config.use_uring = use_uring;
+        FileStorage storage(config, nullptr, "localhost:9003");
+
+        const std::string key = "sparse_fs_object";
+        std::string payload(static_cast<size_t>(kObjectSize), '\0');
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>((i * 17 + (i >> 11)) & 0xff);
+        }
+        ASSERT_TRUE(OffloadSingleObject(storage, key, payload).has_value());
+
+        std::vector<std::string> req_keys;
+        std::vector<int64_t> offsets;
+        std::vector<int64_t> lengths;
+        std::vector<int64_t> obj_sizes;
+        req_keys.reserve(kWindowCount);
+        offsets.reserve(kWindowCount);
+        lengths.reserve(kWindowCount);
+        obj_sizes.reserve(kWindowCount);
+        for (size_t i = 0; i < kWindowCount; ++i) {
+            req_keys.push_back(key);
+            offsets.push_back(static_cast<int64_t>(i) * kStride +
+                              static_cast<int64_t>(i % 5) * 19);
+            lengths.push_back(kWindowLen);
+            obj_sizes.push_back(kObjectSize);
+        }
+
+        auto remote_res =
+            storage.BatchGetRanges(req_keys, offsets, lengths, obj_sizes);
+        ASSERT_TRUE(remote_res.has_value())
+            << "use_uring=" << use_uring << " err=" << remote_res.error();
+        ASSERT_EQ(remote_res->pointers.size(), kWindowCount);
+        for (size_t i = 0; i < kWindowCount; ++i) {
+            EXPECT_EQ(std::memcmp(reinterpret_cast<const void*>(
+                                      remote_res->pointers[i]),
+                                  payload.data() + offsets[i], kWindowLen),
+                      0)
+                << "BatchGetRanges mismatch use_uring=" << use_uring
+                << " window=" << i;
+        }
+        EXPECT_TRUE(storage.ReleaseBuffer(remote_res->batch_id));
+        EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+
+        auto local_res = storage.BatchGetLocalRanges(req_keys, offsets, lengths,
+                                                     obj_sizes, false);
+        ASSERT_TRUE(local_res.has_value())
+            << "use_uring=" << use_uring << " err=" << local_res.error();
+        ASSERT_EQ(local_res->pointers.size(), kWindowCount);
+        for (size_t i = 0; i < kWindowCount; ++i) {
+            EXPECT_EQ(std::memcmp(
+                          reinterpret_cast<const void*>(local_res->pointers[i]),
+                          payload.data() + offsets[i], kWindowLen),
+                      0)
+                << "BatchGetLocalRanges mismatch use_uring=" << use_uring
+                << " window=" << i;
+        }
+    }
 }
 
 TEST_F(FileStorageTest, BatchGetSingleflight_SerializesSameKey) {

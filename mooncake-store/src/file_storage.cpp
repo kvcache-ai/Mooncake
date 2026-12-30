@@ -697,6 +697,71 @@ FileStorage::LoadCoalescedBatch(const std::vector<std::string>& keys,
 }
 
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
+FileStorage::LoadCoalescedRanges(const std::vector<std::string>& keys,
+                                 const std::vector<int64_t>& offsets,
+                                 const std::vector<int64_t>& lengths,
+                                 const std::vector<int64_t>& object_sizes,
+                                 BucketStorageBackend& bucket,
+                                 bool& gc_triggered) {
+    if (keys.size() != offsets.size() || keys.size() != lengths.size() ||
+        keys.size() != object_sizes.size()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto result = std::make_shared<AllocatedBatch>();
+    result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
+
+    std::vector<IndexedStorageValueSpan> spans;
+    spans.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (lengths[i] < 0 || lengths[i] > config_.local_buffer_size) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (lengths[i] == 0) {
+            // Coalesced O_DIRECT staging requires non-empty aligned spans;
+            // fall back to the per-entry allocator for zero-length ranges.
+            return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+        }
+        spans.push_back(IndexedStorageValueSpan{
+            keys[i],
+            StorageValueSpan{static_cast<uint64_t>(offsets[i]),
+                             static_cast<uint64_t>(object_sizes[i]),
+                             Slice{nullptr, static_cast<size_t>(lengths[i])}}});
+        result->total_size += static_cast<uint64_t>(lengths[i]);
+    }
+
+    const auto reserve = [&](size_t bytes) -> void* {
+        constexpr size_t kDirectIOAlignment = 4096;
+        auto handle = client_buffer_allocator_->allocateExact(bytes);
+        if (!handle && bytes <= client_buffer_allocator_->size() &&
+            !gc_triggered) {
+            gc_triggered = true;
+            RunClientBufferGC();
+            handle = client_buffer_allocator_->allocateExact(bytes);
+        }
+        if (!handle ||
+            reinterpret_cast<uintptr_t>(handle->ptr()) % kDirectIOAlignment !=
+                0) {
+            return nullptr;
+        }
+        void* ptr = handle->ptr();
+        result->handles.emplace_back(std::move(*handle));
+        return ptr;
+    };
+
+    auto loaded = BatchLoadIndexedSpans(spans, &bucket, reserve);
+    if (!loaded) return tl::make_unexpected(loaded.error());
+
+    result->indexed_slices.reserve(spans.size());
+    result->pointers.reserve(spans.size());
+    for (const auto& entry : spans) {
+        result->indexed_slices.push_back(entry.span.slice);
+        result->pointers.push_back(
+            reinterpret_cast<uintptr_t>(entry.span.slice.ptr));
+    }
+    return result;
+}
+
+tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadRanges(const std::vector<std::string>& keys,
                         const std::vector<int64_t>& offsets,
                         const std::vector<int64_t>& lengths,
@@ -719,7 +784,20 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
     bool used_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     auto& allocator = used_pinned ? *pinned_restore_arena_allocator_
                                   : *client_buffer_allocator_;
-    auto allocate_res = AllocateBatch(keys, lengths, allocator);
+    bool gc_triggered = false;
+#ifdef USE_URING
+    if (config_.use_uring && !used_pinned && !keys.empty()) {
+        if (auto* bucket =
+                dynamic_cast<BucketStorageBackend*>(storage_backend_.get())) {
+            auto coalesced = LoadCoalescedRanges(
+                keys, offsets, lengths, object_sizes, *bucket, gc_triggered);
+            if (coalesced || coalesced.error() != ErrorCode::BUFFER_OVERFLOW) {
+                return coalesced;
+            }
+        }
+    }
+#endif
+    auto allocate_res = AllocateBatch(keys, lengths, allocator, gc_triggered);
     if (!allocate_res && used_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
@@ -733,28 +811,26 @@ FileStorage::LoadRanges(const std::vector<std::string>& keys,
     auto allocated_batch = std::move(allocate_res.value());
     allocated_batch->from_pinned_arena = used_pinned;
 
-    std::unordered_map<std::string, StorageValueSpan> spans;
+    if (allocated_batch->indexed_slices.size() != keys.size()) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    std::vector<IndexedStorageValueSpan> spans;
     spans.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto it = allocated_batch->slices.find(keys[i]);
-        if (it == allocated_batch->slices.end()) {
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-        spans.emplace(keys[i],
-                      StorageValueSpan{static_cast<uint64_t>(offsets[i]),
-                                       static_cast<uint64_t>(object_sizes[i]),
-                                       it->second});
+        spans.push_back(IndexedStorageValueSpan{
+            keys[i], StorageValueSpan{static_cast<uint64_t>(offsets[i]),
+                                      static_cast<uint64_t>(object_sizes[i]),
+                                      allocated_batch->indexed_slices[i]}});
     }
-    auto result = BatchLoadSpans(spans);
+    auto result = BatchLoadIndexedSpans(spans);
     if (!result) {
         LOG(ERROR) << "Batch load span failed, err_code = " << result.error();
         return tl::make_unexpected(result.error());
     }
     for (size_t i = 0; i < keys.size(); ++i) {
-        const auto& span = spans.at(keys[i]);
-        allocated_batch->slices[keys[i]].ptr = span.slice.ptr;
+        allocated_batch->indexed_slices[i].ptr = spans[i].span.slice.ptr;
         allocated_batch->pointers[i] =
-            reinterpret_cast<uintptr_t>(span.slice.ptr);
+            reinterpret_cast<uintptr_t>(spans[i].span.slice.ptr);
     }
     return allocated_batch;
 }
@@ -2565,6 +2641,42 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
     return result;
 }
 
+tl::expected<void, ErrorCode> FileStorage::BatchLoadIndexedSpans(
+    std::vector<IndexedStorageValueSpan>& spans, BucketStorageBackend* bucket,
+    const BucketStorageBackend::ReserveReadStaging& reserve) {
+    if (disk_fenced_) return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    auto start_time = std::chrono::steady_clock::now();
+    auto result = bucket && reserve
+                      ? bucket->BatchLoadIndexedSpansWithStaging(spans, reserve)
+                      : storage_backend_->BatchLoadIndexedSpans(spans);
+    auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start_time)
+                            .count();
+    if (!result) {
+        if (!(bucket && reserve &&
+              result.error() == ErrorCode::BUFFER_OVERFLOW)) {
+            LOG(ERROR) << "Batch load indexed span failed, err_code = "
+                       << result.error();
+        }
+        return result;
+    }
+    if (ssd_metric_) {
+        int64_t total_bytes = 0;
+        for (const auto& entry : spans) {
+            total_bytes += static_cast<int64_t>(entry.span.slice.size);
+        }
+        ssd_metric_->ssd_read_ops.inc(spans.size());
+        ssd_metric_->ssd_read_bytes.inc(total_bytes);
+        ssd_metric_->ssd_read_latency_us.observe(elapsed_time);
+        ssd_metric_->ssd_read_latency_summary.observe(elapsed_time);
+        ssd_metric_->ssd_total_ops.inc(spans.size());
+        ssd_metric_->ssd_total_bytes.inc(total_bytes);
+        ssd_metric_->ssd_total_latency_us.observe(elapsed_time);
+        ssd_metric_->ssd_total_latency_summary.observe(elapsed_time);
+    }
+    return result;
+}
+
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
@@ -2662,11 +2774,13 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                 return false;
             }
             result->slices.reserve(keys.size());
+            result->indexed_slices.reserve(keys.size());
             result->pointers.reserve(keys.size());
             char* data = static_cast<char*>(span->ptr());
             for (size_t i = 0; i < keys.size(); ++i) {
                 const size_t size = sizes[i];
                 result->slices.emplace(keys[i], Slice{data, size});
+                result->indexed_slices.push_back(Slice{data, size});
                 result->pointers.push_back(reinterpret_cast<uintptr_t>(data));
                 result->total_size += size;
                 data += page_padded(size);
@@ -2706,6 +2820,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         return allocator.allocate(padded_size);
     };
 
+    result->indexed_slices.reserve(keys.size());
     u_int64_t total_size = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
@@ -2743,6 +2858,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
 
         total_size += data_size;
         result->slices.emplace(keys[i], Slice{data_ptr, data_size});
+        result->indexed_slices.push_back(Slice{data_ptr, data_size});
         // pointers will be adjusted after BatchLoad (offset_in_buffer
         // correction)
         result->pointers.emplace_back(reinterpret_cast<uintptr_t>(data_ptr));

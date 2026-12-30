@@ -3711,6 +3711,103 @@ TEST_F(StorageBackendTest, BucketStorageBackend_BatchLoadSpanReadsWindow) {
     EXPECT_EQ(mismatch.error(), ErrorCode::INVALID_PARAMS);
 }
 
+TEST_F(StorageBackendTest,
+       BucketStorageBackend_BatchLoadIndexedSpansSparseMultiWindow) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = false;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_size_limit = 16 * 1024 * 1024;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init());
+
+    // 8 MiB object with 42 sparse 4 KiB windows (192 KiB stride) matching
+    // #6800.
+    constexpr size_t kObjectSize = 8 * 1024 * 1024;
+    constexpr size_t kWindowCount = 42;
+    constexpr size_t kWindowLen = 4096;
+    constexpr size_t kStride = 192 * 1024;
+    const std::string key = "sparse_bucket_key";
+    std::string value(kObjectSize, '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        value[i] = static_cast<char>((i * 31 + (i >> 12)) & 0xff);
+    }
+
+    {
+        auto buf = std::make_unique<char[]>(value.size());
+        std::memcpy(buf.get(), value.data(), value.size());
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.emplace(key, std::vector<Slice>{Slice{buf.get(), value.size()}});
+        auto stored = storage_backend.BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; });
+        ASSERT_TRUE(stored.has_value());
+    }
+
+    // Direct BatchLoadIndexedSpans with 42 repeated entries for the same key.
+    std::vector<std::unique_ptr<char[]>> bufs;
+    std::vector<IndexedStorageValueSpan> spans;
+    bufs.reserve(kWindowCount);
+    spans.reserve(kWindowCount);
+    for (size_t i = 0; i < kWindowCount; ++i) {
+        const uint64_t offset = i * kStride + (i % 7) * 13;
+        bufs.push_back(std::make_unique<char[]>(kWindowLen));
+        std::memset(bufs.back().get(), 0x5a, kWindowLen);
+        spans.push_back(IndexedStorageValueSpan{
+            key, StorageValueSpan{offset, kObjectSize,
+                                  Slice{bufs.back().get(), kWindowLen}}});
+    }
+    ASSERT_TRUE(storage_backend.BatchLoadIndexedSpans(spans));
+    for (size_t i = 0; i < kWindowCount; ++i) {
+        const uint64_t offset = spans[i].span.offset;
+        EXPECT_EQ(std::memcmp(spans[i].span.slice.ptr, value.data() + offset,
+                              kWindowLen),
+                  0)
+            << "mismatch on direct window " << i;
+    }
+
+    // Coalesced BatchLoadIndexedSpansWithStaging must reserve only the aligned
+    // pages covering the 42 sparse windows, far below the 8 MiB object size.
+    std::vector<IndexedStorageValueSpan> staged_spans;
+    staged_spans.reserve(kWindowCount);
+    for (size_t i = 0; i < kWindowCount; ++i) {
+        const uint64_t offset = i * kStride + (i % 7) * 13;
+        staged_spans.push_back(IndexedStorageValueSpan{
+            key,
+            StorageValueSpan{offset, kObjectSize, Slice{nullptr, kWindowLen}}});
+    }
+    size_t reserved_bytes = 0;
+    std::vector<char> staging_storage;
+    auto reserve = [&](size_t bytes) -> void* {
+        reserved_bytes = bytes;
+        staging_storage.resize(bytes);
+        return staging_storage.data();
+    };
+    ASSERT_TRUE(storage_backend.BatchLoadIndexedSpansWithStaging(staged_spans,
+                                                                 reserve));
+    EXPECT_GT(reserved_bytes, 0u);
+    EXPECT_LT(reserved_bytes, 512 * 1024u)
+        << "sparse staging should avoid reading the full 8 MiB object";
+    for (size_t i = 0; i < kWindowCount; ++i) {
+        const uint64_t offset = staged_spans[i].span.offset;
+        EXPECT_EQ(std::memcmp(staged_spans[i].span.slice.ptr,
+                              value.data() + offset, kWindowLen),
+                  0)
+            << "mismatch on coalesced staged window " << i;
+    }
+
+    // Out-of-bounds span in an indexed batch must be rejected.
+    std::vector<IndexedStorageValueSpan> oob;
+    auto tmp = std::make_unique<char[]>(16);
+    oob.push_back(IndexedStorageValueSpan{
+        key,
+        StorageValueSpan{kObjectSize - 8, kObjectSize, Slice{tmp.get(), 16}}});
+    auto rejected = storage_backend.BatchLoadIndexedSpans(oob);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+}
+
 //-----------------------------------------------------------------------------
 // DeleteBucket Tests
 //-----------------------------------------------------------------------------

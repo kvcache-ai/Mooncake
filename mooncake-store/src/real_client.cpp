@@ -41,6 +41,7 @@
 #include "replica_selection.h"
 #include "batch_read_fanout.h"
 #include "offload_read_scheduler.h"
+#include "sparse_window_planner.h"
 #include "common.h"
 #include "config.h"
 #include "config/distributed_storage_config.h"
@@ -7901,24 +7902,52 @@ bool SessionBackendResultCountMatches(const char *operation, size_t expected,
     return false;
 }
 
-struct ValueWindow {
-    uint64_t offset = 0;
-    uint64_t length = 0;
+struct SparseSessionReadSettings {
+    bool enabled = false;
+    SparseWindowPlannerConfig config{};
 };
 
-tl::expected<ValueWindow, ErrorCode> BoundingValueWindow(
-    const std::vector<std::pair<size_t, size_t>> &ranges) {
-    if (ranges.empty()) return ValueWindow{};
-    uint64_t begin = std::numeric_limits<uint64_t>::max();
-    uint64_t end = 0;
-    for (const auto &[offset, length] : ranges) {
-        if (length > std::numeric_limits<uint64_t>::max() - offset) {
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+SparseSessionReadSettings LoadSparseSessionReadSettings() {
+    SparseSessionReadSettings settings;
+    if (auto value = Environ::Process().Get(
+            "MOONCAKE_LOCAL_DISK_SPARSE_SESSION_READS")) {
+        auto parsed = TryParseEnvironmentValue<bool>(*value);
+        if (parsed) {
+            settings.enabled = *parsed;
+        } else {
+            LOG_FIRST_N(WARNING, 5)
+                << "Invalid MOONCAKE_LOCAL_DISK_SPARSE_SESSION_READS='"
+                << *value << "'; using false";
         }
-        begin = std::min(begin, static_cast<uint64_t>(offset));
-        end = std::max(end, static_cast<uint64_t>(offset) + length);
     }
-    return ValueWindow{begin, end - begin};
+    if (!settings.enabled) {
+        return settings;
+    }
+    if (auto value = Environ::Process().Get(
+            "MOONCAKE_LOCAL_DISK_SPARSE_MIN_GAP_BYTES")) {
+        auto parsed = TryParseEnvironmentValue<uint64_t>(*value);
+        if (parsed && *parsed >= 4096) {
+            settings.config.min_gap_bytes = *parsed;
+        } else {
+            LOG_FIRST_N(WARNING, 5)
+                << "Invalid MOONCAKE_LOCAL_DISK_SPARSE_MIN_GAP_BYTES='"
+                << *value << "' (must be >= 4096); using "
+                << settings.config.min_gap_bytes;
+        }
+    }
+    if (auto value =
+            Environ::Process().Get("MOONCAKE_LOCAL_DISK_SPARSE_MAX_WINDOWS")) {
+        auto parsed = TryParseEnvironmentValue<size_t>(*value);
+        if (parsed && *parsed >= 1 && *parsed <= 4096) {
+            settings.config.max_windows = *parsed;
+        } else {
+            LOG_FIRST_N(WARNING, 5)
+                << "Invalid MOONCAKE_LOCAL_DISK_SPARSE_MAX_WINDOWS='" << *value
+                << "' (must be in [1, 4096]); using "
+                << settings.config.max_windows;
+        }
+    }
+    return settings;
 }
 
 }  // namespace
@@ -8277,13 +8306,16 @@ void RealClient::execute_session_local_disk_range_reads(
     std::vector<int> &results) {
     if (requests.empty()) return;
 
-    // Group by owner endpoint. Restore the byte window this layer actually
-    // transfers, then scatter those bytes. The owner must not read the rest
-    // of the object.
+    const auto sparse_settings = LoadSparseSessionReadSettings();
+
+    // Group by owner endpoint. Restore only the byte window(s) this layer
+    // actually transfers in one restore RPC per owner, then scatter those
+    // bytes back into caller buffers.
     struct KeyPlan {
         int64_t object_size{0};
-        int64_t window_offset{0};
-        int64_t window_length{0};
+        std::vector<ValueWindow> windows;
+        std::vector<size_t> window_restore_indices;
+        std::vector<size_t> range_to_window;
         std::vector<const SessionRangeReadRequest *> key_requests;
     };
     std::unordered_map<std::string, std::unordered_map<std::string, KeyPlan>>
@@ -8306,16 +8338,19 @@ void RealClient::execute_session_local_disk_range_reads(
         plan.key_requests.push_back(&request);
     }
 
-    for (const auto &[endpoint, keys] : endpoint_plans) {
+    for (auto &[endpoint, keys] : endpoint_plans) {
         std::vector<std::string> restore_keys;
         std::vector<int64_t> restore_sizes;
         std::vector<int64_t> restore_offsets;
         std::vector<int64_t> object_sizes;
+        std::vector<std::string> planned_keys;
         restore_keys.reserve(keys.size());
         restore_sizes.reserve(keys.size());
         restore_offsets.reserve(keys.size());
         object_sizes.reserve(keys.size());
-        for (const auto &[key, plan] : keys) {
+        planned_keys.reserve(keys.size());
+
+        for (auto &[key, plan] : keys) {
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto *request : plan.key_requests) {
                 for (size_t range_index = 0;
@@ -8325,30 +8360,48 @@ void RealClient::execute_session_local_disk_range_reads(
                                         request->range_sizes[range_index]);
                 }
             }
-            auto window = BoundingValueWindow(ranges);
-            auto &mutable_plan = endpoint_plans[endpoint][key];
-            if (!window ||
-                window->offset >
-                    static_cast<uint64_t>(mutable_plan.object_size) ||
-                window->length >
-                    static_cast<uint64_t>(mutable_plan.object_size) -
-                        window->offset ||
-                window->offset > static_cast<uint64_t>(
-                                     std::numeric_limits<int64_t>::max()) ||
-                window->length > static_cast<uint64_t>(
-                                     std::numeric_limits<int64_t>::max())) {
-                for (const auto *request : plan.key_requests) {
-                    results[request->result_index] =
-                        static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+            if (sparse_settings.enabled) {
+                auto sparse_plan = PlanSparseValueWindows(
+                    ranges, static_cast<uint64_t>(plan.object_size),
+                    sparse_settings.config);
+                if (!sparse_plan || sparse_plan->windows.empty()) {
+                    for (const auto *request : plan.key_requests) {
+                        results[request->result_index] =
+                            static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+                    }
+                    continue;
                 }
-                continue;
+                plan.windows = std::move(sparse_plan->windows);
+                plan.range_to_window = std::move(sparse_plan->range_to_window);
+            } else {
+                auto window = BoundingValueWindow(ranges);
+                if (!window ||
+                    window->offset > static_cast<uint64_t>(plan.object_size) ||
+                    window->length > static_cast<uint64_t>(plan.object_size) -
+                                         window->offset ||
+                    window->offset > static_cast<uint64_t>(
+                                         std::numeric_limits<int64_t>::max()) ||
+                    window->length > static_cast<uint64_t>(
+                                         std::numeric_limits<int64_t>::max())) {
+                    for (const auto *request : plan.key_requests) {
+                        results[request->result_index] =
+                            static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+                    }
+                    continue;
+                }
+                plan.windows.push_back(*window);
+                plan.range_to_window.assign(ranges.size(), 0);
             }
-            mutable_plan.window_offset = static_cast<int64_t>(window->offset);
-            mutable_plan.window_length = static_cast<int64_t>(window->length);
-            restore_keys.push_back(key);
-            restore_sizes.push_back(mutable_plan.window_length);
-            restore_offsets.push_back(mutable_plan.window_offset);
-            object_sizes.push_back(mutable_plan.object_size);
+
+            plan.window_restore_indices.reserve(plan.windows.size());
+            for (const auto &window : plan.windows) {
+                plan.window_restore_indices.push_back(restore_keys.size());
+                restore_keys.push_back(key);
+                restore_sizes.push_back(static_cast<int64_t>(window.length));
+                restore_offsets.push_back(static_cast<int64_t>(window.offset));
+                object_sizes.push_back(plan.object_size);
+            }
+            planned_keys.push_back(key);
         }
         if (restore_keys.empty()) {
             continue;
@@ -8358,7 +8411,7 @@ void RealClient::execute_session_local_disk_range_reads(
             endpoint, restore_keys, restore_sizes, {},
             /*allow_pinned=*/false, &restore_offsets, &object_sizes);
         if (!restored) {
-            for (const auto &key : restore_keys) {
+            for (const auto &key : planned_keys) {
                 for (const auto *request : keys.at(key).key_requests) {
                     results[request->result_index] =
                         static_cast<int>(toInt(restored.error()));
@@ -8367,38 +8420,79 @@ void RealClient::execute_session_local_disk_range_reads(
             continue;
         }
         auto &lease = **restored;
+        if (!SessionBackendResultCountMatches(
+                "Session LOCAL_DISK restore_offload_objects pointers",
+                restore_keys.size(), lease.response().pointers.size())) {
+            for (const auto &key : planned_keys) {
+                for (const auto *request : keys.at(key).key_requests) {
+                    results[request->result_index] =
+                        static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
+                }
+            }
+            continue;
+        }
 
         std::vector<const SessionRangeReadRequest *> entry_requests;
         std::vector<uint64_t> remote_bases;
         std::vector<size_t> remote_sizes;
         std::vector<std::vector<Slice>> range_slices;
         std::vector<std::vector<uint64_t>> range_offsets;
-        std::unordered_map<const SessionRangeReadRequest *, size_t>
-            request_to_entry;
-        for (size_t i = 0; i < restore_keys.size(); ++i) {
-            const auto &plan = keys.at(restore_keys[i]);
+
+        struct RequestWindowKey {
+            const SessionRangeReadRequest *request;
+            size_t restore_idx;
+            bool operator==(const RequestWindowKey &other) const = default;
+        };
+        struct RequestWindowKeyHash {
+            size_t operator()(const RequestWindowKey &k) const noexcept {
+                const size_t h1 = std::hash<const void *>{}(k.request);
+                const size_t h2 = std::hash<size_t>{}(k.restore_idx);
+                return h1 ^
+                       (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            }
+        };
+        std::unordered_map<RequestWindowKey, size_t, RequestWindowKeyHash>
+            entry_by_req_window;
+
+        for (const auto &key : planned_keys) {
+            const auto &plan = keys.at(key);
+            size_t flat_range_idx = 0;
             for (const auto *request : plan.key_requests) {
-                auto [it, inserted] = request_to_entry.try_emplace(
-                    request, entry_requests.size());
-                if (inserted) {
-                    entry_requests.push_back(request);
-                    remote_bases.push_back(lease.response().pointers[i]);
-                    remote_sizes.push_back(
-                        static_cast<size_t>(plan.window_length));
-                    range_slices.emplace_back();
-                    range_offsets.emplace_back();
+                if (request->destination_buffers.empty()) {
+                    if (!invalidate_expired_get_session(*request, results)) {
+                        if (lease.LeaseExpired()) {
+                            results[request->result_index] = static_cast<int>(
+                                toInt(ErrorCode::OBJECT_HAS_LEASE));
+                        } else {
+                            results[request->result_index] = 0;
+                        }
+                    }
+                    continue;
                 }
-                std::vector<Slice> &slices = range_slices[it->second];
-                std::vector<uint64_t> &offsets = range_offsets[it->second];
                 for (size_t range_index = 0;
                      range_index < request->destination_buffers.size();
-                     ++range_index) {
-                    slices.emplace_back(
+                     ++range_index, ++flat_range_idx) {
+                    const size_t win_idx = plan.range_to_window[flat_range_idx];
+                    const size_t restore_idx =
+                        plan.window_restore_indices[win_idx];
+                    const auto &window = plan.windows[win_idx];
+                    auto [it, inserted] = entry_by_req_window.try_emplace(
+                        RequestWindowKey{request, restore_idx},
+                        entry_requests.size());
+                    if (inserted) {
+                        entry_requests.push_back(request);
+                        remote_bases.push_back(
+                            lease.response().pointers[restore_idx]);
+                        remote_sizes.push_back(
+                            static_cast<size_t>(window.length));
+                        range_slices.emplace_back();
+                        range_offsets.emplace_back();
+                    }
+                    range_slices[it->second].emplace_back(
                         Slice{request->destination_buffers[range_index],
                               request->range_sizes[range_index]});
-                    offsets.push_back(static_cast<uint64_t>(
-                        request->source_offsets[range_index] -
-                        static_cast<size_t>(plan.window_offset)));
+                    range_offsets[it->second].push_back(static_cast<uint64_t>(
+                        request->source_offsets[range_index] - window.offset));
                 }
             }
         }
@@ -8408,20 +8502,42 @@ void RealClient::execute_session_local_disk_range_reads(
         if (!SessionBackendResultCountMatches(
                 "Session LOCAL_DISK BatchTransferReadOffloadRanges",
                 entry_requests.size(), transfer.size())) {
-            for (const auto &[key, plan] : keys) {
-                (void)key;
-                for (const auto *request : plan.key_requests) {
+            for (const auto &key : planned_keys) {
+                for (const auto *request : keys.at(key).key_requests) {
                     results[request->result_index] =
                         static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
                 }
             }
             continue;
         }
+
+        // Aggregate per-window scatter results back to each request.
+        struct RequestAggregate {
+            int64_t transferred = 0;
+            std::optional<ErrorCode> error;
+        };
+        std::unordered_map<const SessionRangeReadRequest *, RequestAggregate>
+            aggregates;
+        std::vector<const SessionRangeReadRequest *> ordered_requests;
         for (size_t k = 0; k < transfer.size(); ++k) {
             const auto *request = entry_requests[k];
+            auto [it, inserted] = aggregates.try_emplace(request);
+            if (inserted) {
+                ordered_requests.push_back(request);
+            }
             if (!transfer[k]) {
+                if (!it->second.error.has_value()) {
+                    it->second.error = transfer[k].error();
+                }
+            } else if (!it->second.error.has_value()) {
+                it->second.transferred += transfer[k].value();
+            }
+        }
+        for (const auto *request : ordered_requests) {
+            const auto &agg = aggregates.at(request);
+            if (agg.error.has_value()) {
                 results[request->result_index] =
-                    static_cast<int>(toInt(transfer[k].error()));
+                    static_cast<int>(toInt(*agg.error));
                 continue;
             }
             // The restored buffer's GC TTL is not the Get Session lease: a
@@ -8435,8 +8551,7 @@ void RealClient::execute_session_local_disk_range_reads(
                     static_cast<int>(toInt(ErrorCode::OBJECT_HAS_LEASE));
                 continue;
             }
-            results[request->result_index] =
-                static_cast<int>(transfer[k].value());
+            results[request->result_index] = static_cast<int>(agg.transferred);
         }
     }
 }

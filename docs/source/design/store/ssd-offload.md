@@ -317,6 +317,16 @@ The `ClientBuffer` staging area can be registered with `io_uring` as a **fixed b
 - **OffsetAllocatorStorageBackend**: When built with `USE_URING` and `MOONCAKE_OFFLOAD_USE_URING=true`, opens `kv_cache.data` with `O_DIRECT` and `UringFile`; otherwise uses buffered `PosixFile`. Global fixed-buffer registration is driven by `FileStorage` via `UringFile::register_global_buffer()`.
 - **StorageBackendAdaptor (FilePerKey)**: When `use_uring_` is enabled, uses `UringFile` for **both** reads (with `O_DIRECT`) and writes (buffered, without `O_DIRECT`).
 
+### Sparse Session Reads for LOCAL_DISK Buckets
+
+By default, Session ranged reads against a `LOCAL_DISK` replica restore one bounding byte window per key. For sparse multi-range reads (such as KV resharding), set `MOONCAKE_LOCAL_DISK_SPARSE_SESSION_READS=true` to split ranges separated by large gaps into multiple windows within the same restore RPC per owner:
+
+- `MOONCAKE_LOCAL_DISK_SPARSE_SESSION_READS` (default: `false`): opt-in flag enabling multi-window planning on Session `LOCAL_DISK` reads. Leave disabled when communicating with older servers that only accept unique keys per `BatchGetOffloadObjectRanges` request.
+- `MOONCAKE_LOCAL_DISK_SPARSE_MIN_GAP_BYTES` (default: `16384`, valid range: `>= 4096`): minimum gap in bytes between sorted ranges before splitting into separate windows; smaller gaps are merged into one window.
+- `MOONCAKE_LOCAL_DISK_SPARSE_MAX_WINDOWS` (default: `64`, valid range: `1..4096`): maximum windows per key; keys exceeding this cap revert to a single bounding window.
+
+On the owner side, `FileStorage::LoadRanges` and `BucketStorageBackend::BatchLoadIndexedSpans` accept repeated keys per batch, pin each bucket once, and coalesce adjacent aligned pages under `io_uring` staging.
+
 ---
 
 ## Metadata Recovery on Restart
