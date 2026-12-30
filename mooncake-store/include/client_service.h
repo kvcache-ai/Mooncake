@@ -597,11 +597,11 @@ class Client {
         std::function<void(const UUID&)> cleanup_callback = {});
 
     /**
-     * @brief Stops the master from placing new replicas on every segment this
-     *        client has mounted. Existing replicas stay readable, the segments
-     *        stay mounted here, and UnmountSegment still unmounts them; the
-     *        master unmounts them itself after `grace_period_ms` otherwise.
-     * @return The first error; every segment is still attempted.
+     * @brief Begins shutdown. Rejects new mounts and prevents the heartbeat
+     *        from remounting segments, even if a graceful unmount RPC fails.
+     *        Asks the master to stop new placements and keep existing replicas
+     *        readable until UnmountSegment or the grace period expires.
+     * @return The first error after attempting every mounted segment.
      */
     tl::expected<void, ErrorCode> StopAllocationOnMountedSegments(
         uint64_t grace_period_ms);
@@ -1361,8 +1361,9 @@ class Client {
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
 
-    // Mutex to protect mounted_segments_
+    // Serializes segment mounts and remounts with the start of shutdown.
     mutable std::mutex mounted_segments_mutex_;
+    bool segment_shutdown_started_ = false;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
 
     // Segments in graceful unmount: readable by remote peers, not allocatable

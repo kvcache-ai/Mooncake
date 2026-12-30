@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "file_storage.h"
 #include "real_client.h"
@@ -246,8 +247,9 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {
     EXPECT_TRUE(inflight->ok());
 }
 
-bool WaitUntil(const std::function<bool()>& done) {
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
+bool WaitUntil(const std::function<bool()>& done,
+               std::chrono::seconds timeout = 5s) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (!done()) {
         if (std::chrono::steady_clock::now() > deadline) return false;
         std::this_thread::sleep_for(10ms);
@@ -264,7 +266,8 @@ bool AcceptsNewWrite(WrappedMasterService& service, const UUID& writer) {
 }
 
 bool HasNoSegments(WrappedMasterService& service) {
-    auto segments = service.GetAllSegmentsForAdmin();
+    // GetAllSegmentsForAdmin only lists writable segments.
+    auto segments = service.GetSegmentsDetailForAdmin();
     return segments && segments->empty();
 }
 
@@ -313,6 +316,52 @@ TEST_F(RealClientShutdownTest, MasterUnmountsAfterTheGraceWhenCloseStalls) {
     EXPECT_TRUE(unmounted);
     EXPECT_TRUE(dropped);
     EXPECT_EQ(closing, std::future_status::timeout);
+}
+
+TEST_F(RealClientShutdownTest, StoppedSegmentsStayUnmountedAfterMasterRestart) {
+    const auto id = client->client_->getClientId();
+    ASSERT_TRUE(AcceptsNewWrite(*master.service(), id));
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(30000));
+
+    master.Stop();
+    ASSERT_TRUE(master.Start(
+        InProcMasterConfigBuilder().set_rpc_port(master.rpc_port()).build()));
+    auto service = master.service();
+    // An empty catalog alone could mean the heartbeat hasn't run yet.
+    ASSERT_TRUE(WaitUntil(
+        [&] {
+            auto ping = service->Ping(id);
+            return ping && ping->client_status == ClientStatus::OK;
+        },
+        15s));
+    EXPECT_TRUE(HasNoSegments(*service));
+    EXPECT_FALSE(AcceptsNewWrite(*service, id));
+}
+
+TEST_F(RealClientShutdownTest, ShutdownRejectsLateSegmentMounts) {
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(30000));
+    std::vector<std::string> ids;
+    EXPECT_NE(client->allocateAndMountSegment(16 * 1024 * 1024, "tcp", "", ids),
+              0);
+    EXPECT_FALSE(
+        AcceptsNewWrite(*master.service(), client->client_->getClientId()));
+}
+
+TEST_F(RealClientShutdownTest, MasterUnmountsDrainedSegmentAfterShutdownGrace) {
+    auto service = master.service();
+    auto segments = service->GetAllSegmentsForAdmin();
+    ASSERT_TRUE(segments);
+    ASSERT_EQ(segments->size(), 1u);
+    CreateDrainJobRequest request;
+    request.segments = *segments;
+    ASSERT_TRUE(service->CreateDrainJob(request));
+    ASSERT_TRUE(WaitUntil([&] {
+        auto status = service->QuerySegmentStatus(segments->front());
+        return status && *status == SegmentStatus::DRAINED;
+    }));
+
+    ASSERT_TRUE(client->client_->StopAllocationOnMountedSegments(100));
+    EXPECT_TRUE(WaitUntil([&] { return HasNoSegments(*service); }));
 }
 
 TEST_F(RealClientShutdownTest, ZeroGraceKeepsSegmentsWritableUntilUnmount) {
