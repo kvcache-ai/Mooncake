@@ -620,6 +620,7 @@ int DummyClient::tearDownAll() {
     ping_scheduler_.Stop();
     ping_timer_.reset();
 
+    std::unique_lock<std::shared_mutex> shm_lock(shm_lifecycle_mutex_);
     void* local_buffer_base = local_buffer_base_;
     unregister_shm();
     if (local_buffer_base && shm_helper_ &&
@@ -1966,6 +1967,29 @@ std::vector<int> DummyClient::batch_put_from_multi_buffers(
     return results;
 }
 
+bool DummyClient::prepare_item_slices(const SliceBuffer& buffer,
+                                      bool copy_to_staging,
+                                      std::vector<PreparedBuffer>& prepared,
+                                      std::vector<uint64_t>& out_ptrs,
+                                      std::vector<size_t>& out_sizes) {
+    const size_t saved = prepared.size();
+    out_ptrs.clear();
+    out_sizes.clear();
+    out_ptrs.reserve(buffer.size());
+    out_sizes.reserve(buffer.size());
+    for (const auto& slice : buffer.slices) {
+        auto buf = prepare_buffer(slice.ptr, slice.size, copy_to_staging);
+        if (!buf) {
+            prepared.resize(saved);
+            return false;
+        }
+        out_ptrs.push_back(reinterpret_cast<uint64_t>(buf->dummy));
+        out_sizes.push_back(slice.size);
+        prepared.emplace_back(std::move(*buf));
+    }
+    return true;
+}
+
 std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
                                         const ReplicateConfig& config) {
     if (items.empty()) {
@@ -1983,6 +2007,7 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
         return std::vector<int>(items.size(), toInt(ErrorCode::INVALID_PARAMS));
     }
 
+    std::shared_lock<std::shared_mutex> shm_lock(shm_lifecycle_mutex_);
     std::vector<int> results(items.size(), toInt(ErrorCode::INVALID_PARAMS));
     std::vector<size_t> active_indices;
     std::vector<std::string> keys;
@@ -2004,33 +2029,11 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
                            item.key, *length, item.target) != ErrorCode::OK) {
             continue;
         }
-
-        std::vector<PreparedBuffer> item_prepared;
         std::vector<uint64_t> item_dummy_ptrs;
         std::vector<size_t> item_sizes;
-        item_prepared.reserve(item.buffer.size());
-        item_dummy_ptrs.reserve(item.buffer.size());
-        item_sizes.reserve(item.buffer.size());
-
-        bool item_ok = true;
-        for (const auto& slice : item.buffer.slices) {
-            auto prepared = prepare_buffer(slice.ptr, slice.size, true);
-            if (!prepared) {
-                item_ok = false;
-                break;
-            }
-            item_dummy_ptrs.push_back(
-                reinterpret_cast<uint64_t>(prepared->dummy));
-            item_sizes.push_back(slice.size);
-            item_prepared.emplace_back(std::move(*prepared));
-        }
-        if (!item_ok) {
-            results[i] = toInt(ErrorCode::INVALID_PARAMS);
+        if (!prepare_item_slices(item.buffer, true, prepared_buffers,
+                                 item_dummy_ptrs, item_sizes)) {
             continue;
-        }
-
-        for (auto& buf : item_prepared) {
-            prepared_buffers.emplace_back(std::move(buf));
         }
         active_indices.push_back(i);
         keys.push_back(item.key);
@@ -2071,6 +2074,103 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
         ObserveTransferMetric(TransferOperationKind::kWrite, "batch_put",
                               successful_bytes, elapsed_us_since(start_time),
                               true);
+    }
+    return results;
+}
+
+std::vector<int64_t> DummyClient::batch_get_ranges(
+    std::span<const Client::GetItem> items) {
+    if (items.empty()) {
+        return {};
+    }
+    std::shared_lock<std::shared_mutex> shm_lock(shm_lifecycle_mutex_);
+    std::vector<int64_t> results(
+        items.size(), static_cast<int64_t>(toInt(ErrorCode::INVALID_PARAMS)));
+    std::vector<size_t> active_indices;
+    std::vector<std::string> keys;
+    std::vector<std::vector<uint64_t>> dummy_all_buffers;
+    std::vector<std::vector<size_t>> all_sizes;
+    std::vector<uint64_t> src_offsets;
+    std::vector<uint64_t> expected_lengths;
+    std::vector<PreparedBuffer> prepared_buffers;
+
+    active_indices.reserve(items.size());
+    keys.reserve(items.size());
+    dummy_all_buffers.reserve(items.size());
+    all_sizes.reserve(items.size());
+    src_offsets.reserve(items.size());
+    expected_lengths.reserve(items.size());
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        const auto length = item.ValidatedLength();
+        if (!length) {
+            continue;
+        }
+        std::vector<uint64_t> item_dummy_ptrs;
+        std::vector<size_t> item_sizes;
+        if (!prepare_item_slices(item.buffer, false, prepared_buffers,
+                                 item_dummy_ptrs, item_sizes)) {
+            continue;
+        }
+        active_indices.push_back(i);
+        keys.push_back(item.key);
+        dummy_all_buffers.push_back(std::move(item_dummy_ptrs));
+        all_sizes.push_back(std::move(item_sizes));
+        src_offsets.push_back(item.src_offset);
+        expected_lengths.push_back(*length);
+    }
+
+    if (active_indices.empty()) {
+        return results;
+    }
+
+    const auto start_time = std::chrono::steady_clock::now();
+    auto internal_results =
+        invoke_batch_rpc<&RealClient::batch_get_ranges_dummy_helper, int64_t>(
+            keys.size(), keys, dummy_all_buffers, all_sizes, src_offsets,
+            device_id_, client_id_);
+    if (internal_results.size() != active_indices.size()) {
+        LOG(ERROR) << "batch_get_ranges response size mismatch: expected "
+                   << active_indices.size() << ", got "
+                   << internal_results.size();
+        for (size_t idx : active_indices) {
+            results[idx] = static_cast<int64_t>(toInt(ErrorCode::RPC_FAIL));
+        }
+        return results;
+    }
+
+    size_t prepared_index = 0;
+    for (size_t i = 0; i < active_indices.size(); ++i) {
+        const size_t out_idx = active_indices[i];
+        const size_t slice_count = all_sizes[i].size();
+        const auto& res = internal_results[i];
+        if (!res.has_value()) {
+            results[out_idx] = static_cast<int64_t>(toInt(res.error()));
+            prepared_index += slice_count;
+            continue;
+        }
+        const int64_t got = res.value();
+        if (got < 0 || static_cast<uint64_t>(got) != expected_lengths[i]) {
+            results[out_idx] =
+                static_cast<int64_t>(toInt(ErrorCode::INTERNAL_ERROR));
+            prepared_index += slice_count;
+            continue;
+        }
+        bool copy_ok = true;
+        for (size_t sz : all_sizes[i]) {
+            if (!copy_from_staging(prepared_buffers[prepared_index++], sz)) {
+                copy_ok = false;
+            }
+        }
+        results[out_idx] =
+            copy_ok ? got
+                    : static_cast<int64_t>(toInt(ErrorCode::INTERNAL_ERROR));
+    }
+    const size_t total_bytes = sum_positive_results(results);
+    if (total_bytes > 0) {
+        ObserveTransferMetric(TransferOperationKind::kRead, "batch_get_ranges",
+                              total_bytes, elapsed_us_since(start_time), true);
     }
     return results;
 }

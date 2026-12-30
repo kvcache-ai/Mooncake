@@ -351,6 +351,44 @@ class Client {
         PieceTarget target;
     };
 
+    struct GetItem {
+        ObjectKey key;
+        SliceBuffer buffer;
+        uint64_t src_offset{0};
+
+        std::optional<uint64_t> ValidatedLength() const {
+            if (key.empty()) {
+                return std::nullopt;
+            }
+            const auto length = buffer.ValidatedTotalBytes();
+            if (!length ||
+                src_offset > std::numeric_limits<uint64_t>::max() - *length) {
+                return std::nullopt;
+            }
+            return length;
+        }
+    };
+
+    /**
+     * @brief Batch contiguous ranged-read entry point (symmetric with
+     * BatchPut(std::span<const PutItem>)).
+     *
+     * Each item reads `buffer.TotalBytes()` contiguous bytes starting at
+     * `src_offset` from a MEMORY replica into `buffer.slices` (`src_offset ==
+     * 0` with full object length performs a whole-object read; non-memory
+     * replicas return `INVALID_REPLICA`). Callers must keep all slice buffers
+     * registered and alive until this call returns. Per-item validation errors
+     * are isolated before Master RPC, duplicate keys are queried once while
+     * preserving distinct `src_offset` values, and memory replicas execute
+     * through `ForEachTransferChunk` + `TransferSubmitter::submit_batch`
+     * grouped by target endpoint (a transport error fails all items in that
+     * chunk). Whole-object reads verify checksums and, for single-slice reads,
+     * may use or populate the local hot cache; sub-range reads skip
+     * whole-object checksum verification and hot-cache redirection/admission.
+     */
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchGet(
+        std::span<const GetItem> items);
+
     /**
      * @brief Multi-producer PiecePut entry point writing contiguous
      * PieceTarget slices into a shared MEMORY object.

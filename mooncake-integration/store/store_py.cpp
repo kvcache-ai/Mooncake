@@ -2805,8 +2805,8 @@ SliceBuffer make_slice_buffer(std::span<const uint64_t> ptrs,
     return buffer;
 }
 
-SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
-                                       py::handle ptr, py::handle size) {
+SliceBuffer normalize_item_slices(py::handle ptrs, py::handle sizes,
+                                  py::handle ptr, py::handle size) {
     static_assert(sizeof(uintptr_t) == sizeof(uint64_t) &&
                   sizeof(size_t) == sizeof(uint64_t));
     // Keyword broadcast form: PutItem(key, ptrs, *, size=..., target=...).
@@ -2850,6 +2850,32 @@ SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
     return make_slice_buffer(ptr_list, parse_u64_column(sizes, "sizes"));
 }
 
+template <typename Item>
+void bind_item_buffer_properties(py::class_<Item> &cls) {
+    cls.def_rw("key", &Item::key)
+        .def_prop_ro("num_slices",
+                     [](const Item &self) { return self.buffer.size(); })
+        .def_prop_ro("total_bytes",
+                     [](const Item &self) { return self.buffer.TotalBytes(); })
+        .def_prop_ro("ptrs",
+                     [](const Item &self) {
+                         std::vector<uintptr_t> ptrs;
+                         ptrs.reserve(self.buffer.size());
+                         for (const auto &s : self.buffer.slices) {
+                             ptrs.push_back(reinterpret_cast<uintptr_t>(s.ptr));
+                         }
+                         return ptrs;
+                     })
+        .def_prop_ro("sizes", [](const Item &self) {
+            std::vector<size_t> sizes;
+            sizes.reserve(self.buffer.size());
+            for (const auto &s : self.buffer.slices) {
+                sizes.push_back(s.size);
+            }
+            return sizes;
+        });
+}
+
 void bind_piece_put_store_api(py::module_ &m,
                               py::class_<MooncakeStorePyWrapper> &store_cls) {
     py::class_<PieceTarget>(
@@ -2868,7 +2894,7 @@ void bind_piece_put_store_api(py::module_ &m,
         .def("__eq__", std::equal_to<PieceTarget>{}, py::is_operator())
         .def("__repr__", &format_piece_target_repr);
 
-    py::class_<Client::PutItem>(
+    auto put_item_cls = py::class_<Client::PutItem>(
         m, "PutItem",
         "Piece write descriptor referencing registered memory buffer(s) and a "
         "PieceTarget.\n\n"
@@ -2893,13 +2919,13 @@ void bind_piece_put_store_api(py::module_ &m,
         "[0, 2^64 - 1] bounds (raising TypeError/ValueError). Semantic checks "
         "(non-empty key/slices, non-null pointers, non-zero sizes, int64 total "
         "length, and PieceTarget bounds) run per item in ``batch_piece_put`` "
-        "so invalid items fail without aborting peer items.")
+        "so invalid items fail without aborting peer items.");
+    put_item_cls
         .def(py::new_([](std::string key, py::handle ptrs, py::handle sizes,
                          py::handle ptr, py::handle size, PieceTarget target) {
                  return Client::PutItem{
                      .key = std::move(key),
-                     .buffer =
-                         normalize_piece_put_slices(ptrs, sizes, ptr, size),
+                     .buffer = normalize_item_slices(ptrs, sizes, ptr, size),
                      .target = std::move(target),
                  };
              }),
@@ -2907,39 +2933,14 @@ void bind_piece_put_store_api(py::module_ &m,
              py::arg("sizes").none() = py::none(), py::kw_only(),
              py::arg("ptr").none() = py::none(),
              py::arg("size").none() = py::none(), py::arg("target"))
-        .def_rw("key", &Client::PutItem::key)
         .def_rw("target", &Client::PutItem::target)
-        .def_prop_ro(
-            "num_slices",
-            [](const Client::PutItem &self) { return self.buffer.size(); })
-        .def_prop_ro("total_bytes",
-                     [](const Client::PutItem &self) {
-                         return self.buffer.TotalBytes();
-                     })
-        .def_prop_ro("ptrs",
-                     [](const Client::PutItem &self) {
-                         std::vector<uintptr_t> ptrs;
-                         ptrs.reserve(self.buffer.size());
-                         for (const auto &s : self.buffer.slices) {
-                             ptrs.push_back(reinterpret_cast<uintptr_t>(s.ptr));
-                         }
-                         return ptrs;
-                     })
-        .def_prop_ro("sizes",
-                     [](const Client::PutItem &self) {
-                         std::vector<size_t> sizes;
-                         sizes.reserve(self.buffer.size());
-                         for (const auto &s : self.buffer.slices) {
-                             sizes.push_back(s.size);
-                         }
-                         return sizes;
-                     })
         .def("__repr__", [](const Client::PutItem &self) {
             return "PutItem(key=" + py_repr_str(self.key) +
                    ", num_slices=" + std::to_string(self.buffer.size()) +
                    ", total_bytes=" + std::to_string(self.buffer.TotalBytes()) +
                    ", target=" + format_piece_target_repr(self.target) + ")";
         });
+    bind_item_buffer_properties(put_item_cls);
 
     store_cls.def(
         "batch_piece_put",
@@ -2970,6 +2971,84 @@ void bind_piece_put_store_api(py::module_ &m,
         "modes (HA OpLog, CXL, rpc_only, TENT, KVCS, TCP v1, object checksum, "
         "or non-MEMORY/same-node replicas) fail with NOT_SUPPORTED. "
         "Semantic validation failures are isolated per item.");
+
+    auto get_item_cls = py::class_<Client::GetItem>(
+        m, "GetItem",
+        "Contiguous ranged-read descriptor referencing registered memory "
+        "buffer(s) and an optional remote byte offset.\n\n"
+        "Callers must keep backing buffers registered and alive until "
+        "``batch_get_ranges`` returns.\n\n"
+        "Constructor forms:\n"
+        "  - GetItem(key, ptr, size, *, src_offset=0)\n"
+        "  - GetItem(key, *, ptr=..., size=..., src_offset=0)\n"
+        "  - GetItem(key, ptrs, sizes, *, src_offset=0)\n"
+        "  - GetItem(key, ptrs, size, *, src_offset=0)  "
+        "(broadcast scalar size)\n"
+        "  - GetItem(key, ptrs, *, size=..., src_offset=0)  "
+        "(keyword broadcast scalar size)\n\n"
+        "``ptrs`` and ``sizes`` accept 1D C-contiguous native-endian "
+        "uint64/int64 buffers or non-mapping integer sequences.\n\n"
+        "Properties:\n"
+        "  - key (str, rw), src_offset (int, rw)\n"
+        "  - num_slices (int, ro), total_bytes (int, ro), "
+        "ptrs (list[int], ro), sizes (list[int], ro)\n\n"
+        "Validation contract: construction validates Python types, 1D "
+        "contiguous uint64/int64 shapes, matching ptrs/sizes lengths, and "
+        "[0, 2^64 - 1] bounds (raising TypeError/ValueError). Semantic checks "
+        "(non-empty key/slices, non-null pointers, non-zero sizes, registered "
+        "destination bounds, and remote range bounds) run per item in "
+        "``batch_get_ranges`` so invalid items fail without aborting peers.");
+    get_item_cls
+        .def(py::new_([](std::string key, py::handle ptrs, py::handle sizes,
+                         py::handle ptr, py::handle size,
+                         py::handle src_offset) {
+                 return Client::GetItem{
+                     .key = std::move(key),
+                     .buffer = normalize_item_slices(ptrs, sizes, ptr, size),
+                     .src_offset = parse_u64_scalar(src_offset, "src_offset"),
+                 };
+             }),
+             py::arg("key"), py::arg("ptrs").none() = py::none(),
+             py::arg("sizes").none() = py::none(), py::kw_only(),
+             py::arg("ptr").none() = py::none(),
+             py::arg("size").none() = py::none(),
+             py::arg("src_offset") = py::int_(0))
+        .def_rw("src_offset", &Client::GetItem::src_offset)
+        .def("__repr__", [](const Client::GetItem &self) {
+            return "GetItem(key=" + py_repr_str(self.key) +
+                   ", num_slices=" + std::to_string(self.buffer.size()) +
+                   ", total_bytes=" + std::to_string(self.buffer.TotalBytes()) +
+                   ", src_offset=" + std::to_string(self.src_offset) + ")";
+        });
+    bind_item_buffer_properties(get_item_cls);
+
+    store_cls.def(
+        "batch_get_ranges",
+        [](MooncakeStorePyWrapper &self,
+           const std::vector<Client::GetItem> &items) {
+            if (items.empty()) {
+                return std::vector<int64_t>{};
+            }
+            if (!self.is_client_initialized()) {
+                LOG(ERROR) << "Client is not initialized";
+                return std::vector<int64_t>(
+                    items.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+            }
+            // Hold our own reference: close() may reset store_ while the GIL is
+            // released.
+            const std::shared_ptr<PyClient> store = self.store_;
+            py::gil_scoped_release release;
+            return store->batch_get_ranges(items);
+        },
+        py::arg("items"),
+        "Zero-copy batch contiguous ranged read for a sequence of GetItem "
+        "descriptors referencing registered memory buffers (MEMORY replicas "
+        "only; non-memory replicas return INVALID_REPLICA). Returns per-item "
+        "int64 bytes read on success, or negative ErrorCode on failure. "
+        "src_offset=0 with full object length performs a whole-object read "
+        "(including whole-object checksum verification when enabled; partial "
+        "ranged reads skip whole-object checksums). Duplicate keys are queried "
+        "once while preserving distinct src_offset values.");
 }
 
 class EngramMasterClient {

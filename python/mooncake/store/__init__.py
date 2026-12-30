@@ -18,6 +18,7 @@ _CPP_EXPORTS = frozenset(
         "ExistOptions",
         "PieceTarget",
         "PutItem",
+        "GetItem",
         "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",

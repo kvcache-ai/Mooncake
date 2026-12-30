@@ -13,6 +13,7 @@ import time
 import unittest
 
 from mooncake.store import (
+    GetItem,
     MooncakeDistributedStore,
     PieceTarget,
     PutItem,
@@ -42,6 +43,61 @@ class TestPiecePutDescriptors(unittest.TestCase):
         self.assertIn(pt, [None, pt])
         self.assertIn("PieceTarget(", repr(pt))
         self.assertIn("wid-1", repr(pt))
+
+    def test_get_item_forms_and_validation(self) -> None:
+        ptrs_u64 = array.array("Q", [0x1000, 0x2000])
+        sizes_u64 = array.array("Q", [1024, 3072])
+        forms = [
+            (GetItem("k1", 0x1000, 4096), [0x1000], [4096], 0),
+            (
+                GetItem("k1", ptr=0x2000, size=2048, src_offset=512),
+                [0x2000],
+                [2048],
+                512,
+            ),
+            (
+                GetItem("k1", [0x1000, 0x2000], [1024, 3072], src_offset=128),
+                [0x1000, 0x2000],
+                [1024, 3072],
+                128,
+            ),
+            (GetItem("k1", ptrs_u64, 2048), [0x1000, 0x2000], [2048, 2048], 0),
+            (
+                GetItem("k1", ptrs=ptrs_u64, size=2048, src_offset=64),
+                [0x1000, 0x2000],
+                [2048, 2048],
+                64,
+            ),
+            (
+                GetItem("k1", memoryview(ptrs_u64), sizes_u64, src_offset=16),
+                [0x1000, 0x2000],
+                [1024, 3072],
+                16,
+            ),
+        ]
+        for item, exp_ptrs, exp_sizes, exp_off in forms:
+            self.assertIs(type(item), GetItem)
+            self.assertEqual(item.ptrs, exp_ptrs)
+            self.assertEqual(item.sizes, exp_sizes)
+            self.assertEqual(item.num_slices, len(exp_ptrs))
+            self.assertEqual(item.total_bytes, sum(exp_sizes))
+            self.assertEqual(item.src_offset, exp_off)
+            self.assertIn("GetItem(", repr(item))
+
+        if np is not None:
+            ptrs_np = np.array([0x4000, 0x5000], dtype=np.uint64)
+            item = GetItem("np_g", ptrs_np, np.uint64(1024), src_offset=np.uint64(256))
+            self.assertEqual(
+                (item.ptrs, item.sizes, item.src_offset),
+                ([0x4000, 0x5000], [1024, 1024], 256),
+            )
+
+        with self.assertRaises(TypeError):
+            GetItem("k", 0x1000, 64, src_offset=True)
+        with self.assertRaises(ValueError):
+            GetItem("k", 0x1000, 64, src_offset=-1)
+        with self.assertRaises(ValueError):
+            GetItem("k", 0x1000, 64, src_offset=1 << 64)
 
     def test_put_item_forms_and_properties(self) -> None:
         pt = PieceTarget(0, 8192, "w1")
@@ -272,7 +328,10 @@ class TestPiecePutE2E(unittest.TestCase):
         multi_size = piece_size * 2
         src, src_ptr = self._alloc_registered(total_size + multi_size)
         dst, dst_ptr = self._alloc_registered(total_size + multi_size)
-        payload = bytes((i * 29 + 11) & 0xFF for i in range(total_size + multi_size))
+        # Non-256-periodic payload so src_offset bugs cannot alias across shards.
+        payload = bytes(
+            (i * 131 + (i >> 8) * 17 + 11) % 251 for i in range(total_size + multi_size)
+        )
         ctypes.memmove(src_ptr, payload, len(payload))
 
         k_multi = self._unique_key("multi_slice")
@@ -351,6 +410,60 @@ class TestPiecePutE2E(unittest.TestCase):
             payload[total_size : total_size + piece_size],
         )
 
+    def test_batch_get_ranges_ranged_whole_duplicate_and_bounds(self) -> None:
+        piece_size = 4096
+        total_size = piece_size * 4
+        src, src_ptr = self._alloc_registered(total_size)
+        # Non-256-periodic payload so src_offset bugs cannot alias across shards.
+        payload = bytes((i * 131 + (i >> 8) * 17 + 11) % 251 for i in range(total_size))
+        ctypes.memmove(src_ptr, payload, total_size)
+
+        key = self._unique_key("bgr")
+        self.assertEqual(
+            self.store.batch_piece_put(
+                [
+                    PutItem(
+                        key,
+                        src_ptr,
+                        total_size,
+                        target=PieceTarget(0, total_size, f"w-{time.time_ns()}"),
+                    )
+                ]
+            ),
+            [0],
+        )
+
+        dst_r0, dst_r0_ptr = self._alloc_registered(piece_size)
+        dst_r1, dst_r1_ptr = self._alloc_registered(piece_size)
+        dst_whole, dst_whole_ptr = self._alloc_registered(total_size)
+        dst_unaligned, dst_unaligned_ptr = self._alloc_registered(1024)
+        cross_offset = piece_size + piece_size // 2
+        unaligned_off = piece_size + 137
+        ptrs_r0 = array.array("Q", [dst_r0_ptr, dst_r0_ptr + piece_size // 2])
+        got = self.store.batch_get_ranges(
+            [
+                GetItem(key, ptrs_r0, piece_size // 2, src_offset=cross_offset),
+                GetItem(key, dst_r1_ptr, piece_size, src_offset=0),
+                GetItem(key, dst_whole_ptr, total_size, src_offset=0),
+                GetItem(key, dst_unaligned_ptr, 1024, src_offset=unaligned_off),
+                GetItem(key, dst_r1_ptr, piece_size, src_offset=total_size),
+                # Destination slice exceeding registered buffer capacity.
+                GetItem(key, dst_unaligned_ptr + 512, 1024, src_offset=0),
+            ]
+        )
+        self.assertEqual(got[:4], [piece_size, piece_size, total_size, 1024])
+        self.assertLess(got[4], 0)
+        self.assertLess(got[5], 0)
+        self.assertEqual(
+            bytes(dst_r0), payload[cross_offset : cross_offset + piece_size]
+        )
+        self.assertEqual(bytes(dst_r1), payload[:piece_size])
+        self.assertEqual(bytes(dst_whole), payload)
+        self.assertEqual(
+            bytes(dst_unaligned), payload[unaligned_off : unaligned_off + 1024]
+        )
+        self.assertEqual(self.store.batch_get_ranges([]), [])
+
     def test_batch_piece_put_error_isolation_and_empty_batch(self) -> None:
         _, ptr = self._alloc_registered(4096)
         keys = [self._unique_key(f"iso_{i}") for i in range(3)]
@@ -380,6 +493,12 @@ class TestPiecePutE2E(unittest.TestCase):
         self.assertEqual(len(res), 2)
         self.assertTrue(all(v < 0 for v in res))
         self.assertEqual(uninit.batch_piece_put([]), [])
+        get_res = uninit.batch_get_ranges(
+            [GetItem("k1", 0x1000, 64), GetItem("k2", 0x2000, 64, src_offset=32)]
+        )
+        self.assertEqual(len(get_res), 2)
+        self.assertTrue(all(v < 0 for v in get_res))
+        self.assertEqual(uninit.batch_get_ranges([]), [])
 
 
 if __name__ == "__main__":

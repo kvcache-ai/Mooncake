@@ -201,6 +201,16 @@ std::vector<int> ToPyResults(
     return converted;
 }
 
+SliceBuffer BuildSliceBuffer(const std::vector<void *> &buffers,
+                             const std::vector<size_t> &sizes) {
+    SliceBuffer result;
+    result.slices.reserve(buffers.size());
+    for (size_t j = 0; j < buffers.size(); ++j) {
+        result.slices.emplace_back(Slice{buffers[j], sizes[j]});
+    }
+    return result;
+}
+
 tl::expected<std::vector<std::vector<Slice>>, ErrorCode>
 BuildNestedSlicesFromBuffers(
     const std::vector<std::string> &keys,
@@ -5234,6 +5244,83 @@ RealClient::resolve_writable_buffer_region(void *buffer) const {
     return std::nullopt;
 }
 
+RealClient::WritableRegionIndex RealClient::build_writable_region_index()
+    const {
+    WritableRegionIndex index;
+    index.local_buffer_region = local_buffer_region_;
+    std::vector<WritableRegionIndex::Span> spans;
+    {
+        std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        spans.reserve(registered_buffer_sizes_.size());
+        for (const auto &[buf, record] : registered_buffer_sizes_) {
+            if (!record.cleanup && record.size > 0) {
+                const auto base = reinterpret_cast<uintptr_t>(buf);
+                const uintptr_t end =
+                    base > std::numeric_limits<uintptr_t>::max() - record.size
+                        ? std::numeric_limits<uintptr_t>::max()
+                        : base + record.size;
+                spans.push_back(
+                    WritableRegionIndex::Span{base, record.size, end});
+            }
+        }
+    }
+    // Sort by (base asc, end desc) and prune strictly contained intervals so
+    // end is strictly increasing -> single-predecessor O(log R) upper_bound.
+    std::sort(spans.begin(), spans.end(), [](const auto &a, const auto &b) {
+        return a.base != b.base ? a.base < b.base : a.end > b.end;
+    });
+    index.registered_spans.reserve(spans.size());
+    uintptr_t max_end = 0;
+    for (const auto &s : spans) {
+        if (s.end > max_end) {
+            index.registered_spans.push_back(s);
+            max_end = s.end;
+        }
+    }
+    return index;
+}
+
+bool RealClient::WritableRegionIndex::Contains(void *ptr, size_t size) const {
+    if (!ptr || size == 0) {
+        return false;
+    }
+    const auto target = reinterpret_cast<uintptr_t>(ptr);
+    if (last_size > 0 && target >= last_base &&
+        target - last_base < last_size &&
+        size <= last_size - (target - last_base)) {
+        return true;
+    }
+    auto it = std::upper_bound(
+        registered_spans.begin(), registered_spans.end(), target,
+        [](uintptr_t addr, const Span &s) { return addr < s.base; });
+    if (it != registered_spans.begin()) {
+        --it;
+        const auto offset = target - it->base;
+        if (offset < it->size && size <= it->size - offset) {
+            last_base = it->base;
+            last_size = it->size;
+            return true;
+        }
+    }
+    if (local_buffer_region.has_value()) {
+        const auto base =
+            reinterpret_cast<uintptr_t>(local_buffer_region->base);
+        if (target >= base) {
+            const auto offset = target - base;
+            if (offset < local_buffer_region->size &&
+                size <= local_buffer_region->size - offset &&
+                device::GetAcceleratorRegistry()
+                        .RuntimeAccelerators()
+                        .FindDeviceForPointer(ptr) == nullptr) {
+                last_base = base;
+                last_size = local_buffer_region->size;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
                                             void *buffer, size_t size) const {
     if (!replica.is_memory_replica()) return false;
@@ -6978,15 +7065,9 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
             std::vector<Client::PutItem> put_items;
             put_items.reserve(keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
-                SliceBuffer buffer;
-                buffer.slices.reserve(real_buffers[i].size());
-                for (size_t j = 0; j < real_buffers[i].size(); ++j) {
-                    buffer.slices.push_back(
-                        Slice{real_buffers[i][j], all_sizes[i][j]});
-                }
                 put_items.push_back(Client::PutItem{
                     .key = keys[i],
-                    .buffer = std::move(buffer),
+                    .buffer = BuildSliceBuffer(real_buffers[i], all_sizes[i]),
                     .target = targets[i],
                 });
             }
@@ -7142,6 +7223,37 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
         [&](const std::vector<std::vector<void *>> &real_buffers) {
             return batch_get_into_multi_buffers_internal(
                 keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+        });
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>>
+RealClient::batch_get_ranges_dummy_helper(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<uint64_t> &src_offsets, int32_t device_id,
+    const UUID &client_id) {
+    if (keys.size() != dummy_all_buffers.size() ||
+        keys.size() != all_sizes.size() || keys.size() != src_offsets.size()) {
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    if (keys.empty()) {
+        return {};
+    }
+    return WithMappedDummyMultiBuffers<int64_t>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
+            std::vector<Client::GetItem> get_items;
+            get_items.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                get_items.push_back(Client::GetItem{
+                    .key = keys[i],
+                    .buffer = BuildSliceBuffer(real_buffers[i], all_sizes[i]),
+                    .src_offset = src_offsets[i],
+                });
+            }
+            return client_->BatchGet(get_items);
         });
 }
 
@@ -7836,6 +7948,79 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
                     sum_successful_item_sizes(ret, items), latency_us);
             });
     return ToPyResults(internal_results);
+}
+
+std::vector<int64_t> RealClient::batch_get_ranges(
+    std::span<const Client::GetItem> items) {
+    if (items.empty()) {
+        return {};
+    }
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    const int64_t invalid_params =
+        static_cast<int64_t>(toInt(ErrorCode::INVALID_PARAMS));
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<int64_t>(items.size(), invalid_params);
+    }
+
+    const auto writable_regions = build_writable_region_index();
+    std::vector<int64_t> results(items.size(), invalid_params);
+    std::vector<size_t> active_indices;
+    std::vector<Client::GetItem> active_items;
+    bool all_valid = true;
+    for (size_t i = 0; i < items.size(); ++i) {
+        bool item_ok = items[i].ValidatedLength().has_value();
+        if (item_ok) {
+            for (const auto &slice : items[i].buffer.slices) {
+                if (!writable_regions.Contains(slice.ptr, slice.size)) {
+                    item_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!item_ok) {
+            if (all_valid) {
+                all_valid = false;
+                active_indices.reserve(items.size());
+                active_items.reserve(items.size());
+                for (size_t prev = 0; prev < i; ++prev) {
+                    active_indices.push_back(prev);
+                    active_items.push_back(items[prev]);
+                }
+            }
+            LOG(ERROR) << "batch_get_ranges: invalid item or unregistered "
+                          "destination slice for key="
+                       << items[i].key;
+            continue;
+        }
+        if (!all_valid) {
+            active_indices.push_back(i);
+            active_items.push_back(items[i]);
+        }
+    }
+    if (!all_valid && active_items.empty()) {
+        return results;
+    }
+
+    const std::span<const Client::GetItem> dispatch_items =
+        all_valid ? items : std::span<const Client::GetItem>(active_items);
+    auto internal_results =
+        execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
+            [&]() { return client_->BatchGet(dispatch_items); },
+            [this](const auto &) { return client_ != nullptr; },
+            [&](uint64_t latency_us, const auto &ret) {
+                std::vector<int64_t> py_ret;
+                py_ret.reserve(ret.size());
+                for (const auto &r : ret) py_ret.push_back(to_py_ret(r));
+                client_->ObserveTransferOperation(
+                    TransferOperationKind::kRead, "batch_get_ranges",
+                    sum_positive_results(py_ret), latency_us);
+            });
+    for (size_t j = 0; j < internal_results.size(); ++j) {
+        results[all_valid ? j : active_indices[j]] =
+            to_py_ret(internal_results[j]);
+    }
+    return results;
 }
 
 std::vector<int> RealClient::batch_get_session_start(

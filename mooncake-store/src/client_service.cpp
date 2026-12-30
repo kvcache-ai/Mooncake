@@ -99,26 +99,85 @@ std::vector<RemoteBufferRange> QueryRemoteBufferRanges(
     return BuildDisjointRemoteBufferRanges(buffers);
 }
 
-// Partition a per-endpoint transfer group by remote registered buffer range
-// when a single Ascend endpoint hosts multiple disjoint buffers (e.g. a
-// multi-device standalone segment holder). Non-Ascend protocols, local-memcpy
-// targets, and single-buffer peers stay on the zero-copy fast path.
+// Partition `[0, count)` into contiguous ranges whose cumulative `weight_of(i)`
+// stays within `max_weight` (always emitting at least one item per range).
+template <typename WeightFn, typename EmitFn>
+void ForEachBoundedRange(size_t count, size_t max_weight, WeightFn&& weight_of,
+                         EmitFn&& emit) {
+    if (count == 0) {
+        return;
+    }
+    if (max_weight == 0 || count <= 1) {
+        emit(0, count);
+        return;
+    }
+    size_t start = 0;
+    while (start < count) {
+        size_t end = start;
+        size_t chunk_weight = 0;
+        while (end < count) {
+            const size_t item_weight = weight_of(end);
+            if (end > start && chunk_weight + item_weight > max_weight) {
+                break;
+            }
+            chunk_weight += item_weight;
+            ++end;
+        }
+        emit(start, end);
+        start = end;
+    }
+}
+
+// Split a remote transfer group into bounded-size slice chunks so large
+// multi-layer batches pipeline CPU request prep with RDMA/TCP wire transfer
+// instead of blocking the NIC behind one oversized submission.
 template <typename Group, typename SubmitFn>
-void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
-                                 const TransferSubmitter* transfer_submitter,
-                                 std::string_view protocol,
-                                 const std::string& endpoint, Group& group,
-                                 SubmitFn&& submit_group) {
+void ForEachBoundedSliceChunk(Group& group, size_t max_chunk_slices,
+                              SubmitFn&& submit_chunk) {
     const size_t n = group.replicas.size();
-    if (n <= 1 || !ShouldPartitionRemoteBuffers(protocol) ||
-        (transfer_submitter &&
-         transfer_submitter->canUseLocalMemcpy(endpoint))) {
+    ForEachBoundedRange(
+        n, max_chunk_slices, [&](size_t i) { return group.slices[i].size(); },
+        [&](size_t start, size_t end) {
+            if (start == 0 && end == n) {
+                submit_chunk(group);
+                return;
+            }
+            Group chunk;
+            chunk.reserve(end - start);
+            for (size_t i = start; i < end; ++i) {
+                chunk.appendFrom(group, i);
+            }
+            submit_chunk(chunk);
+        });
+}
+
+// Dispatch an endpoint transfer group in submission-sized chunks:
+// - local-memcpy targets stay unchunked so CopyAuto batches all local copies;
+// - Ascend endpoints with disjoint remote buffers are partitioned per buffer;
+// - remote sub-groups are capped to `batchChunkSlices()` slices per submit.
+template <typename Group, typename SubmitFn>
+void ForEachTransferChunk(TransferEngine* transfer_engine,
+                          const TransferSubmitter* transfer_submitter,
+                          std::string_view protocol,
+                          const std::string& endpoint, Group& group,
+                          SubmitFn&& submit_group) {
+    if (transfer_submitter && transfer_submitter->canUseLocalMemcpy(endpoint)) {
         submit_group(group);
+        return;
+    }
+    const size_t max_chunk_slices =
+        transfer_submitter ? transfer_submitter->batchChunkSlices() : 0;
+    auto submit_chunked = [&](Group& sub_group) {
+        ForEachBoundedSliceChunk(sub_group, max_chunk_slices, submit_group);
+    };
+    const size_t n = group.replicas.size();
+    if (n <= 1 || !ShouldPartitionRemoteBuffers(protocol)) {
+        submit_chunked(group);
         return;
     }
     const auto ranges = QueryRemoteBufferRanges(transfer_engine, endpoint);
     if (ranges.empty()) {
-        submit_group(group);
+        submit_chunked(group);
         return;
     }
     const size_t bucket_count = ranges.size() + 1;
@@ -136,7 +195,7 @@ void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
         }
     }
     if (non_empty_buckets <= 1) {
-        submit_group(group);
+        submit_chunked(group);
         return;
     }
     std::vector<Group> sub_groups(bucket_count);
@@ -150,10 +209,31 @@ void ForEachRemoteBufferSubGroup(TransferEngine* transfer_engine,
     }
     for (size_t b = 0; b < bucket_count; ++b) {
         if (counts[b] > 0) {
-            submit_group(sub_groups[b]);
+            submit_chunked(sub_groups[b]);
         }
     }
 }
+
+struct MemoryReadGroup {
+    std::vector<size_t> indexes;
+    std::vector<Replica::Descriptor> replicas;
+    std::vector<std::vector<Slice>> slices;
+    std::vector<bool> cache_used;
+
+    void reserve(size_t count) {
+        indexes.reserve(count);
+        replicas.reserve(count);
+        slices.reserve(count);
+        cache_used.reserve(count);
+    }
+
+    void appendFrom(MemoryReadGroup& src, size_t idx) {
+        indexes.push_back(src.indexes[idx]);
+        replicas.push_back(std::move(src.replicas[idx]));
+        slices.push_back(std::move(src.slices[idx]));
+        cache_used.push_back(src.cache_used[idx]);
+    }
+};
 
 class ScopedObjectChecksumBuffer {
    public:
@@ -296,7 +376,7 @@ class ScatterRangeBuilder {
 };
 
 void CompleteScatterRanges(
-    Client& client, ScatterRangeBuilder& builder,
+    TransferSubmitter* submitter, ScatterRangeBuilder& builder,
     std::vector<tl::expected<int64_t, ErrorCode>>& results,
     const std::vector<ScatterEntryState>& entry_states,
     const char* submit_fail_msg, const char* wait_fail_prefix,
@@ -305,8 +385,7 @@ void CompleteScatterRanges(
     if (builder.empty()) {
         return;
     }
-    auto operation = client.SubmitScatterNative(builder.ranges(), intent);
-    if (!operation) {
+    if (!submitter) {
         LOG(ERROR) << submit_fail_msg;
         for (auto& result : results) {
             if (result.has_value()) {
@@ -315,10 +394,34 @@ void CompleteScatterRanges(
         }
         return;
     }
-    const auto status = operation->wait();
-    if (!status.ok()) {
-        LOG(ERROR) << wait_fail_prefix << status.ToString();
-        MarkScatterOperationFailure(results, entry_states, status);
+    const auto& all_ranges = builder.ranges();
+    std::vector<StoreScatterTransferOperation> operations;
+    ForEachBoundedRange(
+        all_ranges.size(), submitter->batchChunkSlices(),
+        [&](size_t i) { return all_ranges[i].lengths.size(); },
+        [&](size_t start, size_t end) {
+            if (start == 0 && end == all_ranges.size()) {
+                operations.push_back(
+                    submitter->submitNativeScatter(all_ranges, intent));
+                return;
+            }
+            std::vector<TransferEngine::ScatterTransferRange> chunk(
+                all_ranges.begin() + static_cast<ptrdiff_t>(start),
+                all_ranges.begin() + static_cast<ptrdiff_t>(end));
+            operations.push_back(submitter->submitNativeScatter(chunk, intent));
+        });
+    Status first_wait_failure;
+    for (auto& operation : operations) {
+        const auto status = operation.wait();
+        if (!status.ok()) {
+            LOG(ERROR) << wait_fail_prefix << status.ToString();
+            if (first_wait_failure.ok()) {
+                first_wait_failure = status;
+            }
+        }
+    }
+    if (!first_wait_failure.ok()) {
+        MarkScatterOperationFailure(results, entry_states, first_wait_failure);
     }
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].has_value() || !entry_states[i].error.has_value()) {
@@ -2044,27 +2147,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<std::tuple<size_t, std::string, TransferFuture,
                            Replica::Descriptor, bool>>
         pending_transfers;
-    struct TargetReadGroup {
-        std::vector<size_t> indexes;
-        std::vector<Replica::Descriptor> replicas;
-        std::vector<std::vector<Slice>> slices;
-        std::vector<bool> cache_used;
-
-        void reserve(size_t count) {
-            indexes.reserve(count);
-            replicas.reserve(count);
-            slices.reserve(count);
-            cache_used.reserve(count);
-        }
-
-        void appendFrom(TargetReadGroup& src, size_t idx) {
-            indexes.push_back(src.indexes[idx]);
-            replicas.push_back(std::move(src.replicas[idx]));
-            slices.push_back(std::move(src.slices[idx]));
-            cache_used.push_back(src.cache_used[idx]);
-        }
-    };
-    std::unordered_map<std::string, TargetReadGroup> target_groups;
+    std::unordered_map<std::string, MemoryReadGroup> target_groups;
     std::vector<DfsReadRequest> dfs_read_requests;
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
@@ -2187,9 +2270,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        ForEachRemoteBufferSubGroup(
+        ForEachTransferChunk(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
-            endpoint, group, [&](TargetReadGroup& sub_group) {
+            endpoint, group, [&](MemoryReadGroup& sub_group) {
                 auto future = transfer_submitter_->submit_batch(
                     sub_group.replicas, sub_group.slices, TransferRequest::READ,
                     TransferIntent::kForegroundGet);
@@ -2372,6 +2455,262 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     return results;
 }
 
+std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchGet(
+    std::span<const GetItem> items) {
+    if (items.empty()) {
+        return {};
+    }
+    if (!transfer_submitter_) {
+        LOG(ERROR) << "TransferSubmitter not initialized";
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::vector<tl::expected<int64_t, ErrorCode>> results(
+        items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+
+    struct ValidGetItem {
+        size_t item_index;
+        size_t query_index;
+        uint64_t total_len;
+        bool is_whole_object{false};
+    };
+    std::vector<ValidGetItem> valid_items;
+    valid_items.reserve(items.size());
+    std::vector<std::string> unique_keys;
+    unique_keys.reserve(items.size());
+    std::unordered_map<std::string_view, size_t> key_to_query_idx;
+    key_to_query_idx.reserve(items.size());
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto length = items[i].ValidatedLength();
+        if (!length) {
+            continue;
+        }
+        auto [it, inserted] =
+            key_to_query_idx.emplace(items[i].key, unique_keys.size());
+        if (inserted) {
+            unique_keys.push_back(items[i].key);
+        }
+        valid_items.push_back(ValidGetItem{
+            .item_index = i,
+            .query_index = it->second,
+            .total_len = *length,
+        });
+    }
+    if (valid_items.empty()) {
+        return results;
+    }
+
+    const auto query_results = BatchQuery(unique_keys);
+    const auto t0_batch_get = std::chrono::steady_clock::now();
+
+    std::unordered_map<std::string, MemoryReadGroup> target_groups;
+    std::vector<Replica::Descriptor> mem_candidates;
+    auto select_replica = MakeReadReplicaSelector();
+
+    for (size_t k = 0; k < valid_items.size(); ++k) {
+        auto& v = valid_items[k];
+        const size_t i = v.item_index;
+        const auto& item = items[i];
+        const auto& qr = query_results[v.query_index];
+        if (!qr) {
+            results[i] = tl::unexpected(qr.error());
+            continue;
+        }
+        if (qr->IsLeaseExpired()) {
+            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            continue;
+        }
+
+        // Select among MEMORY replicas so mixed lists like [DFS, MEMORY] do
+        // not fail when a complete MEMORY replica is available.
+        const auto* candidates = &qr->replicas;
+        bool has_non_mem = false;
+        for (const auto& r : qr->replicas) {
+            if (!r.is_memory_replica()) {
+                has_non_mem = true;
+                break;
+            }
+        }
+        if (has_non_mem) {
+            mem_candidates.clear();
+            for (const auto& r : qr->replicas) {
+                if (r.is_memory_replica()) {
+                    mem_candidates.push_back(r);
+                }
+            }
+            candidates = &mem_candidates;
+        }
+
+        Replica::Descriptor replica;
+        const ErrorCode sel_err =
+            select_replica(*candidates, item.buffer.slices, replica);
+        if (sel_err != ErrorCode::OK) {
+            if (sel_err == ErrorCode::INVALID_REPLICA) {
+                LOG(ERROR)
+                    << "BatchGet(GetItem) found no complete memory replica "
+                       "for key="
+                    << item.key;
+            }
+            results[i] = tl::unexpected(sel_err);
+            continue;
+        }
+
+        const auto& orig_bd = replica.get_memory_descriptor().buffer_descriptor;
+        const uint64_t orig_size = orig_bd.size_;
+        if (item.src_offset > orig_size ||
+            v.total_len > orig_size - item.src_offset ||
+            orig_bd.buffer_address_ >
+                std::numeric_limits<uint64_t>::max() - item.src_offset) {
+            LOG(ERROR) << "BatchGet(GetItem) out-of-bounds range for key="
+                       << item.key << ", src_offset=" << item.src_offset
+                       << ", len=" << v.total_len
+                       << ", object_size=" << orig_size;
+            results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+            continue;
+        }
+
+        // RedirectToHotCache must run before slicing while size_ is the full
+        // object size; afterwards buffer_descriptor.size_ is the range length.
+        v.is_whole_object = (item.src_offset == 0 && v.total_len == orig_size);
+        const bool cache_used = v.is_whole_object && hot_cache_ &&
+                                RedirectToHotCache(item.key, replica);
+
+        auto& sliced_bd = replica.get_memory_descriptor().buffer_descriptor;
+        sliced_bd.buffer_address_ += item.src_offset;
+        sliced_bd.size_ = v.total_len;
+
+        auto& group = target_groups[sliced_bd.transport_endpoint_];
+        group.indexes.push_back(k);
+        group.replicas.push_back(std::move(replica));
+        group.slices.push_back(item.buffer.slices);
+        group.cache_used.push_back(cache_used);
+    }
+
+    struct PendingRangeChunk {
+        MemoryReadGroup group;
+        TransferFuture future;
+    };
+    std::vector<PendingRangeChunk> pending_chunks;
+    pending_chunks.reserve(target_groups.size());
+
+    auto submit_live_group = [&](const std::string& endpoint,
+                                 MemoryReadGroup& live) {
+        if (live.indexes.empty()) {
+            return;
+        }
+        auto future = transfer_submitter_->submit_batch(
+            live.replicas, live.slices, TransferRequest::READ,
+            TransferIntent::kForegroundGet);
+        if (!future) {
+            LOG(ERROR) << "Failed to submit batch_get_ranges read from "
+                       << endpoint;
+            for (size_t j = 0; j < live.indexes.size(); ++j) {
+                const size_t idx = valid_items[live.indexes[j]].item_index;
+                if (hot_cache_ && live.cache_used[j]) {
+                    hot_cache_->ReleaseHotKey(items[idx].key);
+                }
+                results[idx] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+            }
+            return;
+        }
+        pending_chunks.push_back(PendingRangeChunk{
+            .group = std::move(live),
+            .future = std::move(*future),
+        });
+    };
+
+    for (auto& [endpoint, group] : target_groups) {
+        ForEachTransferChunk(
+            transfer_engine_.get(), transfer_submitter_.get(), protocol_,
+            endpoint, group, [&](MemoryReadGroup& sub_group) {
+                auto submit_now = std::chrono::steady_clock::now();
+                bool any_expired = false;
+                for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
+                    const auto& v = valid_items[sub_group.indexes[j]];
+                    if (query_results[v.query_index]->IsLeaseExpired(
+                            submit_now)) {
+                        any_expired = true;
+                        break;
+                    }
+                }
+                if (!any_expired) {
+                    submit_live_group(endpoint, sub_group);
+                    return;
+                }
+                MemoryReadGroup live_group;
+                live_group.reserve(sub_group.indexes.size());
+                for (size_t j = 0; j < sub_group.indexes.size(); ++j) {
+                    const auto& v = valid_items[sub_group.indexes[j]];
+                    if (query_results[v.query_index]->IsLeaseExpired(
+                            submit_now)) {
+                        if (hot_cache_ && sub_group.cache_used[j]) {
+                            hot_cache_->ReleaseHotKey(items[v.item_index].key);
+                        }
+                        results[v.item_index] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        continue;
+                    }
+                    live_group.appendFrom(sub_group, j);
+                }
+                submit_live_group(endpoint, live_group);
+            });
+    }
+
+    for (auto& chunk : pending_chunks) {
+        const ErrorCode rc = chunk.future.get();
+        auto post_now = std::chrono::steady_clock::now();
+        auto& g = chunk.group;
+        for (size_t j = 0; j < g.indexes.size(); ++j) {
+            const auto& v = valid_items[g.indexes[j]];
+            const size_t idx = v.item_index;
+            if (hot_cache_ && g.cache_used[j]) {
+                hot_cache_->ReleaseHotKey(items[idx].key);
+            }
+            if (rc != ErrorCode::OK) {
+                results[idx] = tl::unexpected(rc);
+                continue;
+            }
+            const auto& qr = *query_results[v.query_index];
+            if (qr.IsLeaseExpired(post_now)) {
+                LOG(WARNING)
+                    << "lease_expired_before_data_transfer_completed key="
+                    << items[idx].key;
+                results[idx] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
+            if (v.is_whole_object) {
+                auto checksum_res =
+                    VerifyObjectChecksum(items[idx].key, g.slices[j],
+                                         v.total_len, qr.object_checksum);
+                if (!checksum_res) {
+                    results[idx] = tl::unexpected(checksum_res.error());
+                    continue;
+                }
+                // ProcessSlicesAsync publishes each slice under the object key,
+                // so only a single contiguous whole-object slice is safe to
+                // admit.
+                if (g.slices[j].size() == 1 &&
+                    ShouldAdmitToHotCache(items[idx].key, g.cache_used[j])) {
+                    ProcessSlicesAsync(items[idx].key, g.slices[j],
+                                       g.replicas[j], qr.hot_cache_token);
+                }
+            }
+            results[idx] = static_cast<int64_t>(v.total_len);
+        }
+    }
+
+    const auto us_batch_get =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0_batch_get)
+            .count();
+    if (metrics_) {
+        metrics_->transfer_metric.batch_get_latency_us.observe(us_batch_get);
+    }
+    return results;
+}
+
 bool Client::RedirectToHotCache(const std::string& key,
                                 Replica::Descriptor& replica) {
     if (!replica.is_memory_replica() || !hot_cache_) {
@@ -2386,6 +2725,7 @@ bool Client::RedirectToHotCache(const std::string& key,
 
     if (mem_desc.buffer_descriptor.size_ != blk->size) {
         LOG(ERROR) << "Cache hit but size mismatch for key: " << key;
+        hot_cache_->ReleaseHotKey(key);
         return false;
     }
 
@@ -3461,7 +3801,7 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
     }
 
     for (auto& [endpoint, group] : target_groups) {
-        ForEachRemoteBufferSubGroup(
+        ForEachTransferChunk(
             transfer_engine_.get(), transfer_submitter_.get(), protocol_,
             endpoint, group, [&](TargetWriteGroup& sub_group) {
                 auto submit_result = transfer_submitter_->submit_batch(
@@ -5753,8 +6093,8 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
                          : tl::expected<int64_t, ErrorCode>(transferred);
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch range read",
+    CompleteScatterRanges(transfer_submitter_.get(), builder, results,
+                          entry_states, "Failed to submit batch range read",
                           "Batch range read scatter operation failed: ",
                           "Range read failed", intent);
     return results;
@@ -5804,10 +6144,11 @@ Client::BatchTransferReadOffloadRanges(
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch offload range read",
-                          "Batch offload range read scatter operation failed: ",
-                          "Offload range read failed");
+    CompleteScatterRanges(
+        transfer_submitter_.get(), builder, results, entry_states,
+        "Failed to submit batch offload range read",
+        "Batch offload range read scatter operation failed: ",
+        "Offload range read failed", TransferIntent::kUnspecified);
     return results;
 }
 
@@ -5872,8 +6213,8 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
         results[i] = transferred;  // optimistic; corrected on await
     }
 
-    CompleteScatterRanges(*this, builder, results, entry_states,
-                          "Failed to submit batch range write",
+    CompleteScatterRanges(transfer_submitter_.get(), builder, results,
+                          entry_states, "Failed to submit batch range write",
                           "Batch range write scatter operation failed: ",
                           "Range write failed", intent);
     return results;
@@ -5897,7 +6238,6 @@ struct Client::PiecePutPipeline {
         std::vector<size_t> pending_indices;
         std::vector<std::vector<Replica::Descriptor>> replicas;
         std::vector<std::vector<Slice>> slices;
-        std::vector<std::vector<uint64_t>> offsets;
     };
 
     Client& client;
@@ -6022,12 +6362,12 @@ struct Client::PiecePutPipeline {
             }
 
             // Master already sliced PieceTarget descriptors to
-            // `[base + offset, length)`, so each piece writes from offset 0.
+            // `[base + offset, length)`, so each piece writes from offset 0
+            // directly via TransferSubmitter::submit_batch.
             const auto& buffer = items[p.item_index].buffer;
             plan.pending_indices.push_back(i);
             plan.replicas.push_back(std::move(start.replicas));
             plan.slices.push_back(buffer.slices);
-            plan.offsets.push_back(buffer.ZeroBasedOffsets());
         }
         return plan;
     }
@@ -6037,19 +6377,95 @@ struct Client::PiecePutPipeline {
         if (plan.pending_indices.empty()) {
             return;
         }
-        auto writes = client.BatchTransferWriteRanges(
-            plan.replicas, plan.slices, plan.offsets);
-        const size_t count = plan.pending_indices.size();
-        if (writes.size() != count) {
-            LOG(ERROR) << "BatchTransferWriteRanges result size mismatch: "
-                       << "expected " << count << ", got " << writes.size();
+        if (!client.transfer_submitter_) {
+            LOG(ERROR) << "TransferSubmitter not initialized for PiecePut";
+            for (size_t pidx : plan.pending_indices) {
+                pending[pidx].error = ErrorCode::TRANSFER_FAIL;
+            }
+            return;
         }
+
+        struct PieceWriteGroup {
+            std::vector<size_t> pending_indices;
+            std::vector<Replica::Descriptor> replicas;
+            std::vector<std::vector<Slice>> slices;
+
+            void reserve(size_t count) {
+                pending_indices.reserve(count);
+                replicas.reserve(count);
+                slices.reserve(count);
+            }
+
+            void appendFrom(PieceWriteGroup& src, size_t idx) {
+                pending_indices.push_back(src.pending_indices[idx]);
+                replicas.push_back(std::move(src.replicas[idx]));
+                slices.push_back(std::move(src.slices[idx]));
+            }
+        };
+
+        std::unordered_map<std::string, PieceWriteGroup> target_groups;
+        const size_t count = plan.pending_indices.size();
         for (size_t i = 0; i < count; ++i) {
-            auto& p = pending[plan.pending_indices[i]];
-            if (i >= writes.size()) {
-                p.error = ErrorCode::TRANSFER_FAIL;
-            } else if (!writes[i].has_value()) {
-                p.error = writes[i].error();
+            const size_t pidx = plan.pending_indices[i];
+            // ValidateAllocatedWriteReplicas guarantees every replica is a
+            // non-empty memory replica.
+            const auto& item_replicas = plan.replicas[i];
+            for (size_t r = 0; r < item_replicas.size(); ++r) {
+                const auto& replica = item_replicas[r];
+                auto& group =
+                    target_groups[replica.get_memory_descriptor()
+                                      .buffer_descriptor.transport_endpoint_];
+                group.pending_indices.push_back(pidx);
+                group.replicas.push_back(replica);
+                if (r + 1 == item_replicas.size()) {
+                    group.slices.push_back(std::move(plan.slices[i]));
+                } else {
+                    group.slices.push_back(plan.slices[i]);
+                }
+            }
+        }
+
+        struct PendingChunk {
+            std::vector<size_t> pending_indices;
+            TransferFuture future;
+        };
+        std::vector<PendingChunk> pending_chunks;
+        pending_chunks.reserve(target_groups.size());
+
+        for (auto& [endpoint, group] : target_groups) {
+            ForEachTransferChunk(
+                client.transfer_engine_.get(), client.transfer_submitter_.get(),
+                client.protocol_, endpoint, group,
+                [&](PieceWriteGroup& sub_group) {
+                    auto future = client.transfer_submitter_->submit_batch(
+                        sub_group.replicas, sub_group.slices,
+                        TransferRequest::WRITE, TransferIntent::kUnspecified);
+                    if (!future) {
+                        LOG(ERROR)
+                            << "Failed to submit PiecePut batch write to "
+                            << endpoint;
+                        for (size_t pidx : sub_group.pending_indices) {
+                            if (pending[pidx].error == ErrorCode::OK) {
+                                pending[pidx].error = ErrorCode::TRANSFER_FAIL;
+                            }
+                        }
+                        return;
+                    }
+                    pending_chunks.push_back(PendingChunk{
+                        .pending_indices = std::move(sub_group.pending_indices),
+                        .future = std::move(*future),
+                    });
+                });
+        }
+
+        for (auto& chunk : pending_chunks) {
+            const ErrorCode rc = chunk.future.get();
+            if (rc != ErrorCode::OK) {
+                for (size_t pidx : chunk.pending_indices) {
+                    if (pending[pidx].error == ErrorCode::OK) {
+                        pending[pidx].error = rc;
+                    }
+                }
             }
         }
     }

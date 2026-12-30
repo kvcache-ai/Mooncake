@@ -148,6 +148,22 @@ class RealClient : public PyClient {
     std::optional<WritableBufferRegion> resolve_writable_buffer_region(
         void *buffer) const;
 
+    struct WritableRegionIndex {
+        struct Span {
+            uintptr_t base;
+            size_t size;
+            uintptr_t end;
+        };
+        std::vector<Span> registered_spans;
+        std::optional<WritableBufferRegion> local_buffer_region;
+        mutable uintptr_t last_base{0};
+        mutable size_t last_size{0};
+
+        bool Contains(void *ptr, size_t size) const;
+    };
+
+    WritableRegionIndex build_writable_region_index() const;
+
     /**
      * @brief Get object data directly into a pre-allocated buffer
      * @param key Key of the object to get
@@ -308,6 +324,14 @@ class RealClient : public PyClient {
     std::vector<int> batch_put(
         std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) override;
+
+    /**
+     * @brief Zero-copy batch contiguous ranged-read entry point (symmetric with
+     * batch_put).
+     * @see Client::BatchGet(std::span<const GetItem>)
+     */
+    std::vector<int64_t> batch_get_ranges(
+        std::span<const Client::GetItem> items) override;
 
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
@@ -674,6 +698,13 @@ class RealClient : public PyClient {
         const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         bool prefer_alloc_in_same_node, int32_t device_id,
+        const UUID &client_id);
+
+    std::vector<tl::expected<int64_t, ErrorCode>> batch_get_ranges_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<uint64_t> &src_offsets, int32_t device_id,
         const UUID &client_id);
 
     tl::expected<int64_t, ErrorCode> get_into_range_shm_helper(

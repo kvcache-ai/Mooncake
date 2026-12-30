@@ -43,6 +43,7 @@ _CPP_PUBLIC_NAMES = {
     "ExistOptions",
     "PieceTarget",
     "PutItem",
+    "GetItem",
     "PhysicalPlacement",
     "ReplicaStatus",
     "MemoryDescriptor",
@@ -248,6 +249,7 @@ for name in (
     "_deserialize_tensor",
     "PieceTarget",
     "PutItem",
+    "GetItem",
     "PhysicalPlacement",
 ):
     try:

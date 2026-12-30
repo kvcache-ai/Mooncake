@@ -540,18 +540,6 @@ struct SliceBuffer {
         }
         return length;
     }
-
-    // Builds zero-based relative byte offsets matching `slices`.
-    [[nodiscard]] std::vector<uint64_t> ZeroBasedOffsets() const {
-        std::vector<uint64_t> offsets;
-        offsets.reserve(slices.size());
-        uint64_t offset = 0;
-        for (const auto& s : slices) {
-            offsets.push_back(offset);
-            offset += s.size;
-        }
-        return offsets;
-    }
 };
 
 const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;

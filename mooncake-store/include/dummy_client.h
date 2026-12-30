@@ -120,6 +120,9 @@ class DummyClient : public PyClient {
         std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) override;
 
+    std::vector<int64_t> batch_get_ranges(
+        std::span<const Client::GetItem> items) override;
+
     std::vector<int> batch_put_from_cuda_ipc(
         const std::vector<CudaIpcWriteRequest> &requests,
         const ReplicateConfig &config = ReplicateConfig{});
@@ -283,6 +286,10 @@ class DummyClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         bool copy_to_staging = true, bool copy_back = false);
+    bool prepare_item_slices(const SliceBuffer &buffer, bool copy_to_staging,
+                             std::vector<PreparedBuffer> &prepared,
+                             std::vector<uint64_t> &out_ptrs,
+                             std::vector<size_t> &out_sizes);
 
     struct ExternalBufferRegistration {
         size_t size = 0;
@@ -370,6 +377,7 @@ class DummyClient : public PyClient {
     std::string client_addr_param_ GUARDED_BY(connect_mutex_);
 
     // For shared memory management
+    mutable std::shared_mutex shm_lifecycle_mutex_;
     ShmHelper *shm_helper_ = nullptr;
     std::string ipc_socket_path_;
     void *local_buffer_base_ = nullptr;

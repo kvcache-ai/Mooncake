@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "completion_waiter.h"
 #include "config/transfer_submitter_config.h"
 #include "config/nof_debug_config.h"
 #include "config/fileread_worker_pool_config.h"
@@ -1137,11 +1138,13 @@ TransferSubmitter::TransferSubmitter(
       fileread_pool_(std::make_unique<FilereadWorkerPool>(backend)),
       local_hostname_(local_hostname),
       transfer_metric_(transfer_metric) {
-    // Read MC_STORE_MEMCPY environment variable.
-    // When not set, auto-detect based on transport type:
+    // Read MC_STORE_MEMCPY and MC_STORE_BATCH_CHUNK_SLICES environment
+    // variables.
+    // When MC_STORE_MEMCPY is not set, auto-detect based on transport type:
     //   - TCP-only environment: enable memcpy (avoids TCP loopback overhead)
     //   - RDMA/other transports: disable memcpy (RDMA is more efficient)
     const auto config = TransferSubmitterConfig::FromEnvironment();
+    batch_chunk_slices_ = config.batch_chunk_slices;
     if (config.memcpy_enabled_override.has_value()) {
         memcpy_enabled_ = *config.memcpy_enabled_override;
     } else {
@@ -1158,7 +1161,8 @@ TransferSubmitter::TransferSubmitter(
     }
 
     VLOG(1) << "TransferSubmitter initialized with memcpy_enabled="
-            << memcpy_enabled_;
+            << memcpy_enabled_
+            << ", batch_chunk_slices=" << batch_chunk_slices_;
 }
 
 std::optional<TransferFuture> TransferSubmitter::submit(
@@ -1241,6 +1245,8 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         memcpy_operations.reserve(operation_count);
     else
         requests.reserve(operation_count);
+    std::string last_endpoint;
+    std::optional<SegmentHandle> last_seg;
     for (size_t i = 0; i < replicas.size(); ++i) {
         auto& slices = all_slices[i];
         const auto& handle =
@@ -1250,29 +1256,40 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
                                    memcpy_operations);
             continue;
         }
-        uint64_t offset = 0;
-        SegmentHandle seg = 0;
-#ifdef USE_TENT
-        if (tent_engine_) {
-            tent::SegmentID seg_id;
-            auto status =
-                tent_engine_->openSegment(seg_id, handle.transport_endpoint_);
-            if (!status.ok()) {
-                LOG(ERROR) << "Failed to open segment "
-                           << handle.transport_endpoint_;
-                return std::nullopt;
-            }
-            seg = seg_id;
-        } else
-#endif
-        {
-            seg = engine_.openSegment(handle.transport_endpoint_);
-            if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
-                LOG(ERROR) << "Failed to open segment "
-                           << handle.transport_endpoint_;
-                return std::nullopt;
-            }
+        if (handle.transport_endpoint_.empty()) {
+            LOG(ERROR) << "Transport endpoint is empty for handle with address "
+                       << handle.buffer_address_;
+            return std::nullopt;
         }
+        uint64_t offset = 0;
+        if (!last_seg.has_value() ||
+            last_endpoint != handle.transport_endpoint_) {
+            SegmentHandle seg = 0;
+#ifdef USE_TENT
+            if (tent_engine_) {
+                tent::SegmentID seg_id;
+                auto status = tent_engine_->openSegment(
+                    seg_id, handle.transport_endpoint_);
+                if (!status.ok()) {
+                    LOG(ERROR) << "Failed to open segment "
+                               << handle.transport_endpoint_;
+                    return std::nullopt;
+                }
+                seg = seg_id;
+            } else
+#endif
+            {
+                seg = engine_.openSegment(handle.transport_endpoint_);
+                if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+                    LOG(ERROR) << "Failed to open segment "
+                               << handle.transport_endpoint_;
+                    return std::nullopt;
+                }
+            }
+            last_endpoint = handle.transport_endpoint_;
+            last_seg = seg;
+        }
+        const SegmentHandle seg = *last_seg;
         for (const auto& slice : slices) {
             TransferRequest request;
             request.opcode = op_code;
@@ -1298,94 +1315,146 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
 
 class StoreScatterTransferOperation::Impl {
    public:
-    explicit Impl(TransferEngine::ScatterTransferOperation operation)
-        : classic_operation_(std::move(operation)) {}
+    struct LocalScatterState {
+        std::shared_ptr<MemcpyOperationState> state;
+        std::vector<std::pair<size_t, size_t>> fragments;
+        std::vector<std::function<void(size_t, const Status&)>> callbacks;
+        Status initial_status;
+        bool callbacks_dispatched = false;
+    };
 
-    explicit Impl(Status status)
-        : aggregate_status_(std::move(status)), completed_(true) {}
+    explicit Impl(TransferEngine::ScatterTransferOperation operation,
+                  std::optional<LocalScatterState> local = std::nullopt)
+        : classic_operation_(std::move(operation)), local_(std::move(local)) {}
+
+    explicit Impl(LocalScatterState local)
+        : completed_(true), local_(std::move(local)) {}
 
 #ifdef USE_TENT
     Impl(std::shared_ptr<tent::TransferEngine> engine,
          const std::vector<TransferEngine::ScatterTransferRange>& ranges,
-         TransferIntent intent)
-        : tent_engine_(std::move(engine)) {
+         TransferIntent intent,
+         std::optional<LocalScatterState> local = std::nullopt)
+        : local_(std::move(local)), tent_engine_(std::move(engine)) {
         build(ranges, intent);
     }
 #endif
     ~Impl() {
         if (classic_operation_) {
             classic_operation_->wait();
-            return;
         }
 #ifdef USE_TENT
-        if (completed_) return;
-        // Destructor path: use a shorter timeout than wait() to avoid
-        // blocking too long when the caller didn't explicitly wait.
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(GetTentPositiveEnvOrDefault(
-                                  "MC_TENT_DESTRUCTOR_TIMEOUT_S", 5));
-        while (!completed_ && std::chrono::steady_clock::now() < deadline) {
-            poll();
-            if (!completed_) std::this_thread::sleep_for(kPollInterval);
+        if (tent_engine_ && !completed_) {
+            // Destructor path: use a shorter timeout than wait() to avoid
+            // blocking too long when the caller didn't explicitly wait.
+            const auto deadline = ComputeCompletionDeadline(
+                std::chrono::seconds(GetTentPositiveEnvOrDefault(
+                    "MC_TENT_DESTRUCTOR_TIMEOUT_S", 5)));
+            if (!waitTentUntil(deadline)) forceCleanup();
         }
-        if (!completed_) forceCleanup();
 #endif
+        waitLocalAndDispatch();
     }
 
     Status wait() {
-        if (classic_operation_) return classic_operation_->wait();
+        if (classic_operation_) {
+            remember(classic_operation_->wait());
+        }
 #ifdef USE_TENT
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::seconds(GetTentPositiveEnvOrDefault(
-                                  "MC_TENT_TRANSFER_TIMEOUT_S", 60));
-        while (!completed_) {
-            poll();
-            if (!completed_) std::this_thread::sleep_for(kPollInterval);
-            if (!completed_ && std::chrono::steady_clock::now() >= deadline) {
+        if (tent_engine_) {
+            const auto deadline = ComputeCompletionDeadline(
+                std::chrono::seconds(GetTentPositiveEnvOrDefault(
+                    "MC_TENT_TRANSFER_TIMEOUT_S", 60)));
+            if (!waitTentUntil(deadline)) {
                 requestAbort(Status::Socket("TENT scatter transfer timed out"));
-                const auto cleanup_deadline =
-                    std::chrono::steady_clock::now() +
+                const auto cleanup_deadline = ComputeCompletionDeadline(
                     std::chrono::seconds(GetTentPositiveEnvOrDefault(
-                        "MC_TENT_CANCEL_GRACE_S", 1));
-                while (!completed_ &&
-                       std::chrono::steady_clock::now() < cleanup_deadline) {
-                    poll();
-                    if (!completed_) std::this_thread::sleep_for(kPollInterval);
-                }
-                if (!completed_) forceCleanup();
+                        "MC_TENT_CANCEL_GRACE_S", 1)));
+                if (!waitTentUntil(cleanup_deadline)) forceCleanup();
             }
         }
 #endif
+        waitLocalAndDispatch();
         return aggregate_status_;
     }
 
     Status waitFor(std::chrono::nanoseconds timeout) {
-        if (classic_operation_) return classic_operation_->waitFor(timeout);
-#ifdef USE_TENT
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (!completed_) {
-            poll();
-            if (completed_) break;
-            if (std::chrono::steady_clock::now() >= deadline) {
-                requestAbort(Status::Clock("scatter transfer wait timed out"));
-                return aggregate_status_;
-            }
-            std::this_thread::sleep_for(kPollInterval);
+        const auto deadline = ComputeCompletionDeadline(timeout);
+        if (classic_operation_) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto remaining =
+                deadline > now ? deadline - now : std::chrono::nanoseconds(0);
+            const auto status = classic_operation_->waitFor(remaining);
+            if (status.IsClock()) return status;
+            remember(status);
         }
-#else
-        (void)timeout;
+#ifdef USE_TENT
+        if (tent_engine_ && !waitTentUntil(deadline)) {
+            requestAbort(Status::Clock("scatter transfer wait timed out"));
+            return aggregate_status_;
+        }
 #endif
+        if (local_ && !local_->callbacks_dispatched) {
+            if (local_->state &&
+                !local_->state->wait_for_completion_until(deadline)) {
+                return Status::Clock("scatter transfer wait timed out");
+            }
+            dispatchLocalCallbacks();
+        }
         return aggregate_status_;
     }
 
    private:
+#ifdef USE_TENT
     static constexpr auto kPollInterval = std::chrono::microseconds(10);
 
-#ifdef USE_TENT
+    bool waitTentUntil(CompletionDeadline deadline) {
+        return WaitForCompletion(
+            deadline, [this] { return completed_; }, [this] { poll(); },
+            kPollInterval);
+    }
+#endif
+
     void remember(const Status& status) {
         if (aggregate_status_.ok() && !status.ok()) aggregate_status_ = status;
     }
 
+    void dispatchLocalCallbacks() {
+        if (!local_ || local_->callbacks_dispatched) return;
+        local_->callbacks_dispatched = true;
+        remember(local_->initial_status);
+        Status copy_status = Status::OK();
+        if (local_->state) {
+            const ErrorCode rc = local_->state->get_result();
+            if (rc != ErrorCode::OK) {
+                copy_status =
+                    Status::Socket("local memcpy scatter transfer failed");
+            }
+        }
+        remember(copy_status);
+        for (const auto& [range_index, fragment_index] : local_->fragments) {
+            const auto& cb = local_->callbacks[range_index];
+            if (!cb) continue;
+            try {
+                cb(fragment_index, copy_status);
+            } catch (...) {
+                LOG(ERROR) << "scatter transfer callback failed";
+                remember(Status::Context("scatter transfer callback failed"));
+            }
+        }
+        local_->fragments.clear();
+        local_->callbacks.clear();
+    }
+
+    void waitLocalAndDispatch() {
+        if (!local_ || local_->callbacks_dispatched) return;
+        if (local_->state) {
+            local_->state->wait_for_completion();
+        }
+        dispatchLocalCallbacks();
+    }
+
+#ifdef USE_TENT
     void complete(size_t index, const Status& status) {
         if (done_[index]) return;
         done_[index] = true;
@@ -1605,6 +1674,7 @@ class StoreScatterTransferOperation::Impl {
     std::optional<TransferEngine::ScatterTransferOperation> classic_operation_;
     Status aggregate_status_;
     bool completed_ = false;
+    std::optional<LocalScatterState> local_;
 #ifdef USE_TENT
     std::shared_ptr<tent::TransferEngine> tent_engine_;
     std::vector<tent::Request> tent_requests_;
@@ -1653,18 +1723,153 @@ TransferEngine::ScatterTransferOperation TransferSubmitter::submitScatter(
 StoreScatterTransferOperation TransferSubmitter::submitNativeScatter(
     const std::vector<TransferEngine::ScatterTransferRange>& transfers,
     TransferIntent intent) {
+    bool has_local = false;
+    for (const auto& range : transfers) {
+        if (canUseLocalMemcpy(range.remote_segment)) {
+            has_local = true;
+            break;
+        }
+    }
+    if (!has_local) {
+#ifdef USE_TENT
+        if (tent_engine_) {
+            return StoreScatterTransferOperation(
+                std::make_unique<StoreScatterTransferOperation::Impl>(
+                    engine_.getTentEngine(), transfers, intent));
+        }
+#else
+        (void)intent;
+#endif
+        return StoreScatterTransferOperation(
+            std::make_unique<StoreScatterTransferOperation::Impl>(
+                engine_.submitScatter(transfers)));
+    }
+
+    StoreScatterTransferOperation::Impl::LocalScatterState local;
+    std::vector<MemcpyOperation> local_ops;
+    std::vector<TransferEngine::ScatterTransferRange> remote_ranges;
+
+    auto record_local_status = [&local](const Status& s) {
+        if (local.initial_status.ok() && !s.ok()) local.initial_status = s;
+    };
+    // Match Classic/TENT ScatterTransferOperation::Impl::build() semantics:
+    // validation errors and zero-length fragments invoke callbacks during
+    // submission; non-zero local copies dispatch callbacks on wait()/waitFor().
+    auto invoke_local_cb =
+        [&record_local_status](
+            const std::function<void(size_t, const Status&)>& cb,
+            size_t frag_idx, const Status& s) {
+            record_local_status(s);
+            if (!cb) return;
+            try {
+                cb(frag_idx, s);
+            } catch (...) {
+                LOG(ERROR) << "scatter transfer callback failed";
+                record_local_status(
+                    Status::Context("scatter transfer callback failed"));
+            }
+        };
+
+    const bool default_intent_valid =
+        TransferIntentFromInt(static_cast<int>(intent)).has_value();
+
+    for (const auto& range : transfers) {
+        if (!canUseLocalMemcpy(range.remote_segment)) {
+            remote_ranges.push_back(range);
+            continue;
+        }
+        const size_t local_range_idx = local.callbacks.size();
+        local.callbacks.push_back(range.on_fragment_complete);
+        const auto& cb = local.callbacks.back();
+        const size_t count = range.local_offsets.size();
+        auto fail_range = [&](const Status& err) {
+            record_local_status(err);
+            for (size_t f = 0; f < count; ++f) invoke_local_cb(cb, f, err);
+        };
+        if (!default_intent_valid ||
+            (range.intent_type != transfer_intent_values::kUnspecified &&
+             !TransferIntentFromInt(range.intent_type).has_value())) {
+            fail_range(Status::InvalidArgument(
+                "invalid local scatter transfer intent"));
+            continue;
+        }
+        if (range.remote_offsets.size() != count ||
+            range.lengths.size() != count || range.local_buffer == nullptr ||
+            range.remote_segment.empty()) {
+            fail_range(
+                Status::InvalidArgument("invalid scatter transfer range"));
+            continue;
+        }
+        if (range.opcode != TransferRequest::READ &&
+            range.opcode != TransferRequest::WRITE) {
+            fail_range(Status::InvalidArgument(
+                "invalid local scatter transfer opcode"));
+            continue;
+        }
+        for (size_t f = 0; f < count; ++f) {
+            const size_t length = range.lengths[f];
+            const size_t local_offset = range.local_offsets[f];
+            const size_t remote_offset = range.remote_offsets[f];
+            const bool valid =
+                local_offset <= range.local_capacity &&
+                length <= range.local_capacity - local_offset &&
+                remote_offset <= range.remote_size &&
+                length <= range.remote_size - remote_offset &&
+                range.remote_base_offset <=
+                    std::numeric_limits<uint64_t>::max() - remote_offset &&
+                length <= std::numeric_limits<uint64_t>::max() -
+                              (range.remote_base_offset + remote_offset);
+            if (!valid) {
+                invoke_local_cb(cb, f,
+                                Status::InvalidArgument(
+                                    "invalid scatter transfer fragment"));
+                continue;
+            }
+            if (length == 0) {
+                invoke_local_cb(cb, f, Status::OK());
+                continue;
+            }
+            const uint64_t remote_addr =
+                range.remote_base_offset + remote_offset;
+            if (remote_addr == 0) {
+                invoke_local_cb(cb, f,
+                                Status::InvalidArgument(
+                                    "invalid local scatter remote address"));
+                continue;
+            }
+            auto* local_ptr =
+                static_cast<char*>(range.local_buffer) + local_offset;
+            auto* remote_ptr = reinterpret_cast<void*>(remote_addr);
+            if (range.opcode == TransferRequest::READ) {
+                local_ops.emplace_back(local_ptr, remote_ptr, length);
+            } else {
+                local_ops.emplace_back(remote_ptr, local_ptr, length);
+            }
+            local.fragments.emplace_back(local_range_idx, f);
+        }
+    }
+
+    if (!local_ops.empty()) {
+        local.state = std::make_shared<MemcpyOperationState>();
+        memcpy_pool_->submitTask(MemcpyTask(std::move(local_ops), local.state));
+    }
+
+    if (remote_ranges.empty()) {
+        return StoreScatterTransferOperation(
+            std::make_unique<StoreScatterTransferOperation::Impl>(
+                std::move(local)));
+    }
 #ifdef USE_TENT
     if (tent_engine_) {
         return StoreScatterTransferOperation(
             std::make_unique<StoreScatterTransferOperation::Impl>(
-                engine_.getTentEngine(), transfers, intent));
+                engine_.getTentEngine(), remote_ranges, intent,
+                std::move(local)));
     }
-#else
-    (void)intent;
 #endif
     return StoreScatterTransferOperation(
         std::make_unique<StoreScatterTransferOperation::Impl>(
-            engine_.submitScatter(transfers)));
+            engine_.submitScatter(remote_ranges), std::move(local)));
 }
 
 std::optional<TransferFuture>
