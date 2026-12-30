@@ -12,6 +12,7 @@
 #include "ha/kv/ha_kv_backend.h"
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_codec.h"
+#include "ha/standby_metadata_store.h"
 #include "mock_metadata_store.h"
 
 namespace mooncake::test {
@@ -1049,6 +1050,139 @@ TEST(OpLogBatchStandbyReaderTest, AlreadyAppliedEntriesAreSkipped) {
     ASSERT_EQ(ErrorCode::OK, result.error);
     EXPECT_EQ(1u, result.applied_entries);
     EXPECT_EQ(4u, applier.GetExpectedSequenceId());
+}
+
+TEST(OpLogBatchStandbyReaderTest,
+     ParallelBatchApplyPreservesPerKeyOrderAndBarriers) {
+    FakeHaKvBackend backend;
+    StandbyMetadataStore metadata_store;
+    // Seed one pre-existing key so overwrite ordering is verified under
+    // concurrent shard-partitioned batch apply.
+    StandbyObjectMetadata initial_meta;
+    initial_meta.size = 111;
+    ASSERT_TRUE(metadata_store.PutMetadata("default", "hot-key", initial_meta));
+
+    auto make_put_payload = [](uint64_t size) {
+        MetadataPayload payload;
+        payload.size = size;
+        auto bytes = struct_pack::serialize(payload);
+        return std::string(bytes.begin(), bytes.end());
+    };
+    auto make_entry = [](uint64_t seq, OpType type, std::string key,
+                         std::string payload) {
+        OpLogEntry entry;
+        entry.sequence_id = seq;
+        entry.op_type = type;
+        entry.tenant_id = "default";
+        entry.object_key = std::move(key);
+        entry.payload = std::move(payload);
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        return entry;
+    };
+
+    OpLogBatchRecord batch;
+    batch.batch_id = 1;
+    batch.first_seq = 1;
+    uint64_t seq = 1;
+    // First contiguous key-scoped run (> 64 entries): includes same-key
+    // overwrite + remove + re-put to verify strict per-shard sequence order.
+    for (int i = 0; i < 160; ++i) {
+        batch.entries.push_back(
+            make_entry(seq++, OpType::PUT_END, "k-" + std::to_string(i),
+                       make_put_payload(static_cast<uint64_t>(1000 + i))));
+    }
+    batch.entries.push_back(
+        make_entry(seq++, OpType::PUT_END, "hot-key", make_put_payload(222)));
+    batch.entries.push_back(
+        make_entry(seq++, OpType::REMOVE, "k-10", std::string()));
+    batch.entries.push_back(
+        make_entry(seq++, OpType::PUT_END, "k-10", make_put_payload(9999)));
+    batch.entries.push_back(
+        make_entry(seq++, OpType::REMOVE, "k-20", std::string()));
+
+    // Mid-batch barrier op: SEGMENT_MOUNT.
+    SegmentMountOp mount_op;
+    mount_op.segment_name = "seg-0";
+    mount_op.transport_endpoint = "127.0.0.1:12345";
+    mount_op.capacity = 4096;
+    mount_op.is_memory_segment = true;
+    auto mount_bytes = struct_pack::serialize(mount_op);
+    batch.entries.push_back(
+        make_entry(seq++, OpType::SEGMENT_MOUNT, "seg-0",
+                   std::string(mount_bytes.begin(), mount_bytes.end())));
+
+    // Second contiguous key-scoped run (> 64 entries) after the barrier.
+    for (int i = 160; i < 320; ++i) {
+        batch.entries.push_back(
+            make_entry(seq++, OpType::PUT_END, "k-" + std::to_string(i),
+                       make_put_payload(static_cast<uint64_t>(1000 + i))));
+    }
+    batch.last_seq = seq - 1;
+
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("clusterA"),
+                          EncodeDurablePrefix(
+                              {.batch_id = 1, .last_seq = batch.last_seq})));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("clusterA", 1),
+                                         EncodeOpLogBatchRecord(batch)));
+
+    OpLogApplier applier(&metadata_store, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+
+    const auto poll = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, poll.error);
+    EXPECT_EQ(batch.last_seq, poll.applied_entries);
+    EXPECT_EQ(batch.last_seq + 1, applier.GetExpectedSequenceId());
+    EXPECT_TRUE(applier.GetSegmentRegistry().HasSegment("127.0.0.1:12345"));
+
+    // Verify live store reflects final per-key states.
+    auto hot_live = metadata_store.GetMetadata("default", "hot-key");
+    ASSERT_TRUE(hot_live.has_value());
+    EXPECT_EQ(222u, hot_live->size);
+    auto k10_live = metadata_store.GetMetadata("default", "k-10");
+    ASSERT_TRUE(k10_live.has_value());
+    EXPECT_EQ(9999u, k10_live->size);
+    EXPECT_FALSE(metadata_store.Exists("default", "k-20"));
+    EXPECT_EQ(320u, metadata_store.GetKeyCount());  // 320 + hot-key - k-20
+}
+
+TEST(OpLogBatchStandbyReaderTest,
+     ParallelBatchApplyPreservesExactPrefixOnChecksumFailure) {
+    StandbyMetadataStore metadata_store;
+
+    OpLogBatchRecord batch;
+    batch.batch_id = 1;
+    batch.first_seq = 1;
+    constexpr uint64_t kCount = 240;
+    constexpr uint64_t kCorruptSeq = 150;
+    batch.last_seq = kCount;
+    for (uint64_t seq = 1; seq <= kCount; ++seq) {
+        MetadataPayload payload;
+        payload.size = seq;
+        auto bytes = struct_pack::serialize(payload);
+        OpLogEntry entry;
+        entry.sequence_id = seq;
+        entry.op_type = OpType::PUT_END;
+        entry.tenant_id = "default";
+        entry.object_key = "k-" + std::to_string(seq);
+        entry.payload.assign(bytes.begin(), bytes.end());
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        if (seq == kCorruptSeq) {
+            entry.checksum ^= 0x1u;
+        }
+        batch.entries.push_back(std::move(entry));
+    }
+
+    OpLogApplier applier(&metadata_store, "clusterA");
+    size_t applied = 0;
+    EXPECT_FALSE(
+        applier.ApplyOpLogBatch(batch.entries, batch.last_seq, applied));
+    EXPECT_EQ(kCorruptSeq - 1, applied);
+    EXPECT_EQ(kCorruptSeq, applier.GetExpectedSequenceId());
+    EXPECT_EQ(kCorruptSeq - 1, metadata_store.GetKeyCount());
+    EXPECT_TRUE(metadata_store.Exists("default", "k-149"));
+    EXPECT_FALSE(metadata_store.Exists("default", "k-150"));
+    EXPECT_FALSE(metadata_store.Exists("default", "k-240"));
 }
 
 }  // namespace mooncake::test

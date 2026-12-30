@@ -1,10 +1,18 @@
 #include "ha/oplog/oplog_applier.h"
 
+#include <algorithm>
+#include <condition_variable>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <thread>
+#include <utility>
+
 #include <glog/logging.h>
 
+#include "ha/oplog/oplog_types.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
-#include "ha/oplog/oplog_types.h"
 
 namespace mooncake {
 namespace {
@@ -32,7 +40,110 @@ bool MatchesWeightTenantAndKey(const OpLogEntry& entry,
            entry.object_key == MakeWeightRevisionMetadataKey(identity);
 }
 
+constexpr size_t kMinParallelApplyRun = 64;
+constexpr size_t kMaxApplyWorkers = 16;
+
+bool IsKeyScopedOp(OpType op_type) noexcept {
+    return op_type == OpType::PUT_END || op_type == OpType::PUT_REVOKE ||
+           op_type == OpType::REMOVE;
+}
+
 }  // namespace
+
+class OpLogApplier::ApplyWorkerPool {
+   public:
+    explicit ApplyWorkerPool(size_t total_workers)
+        : total_workers_(std::max<size_t>(1, total_workers)) {
+        if (total_workers_ > 1) {
+            workers_.reserve(total_workers_ - 1);
+            for (size_t w = 1; w < total_workers_; ++w) {
+                workers_.emplace_back([this, w] { WorkerLoop(w); });
+            }
+        }
+    }
+
+    ~ApplyWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        worker_cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    size_t WorkerCount() const noexcept { return total_workers_; }
+
+    void ParallelFor(size_t num_workers,
+                     const std::function<void(size_t)>& fn) {
+        const size_t n = std::min(num_workers, total_workers_);
+        if (n <= 1) {
+            if (n == 1) {
+                fn(0);
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_fn_ = &fn;
+            requested_workers_ = n;
+            remaining_bg_ = n - 1;
+            ++epoch_;
+        }
+        worker_cv_.notify_all();
+        fn(0);
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_cv_.wait(lock, [this] { return remaining_bg_ == 0; });
+        current_fn_ = nullptr;
+    }
+
+   private:
+    void WorkerLoop(size_t worker_id) {
+        uint64_t seen_epoch = 0;
+        while (true) {
+            const std::function<void(size_t)>* fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                worker_cv_.wait(lock, [&] {
+                    return stop_ || (epoch_ != seen_epoch &&
+                                     worker_id < requested_workers_);
+                });
+                if (stop_) {
+                    return;
+                }
+                seen_epoch = epoch_;
+                fn = current_fn_;
+            }
+            if (fn != nullptr) {
+                (*fn)(worker_id);
+            }
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (--remaining_bg_ == 0) {
+                    notify = true;
+                }
+            }
+            if (notify) {
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    size_t total_workers_{1};
+    std::mutex mutex_;
+    std::condition_variable worker_cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    uint64_t epoch_{0};
+    size_t requested_workers_{0};
+    size_t remaining_bg_{0};
+    const std::function<void(size_t)>* current_fn_{nullptr};
+    bool stop_{false};
+};
 
 OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
                            const std::string& cluster_id)
@@ -46,6 +157,18 @@ OpLogApplier::OpLogApplier(MetadataStore* metadata_store,
         LOG(FATAL) << "Invalid cluster_id for OpLogApplier: '" << cluster_id_
                    << "'. Allowed chars: [A-Za-z0-9_.-], max_len=128.";
     }
+}
+
+OpLogApplier::~OpLogApplier() = default;
+
+OpLogApplier::ApplyWorkerPool& OpLogApplier::EnsureWorkerPool() {
+    if (!worker_pool_) {
+        const size_t hw =
+            std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t workers = std::clamp<size_t>(hw, 2, kMaxApplyWorkers);
+        worker_pool_ = std::make_unique<ApplyWorkerPool>(workers);
+    }
+    return *worker_pool_;
 }
 
 bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
@@ -159,6 +282,205 @@ size_t OpLogApplier::ApplyOpLogEntries(const std::vector<OpLogEntry>& entries) {
     return applied_count;
 }
 
+bool OpLogApplier::ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
+                                   uint64_t max_seq, size_t& applied_entries) {
+    applied_entries = 0;
+    const bool can_parallel = metadata_store_->SupportsConcurrentShardApply();
+    size_t idx = 0;
+    while (idx < entries.size()) {
+        const auto& head = entries[idx];
+        if (head.sequence_id > max_seq) {
+            break;
+        }
+        const uint64_t expected =
+            expected_sequence_id_.load(std::memory_order_relaxed);
+        if (IsSequenceOlder(head.sequence_id, expected)) {
+            ++idx;
+            continue;
+        }
+        if (IsSequenceNewer(head.sequence_id, expected)) {
+            return ApplyOpLogEntry(head);
+        }
+        if (!can_parallel || !IsKeyScopedOp(head.op_type)) {
+            if (!ApplyOpLogEntry(head)) {
+                return false;
+            }
+            ++applied_entries;
+            ++idx;
+            continue;
+        }
+
+        // Collect a maximal contiguous run of key-scoped entries with strictly
+        // increasing sequence_ids starting at `expected`.
+        size_t run_end = idx + 1;
+        uint64_t prev_seq = head.sequence_id;
+        while (run_end < entries.size() &&
+               prev_seq != std::numeric_limits<uint64_t>::max()) {
+            const auto& next = entries[run_end];
+            if (next.sequence_id > max_seq ||
+                next.sequence_id != prev_seq + 1 ||
+                !IsKeyScopedOp(next.op_type)) {
+                break;
+            }
+            prev_seq = next.sequence_id;
+            ++run_end;
+        }
+
+        const size_t run_len = run_end - idx;
+        if (run_len < kMinParallelApplyRun) {
+            for (size_t j = idx; j < run_end; ++j) {
+                if (!ApplyOpLogEntry(entries[j])) {
+                    return false;
+                }
+                ++applied_entries;
+            }
+            idx = run_end;
+            continue;
+        }
+
+        auto& pool = EnsureWorkerPool();
+        const size_t workers =
+            std::min(pool.WorkerCount(), std::max<size_t>(1, run_len / 32));
+        if (workers <= 1) {
+            for (size_t j = idx; j < run_end; ++j) {
+                if (!ApplyOpLogEntry(entries[j])) {
+                    return false;
+                }
+                ++applied_entries;
+            }
+            idx = run_end;
+            continue;
+        }
+
+        std::vector<MetadataStore::BatchKeyMutation> mutations(run_len);
+        std::vector<uint8_t> buckets(run_len, 0);
+        std::vector<uint8_t> warn_flags(run_len, 0);
+        std::atomic<size_t> first_error{run_len};
+
+        // Phase 1 (parallel, read-only): validate size, verify checksum,
+        // deserialize PUT_END payload, and compute target shard bucket.
+        pool.ParallelFor(workers, [&](size_t w) {
+            const size_t begin = (run_len * w) / workers;
+            const size_t end = (run_len * (w + 1)) / workers;
+            for (size_t k = begin; k < end; ++k) {
+                if (k >= first_error.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                const auto& e = entries[idx + k];
+                std::string size_reason;
+                if (!ValidateOpLogEntrySize(e, &size_reason) ||
+                    !VerifyOpLogChecksum(e)) {
+                    size_t observed =
+                        first_error.load(std::memory_order_relaxed);
+                    while (k < observed &&
+                           !first_error.compare_exchange_weak(
+                               observed, k, std::memory_order_release,
+                               std::memory_order_relaxed)) {
+                    }
+                    break;
+                }
+                auto& mut = mutations[k];
+                mut.tenant_id = &e.tenant_id;
+                mut.key = &e.object_key;
+                buckets[k] = static_cast<uint8_t>(
+                    metadata_store_->ShardIndexForKey(e.object_key) % workers);
+                if (e.op_type == OpType::PUT_END) {
+                    mut.is_put = true;
+                    if (e.payload.empty()) {
+                        warn_flags[k] = 1;
+                    } else {
+                        MetadataPayload payload;
+                        if (struct_pack::deserialize_to(payload, e.payload) ==
+                            struct_pack::errc::ok) {
+                            mut.metadata = payload.ToStandbyMetadata();
+                        } else {
+                            warn_flags[k] = 2;
+                        }
+                    }
+                } else {
+                    mut.is_put = false;
+                }
+            }
+        });
+
+        const size_t err_offset = first_error.load(std::memory_order_acquire);
+        if (err_offset < run_len) {
+            // Preserve exact serial prefix semantics, error logs, and checksum
+            // metrics up to the first failing entry.
+            for (size_t k = 0; k <= err_offset; ++k) {
+                if (!ApplyOpLogEntry(entries[idx + k])) {
+                    return false;
+                }
+                ++applied_entries;
+            }
+            return false;
+        }
+
+        // Phase 2: scatter into per-worker disjoint-shard buckets in strictly
+        // ascending sequence_id order.
+        std::vector<std::vector<size_t>> worker_indices(workers);
+        const size_t reserve_hint = run_len / workers + 32;
+        for (auto& vec : worker_indices) {
+            vec.reserve(reserve_hint);
+        }
+        for (size_t k = 0; k < run_len; ++k) {
+            if (warn_flags[k] != 0) {
+                const auto& e = entries[idx + k];
+                if (warn_flags[k] == 1) {
+                    LOG(WARNING)
+                        << "OpLogApplier: PUT_END without payload, key="
+                        << e.object_key << ", sequence_id=" << e.sequence_id;
+                } else {
+                    LOG(ERROR)
+                        << "OpLogApplier: failed to deserialize payload for "
+                           "key="
+                        << e.object_key << ", sequence_id=" << e.sequence_id
+                        << ", payload_size=" << e.payload.size();
+                }
+            }
+            worker_indices[buckets[k]].push_back(k);
+        }
+
+        // Phase 3 (parallel, disjoint shards): apply mutations directly to
+        // StandbyMetadataStore shards with zero cross-worker lock contention.
+        pool.ParallelFor(workers, [&](size_t w) {
+            const auto& slice = worker_indices[w];
+            if (slice.empty()) {
+                return;
+            }
+            metadata_store_->ApplyBatchKeyMutations(mutations.data(),
+                                                    slice.data(), slice.size());
+            for (size_t k : slice) {
+                if (mutations[k].remove_missed) {
+                    const auto& e = entries[idx + k];
+                    if (e.op_type == OpType::PUT_REVOKE) {
+                        LOG(WARNING)
+                            << "OpLogApplier: failed to Remove key="
+                            << e.object_key
+                            << " in PUT_REVOKE, sequence_id=" << e.sequence_id
+                            << " (key may not exist)";
+                    } else {
+                        LOG(WARNING)
+                            << "OpLogApplier: failed to Remove key="
+                            << e.object_key << ", sequence_id=" << e.sequence_id
+                            << " (key may not exist)";
+                    }
+                }
+            }
+        });
+
+        const uint64_t last_seq = entries[run_end - 1].sequence_id;
+        expected_sequence_id_.store(last_seq + 1);
+        HAMetricManager::instance().inc_oplog_applied_entries(
+            static_cast<int64_t>(run_len));
+        HAMetricManager::instance().set_oplog_applied_sequence_id(
+            static_cast<int64_t>(last_seq));
+        applied_entries += run_len;
+        idx = run_end;
+    }
+    return true;
+}
+
 uint64_t OpLogApplier::GetExpectedSequenceId() const {
     return expected_sequence_id_.load();
 }
@@ -208,16 +530,17 @@ void OpLogApplier::ApplyPutEnd(const OpLogEntry& entry) {
 
     // Convert to StandbyObjectMetadata and store
     StandbyObjectMetadata metadata = payload.ToStandbyMetadata();
+    const size_t replica_count = metadata.replicas.size();
+    const size_t object_size = metadata.size;
 
     if (!metadata_store_->PutMetadata(entry.tenant_id, entry.object_key,
-                                      metadata)) {
+                                      std::move(metadata))) {
         LOG(ERROR) << "OpLogApplier: failed to PutMetadata key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
     } else {
         VLOG(1) << "OpLogApplier: applied PUT_END, key=" << entry.object_key
                 << ", sequence_id=" << entry.sequence_id
-                << ", replicas=" << metadata.replicas.size()
-                << ", size=" << metadata.size;
+                << ", replicas=" << replica_count << ", size=" << object_size;
     }
 }
 

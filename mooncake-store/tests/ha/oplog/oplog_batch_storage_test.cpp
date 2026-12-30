@@ -1436,6 +1436,60 @@ TEST(OpLogBatchStorageExternalBodyTest,
     EXPECT_EQ(2u, read_back.entries.size());
 }
 
+TEST(OpLogBatchStorageTest,
+     ForEachBatchAfterStreamsExternalBatchesInOrderWithEarlyStop) {
+    FakeHaKvBackend backend;
+    InMemorySnapshotObjectStore object_store;
+    OpLogBatchStorage storage("clusterA", backend, &object_store,
+                              /*external_body_threshold_bytes=*/0);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.InitDurablePrefix(prefix));
+
+    constexpr uint64_t kTotalBatches = 24;
+    for (uint64_t b = 1; b <= kTotalBatches; ++b) {
+        auto batch = MakeBatch(b, (b - 1) * 2 + 1, 2);
+        ASSERT_EQ(ErrorCode::OK,
+                  storage.WriteBatchAndAdvancePrefix(batch, prefix));
+        prefix = {.batch_id = b, .last_seq = b * 2};
+    }
+
+    // Stream all 24 external batches across the bounded sliding window (> 16)
+    // and verify strict ascending batch_id order.
+    std::vector<uint64_t> seen_all;
+    size_t fetched = 0;
+    ASSERT_EQ(ErrorCode::OK,
+              storage.ForEachBatchAfter(0, /*limit=*/64, /*serializable=*/false,
+                                        fetched, [&](OpLogBatchRecord&& batch) {
+                                            seen_all.push_back(batch.batch_id);
+                                            return true;
+                                        }));
+    EXPECT_EQ(kTotalBatches, fetched);
+    ASSERT_EQ(kTotalBatches, seen_all.size());
+    for (uint64_t b = 1; b <= kTotalBatches; ++b) {
+        EXPECT_EQ(b, seen_all[b - 1]);
+    }
+
+    // Delete batch 20's external object, then stop cleanly at batch 10: early
+    // cancellation must succeed without surfacing trailing slot errors.
+    std::string raw_ptr20;
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(BuildBatchRecordKey("clusterA", 20), raw_ptr20));
+    OpLogBatchPointer ptr20;
+    ASSERT_TRUE(DecodeOpLogBatchPointer(raw_ptr20, &ptr20));
+    ASSERT_TRUE(object_store.DeleteObject(ptr20.body_key).has_value());
+
+    std::vector<uint64_t> seen_prefix;
+    fetched = 0;
+    ASSERT_EQ(ErrorCode::OK, storage.ForEachBatchAfter(
+                                 0, /*limit=*/64, /*serializable=*/false,
+                                 fetched, [&](OpLogBatchRecord&& batch) {
+                                     seen_prefix.push_back(batch.batch_id);
+                                     return batch.batch_id < 10;
+                                 }));
+    EXPECT_EQ(kTotalBatches, fetched);
+    ASSERT_EQ(10u, seen_prefix.size());
+    EXPECT_EQ(10u, seen_prefix.back());
+}
 
 #ifdef STORE_USE_ETCD
 TEST(EtcdHaKvBackendDeleteTest, RealEtcdDeleteWhileAppending) {

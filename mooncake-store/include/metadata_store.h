@@ -183,10 +183,41 @@ class MetadataStore {
         return false;
     }
 
+    struct BatchKeyMutation {
+        bool is_put{true};
+        const std::string* tenant_id{nullptr};
+        const std::string* key{nullptr};
+        StandbyObjectMetadata metadata;
+        bool remove_missed{false};
+    };
+
     // NEW: tenant-aware methods (primary API)
     virtual bool PutMetadata(const std::string& tenant_id,
                              const std::string& key,
                              const StandbyObjectMetadata& metadata) = 0;
+    virtual bool PutMetadata(const std::string& tenant_id,
+                             const std::string& key,
+                             StandbyObjectMetadata&& metadata) {
+        return PutMetadata(tenant_id, key,
+                           static_cast<const StandbyObjectMetadata&>(metadata));
+    }
+    virtual bool SupportsConcurrentShardApply() const noexcept { return false; }
+    virtual size_t ShardIndexForKey(std::string_view /*key*/) const noexcept {
+        return 0;
+    }
+    // Applies a worker's slice of key-scoped mutations (all mapped to shards
+    // disjoint from other concurrent workers) in ascending index order.
+    virtual void ApplyBatchKeyMutations(BatchKeyMutation* ops,
+                                        const size_t* indices, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            auto& op = ops[indices[i]];
+            if (op.is_put) {
+                PutMetadata(*op.tenant_id, *op.key, std::move(op.metadata));
+            } else {
+                op.remove_missed = !Remove(*op.tenant_id, *op.key);
+            }
+        }
+    }
     virtual std::optional<StandbyObjectMetadata> GetMetadata(
         const std::string& tenant_id, const std::string& key) const = 0;
     virtual bool Remove(const std::string& tenant_id,

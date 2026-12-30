@@ -80,6 +80,14 @@ class StandbyMetadataStore final : public MetadataStore {
 
     bool PutMetadata(const std::string& tenant_id, const std::string& key,
                      const StandbyObjectMetadata& metadata) override;
+    bool PutMetadata(const std::string& tenant_id, const std::string& key,
+                     StandbyObjectMetadata&& metadata) override;
+    bool SupportsConcurrentShardApply() const noexcept override { return true; }
+    size_t ShardIndexForKey(std::string_view key) const noexcept override {
+        return ShardIndex(key);
+    }
+    void ApplyBatchKeyMutations(BatchKeyMutation* ops, const size_t* indices,
+                                size_t count) override;
     bool RestoreMetadata(const std::string& tenant_id, const std::string& key,
                          const StandbyObjectMetadata& metadata);
     bool Put(const std::string& key,

@@ -266,19 +266,102 @@ ObjectReplicaSnapshot StandbyMetadataStore::SnapshotObjectReplicas() const {
     return snapshot;
 }
 
-bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
-                                       const std::string& key,
-                                       const StandbyObjectMetadata& metadata) {
-    const auto tenant = NormalizeTenantId(tenant_id);
-    auto& shard = shards_[ShardIndex(key)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    auto [it, inserted] = shard.store[tenant].insert_or_assign(key, metadata);
+namespace {
+
+const std::string& NormalizeTenantRef(const std::string& tenant_id) noexcept {
+    return tenant_id.empty() ? TenantId::Default().value() : tenant_id;
+}
+
+template <typename ShardT, typename MetadataT>
+bool PutMetadataIntoShardLocked(ShardT& shard, const std::string& tenant,
+                                const std::string& key, MetadataT&& metadata,
+                                int64_t& key_delta) {
+    auto [it, inserted] = shard.store[tenant].insert_or_assign(
+        key, std::forward<MetadataT>(metadata));
     (void)it;
     if (inserted) {
         ++shard.key_count;
-        total_key_count_.fetch_add(1, std::memory_order_relaxed);
+        ++key_delta;
     }
     return true;
+}
+
+}  // namespace
+
+bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
+                                       const std::string& key,
+                                       const StandbyObjectMetadata& metadata) {
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
+    auto& shard = shards_[ShardIndex(key)];
+    int64_t key_delta = 0;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        PutMetadataIntoShardLocked(shard, tenant, key, metadata, key_delta);
+    }
+    if (key_delta > 0) {
+        total_key_count_.fetch_add(static_cast<size_t>(key_delta),
+                                   std::memory_order_relaxed);
+    }
+    return true;
+}
+
+bool StandbyMetadataStore::PutMetadata(const std::string& tenant_id,
+                                       const std::string& key,
+                                       StandbyObjectMetadata&& metadata) {
+    const std::string& tenant = NormalizeTenantRef(tenant_id);
+    auto& shard = shards_[ShardIndex(key)];
+    int64_t key_delta = 0;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        PutMetadataIntoShardLocked(shard, tenant, key, std::move(metadata),
+                                   key_delta);
+    }
+    if (key_delta > 0) {
+        total_key_count_.fetch_add(static_cast<size_t>(key_delta),
+                                   std::memory_order_relaxed);
+    }
+    return true;
+}
+
+void StandbyMetadataStore::ApplyBatchKeyMutations(BatchKeyMutation* ops,
+                                                  const size_t* indices,
+                                                  size_t count) {
+    int64_t key_delta = 0;
+    for (size_t i = 0; i < count; ++i) {
+        auto& op = ops[indices[i]];
+        const std::string& tenant = NormalizeTenantRef(*op.tenant_id);
+        const std::string& key = *op.key;
+        auto& shard = shards_[ShardIndex(key)];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        if (op.is_put) {
+            PutMetadataIntoShardLocked(shard, tenant, key,
+                                       std::move(op.metadata), key_delta);
+        } else {
+            auto tenant_it = shard.store.find(tenant);
+            if (tenant_it == shard.store.end()) {
+                op.remove_missed = true;
+                continue;
+            }
+            auto obj_it = tenant_it->second.find(key);
+            if (obj_it == tenant_it->second.end()) {
+                op.remove_missed = true;
+                continue;
+            }
+            tenant_it->second.erase(obj_it);
+            --shard.key_count;
+            --key_delta;
+            if (tenant_it->second.empty()) {
+                shard.store.erase(tenant_it);
+            }
+        }
+    }
+    if (key_delta > 0) {
+        total_key_count_.fetch_add(static_cast<size_t>(key_delta),
+                                   std::memory_order_relaxed);
+    } else if (key_delta < 0) {
+        total_key_count_.fetch_sub(static_cast<size_t>(-key_delta),
+                                   std::memory_order_relaxed);
+    }
 }
 
 bool StandbyMetadataStore::RestoreMetadata(

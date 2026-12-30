@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,6 +40,11 @@ class OpLogBatchStorage {
         std::string cluster_id, HaKvBackend& backend,
         SnapshotObjectStore* external_body_store = nullptr,
         std::optional<size_t> external_body_threshold_bytes = std::nullopt);
+    ~OpLogBatchStorage();
+    OpLogBatchStorage(const OpLogBatchStorage&) = delete;
+    OpLogBatchStorage& operator=(const OpLogBatchStorage&) = delete;
+    OpLogBatchStorage(OpLogBatchStorage&&) = delete;
+    OpLogBatchStorage& operator=(OpLogBatchStorage&&) = delete;
 
     ErrorCode InitDurablePrefix(DurablePrefix& prefix);
     ErrorCode ClaimProducerView(ViewVersionId producer_view_version);
@@ -71,6 +78,15 @@ class OpLogBatchStorage {
     ErrorCode ReadBatchesAfter(uint64_t after_batch_id, size_t limit,
                                std::vector<OpLogBatchRecord>& batches,
                                bool serializable = false);
+    // Streams batches strictly in ascending batch_id order, overlapping
+    // bounded concurrent external-body download/decode with `consumer`.
+    // Returning false from `consumer` stops iteration cleanly and cancels any
+    // remaining unfetched batches. `fetched_count` reports the total number of
+    // batch KV entries enumerated across scanned pages.
+    ErrorCode ForEachBatchAfter(
+        uint64_t after_batch_id, size_t limit, bool serializable,
+        size_t& fetched_count,
+        const std::function<bool(OpLogBatchRecord&&)>& consumer);
     ErrorCode FindOldestBatchId(std::optional<uint64_t>& batch_id);
     // Delete an inclusive bounded range of batch IDs from this cluster only.
     // Caller must first publish a reader-visible floor covering the range.
@@ -80,6 +96,9 @@ class OpLogBatchStorage {
     ErrorCode DeleteBatchesInRange(uint64_t first_id, uint64_t last_id);
 
    private:
+    class ExternalIoPool;
+    ExternalIoPool& EnsureIoPool();
+
     bool IsValidClusterId() const;
     ErrorCode WriteBatchAndAdvancePrefixImpl(
         const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
@@ -95,6 +114,7 @@ class OpLogBatchStorage {
     SnapshotObjectStore* external_body_store_{nullptr};
     std::optional<size_t> external_body_threshold_bytes_;
     bool cluster_id_valid_{false};
+    std::unique_ptr<ExternalIoPool> io_pool_;
 };
 
 }  // namespace mooncake

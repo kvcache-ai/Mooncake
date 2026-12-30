@@ -209,15 +209,28 @@ tl::expected<void, std::string> LocalFileSnapshotObjectStore::DownloadString(
             fmt::format("File not found: {}", full_path.string()));
     }
 
-    std::ifstream file(full_path);
+    std::error_code ec;
+    auto file_size = fs::file_size(full_path, ec);
+    if (ec) {
+        return tl::make_unexpected(
+            fmt::format("Failed to get file size: {}, error: {}",
+                        full_path.string(), ec.message()));
+    }
+
+    std::ifstream file(full_path, std::ios::binary);
     if (!file) {
         return tl::make_unexpected(fmt::format(
             "Failed to open file for reading: {}", full_path.string()));
     }
 
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    data = buffer.str();
+    data.resize(file_size);
+    if (file_size > 0) {
+        file.read(data.data(), static_cast<std::streamsize>(file_size));
+        if (!file) {
+            return tl::make_unexpected(fmt::format(
+                "Failed to read string from file: {}", full_path.string()));
+        }
+    }
 
     VLOG(1) << "Successfully downloaded string from: " << full_path;
     return {};

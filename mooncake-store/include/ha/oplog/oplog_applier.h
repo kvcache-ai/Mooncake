@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,9 @@ class OpLogApplier {
     explicit OpLogApplier(MetadataStore* metadata_store,
                           const std::string& cluster_id = std::string());
 
-    ~OpLogApplier() = default;
+    ~OpLogApplier();
+    OpLogApplier(const OpLogApplier&) = delete;
+    OpLogApplier& operator=(const OpLogApplier&) = delete;
 
     /**
      * @brief Apply a single OpLog entry (with ordering checks)
@@ -41,6 +44,16 @@ class OpLogApplier {
      * @return Number of successfully applied entries
      */
     size_t ApplyOpLogEntries(const std::vector<OpLogEntry>& entries);
+
+    /**
+     * @brief Apply a validated batch of entries up to `max_seq` (inclusive).
+     * Uses shard-partitioned parallel validation, deserialization, and apply
+     * for contiguous key-scoped runs when `metadata_store_` supports
+     * concurrent shard apply, while preserving exact serial prefix semantics
+     * on barriers and validation/checksum failures.
+     */
+    bool ApplyOpLogBatch(const std::vector<OpLogEntry>& entries,
+                         uint64_t max_seq, size_t& applied_entries);
 
     /**
      * @brief Get the expected global sequence ID
@@ -66,6 +79,9 @@ class OpLogApplier {
     void LoadSegmentRegistry(const std::vector<StandbySegmentInfo>& segments);
 
    private:
+    class ApplyWorkerPool;
+    ApplyWorkerPool& EnsureWorkerPool();
+
     /**
      * @brief Apply PUT_END operation
      * @param entry OpLog entry
@@ -99,6 +115,8 @@ class OpLogApplier {
 
     // Standby segment registry
     StandbySegmentRegistry segment_registry_;
+
+    std::unique_ptr<ApplyWorkerPool> worker_pool_;
 };
 
 }  // namespace mooncake
