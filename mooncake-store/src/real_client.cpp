@@ -1129,6 +1129,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_ = RpcDrainGuard{};
+    metadata_query_drain_ = RpcDrainGuard{};
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -2029,6 +2030,10 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
+    while (!metadata_query_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(WARNING)
+            << "Waiting for in-flight metadata queries during teardown";
+    }
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
@@ -3409,14 +3414,24 @@ WeightRpcResult<void> RealClient::release_weight_revision_lease(
     return client_->ReleaseWeightRevisionLease(request);
 }
 
-tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
+tl::expected<QueryResult, ErrorCode> RealClient::query_metadata(
     const std::string &key) {
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
+    RpcDrainGuard::ScopedCall inflight(metadata_query_drain_);
+    if (!inflight.ok() || !client_) {
+        LOG(ERROR) << "Client is not initialized or is closing";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto query_result = client_->Query(key);
+    auto ticket = metadata_queries_.Acquire(key);
+    if (!ticket.IsLeader()) return ticket.Result().get();
+    auto result = client_->Query(key);
+    ticket.PublishIfJoined(result);
+    return result;
+}
+
+tl::expected<int64_t, ErrorCode> RealClient::getSize_internal(
+    const std::string &key) {
+    auto query_result = query_metadata(key);
 
     if (!query_result) {
         return tl::unexpected(query_result.error());
@@ -6182,12 +6197,15 @@ std::vector<std::vector<std::vector<int64_t>>> RealClient::get_into_ranges(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> RealClient::batch_query(
     const std::vector<std::string> &keys) {
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
+    RpcDrainGuard::ScopedCall inflight(metadata_query_drain_);
+    if (!inflight.ok() || !client_) {
+        LOG(ERROR) << "Client is not initialized or is closing";
         return std::vector<tl::expected<QueryResult, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    return client_->BatchQuery(keys);
+    return metadata_queries_.RunBatch(keys, [this](const auto &leader_keys) {
+        return client_->BatchQuery(leader_keys);
+    });
 }
 
 tl::expected<RealClient::RangedReadMetadata, ErrorCode>
@@ -7700,19 +7718,15 @@ RealClient::batch_get_into_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string> &keys) {
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
+    RpcDrainGuard::ScopedCall inflight(metadata_query_drain_);
+    if (!inflight.ok() || !client_) {
+        LOG(ERROR) << "Client is not initialized or is closing";
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-
-    if (keys.empty()) {
-        LOG(WARNING) << "Empty keys vector provided to batchIsExist_internal";
-        return std::vector<tl::expected<bool, ErrorCode>>();
-    }
-
-    // Call client BatchIsExist and return the vector<expected> directly
-    return client_->BatchIsExist(keys);
+    return existence_queries_.RunBatch(keys, [this](const auto &leader_keys) {
+        return client_->BatchIsExist(leader_keys);
+    });
 }
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
@@ -10099,7 +10113,7 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
 
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
-    auto query_result = client_->Query(key);
+    auto query_result = query_metadata(key);
     if (!query_result) {
         std::vector<Replica::Descriptor> replica_list = {};
         if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
@@ -10121,7 +10135,7 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
 
 std::map<std::string, std::vector<Replica::Descriptor>>
 RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results = batch_query(keys);
     std::map<std::string, std::vector<Replica::Descriptor>> replica_map;
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Batch query response size mismatch in "
@@ -10143,12 +10157,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
 
 std::vector<CachedQueryResultResponse> RealClient::batch_get_query_results(
     const std::vector<std::string> &keys) {
-    if (!client_) {
-        LOG(ERROR) << "batch_get_query_results: client not initialized";
-        return std::vector<CachedQueryResultResponse>(
-            keys.size(), CachedQueryResultResponse(ErrorCode::INVALID_PARAMS));
-    }
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results = batch_query(keys);
     std::vector<CachedQueryResultResponse> cached_results;
     cached_results.reserve(keys.size());
     if (query_results.size() != keys.size()) {

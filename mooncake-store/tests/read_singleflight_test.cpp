@@ -22,6 +22,52 @@ TEST(ReadSingleFlightTest, SharesOnlyAnActiveRead) {
     EXPECT_TRUE(reads.Acquire("key").IsLeader());
 }
 
+TEST(ReadSingleFlightTest, BatchFetchesDistinctKeysAndKeepsInputOrder) {
+    ReadSingleFlight<std::string, int> reads;
+    const auto fetch = [](const std::vector<std::string>& keys) {
+        EXPECT_EQ(keys, (std::vector<std::string>{"b", "a", "missing"}));
+        return std::vector<int>{2, 1, -1};
+    };
+    EXPECT_EQ(reads.RunBatch({"b", "a", "missing", "b"}, fetch),
+              (std::vector<int>{2, 1, -1, 2}));
+    EXPECT_EQ(reads.RunBatch({"missing", "b"},
+                             [](const auto& keys) {
+                                 EXPECT_EQ(keys, (std::vector<std::string>{
+                                                     "missing", "b"}));
+                                 return std::vector<int>{3, 4};
+                             }),
+              (std::vector<int>{3, 4}));
+}
+
+TEST(ReadSingleFlightTest, BatchPublishesLeadersBeforeWaitingForJoinedKeys) {
+    using namespace std::chrono_literals;
+    ReadSingleFlight<std::string, int> reads;
+    auto earlier_leader = reads.Acquire("shared");
+    std::promise<std::shared_future<int>> owned_result;
+    auto captured = owned_result.get_future();
+    auto batch = std::async(std::launch::async, [&] {
+        return reads.RunBatch(
+            {"shared", "owned", "shared"}, [&](const auto& leader_keys) {
+                EXPECT_EQ(leader_keys, (std::vector<std::string>{"owned"}));
+                owned_result.set_value(reads.Acquire("owned").Result());
+                return std::vector<int>{2};
+            });
+    });
+    const auto captured_status = captured.wait_for(5s);
+    auto published = captured_status == std::future_status::ready
+                         ? captured.get()
+                         : std::shared_future<int>{};
+    const auto own_status = published.valid() ? published.wait_for(5s)
+                                              : std::future_status::deferred;
+    earlier_leader.Publish(1);
+    EXPECT_EQ(captured_status, std::future_status::ready);
+    EXPECT_EQ(own_status, std::future_status::ready);
+    if (published.valid()) {
+        EXPECT_EQ(published.get(), 2);
+    }
+    EXPECT_EQ(batch.get(), (std::vector<int>{1, 2, 1}));
+}
+
 TEST(ReadSingleFlightTest, AbandonedProducerWakesReadersAndAllowsRetry) {
     ReadSingleFlight<std::string, int> reads;
     std::shared_future<int> result;
