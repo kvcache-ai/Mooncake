@@ -278,6 +278,9 @@ class SegmentManager {
     // Like invalidateRemote(), but keeps a shared entry fetched after
     // `fetched_at`: another thread already refreshed it.
     void dropUnlessNewer(SegmentID handle, uint64_t fetched_at);
+    // Drops a completed failure hold or marks an in-flight fetch superseded;
+    // holds shared_mu_.
+    void clearRemoteFetchHoldLocked(SegmentID handle);
     // Queues a background fetch unless one is in flight; holds shared_mu_.
     void startFetchLocked(SegmentID handle);
     void fetchLoop();
@@ -335,6 +338,8 @@ class SegmentManager {
     };
     struct RemoteFetchState {
         bool inflight = false;
+        bool stale = false;
+        uint64_t version = 0;
         uint64_t failed_at = 0;
         Status error;
     };
