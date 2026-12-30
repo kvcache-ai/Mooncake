@@ -2,18 +2,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mooncake_store_core::{
-    CasResult, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
-    ColdBackingRouteFilter, ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate,
-    ColdTierPutDeviceResult, ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend,
-    NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain,
-    RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
-    TenantObjectAccounting, TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome,
-    TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest, TenantQuotaReservation,
-    TenantQuotaReservationOutcome, TenantQuotaReservationRequest, TenantQuotaState,
+    ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId, ColdBackingRouteFilter,
+    ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
+    ColdTierUsageDelta, HandoffPlan, LogicalObjectId, MetadataBackend, NamespaceScope, ObjectKey,
+    ObjectRoute, Result, ReuseIdentity, RoutePolicy, RoutePolicyDomain, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError, TenantObjectAccounting,
+    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
+    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
+    TenantQuotaReservationRequest, TenantQuotaState,
 };
+use mooncake_store_core::{RouteStore, RouteWriteResult};
 
 use super::registry;
 use super::ProfilingSpan;
+
+pub(crate) fn observe_route_store(routes: Arc<dyn RouteStore>) -> Arc<dyn RouteStore> {
+    observe_route_store_with_registry(routes, registry::global_metrics_registry().clone())
+}
+
+pub(super) fn observe_route_store_with_registry(
+    routes: Arc<dyn RouteStore>,
+    registry: registry::SharedMetricsRegistry,
+) -> Arc<dyn RouteStore> {
+    Arc::new(ObservedBackend {
+        backend: routes.route_store_kind(),
+        inner: routes,
+        registry,
+    })
+}
 
 pub(crate) fn observe_metadata_backend(
     metadata: Arc<dyn MetadataBackend>,
@@ -28,20 +44,27 @@ pub(crate) fn observe_metadata_backend_with_registry(
     if metadata.metrics_observed() {
         return metadata;
     }
-    Arc::new(ObservedMetadataBackend {
-        backend: metadata.backend_kind(),
-        inner: metadata,
-        registry,
-    })
+    ObservedBackend::new(metadata, registry)
 }
 
-struct ObservedMetadataBackend {
+struct ObservedBackend<B: ?Sized> {
     backend: &'static str,
-    inner: Arc<dyn MetadataBackend>,
+    inner: Arc<B>,
     registry: registry::SharedMetricsRegistry,
 }
 
-impl ObservedMetadataBackend {
+impl<B: ?Sized> ObservedBackend<B> {
+    fn new(inner: Arc<B>, registry: registry::SharedMetricsRegistry) -> Arc<Self>
+    where
+        B: MetadataBackend,
+    {
+        Arc::new(Self {
+            backend: inner.backend_kind(),
+            inner,
+            registry,
+        })
+    }
+
     fn observe<T>(&self, operation: &'static str, call: impl FnOnce() -> Result<T>) -> Result<T> {
         let profiling_span = ProfilingSpan::start_metadata(self.backend, operation);
         let _inflight =
@@ -102,12 +125,102 @@ pub(super) fn metadata_result_label<T>(result: &Result<T>) -> &'static str {
         Err(StoreError::Unsupported(_)) => "unsupported",
         Err(StoreError::Allocator(_)) => "allocator_error",
         Err(StoreError::Metadata(_)) => "metadata_error",
+        Err(StoreError::RouteCasUnknown(_)) => "route_cas_unknown",
         Err(StoreError::Transport(_)) => "transport_error",
         Err(StoreError::Backpressure(_)) => "backpressure",
     }
 }
 
-impl MetadataBackend for ObservedMetadataBackend {
+impl RouteStore for ObservedBackend<dyn RouteStore> {
+    fn compare_exchange(
+        &self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> Result<RouteWriteResult> {
+        self.observe("compare_and_swap_object_route", || {
+            let write = self.inner.compare_exchange(key, expected, next)?;
+            registry::record_route_cas(if write.applied { "ok" } else { "conflict" });
+            Ok(write)
+        })
+    }
+
+    fn bound_route_tenant(&self) -> Option<&str> {
+        self.inner.bound_route_tenant()
+    }
+
+    fn route_store_kind(&self) -> &'static str {
+        self.backend
+    }
+
+    fn list_object_routes_by_nof_backing(
+        &self,
+        filter: &mooncake_store_core::NofBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_object_routes_by_nof_backing", || {
+            self.inner.list_object_routes_by_nof_backing(filter)
+        })
+    }
+
+    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        self.observe("get_object_route", || self.inner.get_object_route(key))
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        self.observe("get_object_routes", || self.inner.get_object_routes(keys))
+    }
+
+    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_object_routes", || self.inner.list_object_routes())
+    }
+
+    fn list_object_routes_by_cold_backing_page(
+        &self,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        self.observe("list_object_routes_by_cold_backing_page", || {
+            self.inner
+                .list_object_routes_by_cold_backing_page(device_id, cursor, limit)
+        })
+    }
+
+    fn list_object_routes_by_cold_backing(
+        &self,
+        filter: &ColdBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_object_routes_by_cold_backing", || {
+            self.inner.list_object_routes_by_cold_backing(filter)
+        })
+    }
+
+    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_object_routes_in_scope", || {
+            self.inner.list_object_routes_in_scope(scope)
+        })
+    }
+
+    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
+        self.observe("get_object_route_by_id", || {
+            self.inner.get_object_route_by_id(object_id)
+        })
+    }
+
+    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+        self.observe("list_reuse_candidates", || {
+            self.inner.list_reuse_candidates(reuse)
+        })
+    }
+
+    fn for_route_tenant(&self, tenant: &str) -> Option<Arc<dyn RouteStore>> {
+        self.inner
+            .for_route_tenant(tenant)
+            .map(|metadata| observe_route_store_with_registry(metadata, self.registry.clone()))
+    }
+}
+
+impl<B: MetadataBackend + ?Sized> MetadataBackend for ObservedBackend<B> {
     fn route_namespace(&self) -> String {
         self.inner.route_namespace()
     }
@@ -127,7 +240,7 @@ impl MetadataBackend for ObservedMetadataBackend {
     fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
         self.inner
             .for_tenant(tenant)
-            .map(|metadata| observe_metadata_backend_with_registry(metadata, self.registry.clone()))
+            .map(|view| observe_metadata_backend_with_registry(view, self.registry.clone()))
     }
 
     fn upsert_client_lease(&self, lease: &ClientLease) -> Result<()> {
@@ -169,6 +282,22 @@ impl MetadataBackend for ObservedMetadataBackend {
         self.observe("list_live_clients", || self.inner.list_live_clients())
     }
 
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        self.observe("list_live_clients_page", || {
+            self.inner.list_live_clients_page(cursor, limit)
+        })
+    }
+
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
+        self.observe("list_live_clients", || {
+            self.inner.list_live_clients_bounded(limit)
+        })
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         self.observe("publish_segment", || self.inner.publish_segment(segment))
     }
@@ -199,57 +328,6 @@ impl MetadataBackend for ObservedMetadataBackend {
     ) -> Result<()> {
         self.observe("update_segment_state", || {
             self.inner.update_segment_state(owner, segment, next)
-        })
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        self.observe("get_object_route", || self.inner.get_object_route(key))
-    }
-
-    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
-        self.observe("get_object_routes", || self.inner.get_object_routes(keys))
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        self.observe("list_object_routes", || self.inner.list_object_routes())
-    }
-
-    fn list_object_routes_by_cold_backing(
-        &self,
-        filter: &ColdBackingRouteFilter,
-    ) -> Result<Vec<ObjectRoute>> {
-        self.observe("list_object_routes_by_cold_backing", || {
-            self.inner.list_object_routes_by_cold_backing(filter)
-        })
-    }
-
-    fn list_object_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
-        self.observe("list_object_routes_in_scope", || {
-            self.inner.list_object_routes_in_scope(scope)
-        })
-    }
-
-    fn get_object_route_by_id(&self, object_id: &LogicalObjectId) -> Result<Option<ObjectRoute>> {
-        self.observe("get_object_route_by_id", || {
-            self.inner.get_object_route_by_id(object_id)
-        })
-    }
-
-    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Result<Vec<ObjectRoute>> {
-        self.observe("list_reuse_candidates", || {
-            self.inner.list_reuse_candidates(reuse)
-        })
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        self.observe("compare_and_swap_object_route", || {
-            self.inner
-                .compare_and_swap_object_route(key, expected, next)
         })
     }
 
@@ -339,6 +417,16 @@ impl MetadataBackend for ObservedMetadataBackend {
     ) -> Result<Vec<Option<TenantPolicy>>> {
         self.observe("get_tenant_policies", || {
             self.inner.get_tenant_policies(scopes)
+        })
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        self.observe("list_tenants_page", || {
+            self.inner.list_tenants_page(cursor, limit)
         })
     }
 

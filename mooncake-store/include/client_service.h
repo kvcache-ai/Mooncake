@@ -42,6 +42,9 @@ struct SharedKvIORequest;
 class PutOperation;
 class DistributedStorageBackend;
 class RealClient;
+// Defined in config/egm_store_pool_config.h; only referenced by pointer here
+// so a public header does not depend on a private one.
+struct EgmStorePoolConfig;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -167,6 +170,10 @@ class Client {
      * @param master_server_entry The entry of master server (IP:Port of master
      *        address for non-HA mode, or <backend>://connstring for HA mode,
      *        e.g. etcd://IP:Port;IP:Port;...;IP:Port)
+     * @param egm_config Already validated EGM pool selection. Optional; when
+     *        null an MNNVL setup is validated against the environment. A
+     *        caller that resolved egm_numa_nodes from its own config must pass
+     *        it here, otherwise MC_FABRIC_NUMA overrides that explicit list.
      * @return std::optional containing a shared_ptr to Client if successful,
      * std::nullopt otherwise
      */
@@ -178,7 +185,8 @@ class Client {
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         std::map<std::string, std::string> labels = {},
         const std::string& tenant_id = "default",
-        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
+        const EgmStorePoolConfig* egm_config = nullptr);
 
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
@@ -379,7 +387,15 @@ class Client {
     tl::expected<void, ErrorCode> Put(
         const ObjectKey& key, std::vector<Slice>& slices,
         const ReplicateConfig& config,
-        const WriteBufferStager& prepare_memory = {});
+        const WriteBufferStager& prepare_memory = {},
+        bool require_direct = false);
+
+    // Strict registered-source writes use classic RDMA and physically drain
+    // before returning, including errors. The ordinary Put ABI is unchanged.
+    tl::expected<void, ErrorCode> Put(const ObjectKey& key,
+                                      std::vector<Slice>& slices,
+                                      const ReplicateConfig& config,
+                                      bool require_direct);
 
     /**
      * @brief Batch put data with replication
@@ -552,6 +568,23 @@ class Client {
                                                          bucket_ends);
     }
 
+    // Per-segment bookkeeping for the staged strict-MNNVL mount.
+    struct MnnvlMountState {
+        std::atomic<bool> cleanup_confirmed{true};
+        UUID id{};
+        // These stages are protected by mounted_segments_mutex_.
+        bool publication_pending = false;
+        bool registration_pending = false;
+        bool remountable = false;
+        // Mapping extent recorded by the allocator that produced the range
+        // (zero = discover it through the driver). Store-allocated HOST_NUMA
+        // VMM memory needs it: cuMemGetAddressRange is only documented for
+        // cuMemAlloc/cuMemAllocPitch and can report a zero base for a VMM
+        // mapping, which would reject a valid Fabric export.
+        uint64_t allocation_base = 0;
+        size_t allocation_length = 0;
+    };
+
     /**
      * @brief Registers a memory segment to master for allocation
      * @param buffer Memory buffer to register
@@ -560,7 +593,8 @@ class Client {
      */
     tl::expected<void, ErrorCode> MountSegment(
         const void* buffer, size_t size, const std::string& protocol = "tcp",
-        const std::string& location = kWildcardLocation);
+        const std::string& location = kWildcardLocation,
+        std::shared_ptr<MnnvlMountState> cleanup_state = {});
 
     /**
      * @brief Unregisters a memory segment from master
@@ -577,7 +611,14 @@ class Client {
      */
     tl::expected<UUID, ErrorCode> MountSegmentAndGetId(
         const void* buffer, size_t size, const std::string& protocol = "tcp",
-        const std::string& location = kWildcardLocation);
+        const std::string& location = kWildcardLocation,
+        std::shared_ptr<MnnvlMountState> cleanup_state = {});
+
+    // Stop Store-owned submissions before removing EGM visibility/backing.
+    void StopStoreWorkers();
+    std::shared_ptr<TransferEngine> GetTransferEngine() const {
+        return transfer_engine_;
+    }
 
     /**
      * @brief Unmounts a segment by its UUID.
@@ -637,6 +678,14 @@ class Client {
 
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request);
     WeightRpcResult<WeightRevisionMetadata> CommitWeightImport(
         const CommitWeightImportRequest& request);
     WeightRpcResult<WeightRevisionMetadata> AbortWeightImport(
@@ -936,10 +985,23 @@ class Client {
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
+    [[nodiscard]] bool SupportsStrictDirectRead() const {
+        return transfer_engine_ && !transfer_engine_->isUsingTent();
+    }
+
+    [[nodiscard]] bool SupportsExternalBufferRegistration() const {
+        return owns_transfer_engine_ && SupportsStrictDirectRead();
+    }
+
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
-        return transfer_engine_ && !transfer_engine_->isUsingTent() &&
+        return SupportsStrictDirectRead() &&
                transfer_engine_->getTransport(protocol) != nullptr;
     }
+
+    // Check the TE segment used for routing, not the Store allocator's
+    // protocol hint (which may still contain its historical TCP default).
+    [[nodiscard]] bool CanReadDirectToDevice(const Replica::Descriptor& replica,
+                                             bool destination_registered) const;
 
     [[nodiscard]] bool CanUseLocalMemcpy(const std::string& endpoint) const {
         return transfer_submitter_ != nullptr &&
@@ -1125,8 +1187,11 @@ class Client {
         const std::string& master_server_entry,
         const std::shared_ptr<TransferEngine>& transfer_engine,
         std::map<std::string, std::string> labels, const std::string& tenant_id,
-        std::shared_ptr<NVMeoFInitiator> nof_initiator);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        const EgmStorePoolConfig* egm_config = nullptr);
 
+    bool CanTransferDirectMemory(const Replica::Descriptor& replica,
+                                 bool registered, bool allow_nvlink) const;
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1182,7 +1247,7 @@ class Client {
     // result of each such replica, in order.
     std::vector<std::pair<ReplicaType, ErrorCode>> WriteMemoryAndNofReplicas(
         const std::vector<Replica::Descriptor>& replicas,
-        std::vector<Slice>& slices);
+        std::vector<Slice>& slices, bool require_direct = false);
     ErrorCode TransferRead(
         const Replica::Descriptor& replica_descriptor,
         std::vector<Slice>& slices,
@@ -1308,6 +1373,7 @@ class Client {
 
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
+    bool owns_transfer_engine_ = true;
     std::unique_ptr<store::GatherReadService> gather_service_;
     // Protects only gather_endpoint_; never held across an RPC.
     std::mutex gather_endpoint_mutex_;
@@ -1330,6 +1396,25 @@ class Client {
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
+    std::unordered_map<UUID, std::shared_ptr<MnnvlMountState>,
+                       boost::hash<UUID>>
+        mnnvl_mount_states_;
+    std::mutex stop_workers_mutex_;
+    bool store_workers_stopped_ = false;
+    friend class EgmStoreLifecycleTestPeer;
+    // Fault injection is confined to the test peer; production uses TE/Master.
+    struct MnnvlLifecycleOps {
+        std::function<int(void*, size_t, const std::string&)> register_memory;
+        // Export confirmation, used only with an injected fake engine: the
+        // real engine rejects a registration that published no export.
+        std::function<bool(void*, size_t)> exported;
+        std::function<tl::expected<void, ErrorCode>(const Segment&)> mount;
+        std::function<tl::expected<void, ErrorCode>(const UUID&)> unmount;
+        std::function<int(void*)> unregister_memory;
+        std::function<int()> drain;
+    };
+    std::unique_ptr<MnnvlLifecycleOps> mnnvl_ops_for_test_;
+    tl::expected<void, ErrorCode> CleanupMnnvlMount(const Segment& segment);
 
     // Segments in graceful unmount: readable by remote peers, not allocatable
     // locally. TE MR remains registered until master confirms removal.

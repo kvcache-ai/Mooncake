@@ -146,6 +146,7 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
 
     cudaError_t closeIpcMemHandle(void* address, int) const override {
         closed.push_back({address, g_current_device});
+        if (closed.size() == fail_close_on_call) return cudaErrorUnknown;
         return close_result;
     }
 
@@ -168,6 +169,7 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
     mutable std::vector<int> opened_devices;
     mutable std::vector<void*> copied_dsts;
     mutable std::vector<Close> closed;
+    size_t fail_close_on_call = 0;
     cudaError_t close_result = cudaSuccess;
 };
 
@@ -651,6 +653,77 @@ TEST_F(NvlinkSubmitAtomicityTest, ReplacedMappingIsUnmappedOnceUnpinned) {
         {reinterpret_cast<void*>(handleMapping(1, 0)), 0}};
     EXPECT_EQ(policy_->closed, expected);
     EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, QuiescentResetReleasesActiveAndRetired) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    publishRemoteBuffer(2);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+
+    ASSERT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment + 1), 0);
+    EXPECT_EQ(closeCalls(), 0u);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(closeCalls(), 2u);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(2, 0) + kRemoteOffset);
+    EXPECT_EQ(policy_->open_calls, 3);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, ResetDefersPinnedMappingUntilCompletion) {
+    auto batch_id = batches_->allocateBatchID(1);
+    g_stream_query_result = cudaErrorNotReady;
+    ASSERT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::WAITING);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(closeCalls(), 0u);
+
+    g_stream_query_result = cudaSuccess;
+    ASSERT_EQ(poll(batch_id, 0), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(closeCalls(), 1u);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, PartialResetDoesNotDoubleCloseOnRetry) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 1),
+              0);
+
+    g_current_device = 0;
+    policy_->fail_close_on_call = 2;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(closeCalls(), 2u);
+
+    policy_->fail_close_on_call = 0;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    ASSERT_EQ(closeCalls(), 3u);
+    EXPECT_EQ(policy_->closed[1], policy_->closed[2]);
+    EXPECT_NE(policy_->closed[0].address, policy_->closed[2].address);
+    EXPECT_EQ(g_current_device, 0);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 1),
+              0);
+    EXPECT_EQ(policy_->open_calls, 4);
 }
 
 TEST(NvlinkRemapIdleWindowTest, InvalidValuesFallBackToTheDefault) {

@@ -7,15 +7,17 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     CompatibilityDescriptor, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
-    ReplicaTier, Result as StoreResult, RouteCasRequest, RouteDirectory, RouteState, RouteVersion,
-    SegmentName, StoreError,
+    ReplicaTier, Result as StoreResult, RouteState, RouteUpdate as RouteCasRequest,
+    RouteUpdateResult as CasResult, RouteVersion, SegmentName, StoreError,
 };
+use mooncake_store_route::RouteDirectory;
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::transport::TestTransport;
 use parking_lot::Mutex;
 
+use crate::control_plane::MigrationService;
 use crate::{
     MooncakeCompatibilityFacade, ObjectRef, PutRequest, ReplicationPolicy, RouteControlMode,
     StoreClient, StoreClientBuilder, StoreTransport, StoreTransportFactory,
@@ -23,7 +25,7 @@ use crate::{
 
 use super::super::{
     ExplicitMigrationMode, ExplicitMigrationPlan, LocalMigrationAdapter, MigrationExecutionRecord,
-    MigrationService, MigrationWorkItem, ReplicaReadSelector,
+    MigrationWorkItem, ReplicaReadSelector,
 };
 use super::*;
 
@@ -971,7 +973,7 @@ fn explicit_copy_migration_same_key_same_source_only_one_concurrent_commit_wins(
         inner,
         "default::explicit-copy-race-key",
     ));
-    let metadata: Arc<dyn mooncake_store_core::MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let store_a_transport = Arc::new(TestTransport::new("explicit-copy-race-store-a"));
     let store_b_transport = Arc::new(store_a_transport.peer("explicit-copy-race-store-b"));
     let store_c_transport = Arc::new(store_a_transport.peer("explicit-copy-race-store-c"));
@@ -1178,6 +1180,82 @@ fn explicit_copy_migration_same_key_same_source_only_one_concurrent_commit_wins(
 }
 
 #[test]
+fn store_coordinates_remote_migration_without_admin() {
+    use crate::migration::{
+        RouteMigrationMode, RouteMigrationTaskState, RouteMigrationTaskSubmitRequest,
+    };
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let origin = Arc::new(TestTransport::new("node-task-source-segment"));
+    let target = Arc::new(origin.peer("node-task-target-segment"));
+    let source = StoreClientBuilder::new(metadata.clone(), "node-task-source")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(origin.clone())
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap();
+    let executor = StoreClientBuilder::new(metadata, "node-task-target")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(target)
+        .transport_factory(origin.factory())
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap();
+    source.register_local_memory().unwrap();
+    executor.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&source, &executor]);
+    let key = "node-task-key";
+    seed_put(&source, key, b"coordinated-move");
+    let target = executor.segment_name().unwrap();
+    let request = RouteMigrationTaskSubmitRequest {
+        authority: source.runtime_id().stable_id.0.clone(),
+        task_executor: executor.runtime_id().stable_id.0.clone(),
+        tenant: "default".into(),
+        domain: None,
+        object_set: None,
+        key: key.into(),
+        source_segment: source.segment_name().unwrap().0,
+        target_segments: vec![target.0.clone()],
+        max_retries: Some(2),
+    };
+    let submitted = source
+        .submit_route_migration_task(RouteMigrationMode::Move, request)
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        let task = source.get_route_migration_task(&submitted.task_id).unwrap();
+        assert_ne!(
+            task.state,
+            RouteMigrationTaskState::Failed,
+            "{}",
+            task.last_error
+        );
+        if task.state == RouteMigrationTaskState::Succeeded {
+            assert_eq!(task.attempts, 1);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "stuck migration: {task:?}"
+        );
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(source.list_route_migration_tasks().unwrap().count, 1);
+    assert!(executor
+        .list_route_migration_tasks()
+        .unwrap()
+        .tasks
+        .is_empty());
+    let route = source.query_route(key).unwrap().unwrap();
+    assert_eq!(route.replicas.len(), 1);
+    assert_eq!(route.replicas[0].segment_name, target);
+    assert_eq!(executor.get(key).unwrap(), b"coordinated-move");
+}
+
+#[test]
 fn control_plane_submit_migration_task_executes_explicit_move() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let store_a_transport = Arc::new(TestTransport::new("cp-move-store-a-segment"));
@@ -1239,7 +1317,7 @@ fn control_plane_submit_migration_task_executes_explicit_move() {
         .0;
     let executor_lease = store_b.lease();
     let execution_id = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1262,7 +1340,8 @@ fn control_plane_submit_migration_task_executes_explicit_move() {
     let started = Instant::now();
     loop {
         let state = reader
-            .control_client
+            .remote
+            .test_rpc()
             .get_migration_execution_status(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1386,7 +1465,7 @@ fn control_plane_submit_migration_task_executes_explicit_copy_to_multiple_target
         .0;
     let executor_lease = store_b.lease();
     let execution_id = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1409,7 +1488,8 @@ fn control_plane_submit_migration_task_executes_explicit_copy_to_multiple_target
     let started = Instant::now();
     loop {
         let state = reader
-            .control_client
+            .remote
+            .test_rpc()
             .get_migration_execution_status(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1540,7 +1620,7 @@ fn control_plane_submit_migration_task_executes_explicit_copy_to_multiple_target
         .0;
     let executor_lease = store_b.lease();
     let execution_id = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1563,7 +1643,7 @@ fn control_plane_submit_migration_task_executes_explicit_copy_to_multiple_target
     let started = Instant::now();
     loop {
         let detail = reader
-            .control_client
+            .remote
             .get_migration_execution_status_detail(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1682,7 +1762,7 @@ fn control_plane_submit_migration_task_surfaces_failed_execution_status_detail()
     let source_segment = current.replicas[0].segment_name.0.clone();
     let executor_lease = store_b.lease();
     let execution_id = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1705,7 +1785,7 @@ fn control_plane_submit_migration_task_surfaces_failed_execution_status_detail()
     let started = Instant::now();
     let detail = loop {
         let detail = reader
-            .control_client
+            .remote
             .get_migration_execution_status_detail(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1762,6 +1842,7 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
     ));
     let adapter = LocalMigrationAdapter {
         executor_stable_id: ClientStableId::new("closed-executor"),
+        executor_epoch: 1,
         executions: executions.clone(),
         next_execution_id: Arc::new(AtomicU64::new(1)),
         task_sender,
@@ -1788,7 +1869,7 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
 
     let record = executions
         .lock()
-        .get("closed-executor-1")
+        .get("closed-executor-e1-1")
         .cloned()
         .expect("failed submission should still leave an execution record");
     assert_eq!(
@@ -1800,6 +1881,71 @@ fn local_migration_adapter_marks_failed_when_worker_channel_is_closed() {
         record.last_error.contains("not accepting new tasks"),
         "unexpected last_error: {}",
         record.last_error
+    );
+}
+
+#[test]
+fn local_migration_adapter_scopes_execution_ids_by_epoch() {
+    let (sender_e1, _receiver_e1) = mpsc::channel::<MigrationWorkItem>();
+    let (sender_e2, _receiver_e2) = mpsc::channel::<MigrationWorkItem>();
+    let executions_e1 = Arc::new(Mutex::new(
+        BTreeMap::<String, MigrationExecutionRecord>::new(),
+    ));
+    let executions_e2 = Arc::new(Mutex::new(
+        BTreeMap::<String, MigrationExecutionRecord>::new(),
+    ));
+    let adapter_e1 = LocalMigrationAdapter {
+        executor_stable_id: ClientStableId::new("shared-executor"),
+        executor_epoch: 1,
+        executions: executions_e1,
+        next_execution_id: Arc::new(AtomicU64::new(1)),
+        task_sender: sender_e1,
+    };
+    let adapter_e2 = LocalMigrationAdapter {
+        executor_stable_id: ClientStableId::new("shared-executor"),
+        executor_epoch: 2,
+        executions: executions_e2.clone(),
+        next_execution_id: Arc::new(AtomicU64::new(1)),
+        task_sender: sender_e2,
+    };
+    let request = crate::control_plane::pb::SubmitMigrationTaskRequest {
+        namespace: "default".to_string(),
+        authority: "shared-executor".to_string(),
+        tenant: "default".to_string(),
+        key: "k1".to_string(),
+        mode: crate::control_plane::pb::MigrationMode::Move as i32,
+        source_segment: "source-segment".to_string(),
+        target_segments: vec!["target-segment".to_string()],
+        task_executor: "shared-executor".to_string(),
+        max_retries: 1,
+        domain: String::new(),
+        object_set: String::new(),
+    };
+
+    let id_e1 = MigrationService::submit_task(&adapter_e1, &request).expect("epoch 1 submit");
+    let id_e2 = MigrationService::submit_task(&adapter_e2, &request).expect("epoch 2 submit");
+
+    assert_eq!(id_e1, "shared-executor-e1-1");
+    assert_eq!(id_e2, "shared-executor-e2-1");
+    assert_ne!(id_e1, id_e2);
+
+    // Simulate epoch 2's execution succeeding; polling epoch 1's id against epoch 2 must still return NotFound.
+    executions_e2.lock().insert(
+        id_e2.clone(),
+        MigrationExecutionRecord {
+            state: crate::control_plane::pb::MigrationExecutionState::Succeeded,
+            attempts: 1,
+            last_error: String::new(),
+        },
+    );
+    let err = MigrationService::get_execution_status(&adapter_e2, &id_e1)
+        .expect_err("successor epoch must not match prior epoch execution id");
+    assert!(matches!(err, StoreError::NotFound(_)));
+    let status_e2 = MigrationService::get_execution_status(&adapter_e2, &id_e2)
+        .expect("epoch 2 status lookup should succeed");
+    assert_eq!(
+        status_e2.state,
+        crate::control_plane::pb::MigrationExecutionState::Succeeded
     );
 }
 
@@ -1868,7 +2014,7 @@ fn control_plane_submit_migration_task_recovers_after_executor_panic() {
     let executor_lease = store_b.lease();
 
     let first_execution = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1890,7 +2036,7 @@ fn control_plane_submit_migration_task_recovers_after_executor_panic() {
     let started = Instant::now();
     let first_detail = loop {
         let detail = reader
-            .control_client
+            .remote
             .get_migration_execution_status_detail(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1923,7 +2069,7 @@ fn control_plane_submit_migration_task_recovers_after_executor_panic() {
     );
 
     let second_execution = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -1945,7 +2091,8 @@ fn control_plane_submit_migration_task_recovers_after_executor_panic() {
     let second_started = Instant::now();
     loop {
         let state = reader
-            .control_client
+            .remote
+            .test_rpc()
             .get_migration_execution_status(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -1985,7 +2132,7 @@ fn control_plane_submit_copy_task_same_key_only_one_executor_wins() {
         inner,
         "default::cp-concurrent-key",
     ));
-    let metadata: Arc<dyn mooncake_store_core::MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let store_a_transport = Arc::new(TestTransport::new("cp-concurrent-store-a"));
     let executor_factory = store_a_transport.factory();
     let store_b_transport = Arc::new(store_a_transport.peer("cp-concurrent-store-b"));
@@ -2074,7 +2221,7 @@ fn control_plane_submit_copy_task_same_key_only_one_executor_wins() {
     let executor_lease_c = store_c.lease();
     blocking.arm_blocked_cas();
     let execution_id_b = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease_b,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -2093,7 +2240,7 @@ fn control_plane_submit_copy_task_same_key_only_one_executor_wins() {
         )
         .expect("migration task submit to executor b should succeed");
     let execution_id_c = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease_c,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -2123,7 +2270,7 @@ fn control_plane_submit_copy_task_same_key_only_one_executor_wins() {
     let started = Instant::now();
     let detail_b = loop {
         let detail = reader
-            .control_client
+            .remote
             .get_migration_execution_status_detail(
                 &executor_lease_b,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -2150,7 +2297,7 @@ fn control_plane_submit_copy_task_same_key_only_one_executor_wins() {
     };
     let detail_c = loop {
         let detail = reader
-            .control_client
+            .remote
             .get_migration_execution_status_detail(
                 &executor_lease_c,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {
@@ -2298,7 +2445,7 @@ fn control_plane_submit_migration_task_preserves_namespace_scope() {
         .0;
     let executor_lease = store_b.lease();
     let execution_id = reader
-        .control_client
+        .remote
         .submit_migration_task(
             &executor_lease,
             crate::control_plane::pb::SubmitMigrationTaskRequest {
@@ -2321,7 +2468,8 @@ fn control_plane_submit_migration_task_preserves_namespace_scope() {
     let started = Instant::now();
     loop {
         let state = reader
-            .control_client
+            .remote
+            .test_rpc()
             .get_migration_execution_status(
                 &executor_lease,
                 crate::control_plane::pb::GetMigrationExecutionStatusRequest {

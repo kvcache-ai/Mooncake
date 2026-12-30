@@ -506,9 +506,9 @@ impl StoreDispatcher {
     }
 
     pub fn evacuate_owned_replicas(&self) -> Result<usize, StoreError> {
-        if self.health.snapshot_lease().state != ClientLifecycleState::Draining {
-            self.enter_draining()?;
-        }
+        mooncake_store_lifecycle::prepare_evacuation(self.health.snapshot_lease().state, || {
+            self.enter_draining()
+        })?;
         self.run(|client| client.evacuate_owned_replicas_when_draining())
     }
 
@@ -516,9 +516,9 @@ impl StoreDispatcher {
         &self,
         runtime: ClientRuntimeId,
     ) -> Result<usize, StoreError> {
-        if self.health.snapshot_lease().state != ClientLifecycleState::Draining {
-            self.enter_draining()?;
-        }
+        mooncake_store_lifecycle::prepare_evacuation(self.health.snapshot_lease().state, || {
+            self.enter_draining()
+        })?;
         self.run(move |client| client.evacuate_owned_replicas_to_runtime_when_draining(&runtime))
     }
 
@@ -574,6 +574,20 @@ impl StoreDispatcher {
         F: FnOnce(&StoreClient) -> Result<T, StoreError> + Send + 'static,
     {
         self.executor.block_on(self.run_async(f))
+    }
+
+    /// Run a synchronous operation while allowing it to borrow its caller's buffers.
+    ///
+    /// The regular `run` path uses a timed blocking task. A timeout returns before that
+    /// task necessarily stops, so it cannot safely carry a borrowed buffer. This path
+    /// executes the closure before returning and is reserved for synchronous callers
+    /// that keep such buffers alive for the duration of the call.
+    pub fn run_borrowed<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&StoreClient) -> Result<T, StoreError>,
+    {
+        self.ensure_open()?;
+        f(self.client.as_ref())
     }
 
     pub(crate) fn run_with_timeout<T, F>(
@@ -1735,7 +1749,7 @@ fn soft_get_status(error: &StoreError) -> i64 {
         StoreError::NotFound(_) => -1,
         StoreError::InvalidState(_) => -2,
         StoreError::Metadata(_) => -3,
-        StoreError::Transport(_) => -4,
+        StoreError::Transport(_) | StoreError::RouteCasUnknown(_) => -4,
         StoreError::Conflict(_) | StoreError::QuotaExceeded { .. } => -5,
         StoreError::StaleEpoch(_) => -6,
         StoreError::Unsupported(_) => -7,

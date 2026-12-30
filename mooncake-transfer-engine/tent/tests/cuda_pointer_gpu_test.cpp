@@ -42,6 +42,71 @@ TEST(CudaPointerGpuTest, CrossDeviceStreamCreationRestoresCallerDevice) {
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream.get()));
 }
 
+TEST(CudaPointerGpuTest, StreamPoolRestoresCustomAndNullContexts) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Requires two visible CUDA devices";
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+
+    const auto checkContext = [](CUcontext expected) {
+        CUcontext current = nullptr;
+        ASSERT_EQ(CUDA_SUCCESS,
+                  MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current));
+        EXPECT_EQ(expected, current);
+    };
+    const auto checkPool = [&](CUcontext expected, int sameDevice) {
+        checkContext(expected);
+        {
+            CUDAStreamPool pool;
+            for (int device : {1, sameDevice}) {
+                SCOPED_TRACE(device);
+                CUDAStreamHandle stream;
+                ASSERT_TRUE(pool.acquire(stream, device).ok());
+                checkContext(expected);
+                const auto coldStream = stream.get();
+                if (expected != nullptr) {
+                    CUcontext owner = nullptr;
+                    ASSERT_EQ(CUDA_SUCCESS,
+                              MOONCAKE_CUDA_SYMBOL(cuStreamGetCtx)(coldStream,
+                                                                   &owner));
+                    if (device == 1) {
+                        EXPECT_NE(expected, owner);
+                    } else {
+                        EXPECT_EQ(expected, owner);
+                        cudaEvent_t event = nullptr;
+                        ASSERT_EQ(cudaSuccess,
+                                  cudaEventCreateWithFlags(
+                                      &event, cudaEventDisableTiming));
+                        EXPECT_EQ(cudaSuccess,
+                                  cudaEventRecord(event, coldStream));
+                        EXPECT_EQ(cudaSuccess, cudaEventSynchronize(event));
+                        EXPECT_EQ(cudaSuccess, cudaEventDestroy(event));
+                    }
+                }
+                stream = CUDAStreamHandle{};
+                ASSERT_TRUE(pool.acquire(stream, device).ok());
+                EXPECT_EQ(coldStream, stream.get());
+                checkContext(expected);
+            }
+        }
+        checkContext(expected);
+    };
+
+    CUcontext custom = nullptr;
+#if CUDA_VERSION >= 13000
+    ASSERT_EQ(CUDA_SUCCESS,
+              MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, nullptr, 0, 0));
+#else
+    ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, 0, 0));
+#endif
+    checkPool(custom, 0);
+    ASSERT_EQ(CUDA_SUCCESS, MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(custom));
+
+    std::thread worker(
+        [&] { checkPool(nullptr, CUDAStreamPool::kCurrentDevice); });
+    worker.join();
+}
+
 TEST(CudaPointerGpuTest, RealAllocationsCopiesAndContextRestoration) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
@@ -196,4 +261,39 @@ TEST(CudaPointerGpuTest, ExportDmabufAlignmentSubRangeAndContextRestoration) {
     }
     EXPECT_EQ(cudaSuccess, cudaFree(unaligned));
     EXPECT_EQ(cudaSuccess, cudaFree(base));
+}
+
+TEST(CudaPointerGpuTest, ExportDmabufDoesNotShortCircuitOnPeerMemoryEnv) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) GTEST_SKIP();
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CudaPlatform platform(nullptr);
+
+    void* dev_ptr = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaMalloc(&dev_ptr, 4096));
+
+    const char* prev_peermem = std::getenv("WITH_NVIDIA_PEERMEM");
+    const std::string saved_peermem = prev_peermem ? prev_peermem : "";
+    ASSERT_EQ(0, ::setenv("WITH_NVIDIA_PEERMEM", "1", 1));
+
+    DmabufExport exp;
+    Status s = platform.exportDmabuf(dev_ptr, 4096, exp);
+
+    if (prev_peermem != nullptr) {
+        ::setenv("WITH_NVIDIA_PEERMEM", saved_peermem.c_str(), 1);
+    } else {
+        ::unsetenv("WITH_NVIDIA_PEERMEM");
+    }
+
+    if (s.ok()) {
+        EXPECT_GE(exp.fd, 0);
+        EXPECT_TRUE(exp.close_fd);
+        exp.close();
+    } else {
+        EXPECT_TRUE(s.IsNotImplemented()) << s.ToString();
+        EXPECT_EQ(std::string(s.message()).find("peer-memory"),
+                  std::string::npos)
+            << s.ToString();
+    }
+    EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
 }

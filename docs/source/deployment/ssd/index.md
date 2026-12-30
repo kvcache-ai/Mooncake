@@ -14,6 +14,6 @@ storage pools. Choose the guide that matches the storage tier in your deployment
 :hidden:
 
 ssd-offload
-nvme-kv
-nvmf-ssd-deployment-guide
+Local NVMe KV <nvme-kv>
+NVMe-oF SSD Pool <nvmf-ssd-deployment-guide>
 :::
