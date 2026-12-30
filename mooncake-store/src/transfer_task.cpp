@@ -1241,6 +1241,13 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         memcpy_operations.reserve(operation_count);
     else
         requests.reserve(operation_count);
+    // Deduplicate openSegment() within this call only (handles stay owned by
+    // the engine). Keep a zero-allocation fast path for the single-endpoint
+    // group_by_target case and lazily allocate a map for mixed endpoints.
+    bool has_last_endpoint = false;
+    std::string_view last_endpoint;
+    SegmentHandle last_seg = 0;
+    std::unordered_map<std::string_view, SegmentHandle> opened_segments;
     for (size_t i = 0; i < replicas.size(); ++i) {
         auto& slices = all_slices[i];
         const auto& handle =
@@ -1251,27 +1258,43 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
             continue;
         }
         uint64_t offset = 0;
+        const std::string& endpoint = handle.transport_endpoint_;
         SegmentHandle seg = 0;
+        if (has_last_endpoint && endpoint == last_endpoint) {
+            seg = last_seg;
+        } else if (auto it = opened_segments.find(endpoint);
+                   it != opened_segments.end()) {
+            seg = it->second;
+            last_endpoint = endpoint;
+            last_seg = seg;
+        } else {
 #ifdef USE_TENT
-        if (tent_engine_) {
-            tent::SegmentID seg_id;
-            auto status =
-                tent_engine_->openSegment(seg_id, handle.transport_endpoint_);
-            if (!status.ok()) {
-                LOG(ERROR) << "Failed to open segment "
-                           << handle.transport_endpoint_;
-                return std::nullopt;
-            }
-            seg = seg_id;
-        } else
+            if (tent_engine_) {
+                tent::SegmentID seg_id;
+                auto status = tent_engine_->openSegment(seg_id, endpoint);
+                if (!status.ok()) {
+                    LOG(ERROR) << "Failed to open segment " << endpoint;
+                    return std::nullopt;
+                }
+                seg = seg_id;
+            } else
 #endif
-        {
-            seg = engine_.openSegment(handle.transport_endpoint_);
-            if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
-                LOG(ERROR) << "Failed to open segment "
-                           << handle.transport_endpoint_;
-                return std::nullopt;
+            {
+                seg = engine_.openSegment(endpoint);
+                if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
+                    LOG(ERROR) << "Failed to open segment " << endpoint;
+                    return std::nullopt;
+                }
             }
+            if (has_last_endpoint) {
+                if (opened_segments.empty()) {
+                    opened_segments.emplace(last_endpoint, last_seg);
+                }
+                opened_segments.emplace(endpoint, seg);
+            }
+            has_last_endpoint = true;
+            last_endpoint = endpoint;
+            last_seg = seg;
         }
         for (const auto& slice : slices) {
             TransferRequest request;
