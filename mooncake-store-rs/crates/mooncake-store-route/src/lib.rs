@@ -22,7 +22,10 @@ pub use control::{
 };
 pub use directory::{RouteDirectory, RouteOwnerScanStatus, RouteReplicaReference};
 #[cfg(feature = "embedded-wrh")]
-pub use mesh::{build_embedded_wrh_route_directory, snapshot_route_gauges, LocalRouteAuthority};
+pub use mesh::{
+    build_embedded_wrh_route_directory, build_embedded_wrh_route_directory_with_limit,
+    snapshot_route_gauges, LocalRouteAuthority,
+};
 #[cfg(feature = "embedded-wrh")]
 pub use metrics::{set_route_metrics_sink, RouteMetricsSink};
 #[cfg(feature = "embedded-wrh")]

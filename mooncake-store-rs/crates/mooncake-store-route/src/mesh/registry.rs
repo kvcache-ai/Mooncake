@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
@@ -5,7 +6,7 @@ use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
     AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState,
     ClientRuntimeId, ClientStableId, NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity,
-    RouteVersion, StoreError,
+    RouteState, RouteVersion, StoreError,
 };
 
 use crate::metrics::record_delete_marker_state;
@@ -328,6 +329,7 @@ pub(crate) fn authority_compare_and_swap(
     if slot.ref_count == 0 {
         return Err(not_attached(authority));
     }
+    slot.check_capacity(std::iter::once((key, expected, next)))?;
     Ok(slot.table.compare_and_swap(key, expected, next))
 }
 
@@ -344,6 +346,11 @@ pub(crate) fn authority_compare_and_swap_many(
     if slot.ref_count == 0 {
         return Err(not_attached(authority));
     }
+    slot.check_capacity(
+        requests
+            .iter()
+            .map(|r| (&r.key, r.expected, r.next.as_ref())),
+    )?;
     Ok(slot.table.compare_and_swap_many(requests))
 }
 
@@ -361,6 +368,7 @@ pub(crate) fn authority_replace(
     if slot.ref_count == 0 {
         return Err(not_attached(authority));
     }
+    slot.check_capacity(std::iter::once((key, None, next)))?;
     slot.table.replace(key, next);
     Ok(())
 }
@@ -378,6 +386,7 @@ pub(crate) fn authority_replace_many(
     if slot.ref_count == 0 {
         return Err(not_attached(authority));
     }
+    slot.check_capacity(requests.iter().map(|r| (&r.key, None, r.next.as_ref())))?;
     slot.table.replace_many(requests);
     Ok(())
 }
@@ -397,13 +406,60 @@ impl ClusterRouteMesh {
 struct AuthoritySlot {
     ref_count: usize,
     table: Box<dyn RouteTable>,
+    max_route_entries: Option<usize>,
     service: Option<Arc<dyn RouteAuthorityService>>,
+}
+
+impl AuthoritySlot {
+    // Check the entire batch under the same slot lock as the mutation. Do not
+    // depend on deletes in this batch succeeding to make room for new keys.
+    fn check_capacity<'a>(
+        &self,
+        requests: impl ExactSizeIterator<
+            Item = (&'a ObjectKey, Option<RouteVersion>, Option<&'a ObjectRoute>),
+        >,
+    ) -> Result<()> {
+        let Some(limit) = self.max_route_entries else {
+            return Ok(());
+        };
+        let available = limit.saturating_sub(self.table.route_count());
+        if requests.len() <= available {
+            return Ok(());
+        }
+        let mut additions = HashSet::new();
+        let mut saw_delete = false;
+        for (key, expected, next) in requests {
+            let Some(route) = next.filter(|route| route.state != RouteState::Tombstone) else {
+                saw_delete = true;
+                continue;
+            };
+            let presence = self.table.entry_presence(key);
+            if presence.live_version.is_some() {
+                continue;
+            }
+            // A preceding delete can change or evict a marker. Only use the
+            // original marker to rule out an insert while it is still stable.
+            if !saw_delete
+                && (expected.is_some() && expected != presence.delete_version
+                    || presence.delete_version.is_some_and(|v| route.version <= v))
+            {
+                continue;
+            }
+            if available == 0 || (additions.insert(key) && additions.len() > available) {
+                return Err(StoreError::Backpressure(format!(
+                    "route entry limit reached: {limit}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn register_local_authority(
     namespace: &str,
     authority: &ClientStableId,
     delete_marker_budget_bytes: usize,
+    max_route_entries: Option<usize>,
 ) {
     let mesh = route_mesh(namespace);
     let mut slot = mesh
@@ -413,6 +469,7 @@ pub(crate) fn register_local_authority(
             ref_count: 0,
             table: <dyn RouteTable>::new(delete_marker_budget_bytes),
             service: None,
+            max_route_entries,
         });
     slot.ref_count += 1;
     slot.table.record_delete_marker_state();
@@ -541,16 +598,94 @@ mod gauge_tests {
     }
 
     #[test]
+    fn route_entry_limit_rejects_growth_without_partial_writes() {
+        let namespace = "route-entry-limit";
+        let id = ClientStableId::new("limited");
+        register_local_authority(namespace, &id, 1024, Some(1));
+        let authority = crate::LocalRouteAuthority::new(namespace, id.clone());
+        let first = route();
+        let mut second = first.clone();
+        second.key = ObjectKey::new("tenant-a::second");
+        let batch = [first.clone(), second.clone()].map(|route| RouteCasRequest {
+            key: route.key.clone(),
+            expected: None,
+            next: Some(route),
+        });
+        assert!(matches!(
+            authority.compare_and_swap_routes(&batch),
+            Err(StoreError::Backpressure(_))
+        ));
+        assert!(matches!(
+            authority.replace_routes(&batch),
+            Err(StoreError::Backpressure(_))
+        ));
+        assert!(authority.list_routes().unwrap().is_empty());
+        let repeated = [batch[0].clone(), batch[0].clone()];
+        let results = authority.compare_and_swap_routes(&repeated).unwrap();
+        assert!(results[0].applied);
+        assert!(!results[1].applied);
+        let conflict = authority
+            .compare_and_swap_object_route(&second.key, Some(RouteVersion(42)), Some(&second))
+            .unwrap();
+        assert!(!conflict.applied);
+        assert!(matches!(
+            authority.replace_route(&second.key, Some(&second)),
+            Err(StoreError::Backpressure(_))
+        ));
+        assert!(matches!(
+            authority.compare_and_swap_object_route(&second.key, None, Some(&second)),
+            Err(StoreError::Backpressure(_))
+        ));
+        let mut updated = first.clone();
+        updated.version = RouteVersion(2);
+        authority.replace_route(&first.key, Some(&updated)).unwrap();
+        assert_eq!(authority.get_route(&first.key).unwrap(), Some(updated));
+        authority.replace_route(&first.key, None).unwrap();
+        authority.replace_route(&second.key, Some(&second)).unwrap();
+        authority.replace_route(&first.key, Some(&first)).unwrap();
+        assert_eq!(authority.list_routes().unwrap(), vec![second]);
+        unregister_local_authority(namespace, &id);
+    }
+
+    #[test]
+    fn route_entry_limit_serializes_competing_writers() {
+        let namespace = "route-entry-limit-concurrent";
+        let id = ClientStableId::new("limited");
+        register_local_authority(namespace, &id, 1024, Some(1));
+        let authority = crate::LocalRouteAuthority::new(namespace, id.clone());
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let writers = ["a", "b"].map(|key| {
+                let authority = &authority;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut next = route();
+                    next.key = ObjectKey::new(key);
+                    barrier.wait();
+                    authority.compare_and_swap_object_route(&next.key, None, Some(&next))
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .any(|r| matches!(r, Err(StoreError::Backpressure(_)))));
+        assert_eq!(authority.list_routes().unwrap().len(), 1);
+        unregister_local_authority(namespace, &id);
+    }
+
+    #[test]
     fn route_gauges_count_tables_once_and_follow_authority_lifetimes() {
         let namespaces = ["gauge-lifetime-a", "gauge-lifetime-b"];
         let first = ClientStableId::new("authority-a");
         let second = ClientStableId::new("authority-b");
         let mut route = route();
         route.key = ObjectKey::new("gauge-lifetime-tenant::shared-key");
-        register_local_authority(namespaces[0], &first, 1024);
-        register_local_authority(namespaces[0], &first, 1024);
-        register_local_authority(namespaces[0], &second, 1024);
-        register_local_authority(namespaces[1], &first, 1024);
+        register_local_authority(namespaces[0], &first, 1024, None);
+        register_local_authority(namespaces[0], &first, 1024, None);
+        register_local_authority(namespaces[0], &second, 1024, None);
+        register_local_authority(namespaces[1], &first, 1024, None);
         for (namespace, authority) in [
             (namespaces[0], &first),
             (namespaces[0], &second),
@@ -593,7 +728,7 @@ mod gauge_tests {
             .objects_by_tenant
             .contains_key("gauge-lifetime-tenant"));
 
-        register_local_authority(namespaces[0], &first, 1024);
+        register_local_authority(namespaces[0], &first, 1024, None);
         assert_eq!(
             snapshot_namespaces(&namespaces),
             RouteGaugeSnapshot::default()
@@ -605,7 +740,7 @@ mod gauge_tests {
     fn route_gauge_snapshot_is_consistent_during_table_mutations() {
         let namespace = "gauge-concurrent-snapshot";
         let authority = ClientStableId::new("authority");
-        register_local_authority(namespace, &authority, 1024);
+        register_local_authority(namespace, &authority, 1024, None);
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             scope.spawn(|| {

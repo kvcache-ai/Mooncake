@@ -137,6 +137,17 @@ pub(crate) struct LocalRouteTable {
 }
 
 impl RouteTable for LocalRouteTable {
+    fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    fn entry_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
+        RouteAuthorityPresence {
+            live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
+            delete_version: self.delete_marker(key),
+        }
+    }
+
     fn has_suspects(&self, keys: &[ObjectKey]) -> bool {
         keys.iter().any(|key| self.suspects.contains_key(key))
     }

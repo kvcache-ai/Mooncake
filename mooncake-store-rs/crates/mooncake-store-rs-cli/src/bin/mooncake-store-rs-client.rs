@@ -111,6 +111,10 @@ struct RunArgs {
     max_pending_publications: Option<usize>,
     #[arg(long, env = "MC_STORE_RS_MAX_PENDING_PUBLICATION_BYTES")]
     max_pending_publication_bytes: Option<u64>,
+    #[arg(long, env = "MC_STORE_RS_METADATA_MEMORY_BUDGET_BYTES")]
+    metadata_memory_budget_bytes: Option<usize>,
+    #[arg(long, env = "MC_STORE_RS_MAX_ROUTE_ENTRIES")]
+    max_route_entries: Option<usize>,
     #[arg(long, default_value = "tcp", env = "MOONCAKE_PROTOCOL")]
     protocol: String,
     #[arg(long, default_value = "", env = "MC_STORE_RS_RDMA_DEVICES")]
@@ -905,6 +909,8 @@ fn build_runtime_args(
             eviction_low_watermark_percent: args.eviction_low_watermark_percent,
             max_pending_publications: args.max_pending_publications,
             max_pending_publication_bytes: args.max_pending_publication_bytes,
+            max_route_entries: args.max_route_entries,
+            metadata_memory_budget_bytes: args.metadata_memory_budget_bytes,
             protocol: args.protocol.clone(),
             _rdma_devices: args.rdma_devices.clone(),
             transport_rpc_port: args.transport_rpc_port,
@@ -1288,6 +1294,8 @@ mod tests {
             eviction_low_watermark_percent: None,
             max_pending_publications: None,
             max_pending_publication_bytes: None,
+            max_route_entries: None,
+            metadata_memory_budget_bytes: None,
             protocol: "tcp".to_string(),
             rdma_devices: String::new(),
             transport_rpc_port: None,
@@ -1641,6 +1649,11 @@ mod tests {
     fn pending_publication_cli_env_precedence_and_runtime_forwarding() {
         with_env_vars(
             [
+                ("MC_STORE_RS_MAX_ROUTE_ENTRIES", Some("7000000")),
+                (
+                    "MC_STORE_RS_METADATA_MEMORY_BUDGET_BYTES",
+                    Some("6442450944"),
+                ),
                 ("MC_STORE_RS_MAX_PENDING_PUBLICATIONS", Some("17")),
                 ("MC_STORE_RS_MAX_PENDING_PUBLICATION_BYTES", Some("4096")),
             ],
@@ -1656,6 +1669,10 @@ mod tests {
                     ];
                     if explicit {
                         argv.extend([
+                            "--max-route-entries",
+                            "5",
+                            "--metadata-memory-budget-bytes",
+                            "4096",
                             "--max-pending-publications",
                             "3",
                             "--max-pending-publication-bytes",
@@ -1667,6 +1684,14 @@ mod tests {
                         panic!("expected run");
                     };
                     let runtime_args = build_runtime_args(&args, sample_timeouts(), None);
+                    assert_eq!(
+                        runtime_args.setup.max_route_entries,
+                        Some(if explicit { 5 } else { 7_000_000 })
+                    );
+                    assert_eq!(
+                        runtime_args.setup.metadata_memory_budget_bytes,
+                        Some(if explicit { 4096 } else { 6_442_450_944 })
+                    );
                     assert_eq!(
                         runtime_args.setup.max_pending_publications,
                         Some(if explicit { 3 } else { 17 })

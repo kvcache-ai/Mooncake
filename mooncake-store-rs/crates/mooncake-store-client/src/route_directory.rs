@@ -23,6 +23,7 @@ pub(crate) struct RouteDirectoryBuildConfig {
     pub(crate) mode: RouteControlMode,
     pub(crate) route_topk: usize,
     pub(crate) delete_marker_budget_bytes: usize,
+    pub(crate) max_route_entries: Option<usize>,
 }
 
 pub(crate) fn build_route_directory(
@@ -52,15 +53,18 @@ pub(crate) fn build_route_directory(
                 live_client_cache,
                 suspect_runtime_cache,
             });
-            Ok(mooncake_store_route::build_embedded_wrh_route_directory(
-                config.route_topk,
-                config.delete_marker_budget_bytes,
-                metadata,
-                routes,
-                lease,
-                control_plane,
-                membership,
-            ))
+            Ok(
+                mooncake_store_route::build_embedded_wrh_route_directory_with_limit(
+                    config.route_topk,
+                    config.delete_marker_budget_bytes,
+                    config.max_route_entries,
+                    metadata,
+                    routes,
+                    lease,
+                    control_plane,
+                    membership,
+                ),
+            )
         }
     }
 }

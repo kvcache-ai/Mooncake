@@ -26,6 +26,8 @@ pub trait RouteCas: Send + Sync {
 
 /// The route state of one authority. The registry serializes mutations.
 pub trait RouteTable: Send + Sync {
+    fn route_count(&self) -> usize;
+    fn entry_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence;
     fn get(&self, key: &ObjectKey) -> Option<ObjectRoute>;
     fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>>;
     fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord;
