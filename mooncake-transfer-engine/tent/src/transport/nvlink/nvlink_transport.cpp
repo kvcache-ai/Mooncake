@@ -459,6 +459,16 @@ Status drainStream(cudaStream_t stream) {
     return Status::OK();
 }
 
+Status retryFailedTails(NVLinkSubBatch& batch) {
+    for (const auto& device : batch.streams) {
+        auto* tail = device.tail;
+        if (!tail || !tail->needs_drain) continue;
+        CHECK_STATUS(drainStream(tail->stream));
+        tail->needs_drain = false;
+    }
+    return Status::OK();
+}
+
 }  // namespace
 
 Status NVLinkCompletion::prepare(cudaStream_t target, bool synchronous) {
@@ -510,7 +520,18 @@ Status NVLinkTransport::submitTransferTasks(
     // stream; without this the copy races with (and can read the source
     // before) that work. Same contract as IntraNodeNvlinkTransport.
     int caller_device = -1;
-    CHECK_STATUS(syncWithCallerStream(caller_device));
+    auto producer_status = syncWithCallerStream(caller_device);
+    // A partial submission may have no recorded event. Keep an unposted
+    // append off all transports until polling can drain every failed tail.
+    if (!retryFailedTails(*shm_batch).ok()) {
+        auto& blocked = shm_batch->completions.emplace_back();
+        blocked.result = FAILED;
+        blocked.needs_drain = true;
+        for (const auto& request : request_list)
+            shm_batch->task_list.push_back({request, 0, &blocked});
+        return Status::OK();
+    }
+    if (!producer_status.ok()) return producer_status;
 
     // Get local segment for buffer lookup
     auto& segment_manager = metadata_->segmentManager();
@@ -519,32 +540,32 @@ Status NVLinkTransport::submitTransferTasks(
     if (!local_segment)
         return Status::InternalError("Local segment not found" LOC_MARK);
 
-    // Only a whole single-copy submit may use the synchronous stream.
     const bool synchronous =
         request_list.size() == 1 &&
         request_list.front().length < async_memcpy_threshold_;
-    const size_t original_tasks = shm_batch->size();
+    const size_t original_task_count = shm_batch->task_list.size();
     auto& streams = shm_batch->streams;
     auto& completions = shm_batch->completions;
     const size_t original_streams = streams.size();
     const size_t original_completions = completions.size();
-    auto rollback = [&](Status error) {
+    auto rollback_tasks = [&]() {
         completions.resize(original_completions);
         streams.resize(original_streams);
-        shm_batch->task_list.resize(original_tasks);
-        return error;
+        shm_batch->task_list.resize(original_task_count);
     };
 
     // Preserve task IDs in request order. Only the copy lists are grouped.
-    shm_batch->task_list.reserve(original_tasks + request_list.size());
+    shm_batch->task_list.reserve(original_task_count + request_list.size());
     std::vector<CopyGroup> groups(streams.size());
-    for (const auto& request : request_list) {
+    for (auto& request : request_list) {
+        // Find the buffer this source pointer belongs to
         BufferDesc* buf = local_segment->findBuffer(
             reinterpret_cast<uint64_t>(request.source), request.length);
         if (!buf) {
-            return rollback(Status::InvalidArgument(
+            rollback_tasks();
+            return Status::InvalidArgument(
                 "Unregistered buffer: source pointer not in any registered "
-                "buffer" LOC_MARK));
+                "buffer" LOC_MARK);
         }
 
         // Request::source is local for READ and WRITE. A host buffer can
@@ -562,7 +583,10 @@ Status NVLinkTransport::submitTransferTasks(
             // to be on (issue #4986).
             auto status = relocateSharedMemoryAddress(
                 target_addr, request.length, request.target_id, device_id);
-            if (!status.ok()) return rollback(status);
+            if (!status.ok()) {
+                rollback_tasks();
+                return status;
+            }
         }
 
         size_t i = 0;
@@ -572,19 +596,24 @@ Status NVLinkTransport::submitTransferTasks(
         if (i == streams.size()) {
             CUDAStreamHandle stream;
             auto status = platform_->getStreamFromPool(stream, device_id);
-            if (!status.ok()) return rollback(status);
+            if (!status.ok()) {
+                rollback_tasks();
+                return status;
+            }
             streams.push_back({device_id, std::move(stream), synchronous});
             groups.emplace_back();
         }
 
-        // A non-OK return lets the engine replay every request. Reserve
-        // all streams and events before any group can enqueue a copy.
+        // Finish all setup before posting any copies to allow rollback.
         auto& group = groups[i];
         if (!group.completion) {
             group.completion = &completions.emplace_back();
             auto status =
                 group.completion->prepare(streams[i].stream.get(), synchronous);
-            if (!status.ok()) return rollback(status);
+            if (!status.ok()) {
+                rollback_tasks();
+                return status;
+            }
         }
         auto& task = shm_batch->task_list.emplace_back();
         task.target_addr = target_addr;
@@ -602,8 +631,7 @@ Status NVLinkTransport::submitTransferTasks(
                        << " submit failed: " << status.ToString();
             completion->result = FAILED;
             (void)cudaGetLastError();
-            // The fallback copy loop may have accepted a prefix. Never
-            // expose FAILED to failover until a drain succeeds.
+            // Drain any posted prefix before allowing failover.
             completion->needs_drain = !drainStream(completion->stream).ok();
         }
     }
@@ -721,15 +749,14 @@ Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
         static_cast<size_t>(task_id) >= shm_batch->size()) {
         return Status::InvalidArgument("Invalid task id" LOC_MARK);
     }
-    const auto& task = shm_batch->task_list[task_id];
+    auto& task = shm_batch->task_list[task_id];
     if (!task.completion)
         return Status::InternalError("Missing NVLink completion" LOC_MARK);
     auto& completion = *task.completion;
     if (completion.result == PENDING) {
         if (!completion.event)
             return Status::InternalError("Missing NVLink event" LOC_MARK);
-        // cudaEventQuery supports events from other devices. Keep context
-        // switches out of the polling loop (CUDA Programming Guide 3.2.9.3).
+        // cudaEventQuery supports events from other devices.
         auto err = cudaEventQuery(completion.event);
         if (err == cudaSuccess) {
             completion.result = COMPLETED;
@@ -742,7 +769,8 @@ Status NVLinkTransport::getTransferStatus(SubBatchRef batch, int task_id,
         }
     }
     if (completion.needs_drain) {
-        CHECK_STATUS(drainStream(completion.stream));
+        CHECK_STATUS(completion.stream ? drainStream(completion.stream)
+                                       : retryFailedTails(*shm_batch));
         completion.needs_drain = false;
     }
     status = {completion.result,

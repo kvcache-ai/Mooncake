@@ -657,7 +657,7 @@ TEST(NVLinkTransportTest, MixedDevicesKeepTaskOrderAndIndependentCompletions) {
     ASSERT_TRUE(
         r.transport.install(name, meta, nullptr, std::make_shared<Config>())
             .ok());
-    ASSERT_TRUE(r.transport.allocateSubBatch(r.batch, 6).ok());
+    ASSERT_TRUE(r.transport.allocateSubBatch(r.batch, 7).ok());
     auto& batch = *static_cast<NVLinkSubBatch*>(r.batch);
 
     // The last group has one small copy. It must stay asynchronous even
@@ -742,6 +742,25 @@ TEST(NVLinkTransportTest, MixedDevicesKeepTaskOrderAndIndependentCompletions) {
         cudaMemcpy(scratch, r.gpu[0], upload.length, cudaMemcpyDeviceToHost),
         cudaSuccess);
     EXPECT_EQ(std::memcmp(scratch, r.host + len, upload.length), 0);
+
+    // Simulate a failed GPU 0 submission whose initial drain also failed.
+    // Appending only to GPU 1 must retry that drain before posting copies,
+    // even if the failed task itself has not been polled.
+    auto* failed = tasks[4].completion;
+    failed->result = FAILED;
+    failed->needs_drain = true;
+    ASSERT_TRUE(
+        r.transport.submitTransferTasks(r.batch, {writes[1], read}).ok());
+    EXPECT_FALSE(failed->needs_drain);
+    ASSERT_EQ(batch.size(), 7u);
+    ASSERT_NE(tasks[5].completion, nullptr);
+    ASSERT_EQ(tasks[5].completion->stream, tasks[1].completion->stream);
+    ASSERT_EQ(cudaStreamSynchronize(tasks[5].completion->stream), cudaSuccess);
+    for (int id : {4, 5, 6}) {
+        TransferStatus status{};
+        ASSERT_TRUE(r.transport.getTransferStatus(r.batch, id, status).ok());
+        EXPECT_EQ(status.s, id == 4 ? FAILED : COMPLETED);
+    }
     ASSERT_TRUE(r.transport.freeSubBatch(r.batch).ok());
     ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
     EXPECT_EQ(device, 1);
