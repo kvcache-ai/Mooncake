@@ -744,6 +744,13 @@ pub(super) type PendingDeleteQueue = ReclaimQueue<AllocationIdentity>;
 pub(super) type PendingColdDelete = ReclaimToken<ColdDeleteTarget>;
 pub(super) type PendingColdDeleteQueue = ReclaimQueue<ColdDeleteTarget>;
 
+pub(super) struct UnknownPublication {
+    // Remote reservations reach the owner before their route key is known.
+    pub(super) key: Option<ObjectKey>,
+    pub(super) bytes: u64,
+    pub(super) scheduled: bool,
+}
+
 #[derive(Default)]
 pub(super) struct LocalAllocatorState {
     pub(super) segments: BTreeMap<SegmentName, SegmentAllocator>,
@@ -757,6 +764,8 @@ pub(super) struct LocalAllocatorState {
     pub(super) pending_publication_ready: BTreeMap<u64, HashSet<AllocationIdentity>>,
     pending_publication_count: usize,
     pending_publication_bytes: u64,
+    pub(super) unknown: hashlink::LinkedHashMap<AllocationIdentity, UnknownPublication>,
+    pub(super) unknown_bytes: u64,
 
     reconcile_candidate_cursor: Option<AllocationIdentity>,
 }
@@ -1171,6 +1180,11 @@ impl LocalAllocatorState {
         segment_name: &SegmentName,
         length_bytes: u64,
     ) -> Result<mooncake_store_core::SegmentReservation> {
+        if self.unknown_over_budget() {
+            return Err(StoreError::Backpressure(
+                "unconfirmed route publications exceed memory budget".into(),
+            ));
+        }
         let segment = self
             .segments
             .get_mut(segment_name)
@@ -1439,6 +1453,75 @@ impl LocalAllocatorState {
         );
     }
 
+    pub(super) fn unknown_over_budget(&self) -> bool {
+        self.unknown_bytes != 0 && self.unknown_bytes > (self.usage_bytes().1 / 100).min(1 << 30)
+    }
+
+    pub(super) fn quarantine_reservation(
+        &mut self,
+        reservation: &mooncake_store_core::SegmentReservation,
+        key: &ObjectKey,
+    ) {
+        let span = AllocationSpan {
+            segment_name: reservation.segment_name.clone(),
+            offset_bytes: reservation.offset_bytes,
+            length_bytes: reservation.length_bytes,
+        };
+        let Some(identity) = self.allocation_identity(&span) else {
+            return;
+        };
+        if identity.allocation_id != reservation.allocation_id
+            || !self.pending_allocations.contains_key(&span)
+        {
+            return;
+        }
+        // A delayed CAS can publish this generation after the reservation expires.
+        self.mark_pending_publication(reservation, current_time_ms());
+        self.quarantine_publication(&identity, Some(key.clone()));
+    }
+
+    pub(super) fn quarantine_publication(
+        &mut self,
+        identity: &AllocationIdentity,
+        key: Option<ObjectKey>,
+    ) {
+        let span = AllocationSpan {
+            segment_name: identity.segment_name.clone(),
+            offset_bytes: identity.offset_bytes,
+            length_bytes: identity.length_bytes,
+        };
+        let Some(PendingAllocation::Publication {
+            allocation_id,
+            next_attempt_at_ms,
+            ..
+        }) = self.pending_allocations.get(&span)
+        else {
+            return;
+        };
+        if *allocation_id != identity.allocation_id {
+            return;
+        }
+        self.remove_pending_publication_ready(*next_attempt_at_ms, identity);
+        if let Some(entry) = self.unknown.get_mut(identity) {
+            entry.scheduled = false;
+            return;
+        }
+        let alignment = self.segments[&identity.segment_name]
+            .announcement
+            .alignment_bytes
+            .max(1);
+        let bytes = align_up_u64(identity.length_bytes, alignment);
+        self.unknown.insert(
+            identity.clone(),
+            UnknownPublication {
+                key,
+                bytes,
+                scheduled: false,
+            },
+        );
+        self.unknown_bytes += bytes;
+    }
+
     pub(super) fn mark_pending_publication(
         &mut self,
         reservation: &mooncake_store_core::SegmentReservation,
@@ -1542,15 +1625,16 @@ impl LocalAllocatorState {
                 self.pending_publication_bytes = self
                     .pending_publication_bytes
                     .saturating_sub(allocation.length_bytes);
-                self.remove_pending_publication_ready(
-                    *next_attempt_at_ms,
-                    &AllocationIdentity {
-                        segment_name: allocation.segment_name.clone(),
-                        offset_bytes: allocation.offset_bytes,
-                        length_bytes: allocation.length_bytes,
-                        allocation_id: *allocation_id,
-                    },
-                );
+                let identity = AllocationIdentity {
+                    segment_name: allocation.segment_name.clone(),
+                    offset_bytes: allocation.offset_bytes,
+                    length_bytes: allocation.length_bytes,
+                    allocation_id: *allocation_id,
+                };
+                self.remove_pending_publication_ready(*next_attempt_at_ms, &identity);
+                if let Some(entry) = self.unknown.remove(&identity) {
+                    self.unknown_bytes -= entry.bytes;
+                }
             }
         }
         Some(pending)

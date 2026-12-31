@@ -6,12 +6,17 @@ use mooncake_store_route::reporting::RouteReportTransport;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(in crate::client) struct ReportPeers {
+    pub(in crate::client) owner: std::sync::Arc<crate::client::StorageOwnerState>,
     pub(in crate::client) nodes: NodeRegistry,
     pub(in crate::client) remote: RemoteAccess,
     pub(in crate::client) cache: SharedLiveClientCache,
 }
 
 impl RouteReportTransport for ReportPeers {
+    fn check_unknown_publications(&self) {
+        self.owner.check_unknown_publications();
+    }
+
     fn resolve_owners(
         &self,
         wanted: &BTreeSet<ClientRuntimeId>,

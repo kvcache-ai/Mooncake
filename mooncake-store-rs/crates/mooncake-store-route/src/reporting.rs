@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Resolve targets from membership and deliver one batch per owner.
 pub trait RouteReportTransport: Send + Sync {
+    fn check_unknown_publications(&self) {}
+
     fn resolve_owners(
         &self,
         wanted: &BTreeSet<ClientRuntimeId>,
@@ -197,11 +199,16 @@ impl AsyncReplicaTrackHandle {
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let local_runtime = runtime.clone();
         let stable_id = runtime.stable_id.0.clone();
+        let mut last_check = Instant::now();
         let thread = std::thread::Builder::new()
             .name(format!("mooncake-replica-track-{stable_id}"))
             .spawn(move || loop {
                 if shutdown_rx.try_recv().is_ok() {
                     break;
+                }
+                if last_check.elapsed() >= ASYNC_REPLICA_TRACK_RECV_TIMEOUT {
+                    peers.check_unknown_publications();
+                    last_check = Instant::now();
                 }
                 let mut routes = match receiver.recv_timeout(ASYNC_REPLICA_TRACK_RECV_TIMEOUT) {
                     Ok(routes) => routes,

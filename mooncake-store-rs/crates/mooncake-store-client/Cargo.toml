@@ -11,6 +11,7 @@ kvcs-capi = ["dep:mooncake-store-kvcs-sys"]
 nof-spdk = []
 
 [dependencies]
+hashlink.workspace = true
 mooncake-store-kvcs-sys = { path = "../mooncake-store-kvcs-sys", optional = true, features = ["sdk"] }
 libc = "0.2"
 io-uring = "0.7"

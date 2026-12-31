@@ -809,6 +809,7 @@ impl StoreClientBuilder {
             storage_owner.clone(),
         )?;
         let report_peers = Arc::new(remote::ReportPeers {
+            owner: storage_owner.clone(),
             nodes: nodes.clone(),
             remote: remote.clone(),
             cache: live_client_cache.clone(),
