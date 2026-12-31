@@ -182,6 +182,33 @@ class NightlyCITest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, bool(token))
                 self.assertNotIn("not-a-real-api-token", result.stdout + result.stderr)
 
+    def test_nightly_builds_bound_compiler_memory(self):
+        for job in ("build-musa", "nightly-test", "nightly-coverage"):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                configure = next(
+                    s
+                    for s in steps
+                    if s.get("name", "").startswith("Configure project")
+                )
+                self.assertIn("-DPARALLEL_HEAVY_COMPILE_JOBS=1", configure["run"])
+                self.assertIn("-DENABLE_DEBUG_SYMBOLS=OFF", configure["run"])
+                build = self.step(job, "Build project")["run"]
+                if job == "build-musa":
+                    for language in ("C", "CXX"):
+                        self.assertIn(
+                            f'-DCMAKE_{language}_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG"',
+                            configure["run"],
+                        )
+                    self.assertIn("export MAX_JOBS=2", build)
+                    self.assertIn('cmake --build . --parallel "$MAX_JOBS"', build)
+                else:
+                    self.assertIn("cmake --build . --parallel 3", build)
+                    self.assertIn(
+                        "./.github/actions/setup-swap",
+                        [s.get("uses") for s in steps[: steps.index(configure)]],
+                    )
+
     def test_docker_build_uses_configured_builder_and_preserves_failure(self):
         bin_directory = self.directory / "bin"
         bin_directory.mkdir()

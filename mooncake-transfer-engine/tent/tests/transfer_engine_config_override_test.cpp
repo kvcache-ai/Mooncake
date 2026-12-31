@@ -326,11 +326,24 @@ concept CanReport = requires(ConfigResolver& resolver, const Key& key) {
     resolver.record(key, nullptr);
 };
 
+template <typename Key>
+concept OutputOnly = requires(ConfigResolver& resolver, const Key& key) {
+    resolver.record(key, 1);
+} && !requires(ConfigResolver& resolver, const Key& key, const Config& config) {
+    resolver.get(config, key);
+} && !requires(ConfigResolver& resolver, const Key& key) {
+    resolver.observe(key, "caller_config", 1);
+} && !requires(ConfigResolver& resolver, const Key& key) {
+    resolver.resolve(key, 1);
+};
+
 TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
     const auto& keys = TentConfigKeys::all();
     static_assert(CanReport<decltype(keys.metadata_type)>);
     static_assert(!CanReport<decltype(keys.metadata_servers)>);
-    static_assert(!CanReport<decltype(keys.rdma_enable_notifications)>);
+    static_assert(CanReport<decltype(keys.rdma_enable_notifications)>);
+    static_assert(!CanReport<decltype(keys.rdma_qp_pools)>);
+    static_assert(OutputOnly<decltype(keys.rdma_data_qp_count)>);
 
     std::unordered_map<std::string, bool> fields;
     for (const auto& field : keys.fields()) {
@@ -338,10 +351,77 @@ TEST(TransferEngineConfigOverrideTest, KeyDeclarationsControlReportVisibility) {
             << field.path;
     }
     EXPECT_TRUE(fields.at(keys.metadata_type.path));
+    EXPECT_FALSE(fields.contains(keys.rdma_data_qp_count.path));
     EXPECT_FALSE(fields.at(keys.metadata_servers.path));
     for (int i = 1; i < kSupportedTransportTypes; ++i) {
         const auto& key = keys.transportEnable(static_cast<TransportType>(i));
         EXPECT_TRUE(fields.at(key.path)) << key.path;
+    }
+}
+
+TEST(TransferEngineConfigOverrideTest,
+     UninstalledTransportKeepsExplicitInputs) {
+    EnvVarGuard tcp("MC_FORCE_TCP", "1");
+    EnvVarGuard conf("MC_TENT_CONF", R"({"transports/rdma/device/port":null})");
+    EnvVarGuard port("MC_IB_PORT", nullptr);
+    EnvVarGuard mtu("MC_MTU", "9000");
+    EnvVarGuard workers("MC_WORKERS_PER_CTX", "bad");
+    Config config;
+    config.set("transports/rdma/device/port", 1);
+    config.set("transports/rdma/endpoint/data_qp_count", 9999);
+    ConfigResolver resolver;
+    ASSERT_TRUE(resolver.prepare(config).ok());
+    const auto& keys = TentConfigKeys::all();
+    EXPECT_FALSE(resolver.tryGet(config, keys.rdma_num_workers));
+    resolver.resolve(keys.transportEnable(RDMA), false);
+    resolver.record(RDMA, false);
+    const auto settings = json::parse(resolver.freezeReport()).at("settings");
+    const std::string prefix = "mooncake.tent.transports.rdma.";
+    const auto& path = settings.at(prefix + "endpoint.path_mtu");
+    EXPECT_EQ(path.at("source"), "MC_MTU");
+    EXPECT_TRUE(path.at("resolved").is_null());
+    EXPECT_TRUE(path.at("effective").is_null());
+    EXPECT_EQ(path.at("reason"), "inactive");
+    EXPECT_EQ(path.at("history"),
+              json::array({{{"source", "MC_MTU"}, {"value", 9000}}}));
+    EXPECT_EQ(settings.at(prefix + "workers.num_workers").at("source"),
+              "MC_WORKERS_PER_CTX");
+    const auto& history = settings.at(prefix + "device.port").at("history");
+    ASSERT_EQ(history.size(), 2u);
+    EXPECT_EQ(history.at(0).at("value"), 1);
+    EXPECT_TRUE(history.at(1).at("value").is_null());
+    EXPECT_FALSE(settings.contains(prefix + "num_lanes"));
+    EXPECT_FALSE(settings.contains(prefix + "endpoint.data_qp_count"));
+}
+
+TEST(TransferEngineConfigOverrideTest, DeviceObservationsRequireInstallation) {
+    const auto& keys = TentConfigKeys::all();
+    const auto& key = keys.rdma_max_cqe;
+    const std::string path = "mooncake.tent.transports.rdma.device.max_cqe";
+    for (bool installed : {false, true}) {
+        ConfigResolver resolver;
+        resolver.resolve(keys.transportEnable(RDMA), true);
+        resolver.observe(key, "caller_config", 8192);
+        resolver.select(key, "caller_config");
+        resolver.resolve(key, 8192, 4096);
+        resolver.observeDevice(key, "b", 4096, "device_limit");
+        resolver.observeDevice(key, "a", 4096, "device_limit");
+        EXPECT_FALSE(
+            json::parse(resolver.freezeReport()).at("settings").contains(path));
+        resolver.record(RDMA, installed);
+        const auto entry =
+            json::parse(resolver.freezeReport()).at("settings").at(path);
+        EXPECT_EQ(entry.at("resolved"), 8192);
+        if (installed) {
+            EXPECT_EQ(entry.at("effective"), 4096);
+            EXPECT_EQ(entry.at("reason"), "device_limit");
+            EXPECT_EQ(entry.at("devices").at(0).at("device"), "a");
+            EXPECT_FALSE(entry.at("devices").at(0).contains("state"));
+        } else {
+            EXPECT_TRUE(entry.at("effective").is_null());
+            EXPECT_EQ(entry.at("reason"), "inactive");
+            EXPECT_FALSE(entry.contains("devices"));
+        }
     }
 }
 
@@ -579,6 +659,31 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/rdma/bind_address", ""), "10.0.0.2");
 }
 
+TEST(TransferEngineConfigOverrideTest, RpcThreadDefaultFollowsTcpDefault) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", nullptr);
+    EnvVarGuard threads("MC_TENT_RPC_THREADS", nullptr);
+    auto rpc_threads = [](std::optional<bool> tcp_enable) {
+        auto config = std::make_shared<Config>();
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("transports/rdma/enable", false);
+        config->set("metrics/enabled", false);
+        if (tcp_enable) config->set("transports/tcp/enable", *tcp_enable);
+        TransferEngine engine(config);
+        std::string report;
+        if (!engine.available() || !engine.getConfigReportJson(report).ok())
+            return 0;
+        return json::parse(report)
+            .at("settings")
+            .at("mooncake.tent.rpc_server_threads")
+            .at("effective")
+            .get<int>();
+    };
+    EXPECT_GE(rpc_threads(true), 4);
+    EXPECT_EQ(rpc_threads(std::nullopt), rpc_threads(true));
+    EXPECT_EQ(rpc_threads(false), 1);
+}
+
 TEST(TransferEngineConfigOverrideTest, TentDocumentAppliesForcePolicy) {
     EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
     EnvVarGuard conf("MC_TENT_CONF", R"({"transports/force_tcp":true,
@@ -628,6 +733,34 @@ TEST(TransferEngineConfigOverrideTest, LegacyForceTcpEnvOverridesTentConfig) {
     EXPECT_TRUE(config.get("transports/tcp/enable", false));
     EXPECT_FALSE(config.get("transports/rdma/enable", true));
     EXPECT_FALSE(config.get("transports/hp_tcp/enable", true));
+}
+
+TEST(TransferEngineConfigOverrideTest, MnnvlProtocolLeavesEnginePolicyAlone) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"mnnvl":{"enable":false,"egm":false,"egm_strict":false},"tcp":{"enable":true},"nvlink":{"handle_type":"posix","enable":true}},"max_failover_attempts":9,"enable_runtime_queue":true,"enable_progress_worker":true,"enable_auto_failover_on_poll":true})");
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "mnnvl-protocol-scope");
+    // Fail before opening transports: this is a hardware-free policy test.
+    config->set("rpc_server_hostname", kInvalidHostname);
+    // What a protocol=mnnvl caller sets: transport selection and the EGM
+    // allocation mode. Strictness is per buffer, so nothing here may retune
+    // the engine or disable the transports it also serves.
+    config->set("transports/mnnvl/enable", true);
+    config->set("transports/mnnvl/egm", true);
+    config->set("transports/nvlink/handle_type", "fabric");
+    TransferEngineImpl engine(config);
+    EXPECT_FALSE(engine.available());
+    EXPECT_TRUE(config->get("transports/mnnvl/enable", false));
+    EXPECT_TRUE(config->get("transports/mnnvl/egm", false));
+    EXPECT_EQ(config->get("transports/nvlink/handle_type", ""), "fabric");
+    // Engine-wide settings survive the reload untouched.
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    EXPECT_TRUE(config->get("enable_runtime_queue", false));
+    EXPECT_TRUE(config->get("enable_progress_worker", false));
+    EXPECT_TRUE(config->get("enable_auto_failover_on_poll", false));
+    EXPECT_EQ(config->get("max_failover_attempts", -1), 9);
 }
 
 TEST(TransferEngineConfigOverrideTest,

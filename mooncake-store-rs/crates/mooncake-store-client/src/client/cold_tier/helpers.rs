@@ -19,7 +19,7 @@ pub(in super::super) fn payload_checksum(payload: &[u8]) -> u64 {
 ///
 /// Physical providers such as KVCS store one value per logical object, keyed by the canonical
 /// key and the route version that published it.
-pub(in super::super) fn cold_backing_object_locator(route: &ObjectRoute) -> String {
+pub(super) fn cold_backing_object_locator(route: &ObjectRoute) -> String {
     format!(
         "{}@v{}",
         route
@@ -38,7 +38,7 @@ pub(in super::super) fn backend_store_cold_payload_batch(
     backend.put_objects_batch(writes)
 }
 
-pub(in super::super) fn backend_load_cold_payload_batch_into(
+pub(super) fn backend_load_cold_payload_batch_into(
     backend: &dyn PersistentStorageBackend,
     reads: &mut [ColdObjectRead<'_, '_>],
 ) -> Vec<Result<Option<usize>>> {
@@ -53,7 +53,7 @@ pub(in super::super) fn backend_load_cold_payload_batch_pinned(
     backend.get_objects_pinned_batch(reads)
 }
 
-pub(in super::super) fn cold_restore_flight_key(
+pub(super) fn cold_restore_flight_key(
     route: &ObjectRoute,
     cold_backing: &mooncake_store_core::ColdBackingRoute,
 ) -> ColdRestoreFlightKey {
@@ -68,7 +68,7 @@ pub(in super::super) fn cold_restore_flight_key(
 }
 
 #[allow(dead_code)]
-pub(in super::super) fn backend_remove_cold_payload(
+pub(super) fn backend_remove_cold_payload(
     backend: &dyn PersistentStorageBackend,
     cold_backing: &mooncake_store_core::ColdBackingRoute,
 ) -> Result<bool> {
@@ -76,7 +76,7 @@ pub(in super::super) fn backend_remove_cold_payload(
 }
 
 #[allow(dead_code)]
-pub(in super::super) fn backend_store_pending_source(
+pub(super) fn backend_store_pending_source(
     backend: &dyn PersistentStorageBackend,
     cold_backing: &mooncake_store_core::ColdBackingRoute,
     payload: &[u8],
@@ -134,7 +134,7 @@ pub(in super::super) fn persistent_backing_targets(
     targets
 }
 
-pub(in super::super) fn persistent_backing_contains_target(
+pub(super) fn persistent_backing_contains_target(
     backing: &mooncake_store_core::ColdBackingRoute,
     target: &mooncake_store_core::ColdBackingRoute,
 ) -> bool {
@@ -303,11 +303,11 @@ pub(in super::super) fn cold_backing_placeholder(
     }
 }
 
-pub(in super::super) fn is_cold_backing_placeholder(replica: &ReplicaRoute) -> bool {
+fn is_cold_backing_placeholder(replica: &ReplicaRoute) -> bool {
     replica.tier == ReplicaTier::File && replica.segment_name.0 == "__cold_backing__"
 }
 
-pub(in super::super) fn cold_only_read_placeholder(
+fn cold_only_read_placeholder(
     route: &ObjectRoute,
     tenant: &str,
     logical_key: &str,
@@ -320,7 +320,7 @@ pub(in super::super) fn cold_only_read_placeholder(
     Ok(cold_backing_placeholder(&cold_backing))
 }
 
-pub(in super::super) fn with_disjoint_restore_caller_buffers(
+pub(super) fn with_disjoint_restore_caller_buffers(
     buffers: &mut [&mut [u8]],
     read_requests: &[(usize, mooncake_store_core::ColdBackingRoute)],
     f: impl FnOnce(&mut [ColdObjectRead<'_, '_>]) -> Vec<Result<Option<usize>>>,
@@ -352,7 +352,7 @@ pub(in super::super) fn with_disjoint_restore_caller_buffers(
     indices.into_iter().zip(f(&mut reads)).collect()
 }
 
-pub(in super::super) fn read_local_hot_replica_payload(
+pub(super) fn read_local_hot_replica_payload(
     allocator: &Arc<Mutex<LocalAllocatorState>>,
     state: &Arc<Mutex<StoreState>>,
     backend: &dyn PersistentStorageBackend,
@@ -375,7 +375,7 @@ pub(in super::super) fn read_local_hot_replica_payload(
     Ok(payload)
 }
 
-pub(in super::super) fn pin_local_hot_replica_payload(
+pub(super) fn pin_local_hot_replica_payload(
     allocator: &Arc<Mutex<LocalAllocatorState>>,
     state: &Arc<Mutex<StoreState>>,
     replica: &ReplicaRoute,

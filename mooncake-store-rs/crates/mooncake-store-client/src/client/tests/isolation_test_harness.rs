@@ -9,8 +9,6 @@
 //   * Each client owns its own segment (`<stable_id>-segment`) and its own
 //     transport peer derived from a shared in-process hub, mirroring how the
 //     existing integration tests publish multiple storage nodes.
-//   * Provide a wait_for_membership_convergence helper since the one in
-//     `mod.rs` is private to that file.
 //
 // The helpers here are intentionally minimal: no advanced placement
 // configuration, no eviction watermarks, no routed-write planner.  The
@@ -22,26 +20,24 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_core::{
     ClientLifecycleState, MetadataBackend, TenantPolicy, TenantPolicyScope, TenantPolicySpec,
     TenantQuotaPolicy,
 };
+use mooncake_store_rs_metadata::InMemoryMetadataBackend;
 use mooncake_store_test_utils::fixtures::test_future_expiry_ms;
 use mooncake_store_test_utils::transport::TestTransport;
 
-use crate::{
-    LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder,
-};
+use crate::{LocalMemoryConfig, MooncakeCompatibilityFacade, StoreClient, StoreClientBuilder};
 
 /// A fixture composed of several Active `StoreClient` instances sharing the
 /// same `InMemoryMetadataBackend` and `TestTransport` hub. Each client has a
 /// distinct owner-scoped segment.
 #[allow(dead_code)]
 pub(super) struct IsolationCluster {
-    pub metadata: Arc<InMemoryMetadataBackend>,
-    pub hub: Arc<TestTransport>,
-    pub clients: Vec<Arc<StoreClient>>,
+    pub(super) metadata: Arc<InMemoryMetadataBackend>,
+    hub: Arc<TestTransport>,
+    clients: Vec<Arc<StoreClient>>,
 }
 
 impl IsolationCluster {
@@ -49,7 +45,7 @@ impl IsolationCluster {
     /// client is configured with the **same default tenant**. These fixtures
     /// test logical namespace separation on an intentionally unbound backend;
     /// hard-isolated backends reject cross-tenant requests at the client edge.
-    pub fn with_clients(prefix: &str, n: usize) -> Self {
+    pub(super) fn with_clients(prefix: &str, n: usize) -> Self {
         Self::with_clients_setup(prefix, n, |_metadata| {})
     }
 
@@ -59,7 +55,7 @@ impl IsolationCluster {
     /// hot caches; otherwise the client may negative-cache "no policy"
     /// for the affected tenants and never observe the late install.
     #[allow(dead_code)]
-    pub fn with_clients_setup<F>(prefix: &str, n: usize, setup: F) -> Self
+    pub(super) fn with_clients_setup<F>(prefix: &str, n: usize, setup: F) -> Self
     where
         F: FnOnce(&Arc<InMemoryMetadataBackend>),
     {
@@ -97,7 +93,7 @@ impl IsolationCluster {
 
     /// Convenience: borrow the i-th client.
     #[allow(dead_code)]
-    pub fn client(&self, i: usize) -> &StoreClient {
+    pub(super) fn client(&self, i: usize) -> &StoreClient {
         &self.clients[i]
     }
 
@@ -181,9 +177,6 @@ pub(super) fn install_tenant_quota_policy(
 /// strict-quota path is exercised but never triggers admit-deny in tests
 /// that do not specifically target quota enforcement.
 #[allow(dead_code)]
-pub(super) fn install_generous_quota_policy(
-    metadata: &Arc<InMemoryMetadataBackend>,
-    tenant: &str,
-) {
+pub(super) fn install_generous_quota_policy(metadata: &Arc<InMemoryMetadataBackend>, tenant: &str) {
     install_tenant_quota_policy(metadata, tenant, Some(1u64 << 30), Some(1_000_000usize));
 }

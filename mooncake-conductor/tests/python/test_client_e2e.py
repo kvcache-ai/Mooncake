@@ -50,14 +50,18 @@ def _wait_for_listeners(proc: subprocess.Popen, log_path: Path, rpc_port: int) -
     """Return False for a port collision. Fail the test for other startup errors."""
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
+        # Poll before reading the log: if the child wrote a bind error and
+        # exited between the two calls, the collision check below must still
+        # see the error and let the fixture retry.
+        returncode = proc.poll()
         log = log_path.read_text(errors="replace")
-        if proc.poll() is not None:
-            pytest.fail(f"conductor exited early rc={proc.returncode}:\n{log}")
         if (
             "RPC server failed err=address in used" in log
             or "HTTP server failed err=Address already in use" in log
         ):
             return False
+        if returncode is not None:
+            pytest.fail(f"conductor exited early rc={returncode}:\n{log}")
         if "Failed to start HTTP server" in log or "Failed to start RPC server" in log:
             pytest.fail(f"conductor listener failed:\n{log}")
         # RPC starts after HTTP. A TCP connect alone can reach a competing
@@ -135,6 +139,64 @@ def test_startup_with_occupied_port(occupied_endpoint, listening, monkeypatch, r
         with ConductorClient() as client:
             assert client.setup(f"127.0.0.1:{rpc_port}") == 0
             assert client.health_check() == 0
+
+
+@pytest.mark.parametrize("endpoint", ["http", "rpc"])
+def test_bind_conflict_exits_nonzero(tmp_path, endpoint):
+    config_path = tmp_path / "conductor.json"
+    log_path = tmp_path / "conductor.log"
+    with socket.socket() as competitor:
+        competitor.bind(("127.0.0.1", 0))
+        competitor.listen()
+        occupied_port = competitor.getsockname()[1]
+        if endpoint == "http":
+            http_port, rpc_port = occupied_port, 0
+        else:
+            http_port, _ = _candidate_ports()
+            rpc_port = occupied_port
+        config_path.write_text(
+            json.dumps(
+                {
+                    "http_server_port": http_port,
+                    "rpc_server_port": rpc_port,
+                    "services": [],
+                }
+            )
+        )
+        env = dict(
+            os.environ,
+            CONDUCTOR_CONFIG_PATH=str(config_path),
+            CONDUCTOR_LOG_LEVEL="info",
+        )
+        server_library_path = env.pop("CONDUCTOR_SERVER_LD_LIBRARY_PATH", None)
+        if server_library_path is not None:
+            env["LD_LIBRARY_PATH"] = server_library_path
+        with log_path.open("w") as log:
+            proc = subprocess.Popen(
+                [os.environ["CONDUCTOR_BINARY"]],
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+            try:
+                returncode = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                pytest.fail(
+                    f"conductor did not exit after {endpoint} bind failure:\n"
+                    f"{_log_tail(log_path)}"
+                )
+    assert returncode == 1
+    log = log_path.read_text(errors="replace")
+    if endpoint == "http":
+        assert "Failed to start HTTP server" in log
+        assert "HTTP server listening port=" not in log
+        assert "Shutting down HTTP server" not in log
+    else:
+        assert "RPC server failed err=address in used" in log
+        assert "Failed to start RPC server" in log
+        assert "Manager is running" not in log
 
 
 def test_query_roundtrip(conductor_server):

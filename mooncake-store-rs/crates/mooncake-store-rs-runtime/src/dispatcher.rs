@@ -506,9 +506,9 @@ impl StoreDispatcher {
     }
 
     pub fn evacuate_owned_replicas(&self) -> Result<usize, StoreError> {
-        if self.health.snapshot_lease().state != ClientLifecycleState::Draining {
-            self.enter_draining()?;
-        }
+        mooncake_store_lifecycle::prepare_evacuation(self.health.snapshot_lease().state, || {
+            self.enter_draining()
+        })?;
         self.run(|client| client.evacuate_owned_replicas_when_draining())
     }
 
@@ -516,9 +516,9 @@ impl StoreDispatcher {
         &self,
         runtime: ClientRuntimeId,
     ) -> Result<usize, StoreError> {
-        if self.health.snapshot_lease().state != ClientLifecycleState::Draining {
-            self.enter_draining()?;
-        }
+        mooncake_store_lifecycle::prepare_evacuation(self.health.snapshot_lease().state, || {
+            self.enter_draining()
+        })?;
         self.run(move |client| client.evacuate_owned_replicas_to_runtime_when_draining(&runtime))
     }
 
