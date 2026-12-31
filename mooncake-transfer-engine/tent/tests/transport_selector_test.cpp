@@ -983,6 +983,29 @@ TEST(TransportSelectorTest, XpuIpcMappedPeerIsRoutable) {
         << "xpu_ipc must not make XPU routable across machines";
 }
 
+TEST(TransportSelectorTest, SunrisePeerIpcRequiresTwoGpus) {
+    TransportSelector selector(std::make_shared<Config>());
+    std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
+        transports{};
+    auto link = std::make_shared<FakeTransport>(SUNRISE_LINK);
+    link->setGpuToGpu(true);
+    link->setGpuToDram(true);
+    link->setDramToGpu(true);
+    transports[SUNRISE_LINK] = link;
+    std::vector<TransportType> candidates{SUNRISE_LINK};
+    SelectionContext ctx{};
+    ctx.segment_type = SegmentType::Memory;
+    ctx.buffer_transports = &candidates;
+    ctx.same_machine = true;
+    ctx.local_segment = false;
+    ctx.local_memory_type = ctx.remote_memory_type = MTYPE_CUDA;
+    EXPECT_EQ(selector.select(ctx, transports).transport, SUNRISE_LINK);
+    ctx.remote_memory_type = MTYPE_CPU;
+    EXPECT_EQ(selector.select(ctx, transports).transport, UNSPEC);
+    ctx.local_segment = true;
+    EXPECT_EQ(selector.select(ctx, transports).transport, SUNRISE_LINK);
+}
+
 // XPU IPC alongside host staging: XPU copies the original buffers, while the
 // network transports behind it are judged on host stage buffers. With no
 // staging route, XPU is the only transport that may see the device memory,

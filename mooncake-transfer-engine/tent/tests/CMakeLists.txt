@@ -523,6 +523,13 @@ if(TARGET tent_xport_gds)
 endif()
 
 if(USE_SUNRISE)
+  add_executable(tent_sunrise_engine_test sunrise_engine_test.cpp)
+  target_link_options(tent_sunrise_engine_test PRIVATE "-Wl,--wrap=tangFree"
+                      "-Wl,--wrap=tangSetDevice")
+  target_link_libraries(tent_sunrise_engine_test PRIVATE gtest gtest_main
+                                                         tent_link_group)
+  add_test(NAME tent_sunrise_engine_test COMMAND tent_sunrise_engine_test)
+
   add_executable(tent_sunrise_link_transport_test
                  sunrise_link_transport_test.cpp)
   target_link_libraries(tent_sunrise_link_transport_test
@@ -531,8 +538,11 @@ if(USE_SUNRISE)
     tent_sunrise_link_transport_test
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
             ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
-  add_test(NAME tent_sunrise_link_transport_test
-           COMMAND tent_sunrise_link_transport_test)
+  # Each case forks a server before initializing Tang. A later fork must not
+  # inherit the client runtime from an earlier case.
+  include(GoogleTest)
+  gtest_add_tests(TARGET tent_sunrise_link_transport_test
+                  TEST_PREFIX tent_sunrise_link_transport_test.)
 endif()
 
 if(USE_MPCOMM)

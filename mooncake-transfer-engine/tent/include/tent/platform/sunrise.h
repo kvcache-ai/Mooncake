@@ -21,6 +21,9 @@
 namespace mooncake {
 namespace tent {
 
+struct SegmentDesc;
+struct BufferDesc;
+
 class SunrisePlatform : public Platform {
    public:
     SunrisePlatform(std::shared_ptr<Config> config)
@@ -34,10 +37,24 @@ class SunrisePlatform : public Platform {
     virtual Status allocate(void** pptr, size_t size, MemoryOptions& options);
 
     virtual Status free(void* ptr, size_t size);
+    static Status freeDevice(void* ptr, int device);
 
     virtual Status copy(void* dst, void* src, size_t length);
 
     virtual MemoryType getMemoryType(void* addr);
+
+    static bool isActive() {
+        static const bool active = Platform::getLoader().type() == "sunrise";
+        return active;
+    }
+    static bool supportsDmabuf();
+    static Status resolveRegistration(BufferDesc& desc,
+                                      const std::string& requested,
+                                      const SegmentDesc& local);
+    static MemoryType sourceMemoryType(SegmentDesc* local, const Request& req);
+    static Status exportDeviceDmabuf(void* addr, size_t length, int device,
+                                     DmabufExport& out);
+    Status exportDmabuf(void* addr, size_t length, DmabufExport& out) override;
 
     virtual const std::vector<RangeLocation> getLocation(
         void* start, size_t len, bool skip_prefault = false);

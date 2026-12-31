@@ -510,6 +510,9 @@ bool TransportSelector::isTransportAvailable(
     }
 
     // Device IPC makes a same-host peer's buffer locally addressable.
+    if (type == SUNRISE_LINK && !context.local_segment &&
+        !sunriseIpcPair(context.local_memory_type, context.remote_memory_type))
+        return false;
     const bool mlu_ipc =
         type == MLU && !context.local_segment && context.mlu_ipc;
     if (type == MLU && !context.local_segment &&
@@ -558,7 +561,7 @@ bool TransportSelector::isTransportAvailable(
     auto is_gpu = [](MemoryType t) { return isGpuMemoryType(t); };
 
     if (type == RDMA && context.segment_type == SegmentType::Memory &&
-        !context.local_segment && !context.rdma_device_direct &&
+        !context.rdma_device_direct &&
         (is_gpu(context.local_memory_type) ||
          is_gpu(context.remote_memory_type))) {
         return false;
@@ -644,6 +647,10 @@ SelectionResult TransportSelector::select(
         : (context.local_memory_type == MTYPE_XPU ||
            context.remote_memory_type == MTYPE_XPU)
             ? XPU
+        : available_transports[SUNRISE_LINK] &&
+                (context.local_memory_type == MTYPE_CUDA ||
+                 context.remote_memory_type == MTYPE_CUDA)
+            ? SUNRISE_LINK
             : UNSPEC;
     const auto& base_raw =
         force_tcp_ && context.segment_type == SegmentType::Memory ? kTcpOnly
@@ -654,7 +661,7 @@ SelectionResult TransportSelector::select(
                                                : kEmpty;
     // A local device<->host or intra-process device copy is not a network hop.
     // When force_tcp, force_fabric, or a matching policy lists only network
-    // transports, keep the local device transport (TPU or XPU) first so local
+    // transports, keep the local device transport first so local
     // staging and device copies stay off TCP's RPC fallback and do not fail
     // when the policy names only RDMA/HP TCP/Fabric.
     std::vector<TransportType> local_device_raw;

@@ -65,20 +65,6 @@ static std::string TangRtSharedObjectPath(const char* soname) {
 
 constexpr int kMaxPhytopoPorts = 10;
 
-static tangMemcpyKind MemcpyKindForPointers(tangMemoryType st,
-                                            tangMemoryType dt) {
-    if (st == tangMemoryTypeDevice && dt == tangMemoryTypeHost) {
-        return tangMemcpyDeviceToHost;
-    }
-    if (st == tangMemoryTypeHost && dt == tangMemoryTypeDevice) {
-        return tangMemcpyHostToDevice;
-    }
-    if (st == tangMemoryTypeDevice && dt == tangMemoryTypeDevice) {
-        return tangMemcpyDeviceToDevice;
-    }
-    return tangMemcpyHostToHost;
-}
-
 // Sunrise S2 path may allocate mapped GPU memory via tangHostAlloc.
 // For kernel/device-copy style paths, convert mapped host pointer into its
 // corresponding device pointer when available.
@@ -535,15 +521,19 @@ Status SunriseLinkTransport::submitTransferTasks(
             auto status = relocateRemoteAddress(
                 target_addr, request.length, request.target_id, &target_gpu_id);
             if (!status.ok()) return status;
+        } else {
+            target_gpu_id =
+                infer_local_dev(reinterpret_cast<void*>(target_addr));
         }
         task.target_addr = target_addr;
         task.request = request;
         task.status_word = TransferStatusEnum::PENDING;
         task.transferred_bytes = 0;
         task.is_tang_ipc = (request.target_id != LOCAL_SEGMENT_ID);
-        task.tang_gpu_id = target_gpu_id;
+        task.tang_gpu_id = task.is_tang_ipc ? target_gpu_id : -1;
 
-        auto status = startTransfer(&task, shm_batch);
+        auto status =
+            startTransfer(&task, shm_batch, local_gpu_id, target_gpu_id);
         if (!status.ok()) return status;
     }
 
@@ -551,7 +541,9 @@ Status SunriseLinkTransport::submitTransferTasks(
 }
 
 Status SunriseLinkTransport::startTransfer(SunriseLinkTask* task,
-                                           SunriseLinkSubBatch* batch) {
+                                           SunriseLinkSubBatch* batch,
+                                           int local_gpu_id,
+                                           int target_gpu_id) {
     void* src = nullptr;
     void* dst = nullptr;
 
@@ -569,45 +561,11 @@ Status SunriseLinkTransport::startTransfer(SunriseLinkTask* task,
     tangStream_t stream = nullptr;
     int current_dev = -1;
     tangGetDevice(&current_dev);
-    auto infer_local_dev = [&](void* ptr) -> int {
-        uint64_t p = reinterpret_cast<uint64_t>(ptr);
-        std::lock_guard<std::mutex> guard(registered_memory_mutex_);
-        for (const auto& entry : registered_memory_) {
-            uint64_t base = reinterpret_cast<uint64_t>(entry.first);
-            if (base <= p && p < base + entry.second) {
-                auto it = registered_memory_gpu_id_.find(entry.first);
-                if (it != registered_memory_gpu_id_.end()) return it->second;
-            }
-        }
-        return -1;
-    };
-    auto infer_local_dev_best_effort = [&](void* ptr) -> int {
-        int dev = infer_local_dev(ptr);
-        if (dev >= 0) return dev;
-
-        tangPointerAttributes attr = {};
-        int saved_dev = -1;
-        tangGetDevice(&saved_dev);
-        tangError_t ret = QueryPointerAttrsBestEffort(ptr, &attr, -1);
-        if (saved_dev >= 0) tangSetDevice(saved_dev);
-        if (ret != tangSuccess) return -1;
-
-        NormalizeMappedHostPointer(&ptr, &attr);
-        if (attr.type == tangMemoryTypeDevice) return attr.device;
-        return -1;
-    };
-
     // Follow ipcC2cTest style: for IPC path, prefer explicit gpu ids and
     // tangMemcpyPeer directly, instead of relying on pointer attributes.
     if (task->is_tang_ipc && task->tang_gpu_id >= 0) {
         int remote_dev = task->tang_gpu_id;
-        int local_dev = -1;
-        if (task->request.opcode == Request::WRITE) {
-            local_dev = infer_local_dev_best_effort(src);
-        } else {
-            local_dev = infer_local_dev_best_effort(dst);
-        }
-        if (local_dev < 0) local_dev = current_dev;
+        int local_dev = local_gpu_id >= 0 ? local_gpu_id : current_dev;
 
         int src_dev =
             (task->request.opcode == Request::WRITE) ? local_dev : remote_dev;
@@ -691,21 +649,12 @@ Status SunriseLinkTransport::startTransfer(SunriseLinkTask* task,
 
     int src_dev = (sa.type == tangMemoryTypeDevice) ? sa.device : -1;
     int dst_dev = (da.type == tangMemoryTypeDevice) ? da.device : -1;
-    int remote_dev_hint = task->tang_gpu_id;
-    if (task->request.opcode == Request::WRITE) {
-        if (dst_dev < 0 && remote_dev_hint >= 0) dst_dev = remote_dev_hint;
-        if (src_dev < 0 && current_dev >= 0) src_dev = current_dev;
-    } else {
-        if (src_dev < 0 && remote_dev_hint >= 0) src_dev = remote_dev_hint;
-        if (dst_dev < 0 && current_dev >= 0) dst_dev = current_dev;
-    }
-    if (task->request.opcode == Request::WRITE && src_dev < 0) {
-        int hinted = infer_local_dev(src);
-        if (hinted >= 0) src_dev = hinted;
-    } else if (task->request.opcode == Request::READ && dst_dev < 0) {
-        int hinted = infer_local_dev(dst);
-        if (hinted >= 0) dst_dev = hinted;
-    }
+    // Registered IDs take precedence over the staging worker's current device.
+    if (task->is_tang_ipc && local_gpu_id < 0) local_gpu_id = current_dev;
+    if (task->request.opcode == Request::READ)
+        std::swap(local_gpu_id, target_gpu_id);
+    if (local_gpu_id >= 0) src_dev = local_gpu_id;
+    if (target_gpu_id >= 0) dst_dev = target_gpu_id;
 
     tangError_t ret = tangSuccess;
     const int stream_dev = (dst_dev >= 0) ? dst_dev : src_dev;
@@ -831,7 +780,10 @@ Status SunriseLinkTransport::startTransfer(SunriseLinkTask* task,
         } else if (dst_dev >= 0) {
             tangSetDevice(dst_dev);
         }
-        tangMemcpyKind kind = MemcpyKindForPointers(sa.type, da.type);
+        // Unregistered NUMA stage buffers may not report tangMemoryTypeHost.
+        tangMemcpyKind kind = tangMemcpyHostToHost;
+        if (src_dev >= 0) kind = tangMemcpyDeviceToHost;
+        if (dst_dev >= 0) kind = tangMemcpyHostToDevice;
         if (can_async) {
             ret = tangMemcpyAsync(dst, src, len, kind, stream);
             if (ret == tangSuccess) {
