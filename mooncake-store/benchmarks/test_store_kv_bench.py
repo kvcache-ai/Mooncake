@@ -1001,6 +1001,274 @@ class NofCopyTest(unittest.TestCase):
                 runtime.close()
 
 
+class LocalDiskReadTest(unittest.TestCase):
+    def setUp(self):
+        self.store = Mock()
+        self.store.setup.return_value = 0
+        self.store.batch_get_replica_desc.side_effect = self.routes
+        self.store.get_offload_rpc_read_count.side_effect = [7, 9]
+        self.store.batch_get_into.side_effect = lambda keys, ptrs, sizes: sizes
+        self.module = SimpleNamespace(
+            MooncakeDistributedStore=Mock(return_value=self.store),
+            BufferPool=FakeBufferPool,
+            ReplicateConfig=store_module.ReplicateConfig,
+        )
+        self.argv = [
+            "store_kv_bench.py",
+            "--scenario=read_perf",
+            "--prepare-mode=local_disk",
+            "--global-segment-size=0",
+            "--io-api=zcopy",
+            "--nr-objects=32",
+            "--object-id-start=7",
+            "--batch-size=16",
+            "--value-size=131072",
+        ]
+
+    @staticmethod
+    def replica(disk=True, status="COMPLETE"):
+        return SimpleNamespace(
+            is_local_disk_replica=lambda: disk, status=SimpleNamespace(name=status)
+        )
+
+    def routes(self, keys):
+        return {key: [self.replica()] for key in keys}
+
+    def invoke(self, *extra, failure=False):
+        with TemporaryDirectory() as root, patch.object(
+            bench, "load_store_module", return_value=self.module
+        ), patch.object(
+            sys, "argv", [*self.argv, *extra, f"--output-dir={root}"]
+        ), patch.object(bench, "log_phase_stats") as log:
+            rc = bench.main()
+            summary = json.loads((Path(root) / "summary.json").read_text())
+            self.assertEqual(rc, 1 if failure else 0)
+            self.assertEqual(summary["ok"], not failure)
+            self.assertEqual(summary["result"], "FAIL" if failure else "PASS")
+            if failure:
+                log.assert_not_called()
+                self.assertIsNone(summary["overall"])
+                self.assertEqual(summary["phases"], {})
+                self.assertTrue(summary["local_disk_read"]["failure"])
+            self.store.batch_put_from.assert_not_called()
+            self.store.put_from.assert_not_called()
+            self.store.batch_replica_clear.assert_not_called()
+            return summary
+
+    def batches(self):
+        return [
+            [int(k[-16:]) for k in call.args[0]]
+            for call in self.store.batch_get_into.call_args_list
+        ]
+
+    def test_prepared_128k_by_16_regression(self):
+        summary = self.invoke()
+        self.assertEqual(self.batches(), [list(range(7, 23)), list(range(23, 39))])
+        self.assertEqual(list(summary["phases"]), ["read_perf"])
+        self.assertEqual(summary["overall"]["bytes"], 4194304)
+        self.assertEqual(summary["overall"]["latency_samples"], 2)
+        result = summary["local_disk_read"]
+        self.assertEqual(result["pre_verified"], 32)
+        self.assertEqual(result["post_verified"], 32)
+        self.assertEqual(result["restore_calls_delta"], 2)
+        self.assertEqual(result["read_pattern"], "sequential")
+        self.assertEqual(self.store.batch_get_replica_desc.call_count, 2)
+        self.store.close.assert_called_once()
+
+    def test_scattered_non_divisible_stride_and_tail(self):
+        self.store.get_offload_rpc_read_count.side_effect = [0, 8]
+        result = self.invoke(
+            "--prepare-objects=10",
+            "--batch-size=3",
+            "--read-pattern=scattered",
+            "--read-stride=4",
+        )
+        self.assertEqual(self.batches(), [[7, 11, 15], [8, 12, 16], [9, 13, 10], [14]])
+        self.assertEqual(result["local_disk_read"]["read_stride"], 4)
+        self.assertEqual(result["overall"]["requests"], 4)
+        self.store.get_into.assert_not_called()
+
+    def test_stride_16_visits_every_key_once_across_lanes(self):
+        self.store.get_offload_rpc_read_count.side_effect = [0, 16]
+        self.invoke(
+            "--numjobs=2",
+            "--iodepth=2",
+            "--nr-objects=256",
+            "--read-pattern=scattered",
+            "--read-stride=16",
+        )
+        self.assertCountEqual(
+            self.batches(), [list(range(i, i + 256, 16)) for i in range(7, 23)]
+        )
+        self.assertEqual(self.store.get_offload_rpc_read_count.call_count, 2)
+
+    def test_single_get_and_chunked_checks(self):
+        self.store.get_offload_rpc_read_count.side_effect = [0, 257]
+        self.store.get_into.side_effect = lambda key, ptr, size: size
+        self.invoke("--nr-objects=257", "--batch-size=1", "--value-size=512")
+        self.assertEqual(self.store.get_into.call_count, 257)
+        self.assertEqual(
+            [len(c.args[0]) for c in self.store.batch_get_replica_desc.call_args_list],
+            [256, 1, 256, 1],
+        )
+
+    def test_invalid_combination_before_setup(self):
+        for flag in (
+            "--scenario=fill",
+            "--store-backend=rs",
+            "--io-api=plain",
+            "--global-segment-size=1024",
+            "--enable-ssd-offload",
+            "--nof-replica-num=1",
+            "--dfs-replica-num=1",
+            "--memory-replica-num=2",
+            "--nr-objects=15",
+            "--runtime=-1",
+            "--write-objects=1",
+            "--phase-gap-mode=manual",
+            "--object-id-start=-1",
+            "--local-buffer-size=128",
+            "--read-pattern=scattered",
+            "--read-stride=8",
+            "--read-pattern=scattered --read-stride=1",
+            "--read-pattern=scattered --read-stride=32",
+            "--prepare-mode=auto --read-pattern=scattered --read-stride=4",
+        ):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                bench.BenchmarkRunner(
+                    bench.build_parser().parse_args(self.argv[1:] + flag.split())
+                )
+        self.store.setup.assert_not_called()
+
+    def test_invalid_routes_prevent_reads(self):
+        for replicas in (
+            None,
+            [],
+            [self.replica(False)],
+            [self.replica(status="PROCESSING")],
+            [self.replica(), self.replica(False)],
+            [self.replica(), self.replica()],
+        ):
+            with self.subTest(replicas=replicas):
+
+                def bad(keys):
+                    routes = self.routes(keys)
+                    if replicas is None:
+                        del routes[keys[-1]]
+                    else:
+                        routes[keys[-1]] = replicas
+                    return routes
+
+                self.store.batch_get_replica_desc.side_effect = bad
+                report = self.invoke(failure=True)["local_disk_read"]
+                self.assertEqual(report["failure"]["stage"], "pre")
+                self.assertIn("38", report["failure"]["reason"])
+                self.store.batch_get_into.assert_not_called()
+
+    def test_promotion_after_read_invalidates_results(self):
+        def promoted(keys):
+            routes = self.routes(keys)
+            if self.store.batch_get_into.called:
+                routes[keys[0]].append(self.replica(False))
+            return routes
+
+        self.store.batch_get_replica_desc.side_effect = promoted
+        report = self.invoke(failure=True)["local_disk_read"]
+        self.assertEqual(report["failure"]["stage"], "post")
+        self.assertEqual(report["pre_verified"], 32)
+
+    def test_insufficient_restores_and_counter_errors(self):
+        for after in (7, 8, RuntimeError("counter unavailable")):
+            with self.subTest(after=after):
+                self.store.get_offload_rpc_read_count.side_effect = [7, after]
+                self.invoke(failure=True)
+
+    def test_unsupported_binding(self):
+        del self.store.get_offload_rpc_read_count
+        self.invoke(failure=True)
+        self.store.batch_get_into.assert_not_called()
+
+    def test_invalid_read_results_without_verify(self):
+        self.store.batch_get_into.side_effect = None
+        for lengths in ([512, 0], [512, 64], [512, 513], [512], [512] * 3, [512, -1]):
+            with self.subTest(lengths=lengths):
+                self.store.get_offload_rpc_read_count.side_effect = [0, 1]
+                self.store.batch_get_into.return_value = lengths
+                self.invoke(
+                    "--nr-objects=2", "--batch-size=2", "--value-size=512", failure=True
+                )
+                self.assertTrue(FakeBufferPool.instances[-1].closed)
+
+    def test_verify_failure_and_worker_exception(self):
+        self.invoke("--verify", "--pattern=x", failure=True)
+        self.store.get_offload_rpc_read_count.side_effect = [0, 2]
+        self.store.batch_get_into.side_effect = RuntimeError("read failed")
+        self.invoke(failure=True)
+        self.assertEqual(self.store.close.call_count, 2)
+
+    def test_timed_mode_rejects_empty_window(self):
+        with patch.object(bench, "time", wraps=bench.time) as clock:
+            clock.time.side_effect = [0, 2]
+            report = self.invoke("--runtime=1", failure=True)
+            self.assertIn("0 requests", report["local_disk_read"]["failure"]["reason"])
+
+    def test_timed_mode_wraps_and_samples(self):
+        self.store.get_offload_rpc_read_count.side_effect = [0, 3]
+        with patch.object(bench, "time", wraps=bench.time) as clock:
+            clock.time.side_effect = [0, 0.1, 0.2, 0.3, 1]
+            report = self.invoke("--runtime=1", "--latency-sample-rate=2")
+        self.assertEqual(report["overall"]["latency_samples"], 2)
+        self.assertEqual(report["overall"]["requests"], 3)
+        self.assertEqual(self.batches()[0], self.batches()[2])
+
+    def test_pre_and_post_checks_outside_timed_phase(self):
+        events = []
+
+        def routes(keys):
+            events.append("check")
+            return self.routes(keys)
+
+        def counter():
+            events.append("counter")
+            return self.store.batch_get_into.call_count
+
+        def read(keys, ptrs, sizes):
+            events.append("read")
+            return sizes
+
+        self.store.batch_get_replica_desc.side_effect = routes
+        self.store.get_offload_rpc_read_count.side_effect = counter
+        self.store.batch_get_into.side_effect = read
+        self.invoke()
+        self.assertEqual(
+            events, ["check", "counter", "read", "read", "counter", "check"]
+        )
+
+    def test_hot_cache_environment_scoped_to_setup(self):
+        name = "MC_STORE_LOCAL_HOT_CACHE_SIZE"
+
+        def setup(*args, **kwargs):
+            self.assertNotIn(name, os.environ)
+            return 0
+
+        self.store.setup.side_effect = setup
+        with patch.dict(os.environ, {name: "4096"}):
+            self.invoke()
+            self.assertEqual(os.environ[name], "4096")
+            self.store.setup.side_effect = RuntimeError("setup failed")
+            with patch.object(bench, "load_store_module", return_value=self.module):
+                args = bench.build_parser().parse_args(self.argv[1:])
+                with self.assertRaisesRegex(RuntimeError, "setup failed"):
+                    bench.StoreRuntime(args, 1)
+            self.assertEqual(os.environ[name], "4096")
+
+    def test_none_keeps_legacy_empty_dataset_and_summary(self):
+        result = self.invoke("--prepare-mode=none")
+        self.assertNotIn("local_disk_read", result)
+        self.assertEqual(result["overall"]["requests"], 0)
+        self.store.batch_get_replica_desc.assert_not_called()
+
+
 class ZcopyBufferPoolTest(unittest.TestCase):
     def setUp(self):
         FakeBufferPool.instances.clear()
