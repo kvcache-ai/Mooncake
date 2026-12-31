@@ -20,6 +20,8 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "rdma_context.h"
 #include "rdma_endpoint.h"
@@ -53,6 +55,16 @@ class EndpointStore {
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) = 0;
     virtual void evictEndpoint() = 0;
+    // Retire every endpoint unused for longer than idle_timeout_ns that has no
+    // inflight slices and is not actively handshaking, moving it to
+    // waiting_list_ so reclaimEndpoint() can release its QPs and pinned
+    // notification buffers. Independent of max_size_: capacity eviction only
+    // runs when a new endpoint is inserted, which never happens again for peers
+    // that have departed. A zero timeout disables idle eviction. Returns the
+    // number of endpoints retired.
+    virtual size_t evictIdle(uint64_t idle_timeout_ns,
+                             std::vector<std::pair<std::string, RdmaEndPoint *>>
+                                 *retired_endpoints = nullptr) = 0;
     // Takes endpoint_map_lock_; caller must not hold it (RWSpinlock is
     // non-reentrant, so recursive acquisition deadlocks).
     virtual void reclaimEndpoint() = 0;
@@ -90,6 +102,9 @@ class FIFOEndpointStore : public EndpointStore {
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) override;
     void evictEndpoint() override;
+    size_t evictIdle(uint64_t idle_timeout_ns,
+                     std::vector<std::pair<std::string, RdmaEndPoint *>>
+                         *retired_endpoints = nullptr) override;
     void reclaimEndpoint() override;
     size_t getSize() override;
 
@@ -102,6 +117,11 @@ class FIFOEndpointStore : public EndpointStore {
     }
 
     void testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) override;
+    // Test-only: push a pre-constructed endpoint into the active map so
+    // lookup, delete, and idle eviction paths can be exercised without standing
+    // up an RDMA device.
+    void testOnlyInsertEndpoint(const std::string &peer_nic_path,
+                                std::shared_ptr<RdmaEndPoint> ep);
 
    private:
     RWSpinlock endpoint_map_lock_;
@@ -133,6 +153,9 @@ class SIEVEEndpointStore : public EndpointStore {
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) override;
     void evictEndpoint() override;
+    size_t evictIdle(uint64_t idle_timeout_ns,
+                     std::vector<std::pair<std::string, RdmaEndPoint *>>
+                         *retired_endpoints = nullptr) override;
     void reclaimEndpoint() override;
     size_t getSize() override;
 
