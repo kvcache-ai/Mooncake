@@ -26,6 +26,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <thread>
 #include <type_traits>
 
 #include <nanobind/stl/optional.h>
@@ -1103,6 +1104,7 @@ int TransferEnginePy::transferSync(const char* target_hostname,
                 }
                 return -1;
             }
+            std::this_thread::yield();
         }
     }
     return -1;
@@ -1268,6 +1270,7 @@ int TransferEnginePy::batchTransferSync(
                 }
                 return -1;
             }
+            std::this_thread::yield();
         }
     }
     LOG(ERROR) << "batchTransferSync: all " << max_retry
@@ -1455,12 +1458,13 @@ int TransferEnginePy::getBatchTransferStatus(
             } else if (status.s != TransferStatusEnum::WAITING &&
                        status.s != TransferStatusEnum::PENDING) {
                 failed_or_timeout = true;
-            }
-            auto current_ts = getCurrentTimeInNano();
-            if (current_ts - start_timestamp > entry.second) {
-                LOG(INFO) << "Sync batch data transfer timeout after "
-                          << current_ts - start_timestamp << "ns";
-                failed_or_timeout = true;
+            } else {
+                auto current_ts = getCurrentTimeInNano();
+                if (current_ts - start_timestamp > entry.second) {
+                    LOG(INFO) << "Sync batch data transfer timeout after "
+                              << current_ts - start_timestamp << "ns";
+                    failed_or_timeout = true;
+                }
             }
         }
 
@@ -1469,6 +1473,7 @@ int TransferEnginePy::getBatchTransferStatus(
         }
 
         remove_ids.clear();
+        if (!timeout_table.empty()) std::this_thread::yield();
     }
 
     if (failed_or_timeout) {
@@ -1674,6 +1679,7 @@ void CUDART_CB transfer_on_cuda_callback(void* data) {
                        << ctx->batch_id;
             goto error_exit;
         }
+        std::this_thread::yield();
     }
 
     ctx->engine->freeBatchID(ctx->batch_id);

@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -292,6 +293,8 @@ class TransferEngineImpl {
 
     ~TransferEngineImpl();
 
+    Status getConfigReportJson(std::string& out) const;
+
     TransferEngineImpl(const TransferEngineImpl&) = delete;
 
     TransferEngineImpl& operator=(const TransferEngineImpl&) = delete;
@@ -333,6 +336,16 @@ class TransferEngineImpl {
                            TransportType type);
 
     Status unmapRemoteMemory(SegmentID peer, void* gva, TransportType type);
+
+    // Caller must prevent new submissions while draining/freeing memory.
+    Status quiesce();
+
+    // Drain only what carries [addr, addr + length): submissions overlapping
+    // the range are rejected, queued owners touching it are canceled, and only
+    // the export transport is drained. quiesce() is permanent for TCP and
+    // RDMA, so a live segment unmount must use this instead. The range stays
+    // registered; the caller unregisters it afterwards.
+    Status drainLocalMemoryRange(void* addr, size_t length);
 
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
@@ -470,7 +483,12 @@ class TransferEngineImpl {
    private:
     friend class ProgressWorker;
 
-    Status construct();
+    // The outer TransferEngine freezes this resolver after creating its
+    // BatchSubmitExecutor. Direct construction uses a local resolver.
+    TransferEngineImpl(std::shared_ptr<Config> config, bool config_loaded,
+                       ConfigResolver& resolver);
+    void initialize(bool config_loaded, ConfigResolver& resolver);
+    Status construct(ConfigResolver& resolver);
 
     Status deconstruct();
 
@@ -594,6 +612,16 @@ class TransferEngineImpl {
         QueueOwnerKind owner_kind, PreparedSubmit& segment,
         size_t start_task_id);
 
+    // Submits requests [begin, end), none of which merges, straight from the
+    // caller's list. routes.boundaries[first_boundary] belongs to `begin`.
+    // False, with nothing published, if one of them needs the general path.
+    bool submitUnmergedSegment(Batch* batch,
+                               const std::vector<Request>& request_list,
+                               size_t begin, size_t end, size_t first_boundary,
+                               const std::unordered_set<SegmentID>& unreachable,
+                               QueueOwnerKind owner_kind,
+                               PreparedSubmit& segment, SubmitRoutes& routes);
+
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
     uint64_t nextBatchToken();
@@ -694,7 +722,7 @@ class TransferEngineImpl {
     bool producerEventHonored(const Request& req, TransportType type,
                               bool staging) const;
 
-    Status loadTransports();
+    Status loadTransports(const TransportConfig& config);
 
     // Control-plane delivery used by sendNotification() once every loaded
     // notification transport has reported its channel unavailable. Same
@@ -752,6 +780,67 @@ class TransferEngineImpl {
                                 std::chrono::steady_clock::time_point end_time);
 
    private:
+    // True when [base, base + size) asked for a remote export (or carries a
+    // retry marker from one). Caller holds strict_memory_mutex_.
+    bool requiresStagedCleanup(uint64_t base, size_t size) const;
+
+    // True when any active export or pending cleanup marker overlaps
+    // [base, base + size). A registration of a subrange still pins the whole
+    // allocation, so freeLocalMemory() must probe for overlap, not coverage.
+    // Caller holds strict_memory_mutex_.
+    bool overlapsStrictRegistration(uint64_t base, size_t size) const;
+
+    struct DrainingRange {
+        uint64_t base{0};
+        uint64_t end{0};
+    };
+
+    // Publishes [base, end) so submitTransfer() rejects overlapping requests,
+    // and withdraws it on destruction. A live unmount keeps one alive across
+    // the drain and the removal: ending the publication before the range was
+    // actually removed would let a submission slip into the gap.
+    class DrainBarrier {
+       public:
+        DrainBarrier(TransferEngineImpl* engine, uint64_t base, uint64_t end);
+        ~DrainBarrier();
+        DrainBarrier(const DrainBarrier&) = delete;
+        DrainBarrier& operator=(const DrainBarrier&) = delete;
+
+       private:
+        TransferEngineImpl* engine_;
+        DrainingRange range_;
+    };
+
+    // Cancels queued work touching [base, end) and drains the export
+    // transport. The caller published the range through DrainBarrier.
+    Status drainPublishedRange(uint64_t base, uint64_t end);
+
+    // Caller holds drain_gate_ (shared) or is the draining thread.
+    bool overlapsDrainingRange(uint64_t base, size_t length) const;
+
+    // Rejects a submission that touches a range being drained.
+    // Caller holds drain_gate_ (shared).
+    Status rejectDrainingRequests(
+        const std::vector<Request>& request_list) const;
+
+    std::recursive_mutex strict_memory_mutex_;
+    // Unpublished registration failures retain their transport identity here.
+    // Failed tracked removals are restored and retried by SegmentTracker.
+    std::unordered_map<uint64_t, BufferDesc> pending_mnnvl_unregister_;
+    std::unordered_set<uint64_t> pending_mnnvl_metadata_;
+
+    // Serializes a scoped drain against the commit of a submission:
+    // submitTransfer takes the shared side around enqueue/commit only, and a
+    // drain takes it exclusively to publish its range. Everything committed
+    // earlier has reached its transport by then, and everything later is
+    // rejected. Order: strict_memory_mutex_ | stage_buffers_mutex_ ->
+    // drain_gate_ (exclusive); progress_mutex_ | batch shard -> drain_gate_
+    // (shared). Nothing may be acquired while the exclusive side is held, and
+    // a submitter must not reach an exclusive acquirer (register, unregister,
+    // free) while it holds the shared side.
+    std::shared_mutex drain_gate_;
+    std::vector<DrainingRange> draining_ranges_;
+
     struct AllocatedMemory {
         void* addr;
         size_t size;
@@ -794,12 +883,13 @@ class TransferEngineImpl {
    private:
     std::shared_ptr<Config> conf_;
     BatchSubmitExecutor::Config batch_submit_config_;
+    std::string config_report_;
     HpTcpTransportConfig hp_tcp_transport_config_;
     MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Topology> topology_;
     std::unique_ptr<TransportSelector> transport_selector_;
-    bool available_;
+    bool available_{false};
 
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
@@ -814,12 +904,12 @@ class TransferEngineImpl {
     std::vector<Notification> local_notifi_list_;
 
     std::string hostname_;
-    uint16_t port_;
-    bool ipv6_;
+    uint16_t port_{0};
+    bool ipv6_{false};
     std::string local_segment_name_;
 
     std::unique_ptr<ProxyManager> staging_proxy_;
-    bool merge_requests_;
+    bool merge_requests_{true};
     // About how many requests a segment holds when a direct-mode submit is
     // split so that the first segment reaches the transport before the rest
     // is prepared; 0 submits every request list in one piece

@@ -20,6 +20,7 @@
 #include "numa_first_touch.h"
 
 #include <atomic>
+#include <thread>
 #include "tent/common/types.h"
 #include "tent/runtime/platform.h"
 #include "tent/runtime/topology.h"
@@ -36,22 +37,12 @@
 namespace mooncake {
 namespace tent {
 
-// Parse a comma-separated list (e.g. "dram,vram") into a vector of lowercased
-// seg_type names. Empty input returns an empty vector.
 static std::vector<std::string> parseSegTypeMix(const std::string& mix) {
-    std::vector<std::string> result;
-    if (mix.empty()) return result;
-    std::stringstream ss(mix);
-    std::string token;
-    while (std::getline(ss, token, ',')) {
-        size_t b = token.find_first_not_of(" \t");
-        size_t e = token.find_last_not_of(" \t");
-        if (b == std::string::npos) continue;
-        std::string name = token.substr(b, e - b + 1);
-        for (auto& c : name) c = to_lower(c);
-        result.push_back(name);
+    auto types = splitCommaSeparated(mix);
+    for (auto& type : types) {
+        for (auto& c : type) c = to_lower(c);
     }
-    return result;
+    return types;
 }
 
 std::shared_ptr<Config> loadConfig() {
@@ -296,7 +287,7 @@ int TENTBenchRunner::allocateBuffers() {
             void* buf = nullptr;
             CHECK_FAIL(
                 engine_->allocateLocalMemory(&buf, total_buffer_size, options));
-            if (XferBenchConfig::cold_path && device_prefix == "cpu") {
+            if (device_prefix == "cpu") {
                 CpuAffinityGuard guard(idx);
                 firstTouchPages(buf, total_buffer_size);
             }
@@ -527,6 +518,9 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
             status.s != TransferStatusEnum::INITIAL) {
             return Status::OK();
         }
+        // The engine's own synchronous calls yield between polls too: the
+        // worker this waits for may share the core.
+        std::this_thread::yield();
         if (running()) continue;
         const uint64_t now_ns = getCurrentTimeInNano();
         if (stop_seen_ns == 0) {
@@ -542,8 +536,7 @@ Status TENTBenchRunner::waitForBatch(BatchID batch_id, TransferStatus& status,
 double TENTBenchRunner::runSingleTransfer(
     uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
     uint64_t block_size, uint64_t batch_size, OpCode opcode,
-    uint64_t deadline_ns, IntentType intent_type,
-    const uint64_t* block_offsets) {
+    uint64_t deadline_ns, IntentType intent_type, BatchLayout layout) {
     if (!running()) return -1.0;
 
     auto abortTransfer = [&](const char* why) {
@@ -557,14 +550,13 @@ double TENTBenchRunner::runSingleTransfer(
         std::vector<Request> requests;
         requests.reserve(end - begin);
         for (uint64_t i = begin; i < end; ++i) {
-            const uint64_t offset =
-                block_offsets ? block_offsets[i] : block_size * i;
+            const auto range = layout.at(i, block_size);
             Request entry;
             entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
-            entry.length = block_size;
-            entry.source = (void*)(local_addr + offset);
+            entry.length = range.length;
+            entry.source = (void*)(local_addr + range.source_offset);
             entry.target_id = target_id;
-            entry.target_offset = target_addr + offset;
+            entry.target_offset = target_addr + range.target_offset;
             entry.transport_hint = transport_hint_;
             entry.deadline_ns = deadline_ns;
             entry.intent_type = intent_type == IntentType::INTENT_UNSPEC

@@ -306,8 +306,17 @@ void TransportSelector::loadPolicies() {
 
 TransportSelector::TransportSelector(std::shared_ptr<Config> config)
     : config_(config),
-      force_tcp_(config_->get("transports/force_tcp", false)),
-      force_fabric_(config_->get("transports/force_fabric", false)) {
+      force_tcp_(config_->get(TentConfigKeys::all().force_tcp.path, false)),
+      force_fabric_(
+          config_->get(TentConfigKeys::all().force_fabric.path, false)) {
+    loadPolicies();
+}
+
+TransportSelector::TransportSelector(std::shared_ptr<Config> config,
+                                     TransportConfig::ForceMode mode)
+    : config_(std::move(config)),
+      force_tcp_(mode == TransportConfig::ForceMode::Tcp),
+      force_fabric_(mode == TransportConfig::ForceMode::Fabric) {
     loadPolicies();
 }
 

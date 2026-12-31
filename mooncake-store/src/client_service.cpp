@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -56,6 +57,7 @@
 #include "rpc_types.h"
 #include "local_hot_cache.h"
 #include "config/client_auto_discovery_config.h"
+#include "config/egm_store_pool_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_INTRA_NVLINK
 #include "gpu_vendor/intra_nvlink.h"
@@ -308,10 +310,9 @@ void CompleteScatterRanges(
     auto operation = client.SubmitScatterNative(builder.ranges(), intent);
     if (!operation) {
         LOG(ERROR) << submit_fail_msg;
-        for (auto& result : results) {
-            if (result.has_value()) {
-                result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-            }
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (results[i] && entry_states[i].expected_fragments)
+                results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
         }
         return;
     }
@@ -599,7 +600,10 @@ Client::Client(const std::string& local_hostname,
     }
 }
 
-Client::~Client() {
+void Client::StopStoreWorkers() {
+    std::lock_guard<std::mutex> lock(stop_workers_mutex_);
+    if (store_workers_stopped_) return;
+    store_workers_stopped_ = true;
     control_plane_scheduler_.Stop();
     storage_heartbeat_timer_.reset();
     task_poll_timer_.reset();
@@ -627,10 +631,28 @@ Client::~Client() {
     // Stop queued timer/task callbacks before tearing down segment state.
     task_running_ = false;
     task_thread_pool_.stop();
+    write_thread_pool_.stop();
+    hot_cache_handler_.reset();
+}
+
+Client::~Client() {
+    StopStoreWorkers();
 
     // Unmount callbacks must finish before the service and sources are drained.
     gather_service_.reset();
-    gather_clients_.clear();
+    decltype(gather_clients_) pools;
+    {
+        std::lock_guard lock(gather_clients_mutex_);
+        pools.swap(gather_clients_);
+    }
+    for (auto& [_, pool] : pools) {
+        std::lock_guard lock(pool->mutex);
+        pool->stopping = true;
+        pool->cv.notify_all();
+    }
+    gather_prewarm_.reset();
+    pools.clear();
+    gather_staging_.reset();
 
     // Make copies to avoid modifying while iterating
     std::vector<Segment> mounted_segments_copy;
@@ -666,7 +688,14 @@ Client::~Client() {
     }
 
     // Unregister gracefully unmounting segments: master already has timer
+    std::unordered_set<UUID, boost::hash<UUID>> failed_mnnvl_cleanup;
     for (auto& segment : gracefully_unmounting_segments_copy) {
+        if (protocol_ == "mnnvl") {
+            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            auto result = CleanupMnnvlMount(segment);
+            if (!result) failed_mnnvl_cleanup.insert(segment.id);
+            continue;
+        }
         int rc = transfer_engine_->unregisterLocalMemory(
             reinterpret_cast<void*>(segment.base));
         if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
@@ -683,8 +712,12 @@ Client::~Client() {
     }
 
     for (auto& entry : graceful_cleanup_callbacks) {
-        if (entry.second) {
+        if (entry.second && !failed_mnnvl_cleanup.contains(entry.first)) {
             entry.second(entry.first);
+        } else if (entry.second) {
+            LOG(ERROR) << "Skipping graceful unmount callback for segment "
+                       << UuidToString(entry.first)
+                       << ": MNNVL cleanup still unconfirmed";
         }
     }
 
@@ -1144,8 +1177,11 @@ ErrorCode Client::InitTransferEngine(
         }
     }
     auto [hostname, port] = parseHostNameWithPort(local_hostname);
-    int rc = transfer_engine_->init(metadata_connstring, local_hostname,
-                                    hostname, port);
+    int rc = protocol == "mnnvl"
+                 ? transfer_engine_->init(metadata_connstring, local_hostname,
+                                          hostname, port, protocol)
+                 : transfer_engine_->init(metadata_connstring, local_hostname,
+                                          hostname, port);
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
         retryable_on_new_endpoint = rc == ERR_RPC_META_CONFLICT;
@@ -1339,6 +1375,36 @@ void Client::InitTransferSubmitter() {
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
+    if (store::ForceReadViaWrite() && SupportsGatherRead()) {
+        const bool strict = store::ForceReadViaWriteStrict();
+        LOG(INFO) << "Store read-via-write enabled, strict=" << strict;
+        transfer_submitter_->setWriteReadBatchSubmitter(
+            [this, strict](
+                const std::string& endpoint,
+                const std::vector<TransferSubmitter::WriteReadBatchTarget>&
+                    targets,
+                const TransferSubmitter::WriteReadFallback& fallback)
+                -> std::optional<TransferFuture> {
+                std::vector<store::GatherReadTarget> gather_targets;
+                gather_targets.reserve(targets.size());
+                for (const auto& target : targets) {
+                    gather_targets.push_back(
+                        {reinterpret_cast<uint64_t>(target.destination),
+                         target.length,
+                         {{target.source_offset, target.length}},
+                         uint8_t{1}});
+                }
+                auto operation =
+                    SubmitGatherReadBatch(endpoint, gather_targets);
+                if (!operation)
+                    return strict ? store::MakeFailedReadFuture(
+                                        ErrorCode::TRANSFER_FAIL)
+                                  : std::nullopt;
+                return store::MakeWriteReadBatchFuture(
+                    std::move(*operation),
+                    strict ? TransferSubmitter::WriteReadFallback{} : fallback);
+            });
+    }
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -1403,11 +1469,12 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::string& master_server_entry,
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
-    std::shared_ptr<NVMeoFInitiator> nof_initiator) {
-    auto result =
-        CreateWithError(local_hostname, metadata_connstring, protocol,
-                        device_names, master_server_entry, transfer_engine,
-                        std::move(labels), tenant_id, std::move(nof_initiator));
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    const EgmStorePoolConfig* egm_config) {
+    auto result = CreateWithError(local_hostname, metadata_connstring, protocol,
+                                  device_names, master_server_entry,
+                                  transfer_engine, std::move(labels), tenant_id,
+                                  std::move(nof_initiator), egm_config);
     if (!result) {
         return std::nullopt;
     }
@@ -1423,15 +1490,47 @@ Client::CreateWithError(const std::string& local_hostname,
                         const std::shared_ptr<TransferEngine>& transfer_engine,
                         std::map<std::string, std::string> labels,
                         const std::string& tenant_id,
-                        std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+                        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+                        const EgmStorePoolConfig* egm_config) {
+    const auto normalized_protocol = NormalizeEgmStoreProtocol(protocol);
+    if (normalized_protocol == "mnnvl") {
+        const auto placement =
+            ClientHostIdentityConfig::PhysicalFromEnvironment(local_hostname);
+        if (!placement || !placement->Valid()) {
+            LOG(ERROR) << "MNNVL requires MOONCAKE_FABRIC_DOMAIN, MC_RACK, "
+                          "MC_TRAY (or host identity), and MC_PHYSICAL_GPU "
+                          "(or a single numeric CUDA_VISIBLE_DEVICES)";
+            return tl::make_unexpected(
+                CreateFailure{ErrorCode::INVALID_PARAMS});
+        }
+        // Re-parsing an empty dict here would consult MC_FABRIC_NUMA a second
+        // time and let it override (or reject) a setup whose explicit
+        // egm_numa_nodes already won during the first parse. Only validate
+        // against the environment when the caller carried no configuration.
+        if (!egm_config) {
+            auto parsed = ParseEgmStorePoolConfig({}, protocol, 0);
+            if (!parsed) {
+                LOG(ERROR) << "MNNVL EGM pool configuration is invalid";
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
+            }
+        }
+        if (transfer_engine && !transfer_engine->isUsingTent()) {
+            LOG(ERROR) << "MNNVL requires a TENT transfer engine; each mounted "
+                          "range is then registered with a remote export";
+            return tl::make_unexpected(
+                CreateFailure{ErrorCode::INVALID_PARAMS});
+        }
+    }
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
         transfer_engine && metadata_connstring.empty()
             ? transfer_engine->getMetadataConnectionString()
             : metadata_connstring;
-    auto client = std::shared_ptr<Client>(new Client(
-        local_hostname, resolved_metadata, protocol, labels, tenant_id));
+    auto client = std::shared_ptr<Client>(
+        new Client(local_hostname, resolved_metadata, normalized_protocol,
+                   labels, tenant_id));
     if (!nof_initiator) {
         // nullptr means "use the process default", not "disable NoF" —
         // existing callers keep the pre-parameter behavior. Explicit disable
@@ -1454,6 +1553,12 @@ Client::CreateWithError(const std::string& local_hostname,
         auto response = client->master_client_.GetFsdir();
         if (!response) {
             LOG(ERROR) << "Failed to get fsdir from master";
+            if (normalized_protocol == "mnnvl") {
+                LOG(ERROR) << "Cannot verify host-memory-only MNNVL setup "
+                              "without the master's storage configuration";
+                return tl::make_unexpected(
+                    CreateFailure{ErrorCode::INVALID_PARAMS});
+            }
         } else if (response.value().empty()) {
             LOG(INFO)
                 << "Storage root directory is not set. persisting data is "
@@ -1536,7 +1641,7 @@ Client::CreateWithError(const std::string& local_hostname,
         client->transfer_engine_ = std::make_shared<TransferEngine>();
         bool retryable_on_new_endpoint = false;
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names,
+                                         normalized_protocol, device_names,
                                          retryable_on_new_endpoint);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to initialize transfer engine";
@@ -1550,6 +1655,11 @@ Client::CreateWithError(const std::string& local_hostname,
                      "initialization.";
     }
 
+    if (normalized_protocol == "mnnvl" &&
+        !client->transfer_engine_->isUsingTent()) {
+        LOG(ERROR) << "MNNVL requires a TENT transfer engine";
+        return tl::make_unexpected(CreateFailure{ErrorCode::INVALID_PARAMS});
+    }
     client->InitTransferSubmitter();
     // Initialize local hot cache
     err = client->InitLocalHotCache();
@@ -2078,6 +2188,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     size_t total_cache_hits = 0;
 
     auto select_replica = MakeReadReplicaSelector();
+    const bool group_reads = group_by_target || store::ForceReadViaWrite();
     // Submit all transfers in parallel
     for (size_t i = 0; i < object_keys.size(); ++i) {
         const auto& key = object_keys[i];
@@ -2154,7 +2265,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             future = transfer_submitter_->submit(
                 replica, slices_it->second, TransferRequest::READ,
                 TransferIntent::kForegroundGet);
-        } else if (group_by_target && replica.is_memory_replica()) {
+        } else if (group_reads && replica.is_memory_replica()) {
             auto& group =
                 target_groups[replica.get_memory_descriptor()
                                   .buffer_descriptor.transport_endpoint_];
@@ -4563,16 +4674,65 @@ std::vector<int> Client::GetNicNumaNodes() const {
 
 tl::expected<void, ErrorCode> Client::MountSegment(
     const void* buffer, size_t size, const std::string& protocol,
-    const std::string& location) {
-    auto result = MountSegmentAndGetId(buffer, size, protocol, location);
+    const std::string& location,
+    std::shared_ptr<MnnvlMountState> cleanup_state) {
+    auto result = MountSegmentAndGetId(buffer, size, protocol, location,
+                                       std::move(cleanup_state));
     if (!result) {
         return tl::unexpected(result.error());
     }
     return {};
 }
 
+tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
+    const Segment& segment) {
+    auto it = mnnvl_mount_states_.find(segment.id);
+    if (it == mnnvl_mount_states_.end())
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    auto& state = *it->second;
+    // Never let a heartbeat re-publish an uncertain removal.
+    state.remountable = false;
+    if (state.publication_pending) {
+        auto result = mnnvl_ops_for_test_
+                          ? mnnvl_ops_for_test_->unmount(segment.id)
+                          : master_client_.UnmountSegment(segment.id);
+        if (!result && result.error() != ErrorCode::SEGMENT_NOT_FOUND)
+            return tl::unexpected(result.error());
+        state.publication_pending = false;
+    }
+    if (state.registration_pending) {
+        int rc = mnnvl_ops_for_test_
+                     ? mnnvl_ops_for_test_->unregister_memory(
+                           reinterpret_cast<void*>(segment.base))
+                     : transfer_engine_->unregisterLocalMemory(
+                           reinterpret_cast<void*>(segment.base));
+        if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED)
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        state.registration_pending = false;
+    }
+    // A live unmount must not stop transports that still serve other
+    // segments: quiesce() shuts TCP/RDMA down permanently. With the export
+    // already removed, drain what this range still has in flight so the
+    // caller may release the memory.
+    const int drain_rc =
+        mnnvl_ops_for_test_
+            ? mnnvl_ops_for_test_->drain()
+            : transfer_engine_->drainLocalMemoryRange(
+                  reinterpret_cast<void*>(segment.base), segment.size);
+    if (drain_rc != 0) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    state.cleanup_confirmed.store(true, std::memory_order_release);
+    mnnvl_mount_states_.erase(it);
+    return {};
+}
+
 tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
     std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it) {
+    if (protocol_ == "mnnvl") {
+        auto result = CleanupMnnvlMount(it->second);
+        if (!result) return result;
+        mounted_segments_.erase(it);
+        return {};
+    }
     auto unmount_result = master_client_.UnmountSegment(it->second.id);
     if (!unmount_result) {
         ErrorCode err = unmount_result.error();
@@ -4602,7 +4762,7 @@ tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
 
 tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
                                                      size_t size) {
-    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    std::unique_lock<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.end();
 
     for (auto it = mounted_segments_.begin(); it != mounted_segments_.end();
@@ -4611,6 +4771,27 @@ tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
             it->second.size == size) {
             segment = it;
             break;
+        }
+    }
+    if (segment == mounted_segments_.end() && protocol_ == "mnnvl") {
+        for (auto it = gracefully_unmounting_segments_.begin();
+             it != gracefully_unmounting_segments_.end(); ++it) {
+            if (it->second.base == reinterpret_cast<uintptr_t>(buffer) &&
+                it->second.size == size) {
+                auto result = CleanupMnnvlMount(it->second);
+                if (!result) return result;
+                const auto id = it->first;
+                std::function<void(const UUID&)> callback;
+                auto saved = graceful_unmount_cleanup_callbacks_.find(id);
+                if (saved != graceful_unmount_cleanup_callbacks_.end()) {
+                    callback = std::move(saved->second);
+                    graceful_unmount_cleanup_callbacks_.erase(saved);
+                }
+                gracefully_unmounting_segments_.erase(it);
+                lock.unlock();
+                if (callback) callback(id);
+                return {};
+            }
         }
     }
     if (segment == mounted_segments_.end()) {
@@ -4623,8 +4804,25 @@ tl::expected<void, ErrorCode> Client::UnmountSegment(const void* buffer,
 
 tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     const void* buffer, size_t size, const std::string& protocol,
-    const std::string& location) {
-    auto check_result = CheckRegisterMemoryParams(buffer, size, protocol);
+    const std::string& location,
+    std::shared_ptr<MnnvlMountState> cleanup_state) {
+    const auto normalized_protocol = NormalizeEgmStoreProtocol(protocol);
+    const bool strict = protocol_ == "mnnvl";
+    if (strict && (!physical_placement_ || !physical_placement_->Valid()))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (strict && protocol == "nvlink_host") {
+        ConfigDict alias_config;
+        if (location.starts_with("cpu:"))
+            alias_config[CONFIG_KEY_EGM_NUMA_NODES] = location.substr(4);
+        if (!ParseEgmStorePoolConfig(alias_config, protocol, 0))
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (cleanup_state && !cleanup_state->cleanup_confirmed.load())
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if ((normalized_protocol == "mnnvl") != strict)
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    auto check_result =
+        CheckRegisterMemoryParams(buffer, size, normalized_protocol);
     if (!check_result) {
         return tl::unexpected(check_result.error());
     }
@@ -4658,20 +4856,91 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             }
         }
 
-        int rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
+        if (strict) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(buffer);
+            if (size > UINTPTR_MAX - base)
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            for (const auto& [id, segment] : gracefully_unmounting_segments_) {
+                if (segment.base < base + size &&
+                    base < segment.base + segment.size)
+                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+        }
+        Segment pending;
+        if (strict) {
+            if (!cleanup_state)
+                cleanup_state = std::make_shared<MnnvlMountState>();
+            pending.id = generate_uuid();
+            pending.base = reinterpret_cast<uintptr_t>(buffer);
+            pending.size = size;
+            pending.protocol = normalized_protocol;
+            cleanup_state->id = pending.id;
+            // Nothing is acquired yet; the registration below decides whether
+            // this attempt owns an export.
+            cleanup_state->registration_pending = false;
+            cleanup_state->cleanup_confirmed.store(false,
+                                                   std::memory_order_release);
+            mounted_segments_[pending.id] = pending;
+            mnnvl_mount_states_[pending.id] = cleanup_state;
+        }
+        int rc;
+        if (strict) {
+            // The recorded mapping extent lets the exporter bound a HOST_NUMA
+            // VMM allocation the driver will not report. Zero keeps the
+            // driver query.
+            rc = mnnvl_ops_for_test_
+                     ? mnnvl_ops_for_test_->register_memory((void*)buffer, size,
+                                                            location)
+                     : transfer_engine_->registerLocalMemory(
+                           (void*)buffer, size, location, true, true, true,
+                           cleanup_state->allocation_base,
+                           cleanup_state->allocation_length);
+        } else {
+            rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
                                                        location, true, true);
+        }
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
+            if (strict) {
+                // The engine installs an export all-or-nothing and keeps its
+                // own retry markers for cleanup it could not finish, so a
+                // failed registration acquired nothing owned by this mount.
+                // Tearing the segment down here would unregister a range the
+                // caller had already registered locally-only.
+                cleanup_state->registration_pending = false;
+                mnnvl_mount_states_.erase(pending.id);
+                mounted_segments_.erase(mounted_segments_.find(pending.id));
+                cleanup_state->cleanup_confirmed.store(
+                    true, std::memory_order_release);
+            }
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (strict) cleanup_state->registration_pending = true;
+        // The real engine refuses a registration that published no export, so
+        // this confirmation covers only an injected fake engine, which has no
+        // export to verify.
+        if (strict && mnnvl_ops_for_test_ &&
+            !mnnvl_ops_for_test_->exported((void*)buffer, size)) {
+            LOG(ERROR) << "mnnvl_export_confirmation_failed base=" << buffer
+                       << ", size=" << size;
+            auto rollback =
+                UnmountSegmentImpl(mounted_segments_.find(pending.id));
+            if (!rollback) {
+                LOG(ERROR) << "mnnvl_export_rollback_failed base=" << buffer
+                           << ", size=" << size
+                           << ", error=" << toString(rollback.error())
+                           << "; segment state retained";
+            }
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
 
         Segment segment;
-        segment.id = generate_uuid();
+        segment.id = strict ? pending.id : generate_uuid();
         segment.name = local_hostname_;
         segment.base = reinterpret_cast<uintptr_t>(buffer);
         segment.size = size;
-        segment.protocol = protocol;
+        segment.protocol = normalized_protocol;
         segment.host_id = host_id_;
         if (protocol == "mnnvl") {
             segment.physical_placement = *physical_placement_;
@@ -4681,6 +4950,21 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 segment.locality = DiscoverSegmentLocality(*topology, location);
             }
         }
+        if (strict) {
+            auto placement = *physical_placement_;
+            if (location.starts_with("cpu:")) {
+                const auto node = std::string_view(location).substr(4);
+                auto [end, ec] =
+                    std::from_chars(node.data(), node.data() + node.size(),
+                                    placement.numa_node);
+                if (ec != std::errc{} || end != node.data() + node.size())
+                    placement.numa_node = -1;
+            }
+            segment.physical_placement = placement;
+            segment.name = placement.rack + "." + placement.tray + "#g" +
+                           std::to_string(placement.physical_gpu) + "/numa" +
+                           std::to_string(placement.numa_node);
+        }
         if (metadata_connstring_ == P2PHANDSHAKE) {
             segment.te_endpoint = transfer_engine_->getLocalIpAndPort();
         } else {
@@ -4689,14 +4973,14 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 
         // Only CPU memory on classic RDMA owners enables gather.
         // Service setup failure leaves the existing direct path available.
-        if (SupportsGatherRead() && protocol == "rdma" &&
+        if (SupportsGatherRead() && store::IsOwnerPushProtocol(protocol) &&
             !device::GetAcceleratorRegistry()
                  .RuntimeAccelerators()
                  .FindDeviceForPointer(buffer)) {
             try {
                 if (!gather_service_) {
                     auto service = std::make_unique<store::GatherReadService>(
-                        transfer_engine_, store::GatherReadOptions{},
+                        transfer_engine_, store::GetOwnerPushSettings().service,
                         GetSegmentEndpoint());
                     service->start("0.0.0.0");
                     auto gather_endpoint = buildHostNameWithPort(
@@ -4717,29 +5001,96 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 LOG(WARNING) << "Store gather unavailable: " << e.what();
             }
         }
-        auto mount_result = master_client_.MountSegment(segment);
+        if (strict) {
+            mounted_segments_[segment.id] = segment;
+            cleanup_state->publication_pending = true;
+        }
+        auto mount_result = strict && mnnvl_ops_for_test_
+                                ? mnnvl_ops_for_test_->mount(segment)
+                                : master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
             if (gather_service_)
                 gather_service_->removeSource(const_cast<void*>(buffer));
             LOG(ERROR) << "mount_segment_to_master_failed base=" << buffer
                        << " size=" << size << ", error=" << err;
+            if (strict) {
+                auto rollback =
+                    UnmountSegmentImpl(mounted_segments_.find(segment.id));
+                if (!rollback) {
+                    // Master still believes this range is mounted or the TE
+                    // registration survives; do not let the plain mount error
+                    // hide that.
+                    LOG(ERROR) << "mnnvl_mount_rollback_failed base=" << buffer
+                               << ", size=" << size
+                               << ", error=" << toString(rollback.error())
+                               << "; segment state retained";
+                }
+            }
             return tl::unexpected(err);
         }
 
+        if (strict) {
+            cleanup_state->remountable = true;
+            LOG(INFO) << "MNNVL_SEGMENT_READY name=" << segment.name
+                      << " te_endpoint=" << segment.te_endpoint
+                      << " domain=" << segment.physical_placement->fabric_domain
+                      << " gpu=" << segment.physical_placement->physical_gpu
+                      << " numa=" << segment.physical_placement->numa_node
+                      << " exported=1 metadata_published=1 master_mounted=1";
+        }
         segment_id = segment.id;
         mounted_segments_[segment_id] = segment;
     }
 
-    EnsureStorageControlPlaneStarted();
+    if (!mnnvl_ops_for_test_) EnsureStorageControlPlaneStarted();
     return segment_id;
 }
 
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
-    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    std::unique_lock<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
+    if (segment == mounted_segments_.end() && protocol_ == "mnnvl") {
+        auto graceful = gracefully_unmounting_segments_.find(segment_id);
+        if (graceful != gracefully_unmounting_segments_.end()) {
+            if (grace_period_ms != 0) {
+                // A repeated graceful request must not drop its callback:
+                // chain it after the stored one so both fire on cleanup.
+                if (cleanup_callback) {
+                    auto saved =
+                        graceful_unmount_cleanup_callbacks_.find(segment_id);
+                    if (saved != graceful_unmount_cleanup_callbacks_.end()) {
+                        auto previous = std::move(saved->second);
+                        saved->second =
+                            [previous = std::move(previous),
+                             cleanup_callback =
+                                 std::move(cleanup_callback)](const UUID& id) {
+                                if (previous) previous(id);
+                                if (cleanup_callback) cleanup_callback(id);
+                            };
+                    } else {
+                        graceful_unmount_cleanup_callbacks_[segment_id] =
+                            std::move(cleanup_callback);
+                    }
+                }
+                return {};
+            }
+            auto result = CleanupMnnvlMount(graceful->second);
+            if (!result) return result;
+            std::function<void(const UUID&)> callback;
+            auto saved = graceful_unmount_cleanup_callbacks_.find(segment_id);
+            if (saved != graceful_unmount_cleanup_callbacks_.end()) {
+                callback = std::move(saved->second);
+                graceful_unmount_cleanup_callbacks_.erase(saved);
+            }
+            gracefully_unmounting_segments_.erase(graceful);
+            lock.unlock();
+            if (callback) callback(segment_id);
+            return {};
+        }
+    }
     if (segment == mounted_segments_.end()) {
         LOG(ERROR) << "segment_not_found id=" << UuidToString(segment_id);
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -4778,12 +5129,19 @@ void Client::StartGracefulUnmountTimer(const UUID& segment_id,
                                        uint64_t grace_period_ms) {
     auto delay =
         std::chrono::milliseconds(grace_period_ms) + std::chrono::seconds(10);
-    task_thread_pool_.enqueue([this, segment_id, delay]() {
-        if (this->WaitForGracefulUnmountDelay(delay)) {
-            return;
-        }
-        this->OnGracefulUnmountTimer(segment_id, /*retry_left=*/3);
-    });
+    try {
+        task_thread_pool_.enqueue([this, segment_id, delay]() {
+            if (this->WaitForGracefulUnmountDelay(delay)) {
+                return;
+            }
+            this->OnGracefulUnmountTimer(segment_id, /*retry_left=*/3);
+        });
+    } catch (const std::runtime_error& e) {
+        // Workers were stopped (close path). The segment stays in
+        // gracefully_unmounting_segments_ for the teardown retry.
+        LOG(ERROR) << "Skip graceful unmount timer, segment="
+                   << UuidToString(segment_id) << ": " << e.what();
+    }
 }
 
 void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
@@ -4811,6 +5169,7 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
     }
 
     if (removed) {
+        bool cleanup_failed = false;
         std::function<void(const UUID&)> cleanup_callback;
         {
             std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
@@ -4819,26 +5178,43 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
                 if (gather_service_)
                     gather_service_->removeSource(
                         reinterpret_cast<void*>(it->second.base));
-                int rc = transfer_engine_->unregisterLocalMemory(
-                    reinterpret_cast<void*>(it->second.base));
+                int rc = 0;
+                if (protocol_ == "mnnvl") {
+                    // Master removal is confirmed; keep state/callback on any
+                    // unregister or drain failure so close can retry it.
+                    auto state = mnnvl_mount_states_.find(segment_id);
+                    if (state == mnnvl_mount_states_.end()) {
+                        LOG(ERROR) << "Missing MNNVL mount state for segment "
+                                   << UuidToString(segment_id);
+                        cleanup_failed = true;
+                    } else {
+                        state->second->publication_pending = false;
+                        auto result = CleanupMnnvlMount(it->second);
+                        cleanup_failed = !result;
+                    }
+                } else {
+                    rc = transfer_engine_->unregisterLocalMemory(
+                        reinterpret_cast<void*>(it->second.base));
+                }
                 if (rc != 0 && rc != ERR_ADDRESS_NOT_REGISTERED) {
                     LOG(ERROR)
                         << "Failed to unregister TE MR for graceful unmount: "
                         << rc;
                 }
-                gracefully_unmounting_segments_.erase(it);
+                if (!cleanup_failed) gracefully_unmounting_segments_.erase(it);
             }
             auto callback_it =
                 graceful_unmount_cleanup_callbacks_.find(segment_id);
-            if (callback_it != graceful_unmount_cleanup_callbacks_.end()) {
+            if (!cleanup_failed &&
+                callback_it != graceful_unmount_cleanup_callbacks_.end()) {
                 cleanup_callback = std::move(callback_it->second);
                 graceful_unmount_cleanup_callbacks_.erase(callback_it);
             }
         }
-        if (cleanup_callback) {
-            cleanup_callback(segment_id);
+        if (!cleanup_failed) {
+            if (cleanup_callback) cleanup_callback(segment_id);
+            return;
         }
-        return;
     }
 
     if (retry_left > 0) {
@@ -4854,8 +5230,17 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
             VLOG(1) << "Skip graceful unmount retry enqueue: " << e.what();
         }
     } else {
-        LOG(WARNING) << "Graceful unmount cleanup timeout for segment "
-                     << UuidToString(segment_id);
+        std::string base = "unknown";
+        {
+            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            auto it = gracefully_unmounting_segments_.find(segment_id);
+            if (it != gracefully_unmounting_segments_.end())
+                base = std::to_string(it->second.base);
+        }
+        LOG(ERROR) << "Graceful unmount cleanup timeout, segment="
+                   << UuidToString(segment_id) << ", base=" << base
+                   << "; state retained until close, where the destructor "
+                      "retries CleanupMnnvlMount before the backing is freed";
     }
 }
 
@@ -4956,6 +5341,26 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
 WeightRpcResult<WeightRevisionMetadata> Client::BeginWeightImport(
     const BeginWeightImportRequest& request) {
     return master_client_.BeginWeightImport(request);
+}
+
+WeightRpcResult<WeightRevisionMetadata> Client::BeginWeightUpsert(
+    const BeginWeightUpsertRequest& request) {
+    return master_client_.BeginWeightUpsert(request);
+}
+
+WeightRpcResult<WeightLineageMetadata> Client::CommitWeightUpsert(
+    const CommitWeightUpsertRequest& request) {
+    return master_client_.CommitWeightUpsert(request);
+}
+
+WeightRpcResult<WeightLineageMetadata> Client::AbortWeightUpsert(
+    const AbortWeightUpsertRequest& request) {
+    return master_client_.AbortWeightUpsert(request);
+}
+
+WeightRpcResult<WeightLineageMetadata> Client::GetWeightLineage(
+    const GetWeightLineageRequest& request) {
+    return master_client_.GetWeightLineage(request);
 }
 
 WeightRpcResult<WeightRevisionMetadata> Client::CommitWeightImport(
@@ -5241,6 +5646,19 @@ tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
         return tl::unexpected(ErrorCode::TASK_CANCELED);
     };
 
+    // Fence Store-owned copy/move workers against strict segment cleanup.
+    // Queued tasks must revalidate the range after acquiring this lock.
+    // The lock is held while the data plane runs so cleanup cannot
+    // unregister the source range mid-flight; every exit path releases it
+    // before issuing master RPCs (cancellation queries stay under the
+    // fence). Known limitation: mount and unmount bookkeeping serialize
+    // behind in-flight copy/move I/O; a per-range pin would relax this but
+    // is deferred until the strict cleanup contract has hardware coverage.
+    std::unique_lock<std::mutex> segment_lock(mounted_segments_mutex_,
+                                              std::defer_lock);
+    auto release_fence = [&]() {
+        if (segment_lock.owns_lock()) segment_lock.unlock();
+    };
     std::vector<Slice> slices;
     if (!targets.empty()) {
         // currently only memory source replica is supported
@@ -5251,13 +5669,41 @@ tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        // Validate that source replica is in local memory
+        // Validate that source replica is in local memory. This must run
+        // before the fence takes mounted_segments_mutex_: the predicate's
+        // segment-name fallback acquires the same non-recursive mutex.
         if (!IsReplicaOnLocalMemory(source)) {
             LOG(ERROR) << "action=replica_" << action_name << "_failed"
                        << ", key=" << key
                        << ", error=source_replica_not_in_local_memory";
             revoke_lambda();
             return tl::unexpected(ErrorCode::REPLICA_NOT_IN_LOCAL_MEMORY);
+        }
+
+        if (protocol_ == "mnnvl") {
+            segment_lock.lock();
+            const auto& range =
+                source.get_memory_descriptor().buffer_descriptor;
+            auto covers = [&](const auto& entry) {
+                const auto& segment = entry.second;
+                auto state = mnnvl_mount_states_.find(entry.first);
+                return state != mnnvl_mount_states_.end() &&
+                       state->second->remountable &&
+                       range.buffer_address_ >= segment.base &&
+                       range.buffer_address_ - segment.base <= segment.size &&
+                       range.size_ <= segment.size - (range.buffer_address_ -
+                                                      segment.base);
+            };
+            // Revalidate under the lock: cleanup may have removed the
+            // segment between the check above and acquiring the fence.
+            if (std::none_of(mounted_segments_.begin(), mounted_segments_.end(),
+                             covers) &&
+                std::none_of(gracefully_unmounting_segments_.begin(),
+                             gracefully_unmounting_segments_.end(), covers)) {
+                release_fence();
+                revoke_lambda();
+                return tl::unexpected(ErrorCode::REPLICA_NOT_IN_LOCAL_MEMORY);
+            }
         }
 
         // Split the source replica into slices for transfer
@@ -5271,6 +5717,7 @@ tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
 
     for (const auto& target : targets) {
         if (IsTaskCancellationRequested(task_id)) {
+            release_fence();
             return cancel_and_revoke();
         }
         if (task_id && slices.size() > 1 && target.is_memory_replica()) {
@@ -5278,12 +5725,14 @@ tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
             std::vector<Slice> chunk(1);
             for (const auto& slice : slices) {
                 if (offset != 0 && IsTaskCancellationRequested(task_id)) {
+                    release_fence();
                     return cancel_and_revoke();
                 }
                 chunk.front() = slice;
                 if (TransferWriteRange(target, chunk, offset,
                                        TransferIntent::kMigration) !=
                     ErrorCode::OK) {
+                    release_fence();
                     revoke_lambda();
                     return tl::unexpected(ErrorCode::TRANSFER_FAIL);
                 }
@@ -5291,10 +5740,15 @@ tl::expected<void, ErrorCode> Client::ExecuteReplicaTransfer(
             }
         } else if (TransferWrite(target, slices, TransferIntent::kMigration) !=
                    ErrorCode::OK) {
+            release_fence();
             revoke_lambda();
             return tl::unexpected(ErrorCode::TRANSFER_FAIL);
         }
     }
+
+    // The data plane is done: release the fence before the master-side
+    // commit/revoke RPCs so segment bookkeeping is not blocked behind them.
+    release_fence();
 
     // A cancellation observed before commit can safely revoke the allocation.
     if (IsTaskCancellationRequested(task_id)) {
@@ -5492,6 +5946,13 @@ ErrorCode Client::PrepareStorageBackend(const std::string& storage_root_dir,
                                         const std::string& fsdir,
                                         bool enable_eviction,
                                         uint64_t quota_bytes) {
+    // Covers both GetStorageConfig and the legacy GetFsdir fallback before
+    // creating persistent storage, a transfer engine, or exported capacity.
+    if (protocol_ == "mnnvl") {
+        LOG(ERROR) << "MNNVL Store supports host-memory EGM only; "
+                      "master-configured persistence is unsupported";
+        return ErrorCode::INVALID_PARAMS;
+    }
     // Initialize storage backend
     auto backend_result =
         StorageBackend::Create(storage_root_dir, fsdir, enable_eviction);
@@ -5690,9 +6151,25 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
         fragment_count += entry.size();
     }
 
+    const bool push = store::ForceReadViaWrite();
+    const bool strict = push && store::ForceReadViaWriteStrict();
+    struct Fragment {
+        size_t entry;
+        Slice slice;
+        uint64_t base;
+        uint64_t size;
+        uint64_t offset;
+    };
+    struct Batch {
+        std::string endpoint;
+        std::vector<Fragment> fragments;
+        std::optional<store::GatherReadBatchOperation> operation;
+    };
+    std::unordered_map<std::string, std::vector<Fragment>> groups;
+    std::vector<Batch> pending;
+    std::vector<std::pair<size_t, TransferFuture>> local;
     auto select_replica = MakeReadReplicaSelector();
-    // Every fragment of every entry goes into one scatter submit so the
-    // transport sees the whole layer at once instead of one transfer per key.
+    // Coalesce all fragments that need the native scatter path.
     ScatterRangeBuilder builder(fragment_count);
     std::vector<ScatterEntryState> entry_states(replicas.size());
     for (size_t i = 0; i < replicas.size(); ++i) {
@@ -5723,14 +6200,95 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
             }
             const auto& handle =
                 selected_replica->get_memory_descriptor().buffer_descriptor;
-            builder.Add(TransferRequest::READ, handle, slices[i][j],
-                        src_offsets[i][j], &entry_states[i]);
-            transferred += static_cast<int64_t>(slices[i][j].size);
+            const auto& slice = slices[i][j];
+            const auto offset = src_offsets[i][j];
+            if (!slice.size) continue;
+            if (!slice.ptr || offset > handle.size_ ||
+                slice.size > handle.size_ - offset ||
+                handle.buffer_address_ > UINT64_MAX - offset - slice.size ||
+                slice.size > static_cast<uint64_t>(INT64_MAX - transferred)) {
+                entry_states[i].error = ErrorCode::INVALID_PARAMS;
+                break;
+            }
+            transferred += static_cast<int64_t>(slice.size);
+            if (push && CanUseLocalMemcpy(*selected_replica)) {
+                std::vector<Slice> one{slice};
+                auto future = transfer_submitter_->submitRangeRead(
+                    *selected_replica, one, offset, intent);
+                if (!future) {
+                    entry_states[i].error = ErrorCode::TRANSFER_FAIL;
+                    break;
+                }
+                local.emplace_back(i, std::move(*future));
+            } else if (push && store::IsOwnerPushProtocol(handle.protocol_) &&
+                       !handle.transport_endpoint_.empty()) {
+                groups[handle.transport_endpoint_].push_back(
+                    {i, slice, handle.buffer_address_, handle.size_, offset});
+            } else if (strict) {
+                entry_states[i].error = ErrorCode::TRANSFER_FAIL;
+                break;
+            } else {
+                builder.Add(TransferRequest::READ, handle, slice, offset,
+                            &entry_states[i]);
+            }
         }
         results[i] = entry_states[i].error
                          ? tl::expected<int64_t, ErrorCode>(
                                tl::unexpected(*entry_states[i].error))
                          : tl::expected<int64_t, ErrorCode>(transferred);
+    }
+
+    // Submit every owner before waiting for completions. Keep the fragment
+    // mapping so a rejected target can fall back without replaying siblings.
+    for (auto& [endpoint, fragments] : groups) {
+        std::erase_if(fragments,
+                      [&](const auto& f) { return !results[f.entry]; });
+        for (size_t begin = 0; begin < fragments.size();
+             begin += store::kOwnerPushTargetsPerRpc) {
+            size_t end = std::min(fragments.size(),
+                                  begin + store::kOwnerPushTargetsPerRpc);
+            std::vector<store::GatherReadTarget> targets;
+            targets.reserve(end - begin);
+            for (size_t j = begin; j < end; ++j) {
+                const auto& f = fragments[j];
+                targets.push_back({reinterpret_cast<uint64_t>(f.slice.ptr),
+                                   f.slice.size,
+                                   {{f.base + f.offset, f.slice.size}},
+                                   1});
+            }
+            pending.push_back(
+                {endpoint,
+                 {fragments.begin() + begin, fragments.begin() + end},
+                 SubmitGatherReadBatch(endpoint, targets)});
+            if (strict && !pending.back().operation) {
+                for (size_t j = end; j < fragments.size(); ++j)
+                    results[fragments[j].entry] =
+                        tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                break;
+            }
+        }
+    }
+    for (auto& [i, future] : local) {
+        auto code = future.get();
+        if (code != ErrorCode::OK && results[i])
+            results[i] = tl::unexpected(code);
+    }
+    for (auto& batch : pending) {
+        store::GatherReadBatchResult result;
+        if (batch.operation) result = batch.operation->wait();
+        for (size_t j = 0; j < batch.fragments.size(); ++j) {
+            const auto& f = batch.fragments[j];
+            const bool valid = result.drained() && !result.rejected() &&
+                               result.targets.size() == batch.fragments.size();
+            if (valid && result.targets[j].ok()) continue;
+            if (!strict && (result.rejected() ||
+                            (valid && result.targets[j].rejected()))) {
+                builder.Add(TransferRequest::READ, batch.endpoint, f.base,
+                            f.size, f.slice, f.offset, &entry_states[f.entry]);
+            } else if (results[f.entry]) {
+                results[f.entry] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+            }
+        }
     }
 
     CompleteScatterRanges(*this, builder, results, entry_states,
@@ -5758,6 +6316,7 @@ Client::BatchTransferReadOffloadRanges(
                    << ", offsets=" << src_offsets.size();
         return results;
     }
+    const bool strict = store::ForceReadViaWriteNoFallback();
 
     size_t fragment_count = 0;
     for (const auto& entry : slices) {
@@ -5772,6 +6331,10 @@ Client::BatchTransferReadOffloadRanges(
                 << "BatchTransferReadOffloadRanges fragment count mismatch, "
                 << "entry=" << i << ", slices=" << slices[i].size()
                 << ", offsets=" << src_offsets[i].size();
+            continue;
+        }
+        if (strict) {
+            results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
             continue;
         }
         int64_t transferred = 0;
@@ -6632,7 +7195,7 @@ void Client::ExecuteTask(const ClientTask& client_task) {
         // Other errors (e.g., OBJECT_NOT_FOUND, REPLICA_NOT_FOUND) should
         // not be retried
         bool should_retry =
-            !target_allocation_failed &&
+            task_running_.load() && !target_allocation_failed &&
             (result == ErrorCode::NO_AVAILABLE_HANDLE) &&
             (current_retry_count < assignment.max_retry_attempts);
 
@@ -6695,6 +7258,12 @@ TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
         std::vector<Segment> segments;
         for (auto it : mounted_segments_) {
             auto& segment = it.second;
+            if (protocol_ == "mnnvl") {
+                auto state = mnnvl_mount_states_.find(segment.id);
+                if (state == mnnvl_mount_states_.end() ||
+                    !state->second->remountable)
+                    continue;
+            }
             segments.emplace_back(segment);
         }
         auto remount_result = master_client_.ReMountSegment(segments);
@@ -6950,6 +7519,14 @@ ErrorCode Client::InitLocalHotCache() {
     if (config.total_size_bytes == 0) {
         return ErrorCode::OK;
     }
+    if (protocol_ == "mnnvl") {
+        // Plain host cache buffers are not exported EGM replicas. Keep both
+        // single and batch reads on the original MNNVL-addressable replica.
+        LOG(WARNING)
+            << "Local hot cache is disabled for MNNVL EGM; ignoring "
+               "MC_STORE_LOCAL_HOT_CACHE_SIZE and reading EGM replicas";
+        return ErrorCode::OK;
+    }
 
     size_t thread_num = 2;
 
@@ -6978,6 +7555,8 @@ ErrorCode Client::InitLocalHotCache() {
         if (auto shm_seg = hot_cache_->GetShmSegment()) {
             hot_cache_reg_size = shm_seg->size;
         }
+        // Hot cache never initializes under MNNVL (early return above), so
+        // the buffer is always ordinary host memory registered local-only.
         int rc = transfer_engine_->registerLocalMemory(
             hot_cache_->GetBaseAddress(), hot_cache_reg_size, kWildcardLocation,
             true, true);
@@ -7035,7 +7614,11 @@ void Client::ProcessSlicesAsync(const std::string& key,
                                 const std::vector<Slice>& slices,
                                 const Replica::Descriptor& replica,
                                 HotCachePutToken token) {
-    if (!token.cache_epoch || !hot_cache_ || !replica.is_memory_replica()) {
+    // StopStoreWorkers() resets the handler but keeps the cache object, so
+    // both must be present before submitting a writeback, and a stale epoch
+    // must not repopulate a stopped cache.
+    if (!token.cache_epoch ||
+        !(hot_cache_ && hot_cache_handler_ && replica.is_memory_replica())) {
         return;
     }
 
@@ -7099,54 +7682,196 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
     return false;
 }
 
+std::shared_ptr<store::GatherReadClient> Client::GatherReadClientPool::Reserve(
+    const std::string& owner, std::shared_ptr<TransferEngine> engine,
+    MasterClient& master, ThreadPool& workers) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline =
+        Clock::now() + store::GetOwnerPushSettings().wait_timeout;
+    // Drop old sessions outside the pool mutex (close can initiate an RPC).
+    std::vector<std::shared_ptr<store::GatherReadClient>> discarded;
+    std::unique_lock lock(mutex);
+    if (!refreshing && Clock::now() >= refresh_at) {
+        struct RefreshGuard {
+            GatherReadClientPool& pool;
+            std::unique_lock<std::mutex>& lock;
+            ~RefreshGuard() {
+                if (!lock.owns_lock()) lock.lock();
+                pool.refreshing = false;
+                pool.cv.notify_all();
+            }
+        } guard{*this, lock};
+        refreshing = true;
+        lock.unlock();
+        auto discovered = master.ResolveGatherEndpoint(owner);
+        lock.lock();
+        const std::string resolved = discovered ? *discovered : endpoint;
+        if (resolved != endpoint) {
+            ++generation;
+            discarded.swap(clients);
+            endpoint = resolved;
+            prewarming = false;
+            prewarm_retry_at = {};
+        }
+        refresh_at =
+            Clock::now() +
+            std::chrono::seconds(!discovered || endpoint.empty() ? 5 : 30);
+    }
+
+    auto prewarm = [&] {
+        prewarming = true;
+        workers.enqueue([weak = weak_from_this(), engine, owner,
+                         target = endpoint, epoch = generation] {
+            for (;;) {
+                auto pool = weak.lock();
+                if (!pool) return;
+                {
+                    std::lock_guard guard(pool->mutex);
+                    if (pool->stopping || epoch != pool->generation) return;
+                    if (pool->clients.size() >= pool->target_clients) {
+                        pool->prewarming = false;
+                        pool->cv.notify_all();
+                        return;
+                    }
+                }
+                std::shared_ptr<store::GatherReadClient> client;
+                try {
+                    client = std::make_shared<store::GatherReadClient>(
+                        engine, target, store::OwnerPushExecTimeout(), owner);
+                } catch (const std::exception& e) {
+                    std::lock_guard guard(pool->mutex);
+                    if (epoch != pool->generation || pool->stopping) return;
+                    pool->prewarming = false;
+                    pool->refresh_at = pool->prewarm_retry_at =
+                        Clock::now() + std::chrono::seconds(5);
+                    pool->cv.notify_all();
+                    LOG_EVERY_N(WARNING, 100) << "Gather connect failed for "
+                                              << owner << ": " << e.what();
+                    return;
+                }
+                client->setOnRelease([weak] {
+                    if (auto pool = weak.lock()) {
+                        // Pair with reserve + wait under the same mutex.
+                        std::lock_guard guard(pool->mutex);
+                        pool->cv.notify_all();
+                    }
+                });
+                std::lock_guard guard(pool->mutex);
+                if (pool->stopping || epoch != pool->generation) return;
+                pool->clients.push_back(std::move(client));
+                pool->cv.notify_all();
+            }
+        });
+    };
+
+    while (!stopping) {
+        if (!refreshing && endpoint.empty()) return {};
+        std::erase_if(clients, [&](auto& client) {
+            if (!client->retired()) return false;
+            discarded.push_back(client);
+            return true;
+        });
+        if (!endpoint.empty() && !prewarming &&
+            clients.size() < target_clients && Clock::now() >= prewarm_retry_at)
+            prewarm();
+        for (auto& client : clients)
+            if (client->tryReserve()) return client;
+        if ((!refreshing && !prewarming && clients.empty()) ||
+            Clock::now() >= deadline)
+            return {};
+        cv.wait_until(lock, deadline);
+    }
+    return {};
+}
+
 std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
     const std::string& endpoint,
     const std::vector<store::GatherReadRange>& ranges, void* destination,
     size_t capacity) {
-    if (!SupportsGatherRead() || endpoint.empty()) return std::nullopt;
-    std::shared_ptr<GatherPeer> peer_ptr;
+    size_t bytes = 0;
+    for (const auto& range : ranges) {
+        if (range.length > capacity - bytes) return std::nullopt;
+        bytes += range.length;
+    }
+    auto batch = SubmitGatherReadBatch(
+        endpoint, {{reinterpret_cast<uint64_t>(destination), bytes, ranges,
+                    ranges.size() <= 8 ? uint8_t{1} : uint8_t{0}}});
+    if (!batch) return std::nullopt;
+    return store::GatherReadOperation(std::move(*batch));
+}
+
+void Client::GatherOutputs::add(const std::shared_ptr<BufferHandle>& buffer) {
+    const auto address = reinterpret_cast<uintptr_t>(buffer->ptr());
+    addresses.push_back(address);
+    std::lock_guard lock(client.gather_clients_mutex_);
+    client.gather_outputs_.emplace(address, buffer);
+}
+
+Client::GatherOutputs::~GatherOutputs() {
+    if (addresses.empty()) return;
+    std::lock_guard lock(client.gather_clients_mutex_);
+    for (auto address : addresses) client.gather_outputs_.erase(address);
+}
+
+// Called under gather_clients_mutex_. Registration alone does not prevent
+// the caller from reusing a borrowed pointer after a failed fence.
+std::shared_ptr<void> Client::RetainGatherOutputs(
+    const std::vector<store::GatherReadTarget>& targets) const {
+    if (gather_outputs_.empty()) return {};
+    std::vector<std::shared_ptr<BufferHandle>> handles;
+    for (const auto& target : targets) {
+        auto it = gather_outputs_.upper_bound(target.destination);
+        if (it == gather_outputs_.begin()) return {};
+        --it;
+        const auto& handle = it->second;
+        const auto offset = target.destination - it->first;
+        if (offset >= handle->size() ||
+            target.capacity > handle->size() - offset)
+            return {};
+        if (targets.size() == 1) return handle;
+        if (handles.empty() || handles.back() != handle)
+            handles.push_back(handle);
+    }
+    return std::make_shared<decltype(handles)>(std::move(handles));
+}
+
+std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
+    const std::string& endpoint,
+    const std::vector<store::GatherReadTarget>& targets) {
+    if (endpoint.empty() || targets.empty() ||
+        targets.size() > store::kOwnerPushTargetsPerRpc ||
+        !SupportsGatherRead())
+        return std::nullopt;
+    std::shared_ptr<GatherReadClientPool> pool;
+    std::shared_ptr<void> lifetime;
+    std::shared_ptr<store::GatherReadStagingPool> staging;
     {
         std::lock_guard lock(gather_clients_mutex_);
-        auto& slot = gather_clients_[endpoint];
-        if (!slot) slot = std::make_shared<GatherPeer>();
-        peer_ptr = slot;
-    }
-    auto& peer = *peer_ptr;
-    std::lock_guard lock(peer.mutex);
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= peer.refresh_at) {
-        auto discovered = master_client_.ResolveGatherEndpoint(endpoint);
-        const std::string resolved = discovered ? *discovered : "";
-        if (resolved != peer.endpoint) peer.clients.clear();
-        peer.endpoint = resolved;
-        peer.refresh_at = now + std::chrono::seconds(resolved.empty() ? 5 : 30);
-    }
-    if (peer.endpoint.empty()) return std::nullopt;
-    auto& clients = peer.clients;
-    std::erase_if(clients,
-                  [](const auto& client) { return client->retired(); });
-    auto it =
-        std::find_if(clients.begin(), clients.end(),
-                     [](const auto& client) { return client->available(); });
-    if (it == clients.end()) {
-        if (clients.size() >= 64) return std::nullopt;
-        try {
-            clients.push_back(std::make_unique<store::GatherReadClient>(
-                transfer_engine_, peer.endpoint, std::chrono::seconds(60),
-                endpoint));
-        } catch (const std::exception& e) {
-            peer.refresh_at = now + std::chrono::seconds(5);
-            peer.endpoint.clear();
-            clients.clear();
-            LOG(WARNING) << "Store gather connection unavailable: " << e.what();
-            return std::nullopt;
+        lifetime = RetainGatherOutputs(targets);
+        if (!lifetime) {
+            if (!gather_staging_)
+                gather_staging_ =
+                    std::make_shared<store::GatherReadStagingPool>(
+                        transfer_engine_);
+            staging = gather_staging_;
         }
-        it = std::prev(clients.end());
+        if (!gather_prewarm_)
+            gather_prewarm_ = std::make_unique<ThreadPool>(
+                store::GetOwnerPushSettings().prewarm_threads);
+        auto& slot = gather_clients_[endpoint];
+        if (!slot) {
+            slot = std::make_shared<GatherReadClientPool>();
+            slot->target_clients = store::GetOwnerPushSettings().clients;
+        }
+        pool = slot;
     }
-    // The synchronous get_into_ranges caller owns the destination and its
-    // registration until all operations (including recovery fences) finish.
-    return (*it)->submitGatherRead(ranges, destination, capacity,
-                                   transfer_engine_);
+    auto client = pool->Reserve(endpoint, transfer_engine_, master_client_,
+                                *gather_prewarm_);
+    if (!client) return std::nullopt;
+    if (lifetime)
+        return client->submitReservedGatherReadBatch(targets,
+                                                     std::move(lifetime));
+    return client->submitReservedStagedBatch(targets, *staging);
 }
 
 }  // namespace mooncake

@@ -114,6 +114,7 @@ MergeResult legacyMergeRequests(
             last.req.intent_type != curr.req.intent_type) {
             return false;
         }
+        if (last.req.deadline_ns != curr.req.deadline_ns) return false;
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
         if (last.req.producer_event != curr.req.producer_event) return false;
@@ -304,7 +305,7 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
         const char* name;
         void (*set_different)(Request&, Request&);
     };
-    const std::array<AttributeCase, 4> cases = {{
+    const std::array<AttributeCase, 6> cases = {{
         {"priority",
          [](Request& first, Request& second) {
              first.priority = PRIO_HIGH;
@@ -320,6 +321,13 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
              first.intent_type = IntentType::FOREGROUND_GET;
              second.intent_type = IntentType::MIGRATION;
          }},
+        {"deadline_ns",
+         [](Request& first, Request& second) {
+             first.deadline_ns = 100;
+             second.deadline_ns = 200;
+         }},
+        {"no deadline",
+         [](Request& first, Request&) { first.deadline_ns = 100; }},
         {"producer_event",
          [](Request& first, Request& second) {
              first.producer_event = reinterpret_cast<void*>(uintptr_t{1});
@@ -360,6 +368,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
         request.priority = PRIO_LOW;
         request.policy_name = "background";
         request.intent_type = IntentType::MIGRATION;
+        request.deadline_ns = 100;
         request.producer_event = reinterpret_cast<void*>(uintptr_t{1});
     }
     std::vector<RequestBoundaryInfo> boundaries = {
@@ -371,6 +380,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
 
     ASSERT_EQ(merged.request_list.size(), 1u);
     EXPECT_EQ(merged.request_list[0].length, 2048u);
+    EXPECT_EQ(merged.request_list[0].deadline_ns, 100u);
     EXPECT_EQ(merged.request_list[0].producer_event,
               reinterpret_cast<void*>(uintptr_t{1}));
     EXPECT_EQ(merged.task_lookup.at(0), merged.task_lookup.at(1));
@@ -602,6 +612,7 @@ TEST(RequestMergeTest, MatchesReferenceMergeOnRandomBatches) {
             if (pick(12) == 0) request.policy_name = "policy";
             if (pick(15) == 0)
                 request.intent_type = IntentType::BACKGROUND_PREFETCH;
+            if (pick(18) == 0) request.deadline_ns = 100 * (1 + pick(2));
             if (pick(20) == 0)
                 request.producer_event = reinterpret_cast<void*>(0x10);
             auto key = std::make_tuple(
@@ -643,6 +654,7 @@ TEST(RequestMergeTest, MatchesReferenceMergeOnRandomBatches) {
             EXPECT_EQ(a.policy_name, e.policy_name) << "round " << round;
             EXPECT_EQ(a.transport_hint, e.transport_hint) << "round " << round;
             EXPECT_EQ(a.intent_type, e.intent_type) << "round " << round;
+            EXPECT_EQ(a.deadline_ns, e.deadline_ns) << "round " << round;
             EXPECT_EQ(a.producer_event, e.producer_event) << "round " << round;
         }
     }

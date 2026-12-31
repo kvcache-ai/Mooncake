@@ -56,6 +56,9 @@
 #include "tent/platform/cuda.h"
 #include "tent/platform/cuda_utils.h"
 #endif
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
+#include "tent/platform/ascend.h"
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -70,6 +73,15 @@ constexpr uint8_t kRedisDefaultDbIndex = 0;
 // the counter), so only a permanently failing poll or queue retire gets here.
 constexpr size_t kMaxReclaimAttempts = 4096;
 constexpr int kMaxHpTcpMetadataRefreshRetries = 1;
+
+std::chrono::steady_clock::time_point metricsNow() noexcept {
+#if TENT_METRICS_ENABLED
+    if (TentMetrics::isEnabled()) {
+        return std::chrono::steady_clock::now();
+    }
+#endif
+    return {};
+}
 }  // namespace
 
 struct Batch {
@@ -106,37 +118,6 @@ struct Batch {
     std::vector<SubmitHook> submit_hooks;
 };
 
-struct PreservedTentConfigOverrides {
-    std::optional<std::string> metadata_type;
-    std::optional<std::string> metadata_servers;
-    std::optional<std::string> local_segment_name;
-    std::optional<std::string> rpc_server_hostname;
-    std::optional<json> rpc_server_port;
-    bool force_tcp{false};
-    bool force_fabric{false};
-    std::optional<std::string> fabric_provider;
-    std::optional<std::vector<std::string>> fabric_devices;
-    std::optional<std::vector<std::string>> rdma_whitelist;
-    std::optional<bool> rdma_enable_notifications;
-    // Classic TE shim writes these nested leaves before construct(). Keep
-    // them on the existing identity whitelist instead of growing Config.
-    std::optional<bool> ascend_agent_mode;
-    std::optional<bool> ascend_store_te_init;
-    std::optional<bool> ascend_fabric_mem;
-    std::optional<bool> ascend_standalone_pairwise;
-    std::optional<bool> memfabric_store_te_init;
-};
-
-template <typename T>
-std::optional<T> captureExplicitConfigValue(const Config& config,
-                                            const std::string& key,
-                                            const T& default_value) {
-    if (!config.contains(key)) {
-        return std::nullopt;
-    }
-    return config.get<T>(key, default_value);
-}
-
 std::optional<long long> tryParseConfigIntString(const std::string& value) {
     try {
         size_t parsed_chars = 0;
@@ -164,15 +145,12 @@ Status validateRpcServerPortValue(long long value, const std::string& source,
     return Status::OK();
 }
 
-Status getRpcServerPortFromConfig(const Config& config, uint16_t default_value,
-                                  uint16_t& port) {
-    constexpr const char* kKey = "rpc_server_port";
-    if (!config.contains(kKey)) {
+Status parseRpcServerPort(const json& raw_value, uint16_t default_value,
+                          uint16_t& port) {
+    if (raw_value.is_null()) {
         port = default_value;
         return Status::OK();
     }
-
-    json raw_value = config.get<json>(kKey, json());
     if (raw_value.is_number_integer() || raw_value.is_number_unsigned()) {
         long long numeric_value = raw_value.get<long long>();
         return validateRpcServerPortValue(numeric_value,
@@ -184,8 +162,8 @@ Status getRpcServerPortFromConfig(const Config& config, uint16_t default_value,
         auto parsed_value = tryParseConfigIntString(string_value);
         if (!parsed_value.has_value()) {
             return Status::InvalidArgument(
-                "Invalid rpc_server_port '" + string_value +
-                "', expected integer in range [0, 65535]" LOC_MARK);
+                "Invalid rpc_server_port, expected integer in range [0, "
+                "65535]" LOC_MARK);
         }
         return validateRpcServerPortValue(*parsed_value, string_value, port);
     }
@@ -194,9 +172,8 @@ Status getRpcServerPortFromConfig(const Config& config, uint16_t default_value,
         "rpc_server_port must be an integer or integer string" LOC_MARK);
 }
 
-Status getRpcServerThreadsFromConfig(const Config& config, size_t default_value,
-                                     size_t& threads) {
-    constexpr const char* kKey = "rpc_server_threads";
+Status parseRpcServerThreads(const json& raw_value, size_t default_value,
+                             size_t& threads) {
     constexpr long long kMinThreads = 1;
     constexpr long long kMaxThreads = 1024;
     auto validate = [&](long long value, const std::string& source) -> Status {
@@ -209,12 +186,11 @@ Status getRpcServerThreadsFromConfig(const Config& config, size_t default_value,
         threads = static_cast<size_t>(value);
         return Status::OK();
     };
-    if (!config.contains(kKey)) {
+    if (raw_value.is_null()) {
         threads = default_value;
         return Status::OK();
     }
 
-    json raw_value = config.get<json>(kKey, json());
     if (raw_value.is_number_integer() || raw_value.is_number_unsigned()) {
         long long numeric_value = raw_value.get<long long>();
         return validate(numeric_value, std::to_string(numeric_value));
@@ -224,8 +200,7 @@ Status getRpcServerThreadsFromConfig(const Config& config, size_t default_value,
         auto parsed_value = tryParseConfigIntString(string_value);
         if (!parsed_value.has_value()) {
             return Status::InvalidArgument(
-                "Invalid rpc_server_threads '" + string_value +
-                "', expected integer in range [1, " +
+                "Invalid rpc_server_threads, expected integer in range [1, " +
                 std::to_string(kMaxThreads) + "]" LOC_MARK);
         }
         return validate(*parsed_value, string_value);
@@ -235,118 +210,52 @@ Status getRpcServerThreadsFromConfig(const Config& config, size_t default_value,
         "rpc_server_threads must be an integer or integer string" LOC_MARK);
 }
 
-PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
-    const Config& config) {
-    PreservedTentConfigOverrides preserved;
-    preserved.metadata_type =
-        captureExplicitConfigValue(config, "metadata_type", std::string());
-    preserved.metadata_servers =
-        captureExplicitConfigValue(config, "metadata_servers", std::string());
-    preserved.local_segment_name =
-        captureExplicitConfigValue(config, "local_segment_name", std::string());
-    preserved.rpc_server_hostname = captureExplicitConfigValue(
-        config, "rpc_server_hostname", std::string());
-    preserved.force_tcp = config.get("transports/force_tcp", false);
-    preserved.force_fabric = config.get("transports/force_fabric", false);
-    preserved.fabric_provider = captureExplicitConfigValue(
-        config, "transports/fabric/provider", std::string());
-    preserved.fabric_devices = captureExplicitConfigValue(
-        config, "transports/fabric/devices", std::vector<std::string>());
-    preserved.rpc_server_port =
-        captureExplicitConfigValue(config, "rpc_server_port", json());
-    preserved.rdma_whitelist = captureExplicitConfigValue(
-        config, "topology/rdma_whitelist", std::vector<std::string>());
-    preserved.rdma_enable_notifications = captureExplicitConfigValue(
-        config, "transports/rdma/endpoint/enable_notifications", true);
-    preserved.ascend_agent_mode = captureExplicitConfigValue(
-        config, "transports/ascend_direct/agent_mode", false);
-    preserved.ascend_store_te_init = captureExplicitConfigValue(
-        config, "transports/ascend_direct/store_te_init", false);
-    preserved.ascend_fabric_mem = captureExplicitConfigValue(
-        config, "transports/ascend_direct/fabric_mem", false);
-    preserved.ascend_standalone_pairwise = captureExplicitConfigValue(
-        config, "transports/ascend_direct/standalone_pairwise", false);
-    preserved.memfabric_store_te_init = captureExplicitConfigValue(
-        config, "transports/memfabric/store_te_init", false);
-    return preserved;
-}
-
-template <typename T>
-void restoreExplicitConfigValue(Config& config, const std::string& key,
-                                const std::optional<T>& value) {
-    if (value.has_value()) {
-        config.set(key, *value);
-    }
-}
-
-void restoreExplicitTransferEngineConfig(
-    Config& config, const PreservedTentConfigOverrides& preserved) {
-    restoreExplicitConfigValue(config, "metadata_type",
-                               preserved.metadata_type);
-    restoreExplicitConfigValue(config, "metadata_servers",
-                               preserved.metadata_servers);
-    restoreExplicitConfigValue(config, "local_segment_name",
-                               preserved.local_segment_name);
-    restoreExplicitConfigValue(config, "rpc_server_hostname",
-                               preserved.rpc_server_hostname);
-    restoreExplicitConfigValue(config, "rpc_server_port",
-                               preserved.rpc_server_port);
-    if (preserved.force_tcp) {
-        ConfigHelper::forceTcp(config);
-    }
-    if (preserved.force_fabric) {
-        const std::string provider = preserved.fabric_provider.value_or(
-            config.get("transports/fabric/provider", std::string("auto")));
-        ConfigHelper::forceFabric(config, provider);
-        restoreExplicitConfigValue(config, "transports/fabric/devices",
-                                   preserved.fabric_devices);
-    }
-    if (std::getenv("MC_FORCE_TCP")) {
-        ConfigHelper::forceTcp(config);
-    }
-    restoreExplicitConfigValue(config, "topology/rdma_whitelist",
-                               preserved.rdma_whitelist);
-    restoreExplicitConfigValue(config,
-                               "transports/rdma/endpoint/enable_notifications",
-                               preserved.rdma_enable_notifications);
-    restoreExplicitConfigValue(config, "transports/ascend_direct/agent_mode",
-                               preserved.ascend_agent_mode);
-    restoreExplicitConfigValue(config, "transports/ascend_direct/store_te_init",
-                               preserved.ascend_store_te_init);
-    restoreExplicitConfigValue(config, "transports/ascend_direct/fabric_mem",
-                               preserved.ascend_fabric_mem);
-    restoreExplicitConfigValue(config,
-                               "transports/ascend_direct/standalone_pairwise",
-                               preserved.ascend_standalone_pairwise);
-    restoreExplicitConfigValue(config, "transports/memfabric/store_te_init",
-                               preserved.memfabric_store_te_init);
-}
-
-static size_t readBatchSubmitSetting(const BootstrapConfig& config,
-                                     const char* key, size_t fallback,
-                                     size_t low, size_t high) {
+static size_t readBatchSubmitSetting(
+    const BootstrapConfig& config, ConfigResolver& resolver,
+    const TentConfigKeys::ReportedKey<size_t>& key, size_t fallback, size_t low,
+    size_t high) {
     // get<size_t>() would silently truncate floats or wrap negative values.
-    const auto value = config.get<json>(key, nullptr);
+    const auto value = resolver.raw(config, key);
     if (value.is_null()) return fallback;
     if (value.is_number_unsigned() ||
         (value.is_number_integer() && value.get<int64_t>() >= 0)) {
         const auto number = value.get<uint64_t>();
         if (number >= low && number <= high) return static_cast<size_t>(number);
     }
-    LOG(WARNING) << "Invalid " << key << ", using default " << fallback;
+    resolver.select(key, "native_default");
+    LOG(WARNING) << "Invalid " << key.path << ", using default " << fallback;
     return fallback;
 }
 
 static BatchSubmitExecutor::Config resolveBatchSubmitConfig(
-    const BootstrapConfig& config) {
-    BatchSubmitExecutor::Config settings;
-    settings.threads =
-        readBatchSubmitSetting(config, "batch_submit/threads", settings.threads,
-                               0, BatchSubmitExecutor::Config::kMaxThreads);
-    settings.min_descriptors =
-        readBatchSubmitSetting(config, "batch_submit/min_descriptors",
-                               settings.min_descriptors, 1, SIZE_MAX);
-    settings.applyEnvironmentOverrides();
+    const BootstrapConfig& config, ConfigResolver& resolver) {
+    const auto& keys = TentConfigKeys::all();
+    const BatchSubmitExecutor::Config defaults;
+    auto settings = defaults;
+    settings.threads = readBatchSubmitSetting(
+        config, resolver, keys.batch_submit_threads, defaults.threads, 0,
+        BatchSubmitExecutor::Config::kMaxThreads);
+    settings.min_descriptors = readBatchSubmitSetting(
+        config, resolver, keys.batch_submit_min_descriptors,
+        defaults.min_descriptors, 1, SIZE_MAX);
+    const auto* workers = "MC_BATCH_SUBMIT_THREADS";
+    const auto* minimum = "MC_BATCH_SUBMIT_MIN_SIZE";
+    const char* raw_threads = resolver.env.get(workers);
+    const char* raw_minimum = resolver.env.get(minimum);
+    const auto [valid_threads, valid_minimum] =
+        settings.applyOverrides(raw_threads, raw_minimum);
+    auto finish = [&](const auto& key, const char* name, const char* raw,
+                      size_t value, size_t fallback, bool valid) {
+        if (raw) {
+            resolver.observe(key, name, valid ? json(value) : json(raw));
+            resolver.select(key, valid ? name : "native_default");
+        }
+        resolver.resolve(key, value, fallback);
+    };
+    finish(keys.batch_submit_threads, workers, raw_threads, settings.threads,
+           defaults.threads, valid_threads);
+    finish(keys.batch_submit_min_descriptors, minimum, raw_minimum,
+           settings.min_descriptors, defaults.min_descriptors, valid_minimum);
     return settings;
 }
 
@@ -355,22 +264,35 @@ TransferEngineImpl::TransferEngineImpl()
 
 TransferEngineImpl::TransferEngineImpl(std::shared_ptr<Config> conf,
                                        bool config_loaded)
-    : conf_(conf),
-      available_(false),
-      port_(0),
-      ipv6_(false),
-      merge_requests_(true) {
+    : conf_(std::move(conf)) {
+    ConfigResolver resolver;
+    initialize(config_loaded, resolver);
+    if (available_) config_report_ = resolver.freezeReport();
+}
+
+TransferEngineImpl::TransferEngineImpl(std::shared_ptr<Config> conf,
+                                       bool config_loaded,
+                                       ConfigResolver& resolver)
+    : conf_(std::move(conf)) {
+    initialize(config_loaded, resolver);
+}
+
+Status TransferEngineImpl::getConfigReportJson(std::string& out) const {
+    if (!available_)
+        return Status::InvalidArgument("Transfer engine is unavailable");
+    out = config_report_;
+    return Status::OK();
+}
+
+void TransferEngineImpl::initialize(bool config_loaded,
+                                    ConfigResolver& resolver) {
     if (!config_loaded) return;
     if (!conf_) {
         LOG(ERROR) << "Cannot construct Transfer Engine with a null config";
         return;
     }
-    auto preserved = captureExplicitTransferEngineConfig(*conf_);
-    // Allow MC_TENT_CONF to supply shared defaults while keeping the caller's
-    // explicit metadata identity intact.
-    auto status = ConfigHelper().loadFromEnv(*conf_);
-    restoreExplicitTransferEngineConfig(*conf_, preserved);
-    if (status.ok()) status = construct();
+    auto status = resolver.prepare(*conf_);
+    if (status.ok()) status = construct(resolver);
     if (!status.ok()) {
         LOG(ERROR) << "Failed to construct Transfer Engine instance: "
                    << status.ToString();
@@ -394,6 +316,82 @@ void setLogLevel(const std::string level) {
         FLAGS_minloglevel = google::WARNING;
     else if (level == "error")
         FLAGS_minloglevel = google::ERROR;
+}
+
+static std::optional<std::string> getLogLevel() {
+    switch (FLAGS_minloglevel) {
+        case google::INFO:
+            return "info";
+        case google::WARNING:
+            return "warning";
+        case google::ERROR:
+            return "error";
+        default:
+            return std::nullopt;
+    }
+}
+
+static void recordTopologyResults(ConfigResolver& resolver,
+                                  const Config& config,
+                                  const Topology& topology,
+                                  const Platform& loader) {
+    const bool discovered = topology.usedPlatformDiscovery();
+    const auto filters =
+        discovered ? loader.rdmaFilters() : Platform::RdmaFilters{};
+    const auto& keys = TentConfigKeys::all();
+    auto record = [&](const auto& key, const std::vector<std::string>& applied,
+                      bool active) {
+        resolver.get(config, key);
+        resolver.record(key, active ? json(applied) : json(nullptr),
+                        active ? "singleton_reused" : "inactive");
+    };
+    record(keys.rdma_whitelist, filters.whitelist, discovered);
+    record(keys.rdma_blacklist, filters.blacklist,
+           discovered && filters.whitelist.empty());
+}
+
+static void recordMetricsResults(ConfigResolver& resolver,
+                                 const MetricsConfig& requested,
+                                 bool validation_failed) {
+    const auto& keys = TentConfigKeys::all();
+    const auto state = TentMetrics::instance().snapshot();
+    const bool compiled = TentMetrics::isCompiledIn();
+    const bool running = compiled && state.initialized;
+    const bool listening = running && state.port != 0;
+
+    const char* enabled_reason = "singleton_reused";
+    const char* port_reason = "inactive";
+    const char* threads_reason = "inactive";
+    if (!compiled) {
+        enabled_reason = "not_compiled";
+    } else if (listening) {
+        port_reason = "singleton_reused";
+        threads_reason = "singleton_reused";
+    } else if (running && state.http_start_failed) {
+        port_reason = "http_start_failed";
+    } else if (!running && validation_failed) {
+        enabled_reason = "invalid_config";
+        // validateConfig() stops at the first invalid field.
+        if (requested.http_port == 0) {
+            port_reason = "invalid_config";
+        } else if (requested.http_server_threads == 0) {
+            threads_reason = "invalid_config";
+        }
+    }
+
+    resolver.record(keys.metrics_enabled, running && state.enabled,
+                    enabled_reason);
+    resolver.record(keys.metrics_http_host, nullptr, "inactive");
+    resolver.record(keys.metrics_http_port,
+                    listening ? json(state.port) : json(nullptr), port_reason);
+    resolver.record(
+        keys.metrics_http_server_threads,
+        listening ? json(state.config.http_server_threads) : json(nullptr),
+        threads_reason);
+    resolver.record(
+        keys.metrics_report_interval,
+        running ? json(state.config.report_interval_seconds) : json(nullptr),
+        running ? "singleton_reused" : "inactive");
 }
 
 static std::string readIdentityFile(const char* path) {
@@ -438,9 +436,11 @@ Status TransferEngineImpl::setupLocalSegment() {
     return manager.synchronizeLocal();
 }
 
-Status TransferEngineImpl::construct() {
-    const auto bundle = buildTentConfigBundle(*conf_);
-    batch_submit_config_ = resolveBatchSubmitConfig(*bundle.bootstrap);
+Status TransferEngineImpl::construct(ConfigResolver& resolver) {
+    const auto& keys = TentConfigKeys::all();
+    const auto bundle = buildTentConfigBundle(*conf_, resolver);
+    batch_submit_config_ =
+        resolveBatchSubmitConfig(*bundle.bootstrap, resolver);
     // Publish the snapshot before any setup step can return an error.
     std::atomic_store_explicit(&runtime_config_snapshot_, bundle.runtime,
                                std::memory_order_relaxed);
@@ -450,30 +450,51 @@ Status TransferEngineImpl::construct() {
         return Status::InvalidArgument("Strict MNNVL requires a CUDA build");
 #endif
     CHECK_STATUS(ParseHpTcpTransportConfig(*conf_, &hp_tcp_transport_config_));
-    auto metadata_type = conf_->get("metadata_type", "p2p");
-    auto metadata_servers = conf_->get("metadata_servers", "");
+    // MNNVL loads when the strict engine flag asks for it, when
+    // MC_ENABLE_MNNVL is set (presence-based), or when the document selects it
+    // through transports/mnnvl/enable. The document leaf cannot drop the env
+    // trigger, but an explicit enable=false still gates the transport off.
+    const auto transports = TransportConfig::fromConfig(
+        *conf_, hp_tcp_transport_config_.enabled,
+        mnnvl_config_.require_fabric ||
+            resolver.env.get("MC_ENABLE_MNNVL") != nullptr ||
+            conf_->get("transports/mnnvl/enable", false),
+        resolver);
+    auto metadata_type = resolver.get(*conf_, keys.metadata_type);
+    auto metadata_servers = resolver.get(*conf_, keys.metadata_servers);
 
-    setLogLevel(conf_->get("log_level", "info"));
-    hostname_ = conf_->get("rpc_server_hostname", "");
-    local_segment_name_ = conf_->get("local_segment_name", "");
-    CHECK_STATUS(getRpcServerPortFromConfig(*conf_, 0, port_));
+    setLogLevel(resolver.get(*conf_, keys.log_level));
+    const auto actual_log_level = getLogLevel();
+    resolver.record(keys.log_level,
+                    actual_log_level ? json(*actual_log_level) : json(nullptr),
+                    actual_log_level ? "ignored_log_level" : "unavailable");
+
+    hostname_ = resolver.get(*conf_, keys.rpc_server_hostname);
+    local_segment_name_ = resolver.get(*conf_, keys.local_segment_name);
+    CHECK_STATUS(parseRpcServerPort(resolver.raw(*conf_, keys.rpc_server_port),
+                                    *keys.rpc_server_port.fallback, port_));
+    resolver.resolve(keys.rpc_server_port, port_);
     // TCP SendData/RecvData copies are offloaded, but the RPC io_context still
     // reads the full attachment. One thread serializes concurrent bulk TCP.
     // Leave RDMA-only at 1; when TCP is on and the user did not set
     // rpc_server_threads, use several so attachments can be read in parallel.
     size_t rpc_server_threads = 1;
     const size_t rpc_threads_default =
-        conf_->get("transports/tcp/enable", false)
+        transports.isEnabled(TCP)
             ? std::min<size_t>(
                   8, std::max<size_t>(4, std::thread::hardware_concurrency()))
             : 1;
-    CHECK_STATUS(getRpcServerThreadsFromConfig(*conf_, rpc_threads_default,
-                                               rpc_server_threads));
-    merge_requests_ = conf_->get("merge_requests", true);
-    submit_segment_size_ = conf_->get("submit_segment_size", 1024UL);
+    CHECK_STATUS(
+        parseRpcServerThreads(resolver.raw(*conf_, keys.rpc_server_threads),
+                              rpc_threads_default, rpc_server_threads));
+    resolver.resolve(keys.rpc_server_threads, rpc_server_threads,
+                     rpc_threads_default);
+    merge_requests_ = resolver.get(*conf_, keys.merge_requests);
+    submit_segment_size_ = resolver.get(*conf_, keys.submit_segment_size);
     notify_rpc_fallback_ = conf_->get("notification/rpc_fallback", true);
-    enable_progress_worker_ = conf_->get("enable_progress_worker", false);
-    runtime_queue_config_.enabled = conf_->get("enable_runtime_queue", false);
+    enable_progress_worker_ = resolver.get(*conf_, keys.enable_progress_worker);
+    runtime_queue_config_.enabled =
+        resolver.get(*conf_, keys.enable_runtime_queue);
     if (runtime_queue_config_.enabled) enable_progress_worker_ = true;
     runtime_queue_config_.limits.max_outstanding_owners =
         conf_->get("runtime_queue/max_outstanding_owners", 1024UL);
@@ -504,6 +525,8 @@ Status TransferEngineImpl::construct() {
     }
     runtime_queue_ = std::make_unique<LocalTransferAdmissionQueue>(
         runtime_queue_config_.limits);
+    const auto requested_hostname = hostname_;
+    const auto requested_port = port_;
     if (!hostname_.empty())
         CHECK_STATUS(checkLocalIpAddress(hostname_, ipv6_));
     else
@@ -512,6 +535,7 @@ Status TransferEngineImpl::construct() {
     topology_ = std::make_shared<Topology>();
     auto loader = &Platform::getLoader(conf_);
     CHECK_STATUS(topology_->loadFromConfig(*conf_, {loader}));
+    recordTopologyResults(resolver, *conf_, *topology_, *loader);
 
     metadata_ =
         std::make_shared<ControlService>(metadata_type, metadata_servers, this);
@@ -525,8 +549,19 @@ Status TransferEngineImpl::construct() {
 
     CHECK_STATUS(setupLocalSegment());
 
+    resolver.record(keys.metadata_type, metadata_type);
+    resolver.record(keys.local_segment_name, local_segment_name_,
+                    metadata_type == "p2p" ? "p2p_generated" : "auto_selected");
+    resolver.record(
+        keys.rpc_server_hostname, hostname_,
+        requested_hostname.empty() ? "auto_discovered" : "dns_resolved");
+    resolver.record(keys.rpc_server_port, port_,
+                    requested_port ? "port_bind_fallback" : "auto_selected");
+    resolver.record(keys.rpc_server_threads, rpc_server_threads);
+
     // Initialize transport selector
-    transport_selector_ = std::make_unique<TransportSelector>(conf_);
+    transport_selector_ =
+        std::make_unique<TransportSelector>(conf_, transports.force_mode);
     transport_selector_->setTopology(topology_);
 
     // Check if legacy mode is enabled (use original getTransportType logic)
@@ -536,12 +571,13 @@ Status TransferEngineImpl::construct() {
         LOG(INFO) << "Using legacy transport selection (original logic)";
     }
 
-    auto load_status = loadTransports();
+    auto load_status = loadTransports(transports);
     if (!load_status.ok()) {
         (void)deconstruct();
         return load_status;
     }
-    const bool fabric_required = conf_->get("transports/force_fabric", false);
+    const bool fabric_required =
+        transports.force_mode == TransportConfig::ForceMode::Fabric;
     if (fabric_required && !transport_list_[FABRIC]) {
         const Status cleanup = deconstruct();
         if (!cleanup.ok()) {
@@ -569,8 +605,9 @@ Status TransferEngineImpl::construct() {
          ++transport_index) {
         auto& transport = transport_list_[transport_index];
         if (transport) {
-            auto status = transport->install(local_segment_name_, metadata_,
-                                             topology_, conf_);
+            auto status = transport->installWithConfig(local_segment_name_,
+                                                       metadata_, topology_,
+                                                       conf_, bundle, resolver);
             if (!status.ok()) {
                 const bool required =
                     (mnnvl_config_.require_fabric &&
@@ -609,6 +646,13 @@ Status TransferEngineImpl::construct() {
             transport_string += " ";
         }
     }
+
+    for (int i = 1; i < kSupportedTransportTypes; ++i) {
+        const auto type = static_cast<TransportType>(i);
+        resolver.record(type, transport_list_[i] != nullptr);
+    }
+    resolver.record(keys.force_tcp, transport_selector_->isForceTcp());
+    resolver.record(keys.force_fabric, transport_selector_->isForceFabric());
 
     // A staging worker overlaps the chunks of one request only, and a TPU
     // KV-cache batch holds a small request per layer and shard. TPU engines
@@ -662,11 +706,14 @@ Status TransferEngineImpl::construct() {
     }
 
     // Initialize and start Metrics system
-    auto metrics_config = MetricsConfigLoader::loadWithDefaults(conf_.get());
+    auto metrics_config =
+        MetricsConfigLoader::loadWithDefaults(conf_.get(), resolver);
+    bool validation_failed = false;
     if (metrics_config.enabled) {
         std::string validation_error;
         if (!MetricsConfigLoader::validateConfig(metrics_config,
                                                  &validation_error)) {
+            validation_failed = true;
             LOG(WARNING) << "Invalid metrics configuration: "
                          << validation_error << ", Metrics system disabled";
         } else {
@@ -682,6 +729,19 @@ Status TransferEngineImpl::construct() {
     } else {
         LOG(INFO) << "Metrics system disabled by configuration";
     }
+    recordMetricsResults(resolver, metrics_config, validation_failed);
+    resolver.record(keys.merge_requests, merge_requests_);
+    resolver.record(keys.submit_segment_size,
+                    runtime_queue_config_.enabled ? json(nullptr)
+                                                  : json(submit_segment_size_),
+                    "inactive");
+    resolver.record(keys.enable_runtime_queue, runtime_queue_config_.enabled);
+    resolver.record(keys.enable_progress_worker, progress_worker_ != nullptr,
+                    "runtime_queue_required");
+    const auto& snapshot = *bundle.runtime;
+    resolver.record(keys.max_failover_attempts, snapshot.max_failover_attempts);
+    resolver.record(keys.enable_auto_failover_on_poll,
+                    snapshot.enable_auto_failover_on_poll);
 
     if (conf_->get("verbose", false)) {
         LOG(INFO) << "========== Transfer Engine Parameters ==========";
@@ -689,7 +749,8 @@ Status TransferEngineImpl::construct() {
         LOG(INFO) << " - RPC Server Address: "
                   << buildIpAddrWithPort(hostname_, port_, ipv6_);
         LOG(INFO) << " - Metadata Type:      " << metadata_type;
-        LOG(INFO) << " - Metadata Servers:   " << metadata_servers;
+        LOG(INFO) << " - Metadata Servers:   "
+                  << (metadata_servers.empty() ? "" : "<redacted>");
         LOG(INFO) << " - Loaded Transports:  " << transport_string;
         LOG(INFO) << "================================================";
     } else {
@@ -988,6 +1049,13 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
             return Status::InvalidArgument(
                 "Not supported type in memory options" LOC_MARK);
     }
+    if (options.require_remote_export &&
+        (options.type != MNNVL || !transport_list_[MNNVL])) {
+        // The flag is a requirement, not a preference: auto-selection must
+        // not hand out an RDMA/TCP range that can never be exported.
+        return Status::InvalidArgument(
+            "require_remote_export requires the MNNVL transport" LOC_MARK);
+    }
     if (mnnvl_config_.require_fabric &&
         (location_type == "cuda" ||
          (mnnvl_config_.egm_enabled && host_location)) &&
@@ -1033,7 +1101,199 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     return Status::OK();
 }
 
+bool TransferEngineImpl::requiresStagedCleanup(uint64_t base,
+                                               size_t size) const {
+    auto covers = [&](const BufferDesc& desc) {
+        return desc.addr <= base && base - desc.addr < desc.length &&
+               (!size || size <= desc.length - (base - desc.addr));
+    };
+    if (pending_mnnvl_metadata_.count(base)) return true;
+    for (const auto& pending : pending_mnnvl_unregister_)
+        if (covers(pending.second)) return true;
+    auto segment = metadata_->segmentManager().getLocal();
+    if (!segment) return false;
+    for (const auto& buffer :
+         std::get<MemorySegmentDesc>(segment->detail).buffers)
+        if (buffer.require_remote_export && covers(buffer)) return true;
+    return false;
+}
+
+bool TransferEngineImpl::overlapsStrictRegistration(uint64_t base,
+                                                    size_t size) const {
+    if (!size) return false;
+    const uint64_t end = base + size;
+    // Any overlap counts: a 16-byte export inside a 64-byte allocation still
+    // pins the allocation, so freeing it would leave the descriptor live.
+    auto overlaps = [&](const BufferDesc& desc) {
+        return desc.addr < end && base < desc.addr + desc.length;
+    };
+    for (const auto& pending : pending_mnnvl_unregister_)
+        if (overlaps(pending.second)) return true;
+    for (uint64_t pending : pending_mnnvl_metadata_)
+        if (pending >= base && pending - base < size) return true;
+    auto segment = metadata_->segmentManager().getLocal();
+    if (!segment) return false;
+    for (const auto& buffer :
+         std::get<MemorySegmentDesc>(segment->detail).buffers)
+        if (buffer.require_remote_export && overlaps(buffer)) return true;
+    return false;
+}
+
+bool TransferEngineImpl::overlapsDrainingRange(uint64_t base,
+                                               size_t length) const {
+    if (draining_ranges_.empty() || !length) return false;
+    if (length > UINT64_MAX - base) return true;
+    const uint64_t end = base + length;
+    for (const auto& range : draining_ranges_)
+        if (base < range.end && range.base < end) return true;
+    return false;
+}
+
+Status TransferEngineImpl::rejectDrainingRequests(
+    const std::vector<Request>& request_list) const {
+    for (const auto& request : request_list) {
+        if (overlapsDrainingRange(reinterpret_cast<uint64_t>(request.source),
+                                  request.length) ||
+            (request.target_id == LOCAL_SEGMENT_ID &&
+             overlapsDrainingRange(request.target_offset, request.length)))
+            return Status::InvalidArgument(
+                "Memory range is being unregistered" LOC_MARK);
+    }
+    return Status::OK();
+}
+
+Status TransferEngineImpl::drainLocalMemoryRange(void* addr, size_t length) {
+    const uint64_t base = reinterpret_cast<uint64_t>(addr);
+    if (!base || !length || length > UINT64_MAX - base)
+        return Status::InvalidArgument("Invalid drain range" LOC_MARK);
+    DrainBarrier barrier(this, base, base + length);
+    return drainPublishedRange(base, base + length);
+}
+
+TransferEngineImpl::DrainBarrier::DrainBarrier(TransferEngineImpl* engine,
+                                               uint64_t base, uint64_t end)
+    : engine_(engine), range_{base, end} {
+    std::unique_lock<std::shared_mutex> gate(engine_->drain_gate_);
+    engine_->draining_ranges_.push_back(range_);
+}
+
+TransferEngineImpl::DrainBarrier::~DrainBarrier() {
+    std::unique_lock<std::shared_mutex> gate(engine_->drain_gate_);
+    auto& ranges = engine_->draining_ranges_;
+    auto it = std::find_if(
+        ranges.begin(), ranges.end(), [&](const DrainingRange& entry) {
+            return entry.base == range_.base && entry.end == range_.end;
+        });
+    if (it != ranges.end()) ranges.erase(it);
+}
+
+Status TransferEngineImpl::drainPublishedRange(uint64_t base, uint64_t end) {
+    // The range is already published by DrainBarrier: submissions accepted
+    // before that point have reached their transport, so the drain below
+    // covers them, and submissions arriving later are rejected by
+    // submitTransfer().
+    auto overlaps = [&](uint64_t address, size_t len) {
+        if (!address || !len || len > UINT64_MAX - address) return false;
+        return address < end && base < address + len;
+    };
+    Status first = Status::OK();
+    {
+        // Hold the progress lock across cancel and drain so the dispatcher
+        // cannot hand a queued owner to a transport after the drain snapshot.
+        std::lock_guard<std::recursive_mutex> lock(progress_mutex_);
+        if (runtime_queue_config_.enabled) {
+            std::vector<QueueOwnerId> touched;
+            for (const auto& entry : queued_owners_) {
+                if (entry.second.in_dispatch_window) continue;
+                auto* batch = entry.second.batch;
+                if (!batch ||
+                    entry.second.owner_task_id >= batch->task_list.size())
+                    continue;
+                const auto& request =
+                    batch->task_list[entry.second.owner_task_id].request;
+                if (overlaps(reinterpret_cast<uint64_t>(request.source),
+                             request.length) ||
+                    (request.target_id == LOCAL_SEGMENT_ID &&
+                     overlaps(request.target_offset, request.length)))
+                    touched.push_back(entry.first);
+            }
+            for (const auto owner_id : touched) {
+                auto status = cancelQueuedOwner(owner_id);
+                if (!status.ok())
+                    LOG(WARNING)
+                        << "range drain: queued owner " << owner_id
+                        << " could not be canceled: " << status.ToString();
+            }
+        }
+        // Strict ranges are pinned to MNNVL, the only export transport, so
+        // draining it covers every local write already issued to this range.
+        // Remote peers are fenced only by the export removal that follows, and
+        // a poll-time failover resubmit (resubmitTransferTask) posts a new
+        // transport task without passing this gate.
+        // TCP/RDMA quiesce() is permanent and must stay on the teardown path.
+        if (transport_list_[MNNVL]) first = transport_list_[MNNVL]->quiesce();
+    }
+    return first;
+}
+
+Status TransferEngineImpl::quiesce() {
+    // Serialize against polling/deferred free; caller stops new submissions.
+    std::lock_guard<std::recursive_mutex> lock(progress_mutex_);
+    if (runtime_queue_config_.enabled) {
+        // An admitted-but-undispatched owner has not touched a transport yet,
+        // so the drain below cannot cover it, and dispatching it afterwards
+        // could target memory the caller is about to release. Abort those
+        // owners; ones already in the dispatch window are on a transport and
+        // are covered by the drain.
+        std::vector<QueueOwnerId> waiting;
+        for (const auto& entry : queued_owners_)
+            if (!entry.second.in_dispatch_window)
+                waiting.push_back(entry.first);
+        for (const auto owner_id : waiting) {
+            auto status = cancelQueuedOwner(owner_id);
+            if (!status.ok())
+                LOG(WARNING) << "quiesce: queued owner " << owner_id
+                             << " could not be canceled: " << status.ToString();
+        }
+    }
+    Status first = Status::OK();
+    for (const auto& transport : transport_list_) {
+        if (!transport) continue;
+        auto status = transport->quiesce();
+        if (!status.ok() && first.ok()) first = status;
+    }
+    return first;
+}
+
 Status TransferEngineImpl::freeLocalMemory(void* addr) {
+    // Staged cleanup follows the range, not the engine: either the allocation
+    // asked for a remote export or a registration of the same range did. The
+    // lookup runs first so the contract travels with the memory it frees.
+    size_t size = 0;
+    bool exported_allocation = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : allocated_memory_) {
+            if (entry.addr != addr) continue;
+            size = entry.size;
+            exported_allocation = entry.options.require_remote_export;
+            break;
+        }
+    }
+    const uint64_t base = reinterpret_cast<uint64_t>(addr);
+    std::unique_lock<std::recursive_mutex> strict_lock(strict_memory_mutex_);
+    const bool strict =
+        exported_allocation || overlapsStrictRegistration(base, size);
+    if (!strict) {
+        // Release before the ordinary free so engines that never export do not
+        // serialize their frees on the staged-cleanup lock.
+        strict_lock.unlock();
+    } else {
+        // Releasing one exported allocation must not stop transports that
+        // still serve the rest of the engine: quiesce() is permanent for TCP
+        // and RDMA, so drain the range this allocation covered instead.
+        CHECK_STATUS(drainLocalMemoryRange(addr, size));
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = allocated_memory_.begin(); it != allocated_memory_.end();
          ++it) {
@@ -1051,6 +1311,27 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
                                 "it" LOC_MARK);
                     }
                 }
+            }
+            if (strict) {
+                const uint64_t base = reinterpret_cast<uint64_t>(addr);
+                auto overlaps = [&](const BufferDesc& buffer) {
+                    return buffer.addr < base + it->size &&
+                           base < buffer.addr + buffer.length;
+                };
+                auto snapshot = metadata_->segmentManager().getLocal();
+                for (const auto& buffer :
+                     std::get<MemorySegmentDesc>(snapshot->detail).buffers)
+                    if (overlaps(buffer))
+                        return Status::InvalidArgument(
+                            "EGM allocation remains registered" LOC_MARK);
+                for (const auto& pending : pending_mnnvl_unregister_)
+                    if (overlaps(pending.second))
+                        return Status::InvalidArgument(
+                            "EGM deregistration remains pending" LOC_MARK);
+                for (uint64_t pending : pending_mnnvl_metadata_)
+                    if (pending >= base && pending - base < it->size)
+                        return Status::InvalidArgument(
+                            "EGM metadata removal remains pending" LOC_MARK);
             }
             auto status = it->transport->freeLocalMemory(addr, it->size);
             if (!status.ok()) {
@@ -1168,9 +1449,19 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
 Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                                                std::vector<size_t> size_list,
                                                MemoryOptions& options) {
+    // A plain registration still clears a retry marker left by an earlier
+    // export, so it has to serialize with the staged paths. One engine can
+    // now serve exported and ordinary ranges at the same time, which the
+    // engine-wide profile made impossible.
+    std::lock_guard<std::recursive_mutex> strict_lock(strict_memory_mutex_);
     if (addr_list.size() != size_list.size()) {
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in registerLocalMemory" LOC_MARK);
+    }
+    if (options.require_remote_export && options.perm == kLocalReadWrite) {
+        return Status::InvalidArgument(
+            "require_remote_export conflicts with a local-only "
+            "permission" LOC_MARK);
     }
     auto transports = getSupportedTransports(options.type);
     if (transports.empty()) {
@@ -1213,6 +1504,12 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         if (cuda) {
             entries = cuda->getLocation(addr_list[i], size_list[i],
                                         pages_pinned, pointer_info);
+        } else
+#endif
+#if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
+            if (auto* ascend = dynamic_cast<AscendPlatform*>(&platform)) {
+            entries = ascend->getLocation(addr_list[i], size_list[i],
+                                          pages_pinned, options.location);
         } else
 #endif
         {
@@ -1262,14 +1559,16 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         }
         if (options.internal) desc.internal = options.internal;
         desc.permission = options.perm;
+        desc.require_remote_export = options.require_remote_export;
         desc_list.push_back(std::move(desc));
     }
 
     auto needs_export = [&](const BufferDesc& desc) {
-        return mnnvl_config_.require_fabric &&
-               options.perm != kLocalReadWrite &&
-               (LocationParser(desc.location).type() == "cuda" ||
-                mnnvl_config_.egm_enabled);
+        if (options.perm == kLocalReadWrite) return false;
+        return options.require_remote_export ||
+               (mnnvl_config_.require_fabric &&
+                (LocationParser(desc.location).type() == "cuda" ||
+                 mnnvl_config_.egm_enabled));
     };
     auto valid_export = [](const BufferDesc& desc) {
         return desc.permission != kLocalReadWrite &&
@@ -1316,7 +1615,7 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
             const bool fabric_required =
                 options.type == FABRIC ||
                 (options.type == UNSPEC &&
-                 conf_->get("transports/force_fabric", false));
+                 conf_->get(TentConfigKeys::all().force_fabric.path, false));
             std::vector<TransportType> registered_transports;
             auto rollbackRegisteredTransports = [&] {
                 for (auto registered : registered_transports) {
@@ -1349,7 +1648,11 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     for (auto& desc : descs) {
                         auto cleanup =
                             transport_list_[type]->removeMemoryBuffer(desc);
-                        if (!cleanup.ok()) LOG(WARNING) << cleanup.ToString();
+                        if (!cleanup.ok()) {
+                            LOG(WARNING) << cleanup.ToString();
+                            if (desc.require_remote_export)
+                                pending_mnnvl_unregister_[desc.addr] = desc;
+                        }
                     }
                     descs = before;
                     if (first_error.ok()) first_error = s;
@@ -1399,11 +1702,19 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                     TentMetrics::instance().recordRegisteredBufferBytes(
                         type, static_cast<int64_t>(desc.length));
                 }
+                // A successful registration supersedes the bookkeeping left
+                // behind by an earlier failure on the same range: unregister
+                // prefers pending entries over the tracker, and a metadata
+                // retry marker must not shadow this registration.
+                pending_mnnvl_unregister_.erase(desc.addr);
+                pending_mnnvl_metadata_.erase(desc.addr);
             }
             return Status::OK();
         },
         [&](BufferDesc& desc) {
             need_sync = true;
+            // The tracker restores failed removals with their remaining
+            // transport state; only unpublished buffers need a pending copy.
             return deregisterRemovedBuffer(desc);
         });
     // Synchronize local segment to metadata server so remote peers can see the
@@ -1419,6 +1730,88 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 // WARNING: before exiting TE, make sure that all local memory are
 // unregistered, otherwise the CUDA may halt!
 Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
+    // A range registered with require_remote_export keeps the staged contract:
+    // drain the transports before removal and retry a failed publication
+    // through the pending markers instead of losing the range. Only that path
+    // holds the lock; an ordinary removal stays independent of it.
+    const uint64_t requested_base = reinterpret_cast<uint64_t>(addr);
+    std::unique_lock<std::recursive_mutex> lock(strict_memory_mutex_);
+    if (requiresStagedCleanup(requested_base, size)) {
+        if (pending_mnnvl_metadata_.count(requested_base)) {
+            // The local removal already happened; only its publication is
+            // retried here. Removing again would drop a second reference to a
+            // shared registration. A distinct registration of the same base
+            // clears this marker before it can be observed here. The removal
+            // was already drained, so a live drain is not repeated.
+            CHECK_STATUS(metadata_->segmentManager().synchronizeLocal());
+            pending_mnnvl_metadata_.erase(requested_base);
+            return Status::OK();
+        }
+        uint64_t base = requested_base;
+        auto covers = [&](const BufferDesc& desc) {
+            return desc.addr <= base && base - desc.addr < desc.length &&
+                   (!size || size <= desc.length - (base - desc.addr));
+        };
+        auto pending = pending_mnnvl_unregister_.find(base);
+        if (pending == pending_mnnvl_unregister_.end()) {
+            pending = std::find_if(
+                pending_mnnvl_unregister_.begin(),
+                pending_mnnvl_unregister_.end(),
+                [&](const auto& entry) { return covers(entry.second); });
+        }
+        // Resolve the registered extent before draining: the drain is scoped
+        // to this range and a caller may name the range by its base alone.
+        size_t drain_size = size;
+        if (pending != pending_mnnvl_unregister_.end()) {
+            base = pending->second.addr;
+            drain_size = pending->second.length;
+        } else {
+            // MNNVL may expand a supplied subrange to the exported VMM base.
+            auto snapshot = metadata_->segmentManager().getLocal();
+            const auto& buffers =
+                std::get<MemorySegmentDesc>(snapshot->detail).buffers;
+            auto buffer = std::find_if(
+                buffers.begin(), buffers.end(), [&](const auto& desc) {
+                    return desc.addr == base && (!size || desc.length == size);
+                });
+            if (buffer == buffers.end())
+                buffer = std::find_if(buffers.begin(), buffers.end(), covers);
+            if (buffer != buffers.end()) {
+                base = buffer->addr;
+                drain_size = buffer->length;
+            }
+        }
+        // Drain only this range. quiesce() is permanent for TCP/RDMA, so a
+        // live segment unmount must not take every other segment with it. The
+        // publication stays up until the removal is complete: withdrawing it
+        // first would let a submission into the range slip through.
+        std::optional<DrainBarrier> drain_barrier;
+        if (drain_size) {
+            drain_barrier.emplace(this, base, base + drain_size);
+            CHECK_STATUS(drainPublishedRange(base, base + drain_size));
+        }
+        if (pending != pending_mnnvl_unregister_.end()) {
+            // Failed registrations were never published to the tracker.
+            CHECK_STATUS(deregisterRemovedBuffer(pending->second));
+            pending_mnnvl_unregister_.erase(pending);
+        } else {
+            CHECK_STATUS(local_segment_tracker_->remove(
+                base, drain_size ? drain_size : size, [&](BufferDesc& desc) {
+                    // On failure the tracker restores this descriptor. Retry
+                    // through it so success removes the restored entry too.
+                    return deregisterRemovedBuffer(desc);
+                }));
+        }
+        // Record the completed unregister before publishing. A metadata-only
+        // retry must not drop a second reference to a shared registration.
+        pending_mnnvl_metadata_.insert(requested_base);
+        CHECK_STATUS(metadata_->segmentManager().synchronizeLocal());
+        pending_mnnvl_metadata_.erase(requested_base);
+        return Status::OK();
+    }
+    // Ordinary removal: no staged range, so release the lock before the
+    // tracker removal and the metadata round-trip.
+    lock.unlock();
     bool removed = false;
     auto status = local_segment_tracker_->remove(
         (uint64_t)addr, size, [&](BufferDesc& desc) -> Status {
@@ -1435,6 +1828,22 @@ Status TransferEngineImpl::unregisterLocalMemory(
     if (!size_list.empty() && addr_list.size() != size_list.size()) {
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in unregisterLocalMemory" LOC_MARK);
+    }
+    // Any exported range routes the whole batch through the per-range path so
+    // its staged cleanup and retry markers stay consistent.
+    bool staged = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(strict_memory_mutex_);
+        for (size_t i = 0; i < addr_list.size() && !staged; ++i)
+            staged =
+                requiresStagedCleanup(reinterpret_cast<uint64_t>(addr_list[i]),
+                                      size_list.empty() ? 0 : size_list[i]);
+    }
+    if (staged) {
+        for (size_t i = 0; i < addr_list.size(); ++i)
+            CHECK_STATUS(unregisterLocalMemory(
+                addr_list[i], size_list.empty() ? 0 : size_list[i]));
+        return Status::OK();
     }
     bool removed_any = false;
     Status first_error;
@@ -1458,8 +1867,8 @@ Status TransferEngineImpl::unregisterLocalMemory(
 }
 
 Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
-    Status first_error;
     const BufferDesc original_desc = desc;
+    Status first_error = Status::OK();
     const auto& registered_transports = original_desc.transports;
     for (size_t type = 0; type < kSupportedTransportTypes; ++type) {
         auto& transport = transport_list_[type];
@@ -2528,6 +2937,24 @@ struct DirectRouteCache {
         return false;
     }
 
+    // Whether tryGet() would find for `req` what it just found for `last`.
+    // Sharing the registered source buffer implies the same memory type.
+    bool sharesEntry(const Request& last,
+                     const RequestBoundaryInfo& last_boundary,
+                     const Request& req,
+                     const RequestBoundaryInfo& boundary) const {
+        return req.target_id == last.target_id &&
+               boundary.source_key.has_value() &&
+               boundary.source_key == last_boundary.source_key &&
+               boundary.target_key == last_boundary.target_key &&
+               req.opcode == last.opcode &&
+               req.transport_hint == last.transport_hint &&
+               req.priority == last.priority &&
+               req.intent_type == last.intent_type &&
+               (!key_by_length_ || req.length == last.length) &&
+               req.policy_name == last.policy_name;
+    }
+
     void store(const Request& req, const RequestBoundaryInfo& boundary,
                MemoryType mtype, const SelectionResult& resolved_route,
                bool is_staging,
@@ -2626,6 +3053,7 @@ bool canJoinMerged(const Request& last,
         last.intent_type != curr.intent_type) {
         return false;
     }
+    if (last.deadline_ns != curr.deadline_ns) return false;
     // A merged request carries one producer dependency; mixing events
     // would drop the ordering of the other half.
     if (last.producer_event != curr.producer_event) return false;
@@ -3151,7 +3579,7 @@ void TransferEngineImpl::startPreparedSubmit(
         prepared.runtime_policy.max_failover_attempts = 0;
         prepared.runtime_policy.enable_auto_failover_on_poll = false;
     }
-    prepared.submit_time = std::chrono::steady_clock::now();
+    prepared.submit_time = metricsNow();
 }
 
 // Keep the boundary keys and their cache together for the whole submit.
@@ -3548,7 +3976,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 task.staging = false;
                 task.type = UNSPEC;
             } else {
-                task.post_time = std::chrono::steady_clock::now();
+                task.post_time = metricsNow();
             }
             continue;
         }
@@ -3664,7 +4092,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
                 submit_requests = &requests;
             }
 
-            auto attempt_start = std::chrono::steady_clock::now();
+            auto attempt_start = metricsNow();
             for (const auto task_id : group) {
                 startTransportAttempt(batch->task_list[task_id],
                                       static_cast<TransportType>(type),
@@ -3673,7 +4101,7 @@ Status TransferEngineImpl::commitPreparedSubmit(
             auto status =
                 transport->submitTransferTasks(sub_batch, *submit_requests);
             if (!status.ok()) {
-                auto attempt_end = std::chrono::steady_clock::now();
+                auto attempt_end = metricsNow();
                 // failure_stage must be marked in this first segment, before
                 // any recovery/failover attempt on the failure: a task that
                 // recovers and later fails at poll must still attribute its
@@ -3715,6 +4143,136 @@ Status TransferEngineImpl::commitPreparedSubmit(
     }
 
     return Status::OK();
+}
+
+// commitPreparedSubmit() for a list in which nothing merges, without the
+// owners and task plans in between: such a list needs none of the ownership
+// they record. Nearly all neighbours take the same route, so a request is
+// only compared with the one before it, and the transport reads the requests
+// from the caller's list.
+//
+// The general path keeps everything unusual: unreachable, staged and
+// unroutable requests, routes that must not be cached, a failed sub-batch
+// allocation, and lists that switch policy so often that few requests would
+// go into one transport call. All of that is known before anything is
+// published.
+bool TransferEngineImpl::submitUnmergedSegment(
+    Batch* batch, const std::vector<Request>& request_list, size_t begin,
+    size_t end, size_t first_boundary,
+    const std::unordered_set<SegmentID>& unreachable, QueueOwnerKind owner_kind,
+    PreparedSubmit& segment, SubmitRoutes& routes) {
+    if (!unreachable.empty() || begin >= end ||
+        routes.boundaries.size() < first_boundary + (end - begin))
+        return false;
+
+    // Neighbours that share the policy of a transport call.
+    struct Group {
+        size_t begin;
+        TransportType type;
+        uint64_t device_mask;
+        std::string qp_pool;
+    };
+    constexpr size_t kMaxGroups = 8;
+    std::vector<Group> groups;
+    const RequestBoundaryInfo* boundaries =
+        routes.boundaries.data() + first_boundary;
+    // The previous request, if the route cache holds its route.
+    const Request* last = nullptr;
+    for (size_t i = begin; i < end; ++i) {
+        const Request& request = request_list[i];
+        const RequestBoundaryInfo& boundary = boundaries[i - begin];
+        if (last && routes.cache.sharesEntry(*last, boundaries[i - begin - 1],
+                                             request, boundary)) {
+            last = &request;
+            continue;
+        }
+        if (routes.disabled) return false;
+        SelectionResult route;
+        MemoryType local_mtype = MTYPE_UNKNOWN;
+        if (routes.cache.tryGet(request, boundary, local_mtype, route)) {
+            last = &request;
+        } else {
+            last = nullptr;
+            segment.owners.clear();
+            if (!addPreparedOwner(segment, request, unreachable, routes,
+                                  first_boundary + (i - begin))
+                     .ok())
+                return false;
+            const auto& owner = segment.owners.back();
+            if (owner.staging || !owner.staging_params.empty()) return false;
+            route = owner.route;
+        }
+        if (route.transport == UNSPEC) return false;
+        const std::string qp_pool = route.qp_pool.value_or("");
+        if (!groups.empty() && groups.back().type == route.transport &&
+            groups.back().device_mask == route.device_mask &&
+            groups.back().qp_pool == qp_pool)
+            continue;
+        if (groups.size() == kMaxGroups) return false;
+        groups.push_back({i, route.transport, route.device_mask, qp_pool});
+    }
+    for (const auto& group : groups) {
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (sub_batch) continue;
+        if (!transport_list_[group.type]
+                 ->allocateSubBatch(sub_batch, batch->max_size)
+                 .ok())
+            return false;
+        attachProgressNotifier(batch, sub_batch);
+    }
+
+    size_t task_id = batch->task_list.size();
+    batch->task_list.resize(task_id + (end - begin));
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        const size_t group_end =
+            g + 1 < groups.size() ? groups[g + 1].begin : end;
+        const size_t first_task_id = task_id;
+        auto& sub_batch = batch->sub_batch[group.type];
+        if (group.type == RDMA || group.type == UB) {
+            sub_batch->device_mask = group.device_mask;
+            if (group.type == RDMA) sub_batch->qp_pool = group.qp_pool;
+        }
+        // Resolved only now, as a failed group appends nothing.
+        int sub_task_id = static_cast<int>(sub_batch->size());
+        const auto attempt_start = std::chrono::steady_clock::now();
+        for (size_t i = group.begin; i < group_end; ++i, ++task_id) {
+            auto& task = batch->task_list[task_id];
+            task.type = group.type;
+            task.sub_task_id = sub_task_id++;
+            task.physical_owner_task_id = task_id;
+            task.runtime_policy = segment.runtime_policy;
+            task.device_mask = group.device_mask;
+            if (!group.qp_pool.empty()) task.qp_pool = group.qp_pool;
+            task.request = request_list[i];
+            task.public_length = request_list[i].length;
+            // No queue wait on direct dispatch.
+            task.start_time = segment.submit_time;
+            task.dispatch_time = segment.submit_time;
+            if (owner_kind == QueueOwnerKind::User)
+                startLogicalRequestObservability(task);
+            startTransportAttempt(task, group.type, attempt_start);
+        }
+
+        if (transport_list_[group.type]
+                ->submitTransferRange(
+                    sub_batch,
+                    std::span(request_list)
+                        .subspan(group.begin, group_end - group.begin))
+                .ok())
+            continue;
+        // As in commitPreparedSubmit(): attribute the failure to the submit
+        // before any recovery, then fail over task by task.
+        const auto attempt_end = std::chrono::steady_clock::now();
+        for (size_t id = first_task_id; id < task_id; ++id) {
+            auto& task = batch->task_list[id];
+            if (task.failure_stage < 0) task.failure_stage = 0;
+            finishTransportAttempt(task, FAILED, attempt_end);
+        }
+        for (size_t id = first_task_id; id < task_id; ++id)
+            attemptSubmitStageFailover(batch, id);
+    }
+    return true;
 }
 
 // A submit prepares its whole request list and books every task before its
@@ -3777,6 +4335,9 @@ Status TransferEngineImpl::submitInSegments(
         const size_t count = request_list.size();
         for (size_t begin = 0; begin < count; begin += submit_segment_size_) {
             const size_t end = std::min(count, begin + submit_segment_size_);
+            if (submitUnmergedSegment(batch, request_list, begin, end, begin,
+                                      unreachable, owner_kind, segment, routes))
+                continue;
             segment.owners.clear();
             segment.tasks.clear();
             for (size_t i = begin; i < end; ++i) {
@@ -3865,8 +4426,34 @@ Status TransferEngineImpl::submitMergeOrderedInSegments(
     size_t run = 0;
     constexpr size_t kNone = std::numeric_limits<size_t>::max();
     std::vector<size_t> owner_index;
+    // Whether `b` starts where `a` ends, without which they cannot merge.
+    auto touches = [](const Request& a, const Request& b) {
+        return a.target_offset + a.length == b.target_offset &&
+               requestSourceAddr(a) + a.length == requestSourceAddr(b);
+    };
     size_t begin = 0;
     while (begin < count) {
+        // Requests that touch neither each other nor the one after them are
+        // a segment of their own as they are.
+        size_t apart = begin + 1;
+        while (apart < count && apart - begin < limit &&
+               !touches(request_list[apart - 1], request_list[apart]))
+            ++apart;
+        if (unreachable.empty() &&
+            (apart == count ||
+             (apart - begin == limit &&
+              !touches(request_list[apart - 1], request_list[apart])))) {
+            routes.boundaries = resolveRequestBoundaries(
+                metadata_.get(), request_list.data() + begin, apart - begin,
+                hp_tcp_transport_config_, unreachable);
+            if (submitUnmergedSegment(batch, request_list, begin, apart, 0,
+                                      unreachable, owner_kind, segment,
+                                      routes)) {
+                begin = apart;
+                continue;
+            }
+        }
+
         merged.request_list.clear();
         merged.task_lookup.clear();
         routes.boundaries.clear();
@@ -4190,7 +4777,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     const auto queued = queued_it->second;
     auto* batch = queued.batch;
     auto& task = batch->task_list[queued.owner_task_id];
-    task.dispatch_time = std::chrono::steady_clock::now();
+    task.dispatch_time = metricsNow();
     if (queued.unreachable) return finishQueuedOwner(owner_id, FAILED);
     auto route = resolveRoute(task.request, task.staged_route.get(), 0);
     task.type = route.transport;
@@ -4217,7 +4804,7 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
                 staging_proxy_->submit(&task, (BatchID)batch, staging_params,
                                        hopRoute(route, task.request));
             if (!status.ok()) return finishQueuedOwner(owner_id, FAILED);
-            task.post_time = std::chrono::steady_clock::now();
+            task.post_time = metricsNow();
             return markQueuedOwnerSubmitted(owner_id);
         }
     }
@@ -4241,11 +4828,11 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
         if (task.type == RDMA) sub_batch->qp_pool = task.qp_pool;
     }
     task.sub_task_id = sub_batch->size();
-    startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, task.type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         // Submit-stage failover: walk the remaining candidate transports
         // before giving up (the queued path dispatches one owner task at a
         // time, so there are no derived aliases to mirror here).
@@ -4419,17 +5006,43 @@ Status TransferEngineImpl::submitTransfer(
         const size_t start_task_id = batch_ref.get()->task_list.size();
         if (shouldSubmitInSegments(request_list, owner_kind,
                                    require_post_submit_cancellation)) {
+            // The segmented path commits each segment straight to its
+            // transport, so the commit point is inside submitInSegments() and
+            // the gate has to cover it here.
+            std::shared_lock<std::shared_mutex> drain_gate(drain_gate_);
+            CHECK_STATUS(rejectDrainingRequests(request_list));
             CHECK_STATUS(submitInSegments(batch_ref.get(), request_list,
                                           unreachable, owner_kind));
         } else {
             PreparedSubmit prepared;
+            // Resolution may refresh the segment cache and fetch a peer's
+            // metadata; it touches no transport, so it runs outside the gate
+            // to keep a drain's exclusive window as short as a commit.
             CHECK_STATUS(prepareSubmit(
                 batch_ref.get(), request_list, prepared, unreachable,
                 require_post_submit_cancellation, std::move(staged_route)));
+            const bool queued = shouldQueueSubmit(prepared, owner_kind);
+            {
+                // The commit point. A live unmount publishes its range under
+                // the exclusive side, so either this request sees that range
+                // and is rejected, or it has reached its transport before the
+                // drain snapshots. The gate is needed here because in
+                // direct-submit mode the progress lock is a per-batch shard,
+                // which a drain never takes.
+                std::shared_lock<std::shared_mutex> drain_gate(drain_gate_);
+                CHECK_STATUS(rejectDrainingRequests(request_list));
+                if (queued) {
+                    CHECK_STATUS(enqueuePreparedSubmit(batch_ref.get(),
+                                                       prepared, owner_kind));
+                } else {
+                    // original_requests lets the commit reuse this vector when
+                    // the prepared submit is an identity mapping.
+                    CHECK_STATUS(commitPreparedSubmit(
+                        batch_ref.get(), prepared, owner_kind, &request_list));
+                }
+            }
 
-            if (shouldQueueSubmit(prepared, owner_kind)) {
-                CHECK_STATUS(enqueuePreparedSubmit(batch_ref.get(), prepared,
-                                                   owner_kind));
+            if (queued) {
                 auto dispatch_status = refillDispatchWindow();
                 if (!dispatch_status.ok()) {
                     LOG(WARNING)
@@ -4437,9 +5050,6 @@ Status TransferEngineImpl::submitTransfer(
                         << dispatch_status.ToString();
                 }
                 notifyRuntimeQueueReady();
-            } else {
-                CHECK_STATUS(commitPreparedSubmit(batch_ref.get(), prepared,
-                                                  owner_kind, &request_list));
             }
         }
 
@@ -4752,11 +5362,11 @@ Status TransferEngineImpl::resubmitTransferTask(Batch* batch, size_t task_id) {
     }
     task.sub_task_id = sub_batch->size();
     task.type = type;
-    startTransportAttempt(task, type, std::chrono::steady_clock::now());
+    startTransportAttempt(task, type, metricsNow());
     auto status = transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
     }
     return status;
 }
@@ -4827,7 +5437,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     if (task.type == TCP && task_status.s == FAILED &&
         result.IsRpcServiceError()) {
         // Standard TCP reports an uncertain WRITE through this error result.
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
         return Status::OK();
     }
@@ -4836,7 +5446,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     }
 
     if (result.IsNeedsRefreshCache()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         if (task.metadata_refresh_retry_count >=
             kMaxHpTcpMetadataRefreshRetries) {
             task.suppress_failover.store(true, std::memory_order_release);
@@ -4852,13 +5462,12 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
             return Status::OK();
         }
 
-        const auto retry_start = std::chrono::steady_clock::now();
+        const auto retry_start = metricsNow();
         startTransportAttempt(task, HP_TCP, retry_start);
         Status retried = transport->retryTransferTask(
             sub_batch, task.sub_task_id, task.request);
         if (!retried.ok()) {
-            finishTransportAttempt(task, FAILED,
-                                   std::chrono::steady_clock::now());
+            finishTransportAttempt(task, FAILED, metricsNow());
             task.suppress_failover.store(true, std::memory_order_release);
             LOG(WARNING) << "HP TCP metadata refresh retry failed: "
                          << retried.ToString();
@@ -4875,7 +5484,7 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
     // this logical request. ShuttingDown maps to TooManyRequests and remains
     // transient, so the existing failover policy may act on it.
     if (!result.IsTooManyRequests()) {
-        finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+        finishTransportAttempt(task, FAILED, metricsNow());
         task.suppress_failover.store(true, std::memory_order_release);
     }
     return Status::OK();
@@ -4902,7 +5511,7 @@ void TransferEngineImpl::updateTaskStatusAfterPoll(Batch* batch, size_t task_id,
     // The current physical transport attempt has failed even if the logical
     // request will recover through failover. Close it before task.type is
     // overwritten by resubmitTransferTask().
-    finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
+    finishTransportAttempt(task, FAILED, metricsNow());
     // A synchronous rejection dispatches no work, so keep trying candidates
     // within the original budget. An accepted attempt is polled on the next
     // progress step, rather than spinning here until it completes.
@@ -5555,14 +6164,17 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
     TransferStatusEnum new_status) {
 #if TENT_METRICS_ENABLED
     if (prev_status == PENDING && new_status != PENDING && !task.derived) {
+        if (task.start_time.time_since_epoch().count() == 0 &&
+            !task.logical_observability_active &&
+            !task.attempt_observability_active) {
+            task.attempt_active = false;
+            task.start_time = std::chrono::steady_clock::time_point{};
+            return;
+        }
         // Queue settlement can observe a task that a submit-stage exhaustion
         // path already recorded. The first terminal observation consumes the
         // pairing tokens and clears start_time; treat that existing lifecycle
         // state as the idempotency guard for all metric families.
-        if (task.start_time.time_since_epoch().count() == 0 &&
-            !task.logical_observability_active && !task.attempt_active) {
-            return;
-        }
         auto end_time = std::chrono::steady_clock::now();
         // Close the physical attempt only after the task has transitioned to
         // its terminal state. Consume each pairing token before observing so
@@ -5690,7 +6302,10 @@ void TransferEngineImpl::recordTaskCompletionMetrics(
 
 void TransferEngineImpl::startLogicalRequestObservability(TaskInfo& task) {
 #if TENT_METRICS_ENABLED
-    if (task.derived || task.logical_observability_active) return;
+    if (task.derived || task.logical_observability_active ||
+        !TentMetrics::isEnabled()) {
+        return;
+    }
     task.logical_observability_active =
         TentMetrics::instance().recordLogicalRequestStarted(
             task.request.opcode);
@@ -5712,9 +6327,13 @@ void TransferEngineImpl::startTransportAttempt(
     task.attempt_type = type;
     task.attempt_active = true;
 #if TENT_METRICS_ENABLED
-    task.attempt_observability_active =
-        TentMetrics::instance().recordTransportAttemptStarted(
-            type, task.request.opcode);
+    if (TentMetrics::isEnabled()) {
+        task.attempt_observability_active =
+            TentMetrics::instance().recordTransportAttemptStarted(
+                type, task.request.opcode);
+    } else {
+        task.attempt_observability_active = false;
+    }
 #else
     (void)type;
 #endif
@@ -5731,6 +6350,9 @@ void TransferEngineImpl::finishTransportAttempt(
     auto post_time = task.attempt_post_time;
     double latency_us = -1.0;
     if (post_time.time_since_epoch().count() > 0) {
+        if (end_time.time_since_epoch().count() == 0) {
+            end_time = std::chrono::steady_clock::now();
+        }
         latency_us =
             std::chrono::duration<double, std::micro>(end_time - post_time)
                 .count();

@@ -235,6 +235,12 @@ Smart scheduling is temporarily disabled by default because of scheduling
 issues on some platforms. The default uses round-robin selection; set
 `transports/rdma/enable_smart_scheduling` to `true` to opt in.
 
+Check `mooncake.tent.transports.rdma.enable_smart_scheduling` in the
+[startup report](configuration.md#inspect-rdma-at-startup) for the mode the
+selector applied. The report also gives the base slice size under
+`workers.block_size`. Use per-NIC traffic counters to check how a workload
+actually used the devices.
+
 ```json
 {
   "transports": {
@@ -444,7 +450,7 @@ the same NICs.
   rate on a degraded LAG); failures are counted per device and logged once
   per episode
 - The theoretical rate seeds the EWMA and bounds it to
-  `[ewma_min_multiplier, ewma_max_multiplier]` times that rate
+  `[ewma_min_bandwidth_multiplier, ewma_max_bandwidth_multiplier]` times that rate
 - If a device's port speed cannot be read or is outside [min, max],
   `default_bandwidth_gbps` is used and a warning is logged
 - A NIC that cannot carry traffic -- its context was never constructed,
@@ -473,7 +479,7 @@ For latency-sensitive queries where local NUMA access is critical:
     "rdma": {
       "enable_smart_scheduling": true,
       "numa_penalties": [1.0, 100.0, 1000.0],
-      "bandwidth_learning_rate": 0.001
+      "bandwidth_learning_rate": 0.1
     }
   }
 }
@@ -491,7 +497,7 @@ For bulk transfers where throughput is more important than latency:
     "rdma": {
       "enable_smart_scheduling": true,
       "numa_penalties": [1.0, 2.0, 3.0],
-      "bandwidth_learning_rate": 0.1
+      "bandwidth_learning_rate": 0.001
     }
   }
 }
@@ -567,16 +573,20 @@ device_selector_->printTrafficStats();
 **Symptoms**: Smart mode slower than baseline mode
 
 **Possible causes**:
-1. Learning rate too high (volatile decisions)
+1. Learning rate α too low (puts too much weight on the newest sample, causing volatile decisions)
 2. NUMA penalties too low (not preferring local)
 3. Score jitter too large (too much randomness)
 
 **Solution**: Use more conservative:
 ```json
 {
-  "bandwidth_learning_rate": 0.001,
-  "numa_penalties": [1.0, 10.0, 100.0],
-  "score_jitter_range": 1e-12
+  "transports": {
+    "rdma": {
+      "bandwidth_learning_rate": 0.1,
+      "numa_penalties": [1.0, 10.0, 100.0],
+      "score_jitter_range": 1e-12
+    }
+  }
 }
 ```
 

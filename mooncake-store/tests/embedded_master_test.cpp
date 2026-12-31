@@ -124,8 +124,8 @@ TEST_F(EmbeddedMasterTest, StartCommitsRestoreLifecycleBeforeServing) {
 
     auto service = master.service();
     ASSERT_NE(nullptr, service);
-    EXPECT_EQ(MasterService::RestoreLifecycleState::kServing,
-              service->GetRestoreLifecycleState());
+    EXPECT_EQ(MasterService::LifecycleState::kRunning,
+              service->GetLifecycleState());
 
     // A restart builds a fresh WrappedMasterService, so the lifecycle is
     // reopened and committed again instead of inheriting the old state.
@@ -133,8 +133,8 @@ TEST_F(EmbeddedMasterTest, StartCommitsRestoreLifecycleBeforeServing) {
     ASSERT_TRUE(master.Start({}));
     auto restarted = master.service();
     ASSERT_NE(nullptr, restarted);
-    EXPECT_EQ(MasterService::RestoreLifecycleState::kServing,
-              restarted->GetRestoreLifecycleState());
+    EXPECT_EQ(MasterService::LifecycleState::kRunning,
+              restarted->GetLifecycleState());
 }
 
 TEST_F(EmbeddedMasterTest, StopPreservesAddressesForRestart) {

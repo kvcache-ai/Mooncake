@@ -1316,6 +1316,7 @@ dependencies = [
  "hashlink",
  "mooncake-store-core",
  "parking_lot",
+ "tracing",
 ]
 
 [[package]]
@@ -1327,6 +1328,7 @@ dependencies = [
  "is-terminal",
  "libc",
  "mooncake-store-core",
+ "mooncake-store-kvcs-sys",
  "mooncake-store-lifecycle",
  "mooncake-store-peer-rpc",
  "mooncake-store-route",
@@ -1371,10 +1373,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mooncake-store-kvcs-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mooncake-store-lifecycle"
 version = "0.1.0"
 dependencies = [
  "mooncake-store-core",
+ "mooncake-store-rs-metadata",
  "parking_lot",
  "tracing",
 ]
@@ -1385,6 +1395,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
  "mooncake-store-route",
  "mooncake-store-rs-metadata",
  "parking_lot",
@@ -1420,6 +1431,7 @@ dependencies = [
  "dashmap",
  "mooncake-store-authority",
  "mooncake-store-core",
+ "mooncake-store-lifecycle",
  "mooncake-store-rs-metadata",
  "parking_lot",
  "tracing",
@@ -1434,6 +1446,7 @@ dependencies = [
  "mooncake-store-client",
  "mooncake-store-core",
  "mooncake-store-rs-metadata",
+ "once_cell",
  "parking_lot",
  "redis",
  "serde",
