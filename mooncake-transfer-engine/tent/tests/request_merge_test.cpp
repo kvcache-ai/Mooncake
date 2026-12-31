@@ -38,6 +38,7 @@ struct MergeResult {
 MergeResult mergeRequests(const std::vector<Request>& requests,
                           const std::vector<RequestBoundaryInfo>& boundaries,
                           bool do_merge);
+bool anyMergeablePair(const std::vector<Request>& requests);
 
 namespace {
 
@@ -113,6 +114,7 @@ MergeResult legacyMergeRequests(
             last.req.intent_type != curr.req.intent_type) {
             return false;
         }
+        if (last.req.deadline_ns != curr.req.deadline_ns) return false;
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
         if (last.req.producer_event != curr.req.producer_event) return false;
@@ -303,7 +305,7 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
         const char* name;
         void (*set_different)(Request&, Request&);
     };
-    const std::array<AttributeCase, 4> cases = {{
+    const std::array<AttributeCase, 6> cases = {{
         {"priority",
          [](Request& first, Request& second) {
              first.priority = PRIO_HIGH;
@@ -319,6 +321,13 @@ TEST(RequestMergeTest, KeepsDifferentSelectionAttributesSplit) {
              first.intent_type = IntentType::FOREGROUND_GET;
              second.intent_type = IntentType::MIGRATION;
          }},
+        {"deadline_ns",
+         [](Request& first, Request& second) {
+             first.deadline_ns = 100;
+             second.deadline_ns = 200;
+         }},
+        {"no deadline",
+         [](Request& first, Request&) { first.deadline_ns = 100; }},
         {"producer_event",
          [](Request& first, Request& second) {
              first.producer_event = reinterpret_cast<void*>(uintptr_t{1});
@@ -359,6 +368,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
         request.priority = PRIO_LOW;
         request.policy_name = "background";
         request.intent_type = IntentType::MIGRATION;
+        request.deadline_ns = 100;
         request.producer_event = reinterpret_cast<void*>(uintptr_t{1});
     }
     std::vector<RequestBoundaryInfo> boundaries = {
@@ -370,6 +380,7 @@ TEST(RequestMergeTest, MergesMatchingSelectionAttributes) {
 
     ASSERT_EQ(merged.request_list.size(), 1u);
     EXPECT_EQ(merged.request_list[0].length, 2048u);
+    EXPECT_EQ(merged.request_list[0].deadline_ns, 100u);
     EXPECT_EQ(merged.request_list[0].producer_event,
               reinterpret_cast<void*>(uintptr_t{1}));
     EXPECT_EQ(merged.task_lookup.at(0), merged.task_lookup.at(1));
@@ -446,6 +457,101 @@ TEST(RequestMergeTest, PassThroughKeepsOriginalOrder) {
     }
 }
 
+TEST(RequestMergeTest, MergeablePairCheckFindsPairsAnywhere) {
+    std::array<char, 1024> source{};
+    // The first request continues the third on both sides; they are not
+    // next to each other in the list.
+    std::vector<Request> requests = {
+        makeWriteRequest(source.data(), 16, 4112, 16),
+        makeWriteRequest(source.data(), 512, 8192, 32),
+        makeWriteRequest(source.data(), 0, 4096, 16),
+    };
+    EXPECT_TRUE(anyMergeablePair(requests));
+
+    // Contiguous on the target only, as in a reversed layout.
+    std::vector<Request> reversed;
+    for (size_t i = 0; i < 8; ++i)
+        reversed.push_back(
+            makeWriteRequest(source.data(), 16 * i, 4096 + 16 * (7 - i), 16));
+    EXPECT_FALSE(anyMergeablePair(reversed));
+
+    auto hinted = requests;
+    hinted[0].transport_hint = TCP;
+    EXPECT_FALSE(anyMergeablePair(hinted));
+    auto mixed_opcode = requests;
+    mixed_opcode[2].opcode = Request::READ;
+    EXPECT_FALSE(anyMergeablePair(mixed_opcode));
+    auto other_target = requests;
+    other_target[0].target_id = 8;
+    EXPECT_FALSE(anyMergeablePair(other_target));
+
+    // Two requests starting at one target offset are left to the full merge.
+    EXPECT_TRUE(
+        anyMergeablePair({makeWriteRequest(source.data(), 0, 4096, 16),
+                          makeWriteRequest(source.data(), 64, 4096, 16)}));
+    EXPECT_FALSE(anyMergeablePair({}));
+    EXPECT_FALSE(anyMergeablePair({requests[0]}));
+
+    // A request whose target end does not fit in 64 bits continues into
+    // nothing, and the requests after it are still looked at.
+    const uint64_t top = std::numeric_limits<uint64_t>::max() - 7;
+    auto overflowing = makeWriteRequest(source.data(), 900, top, 16);
+    std::vector<Request> after_overflow = {overflowing};
+    after_overflow.insert(after_overflow.end(), requests.begin(),
+                          requests.end());
+    EXPECT_TRUE(anyMergeablePair(after_overflow));
+    EXPECT_FALSE(anyMergeablePair({overflowing, requests[1]}));
+    EXPECT_FALSE(anyMergeablePair({requests[1], overflowing}));
+}
+
+// A batch the pair check rules out is one the full merge leaves alone, even
+// with every request in the same buffers and no size limit, where the merge
+// joins every pair it can.
+TEST(RequestMergeTest, NoMergeablePairMeansNoMerge) {
+    std::array<char, 48 * 16> source{};
+    const uint64_t source_base = reinterpret_cast<uintptr_t>(source.data());
+    std::mt19937 rng(20261214);
+    auto pick = [&](int n) {
+        return static_cast<int>(rng() % static_cast<uint32_t>(n));
+    };
+    int ruled_out = 0;
+    int found = 0;
+    for (int round = 0; round < 2000; ++round) {
+        const int count = 1 + pick(10);
+        std::vector<Request> requests;
+        std::set<std::tuple<int, SegmentID, int, uint64_t, uint64_t>> seen;
+        while (static_cast<int>(requests.size()) < count) {
+            Request request{};
+            request.opcode = pick(5) == 0 ? Request::READ : Request::WRITE;
+            request.target_id = 1 + pick(2);
+            request.transport_hint = pick(6) == 0 ? RDMA : UNSPEC;
+            request.source = source.data() + 16 * pick(8);
+            request.target_offset = 4096 + 16 * pick(8);
+            request.length = 16 * (1 + pick(2));
+            auto key = std::make_tuple(
+                static_cast<int>(request.opcode), request.target_id,
+                static_cast<int>(request.transport_hint), request.target_offset,
+                reinterpret_cast<uintptr_t>(request.source));
+            if (!seen.insert(key).second) continue;
+            requests.push_back(request);
+        }
+        std::vector<RequestBoundaryInfo> boundaries(
+            requests.size(), {makeBufferKey(source_base, source.size()),
+                              makeBufferKey(4096, source.size())});
+        if (anyMergeablePair(requests)) {
+            ++found;
+            continue;
+        }
+        ++ruled_out;
+        EXPECT_EQ(mergeRequests(requests, boundaries, true).request_list.size(),
+                  requests.size())
+            << "round " << round;
+    }
+    // Both answers come up often, so neither side of the check is untested.
+    EXPECT_GT(ruled_out, 100) << ruled_out;
+    EXPECT_GT(found, 100) << found;
+}
+
 TEST(RequestMergeTest, ShuffledRequestsMapBackToOriginalIndices) {
     std::array<char, 1024> source{};
     std::vector<Request> requests = {
@@ -506,6 +612,7 @@ TEST(RequestMergeTest, MatchesReferenceMergeOnRandomBatches) {
             if (pick(12) == 0) request.policy_name = "policy";
             if (pick(15) == 0)
                 request.intent_type = IntentType::BACKGROUND_PREFETCH;
+            if (pick(18) == 0) request.deadline_ns = 100 * (1 + pick(2));
             if (pick(20) == 0)
                 request.producer_event = reinterpret_cast<void*>(0x10);
             auto key = std::make_tuple(
@@ -547,9 +654,37 @@ TEST(RequestMergeTest, MatchesReferenceMergeOnRandomBatches) {
             EXPECT_EQ(a.policy_name, e.policy_name) << "round " << round;
             EXPECT_EQ(a.transport_hint, e.transport_hint) << "round " << round;
             EXPECT_EQ(a.intent_type, e.intent_type) << "round " << round;
+            EXPECT_EQ(a.deadline_ns, e.deadline_ns) << "round " << round;
             EXPECT_EQ(a.producer_event, e.producer_event) << "round " << round;
         }
     }
+}
+
+// The same requests already in merge order are merged without the sort, into
+// the same merged requests.
+TEST(RequestMergeTest, RequestsInMergeOrderMergeAsShuffledOnesDo) {
+    std::array<char, 1024> source{};
+    std::vector<Request> requests = {
+        makeWriteRequest(source.data(), 0, 4096, 16),
+        makeWriteRequest(source.data(), 16, 4112, 48),
+        makeWriteRequest(source.data(), 128, 4224, 32),
+        makeWriteRequest(source.data(), 160, 4256, 16),
+    };
+    std::vector<RequestBoundaryInfo> boundaries(
+        requests.size(),
+        {makeBufferKey(reinterpret_cast<uintptr_t>(source.data()),
+                       source.size()),
+         makeBufferKey(4096, source.size())});
+    auto result = mergeRequests(requests, boundaries, true);
+    ASSERT_EQ(result.request_list.size(), 2u);
+    EXPECT_EQ(result.request_list[0].target_offset, 4096u);
+    EXPECT_EQ(result.request_list[0].length, 64u);
+    EXPECT_EQ(result.request_list[1].target_offset, 4224u);
+    EXPECT_EQ(result.request_list[1].length, 48u);
+    ASSERT_EQ(result.task_lookup.size(), requests.size());
+    const std::array<size_t, 4> owners{0, 0, 1, 1};
+    for (size_t i = 0; i < owners.size(); ++i)
+        EXPECT_EQ(result.task_lookup.at(i), owners[i]);
 }
 
 }  // namespace

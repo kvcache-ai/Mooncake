@@ -171,6 +171,11 @@ jobs:
           fi
 
           ENV_INFO="ARTIFACT_ID=${artifact_id} GIT_REPO=${{ github.repository }}"
+          # tone-cli clones via a hard-coded mirror before our scripts run.
+          # Rewrite only that clone in this job, without changing host Git config.
+          source_url="https://github.com/kvcache-ai/Mooncake.git"
+          ENV_INFO="${ENV_INFO} GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.${source_url}.insteadOf"
+          ENV_INFO="${ENV_INFO} GIT_CONFIG_VALUE_0=https://ghfast.top/${source_url}"
           if [ -n "${{ inputs.testpypi_version }}" ]; then
             ENV_INFO="${ENV_INFO} BRANCH=${{ github.ref_name }}"
           fi

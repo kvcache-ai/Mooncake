@@ -148,9 +148,7 @@ source /usr/local/Ascend/cann/set_env.sh
 ```
 
 See [Ascend Direct Transport](../design/transfer-engine/transport/ascend_direct_transport.md)
-for the recommended path. The legacy backend is documented in
-[Ascend Transport](../design/transfer-engine/transport/ascend_transport.md).
-For mixed GPU/NPU transfers, see
+for the recommended path. For mixed GPU/NPU transfers, see
 [Heterogeneous Ascend Transport](../design/transfer-engine/transport/heterogeneous_ascend.md).
 There are also two detailed Chinese guides:
 [Mooncake KVPool guide](https://gitcode.com/cann/hixl/wiki/Mooncake%20KVPool%E6%8C%87%E5%8D%97.md)

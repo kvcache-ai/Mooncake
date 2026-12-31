@@ -1,6 +1,8 @@
 # Mooncake x SGLang Integration
 
-Mooncake integrates with SGLang through two paths — **PD Disaggregation** for cross-instance KV cache transfer via the Transfer Engine, and **HiCache L3 Backend** for hierarchical KV cache storage with Mooncake Store.
+SGLang uses Mooncake to transfer KV cache between prefill and decode workers,
+share cached prefixes through HiCache, and serve embedding tables with
+[EngramStore](engram).
 
 ---
 
@@ -44,6 +46,14 @@ HiCache extends SGLang's RadixAttention with three memory tiers, using Mooncake 
 - [HiCache Complete Guide](hicache-integration-v1) — full deployment, prefetch strategies, memory tuning, and architecture deep dive
 - [SGLang Performance Benchmarks](../../../performance/sglang/index) — benchmark overview for PD disaggregation and HiCache with Mooncake
 
+---
+
+## EngramStore
+
+Qwen3.8-Flash-Next engines can keep N-gram embedding tables in local host
+memory or share one copy across several hosts over RDMA. Follow the
+[EngramStore guide](engram) to launch the engines and verify shard placement.
+
 ::::{toctree}
 :maxdepth: 1
 :hidden:
@@ -51,4 +61,5 @@ HiCache extends SGLang's RadixAttention with three memory tiers, using Mooncake 
 PD Disaggregation <pd-disaggregation>
 HiCache Quick Start <hicache-quick-start>
 HiCache Deployment <hicache-integration-v1>
+EngramStore <engram>
 ::::

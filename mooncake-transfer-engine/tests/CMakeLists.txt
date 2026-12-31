@@ -403,6 +403,14 @@ if(USE_TCP)
                                                          gtest_main)
   add_test(NAME tcp_write_visibility_test COMMAND tcp_write_visibility_test)
 
+  add_executable(tcp_socket_options_test
+                 ${WORKSPACE}/tcp_socket_options_test.cpp)
+  target_compile_definitions(tcp_socket_options_test
+                             PRIVATE MOONCAKE_TCP_TRANSPORT_TEST_HOOKS)
+  target_link_libraries(tcp_socket_options_test PUBLIC transfer_engine gtest
+                                                       gtest_main)
+  add_test(NAME tcp_socket_options_test COMMAND tcp_socket_options_test)
+
   if(USE_CUDA)
     add_executable(tcp_cuda_staging_test ${WORKSPACE}/tcp_cuda_staging_test.cpp)
     target_compile_definitions(tcp_cuda_staging_test
@@ -735,6 +743,17 @@ if(USE_UB)
     target_include_directories(ub_device_identity_test
                                PRIVATE ${urma_INCLUDE_DIR})
     add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+
+    add_executable(ub_context_cleanup_test
+                   ${WORKSPACE}/ub_context_cleanup_test.cpp)
+    target_link_libraries(
+      ub_context_cleanup_test PRIVATE transfer_engine gtest gtest_main
+                                      glog::glog pthread)
+    target_include_directories(
+      ub_context_cleanup_test
+      PRIVATE ${urma_INCLUDE_DIR}
+              ${WORKSPACE}/../src/transport/kunpeng_transport/urma)
+    add_test(NAME ub_context_cleanup_test COMMAND ub_context_cleanup_test)
   endif()
 endif()
 
@@ -844,6 +863,12 @@ add_executable(rdma_unregister_retry_test
 target_link_libraries(rdma_unregister_retry_test PUBLIC transfer_engine gtest
                                                         gtest_main)
 add_test(NAME rdma_unregister_retry_test COMMAND rdma_unregister_retry_test)
+
+add_executable(rdma_registration_lease_test
+               ${WORKSPACE}/rdma_registration_lease_test.cpp)
+target_link_libraries(rdma_registration_lease_test PUBLIC transfer_engine gtest
+                                                          gtest_main)
+add_test(NAME rdma_registration_lease_test COMMAND rdma_registration_lease_test)
 
 # Pending-cleanup state machine after a failed unregister (pending_dereg_ vs
 # pending_republish_). Interposes libibverbs, so no RDMA device or metadata

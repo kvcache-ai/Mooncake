@@ -62,6 +62,8 @@ class ClientBufferAllocator
     [[nodiscard]] size_t size() const { return buffer_size_; }
 
     [[nodiscard]] std::optional<BufferHandle> allocate(size_t size);
+    [[nodiscard]] std::optional<BufferHandle> allocateExact(size_t size);
+    [[nodiscard]] uint64_t totalFreeSpace() const;
 
    protected:
     // Constructors accessible to derived classes
