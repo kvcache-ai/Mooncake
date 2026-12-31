@@ -456,7 +456,9 @@ failure, `2` = invalid flags or profile.
 - **Workload identity**: the gate rejects any mismatch across `model`,
   `profile_hash`, `seed`, `amplify`, `object_bytes`, `key_bytes`,
   `keys_per_clone`, `read_hit_ratio`, `speed`, `clone_spread_us`,
-  `segment_bytes`, or `allow_eviction`.
+  `segment_bytes`, `allow_eviction`, `planned_ops`, or `keys_planned`.
+  Eviction can change the number of issued Get RPCs while the planned
+  operation and key counts must remain the same.
 - **Hard failures**: any `errors`, `missing`, `failed_ops`, incomplete trace, or
   missing keys. The gate also rechecks the accounting invariants
   `read_attempts == get_ops + read_evicted` and
