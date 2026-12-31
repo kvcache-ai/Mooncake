@@ -57,6 +57,9 @@ class TransferEngineImplTestPeer {
                                        const tent::Request& request) {
         return engine.resolveTransport(request, 0);
     }
+    static size_t subscriptions(tent::TransferEngineImpl& engine) {
+        return engine.peer_exit_watcher_->subscriptionCount();
+    }
     // Peer buffers the engine's XpuTransport currently holds mapped.
     static size_t xpuMappings(tent::TransferEngineImpl& engine) {
         return xpuMappingRefs(engine).size();
@@ -382,6 +385,21 @@ TEST_P(XpuIpcProcessTest, DeviceToPeerDeviceReadAndWrite) {
 
 TEST_P(XpuIpcProcessTest, HostToPeerDeviceReadAndWrite) {
     ASSERT_NO_FATAL_FAILURE(transfer("cpu:0"));
+}
+
+TEST_P(XpuIpcProcessTest, CloseSegmentDropsMappingsAndReusesWatch) {
+    ASSERT_NO_FATAL_FAILURE(transfer("xpu:0"));
+    if (IsSkipped()) return;
+    auto refs = TransferEngineImplTestPeer::xpuMappingRefs(*engine_);
+    ASSERT_FALSE(refs.empty());
+    ASSERT_EQ(TransferEngineImplTestPeer::subscriptions(*engine_), 1u);
+    SegmentID id;
+    ASSERT_TRUE(engine_->openSegment(id, peer_name_).ok());
+    ASSERT_TRUE(engine_->closeSegment(id).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::subscriptions(*engine_), 1u);
+    for (const auto& ref : refs) EXPECT_TRUE(ref.expired());
+    ASSERT_NO_FATAL_FAILURE(transfer("xpu:0"));
+    EXPECT_EQ(TransferEngineImplTestPeer::subscriptions(*engine_), 1u);
 }
 
 // The mapping keeps the peer's allocation alive past the peer itself: it must

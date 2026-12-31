@@ -891,6 +891,7 @@ class TransferEngineImpl {
     std::unique_ptr<TransportSelector> transport_selector_;
     bool available_{false};
 
+    std::shared_ptr<PeerExitWatcher> peer_exit_watcher_;
     std::array<std::shared_ptr<Transport>, kSupportedTransportTypes>
         transport_list_;
     std::unique_ptr<SegmentTracker> local_segment_tracker_;

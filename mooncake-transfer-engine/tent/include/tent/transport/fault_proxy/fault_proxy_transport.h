@@ -84,6 +84,13 @@ class FaultProxyTransport : public Transport {
                                         local_topology, conf, bundle, resolver);
     }
 
+    void setPeerExitWatcher(std::shared_ptr<PeerExitWatcher> watcher) override {
+        real_->setPeerExitWatcher(std::move(watcher));
+    }
+    void closeRemoteSegment(SegmentID id) override {
+        real_->closeRemoteSegment(id);
+    }
+
     Status uninstall() override { return real_->uninstall(); }
 
     // -- Capabilities --------------------------------------------------------

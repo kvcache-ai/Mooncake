@@ -15,9 +15,6 @@
 #include "tent/transport/xpu/xpu_transport.h"
 
 #include <glog/logging.h>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,16 +34,6 @@ namespace mooncake {
 namespace tent {
 
 namespace {
-
-// Identity of this process's pid namespace ("pid:[<inode>]"): a pid published
-// by a peer is only meaningful to pidfd_open when both sides share it.
-std::string pidNamespace() {
-    char buf[64];
-    ssize_t n = readlink("/proc/self/ns/pid", buf, sizeof(buf) - 1);
-    if (n <= 0) return "";
-    buf[n] = '\0';
-    return buf;
-}
 
 // Exporter attribute:
 // "<pid>-<base>-<size>-<handle hex>-<pid namespace>-<owner hex>-<generation>".
@@ -208,9 +195,9 @@ Status XpuTransport::install(std::string &local_segment_name,
         auto local = metadata_->segmentManager().getLocal();
         if (local) machine_id_ = local->machine_id;
     }
-    pid_namespace_ = pidNamespace();
+    pid_namespace_ = readCurrentPidNamespace();
     ipc_generation_ = bootTimeNs();
-    stop_watcher_ = false;
+    stopping_ = false;
     installed_ = true;
     // Executes same-host copies only: the device<->host staging hop, the
     // intra-node device<->device copy (same XPU, or PCIe P2P between two XPUs
@@ -227,23 +214,12 @@ Status XpuTransport::install(std::string &local_segment_name,
 Status XpuTransport::uninstall() {
     if (installed_) {
         std::unordered_map<SegmentID, SegmentImports> imports;
-        std::thread watcher;
         {
             std::lock_guard<std::mutex> lock(imports_lock_);
             imports.swap(imports_);
-            stop_watcher_ = true;
-            watcher.swap(watcher_);
+            stopping_ = true;
         }
-        if (watcher.joinable()) {
-            const uint64_t one = 1;
-            if (write(watcher_wakeup_fd_, &one, sizeof(one)) < 0)
-                PLOG(WARNING) << "XpuTransport: cannot wake exit watcher";
-            watcher.join();
-        }
-        for (auto &[pid, pidfd] : exporters_) close(pidfd);
-        exporters_.clear();
-        if (watcher_wakeup_fd_ >= 0) close(watcher_wakeup_fd_);
-        watcher_wakeup_fd_ = -1;
+        exporters_.cancelAll();
         imports.clear();  // closes the mappings outside imports_lock_
         metadata_.reset();
         platform_ = nullptr;
@@ -528,6 +504,7 @@ bool XpuTransport::prepareRemoteBuffer(SegmentID target_id,
     // after it is released.
     std::vector<ImportEntry> dropped;
     std::lock_guard<std::mutex> lock(imports_lock_);
+    if (stopping_) return false;
     auto &imports = imports_[target_id];
     auto &entries = imports.entries;
     const bool cached =
@@ -617,97 +594,7 @@ bool XpuTransport::prepareRemoteBuffer(SegmentID target_id,
 }
 
 bool XpuTransport::watchExporterLocked(pid_t pid) {
-    // A buffer of this very process is mapped through a dup'ed descriptor
-    // and goes away with it.
-    if (pid == getpid() || exporters_.count(pid)) return true;
-#ifdef SYS_pidfd_open
-    if (watcher_wakeup_fd_ < 0) {
-        watcher_wakeup_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        if (watcher_wakeup_fd_ < 0) {
-            PLOG(WARNING) << "XpuTransport: cannot watch peer processes; "
-                             "mappings of exited peers stay open until their "
-                             "segment is closed";
-            return true;
-        }
-    }
-    const int pidfd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
-    if (pidfd < 0) {
-        if (errno == ESRCH) return false;
-        PLOG_EVERY_N(WARNING, 1000)
-            << "XpuTransport: cannot watch process " << pid
-            << "; its mappings stay open until its segment is closed";
-        return true;
-    }
-    exporters_.emplace(pid, pidfd);  // pidfd_open sets close-on-exec
-    if (!watcher_.joinable())
-        watcher_ = std::thread(&XpuTransport::watchExporters, this);
-    const uint64_t one = 1;
-    if (write(watcher_wakeup_fd_, &one, sizeof(one)) < 0)
-        PLOG(WARNING) << "XpuTransport: cannot wake exit watcher";
-#endif
-    return true;
-}
-
-void XpuTransport::watchExporters() {
-    std::vector<pollfd> fds;
-    std::vector<pid_t> pids;
-    for (;;) {
-        fds.assign(1, pollfd{watcher_wakeup_fd_, POLLIN, 0});
-        pids.clear();
-        {
-            std::lock_guard<std::mutex> lock(imports_lock_);
-            if (stop_watcher_) return;
-            for (auto &[pid, pidfd] : exporters_) {
-                fds.push_back(pollfd{pidfd, POLLIN, 0});
-                pids.push_back(pid);
-            }
-        }
-        if (poll(fds.data(), fds.size(), -1) < 0) {
-            if (errno == EINTR) continue;
-            PLOG(ERROR) << "XpuTransport: exit watcher stopped; mappings of "
-                           "exited peers stay open until their segment is "
-                           "closed";
-            return;
-        }
-        if (fds[0].revents) {
-            uint64_t count;
-            if (read(watcher_wakeup_fd_, &count, sizeof(count)) < 0 &&
-                errno != EAGAIN)
-                PLOG(WARNING) << "XpuTransport: exit watcher wake-up";
-        }
-        // Only the bookkeeping runs under imports_lock_; the pidfds and the
-        // mappings are closed, and the exits logged, after it is released.
-        std::vector<ImportEntry> dropped;
-        std::vector<std::pair<int, size_t>> exited;  // (fds index, mappings)
-        {
-            std::lock_guard<std::mutex> lock(imports_lock_);
-            for (size_t i = 1; i < fds.size(); ++i) {
-                // A pidfd polls readable once its process has exited.
-                if (!fds[i].revents) continue;
-                const pid_t pid = pids[i - 1];
-                exporters_.erase(pid);
-                const size_t before = dropped.size();
-                for (auto &[target_id, imports] : imports_) {
-                    auto &entries = imports.entries;
-                    for (auto e = entries.begin(); e != entries.end();) {
-                        if (e->pid != pid) {
-                            ++e;
-                            continue;
-                        }
-                        dropped.push_back(std::move(*e));
-                        e = entries.erase(e);
-                    }
-                }
-                exited.emplace_back(i, dropped.size() - before);
-            }
-        }
-        for (auto [i, count] : exited) {
-            close(fds[i].fd);
-            LOG(INFO) << "XpuTransport: peer process " << pids[i - 1]
-                      << " exited; closing its " << count
-                      << " mapped buffer(s)";
-        }
-    }
+    return exporters_.watchLocked(pid, imports_);
 }
 
 void XpuTransport::closeRemoteSegment(SegmentID target_id) {
