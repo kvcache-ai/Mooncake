@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ha/leadership/leadership_lease.h"
+
 #include <glog/logging.h>
 #include <ylt/util/tl/expected.hpp>
 
@@ -153,7 +155,9 @@ class EtcdHelper {
      * @param lease_id: The lease id to keep alive.
      * @return: Error code.
      */
-    static ErrorCode KeepAlive(EtcdLeaseId lease_id);
+    static ErrorCode KeepAlive(EtcdLeaseId lease_id,
+                               ha::LeadershipLease* lease = nullptr,
+                               int64_t ttl_sec = 0);
 
     /*
      * @brief Cancel a lease keep alive. Returning error means

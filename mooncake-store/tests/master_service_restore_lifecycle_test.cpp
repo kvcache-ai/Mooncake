@@ -248,6 +248,38 @@ TEST_F(MasterServiceTest, LifecycleWorkersAdmittedOnlyInRunningState) {
         service, LifecycleState::kRunning);
 }
 
+TEST_F(MasterServiceTest, LifecycleWorkersPausedWhenLeadershipLeaseExpires) {
+    auto lease = std::make_shared<ha::LeadershipLease>();
+    lease->Confirm(ha::LeadershipLease::Clock::now(), std::chrono::seconds(60));
+    auto config = MakeStrictTenantConfig({"default"});
+    config.client_active_ttl_sec = 1;
+    config.leadership_lease = lease;
+    MasterService service(config);
+    auto& sessions = MasterServiceTestPeer::ClientSessions(service);
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    sessions.Stop();
+    auto check_expiry = [&](auto expected, UUID id = generate_uuid()) {
+        const auto now = ClientSessionRegistry::Clock::now();
+        {
+            auto reg = sessions.BeginRegistration(id, now);
+            ASSERT_TRUE(reg);
+            reg->Commit();
+        }
+        ClientSessionRegistryTestPeer::ExpireSessions(
+            sessions, now + std::chrono::seconds(2));
+        auto session = FindClientLivenessForTest(service, id);
+        EXPECT_TRUE(session && session->state() == expected);
+    };
+    EXPECT_TRUE(service.IsStarted() && service.HasValidLeadershipLease());
+    check_expiry(ClientLivenessState::SUSPECTED);
+    lease->Invalidate();
+    EXPECT_EQ(LifecycleState::kRunning, service.GetLifecycleState());
+    EXPECT_FALSE(service.HasValidLeadershipLease());
+    check_expiry(ClientLivenessState::ACTIVE);
+    service.Stop();
+    EXPECT_EQ(LifecycleState::kStopped, service.GetLifecycleState());
+}
+
 TEST_F(MasterServiceTest, LifecycleOverlappingRestoreAndStartAreRefused) {
     MasterService service(MakeStrictTenantConfig({"default"}));
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service, "ep1");

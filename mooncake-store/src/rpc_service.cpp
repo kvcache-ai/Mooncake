@@ -207,6 +207,10 @@ MasterService::LifecycleState WrappedMasterService::GetLifecycleState()
     return master_service_.GetLifecycleState();
 }
 
+bool WrappedMasterService::HasValidLeadershipLease() const noexcept {
+    return master_service_.HasValidLeadershipLease();
+}
+
 tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
 WrappedMasterService::CalcCacheStats() {
     return MasterMetricManager::instance().calculate_cache_stats();
@@ -2522,10 +2526,15 @@ static_assert(
 
 template <auto ContractMethod, auto ImplMethod, typename Service>
 void RegisterInlineContractHandler(coro_rpc::coro_rpc_server& server,
-                                   Service& service) {
+                                   Service& service,
+                                   RpcWorkerPool* worker_pool) {
     static_assert(VerifyMasterRpcContractBinding<ContractMethod, ImplMethod>());
-    server.register_handler<ImplMethod>(&service,
-                                        coro_rpc::func_id<ContractMethod>());
+    constexpr uint32_t kRouteKey = coro_rpc::func_id<ContractMethod>();
+    if (worker_pool != nullptr) {
+        worker_pool->RegisterInline<ImplMethod>(server, service, kRouteKey);
+        return;
+    }
+    server.register_handler<ImplMethod>(&service, kRouteKey);
 }
 
 template <auto ContractMethod, auto ImplMethod, typename Service>
@@ -2549,7 +2558,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
 #define MOONCAKE_REGISTER_INLINE_RPC(Method)                      \
     RegisterInlineContractHandler<&MasterRpcContract::Method,     \
                                   &WrappedMasterService::Method>( \
-        server, wrapped_master_service)
+        server, wrapped_master_service, worker_pool)
 #define MOONCAKE_REGISTER_POOLED_RPC(Method)                      \
     RegisterPooledContractHandler<&MasterRpcContract::Method,     \
                                   &WrappedMasterService::Method>( \

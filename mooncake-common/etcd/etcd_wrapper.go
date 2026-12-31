@@ -18,6 +18,12 @@ typedef void (*watch_cb_t)(void* ctx,
                              int eventType,
                              long long modRev);
 
+typedef int64_t (*lease_observer_t)(void*, int64_t, int64_t);
+static inline int64_t observe_lease(lease_observer_t observer, void* ctx,
+                                    int64_t started_ms, int64_t ttl_ms) {
+  return observer(ctx, started_ms, ttl_ms);
+}
+
 static inline void call_watch_cb(void* func,
                                     void* ctx,
                                     const char* key, size_t keySize,
@@ -38,6 +44,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -952,6 +959,75 @@ func hasKeepAliveContext(leaseId int64) bool {
 
 //export EtcdStoreKeepAliveWrapper
 func EtcdStoreKeepAliveWrapper(leaseId int64, errMsg **C.char) int {
+	return keepAlive(leaseId, 0, nil, nil, errMsg)
+}
+
+//export EtcdStoreKeepAliveObservedWrapper
+func EtcdStoreKeepAliveObservedWrapper(leaseId, ttlSec int64, observer C.lease_observer_t, observerCtx unsafe.Pointer, errMsg **C.char) int {
+	return keepAlive(leaseId, ttlSec, observer, observerCtx, errMsg)
+}
+
+const maxKeepAliveTTLSec = int64(math.MaxInt64 / time.Second)
+
+// Cap each KeepAliveOnce RPC at one third of the TTL so one hung stream
+// leaves time to retry on a new stream before the lease expires.
+func keepAliveAttemptTimeout(remaining time.Duration, ttlSec int64) time.Duration {
+	if remaining > 0 && ttlSec > 0 && ttlSec <= maxKeepAliveTTLSec {
+		if attemptCap := time.Duration(ttlSec) * time.Second / 3; attemptCap > 0 && attemptCap < remaining {
+			return attemptCap
+		}
+	}
+	return max(0, remaining)
+}
+
+func runObservedKeepAlive(ctx context.Context, ttlSec int64, keepAliveOnce func(context.Context) (*clientv3.LeaseKeepAliveResponse, error), observe func(int64, int64) int64) (int, string) {
+	// Correlate each renewal with its start so a buffered response cannot
+	// give a resumed primary a fresh deadline for an expired lease.
+	if ttlSec <= 0 || ttlSec > maxKeepAliveTTLSec {
+		return -1, "invalid lease TTL"
+	}
+	deadline := time.Now().Add(time.Duration(ttlSec) * time.Second)
+	for {
+		attemptTimeout := keepAliveAttemptTimeout(time.Until(deadline), ttlSec)
+		if attemptTimeout <= 0 {
+			return -1, "lease expired"
+		}
+		started := time.Now()
+		requestCtx, stop := context.WithTimeout(ctx, attemptTimeout)
+		startedMs := observe(0, 0)
+		resp, err := keepAliveOnce(requestCtx)
+		stop()
+		if ctx.Err() != nil {
+			return -2, "keep alive context cancelled"
+		}
+		var nextWait time.Duration
+		if err != nil {
+			if errors.Is(err, rpctypes.ErrLeaseNotFound) || time.Until(deadline) <= 0 {
+				return -1, err.Error()
+			}
+			nextWait = min(200*time.Millisecond, time.Until(deadline))
+		} else if resp == nil || resp.TTL <= 0 || resp.TTL > maxKeepAliveTTLSec {
+			return -1, "lease expired"
+		} else {
+			ttlSec, deadline = resp.TTL, started.Add(time.Duration(resp.TTL)*time.Second)
+			observe(startedMs, resp.TTL*1000)
+			nextWait = time.Until(started.Add(time.Duration(resp.TTL) * time.Second / 3))
+		}
+		if nextWait > 0 {
+			timer := time.NewTimer(nextWait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+		}
+		if ctx.Err() != nil {
+			return -2, "keep alive context cancelled"
+		}
+	}
+}
+
+func keepAlive(leaseId, ttlSec int64, observer C.lease_observer_t, observerCtx unsafe.Pointer, errMsg **C.char) int {
 	storeCli := getStoreClient()
 	if storeCli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -985,6 +1061,18 @@ func EtcdStoreKeepAliveWrapper(leaseId int64, errMsg **C.char) int {
 	storeKeepAliveMutex.Unlock()
 	// Make sure to delete from the map before returning
 	defer cancelAndDeleteKeepAlive(leaseId)
+
+	if observer != nil {
+		renew := func(requestCtx context.Context) (*clientv3.LeaseKeepAliveResponse, error) {
+			return cli.KeepAliveOnce(requestCtx, clientv3.LeaseID(leaseId))
+		}
+		record := func(startedMs, ttlMs int64) int64 {
+			return int64(C.observe_lease(observer, observerCtx, C.int64_t(startedMs), C.int64_t(ttlMs)))
+		}
+		code, message := runObservedKeepAlive(ctx, ttlSec, renew, record)
+		*errMsg = C.CString(message)
+		return code
+	}
 
 	// Start keep alive
 	keepAliveChan, err := cli.KeepAlive(ctx, clientv3.LeaseID(leaseId))

@@ -10,6 +10,7 @@
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "embedded_master.h"
+#include "ha/leadership/leadership_lease.h"
 #include "master_client.h"
 #include "master_config.h"
 #include "master_rpc_contract.h"
@@ -240,5 +241,40 @@ TEST(MasterRpcContractAndSiblingsTest,
     master.Stop();
 }
 
+TEST(MasterRpcContractAndSiblingsTest,
+     ExpiredLeadershipLeaseFencesMasterAndSiblingRpcs) {
+    auto lease = std::make_shared<ha::LeadershipLease>();
+    lease->Confirm(ha::LeadershipLease::Clock::now(), std::chrono::seconds(60));
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.leadership_lease = lease;
+    WrappedMasterService service(config);
+    ASSERT_TRUE(service.Start() == ErrorCode::OK && service.IsStarted());
+    SiblingRpcServices siblings;
+    RpcWorkerPool worker_pool(2, lease);
+    coro_rpc::coro_rpc_server server(2, 0, "127.0.0.1");
+    RegisterRpcService(server, service, &worker_pool);
+    RegisterSiblingRpcServices(server, siblings, &worker_pool);
+    ASSERT_FALSE(server.async_start().hasResult());
+    const auto address = "127.0.0.1:" + std::to_string(server.port());
+    MasterClient client(generate_uuid());
+    ASSERT_TRUE(client.Connect(address) == ErrorCode::OK && client.Ping());
+    ASSERT_TRUE(client.PublishGatherEndpoint("f", "127.0.0.1:9300", false));
+    const auto join = MakeEngramJoin("f", "i");
+    ASSERT_TRUE(client.ExistKey("k1") && client.EngramControl(join));
+    lease->Invalidate();
+    const auto failure = tl::make_unexpected(ErrorCode::RPC_FAIL);
+    auto expect_fail = [&](const auto& r) { EXPECT_EQ(r, failure); };
+    EXPECT_EQ(client.Connect(address), ErrorCode::RPC_FAIL);
+    expect_fail(client.Ping());
+    expect_fail(client.ExistKey("k1"));
+    expect_fail(client.PutStart("k1", {64}, {}));
+    expect_fail(client.RemoveAll());
+    expect_fail(client.GetWeightLineage({}));
+    expect_fail(client.PublishGatherEndpoint("f", "127.0.0.1:9301", false));
+    expect_fail(client.EngramControl(join));
+    EXPECT_FALSE(service.ExistKey("k1").value_or(true));
+}
 }  // namespace
 }  // namespace mooncake

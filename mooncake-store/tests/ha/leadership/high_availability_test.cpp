@@ -46,6 +46,7 @@
 #include "ha/oplog/oplog_types.h"
 #include "master_client.h"
 #include "master_service.h"
+#include "rpc_service.h"
 #include "shutdown_request.h"
 #include "types.h"
 
@@ -398,6 +399,18 @@ bool WaitForServing(SupervisorChildProcess& child, int admin_port,
     return false;
 }
 
+template <class F>
+struct ScopeExit {
+    F fn;
+    ~ScopeExit() { fn(); }
+};
+auto MakeLeasedService(const std::shared_ptr<ha::LeadershipLease>& lease) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.leadership_lease = lease;
+    return std::make_shared<WrappedMasterService>(config);
+}
 }  // namespace
 
 #ifdef STORE_USE_ETCD
@@ -691,6 +704,33 @@ TEST_F(HighAvailabilityTest, ServingStateDrainsInFlightTerminalCallback) {
     EXPECT_EQ(1, callback_target.load());
 }
 
+TEST_F(HighAvailabilityTest,
+       SigtermGatePreservesLeaseUntilPublicationFailureOrLoss) {
+    using enum MasterService::LifecycleState;
+    for (bool loss : {false, true}) {
+        auto lease = std::make_shared<ha::LeadershipLease>();
+        lease->Confirm(ha::LeadershipLease::Clock::now(),
+                       std::chrono::minutes(1));
+        auto svc = MakeLeasedService(lease);
+        ScopeExit stop{[&] {
+            if (svc) svc->Stop();
+        }};
+        ASSERT_EQ(ErrorCode::OK, svc->Start());
+        ha::detail::ServingStateGate gate;
+        bool drain = gate.RequestShutdown([] {});
+        EXPECT_TRUE(drain && lease->Valid() && svc->HasValidLeadershipLease());
+        [&, weak = std::weak_ptr(svc)] {
+            lease->Invalidate();
+            if (!loss) return;
+            drain = false;
+            if (auto live = weak.lock()) live->RequestStop();
+        }();
+        EXPECT_FALSE(gate.RequestShutdown([] {}));
+        EXPECT_FALSE(lease->Valid() || svc->HasValidLeadershipLease());
+        EXPECT_EQ(drain, !loss);
+        EXPECT_EQ(svc->GetLifecycleState(), loss ? kStopping : kRunning);
+    }
+}
 #ifdef STORE_USE_ETCD
 
 TEST_F(HighAvailabilityTest, HaWithoutOplogRestoresEmptyContextAndServes) {
@@ -2911,6 +2951,90 @@ TEST_F(HighAvailabilityTest, LeadershipMonitorReportsKeepAliveLoss) {
 
     monitor.value()->Stop();
     ASSERT_EQ(ErrorCode::OK, coordinator->ReleaseLeadership(session));
+}
+
+TEST_F(HighAvailabilityTest,
+       EtcdLeaseRenewalLossAndMonitorTeardownSafeAfterServiceReset) {
+    using enum std::future_status;
+    if (auto skip = GetEtcdSkipReason()) GTEST_SKIP() << *skip;
+    auto coord = CreateEtcdCoordinatorOrNull(FLAGS_etcd_endpoints);
+    ASSERT_TRUE(coord);
+    auto a = coord->TryAcquireLeadership("0.0.0.0:7779");
+    ASSERT_TRUE(a && a->session && a->status == decltype(a->status)::ACQUIRED);
+    const auto& term = *a->session;
+    ASSERT_TRUE(term.lease && term.lease->Valid());
+    ASSERT_TRUE(coord->RenewLeadership(term) == true && term.lease->Valid());
+    auto service = MakeLeasedService(term.lease);
+    std::weak_ptr weak_observer = service;
+    ha::detail::ServingStateGate serving_state;
+    bool graceful_sigterm_drain = true;
+    std::promise<void> callback_claimed, resume_callback;
+    bool resumed = false;
+    auto release_callback = [&] {
+        if (!std::exchange(resumed, true)) resume_callback.set_value();
+    };
+    auto resume_future = resume_callback.get_future();
+    std::atomic<bool> callback_finished{false};
+    ha::LeadershipLossReason loss_reason{};
+    auto invalidate_lease = [lease = term.lease] { lease->Invalidate(); };
+    tl::expected<std::unique_ptr<ha::LeadershipMonitorHandle>, ErrorCode>
+        monitor = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    std::promise<void> poller_started;
+    tl::expected<bool, ErrorCode> poller_result{true};
+    std::atomic<bool> poller_done{false};
+    std::thread poller;
+    std::atomic<bool> released{false};
+    std::future<ErrorCode> teardown;
+    ScopeExit cleanup{[&] {
+        release_callback();
+        if (monitor && *monitor) (*monitor)->Stop();
+        if (teardown.valid()) teardown.wait();
+        if (poller.joinable()) poller.join();
+        if (!released.exchange(true, std::memory_order_acq_rel)) {
+            (void)coord->ReleaseLeadership(term);
+        }
+        if (service) service->Stop();
+    }};
+    ASSERT_EQ(ErrorCode::OK, service->Start());
+    monitor = coord->StartLeadershipMonitor(
+        term, [&, weak_observer, invalidate_lease](auto reason) {
+            loss_reason = reason;
+            callback_claimed.set_value();
+            resume_future.wait();
+            invalidate_lease();
+            graceful_sigterm_drain = false;
+            if (auto svc = weak_observer.lock()) svc->RequestStop();
+            callback_finished = !serving_state.RequestShutdown([] {});
+        });
+    ASSERT_TRUE(monitor && *monitor);
+    ASSERT_EQ(EtcdHelper::CancelKeepAlive(std::stoll(term.owner_token)),
+              ErrorCode::OK);
+    ASSERT_EQ(callback_claimed.get_future().wait_for(5s), ready);
+    poller = std::thread([&] {
+        poller_started.set_value();
+        poller_result = coord->RenewLeadership(term);
+        poller_done = true;
+    });
+    ASSERT_EQ(poller_started.get_future().wait_for(5s), ready);
+    EXPECT_FALSE(service->HasValidLeadershipLease());
+    (*monitor)->Stop();
+    serving_state.RequestShutdown([] {});
+    service->Stop();
+    service.reset();
+    EXPECT_TRUE(weak_observer.expired());
+    teardown = std::async(std::launch::async, [&] {
+        poller.join();
+        released = true;
+        return coord->ReleaseLeadership(term);
+    });
+    EXPECT_EQ(teardown.wait_for(100ms), timeout);
+    EXPECT_FALSE(poller_done || callback_finished);
+    release_callback();
+    ASSERT_EQ(teardown.wait_for(5s), ready);
+    EXPECT_TRUE(teardown.get() == ErrorCode::OK && callback_finished);
+    EXPECT_TRUE(poller_done && !poller_result.value_or(true));
+    EXPECT_EQ(loss_reason, ha::LeadershipLossReason::kLostLeadership);
+    EXPECT_FALSE(graceful_sigterm_drain || term.lease->Valid());
 }
 
 TEST_F(HighAvailabilityTest, EtcdStoreClientResetKeepsBasicOperationsWorking) {

@@ -866,9 +866,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
       eviction_age_ms_per_prefix_token_(
           config.eviction_age_ms_per_prefix_token),
       view_version_(config.view_version),
+      leadership_lease_(config.leadership_lease),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
-                       [this] { return IsStarted(); }),
+                       [this] { return AdmitsBusinessWorkers(); }),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -1193,7 +1194,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // Start()). TimerScheduler::RequestStop() cancels pending timers and blocks
     // re-arming from in-flight callbacks without needing per-timer stop flags.
     replica_cleanup_timer_ = replica_cleanup_scheduler_.CreateTimer([this]() {
-        if (IsStarted()) {
+        if (AdmitsBusinessWorkers()) {
             ClearInvalidHandles();
         }
     });
@@ -1284,12 +1285,12 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
             [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
                 EraseMetadata(ns, hold, EraseMode::kFull);
             },
-        .admits_workers = [this] { return IsStarted(); },
+        .admits_workers = [this] { return AdmitsBusinessWorkers(); },
         .with_state_read_lock =
             [this](const std::function<void()>& fn) {
                 std::shared_lock<std::shared_mutex> shared_lock(
                     master_state_mutex_);
-                if (!IsStarted()) {
+                if (!AdmitsBusinessWorkers()) {
                     return false;
                 }
                 fn();
@@ -1480,7 +1481,7 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
 
         dynamic_replication_.Start(
             [this](const TenantId& tenant_id, const std::string& key) {
-                if (!IsStarted()) {
+                if (!AdmitsBusinessWorkers()) {
                     return;
                 }
                 std::shared_lock<std::shared_mutex> shared_lock(
@@ -3348,7 +3349,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 }
 
 void MasterService::RunTaskCleanupTick() {
-    if (!IsStarted()) {
+    if (!AdmitsBusinessWorkers()) {
         return;
     }
 
@@ -3363,7 +3364,7 @@ void MasterService::RunTaskCleanupTick() {
 }
 
 void MasterService::RunWeightReconciliationTick() {
-    if (!IsStarted()) {
+    if (!AdmitsBusinessWorkers()) {
         return;
     }
     const auto now_ms = static_cast<uint64_t>(
@@ -10934,7 +10935,7 @@ void MasterService::EvictionThreadFunc() {
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
-        if (!IsStarted()) {
+        if (!AdmitsBusinessWorkers()) {
             coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
             continue;
         }
@@ -11796,7 +11797,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
 TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
     // RFC #4700 slice 1: heartbeat-driven NoF unmounts mutate segment
     // and replica state.
-    if (!IsStarted()) {
+    if (!AdmitsBusinessWorkers()) {
         return std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs);
     }
 
@@ -12570,7 +12571,7 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
     // Never block the deadline scheduler on a long planning walk. The stop
     // flag makes that walk exit; retry until the job can be processed.
     bool retry = true;
-    if (IsStarted()) {
+    if (AdmitsBusinessWorkers()) {
         std::unique_lock<std::mutex> lock(job.mutex, std::try_to_lock);
         if (lock) {
             ProcessDrainJobStop(job);
@@ -12583,10 +12584,10 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
 void MasterService::HandleDrainJobTimeout(
     const std::weak_ptr<DrainJob>& weak_job) {
     auto job = weak_job.lock();
-    if (!job || !IsStarted()) {
+    if (!job || !AdmitsBusinessWorkers()) {
         return;
     }
-    if (ApplyDrainJobTimeout(*job) && IsStarted()) {
+    if (ApplyDrainJobTimeout(*job) && AdmitsBusinessWorkers()) {
         drain_job_deadlines_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));
@@ -13089,7 +13090,7 @@ void MasterService::ProcessDrainJobs() {
 }
 
 void MasterService::RunJobDispatchTick() {
-    if (!IsStarted()) {
+    if (!AdmitsBusinessWorkers()) {
         return;
     }
 

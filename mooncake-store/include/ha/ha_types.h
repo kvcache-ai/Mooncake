@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,8 @@
 
 namespace mooncake {
 namespace ha {
+
+class LeadershipLease;
 
 using ClusterNamespace = std::string;
 using OwnerToken = std::string;
@@ -126,6 +129,7 @@ struct LeadershipSession {
     // this session is responsible for minting and interpreting it.
     OwnerToken owner_token;
     std::chrono::milliseconds lease_ttl{0};
+    std::shared_ptr<LeadershipLease> lease = nullptr;
 };
 
 enum class AcquireLeadershipStatus {
