@@ -463,8 +463,11 @@ Existing K/V JSON and canonical identities remain unchanged.
 
 For MLA, declare one global latent unit and explicit TP replicas, so the planner
 chooses one source replica per target. For recurrent state, use `page_size=1`
-and let the framework map request slots to rows. GDN convolution Q/K/V groups
-must be separate resources because each group is independently TP-sharded.
+and let the framework map request slots to rows. Source and target `page_size`
+may differ: exported ranges address tokens, so page boundaries are re-packed on
+the target while every other descriptor field must still match. GDN convolution
+Q/K/V groups must be separate resources because each group is independently
+TP-sharded.
 `NHD_STRIDED` permits a row pitch larger than its contiguous head/dimension
 payload; `nbytes` describes the physical span including gaps. Storage offsets
 can select a group within a fused allocation. The ordinary `NHD` contract

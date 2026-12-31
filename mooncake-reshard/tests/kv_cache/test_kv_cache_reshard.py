@@ -741,12 +741,15 @@ def test_snapshot_token_end_boundary(start, count, accepted):
             _snapshot(token_start=start, token_count=count)
 
 
-def test_page_size_repacking_is_rejected_explicitly() -> None:
+def test_page_size_repacking_is_supported() -> None:
     source = _placement("source", ((0,),), 1, page_size=16)
     target = _placement("target", ((0,),), 1, page_size=32)
 
-    with pytest.raises(ValueError, match="page_size.*unsupported"):
-        _plan(source, target, "target-p0-t0")
+    plan = _plan(source, target, "target-p0-t0")
+
+    assert plan.edges
+    assert plan.source_placement.descriptor.page_size == 16
+    assert plan.target_placement.descriptor.page_size == 32
 
 
 def test_logical_plan_identity_and_edges_are_semantically_verified() -> None:

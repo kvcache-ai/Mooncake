@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..contracts import ParticipantId, PlacementId
 from .binding import validate_runtime_binding
@@ -214,11 +214,10 @@ def _validate_placement_compatibility(
     target: KVCachePlacementManifest,
     snapshot: KVCacheSnapshotDescriptor | None,
 ) -> None:
-    if source.descriptor.page_size != target.descriptor.page_size:
-        raise ValueError(
-            "source and target page_size differ; page-size repacking is unsupported"
-        )
-    if source.descriptor != target.descriptor:
+    # Physical ranges address tokens, so page_size is a grouping label and may differ.
+    source_desc = replace(source.descriptor, page_size=1)
+    target_desc = replace(target.descriptor, page_size=1)
+    if source_desc != target_desc:
         raise ValueError("source and target KV-cache descriptors differ")
     if snapshot is not None:
         if source.resource_id != snapshot.resource_id:
@@ -372,7 +371,11 @@ def plan_kv_cache_transfer_to_local_target(
     source_dp_rank: int | None = None,
     snapshot: KVCacheSnapshotDescriptor | None = None,
 ) -> KVCacheLogicalTransferPlan:
-    """Plan one target participant with optional framework semantic identity."""
+    """Plan one target participant with optional framework semantic identity.
+
+    Source and target ``page_size`` may differ: exported ranges address tokens,
+    so the plan re-packs page boundaries on the target.
+    """
 
     if not isinstance(source_placement, KVCachePlacementManifest):
         raise TypeError("source_placement must be a KVCachePlacementManifest")
@@ -403,10 +406,21 @@ def prepare_kv_cache_transfer(
     source_binding: KVCacheRuntimeBindingManifest,
     target_binding: KVCacheRuntimeBindingManifest,
 ) -> KVCachePreparedTransferPlan:
-    """Validate global placement attestations and compile static edge metadata."""
+    """Validate global placement attestations and compile static edge metadata.
+
+    Requires equal ``page_size`` because ``KVCachePreparedTransferPlan`` carries one
+    ``page_size`` field; page-size repacking uses ``KVCacheRuntimeTransferPlan``.
+    """
 
     if not isinstance(logical_plan, KVCacheLogicalTransferPlan):
         raise TypeError("logical_plan must be a KVCacheLogicalTransferPlan")
+    if (
+        logical_plan.source_placement.descriptor.page_size
+        != logical_plan.target_placement.descriptor.page_size
+    ):
+        raise ValueError(
+            "page-size repacking is unsupported for prepared KV-cache transfers"
+        )
     source_ids = logical_plan.source_participant_ids
     if source_ids != (source_binding.participant_id,):
         raise ValueError("prepare requires a plan restricted to one source participant")
