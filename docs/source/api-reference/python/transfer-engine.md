@@ -649,6 +649,9 @@ Registers multiple memory regions for RDMA access in a single batch operation.
 - `capacities` (List[int]): List of sizes in bytes for each memory region
 - `location` (str, optional): Memory location hint for NIC affinity. Default `"*"`.
 
+The lists must have equal lengths. Otherwise, the call returns -1 without
+registering any memory regions.
+
 **Returns:**
 - `int`: 0 on success, negative value on failure
 

@@ -112,6 +112,7 @@ class TestTransferEngineGil(unittest.TestCase):
 
         self.assertTrue(register_observed, "register_memory retained the GIL")
         self.assertTrue(unregister_observed, "unregister_memory retained the GIL")
+        self.assertEqual(engine.batch_register_memory([], [region_size]), -1)
 
 
 if __name__ == "__main__":
