@@ -195,6 +195,7 @@ class TransferEngine:
         lengths: Sequence[int],
         transport_hint: str = "",
         nic_hint: str = "",
+        producer_event_ptr: int = 0,
     ) -> int: ...
     def batch_transfer_async_read(
         self,
@@ -204,6 +205,7 @@ class TransferEngine:
         lengths: Sequence[int],
         transport_hint: str = "",
         nic_hint: str = "",
+        producer_event_ptr: int = 0,
     ) -> int: ...
     # The *_arrays and *_pages methods take contiguous 8-byte integer arrays
     # (e.g. numpy uint64/int64); `fields` is a C-contiguous [F, 5] array.
@@ -233,6 +235,7 @@ class TransferEngine:
         lengths: Buffer,
         transport_hint: str = "",
         nic_hint: str = "",
+        producer_event_ptr: int = 0,
     ) -> int: ...
     def batch_transfer_async_read_arrays(
         self,
@@ -242,6 +245,7 @@ class TransferEngine:
         lengths: Buffer,
         transport_hint: str = "",
         nic_hint: str = "",
+        producer_event_ptr: int = 0,
     ) -> int: ...
     def batch_transfer_sync_write_pages(
         self,
@@ -295,6 +299,7 @@ class TransferEngine:
         transport_hint: str = "",
         nic_hint: str = "",
         enable_completion_notification: bool = False,
+        producer_event_ptr: int = 0,
     ) -> int:
         """Return a batch id.
 
@@ -303,6 +308,7 @@ class TransferEngine:
         failure still returns 0. Without the flag, failure also returns 0.
         """
         ...
+    def wait_batch_on_stream(self, batch_id: int, stream_ptr: int) -> int: ...
     # The *_on_cuda methods are only bound when SUPPORT_CUDA is true.
     def transfer_write_on_cuda(
         self,
@@ -356,6 +362,7 @@ class TransferEngine:
         length: int,
         transport_hint: str = "",
         nic_hint: str = "",
+        producer_event_ptr: int = 0,
     ) -> int: ...
     def transfer_check_status(self, batch_id: int, /) -> int: ...
     def batch_transfer_check_status(self, batch_ids: Sequence[int], /) -> list[int]: ...
