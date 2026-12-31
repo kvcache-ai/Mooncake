@@ -106,6 +106,13 @@ size_t CxlTransport::cxlGetDeviceSize() {
     return 0;
 }
 
+// request.target_offset is an offset into the local CXL mapping. Reject a
+// range that is not fully inside the device before it is turned into a
+// pointer, so an out-of-range or overflowing offset cannot reach memcpy.
+static bool isCxlRangeValid(uint64_t offset, size_t length, size_t dev_size) {
+    return offset <= dev_size && length <= dev_size - offset;
+}
+
 int CxlTransport::cxlMemcpy(void *dest, void *src, size_t size) {
     // Input validation
     if (!src || !dest) {
@@ -342,7 +349,10 @@ Status CxlTransport::submitTransfer(
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
         slice->source_addr = (char *)request.source;
-        slice->cxl.dest_addr = (char *)cxl_base_addr + dest_cxl_offset;
+        const bool cxl_range_valid =
+            isCxlRangeValid(dest_cxl_offset, request.length, cxl_dev_size);
+        slice->cxl.dest_addr =
+            cxl_range_valid ? (char *)cxl_base_addr + dest_cxl_offset : nullptr;
         slice->length = request.length;
         slice->opcode = request.opcode;
         slice->task = &task;
@@ -379,7 +389,10 @@ Status CxlTransport::submitTransferTask(
 
         Slice *slice = getSliceCache().allocate();
         slice->source_addr = (char *)request.source;
-        slice->cxl.dest_addr = (char *)cxl_base_addr + dest_cxl_offset;
+        const bool cxl_range_valid =
+            isCxlRangeValid(dest_cxl_offset, request.length, cxl_dev_size);
+        slice->cxl.dest_addr =
+            cxl_range_valid ? (char *)cxl_base_addr + dest_cxl_offset : nullptr;
         slice->length = request.length;
         slice->opcode = request.opcode;
         slice->task = &task;

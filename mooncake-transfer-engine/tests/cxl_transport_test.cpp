@@ -20,7 +20,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
+#include <cstring>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -158,6 +160,56 @@ TEST_F(CXLTransportTest, MultiWrite) {
     }
 }
 
+// Submits one request straight to the CXL transport and returns its status.
+static TransferStatusEnum runCxlRequest(Transport *xport,
+                                        TransferRequest::OpCode opcode,
+                                        void *source, uint64_t target_offset,
+                                        size_t length) {
+    auto batch_id = xport->allocateBatchID(1);
+    TransferRequest entry;
+    entry.opcode = opcode;
+    entry.length = length;
+    entry.source = source;
+    entry.target_id = 0;
+    entry.target_offset = target_offset;
+    Status s = xport->submitTransfer(batch_id, {entry});
+    EXPECT_EQ(s, Status::OK());
+    TransferStatus status;
+    EXPECT_EQ(xport->getTransferStatus(batch_id, 0, status), Status::OK());
+    EXPECT_EQ(xport->freeBatchID(batch_id), Status::OK());
+    return status.s;
+}
+
+// A CXL offset whose range is not fully inside the device used to be turned
+// into a pointer without any check, and the copy then accessed memory outside
+// the mapping (SIGSEGV). Such requests must fail instead.
+TEST_F(CXLTransportTest, OutOfRangeOffsetFails) {
+    const uint64_t dev_size = static_cast<uint64_t>(FLAGS_device_size);
+    memset(addr, 0x5a, kDataLength);
+
+    // Starts past the end of the device.
+    EXPECT_EQ(runCxlRequest(xport, TransferRequest::WRITE, addr,
+                            dev_size + 4096, kDataLength),
+              TransferStatusEnum::FAILED);
+    EXPECT_EQ(runCxlRequest(xport, TransferRequest::READ, addr, dev_size + 4096,
+                            kDataLength),
+              TransferStatusEnum::FAILED);
+    // Starts inside the device but runs past its end.
+    EXPECT_EQ(runCxlRequest(xport, TransferRequest::WRITE, addr,
+                            dev_size - kDataLength / 2, kDataLength),
+              TransferStatusEnum::FAILED);
+    // Offset so large that base + offset would wrap around.
+    EXPECT_EQ(
+        runCxlRequest(xport, TransferRequest::READ, addr,
+                      std::numeric_limits<uint64_t>::max() - 16, kDataLength),
+        TransferStatusEnum::FAILED);
+
+    // A range that ends exactly at the end of the device is still valid.
+    EXPECT_EQ(runCxlRequest(xport, TransferRequest::WRITE, addr,
+                            dev_size - kDataLength, kDataLength),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(memcmp(base_addr + dev_size - kDataLength, addr, kDataLength), 0);
+}
 TEST_F(CXLTransportTest, MultipleRead) {
     int times = 10;
     while (times--) {
