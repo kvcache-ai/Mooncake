@@ -87,6 +87,9 @@ class StandbyMetadataStore final : public MetadataStore {
     bool PutWeightOperation(const WeightResidencyOperation& operation) override;
     std::optional<WeightResidencyOperation> GetWeightOperation(
         uint64_t operation_id) const override;
+    bool PutWeightLineage(const WeightLineageMetadata& lineage) override;
+    std::optional<WeightLineageMetadata> GetWeightLineage(
+        const WeightLineageIdentity& identity) const override;
     bool RestoreWeightMetadata(const WeightMetadataSnapshot& snapshot);
     WeightMetadataSnapshot SnapshotWeightMetadata() const;
     bool ApplyObjectReplicaMutation(

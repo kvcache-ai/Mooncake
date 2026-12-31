@@ -371,6 +371,69 @@ TEST(LocalNotificationTest, NotifiedTargetIsNotRedeliveredWhileAPeerFails) {
     (void)peer.unregisterLocalMemory(peer_target.data(), kBufLen);
 }
 
+// freeBatch() polls the batch one last time, and that poll sends again any
+// notification an earlier poll could not deliver. freeBatch() skips the poll
+// when the last one found every task terminal; it must not skip that retry.
+TEST(LocalNotificationTest,
+     FreeBatchRetriesANotificationTheLastPollCouldNotSend) {
+    TransferEngineImpl peer(makeConfig(/*enable_tcp=*/true, "peer-segment"));
+    ASSERT_TRUE(peer.available());
+    TransferEngineImpl engine(makeConfig(/*enable_tcp=*/true));
+    ASSERT_TRUE(engine.available());
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> source(kBufLen, 0x5A);
+    std::vector<uint8_t> peer_target(kBufLen, 0);
+    ASSERT_TRUE(engine.registerLocalMemory(source.data(), kBufLen).ok());
+    ASSERT_TRUE(peer.registerLocalMemory(peer_target.data(), kBufLen).ok());
+
+    SegmentID remote = ~0ull;
+    ASSERT_TRUE(engine.openSegment(remote, peer.getSegmentName()).ok());
+    ASSERT_NE(remote, LOCAL_SEGMENT_ID);
+
+    // Notifications to the peer fail until the test says otherwise; the data
+    // path still completes.
+    auto probe = std::make_shared<LocalSendFailsTransport>();
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(probe->install(seg_name, nullptr, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, probe);
+
+    Notification notifi;
+    notifi.name = kSegmentName;
+    notifi.msg = "retried-by-free";
+
+    Request req;
+    req.opcode = Request::WRITE;
+    req.source = source.data();
+    req.target_id = remote;
+    req.target_offset = reinterpret_cast<uint64_t>(peer_target.data());
+    req.length = kBufLen;
+
+    BatchID batch = engine.allocateBatch(1);
+    ASSERT_TRUE(engine.submitTransfer(batch, {req}, notifi).ok());
+
+    TransferStatus overall{};
+    uint64_t polls = 0;
+    while (true) {
+        ASSERT_TRUE(engine.getTransferStatus(batch, overall).ok());
+        if (overall.s == TransferStatusEnum::COMPLETED) break;
+        ASSERT_NE(overall.s, TransferStatusEnum::FAILED);
+        waitBeforeNextPoll(polls++);
+        ASSERT_LT(polls, 100000u) << "transfer did not complete";
+    }
+    // The poll that found the batch complete tried the peer, and failed.
+    const int attempts = probe->send_attempts;
+    ASSERT_GE(attempts, 1);
+
+    probe->fail_sends = false;
+    ASSERT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_EQ(probe->send_attempts, attempts + 1)
+        << "freeBatch() did not send the undelivered notification again";
+
+    (void)engine.unregisterLocalMemory(source.data(), kBufLen);
+    (void)peer.unregisterLocalMemory(peer_target.data(), kBufLen);
+}
+
 // Delivery to one target must not depend on where an unreachable one happens
 // to sit in the iteration order. hook.targets is an unordered_set; a loop that
 // stopped at the first failure would leave every target behind it unattempted,

@@ -1144,7 +1144,8 @@ TEST_F(TentBatchSubmit, AdmissionRespectsLocalityAndMemoryCapabilities) {
     tt::SegmentID peer_id = 0;
     auto peer = remote(peer_id);
     auto& impl = TransferEngineImplTestPeer::impl(*engine);
-    for (auto type : {tt::NVLINK, tt::SHM, tt::TPU, tt::MNNVL, tt::IOURING}) {
+    for (auto type :
+         {tt::NVLINK, tt::SHM, tt::TPU, tt::XPU, tt::MNNVL, tt::IOURING}) {
         SCOPED_TRACE(type);
         const bool file_only = type == tt::IOURING;
         const bool admitted = type != tt::MNNVL;

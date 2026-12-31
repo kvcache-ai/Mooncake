@@ -21,7 +21,16 @@ impl EtcdMetadataBackend {
                 .txn(
                     Txn::new()
                         .when([Compare::version(key.clone(), CompareOp::Equal, 0)])
-                        .and_then([TxnOp::put(key.clone(), payload, None)]),
+                        .and_then([
+                            TxnOp::put(key.clone(), payload, None),
+                            TxnOp::put(
+                                self.config
+                                    .keyspace
+                                    .object_cold_tier_device_replica_epoch(&device.device_id),
+                                "1",
+                                None,
+                            ),
+                        ]),
                 )
                 .await
                 .map_err(etcd_error("etcd create cold tier device"))?;

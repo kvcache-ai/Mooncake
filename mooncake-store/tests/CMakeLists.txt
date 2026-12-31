@@ -56,7 +56,7 @@ if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
   add_executable(cuda_ipc_buffer_test cuda_ipc_buffer_test.cpp)
   target_link_libraries(cuda_ipc_buffer_test
-                        PRIVATE mooncake_store CUDA::cuda_driver CUDA::cudart)
+                        PRIVATE mooncake_store ${CMAKE_DL_LIBS} CUDA::cudart)
   add_test(NAME cuda_ipc_buffer_test COMMAND cuda_ipc_buffer_test)
   set_tests_properties(cuda_ipc_buffer_test PROPERTIES SKIP_RETURN_CODE 77
                                                        TIMEOUT 60)
@@ -90,10 +90,39 @@ add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(
+    Python3
+    COMPONENTS Interpreter
+    REQUIRED)
+  add_executable(ssd_fallback_node ssd_fallback_node.cpp)
+  target_link_libraries(
+    ssd_fallback_node PRIVATE mooncake_store transfer_engine asio_shared
+                              gflags::gflags)
+  foreach(read_mode single batch)
+    foreach(fault pause crash)
+      set(test_name ssd_fallback_${read_mode}_${fault})
+      add_test(
+        NAME ${test_name}
+        COMMAND
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/ssd_fallback_test.py --master
+          $<TARGET_FILE:mooncake_master> --node
+          $<TARGET_FILE:ssd_fallback_node> --work-dir
+          ${CMAKE_CURRENT_BINARY_DIR}/${test_name} --read-mode ${read_mode}
+          --fault ${fault})
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 150 ENVIRONMENT
+                                                   "MOONCAKE_STORE_CHECKSUM=1")
+    endforeach()
+  endforeach()
+endif()
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
 add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
+set_tests_properties(
+  egm_store_pool_test
+  PROPERTIES ENVIRONMENT "MC_USE_TENT=0;MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 60)
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)
@@ -132,6 +161,14 @@ add_store_test(piece_put_master_test piece_put_master_test.cpp)
 add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(master_service_restore_lifecycle_test
+                        PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(ENABLE_KV_EVENTS)
+  target_compile_definitions(master_service_restore_lifecycle_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+endif()
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
 add_store_test(master_service_weight_management_test
@@ -269,7 +306,7 @@ add_store_test(nof_page_registry_test nof_page_registry_test.cpp)
 add_store_test(nof_probe_context_pool_test nof_probe_context_pool_test.cpp)
 if(USE_TENT)
   target_compile_definitions(transfer_task_test PRIVATE USE_TENT)
-  target_link_libraries(transfer_task_test PRIVATE tent)
+  target_link_libraries(transfer_task_test PRIVATE tent_interface)
   add_test(
     NAME transfer_task_tent_completion_test
     COMMAND transfer_task_test
@@ -394,7 +431,7 @@ endif()
 # the general Store integration and hugepage regression suites.
 if(USE_TENT AND USE_UB_MOCK)
   add_store_test(store_tent_ub_mock_test store_tent_ub_mock_test.cpp)
-  target_link_libraries(store_tent_ub_mock_test PRIVATE tent)
+  target_link_libraries(store_tent_ub_mock_test PRIVATE tent_interface)
   target_include_directories(
     store_tent_ub_mock_test
     PRIVATE
@@ -497,6 +534,7 @@ add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
 add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
+add_store_test(incremental_node_map_test incremental_node_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
 if(TARGET Mooncake::liburing)
   target_compile_definitions(bucket_direct_write_test PRIVATE USE_URING)
@@ -519,6 +557,8 @@ else()
 endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
+add_store_test(offload_read_executor_config_test
+               offload_read_executor_config_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
 add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
@@ -561,6 +601,12 @@ add_test(
   NAME kv_cache_kind_cli_test
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
+add_test(
+  NAME prefix_eviction_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefix_eviction_cli_test.py
     $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 
@@ -673,6 +719,14 @@ add_ha_test(batch_oplog_pruning_worker_test
             ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
 add_ha_test(ha_journal_test ha/oplog/ha_journal_test.cpp)
+# SimpleExecutor owns a SimpleIOExecutor whose inline members call libaio when
+# <libaio.h> is available at compile time. Link aio whenever the library can be
+# located rather than relying on it being in the linker's default search path.
+find_library(MOONCAKE_AIO_LIBRARY NAMES aio)
+if(MOONCAKE_AIO_LIBRARY)
+  target_link_libraries(ordered_oplog_writer_test
+                        PRIVATE ${MOONCAKE_AIO_LIBRARY})
+endif()
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)

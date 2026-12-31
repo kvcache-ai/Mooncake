@@ -3,9 +3,11 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_library(tent_interface INTERFACE)
 target_include_directories(
   tent_interface
-  INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>
-            $<INSTALL_INTERFACE:include>)
+  INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../../mooncake-common/include>
+    $<INSTALL_INTERFACE:include>)
 target_compile_features(tent_interface INTERFACE cxx_std_20)
 
 # ascend_affinity.h lives next to the shared allocator implementation, but TENT
@@ -23,6 +25,11 @@ if(TARGET asio_shared)
   target_link_libraries(tent_interface INTERFACE asio_shared)
 endif()
 
+if(UNIX AND NOT APPLE)
+  # shm_open/shm_unlink live in librt on glibc < 2.34 (e.g. manylinux_2_28).
+  target_link_libraries(tent_interface INTERFACE rt)
+endif()
+
 # CUDA
 if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -30,7 +37,7 @@ if(USE_CUDA)
   target_compile_definitions(tent_interface INTERFACE USE_CUDA)
   target_include_directories(tent_interface
                              INTERFACE ${CUDAToolkit_INCLUDE_DIRS})
-  target_link_libraries(tent_interface INTERFACE CUDA::cudart)
+  target_link_libraries(tent_interface INTERFACE CUDA::cudart ${CMAKE_DL_LIBS})
 else()
   message(STATUS "CUDA: Disabled")
 endif()
@@ -118,8 +125,8 @@ else()
   message(STATUS "RDMA: Disabled")
 endif()
 
-# libfabric (EFA, and tcp;ofi_rxm for tests). USE_EFA/USE_CXI already
-# resolve libfabric in mooncake-common/common.cmake.
+# libfabric (EFA, and tcp;ofi_rxm for tests). USE_EFA/USE_CXI already resolve
+# libfabric in mooncake-common/common.cmake.
 if(USE_FABRIC
    OR USE_EFA
    OR USE_CXI)
@@ -208,15 +215,7 @@ endif()
 
 file(GLOB TENT_ENGINE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
-add_library(tent STATIC ${TENT_ENGINE_SOURCES})
-target_link_libraries(tent PUBLIC tent_runtime tent_interface)
-
-add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
-target_link_libraries(tent_shared PUBLIC tent_runtime tent_interface)
-set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
-
-add_library(tent_link_group INTERFACE)
-target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent)
+set(_TENT_LINK_GROUP_TARGETS)
 foreach(
   tgt
   metastore_redis
@@ -252,9 +251,46 @@ foreach(
   tent_xport_memfabric
   tent_metrics)
   if(TARGET ${tgt})
-    target_link_libraries(tent_link_group INTERFACE ${tgt})
+    list(APPEND _TENT_LINK_GROUP_TARGETS ${tgt})
   endif()
 endforeach()
+
+add_library(tent STATIC ${TENT_ENGINE_SOURCES})
+target_link_libraries(tent PUBLIC tent_runtime tent_interface)
+
+add_library(tent_shared SHARED ${TENT_ENGINE_SOURCES})
+# Wrap the TENT static archives in --start-group/--end-group just like
+# tent_link_group: platform plugins (e.g. platform_xpu) inherit from
+# CpuPlatform in tent_platform_all while tent_platform_all links them,
+# creating a circular static-archive dependency.
+target_link_libraries(
+  tent_shared PRIVATE "-Wl,--start-group" tent_runtime tent_common tent_rpc
+                      ${_TENT_LINK_GROUP_TARGETS})
+if(TARGET mooncake_common)
+  target_link_libraries(tent_shared PRIVATE "$<TARGET_FILE:mooncake_common>")
+endif()
+target_link_libraries(
+  tent_shared
+  PRIVATE "-Wl,--end-group"
+  PUBLIC tent_interface)
+# Propagate TENT_METRICS_ENABLED to every consumer of tent_interface /
+# tent_shared so structs guarded by `#if TENT_METRICS_ENABLED` (e.g. TaskInfo
+# in transfer_engine_impl.h) keep identical ABI layout across DSOs.
+target_compile_definitions(
+  tent_interface INTERFACE TENT_METRICS_ENABLED=$<BOOL:${TENT_METRICS_ENABLED}>)
+set_target_properties(tent_shared PROPERTIES INSTALL_RPATH "$ORIGIN")
+if(USE_XPU)
+  # Propagate SYCL flags from platform_xpu (linked PRIVATE into tent_shared) to
+  # C++ consumers without leaking -fsycl into C targets (tent_c_status_test) or
+  # tent_metrics.
+  target_compile_options(tent_shared
+                         INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-fsycl>)
+  target_link_options(tent_shared INTERFACE -fsycl)
+endif()
+
+add_library(tent_link_group INTERFACE)
+target_link_libraries(tent_link_group INTERFACE "-Wl,--start-group" tent
+                                                ${_TENT_LINK_GROUP_TARGETS})
 if(TARGET mooncake_common)
   # Use the archive path so CMake does not de-duplicate mooncake_common against
   # an earlier transitive occurrence. TENT RPC objects reference the Transfer
@@ -264,6 +300,37 @@ if(TARGET mooncake_common)
                         INTERFACE "$<TARGET_FILE:mooncake_common>")
 endif()
 target_link_libraries(tent_link_group INTERFACE "-Wl,--end-group")
+if(UNIX AND NOT APPLE)
+  target_link_libraries(tent_link_group INTERFACE rt)
+endif()
+
+# The Store C ABI must bundle TENT. MemFabric tests resolve ACL calls against
+# the stub compiled into transfer_engine. All other consumers share one runtime.
+if(WITH_STORE_C_SHARED OR (USE_MEMFABRIC AND BUILD_UNIT_TESTS))
+  add_library(tent_backend ALIAS tent_link_group)
+  if(TARGET tentpy
+     AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Some glog packages export libunwind. Loading it ahead of libgcc_s can
+    # abort exception handling when pybind11 raises a Python input error.
+    get_target_property(_glog_libs glog::glog INTERFACE_LINK_LIBRARIES)
+    if(_glog_libs MATCHES "unwind")
+      target_link_options(
+        tentpy PRIVATE "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
+    endif()
+  endif()
+else()
+  add_library(tent_backend ALIAS tent_shared)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET tent_xport_ascend_direct)
+  # HIXL pulls in CANN's inline ge::StatusFactory. Exporting it from a DSO
+  # interposes CANN's registry and can corrupt the heap during shutdown.
+  target_link_options(
+    tent_xport_ascend_direct INTERFACE
+    "LINKER:--exclude-libs,$<TARGET_FILE_NAME:tent_xport_ascend_direct>")
+endif()
+
 install(
   TARGETS tent_shared
   ARCHIVE DESTINATION lib

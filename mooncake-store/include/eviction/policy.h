@@ -1,9 +1,8 @@
 #pragma once
 
-// EvictionPolicy: which objects eviction may take memory from, and which of
-// their replicas it takes. The evictor enforces what no policy may override,
-// that a hard-pinned object or one whose lease has not run out is left alone,
-// and asks the policy about the rest.
+// EvictionPolicy decides which replicas a candidate may release. The memory
+// evictor checks hard pins and leases before consulting its policy. A local
+// disk bucket policy checks them only when removing the last readable copy.
 //
 // A policy may also defer an object: take it only when the run falls short of
 // its minimum without it (a soft pin, say). The evictor comes back to deferred
@@ -26,8 +25,7 @@ namespace eviction {
 
 using Clock = std::chrono::system_clock;
 
-// An object the evictor may take memory from, as the policy sees it under the
-// object's write lock.
+// An object as the policy sees it under the object's write lock.
 struct Candidate {
     metadata::ObjectView object;
     Clock::time_point now;
@@ -66,6 +64,8 @@ enum class SkipReason : uint8_t {
     kExternalEvict,
     // No replica the policy would release.
     kNothingToRelease,
+    // An in-flight operation holds a replica in the physical bucket.
+    kReplicaBusy,
 };
 
 class EvictionPolicy {

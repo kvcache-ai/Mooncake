@@ -335,7 +335,7 @@ class WheelBuildCallerTest(unittest.TestCase):
         for known in (
             "docker/mooncake.Dockerfile",
             "docker/musa.Dockerfile",
-            ".github/workflows/pre-release.yaml:build-npu",
+            ".github/workflows/release-npu.yaml:build",
             ".github/workflows/_build-wheel.yaml:build",
         ):
             self.assertIn(known, callers)

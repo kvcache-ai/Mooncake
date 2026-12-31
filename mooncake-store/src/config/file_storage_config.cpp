@@ -138,6 +138,15 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.heartbeat_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
                         config.heartbeat_interval_seconds);
+    const auto busy_poll_interval_ms =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS,
+                        config.heartbeat_busy_poll_interval_ms);
+    if (busy_poll_interval_ms == 0) {
+        LOG(WARNING) << "MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS must > 0; "
+                        "using default 100";
+    } else {
+        config.heartbeat_busy_poll_interval_ms = busy_poll_interval_ms;
+    }
     config.reclaim_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS,
                         config.reclaim_interval_seconds);
@@ -293,6 +302,21 @@ bool FileStorageConfig::Validate() const {
         // run on fewer disks than the list has entries.
         const auto paths =
             SplitAsciiList(storage_filepath, ',', /*keep_empty=*/true);
+        if (storage_backend_type == StorageBackendType::kOffsetAllocator) {
+            if (paths.size() > 1) {
+                LOG(ERROR) << "FileStorageConfig: storage_filepath='"
+                           << storage_filepath << "' lists " << paths.size()
+                           << " paths, but offset_allocator backend currently "
+                              "supports only a single storage path";
+                return false;
+            }
+            if (paths.size() == 1 && paths[0] != storage_filepath) {
+                LOG(ERROR) << "FileStorageConfig: offset_allocator "
+                              "storage_filepath must not have leading or "
+                              "trailing ASCII whitespace";
+                return false;
+            }
+        }
         for (size_t i = 0; i < paths.size(); ++i) {
             if (paths[i].empty()) {
                 LOG(ERROR) << "FileStorageConfig: storage_filepath='"
@@ -320,6 +344,11 @@ bool FileStorageConfig::Validate() const {
     }
     if (heartbeat_interval_seconds <= 0) {
         LOG(ERROR) << "FileStorageConfig: heartbeat_interval_seconds must > 0";
+        return false;
+    }
+    if (heartbeat_busy_poll_interval_ms == 0) {
+        LOG(ERROR)
+            << "FileStorageConfig: heartbeat_busy_poll_interval_ms must > 0";
         return false;
     }
     if (disk_eviction_low_watermark_ratio <= 0.0 ||
