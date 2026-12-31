@@ -6387,51 +6387,48 @@ RealClient::get_into_ranges_internal(
         // Discovery, pool contention and session negotiation can all block.
         // Keep renewing every source lease, including earlier submissions,
         // while one worker prepares and submits the plans.
-        auto submit_plans =
-            [&] {
-                std::unordered_map<std::string, std::vector<size_t>> groups;
-                for (size_t i = 0; i < plans.size(); ++i) {
-                    const auto &plan = plans[i];
-                    const auto now = std::chrono::steady_clock::now();
-                    if (std::ranges::any_of(plan.transfers, [&](size_t index) {
-                            return now >= submission_deadlines[index];
-                        })) {
-                        continue;
-                    }
-                    groups[plan.endpoint].push_back(i);
+        auto submit_plans = [&] {
+            std::unordered_map<std::string, std::vector<size_t>> groups;
+            for (size_t i = 0; i < plans.size(); ++i) {
+                const auto &plan = plans[i];
+                const auto now = std::chrono::steady_clock::now();
+                if (std::ranges::any_of(plan.transfers, [&](size_t index) {
+                        return now >= submission_deadlines[index];
+                    })) {
+                    continue;
                 }
-                const bool batch_ranges =
-                    store::GetOwnerPushSettings().batch_ranges;
-                for (auto &[endpoint, indices] : groups) {
-                    const size_t limit =
-                        batch_ranges ? store::kOwnerPushTargetsPerRpc : 1;
-                    for (size_t begin = 0; begin < indices.size();
-                         begin += limit) {
-                        const size_t stop =
-                            std::min(indices.size(), begin + limit);
-                        std::vector<size_t> part(indices.begin() + begin,
-                                                 indices.begin() + stop);
-                        std::vector<store::GatherReadTarget> targets;
-                        targets.reserve(part.size());
-                        for (size_t index : part) {
-                            const auto &plan = plans[index];
-                            targets.push_back(
-                                {reinterpret_cast<uint64_t>(plan.destination),
-                                 plan.bytes, plan.ranges,
-                                 plan.ranges.size() <= 8 ? uint8_t{1}
-                                                         : uint8_t{0}});
-                        }
-                        auto operation =
-                            client_->SubmitGatherReadBatch(endpoint, targets);
-                        if (!operation && strict) break;
-                        if (operation) {
-                            for (size_t index : part) submitted[index] = true;
-                            gathered.push_back(
-                                {std::move(part), std::move(*operation)});
-                        }
+                groups[plan.endpoint].push_back(i);
+            }
+            const bool batch_ranges =
+                store::GetOwnerPushSettings().batch_ranges;
+            for (auto &[endpoint, indices] : groups) {
+                const size_t limit =
+                    batch_ranges ? store::kOwnerPushTargetsPerRpc : 1;
+                for (size_t begin = 0; begin < indices.size(); begin += limit) {
+                    const size_t stop = std::min(indices.size(), begin + limit);
+                    std::vector<size_t> part(indices.begin() + begin,
+                                             indices.begin() + stop);
+                    std::vector<store::GatherReadTarget> targets;
+                    targets.reserve(part.size());
+                    for (size_t index : part) {
+                        const auto &plan = plans[index];
+                        targets.push_back(
+                            {reinterpret_cast<uint64_t>(plan.destination),
+                             plan.bytes, plan.ranges,
+                             plan.ranges.size() <= 8 ? uint8_t{1}
+                                                     : uint8_t{0}});
+                    }
+                    auto operation =
+                        client_->SubmitGatherReadBatch(endpoint, targets);
+                    if (!operation && strict) break;
+                    if (operation) {
+                        for (size_t index : part) submitted[index] = true;
+                        gathered.push_back(
+                            {std::move(part), std::move(*operation)});
                     }
                 }
-            };
+            }
+        };
         if (allow_query_refresh) {
             auto submitting = std::async(std::launch::async, submit_plans);
             while (true) {
