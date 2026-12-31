@@ -205,11 +205,18 @@ and gives each lane separate fixed-size buffer slots. The required lease size is
 value-size × batch-size × numjobs × iodepth <= local-buffer-size
 ```
 
-The Python binding must expose `BufferPool` for this mode. The benchmark copies
-write payloads into these slots, clears read slots before each request, and
-copies read bytes back into Python even without `--verify`. These steps are
-included in request latency; `zcopy` selects the pointer-based Store API and
-does not imply that the benchmark or filesystem adapter performs no copies.
+The Python binding must expose `BufferPool` for this mode. The benchmark's own
+copies are part of the timed request, so it avoids them where it can:
+
+- Reads clear the slots and copy the bytes back into Python only when the
+  contents are verified (`--verify`, or the readback of `verify_write`).
+- Writes copy a payload into a slot only if the slot does not already hold it.
+  With `--pattern`, every object has the same payload, so each slot is filled
+  once. Without it, payloads differ by object and are copied for each request.
+
+For zero-copy throughput tests, therefore set `--pattern` and omit `--verify`.
+`zcopy` selects the pointer-based Store API and does not imply that the Store or
+filesystem adapter performs no copies.
 
 The four metadata scenarios always use single-key plain Store calls, regardless
 of `--io-api` or `--batch-size`. Use `--io-api plain` for them to avoid allocating
