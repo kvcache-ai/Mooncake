@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "common/network.h"
 #include "master_admin_service.h"
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 #include "segment/status.h"
 #include "segment/usage.h"
 #include "rpc_service.h"
@@ -921,6 +924,156 @@ TEST_F(MasterMetricsTest, LocalDiskSegmentCapacityHeartbeat) {
     // Idempotent: same capacity reported again — gauge must not change.
     ASSERT_TRUE(svc.ReportSsdCapacity(client_id, kCap2).has_value());
     EXPECT_EQ(metrics.get_total_file_capacity(), baseline + kCap2);
+}
+
+TEST_F(MasterMetricsTest, UnlimitedFileCapacityExpiresWithLastOwner) {
+    auto& metrics = MasterMetricManager::instance();
+    ASSERT_EQ(metrics.get_total_file_capacity(), 0);
+    MasterServiceConfig config;
+    config.root_fs_dir = "/tmp";
+    config.global_file_segment_size = std::numeric_limits<int64_t>::max();
+    config.offload_config.enable_offload = true;
+    {
+        MasterService first(config);
+        {
+            MasterService second(config);
+            EXPECT_TRUE(metrics.is_dfs_capacity_unlimited());
+            const auto client = generate_uuid();
+            ASSERT_TRUE(second.MountLocalDiskSegment(client, true).has_value());
+            ASSERT_TRUE(second.ReportSsdCapacity(client, 4096).has_value());
+            EXPECT_EQ(metrics.get_total_file_capacity(), 4096);
+            EXPECT_NE(metrics.serialize_metrics().find(
+                          "master_total_file_capacity_bytes 4096\n"),
+                      std::string::npos);
+        }
+        EXPECT_TRUE(metrics.is_dfs_capacity_unlimited());
+        EXPECT_EQ(metrics.get_total_file_capacity(),
+                  config.global_file_segment_size);
+    }
+    EXPECT_FALSE(metrics.is_dfs_capacity_unlimited());
+    EXPECT_EQ(metrics.get_total_file_capacity(), 0);
+}
+
+TEST_F(MasterMetricsTest, FileCapacityBelongsToOneServiceTerm) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto baseline = metrics.get_total_file_capacity();
+    MasterServiceConfig config;
+    config.root_fs_dir = "/tmp";
+    config.global_file_segment_size = 1LL << 30;
+    for (int term = 0; term < 2; ++term) {
+        SCOPED_TRACE(term);
+        {
+            MasterService service(config);
+            EXPECT_EQ(metrics.get_total_file_capacity(),
+                      baseline + config.global_file_segment_size);
+        }
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+    }
+}
+
+TEST_F(MasterMetricsTest, OverlappingServicesReleaseOnlyTheirOwnCapacity) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto baseline = metrics.get_total_file_capacity();
+    MasterServiceConfig config;
+    config.root_fs_dir = "/tmp";
+    config.global_file_segment_size = 1LL << 30;
+    config.offload_config.enable_offload = true;
+    {
+        MasterService first(config);
+        const auto client = generate_uuid();
+        ASSERT_TRUE(first.MountLocalDiskSegment(client, true).has_value());
+        ASSERT_TRUE(first.ReportSsdCapacity(client, 4096).has_value());
+        const auto first_total =
+            baseline + config.global_file_segment_size + 4096;
+        EXPECT_EQ(metrics.get_total_file_capacity(), first_total);
+        {
+            config.global_file_segment_size = 2LL << 30;
+            MasterService second(config);
+            EXPECT_EQ(metrics.get_total_file_capacity(),
+                      first_total + config.global_file_segment_size);
+        }
+        EXPECT_EQ(metrics.get_total_file_capacity(), first_total);
+        ASSERT_TRUE(first.UnmountLocalDiskSegment(client).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), first_total - 4096);
+        ASSERT_TRUE(first.UnmountLocalDiskSegment(client).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), first_total - 4096);
+        const auto missing = first.ReportSsdCapacity(client, 8192);
+        ASSERT_FALSE(missing.has_value());
+        EXPECT_EQ(missing.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        EXPECT_EQ(metrics.get_total_file_capacity(), first_total - 4096);
+    }
+    EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+}
+
+TEST_F(MasterMetricsTest, LocalSsdCapacityReleasedOnReplacementAndTeardown) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto baseline = metrics.get_total_file_capacity();
+    {
+        MasterServiceConfig config;
+        config.offload_config.enable_offload = true;
+        MasterService service(config);
+        const auto client = generate_uuid();
+        ASSERT_TRUE(service.MountLocalDiskSegment(client, true).has_value());
+        ASSERT_TRUE(service.ReportSsdCapacity(client, 4096).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline + 4096);
+
+        // Re-registering the same session preserves its report. Reusing
+        // the ID for a new session must drop only the old contribution.
+        ASSERT_TRUE(service.MountLocalDiskSegment(client, true).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline + 4096);
+        auto& sessions = MasterServiceTestPeer::ClientSessions(service);
+        const auto owner =
+            MasterServiceTestPeer(service).FindClientRecord(client);
+        ASSERT_TRUE(sessions.Remove(client, owner));
+        ASSERT_TRUE(service.MountLocalDiskSegment(client, true).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+        ASSERT_TRUE(service.ReportSsdCapacity(client, 8192).has_value());
+        EXPECT_EQ(metrics.get_total_file_capacity(), baseline + 8192);
+    }
+    EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
+}
+
+TEST_F(MasterMetricsTest, ConcurrentSsdReportsPublishWholeCapacities) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto baseline = metrics.get_total_file_capacity();
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    MasterService service(config);
+    const auto client = generate_uuid();
+    ASSERT_TRUE(service.MountLocalDiskSegment(client, true).has_value());
+    constexpr int64_t small = 4096;
+    constexpr int64_t large = 16384;
+    ASSERT_TRUE(service.ReportSsdCapacity(client, small).has_value());
+
+    // One sample per round. Neither writer can finish all its reports
+    // before the reader has had a chance to sample.
+    constexpr int kRounds = 10000;
+    std::barrier round(3);
+    std::atomic<bool> failed{false};
+    auto report = [&](int offset) {
+        for (int i = 0; i < kRounds; ++i) {
+            round.arrive_and_wait();
+            const auto bytes = (i + offset) % 2 ? small : large;
+            if (!service.ReportSsdCapacity(client, bytes).has_value()) {
+                failed = true;
+            }
+        }
+    };
+    std::vector<int64_t> samples(kRounds);
+    std::thread first(report, 0);
+    std::thread second(report, 1);
+    for (auto& sample : samples) {
+        round.arrive_and_wait();
+        sample = metrics.get_total_file_capacity() - baseline;
+    }
+    first.join();
+    second.join();
+    EXPECT_FALSE(failed.load());
+    for (const auto sample : samples) {
+        ASSERT_TRUE(sample == small || sample == large) << sample;
+    }
+    ASSERT_TRUE(service.UnmountLocalDiskSegment(client).has_value());
+    EXPECT_EQ(metrics.get_total_file_capacity(), baseline);
 }
 
 TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {

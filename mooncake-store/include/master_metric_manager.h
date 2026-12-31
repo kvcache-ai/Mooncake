@@ -121,14 +121,25 @@ class MasterMetricManager {
     // File Storage Metrics
     void inc_allocated_file_size(int64_t val = 1);
     void dec_allocated_file_size(int64_t val = 1);
-    void inc_total_file_capacity(int64_t val = 1);
-    void dec_total_file_capacity(int64_t val = 1);
+    // A service owns both its configured file capacity and the capacities
+    // reported by its SSD clients. Release even on a failed promotion.
+    class FileCapacity {
+       public:
+        explicit FileCapacity(int64_t configured_bytes);
+        ~FileCapacity();
+        FileCapacity(const FileCapacity&) = delete;
+        FileCapacity& operator=(const FileCapacity&) = delete;
+
+        void Adjust(int64_t delta);
+
+       private:
+        const bool unlimited_;
+        std::atomic<int64_t> bytes_{0};
+    };
+
     int64_t get_allocated_file_size();
     int64_t get_total_file_capacity();
     double get_global_file_used_ratio(void);
-    // When true, get_total_file_capacity() returns INT64_MAX to indicate
-    // unlimited DFS capacity instead of relying on the gauge value.
-    void set_dfs_capacity_unlimited(bool unlimited);
     bool is_dfs_capacity_unlimited() const;
 
     // DFS Allocator Metrics (projected from the DFS allocator snapshot). These
@@ -672,7 +683,7 @@ class MasterMetricManager {
     // File Storage Metrics
     ylt::metric::gauge_t file_allocated_size_;
     ylt::metric::gauge_t file_total_capacity_;
-    std::atomic<bool> dfs_capacity_unlimited_{false};
+    std::atomic<size_t> unlimited_file_capacity_owners_{0};
 
     // DFS Allocator Metrics
     ylt::metric::gauge_t dfs_allocated_size_;
