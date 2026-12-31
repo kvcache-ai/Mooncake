@@ -21,6 +21,7 @@ class _PendingStoreRegistration:
     addresses: set[int]
     tokens: tuple[AllocationLifetimeToken, ...]
     terminal_state: TerminalTransferState
+    drain_lock: Lock = field(default_factory=Lock, repr=False)
 
 
 @dataclass
@@ -81,46 +82,47 @@ class StoreBufferRegistration:
             pending = self._pending.get(pending_registration_id)
             if pending is None:
                 raise WeightStoreError(
-                    f"pending Store registration does not exist: {pending_registration_id}"
+                    "pending Store registration does not exist: "
+                    f"{pending_registration_id}"
                 )
-            addresses = tuple(sorted(pending.addresses, reverse=True))
-        failures = _unregister_addresses(self.store, addresses)
-        if failures:
+            drain_lock = pending.drain_lock
+        with drain_lock:
             with self._lock:
                 current = self._pending.get(pending_registration_id)
-                if current is not None:
+                if current is not pending:
+                    raise WeightStoreError(
+                        "pending Store registration does not exist: "
+                        f"{pending_registration_id}"
+                    )
+                addresses = tuple(sorted(current.addresses, reverse=True))
+            failures = _unregister_addresses(self.store, addresses)
+            if failures:
+                with self._lock:
                     current.addresses = {address for address, _ in failures}
-            raise WeightStoreError(
-                f"pending Store registration cleanup failed: {failures}"
-            )
-        with self._lock:
-            current = self._pending.get(pending_registration_id)
-            if current is None:
                 raise WeightStoreError(
-                    f"pending Store registration does not exist: {pending_registration_id}"
+                    f"pending Store registration cleanup failed: {failures}"
                 )
-            current.addresses.clear()
-            tokens = current.tokens
-            terminal_state = current.terminal_state
-            current.tokens = ()
-        remaining = list(tokens)
-        try:
-            while remaining:
-                token = remaining[-1]
-                token.release_after_terminal(terminal_state)
-                remaining.pop()
-        except BaseException as error:
             with self._lock:
-                current = self._pending.get(pending_registration_id)
-                if current is not None:
+                current.addresses.clear()
+                tokens = current.tokens
+                terminal_state = current.terminal_state
+            remaining = list(tokens)
+            try:
+                while remaining:
+                    token = remaining[-1]
+                    token.release_after_terminal(terminal_state)
+                    remaining.pop()
+            except BaseException as error:
+                with self._lock:
                     current.tokens = tuple(remaining)
-            if isinstance(error, Exception):
-                raise WeightStoreError(
-                    f"pending Store allocation lifetime release failed: {error}"
-                ) from error
-            raise
-        with self._lock:
-            self._pending.pop(pending_registration_id, None)
+                if isinstance(error, Exception):
+                    raise WeightStoreError(
+                        f"pending Store allocation lifetime release failed: {error}"
+                    ) from error
+                raise
+            with self._lock:
+                current.tokens = ()
+                self._pending.pop(pending_registration_id, None)
 
     def acquire_lease(
         self,
@@ -151,7 +153,11 @@ class StoreBufferRegistration:
                     f"{error}; unregister_buffer failed: {failures}; "
                     f"allocation lifetime is quarantined as {pending_id}"
                 ) from error
-            tokens.release_after_terminal(TerminalTransferState.ABORTED)
+            self._release_or_quarantine_tokens(
+                tokens,
+                TerminalTransferState.ABORTED,
+                primary_error=error,
+            )
             raise
         return StoreRegistrationLease(
             _owner=self,
@@ -253,15 +259,26 @@ class StoreBufferRegistration:
         # All buffers are already unregistered, so this lease cannot be reused
         # even if releasing the framework allocation pin fails.
         lease._closed = True
+        self._release_or_quarantine_tokens(lease._tokens, terminal_state)
+
+    def _release_or_quarantine_tokens(
+        self,
+        tokens: AllocationTokenSet,
+        terminal_state: TerminalTransferState,
+        *,
+        primary_error: Optional[BaseException] = None,
+    ) -> None:
         try:
-            lease._tokens.release_after_terminal(terminal_state)
+            tokens.release_after_terminal(terminal_state)
         except BaseException as error:
-            pending_id = self._quarantine(set(), lease._tokens, terminal_state)
+            pending_id = self._quarantine(set(), tokens, terminal_state)
             if isinstance(error, Exception):
+                prefix = f"{primary_error}; " if primary_error is not None else ""
+                cause = primary_error if primary_error is not None else error
                 raise WeightStoreError(
-                    f"allocation lifetime release failed: {error}; "
+                    f"{prefix}allocation lifetime release failed: {error}; "
                     f"allocation lifetime is quarantined as {pending_id}"
-                ) from error
+                ) from cause
             raise
 
     def _require_submission_allowed(self) -> None:

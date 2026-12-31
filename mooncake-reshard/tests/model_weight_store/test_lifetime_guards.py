@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 
 import pytest
 
@@ -490,9 +491,7 @@ def test_drain_pending_registration_retry_after_token_release_failure() -> None:
     assert weight_store.pending_registration_ids() == ()
 
 
-def test_lease_close_token_release_failure_closes_and_quarantines_without_reunregister() -> (
-    None
-):
+def test_lease_close_release_failure_quarantines_without_reunregister() -> None:
     store = InMemoryStore()
     weight_store = _raw_store(store)
     sources = source_manifests(dp=1, tp=1)
@@ -544,3 +543,206 @@ def test_lease_close_token_release_failure_closes_and_quarantines_without_reunre
             sources.binding,
             registration_lease=lease,
         )
+
+
+def test_register_weight_buffers_quarantines_pin_when_rollback_release_fails() -> None:
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    fragment = sources.binding.fragments[0]
+    guards = allocation_guards_for_bindings((sources.binding,))
+    guard = next(iter(guards.values()))
+    original_acquire = guard.acquire
+    fail_once = True
+
+    def acquire_with_flaky_release(**kwargs):
+        acquired = original_acquire(**kwargs)
+        token = acquired.token
+        original_release = token.release_after_terminal
+
+        def flaky_release(terminal_state: TerminalTransferState) -> None:
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("transient rollback allocator release error")
+            original_release(terminal_state)
+
+        token.release_after_terminal = flaky_release  # type: ignore[method-assign]
+        return acquired
+
+    guard.acquire = acquire_with_flaky_release  # type: ignore[method-assign]
+    store.register_result = -5
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        weight_store.register_weight_buffers(
+            sources.binding,
+            fragment_ids=(fragment.fragment_id,),
+            allocation_guards=guards,
+            side="source",
+        )
+
+    token = guard.tokens[0]
+    assert token.released_states == []
+    assert store.registered == set()
+    assert store.unregister_calls == 0
+    (pending_id,) = weight_store.pending_registration_ids()
+
+    store.register_result = 0
+    weight_store.drain_pending_registration(pending_id)
+
+    assert token.released_states == [TerminalTransferState.ABORTED]
+    assert weight_store.pending_registration_ids() == ()
+    assert store.unregister_calls == 0
+
+
+def test_concurrent_drain_preserves_record_on_release_failure() -> None:
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    plan = weight_store.plan_upload(sources.placement, sources.bindings)
+    guards = allocation_guards_for_bindings((sources.binding,))
+    address = sources.binding.fragments[0].address
+    store.unregister_results[address] = -9
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        weight_store.upload(
+            plan,
+            sources.placement,
+            sources.binding,
+            source_allocation_guards=guards,
+        )
+
+    (pending_id,) = weight_store.pending_registration_ids()
+    token = next(iter(guards.values())).tokens[0]
+    original_release = token.release_after_terminal
+    entered_first = threading.Event()
+    proceed_first = threading.Event()
+    second_done = threading.Event()
+    attempts = 0
+    attempts_lock = threading.Lock()
+
+    def controlled_release(terminal_state: TerminalTransferState) -> None:
+        nonlocal attempts
+        with attempts_lock:
+            attempts += 1
+            call_num = attempts
+        if call_num == 1:
+            entered_first.set()
+            assert proceed_first.wait(timeout=5.0)
+            raise RuntimeError("first drain release error")
+        if call_num == 2:
+            raise RuntimeError("second drain release error")
+        original_release(terminal_state)
+
+    token.release_after_terminal = controlled_release  # type: ignore[method-assign]
+    store.unregister_results.pop(address)
+
+    errors: list[BaseException] = []
+
+    def run_drain(done_event: threading.Event | None = None) -> None:
+        try:
+            weight_store.drain_pending_registration(pending_id)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            if done_event is not None:
+                done_event.set()
+
+    t1 = threading.Thread(target=run_drain)
+    t1.start()
+    assert entered_first.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=run_drain, args=(second_done,))
+    t2.start()
+    assert not second_done.wait(timeout=0.05)
+    assert weight_store.pending_registration_ids() == (pending_id,)
+
+    proceed_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+
+    assert len(errors) == 2
+    assert all(isinstance(err, WeightStoreError) for err in errors)
+    assert weight_store.pending_registration_ids() == (pending_id,)
+    assert token.released_states == []
+    assert store.unregister_calls == 2
+
+    weight_store.drain_pending_registration(pending_id)
+
+    assert token.released_states == [TerminalTransferState.COMPLETED]
+    assert weight_store.pending_registration_ids() == ()
+    assert store.unregister_calls == 2
+
+
+def test_concurrent_drain_pending_registration_serializes_when_first_succeeds() -> None:
+    store = InMemoryStore()
+    weight_store = _raw_store(store)
+    sources = source_manifests(dp=1, tp=1)
+    plan = weight_store.plan_upload(sources.placement, sources.bindings)
+    guards = allocation_guards_for_bindings((sources.binding,))
+    address = sources.binding.fragments[0].address
+    store.unregister_results[address] = -9
+
+    with pytest.raises(WeightStoreError, match="allocation lifetime is quarantined"):
+        weight_store.upload(
+            plan,
+            sources.placement,
+            sources.binding,
+            source_allocation_guards=guards,
+        )
+
+    (pending_id,) = weight_store.pending_registration_ids()
+    token = next(iter(guards.values())).tokens[0]
+    original_release = token.release_after_terminal
+    entered_first = threading.Event()
+    proceed_first = threading.Event()
+    second_done = threading.Event()
+
+    def slow_release(terminal_state: TerminalTransferState) -> None:
+        entered_first.set()
+        assert proceed_first.wait(timeout=5.0)
+        original_release(terminal_state)
+
+    token.release_after_terminal = slow_release  # type: ignore[method-assign]
+    store.unregister_results.pop(address)
+
+    first_errors: list[BaseException] = []
+    second_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            weight_store.drain_pending_registration(pending_id)
+        except BaseException as error:
+            first_errors.append(error)
+
+    def run_second() -> None:
+        try:
+            weight_store.drain_pending_registration(pending_id)
+        except BaseException as error:
+            second_errors.append(error)
+        finally:
+            second_done.set()
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert entered_first.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=run_second)
+    t2.start()
+    assert not second_done.wait(timeout=0.05)
+
+    proceed_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+
+    assert first_errors == []
+    assert len(second_errors) == 1
+    assert isinstance(second_errors[0], WeightStoreError)
+    assert "does not exist" in str(second_errors[0])
+    assert token.released_states == [TerminalTransferState.COMPLETED]
+    assert weight_store.pending_registration_ids() == ()
+    assert store.unregister_calls == 2
