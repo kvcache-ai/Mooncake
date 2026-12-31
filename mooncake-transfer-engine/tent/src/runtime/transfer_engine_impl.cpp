@@ -5635,12 +5635,7 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
                 "waitBatchOnStream is not supported with runtime queue "
                 "enabled" LOC_MARK);
         }
-        std::array<size_t, kSupportedTransportTypes> sub_batch_sizes{};
-        for (int i = 0; i < kSupportedTransportTypes; ++i) {
-            if (b->sub_batch[i]) {
-                sub_batch_sizes[i] = b->sub_batch[i]->size();
-            }
-        }
+        std::array<size_t, kSupportedTransportTypes> required_sizes{};
         for (const auto& task : b->task_list) {
             if (task.staging) {
                 return Status::NotImplemented(
@@ -5669,13 +5664,14 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             }
             const int type_idx = static_cast<int>(task.type);
             if (type_idx < 0 || type_idx >= kSupportedTransportTypes ||
-                !b->sub_batch[type_idx] || task.sub_task_id < 0 ||
-                static_cast<size_t>(task.sub_task_id) >=
-                    sub_batch_sizes[type_idx]) {
+                !b->sub_batch[type_idx] || task.sub_task_id < 0) {
                 return Status::InternalError(
                     "Cannot wait on a batch containing a task without an "
                     "active transport sub-batch" LOC_MARK);
             }
+            required_sizes[type_idx] =
+                std::max(required_sizes[type_idx],
+                         static_cast<size_t>(task.sub_task_id) + 1);
         }
 
         std::array<std::pair<Transport*, Transport::SubBatchRef>,
@@ -5683,7 +5679,14 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             active{};
         size_t active_count = 0;
         for (int i = 0; i < kSupportedTransportTypes; ++i) {
-            if (!b->sub_batch[i] || sub_batch_sizes[i] == 0) continue;
+            if (!b->sub_batch[i]) continue;
+            const size_t sub_batch_size = b->sub_batch[i]->size();
+            if (required_sizes[i] > sub_batch_size) {
+                return Status::InternalError(
+                    "Cannot wait on a batch containing a task without an "
+                    "active transport sub-batch" LOC_MARK);
+            }
+            if (sub_batch_size == 0) continue;
             auto* transport = transport_list_[i].get();
             if (!transport) {
                 return Status::NotImplemented(
@@ -5692,10 +5695,6 @@ Status TransferEngineImpl::waitBatchOnStream(BatchID batch_id, void* stream) {
             CHECK_STATUS(
                 transport->validateSubBatchStreamWait(b->sub_batch[i], stream));
             active[active_count++] = {transport, b->sub_batch[i]};
-        }
-        if (active_count == 0) {
-            return Status::InvalidArgument(
-                "Batch has no active transport sub-batches" LOC_MARK);
         }
 
         // Preflight passed for every active sub-batch. Seal before enqueueing
