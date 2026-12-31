@@ -176,7 +176,7 @@ Status GdsTransport::updateBatchStatus(GdsSubBatch* batch) {
     for (size_t index = 0; index < num_events; ++index) {
         const auto& event = batch->io_events[index];
         const auto cookie = reinterpret_cast<std::uintptr_t>(event.cookie);
-        if (cookie == 0 || cookie > batch->cached_events.size()) {
+        if (cookie == 0 || cookie > batch->io_params.size()) {
             LOG(ERROR) << "Invalid GDS batch IO cookie: " << cookie;
             continue;
         }
@@ -185,6 +185,15 @@ Status GdsTransport::updateBatchStatus(GdsSubBatch* batch) {
         if (!isTerminalCuFileStatus(cached_event.status) ||
             isTerminalCuFileStatus(event.status)) {
             cached_event = event;
+            const auto requested = batch->io_params[cookie - 1].u.batch.size;
+            if (event.status == CUFILE_COMPLETE &&
+                static_cast<size_t>(event.ret) != requested) {
+                LOG(ERROR) << "Unexpected GDS completion size: cookie="
+                           << cookie << ", requested=" << requested
+                           << ", completed=" << event.ret;
+                cached_event.status = CUFILE_FAILED;
+                cached_event.ret = 0;
+            }
         }
     }
     return Status::OK();
