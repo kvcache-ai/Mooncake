@@ -6,6 +6,7 @@
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,8 @@
 #include "gather_read.h"
 
 namespace mooncake {
+
+class BufferHandle;
 
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
@@ -328,13 +331,17 @@ class Client {
         TransferIntent intent = TransferIntent::kUnspecified);
 
     bool SupportsGatherRead() const {
-        return !transfer_engine_->isUsingTent() && protocol_ == "rdma" &&
-               transfer_engine_->getTransport("rdma");
+        return !transfer_engine_->isUsingTent() &&
+               store::IsOwnerPushProtocol(protocol_) &&
+               transfer_engine_->getTransport(protocol_);
     }
     std::optional<store::GatherReadOperation> SubmitGatherRead(
         const std::string& endpoint,
         const std::vector<store::GatherReadRange>& ranges, void* destination,
         size_t capacity);
+    std::optional<store::GatherReadBatchOperation> SubmitGatherReadBatch(
+        const std::string& endpoint,
+        const std::vector<store::GatherReadTarget>& targets);
 
     /**
      * @brief Transfers data using pre-queried object information
@@ -1379,13 +1386,41 @@ class Client {
     std::mutex gather_endpoint_mutex_;
     std::string gather_endpoint_;
     std::mutex gather_clients_mutex_;
-    struct GatherPeer {
+    // Only Store-owned allocations may be retained past the read. The same
+    // mutex protects these registrations and the per-client staging pool.
+    std::map<uintptr_t, std::shared_ptr<BufferHandle>> gather_outputs_;
+    std::shared_ptr<store::GatherReadStagingPool> gather_staging_;
+    struct GatherOutputs {
+        explicit GatherOutputs(Client& client) : client(client) {}
+        GatherOutputs(const GatherOutputs&) = delete;
+        void add(const std::shared_ptr<BufferHandle>& buffer);
+        ~GatherOutputs();
+        Client& client;
+        std::vector<uintptr_t> addresses;
+    };
+    std::shared_ptr<void> RetainGatherOutputs(
+        const std::vector<store::GatherReadTarget>& targets) const;
+    // Created on first use under gather_clients_mutex_. Join before TE
+    // teardown.
+    std::unique_ptr<ThreadPool> gather_prewarm_;
+    struct GatherReadClientPool
+        : std::enable_shared_from_this<GatherReadClientPool> {
+        std::shared_ptr<store::GatherReadClient> Reserve(
+            const std::string& owner, std::shared_ptr<TransferEngine> engine,
+            MasterClient& master, ThreadPool& workers);
         std::mutex mutex;
+        uint64_t generation = 0;
+        bool refreshing = false;
+        std::condition_variable cv;
         std::string endpoint;
         std::chrono::steady_clock::time_point refresh_at{};
-        std::vector<std::unique_ptr<store::GatherReadClient>> clients;
+        std::chrono::steady_clock::time_point prewarm_retry_at{};
+        std::vector<std::shared_ptr<store::GatherReadClient>> clients;
+        size_t target_clients = 8;
+        bool prewarming = false;
+        bool stopping = false;
     };
-    std::unordered_map<std::string, std::shared_ptr<GatherPeer>>
+    std::unordered_map<std::string, std::shared_ptr<GatherReadClientPool>>
         gather_clients_;
     MasterClient master_client_;
     ColdWriteHandler cold_write_handler_;
