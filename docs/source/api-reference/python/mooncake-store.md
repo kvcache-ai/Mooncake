@@ -1348,6 +1348,8 @@ def setup_dummy(self, mem_pool_size: int, local_buffer_size: int, server_address
   buffers on the C++ backend. With `False`, session ranges use SHM and eligible
   buffer operations can export CUDA IPC handles per call. `None` reads
   `MC_CUDA_IPC_PERSISTENT_REGISTRATION` (only `1` enables it).
+  Store-RS accepts the same arguments and returns `NOT_SUPPORTED` (-1012)
+  for persistent registration or an explicit IPC socket path.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -3460,7 +3462,9 @@ streams before writes.
 With `setup_dummy(..., cuda_ipc_persistent_registration=True)`, the daemon
 imports registered GPU allocations and uses their Transfer Engine registration
 directly. Host fragments in the same batch still use staging. This mode
-supports the classic Transfer Engine with RDMA Data Direct disabled. GPU-only
+requires a matching client and daemon with a classic RDMA transport that
+accepts external DMA-BUF descriptors. TENT, RDMA Data Direct and transports
+without external DMA-BUF support reject registration. GPU-only
 clients may use `local_buffer_size=0`. With Transfer Engine registration reuse
 enabled, the daemon reserves each imported allocation until its final unregister.
 Overlapping Store or PD registrations on that engine are rejected.
@@ -3468,16 +3472,20 @@ Overlapping Store or PD registrations on that engine are rejected.
 If a direct transfer loses its reply or the transfer engine reports pending
 I/O after a timeout, the client asks the daemon to drain accesses and release
 its mappings. If the daemon cannot confirm cleanup,
-the call returns `CUDA_BUFFER_IN_USE` (-802). Keep the registered buffers
-and their contents intact and retry `close()` on the same store. Once
-cleanup succeeds, set up a new DummyClient and re-register its buffers.
+the call returns `mooncake.store.CUDA_BUFFER_IN_USE` (-802). A lost
+acknowledgement from `close()` also returns this code. Keep the registered
+buffers and their contents intact and retry `close()` on the same store.
+Setup cannot replace a client awaiting cleanup. Once cleanup succeeds,
+set up a new DummyClient and re-register its buffers.
 
 Match each successful `register_buffer` with an `unregister_buffer`.
 Keep the GPU allocation alive until final unregistration succeeds. After a
 lost registration reply, retry registration or unregister the buffer to
 confirm cleanup. A daemon that cannot confirm rollback retains the mapping
-until process exit and keeps its IPC socket name reserved so a replacement
-daemon cannot acknowledge on its behalf.
+until process exit. Each persistent handshake identifies a specific daemon
+instance. A replacement daemon on the same socket cannot acknowledge
+cleanup for its predecessor. If that instance is gone, stop using this
+client and confirm the old process has exited before releasing its buffers.
 
 #### batch_get_session_start()
 

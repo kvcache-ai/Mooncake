@@ -75,7 +75,6 @@ static int isNullGid(union ibv_gid *gid) {
 }
 
 namespace {
-thread_local int external_dmabuf_fd = -1;
 
 #ifdef USE_CUDA
 #if CUDA_VERSION < 12080
@@ -643,17 +642,11 @@ int RdmaContext::deconstruct() {
     return 0;
 }
 
-void RdmaContext::setExternalDmabufForThread(int fd) {
-    external_dmabuf_fd = fd;
-}
-
-bool RdmaContext::hasExternalDmabufForThread() {
-    return external_dmabuf_fd >= 0;
-}
-
-int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
+int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out,
+                              int external_dmabuf_fd) {
     out = DmabufExport{};
     if (external_dmabuf_fd >= 0) {
+        if (globalConfig().rdma_data_direct) return ERR_NOT_IMPLEMENTED;
         const int fd = fcntl(external_dmabuf_fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) {
             PLOG(ERROR) << "Failed to duplicate external dmabuf fd";

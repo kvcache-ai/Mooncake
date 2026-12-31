@@ -13,14 +13,34 @@
 #include "real_client.h"
 #include "test_server_helpers.h"
 #include "transfer_engine_impl.h"
-#include "transport/shm_transport/shm_transport.h"
+#include "transport/rdma_transport/rdma_transport.h"
 #include "uds_transport.h"
 
 namespace mooncake {
 class TransferEngineImplTestPeer {
    public:
-    // The Store capability check queries the engine mode and installed names;
-    // neither a verbs device nor a TENT backend is needed for that query.
+    static Transport::Slice *deferTransfer(TransferEngine &engine,
+                                           void *address) {
+        auto &multi = *engine.impl_->multi_transports_;
+        auto id = multi.allocateBatchID(1);
+        auto &task = Transport::toBatchDesc(id).task_list.emplace_back();
+        task.batch_id = id;
+        task.slice_count = 1;
+        Transport::ThreadLocalSliceCache cache;
+        auto *slice = cache.allocate();
+        slice->source_addr = address;
+        slice->length = 8;
+        slice->status = Transport::Slice::PENDING;
+        slice->task = &task;
+        slice->ts = getCurrentTimeInNano();
+        task.slice_list.push_back(slice);
+        EXPECT_TRUE(multi.freeBatchID(id).IsBatchCleanupDeferred());
+        return slice;
+    }
+
+    // The Store capability check queries the engine mode and installed
+    // transport; neither a verbs device nor a TENT backend is needed for that
+    // query.
     static std::shared_ptr<TransferEngine> makeEngine(bool use_tent,
                                                       const char *name) {
         auto engine = std::make_shared<TransferEngine>(false);
@@ -28,10 +48,16 @@ class TransferEngineImplTestPeer {
         if (!use_tent) {
             engine->impl_ = std::make_shared<TransferEngineImpl>();
             auto &impl = *engine->impl_;
-            impl.multi_transports_ = std::make_shared<MultiTransport>(
+            impl.multi_transports_ = std::make_unique<MultiTransport>(
                 nullptr, impl.local_server_name_);
+            struct TestRdmaTransport : RdmaTransport {
+                TestRdmaTransport() {
+                    metadata_ =
+                        std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+                }
+            };
             impl.multi_transports_->transport_map_[name] =
-                std::make_shared<ShmTransport>();
+                std::make_shared<TestRdmaTransport>();
         }
         return engine;
     }
@@ -251,7 +277,23 @@ class RealClientTeardownTest : public ::testing::Test {
         EXPECT_NE(client_->tearDownAll(), 0);
         EXPECT_EQ(client_->client_, nullptr);
         EXPECT_FALSE(UdsConnector(client_->ipc_socket_path_).connect());
-        EXPECT_FALSE(replacement.start());
+        // Rebinding is safe only if a successor cannot confirm stale cleanup.
+        auto successor = RealClient::create();
+        successor->ipc_socket_path_ = client_->ipc_socket_path_;
+        ASSERT_EQ(successor->start_ipc_server(), 0);
+        auto conn = UdsConnector(client_->ipc_socket_path_).connect();
+        ASSERT_TRUE(conn);
+        IpcRequestType type = IPC_CUDA_UNMAP_CLIENT;
+        CudaRegisterRequest request{};
+        request.daemon_id_first = client_->daemon_id_.first;
+        request.daemon_id_second = client_->daemon_id_.second;
+        request.client_id_first = cuda_id_.first;
+        request.client_id_second = cuda_id_.second;
+        ASSERT_EQ((*conn)->sendRaw(&type, sizeof(type)), 0);
+        ASSERT_EQ((*conn)->sendRaw(&request, sizeof(request)), 0);
+        int status = 0;
+        ASSERT_EQ((*conn)->recvRaw(&status, sizeof(status)), 0);
+        EXPECT_EQ(status, toInt(ErrorCode::CUDA_BUFFER_IN_USE));
         EXPECT_NE(client_->tearDownAll(), 0);
         EXPECT_EQ(client_->cuda_allocations_.size(), 1U);
         // There is no actual MR or CUDA import in this synthetic test.
@@ -281,11 +323,64 @@ class RealClientTeardownTest : public ::testing::Test {
         EXPECT_TRUE(replacement.start());
     }
 
+    void CheckPendingRange() {
+        auto engine = TransferEngineImplTestPeer::makeEngine(false, "rdma");
+        client_->client_->transfer_engine_ = engine;
+        AddCudaAllocation(CudaState::kRegistered);
+        auto &context = client_->shm_contexts_.at(cuda_id_);
+        // The fake import has a null base. Use its offset to refer to a
+        // real local range without opening a CUDA handle.
+        context.cuda_buffers.at(kCudaAddress).handle.offset =
+            reinterpret_cast<uintptr_t>(mapping_);
+        auto *slice =
+            TransferEngineImplTestPeer::deferTransfer(*engine, mapping_);
+        for (bool write : {false, true}) {
+            auto results = client_->execute_dummy_session_ranges(
+                {"pending", "unrelated"}, {{kCudaAddress}, {kCudaAddress + 64}},
+                {{8}, {8}}, {{0}, {0}}, 0, cuda_id_, write);
+            EXPECT_EQ(results.size(), 2U);
+            if (results.size() == 2) {
+                EXPECT_EQ(results[0], toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+                EXPECT_NE(results[1], toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+            }
+        }
+        slice->markFailed();
+        context.cuda_buffers.clear();
+        client_->cuda_allocations_.clear();
+    }
+
+    void CheckOtherClientDuringDrain() {
+        using namespace std::chrono_literals;
+        AddCudaAllocation(CudaState::kRegistered);
+        const UUID other = generate_uuid();
+        client_->shm_contexts_.try_emplace(other);
+        std::promise<void> entered, release;
+        auto wait_for_release = release.get_future();
+        RealClient::SetTeUnregisterHookForTesting(
+            [&](void *) -> tl::expected<void, ErrorCode> {
+                entered.set_value();
+                wait_for_release.wait();
+                return {};
+            });
+        auto unmap = std::async(std::launch::async, [&] {
+            return client_->unmap_shm_internal(cuda_id_);
+        });
+        EXPECT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+        auto other_client = std::async(std::launch::async, [&] {
+            return client_->release_buffer_dummy(0, other);
+        });
+        auto progress = other_client.wait_for(2s);
+        release.set_value();
+        EXPECT_TRUE(unmap.get());
+        RealClient::SetTeUnregisterHookForTesting(nullptr);
+        EXPECT_TRUE(other_client.get());
+        EXPECT_EQ(progress, std::future_status::ready);
+    }
+
     void CheckCudaDeregistrationRetry() {
         auto allocator = AddCudaAllocation(CudaState::kRegistered);
         auto &allocation = client_->cuda_allocations_.begin()->second;
-        client_->registered_buffer_sizes_[allocation->mapping.base()] = {
-            handle_.size};
+        EXPECT_TRUE(client_->registered_buffer_sizes_.empty());
         int attempts = 0;
         struct ResetHook {
             ~ResetHook() { RealClient::SetTeUnregisterHookForTesting(nullptr); }
@@ -317,7 +412,7 @@ class RealClientTeardownTest : public ::testing::Test {
         const bool previous =
             std::exchange(globalConfig().rdma_data_direct, !tent);
         auto result = client_->register_cuda_buffer_with_fd(
-            kCudaAddress, handle_, cuda_id_, -1);
+            kCudaAddress, handle_, cuda_id_, 0);
         globalConfig().rdma_data_direct = previous;
         ASSERT_FALSE(result);
         EXPECT_EQ(result.error(), ErrorCode::NOT_SUPPORTED);
@@ -386,6 +481,14 @@ TEST_F(RealClientTeardownTest, CudaQuarantineSurvivesDummyAndRealClose) {
 
 TEST_F(RealClientTeardownTest, HoldsIpcNameUntilActiveTransferDrains) {
     CheckIpcNameDuringTransfer();
+}
+
+TEST_F(RealClientTeardownTest, SessionRangesReportOnlyPendingCudaTransfers) {
+    CheckPendingRange();
+}
+
+TEST_F(RealClientTeardownTest, UnrelatedClientProgressesDuringCudaDrain) {
+    CheckOtherClientDuringDrain();
 }
 
 TEST_F(RealClientTeardownTest, CudaDeregistrationRetriesAfterShmCleanup) {

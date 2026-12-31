@@ -10,6 +10,9 @@
 
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
+#include <asio/post.hpp>
+#include <asio/strand.hpp>
+#include <asio/thread_pool.hpp>
 #include <gflags/gflags.h>
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
@@ -33,9 +36,6 @@
 
 #include "real_client.h"
 #include "http_body_limit.h"
-#ifdef USE_CUDA
-#include "transport/rdma_transport/rdma_context.h"
-#endif
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -958,6 +958,9 @@ class RealClient::OffloadRestoreLease {
 PyClient::~PyClient() {}
 
 namespace {
+void MarkCudaBufferInUse(int &result) {
+    result = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+}
 template <typename T>
 void MarkCudaBufferInUse(tl::expected<T, ErrorCode> &result) {
     result = tl::unexpected(ErrorCode::CUDA_BUFFER_IN_USE);
@@ -970,47 +973,73 @@ void MarkCudaBufferInUse(std::vector<T> &results) {
 }  // namespace
 
 bool RealClient::dummy_cuda_io_pending(const ShmContext &context) const {
-    return !context.cuda_buffers.empty() && client_ &&
-           client_->HasPendingBatchCleanup();
+    if (!client_) return false;
+    for (const auto &[address, buffer] : context.cuda_buffers) {
+        auto base =
+            reinterpret_cast<uintptr_t>(buffer.allocation->mapping.base());
+        if (client_->HasPendingTransfer(
+                reinterpret_cast<void *>(base + buffer.handle.offset),
+                buffer.handle.size))
+            return true;
+    }
+    return false;
 }
 
-template <typename T>
-T RealClient::confirm_dummy_cuda_io(const ShmContext &context, T result) const {
-    // A timed-out classic batch may still hold the caller's CUDA buffer,
-    // including when another replica satisfied the write policy.
-    if (dummy_cuda_io_pending(context)) MarkCudaBufferInUse(result);
+template <typename Buffers, typename Sizes, typename Result>
+Result RealClient::confirm_dummy_cuda_io(bool used_cuda, const Buffers &buffers,
+                                         const Sizes &sizes,
+                                         Result result) const {
+    if (!used_cuda || !client_) return result;
+    // A replica may have satisfied the write policy while a timed-out
+    // transfer still owns one of the caller's slices. Check only the
+    // destinations or sources in this operation, preserving unrelated rows.
+    if constexpr (std::is_pointer_v<Buffers>) {
+        if (client_->HasPendingTransfer(buffers, sizes))
+            MarkCudaBufferInUse(result);
+    } else {
+        const size_t count =
+            std::min({result.size(), buffers.size(), sizes.size()});
+        for (size_t i = 0; i < count; ++i) {
+            if constexpr (std::is_pointer_v<typename Buffers::value_type>) {
+                if (client_->HasPendingTransfer(buffers[i], sizes[i]))
+                    MarkCudaBufferInUse(result[i]);
+            } else {
+                const size_t fragments =
+                    std::min(buffers[i].size(), sizes[i].size());
+                for (size_t j = 0; j < fragments; ++j) {
+                    if (client_->HasPendingTransfer(buffers[i][j],
+                                                    sizes[i][j])) {
+                        MarkCudaBufferInUse(result[i]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     return result;
 }
 
 tl::expected<void, ErrorCode> RealClient::register_cuda_buffer_with_fd(
     uint64_t dummy_addr, const CudaIpcBufferHandle &handle,
     const UUID &client_id, int fd) {
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    std::shared_lock table_lock(dummy_client_mutex_);
     auto ctx = shm_contexts_.find(client_id);
-    if (closed_.load() || !client_ || ctx == shm_contexts_.end() ||
-        ctx->second.sessions_closing || !handle.has_device_uuid ||
-        dummy_addr == 0 || handle.size == 0 ||
+    if (ctx == shm_contexts_.end())
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    std::unique_lock io_lock(ctx->second.io_mutex);
+    std::lock_guard registration_lock(dummy_registration_mutex_);
+    if (closed_.load() || !client_ || ctx->second.sessions_closing ||
+        !handle.has_device_uuid || dummy_addr == 0 || handle.size == 0 ||
         handle.size > std::numeric_limits<uint64_t>::max() - dummy_addr) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (client_->IsUsingTent()) {
-        // TENT cannot confirm every MR removal and metadata publication on
-        // retry. The exporter may free the allocation after our final ack.
-        LOG(ERROR) << "Persistent CUDA IPC registration requires classic TE";
+    if (fd >= 0 && !client_->SupportsExternalDmabuf())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    }
-    if (globalConfig().rdma_data_direct &&
-        (client_->HasClassicTransport("rdma") ||
-         client_->HasClassicTransport("rdma_twosided"))) {
-        // The exporter supplies an ordinary DMA-BUF. Data Direct requires a
-        // PCIe mapping and the GPU PCI root for NIC pairing.
-        LOG(ERROR) << "Persistent CUDA IPC registration does not support "
-                      "RDMA Data Direct";
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    }
     auto &buffers = ctx->second.cuda_buffers;
     const std::string key = CudaAllocationKey(handle);
-    for (const auto &[base, buffer] : buffers) {
+    auto next = buffers.lower_bound(dummy_addr);
+    if (next != buffers.end()) {
+        const auto &[base, buffer] = *next;
         if (base == dummy_addr && buffer.handle.size == handle.size &&
             buffer.handle.offset == handle.offset &&
             CudaAllocationKey(buffer.handle) == key) {
@@ -1018,10 +1047,14 @@ tl::expected<void, ErrorCode> RealClient::register_cuda_buffer_with_fd(
                 return tl::unexpected(ErrorCode::INTERNAL_ERROR);
             return {};  // An RPC retry must not acquire another reference.
         }
-        if (dummy_addr < base + buffer.handle.size &&
-            base < dummy_addr + handle.size) {
+        if (base < dummy_addr + handle.size) {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
+    }
+    if (next != buffers.begin()) {
+        const auto &[base, buffer] = *std::prev(next);
+        if (dummy_addr - base < buffer.handle.size)
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     // Allocate both registry nodes before exposing an MR to TE.
     auto new_allocation = std::make_shared<CudaRegisteredAllocation>();
@@ -1060,20 +1093,12 @@ tl::expected<void, ErrorCode> RealClient::register_cuda_buffer_with_fd(
             cuda_allocations_.erase(allocation_it);
             return opened;
         }
-#ifdef USE_CUDA
-        struct ExternalDmabufScope {
-            explicit ExternalDmabufScope(int fd) {
-                RdmaContext::setExternalDmabufForThread(fd);
-            }
-            ~ExternalDmabufScope() {
-                RdmaContext::setExternalDmabufForThread(-1);
-            }
-        } external_dmabuf(fd);
-#else
-        (void)fd;
-#endif
-        auto registered = register_buffer_internal(
-            allocation->mapping.base(), allocation->mapping.allocation_size());
+        // Only TE owns imported GPU addresses. They cannot be registered
+        // with SPDK or released by a normal Store unregister_buffer call.
+        auto registered = client_->RegisterLocalMemory(
+            allocation->mapping.base(), allocation->mapping.allocation_size(),
+            kWildcardLocation, client_->SupportsGatherRead(), true,
+            RegisterMemoryOptions{.dmabuf_fd = fd, .exclusive = true});
         if (!registered) {
             // TE does not distinguish overlap with an existing MR from an
             // incomplete rollback. Deregistering by VA could remove another
@@ -1082,6 +1107,12 @@ tl::expected<void, ErrorCode> RealClient::register_cuda_buffer_with_fd(
             clients_with_quarantined_cuda_.insert(client_id);
             buffers.erase(buffer_it);
             return registered;
+        }
+        {
+            std::unique_lock range_lock(registered_buffer_mutex_);
+            cuda_import_ranges_.emplace(
+                reinterpret_cast<uintptr_t>(allocation->mapping.base()),
+                allocation->mapping.allocation_size());
         }
         allocation->state = CudaRegistrationState::kRegistered;
         LOG(INFO) << "Persistent CUDA IPC MR registered: base="
@@ -1104,9 +1135,16 @@ tl::expected<void, ErrorCode> RealClient::unregister_cuda_buffer_locked(
             cuda_allocations_.find(CudaAllocationKey(it->second.handle));
         if (allocation->state != CudaRegistrationState::kClosePending) {
             allocation->state = CudaRegistrationState::kUnregisterPending;
+            auto &hook = TeUnregisterHookForTestingSlot();
+            auto *base = allocation->mapping.base();
+            {
+                std::unique_lock range_lock(registered_buffer_mutex_);
+                cuda_import_ranges_.erase(reinterpret_cast<uintptr_t>(base));
+            }
             auto result =
-                unregister_buffer_internal(allocation->mapping.base());
-            if (!result) return result;
+                hook ? hook(base) : client_->unregisterLocalMemory(base, true);
+            if (!result && result.error() != ErrorCode::NOT_REGISTERED)
+                return result;
             allocation->state = CudaRegistrationState::kClosePending;
             LOG(INFO) << "Persistent CUDA IPC MR unregistered: base="
                       << allocation->mapping.base();
@@ -1122,12 +1160,16 @@ tl::expected<void, ErrorCode> RealClient::unregister_cuda_buffer_locked(
 tl::expected<void, ErrorCode> RealClient::unregister_cuda_buffer_internal(
     uint64_t dummy_addr, const CudaIpcBufferHandle &handle,
     const UUID &client_id) {
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    std::shared_lock table_lock(dummy_client_mutex_);
+    auto ctx = shm_contexts_.find(client_id);
+    std::unique_lock<std::shared_mutex> io_lock;
+    if (ctx != shm_contexts_.end())
+        io_lock = std::unique_lock(ctx->second.io_mutex);
+    std::lock_guard registration_lock(dummy_registration_mutex_);
     auto allocation = cuda_allocations_.find(CudaAllocationKey(handle));
     if (allocation != cuda_allocations_.end() &&
         allocation->second->state == CudaRegistrationState::kQuarantined)
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    auto ctx = shm_contexts_.find(client_id);
     if (ctx == shm_contexts_.end()) return {};
     auto it = ctx->second.cuda_buffers.find(dummy_addr);
     if (it != ctx->second.cuda_buffers.end() &&
@@ -1164,16 +1206,21 @@ bool RealClient::map_dummy_range_in_shm(const MappedShm &shm,
 bool RealClient::map_dummy_buffer_to_real(const ShmContext &shm_ctx,
                                           uint64_t dummy_addr, size_t buf_size,
                                           const MappedShm *&last_hit_shm,
-                                          void *&out_real,
-                                          size_t *out_capacity) const {
-    for (const auto &[base, buffer] : shm_ctx.cuda_buffers) {
-        if (buffer.allocation->state != CudaRegistrationState::kRegistered)
-            continue;
-        if (dummy_addr >= base && dummy_addr - base < buffer.handle.size &&
-            buf_size <= buffer.handle.size - (dummy_addr - base)) {
-            if (closed_.load() || shm_ctx.sessions_closing) return false;
-            out_real = static_cast<char *>(buffer.allocation->mapping.base()) +
-                       buffer.handle.offset + (dummy_addr - base);
+                                          void *&out_real, size_t *out_capacity,
+                                          bool *used_cuda) const {
+    if (closed_.load() || shm_ctx.sessions_closing) return false;
+    auto next = shm_ctx.cuda_buffers.upper_bound(dummy_addr);
+    if (next != shm_ctx.cuda_buffers.begin()) {
+        const auto &[base, buffer] = *std::prev(next);
+        if (dummy_addr - base < buffer.handle.size) {
+            if (buffer.allocation->state !=
+                    CudaRegistrationState::kRegistered ||
+                buf_size > buffer.handle.size - (dummy_addr - base))
+                return false;
+            out_real = reinterpret_cast<void *>(
+                reinterpret_cast<uintptr_t>(buffer.allocation->mapping.base()) +
+                buffer.handle.offset + (dummy_addr - base));
+            if (used_cuda) *used_cuda = true;
             VLOG(1) << "Persistent CUDA IPC direct buffer: bytes=" << buf_size;
             if (out_capacity)
                 *out_capacity = buffer.handle.size - (dummy_addr - base);
@@ -1204,12 +1251,13 @@ bool RealClient::map_dummy_buffer_to_real(const ShmContext &shm_ctx,
 bool RealClient::map_dummy_buffer_range_to_real(const ShmContext &shm_ctx,
                                                 uint64_t dummy_addr,
                                                 size_t dst_offset, size_t size,
-                                                void *&out_real) const {
+                                                void *&out_real,
+                                                bool *used_cuda) const {
     if (dst_offset > std::numeric_limits<size_t>::max() - size) return false;
     const MappedShm *last = nullptr;
     void *base = nullptr;
     if (!map_dummy_buffer_to_real(shm_ctx, dummy_addr, dst_offset + size, last,
-                                  base))
+                                  base, nullptr, used_cuda))
         return false;
     out_real = static_cast<char *>(base) + dst_offset;
     return true;
@@ -1219,7 +1267,7 @@ tl::expected<std::vector<void *>, ErrorCode>
 RealClient::map_dummy_addrs_to_real_ptrs(
     const ShmContext &context, const std::vector<uint64_t> &dummy_addrs,
     const std::vector<size_t> &sizes, const UUID &client_id,
-    std::vector<size_t> *capacities) const {
+    std::vector<size_t> *capacities, bool *used_cuda) const {
     if (dummy_addrs.size() != sizes.size()) {
         LOG(ERROR) << "Mismatched dummy_addrs and sizes, client_id="
                    << client_id;
@@ -1235,9 +1283,9 @@ RealClient::map_dummy_addrs_to_real_ptrs(
     for (size_t i = 0; i < dummy_addrs.size(); ++i) {
         void *real_ptr = nullptr;
         size_t capacity = 0;
-        if (!map_dummy_buffer_to_real(context, dummy_addrs[i], sizes[i],
-                                      last_hit_shm, real_ptr,
-                                      capacities ? &capacity : nullptr)) {
+        if (!map_dummy_buffer_to_real(
+                context, dummy_addrs[i], sizes[i], last_hit_shm, real_ptr,
+                capacities ? &capacity : nullptr, used_cuda)) {
             LOG(ERROR) << "Dummy buffer at " << dummy_addrs[i] << " (size "
                        << sizes[i]
                        << ") not found in any mapped shared memory, client_id="
@@ -1255,7 +1303,8 @@ RealClient::map_dummy_nested_addrs_to_real_ptrs(
     const ShmContext &context,
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    const std::vector<std::string> &keys, const UUID &client_id) const {
+    const std::vector<std::string> &keys, const UUID &client_id,
+    bool *used_cuda) const {
     if (keys.size() != dummy_all_buffers.size() ||
         keys.size() != all_sizes.size()) {
         LOG(ERROR) << "Mismatched sizes for keys, dummy buffers, and sizes";
@@ -1276,7 +1325,8 @@ RealClient::map_dummy_nested_addrs_to_real_ptrs(
         for (size_t j = 0; j < row_addrs.size(); ++j) {
             void *real_ptr = nullptr;
             if (!map_dummy_buffer_to_real(context, row_addrs[j], row_sizes[j],
-                                          last_hit_shm, real_ptr)) {
+                                          last_hit_shm, real_ptr, nullptr,
+                                          used_cuda)) {
                 LOG(ERROR)
                     << "Dummy buffer at " << row_addrs[j]
                     << " not found in any mapped shared memory for client "
@@ -1424,6 +1474,37 @@ void ResourceTracker::startSignalThread() {
         ready_future.wait();  // Ensure thread is ready
     });
 }
+
+// Serialize each client's controls in accept order. In particular a lost
+// registration reply must not let a later unmap overtake the registration.
+// Bound queued descriptors and keep the socket acceptor free for other ranks.
+class RealClient::CudaIpcWorkers {
+   public:
+    CudaIpcWorkers() {
+        for (size_t i = 0; i < 16; ++i)
+            queues_.push_back(asio::make_strand(pool_));
+    }
+    ~CudaIpcWorkers() { pool_.join(); }
+
+    template <class Fn>
+    bool Submit(const UUID &client, Fn &&fn) {
+        if (pending_.fetch_add(1) >= 128) {
+            pending_.fetch_sub(1);
+            return false;
+        }
+        auto &queue = queues_[boost::hash<UUID>{}(client) % queues_.size()];
+        asio::post(queue, [this, work = std::forward<Fn>(fn)]() mutable {
+            work();
+            pending_.fetch_sub(1);
+        });
+        return true;
+    }
+
+   private:
+    std::atomic<size_t> pending_{0};
+    asio::thread_pool pool_{4};
+    std::vector<asio::strand<asio::thread_pool::executor_type>> queues_;
+};
 
 RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
@@ -1600,7 +1681,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // state is uncertain, and a re-initialized client's teardown could
     // munmap it while an old registration is still live.
     {
-        std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+        std::unique_lock lock(dummy_client_mutex_);
         if (!quarantine_shms_.empty() || !cuda_allocations_.empty()) {
             LOG(ERROR) << "Cannot re-initialize: a previous teardown left "
                           "quarantined shared mappings that must stay pinned; "
@@ -2610,19 +2691,22 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal(
     ErrorCode cleanup_error = cleanup_session_state(real_sessions_);
     for (auto &[client_id, context] : shm_contexts_) {
         auto result = cleanup_dummy_sessions(context);
-        if (result == ErrorCode::OK)
-            result = unregister_dummy_cuda_buffers(context);
+        const auto cuda_result = unregister_dummy_cuda_buffers(context);
+        if (cuda_result != ErrorCode::OK) result = cuda_result;
         if (cleanup_error == ErrorCode::OK) cleanup_error = result;
     }
-    // Keep the control socket available for cleanup retries. On destruction,
-    // reserve its name if a CUDA import must outlive this instance.
-    const bool retain_ipc_name = !cuda_allocations_.empty();
-    const bool retain_dummy_staging = final_teardown && retain_ipc_name &&
-                                      client_ &&
-                                      client_->HasPendingBatchCleanup();
-    if (!retain_ipc_name || cleanup_error == ErrorCode::OK || final_teardown) {
+    // Keep the control socket available for cleanup retries. A successor
+    // rejects cleanup requests addressed to this daemon.
+    const bool has_cuda_imports = !cuda_allocations_.empty();
+    const bool retain_dummy_staging =
+        final_teardown && has_cuda_imports &&
+        std::any_of(shm_contexts_.begin(), shm_contexts_.end(),
+                    [this](const auto &entry) {
+                        return dummy_cuda_io_pending(entry.second);
+                    });
+    if (!has_cuda_imports || cleanup_error == ErrorCode::OK || final_teardown) {
         lock.unlock();
-        stop_ipc_server(retain_ipc_name);
+        stop_ipc_server();
         lock.lock();
     }
     // Explicit close keeps Client and mappings alive to retry uncertain
@@ -3520,12 +3604,13 @@ tl::expected<void, ErrorCode> RealClient::put_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 #ifdef USE_ASCEND_DIRECT
     auto context_result =
         set_context_from_dummy_shms(protocol, context.mapped_shms, "put");
@@ -3644,12 +3729,13 @@ tl::expected<void, ErrorCode> RealClient::put_batch_dummy_helper(
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 #ifdef USE_ASCEND_DIRECT
     auto context_result =
         set_context_from_dummy_shms(protocol, context.mapped_shms, "put_batch");
@@ -3747,12 +3833,13 @@ tl::expected<void, ErrorCode> RealClient::put_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 #ifdef USE_ASCEND_DIRECT
     auto context_result =
         set_context_from_dummy_shms(protocol, context.mapped_shms, "put_parts");
@@ -4225,26 +4312,38 @@ bool RealClient::retry_dummy_quarantine_locked(const UUID &client_id) {
 
 tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
     const UUID &client_id) {
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    return unmap_shm_locked(client_id);
+    std::shared_lock table_lock(dummy_client_mutex_);
+    return unmap_shm_locked(client_id, table_lock);
 }
 
 tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
-    const UUID &client_id) {
-    bool failed = !retry_dummy_quarantine_locked(client_id);
+    const UUID &client_id, std::shared_lock<std::shared_mutex> &table_lock) {
+    {
+        std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+        auto heartbeat = dummy_heartbeats_.find(client_id);
+        if (heartbeat != dummy_heartbeats_.end()) {
+            heartbeat->second.persistent = false;
+            heartbeat->second.allow_empty_context = false;
+        }
+    }
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
-        if (failed) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        std::lock_guard registration_lock(dummy_registration_mutex_);
+        if (!retry_dummy_quarantine_locked(client_id))
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         return {};
     }
-
     auto &context = it->second;
-    if (auto result = cleanup_dummy_sessions(context); result != ErrorCode::OK)
-        return tl::unexpected(result);
+    context.sessions_closing = true;
+    std::unique_lock io_lock(context.io_mutex);
+    const auto session_error = cleanup_dummy_sessions(context);
+    std::unique_lock registration_lock(dummy_registration_mutex_);
+    bool failed = !retry_dummy_quarantine_locked(client_id);
     const ErrorCode cuda_error = unregister_dummy_cuda_buffers(context);
     // A mixed batch can also reference the client's staging buffers.
     if (cuda_error == ErrorCode::CUDA_BUFFER_IN_USE)
         return tl::unexpected(cuda_error);
+    if (session_error != ErrorCode::OK) return tl::unexpected(session_error);
     context.active_handles.clear();
     context.client_buffer_allocator.reset();
 
@@ -4321,7 +4420,18 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
     }
     context.mapped_shms.clear();
     if (cuda_error != ErrorCode::OK) return tl::unexpected(cuda_error);
-    shm_contexts_.erase(it);
+    context.retired = true;
+    registration_lock.unlock();
+    io_lock.unlock();
+    table_lock.unlock();
+    // All resources are already drained. If another rank is still using
+    // the table, the monitor will reap this empty, sealed entry later.
+    std::unique_lock erase_lock(dummy_client_mutex_, std::try_to_lock);
+    if (erase_lock.owns_lock()) {
+        auto retired = shm_contexts_.find(client_id);
+        if (retired != shm_contexts_.end() && retired->second.retired)
+            shm_contexts_.erase(retired);
+    }
     if (failed) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
@@ -4655,13 +4765,14 @@ tl::expected<void, ErrorCode> RealClient::ascend_unmap_shm_locked(
 tl::expected<bool, ErrorCode> RealClient::is_shm_mapped_internal(
     uint64_t dummy_base_addr, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto context_it = shm_contexts_.find(client_id);
-    if (context_it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         return false;
     }
 
     const auto target_addr = static_cast<uintptr_t>(dummy_base_addr);
-    const auto &mapped_shms = context_it->second.mapped_shms;
+    const auto &mapped_shms = pinned->mapped_shms;
     return std::any_of(mapped_shms.begin(), mapped_shms.end(),
                        [target_addr](const MappedShm &shm) {
                            return shm.dummy_base_addr == target_addr;
@@ -5047,11 +5158,12 @@ RealClient::acquire_buffer_dummy(const std::string &key,
                                  const UUID &client_id) {
     // Pin mappings through I/O and publication without serializing readers.
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 #ifdef USE_ASCEND_DIRECT
     auto context_result = set_context_from_dummy_shms(
         protocol, context.mapped_shms, "get_buffer");
@@ -5085,25 +5197,28 @@ RealClient::acquire_buffer_dummy(const std::string &key,
 
 tl::expected<void, ErrorCode> RealClient::release_buffer_dummy(
     uint64_t dummy_addr, const UUID &client_id) {
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock lock(dummy_client_mutex_);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    it->second.active_handles.erase(dummy_addr);
+    std::lock_guard handles_lock(pinned->handles_mutex);
+    pinned->active_handles.erase(dummy_addr);
     return {};
 }
 
 tl::expected<std::tuple<uint64_t, size_t>, ErrorCode>
 RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock lock(dummy_client_mutex_);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto &context = it->second;
+    auto &context = *pinned;
     if (!context.client_buffer_allocator) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -5122,6 +5237,7 @@ RealClient::allocate_buffer_dummy(size_t size, const UUID &client_id) {
         if (real_addr >= shm_start && real_addr < shm_end &&
             allocated_size <= shm_end - real_addr) {
             const uint64_t dummy_addr = real_addr - shm.shm_addr_offset;
+            std::lock_guard handles_lock(context.handles_mutex);
             context.active_handles[dummy_addr] = std::move(handle);
             return std::make_tuple(dummy_addr, allocated_size);
         }
@@ -5181,15 +5297,16 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
 
     // The shared pin also keeps the allocator and mapped destinations alive.
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto ctx_it = shm_contexts_.find(client_id);
-    if (ctx_it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         for (auto &r : results)
             r = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         return results;
     }
 #ifdef USE_ASCEND_DIRECT
     auto context_result = set_context_from_dummy_shms(
-        protocol, ctx_it->second.mapped_shms, "batch_get_buffer");
+        protocol, pinned->mapped_shms, "batch_get_buffer");
     if (!context_result) {
         for (auto &r : results) {
             r = tl::unexpected(context_result.error());
@@ -5200,8 +5317,8 @@ RealClient::batch_acquire_buffer_dummy(const std::vector<std::string> &keys,
 
     // Use batch_get_buffer_internal with dummy's allocator.
     auto handles =
-        batch_get_buffer_internal(keys, ctx_it->second.client_buffer_allocator);
-    auto &ctx = ctx_it->second;
+        batch_get_buffer_internal(keys, pinned->client_buffer_allocator);
+    auto &ctx = *pinned;
     std::lock_guard handles_lock(ctx.handles_mutex);
 
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -5865,6 +5982,16 @@ bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
     }
     if (replica_protocol != "rdma") {
         return false;
+    }
+    {
+        std::shared_lock range_lock(registered_buffer_mutex_);
+        const auto address = reinterpret_cast<uintptr_t>(buffer);
+        auto next = cuda_import_ranges_.upper_bound(address);
+        if (next != cuda_import_ranges_.begin()) {
+            const auto &[base, length] = *std::prev(next);
+            if (address - base < length)
+                return size <= length - (address - base);
+        }
     }
     auto region = resolve_writable_buffer_region(buffer);
     return region.has_value() && size <= region->size - region->offset;
@@ -6992,22 +7119,38 @@ RealClient::batch_put_from_dummy_helper(
 #endif
 
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto &context = it->second;
+    auto &context = *pinned;
+    bool used_cuda = false;
 
-    auto buffers_result =
-        map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes, client_id);
+    auto buffers_result = map_dummy_addrs_to_real_ptrs(
+        context, dummy_buffers, sizes, client_id, nullptr, &used_cuda);
     if (!buffers_result) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(buffers_result.error()));
     }
+    if (used_cuda) {
+        // Preserve positional rows and placement policy for GPU writes.
+        std::vector<std::vector<void *>> rows;
+        std::vector<std::vector<size_t>> lengths;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            rows.push_back({(*buffers_result)[i]});
+            lengths.push_back({sizes[i]});
+        }
+        return confirm_dummy_cuda_io(
+            used_cuda, *buffers_result, sizes,
+            batch_put_from_multi_buffers_internal(keys, rows, lengths, config,
+                                                  config.nof_replica_num != 0));
+    }
     return confirm_dummy_cuda_io(
-        context, batch_put_from_internal(keys, *buffers_result, sizes, config));
+        used_cuda, *buffers_result, sizes,
+        batch_put_from_internal(keys, *buffers_result, sizes, config));
 }
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
@@ -7177,12 +7320,13 @@ tl::expected<void, ErrorCode> RealClient::upsert_dummy_helper(
     const std::string &key, std::span<const char> value,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
     return upsert_internal(key, value, config, context.client_buffer_allocator);
 }
 
@@ -7286,25 +7430,35 @@ tl::expected<void, ErrorCode> RealClient::upsert_from_dummy_helper(
     const std::string &key, uint64_t dummy_buffer, size_t size,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 
+    bool used_cuda = false;
     void *real_buffer = nullptr;
     const MappedShm *last_hit_shm = nullptr;
     if (!map_dummy_buffer_to_real(context, dummy_buffer, size, last_hit_shm,
-                                  real_buffer)) {
+                                  real_buffer, nullptr, &used_cuda)) {
         LOG(ERROR) << "Dummy buffer at " << dummy_buffer << " (size " << size
                    << ") not found in any mapped shared memory for client "
                    << client_id;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    if (used_cuda && config.nof_replica_num) {
+        auto result = batch_upsert_from_multi_buffers_internal(
+            {key}, {{real_buffer}}, {{size}}, config, true);
+        if (result.empty()) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        return confirm_dummy_cuda_io(used_cuda, real_buffer, size,
+                                     std::move(result.front()));
+    }
     return confirm_dummy_cuda_io(
-        context, upsert_from_internal(key, real_buffer, size, config));
+        used_cuda, real_buffer, size,
+        upsert_from_internal(key, real_buffer, size, config));
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -7314,21 +7468,35 @@ RealClient::batch_upsert_from_dummy_helper(
     const std::vector<size_t> &sizes, const ReplicateConfig &config,
     const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto &context = it->second;
+    auto &context = *pinned;
+    bool used_cuda = false;
 
-    auto buffers =
-        map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes, client_id);
+    auto buffers = map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes,
+                                                client_id, nullptr, &used_cuda);
     if (!buffers)
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(buffers.error()));
+    if (used_cuda && config.nof_replica_num) {
+        std::vector<std::vector<void *>> rows;
+        std::vector<std::vector<size_t>> lengths;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            rows.push_back({(*buffers)[i]});
+            lengths.push_back({sizes[i]});
+        }
+        return confirm_dummy_cuda_io(used_cuda, *buffers, sizes,
+                                     batch_upsert_from_multi_buffers_internal(
+                                         keys, rows, lengths, config, true));
+    }
     return confirm_dummy_cuda_io(
-        context, batch_upsert_from_internal(keys, *buffers, sizes, config));
+        used_cuda, *buffers, sizes,
+        batch_upsert_from_internal(keys, *buffers, sizes, config));
 }
 
 tl::expected<void, ErrorCode> RealClient::upsert_parts_internal(
@@ -7409,12 +7577,13 @@ tl::expected<void, ErrorCode> RealClient::upsert_parts_dummy_helper(
     const std::string &key, std::vector<std::span<const char>> values,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
     return upsert_parts_internal(key, values, config,
                                  context.client_buffer_allocator);
 }
@@ -7496,12 +7665,13 @@ tl::expected<void, ErrorCode> RealClient::upsert_batch_dummy_helper(
     const std::vector<std::span<const char>> &values,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 
     return upsert_batch_internal(keys, values, config,
                                  context.client_buffer_allocator);
@@ -7563,16 +7733,18 @@ RealClient::batch_get_into_dummy_helper(
     // unmapped while batch_get_into_internal is using the translated buffers.
     auto lock = std::make_shared<std::shared_lock<std::shared_mutex>>(
         dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 
-    auto buffers_result =
-        map_dummy_addrs_to_real_ptrs(context, dummy_buffers, sizes, client_id);
+    bool used_cuda = false;
+    auto buffers_result = map_dummy_addrs_to_real_ptrs(
+        context, dummy_buffers, sizes, client_id, nullptr, &used_cuda);
     if (!buffers_result) {
         co_return std::vector<tl::expected<int64_t, ErrorCode>>(
             keys.size(), tl::unexpected(buffers_result.error()));
@@ -7600,7 +7772,7 @@ RealClient::batch_get_into_dummy_helper(
     state->buffers = std::move(buffers_result.value());
     state->lock = std::move(lock);
     state->device_id = device_id;
-    state->stage_nof_device_reads = !context.cuda_buffers.empty();
+    state->stage_nof_device_reads = used_cuda;
 
     // Dummy-client SHM reads are coordinated via dummy_client_mutex_ and do not
     // touch this RealClient's FileStorage directly, so they remain on ylt's
@@ -7618,7 +7790,8 @@ RealClient::batch_get_into_dummy_helper(
         return batch_get_into_internal(s->keys, s->buffers, s->sizes,
                                        s->stage_nof_device_reads);
     });
-    co_return confirm_dummy_cuda_io(context, std::move(try_result.value()));
+    co_return confirm_dummy_cuda_io(used_cuda, state->buffers, sizes,
+                                    std::move(try_result.value()));
 }
 
 template <typename ResultT, typename Fn>
@@ -7645,23 +7818,25 @@ RealClient::WithMappedDummyMultiBuffers(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<ResultT, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
+    bool used_cuda = false;
     auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        it->second, dummy_all_buffers, all_sizes, keys, client_id);
+        *pinned, dummy_all_buffers, all_sizes, keys, client_id, &used_cuda);
     if (!real_buffers_result) {
         return std::vector<tl::expected<ResultT, ErrorCode>>(
             keys.size(), tl::unexpected(real_buffers_result.error()));
     }
 
     return confirm_dummy_cuda_io(
-        it->second, std::forward<Fn>(fn)(real_buffers_result.value(),
-                                         !it->second.cuda_buffers.empty()));
+        used_cuda, *real_buffers_result, all_sizes,
+        std::forward<Fn>(fn)(real_buffers_result.value(), used_cuda));
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -7675,19 +7850,7 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
         [&](const std::vector<std::vector<void *>> &real_buffers,
             bool has_cuda) {
             // Imported CUDA addresses cannot be used for SPDK NVMe I/O.
-            bool stage_nof = false;
-            if (config.nof_replica_num && has_cuda) {
-                auto runtime =
-                    device::GetAcceleratorRegistry().RuntimeAccelerators();
-                for (const auto &row : real_buffers) {
-                    if (std::any_of(row.begin(), row.end(), [&](void *ptr) {
-                            return runtime.FindDeviceForPointer(ptr) != nullptr;
-                        })) {
-                        stage_nof = true;
-                        break;
-                    }
-                }
-            }
+            const bool stage_nof = config.nof_replica_num && has_cuda;
             return batch_put_from_multi_buffers_internal(
                 keys, real_buffers, all_sizes, config, stage_nof);
         });
@@ -7750,14 +7913,15 @@ RealClient::batch_write_from_cuda_ipc_dummy_helper(
     const std::vector<CudaIpcWriteRequest> &requests,
     const ReplicateConfig &config, const UUID &client_id, bool is_upsert) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return std::vector<tl::expected<void, ErrorCode>>(
             requests.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
 
-    const ShmContext &context = it->second;
+    const ShmContext &context = *pinned;
     const bool has_metadata =
         !requests.empty() && requests[0].metadata.size != 0;
     for (const auto &request : requests) {
@@ -7860,9 +8024,11 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void *>> &real_buffers, bool) {
-            return batch_upsert_from_multi_buffers_internal(keys, real_buffers,
-                                                            all_sizes, config);
+        [&](const std::vector<std::vector<void *>> &real_buffers,
+            bool used_cuda) {
+            return batch_upsert_from_multi_buffers_internal(
+                keys, real_buffers, all_sizes, config,
+                used_cuda && config.nof_replica_num);
         });
 }
 
@@ -7874,9 +8040,11 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
     return WithMappedDummyMultiBuffers<int64_t>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void *>> &real_buffers, bool) {
+        [&](const std::vector<std::vector<void *>> &real_buffers,
+            bool used_cuda) {
             return batch_get_into_multi_buffers_internal(
-                keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+                keys, real_buffers, all_sizes, prefer_alloc_in_same_node,
+                used_cuda);
         });
 }
 
@@ -7885,16 +8053,18 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     size_t src_offset, size_t size, bool size_is_buffer_capacity,
     bool verify_checksum, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto &context = it->second;
+    auto &context = *pinned;
 
+    bool used_cuda = false;
     void *real_buffer = nullptr;
     if (!map_dummy_buffer_range_to_real(context, dummy_buffer, dst_offset, size,
-                                        real_buffer)) {
+                                        real_buffer, &used_cuda)) {
         LOG(ERROR) << "Dummy buffer at " << dummy_buffer
                    << " (dst_offset=" << dst_offset << ", size=" << size
                    << ") not found in any mapped shared memory for client "
@@ -7903,7 +8073,7 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
     }
 
     return confirm_dummy_cuda_io(
-        context,
+        used_cuda, real_buffer, size,
         get_into_range_internal(key, real_buffer, 0, src_offset, size,
                                 size_is_buffer_capacity, verify_checksum));
 }
@@ -7967,18 +8137,21 @@ RealClient::get_into_ranges_shm_helper_impl(
 #endif
 
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *pinned = pin_dummy_context(client_id, io_lock);
+    if (!pinned) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return build_ranged_read_internal_error_results(
             dummy_buffers.size(), all_keys, all_dst_offsets,
             ErrorCode::INVALID_PARAMS);
     }
 
+    bool used_cuda = false;
     std::vector<size_t> mapped_capacities;
     auto real_buffers_result = map_dummy_addrs_to_real_ptrs(
-        it->second, dummy_buffers, dummy_buffer_sizes, client_id,
-        buffer_capacities == nullptr ? &mapped_capacities : nullptr);
+        *pinned, dummy_buffers, dummy_buffer_sizes, client_id,
+        buffer_capacities == nullptr ? &mapped_capacities : nullptr,
+        &used_cuda);
     if (!real_buffers_result) {
         return build_ranged_read_internal_error_results(
             dummy_buffers.size(), all_keys, all_dst_offsets,
@@ -7992,7 +8165,7 @@ RealClient::get_into_ranges_shm_helper_impl(
         capacities = buffer_capacities;
     }
     return confirm_dummy_cuda_io(
-        it->second,
+        used_cuda, *real_buffers_result, *capacities,
         get_into_ranges_internal(
             *real_buffers_result, all_keys, all_dst_offsets, all_src_offsets,
             all_sizes, capacities,
@@ -8614,18 +8787,42 @@ void RealClient::release_session_put_owner(SessionState &sessions,
     }
 }
 
-RealClient::ShmContext *RealClient::find_open_dummy_context_locked(
-    const UUID &client_id) {
+RealClient::ShmContext *RealClient::pin_dummy_context(
+    const UUID &client_id, std::shared_lock<std::shared_mutex> &io_lock) {
     auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end() || it->second.sessions_closing)
+    if (it == shm_contexts_.end() || it->second.sessions_closing ||
+        closed_.load())
         return nullptr;
-    return &it->second;
+    auto &context = it->second;
+    io_lock = std::shared_lock(context.io_mutex);
+    if (context.sessions_closing || closed_.load()) return nullptr;
+    return &context;
+}
+
+RealClient::ShmContext *RealClient::start_dummy_context(
+    const UUID &client_id, std::shared_lock<std::shared_mutex> &lock,
+    std::shared_lock<std::shared_mutex> &io_lock) {
+    if (!shm_contexts_.contains(client_id)) {
+        lock.unlock();
+        {
+            std::unique_lock write_lock(dummy_client_mutex_);
+            std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+            auto it = dummy_heartbeats_.find(client_id);
+            if (!closed_.load() && it != dummy_heartbeats_.end() &&
+                std::exchange(it->second.allow_empty_context, false)) {
+                shm_contexts_.try_emplace(client_id);
+            }
+        }
+        lock.lock();
+    }
+    return pin_dummy_context(client_id, io_lock);
 }
 
 std::vector<int> RealClient::batch_get_session_start_dummy_helper(
     const std::vector<std::string> &keys, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *context = start_dummy_context(client_id, lock, io_lock);
     if (!context) return InvalidDummySessions(keys.size());
     return batch_get_session_start_impl(context->sessions, keys);
 }
@@ -8633,7 +8830,8 @@ std::vector<int> RealClient::batch_get_session_start_dummy_helper(
 int RealClient::batch_get_session_end_dummy_helper(
     const std::vector<std::string> &keys, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *context = pin_dummy_context(client_id, io_lock);
     if (!context) return toInt(ErrorCode::INVALID_PARAMS);
     return batch_get_session_end_impl(context->sessions, keys);
 }
@@ -8642,7 +8840,8 @@ std::vector<int> RealClient::batch_put_session_start_dummy_helper(
     const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *context = start_dummy_context(client_id, lock, io_lock);
     if (!context) return InvalidDummySessions(keys.size());
     return batch_put_session_start_impl(context->sessions, keys, sizes, config);
 }
@@ -8650,7 +8849,8 @@ std::vector<int> RealClient::batch_put_session_start_dummy_helper(
 std::vector<int> RealClient::finish_dummy_put_sessions(
     const std::vector<std::string> &keys, const UUID &client_id, bool commit) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *context = pin_dummy_context(client_id, io_lock);
     if (!context) return InvalidDummySessions(keys.size());
     return commit ? batch_put_session_end_impl(context->sessions, keys)
                   : batch_put_session_revoke_impl(context->sessions, keys);
@@ -8671,18 +8871,19 @@ std::vector<int> RealClient::execute_dummy_session_ranges(
 #else
     (void)device_id;
 #endif
-    // Hold the mappings and their session namespace until all synchronous
-    // transfers finish. Disconnect/TTL cleanup takes the exclusive lock.
+    // Pin this client's mappings and sessions through synchronous I/O.
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    std::shared_lock<std::shared_mutex> io_lock;
+    auto *context = pin_dummy_context(client_id, io_lock);
     if (!context || addresses.size() != keys.size() ||
         sizes.size() != keys.size() || offsets.size() != keys.size()) {
         return InvalidDummySessions(keys.size());
     }
     std::vector<std::vector<void *>> buffers(keys.size());
+    bool used_cuda = false;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto mapped = map_dummy_addrs_to_real_ptrs(*context, addresses[i],
-                                                   sizes[i], client_id);
+        auto mapped = map_dummy_addrs_to_real_ptrs(
+            *context, addresses[i], sizes[i], client_id, nullptr, &used_cuda);
         if (mapped) {
             buffers[i] = std::move(*mapped);
         } else if (sizes[i].empty()) {
@@ -8691,21 +8892,22 @@ std::vector<int> RealClient::execute_dummy_session_ranges(
             buffers[i].push_back(nullptr);
         }
     }
-    return is_write ? batch_put_from_multi_buffer_ranges_impl(
-                          context->sessions, keys, buffers, sizes, offsets)
-                    : batch_get_into_multi_buffer_ranges_impl(
-                          context->sessions, keys, buffers, sizes, offsets);
+    auto result = is_write
+                      ? batch_put_from_multi_buffer_ranges_impl(
+                            context->sessions, keys, buffers, sizes, offsets)
+                      : batch_get_into_multi_buffer_ranges_impl(
+                            context->sessions, keys, buffers, sizes, offsets);
+    return confirm_dummy_cuda_io(used_cuda, buffers, sizes, std::move(result));
 }
 
 ErrorCode RealClient::cleanup_dummy_sessions(ShmContext &context) {
-    // The caller holds the exclusive dummy lock, so no handler can still use
-    // this context or add a reservation while cleanup runs.
+    // The caller has drained this context or stopped the entire daemon.
     context.sessions_closing = true;
     return cleanup_session_state(context.sessions);
 }
 
 ErrorCode RealClient::unregister_dummy_cuda_buffers(ShmContext &context) {
-    // The exclusive dummy lock excludes handlers. A released classic batch
+    // The client I/O lock excludes handlers. A released classic batch
     // may still reference any of this client's CUDA or staging buffers.
     if (dummy_cuda_io_pending(context)) return ErrorCode::CUDA_BUFFER_IN_USE;
     ErrorCode result = ErrorCode::OK;
@@ -10393,7 +10595,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    bool prefer_alloc_in_same_node) {
+    bool prefer_alloc_in_same_node, bool stage_nof_device_reads) {
     // Validate preconditions
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
@@ -10503,7 +10705,17 @@ RealClient::batch_get_into_multi_buffers_internal(
         const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+        // The file-backed path already reads into a registered, contiguous
+        // host allocation and scatters to the exact destination slices.
+        const bool stage_nof =
+            stage_nof_device_reads && replica.is_nof_replica();
+        if (stage_nof && !client_buffer_allocator_) {
+            results.emplace_back(
+                tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE));
+            continue;
+        }
+        if (replica.is_memory_replica() ||
+            (replica.is_nof_replica() && !stage_nof) ||
             replica.is_shared_kv_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
@@ -10511,7 +10723,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             for (size_t j = 0; j < buffers.size(); ++j) {
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});
             }
-        } else if (replica.is_local_disk_replica() ||
+        } else if (stage_nof || replica.is_local_disk_replica() ||
                    replica.is_disk_replica() || replica.is_dfs_replica()) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
             // (zero-copy). DISK/DFS use a contiguous temp buffer at read time.
@@ -10731,7 +10943,9 @@ RealClient::batch_get_into_multi_buffers_internal(
                                  static_cast<size_t>(op.total_size - offset));
                     void *dst = op.buffers[j];
                     const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                        op.replica.is_dfs_replica()   ? "DFS"
+                        : op.replica.is_nof_replica() ? "NoF"
+                                                      : "DISK";
                     if (auto r = scatter_host_to_maybe_device(
                             dst, src + offset, sz,
                             std::string(replica_type) +
@@ -10757,8 +10971,9 @@ RealClient::batch_get_into_multi_buffers_internal(
             for (auto &[key, op] : valid_local_disk_ops) {
                 if (op.is_local_disk) continue;
                 const auto &replica = op.replica;
-                const char *replica_type =
-                    replica.is_dfs_replica() ? "DFS" : "DISK";
+                const char *replica_type = replica.is_dfs_replica()   ? "DFS"
+                                           : replica.is_nof_replica() ? "NoF"
+                                                                      : "DISK";
                 auto alloc_result =
                     client_buffer_allocator_->allocate(op.total_size);
                 if (!alloc_result) {
@@ -10791,7 +11006,9 @@ RealClient::batch_get_into_multi_buffers_internal(
                     auto &op = valid_local_disk_ops.at(key);
                     auto handle_it = temp_handles.find(key);
                     const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
+                        op.replica.is_dfs_replica()   ? "DFS"
+                        : op.replica.is_nof_replica() ? "NoF"
+                                                      : "DISK";
                     if (!disk_results[di]) {
                         LOG(ERROR)
                             << replica_type << " BatchGet failed for key '"
@@ -10874,6 +11091,7 @@ void RealClient::DummyRegistrationGuard::mark_registered(bool is_local_buffer) {
                                DummyClientHeartbeat{now, !is_local_buffer})
                   .first;
     it->second.last_seen = now;
+    it->second.allow_empty_context = false;
 }
 
 tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
@@ -10888,6 +11106,7 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
         healthy = client->is_ping_healthy();
         auto [it, inserted] = dummy_heartbeats_.try_emplace(client_id);
         it->second.last_seen = std::chrono::steady_clock::now();
+        if (inserted) it->second.allow_empty_context = true;
         needs_remount = inserted || it->second.needs_remount;
         // Existing dummy clients synchronously re-register all buffers after
         // a non-OK ping, then ping again to acknowledge recovery (also with
@@ -10903,25 +11122,33 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
     return PingResponse(view_version_, client_status);
 }
 
-tl::expected<PingResponse, ErrorCode> RealClient::ping_persistent_dummy(
-    const UUID &client_id, bool establish_context) {
+tl::expected<std::pair<UUID, PingResponse>, ErrorCode>
+RealClient::ping_persistent_dummy(const UUID &client_id,
+                                  bool establish_context) {
+    const auto remount = std::make_pair(
+        daemon_id_, PingResponse(view_version_, ClientStatus::NEED_REMOUNT));
     if (establish_context) {
         DummyRegistrationGuard registration(*this, client_id);
-        std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+        std::unique_lock lock(dummy_client_mutex_);
         if (closed_.load() || !client_)
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        // A persistent client can start without a control SHM mapping.
         auto &context = shm_contexts_[client_id];
-        if (context.sessions_closing)
-            return PingResponse(view_version_, ClientStatus::NEED_REMOUNT);
-        context.persistent_dummy = true;
-        registration.mark_registered(/*is_local_buffer=*/true);
+        if (context.sessions_closing) return remount;
+        registration.mark_registered(true);
+        std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+        auto it = dummy_heartbeats_.find(client_id);
+        if (it == dummy_heartbeats_.end()) return remount;
+        it->second.persistent = true;
+    } else {
+        // Regular pings must progress while a registration or drain blocks.
+        std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+        auto it = dummy_heartbeats_.find(client_id);
+        if (it == dummy_heartbeats_.end() || !it->second.persistent)
+            return remount;
     }
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
-    if (!context || !context->persistent_dummy)
-        return PingResponse(view_version_, ClientStatus::NEED_REMOUNT);
-    return ping(client_id);
+    auto response = ping(client_id);
+    if (!response) return tl::unexpected(response.error());
+    return std::make_pair(daemon_id_, *response);
 }
 
 void RealClient::run_dummy_client_monitor_tick() {
@@ -10962,7 +11189,12 @@ void RealClient::run_dummy_client_monitor_tick() {
 
 bool RealClient::try_expire_dummy_client(const UUID &client_id) {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
-    std::unique_lock<std::shared_mutex> shm_lock(dummy_client_mutex_);
+    std::unique_lock exclusive(dummy_client_mutex_, std::defer_lock);
+    std::shared_lock shared(dummy_client_mutex_, std::defer_lock);
+    if (globalConfig().ascend_agent_mode)
+        exclusive.lock();
+    else
+        shared.lock();
     {
         std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
         const auto now = std::chrono::steady_clock::now();
@@ -10987,7 +11219,7 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
     if (globalConfig().ascend_agent_mode) {
         ascend_unmap_shm_locked(client_id);
     } else {
-        unmap_shm_locked(client_id);
+        unmap_shm_locked(client_id, shared);
     }
     return true;
 }
@@ -11059,10 +11291,11 @@ int RealClient::start_ipc_server() {
     return 0;
 }
 
-int RealClient::stop_ipc_server(bool retain_socket_name) {
+int RealClient::stop_ipc_server() {
     if (uds_acceptor_) {
-        uds_acceptor_->stop(retain_socket_name);
+        uds_acceptor_->stop();
         uds_acceptor_.reset();
+        cuda_ipc_workers_.reset();
     }
     return 0;
 }
@@ -11078,19 +11311,35 @@ void RealClient::handle_ipc_cuda_request(UdsConnection &connection,
         return;
     }
     const UUID client_id{request.client_id_first, request.client_id_second};
-    tl::expected<void, ErrorCode> result;
-    if (type == IPC_CUDA_REGISTER) {
-        result = register_cuda_buffer_with_fd(request.dummy_addr,
-                                              request.handle, client_id, fd);
-        ::close(fd);
-    } else if (type == IPC_CUDA_UNREGISTER) {
-        result = unregister_cuda_buffer_internal(request.dummy_addr,
-                                                 request.handle, client_id);
-    } else {
-        result = unmap_shm_internal(client_id);
+    if (daemon_id_ != UUID{request.daemon_id_first, request.daemon_id_second}) {
+        if (fd >= 0) ::close(fd);
+        int status = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+        (void)connection.sendRaw(&status, sizeof(status));
+        return;
     }
-    int status = to_py_ret(result);
-    (void)connection.sendRaw(&status, sizeof(status));
+    if (!cuda_ipc_workers_)
+        cuda_ipc_workers_ = std::make_unique<CudaIpcWorkers>();
+    auto work = [this, client_id, type, request, fd,
+                 reply = std::move(connection)]() mutable {
+        tl::expected<void, ErrorCode> result;
+        if (type == IPC_CUDA_REGISTER) {
+            result = register_cuda_buffer_with_fd(
+                request.dummy_addr, request.handle, client_id, fd);
+            ::close(fd);
+        } else if (type == IPC_CUDA_UNREGISTER) {
+            result = unregister_cuda_buffer_internal(request.dummy_addr,
+                                                     request.handle, client_id);
+        } else {
+            result = unmap_shm_internal(client_id);
+        }
+        int status = to_py_ret(result);
+        if (reply.sendRaw(&status, sizeof(status)) != 0)
+            LOG(WARNING) << "CUDA control reply lost for " << client_id;
+    };
+    if (!cuda_ipc_workers_->Submit(client_id, std::move(work))) {
+        if (fd >= 0) ::close(fd);
+        LOG(ERROR) << "CUDA IPC queue full for " << client_id;
+    }
 }
 
 void RealClient::handle_ipc_shm_register(UdsConnection &connection) {

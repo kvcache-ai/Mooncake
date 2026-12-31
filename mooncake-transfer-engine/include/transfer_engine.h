@@ -200,6 +200,12 @@ class TransferEngine {
     //
     // This five-argument form is the long-standing exported symbol and stays
     // binary compatible: an already built native consumer keeps resolving it.
+    bool supportsExternalDmabuf() const;
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata,
+                            const RegisterMemoryOptions& options);
+
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
@@ -363,7 +369,7 @@ class TransferEngine {
     Status freeBatchID(BatchID batch_id);
 
     // Classic batches relinquished by their owners may still access memory.
-    bool hasPendingBatchCleanup() const;
+    bool hasPendingTransfer(const void* address, size_t length) const;
 
     // Best-effort cancellation of a live batch. Classic TE returns OK and
     // closes the batch to new submissions. Only RDMA observes the flag:

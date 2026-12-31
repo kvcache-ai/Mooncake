@@ -213,6 +213,7 @@ class TcpTransport : public Transport {
 
     bool validateAddress(uint64_t addr, uint64_t size) const;
 
+    bool missingRegistrationConfirmsRemoval() const override { return true; }
     const char *getName() const override { return "tcp"; }
 
    private:

@@ -860,7 +860,7 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool prefer_alloc_in_same_node);
+        bool prefer_alloc_in_same_node, bool stage_nof_device_reads = false);
 
     // Demand-side kick, shared by all get paths: a get headed for LOCAL_DISK
     // fires one promotion attempt for those keys (best-effort, non-blocking,
@@ -1020,8 +1020,8 @@ class RealClient : public PyClient {
         const std::string &segment_name = "") override;
 
     tl::expected<PingResponse, ErrorCode> ping(const UUID &client_id);
-    tl::expected<PingResponse, ErrorCode> ping_persistent_dummy(
-        const UUID &client_id, bool establish_context);
+    tl::expected<std::pair<UUID, PingResponse>, ErrorCode>
+    ping_persistent_dummy(const UUID &client_id, bool establish_context);
 
     async_simple::coro::Lazy<tl::expected<void, ErrorCode>> cold_write_begin(
         const ColdWriteRequest &request);
@@ -1418,38 +1418,41 @@ class RealClient : public PyClient {
         std::shared_ptr<CudaRegisteredAllocation> allocation;
     };
     struct ShmContext {
-        // A persistent client re-establishes this flag after its context
-        // expires.
-        bool persistent_dummy = false;
-        std::unordered_map<uint64_t, CudaRegisteredBuffer> cuda_buffers;
+        // dummy_client_mutex_ pins the table entry. Only this client's
+        // operations must drain before its mappings can be released.
+        std::shared_mutex io_mutex;
+        bool retired = false;
+        std::map<uint64_t, CudaRegisteredBuffer> cuda_buffers;
         SessionState sessions;
         // Closed before cleanup; failed revocations retain this context for
         // retry.
-        bool sessions_closing = false;
+        std::atomic<bool> sessions_closing{false};
         // List of all mapped shared memory for this client
         std::vector<MappedShm> mapped_shms;
         std::shared_ptr<ClientBufferAllocator> client_buffer_allocator =
             nullptr;
         // Buffers held by dummy via acquire_buffer; keyed by dummy address
-        // Acquires pin mappings with dummy_client_mutex_ shared during I/O.
-        // Serialize their inserts here; other accesses hold
-        // dummy_client_mutex_ exclusively.
+        // Readers pin mappings with io_mutex. Handle publication and
+        // release also serialize on handles_mutex.
         std::mutex handles_mutex;
         std::unordered_map<uint64_t, std::shared_ptr<BufferHandle>>
             active_handles;
     };
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
-    // Protected by dummy_client_mutex_. Logical registrations share one MR
-    // and IPC mapping for each physical CUDA allocation, even across Dummies.
+    // Lock order is table, client I/O, then registration. Only control
+    // operations touch the shared import and SHM quarantine registries.
+    std::mutex dummy_registration_mutex_;
+    // Clients aliasing an allocation share one MR and one IPC import.
     std::unordered_map<std::string, std::shared_ptr<CudaRegisteredAllocation>>
         cuda_allocations_;
     // Remember uncertain imports after releasing the client's other resources.
     // An unmap acknowledgement would allow the exporter to free its allocation.
     std::unordered_set<UUID, boost::hash<UUID>> clients_with_quarantined_cuda_;
     bool dummy_cuda_io_pending(const ShmContext &context) const;
-    template <typename T>
-    T confirm_dummy_cuda_io(const ShmContext &context, T result) const;
+    template <typename Buffers, typename Sizes, typename Result>
+    Result confirm_dummy_cuda_io(bool used_cuda, const Buffers &buffers,
+                                 const Sizes &sizes, Result result) const;
     bool retry_dummy_quarantine_locked(const UUID &client_id);
     tl::expected<void, ErrorCode> unregister_cuda_buffer_locked(
         ShmContext &context, uint64_t dummy_addr);
@@ -1479,6 +1482,9 @@ class RealClient : public PyClient {
     // stay mapped until the cleanup retry succeeds (or process exit).
     std::unordered_map<void *, BufferRegistrationRecord>
         registered_buffer_sizes_;
+    // Read-only routing index under registered_buffer_mutex_. Imports do
+    // not participate in Store buffer cleanup or SPDK registration.
+    std::map<uintptr_t, size_t> cuda_import_ranges_;
     std::optional<WritableBufferRegion> local_buffer_region_;
 
     SessionState real_sessions_;
@@ -1538,7 +1544,11 @@ class RealClient : public PyClient {
     ErrorCode cleanup_dummy_sessions(ShmContext &context);
     ErrorCode unregister_dummy_cuda_buffers(ShmContext &context);
     ErrorCode cleanup_session_state(SessionState &sessions);
-    ShmContext *find_open_dummy_context_locked(const UUID &client_id);
+    ShmContext *pin_dummy_context(const UUID &client_id,
+                                  std::shared_lock<std::shared_mutex> &io_lock);
+    ShmContext *start_dummy_context(
+        const UUID &client_id, std::shared_lock<std::shared_mutex> &table_lock,
+        std::shared_lock<std::shared_mutex> &io_lock);
 
     // Dummy VA -> real VA using mapped_shms; last_hit_shm caches locality.
     bool map_dummy_range_in_shm(const MappedShm &shm, uint64_t dummy_addr,
@@ -1549,11 +1559,13 @@ class RealClient : public PyClient {
                                   uint64_t dummy_addr, size_t buf_size,
                                   const MappedShm *&last_hit_shm,
                                   void *&out_real,
-                                  size_t *out_capacity = nullptr) const;
+                                  size_t *out_capacity = nullptr,
+                                  bool *used_cuda = nullptr) const;
 
     bool map_dummy_buffer_range_to_real(const ShmContext &shm_ctx,
                                         uint64_t dummy_addr, size_t dst_offset,
-                                        size_t size, void *&out_real) const;
+                                        size_t size, void *&out_real,
+                                        bool *used_cuda = nullptr) const;
 
     std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>
     get_into_ranges_shm_helper_impl(
@@ -1571,14 +1583,16 @@ class RealClient : public PyClient {
     tl::expected<std::vector<void *>, ErrorCode> map_dummy_addrs_to_real_ptrs(
         const ShmContext &context, const std::vector<uint64_t> &dummy_addrs,
         const std::vector<size_t> &sizes, const UUID &client_id,
-        std::vector<size_t> *capacities = nullptr) const;
+        std::vector<size_t> *capacities = nullptr,
+        bool *used_cuda = nullptr) const;
 
     tl::expected<std::vector<std::vector<void *>>, ErrorCode>
     map_dummy_nested_addrs_to_real_ptrs(
         const ShmContext &context,
         const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        const std::vector<std::string> &keys, const UUID &client_id) const;
+        const std::vector<std::string> &keys, const UUID &client_id,
+        bool *used_cuda = nullptr) const;
 
     // Reject new work once teardown begins; cleanup calls serialize to
     // completion
@@ -1604,6 +1618,9 @@ class RealClient : public PyClient {
     struct DummyClientHeartbeat {
         std::chrono::steady_clock::time_point last_seen;
         bool needs_remount = false;
+        // A zero-pool client can start a session before mapping its first SHM.
+        bool allow_empty_context = false;
+        bool persistent = false;
     };
     // Never hold this mutex while waiting for dummy_client_mutex_ or doing
     // memory registration/teardown. Ping must make progress during those calls.
@@ -1628,8 +1645,10 @@ class RealClient : public PyClient {
         RealClient &owner_;
         UUID client_id_;
     };
-    // Call with dummy_client_mutex_ held exclusively.
-    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
+    // The table pin protects context lifetime through deregistration.
+    tl::expected<void, ErrorCode> unmap_shm_locked(
+        const UUID &client_id, std::shared_lock<std::shared_mutex> &table_lock);
+    // Ascend uses the exclusive table lock.
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);
@@ -1648,9 +1667,13 @@ class RealClient : public PyClient {
 
     // IPC Server members for receiving FD from Dummy Clients
     std::string ipc_socket_path_;
+    const UUID daemon_id_ = generate_uuid();
     std::unique_ptr<UdsAcceptor> uds_acceptor_;
+    // Created by the acceptor, drained after the acceptor joins.
+    class CudaIpcWorkers;
+    std::unique_ptr<CudaIpcWorkers> cuda_ipc_workers_;
     int start_ipc_server();
-    int stop_ipc_server(bool retain_socket_name);
+    int stop_ipc_server();
     // Embedded HTTP server for health-check / metrics
     std::unique_ptr<coro_http::coro_http_server> http_server_;
     int start_http_server(int port);

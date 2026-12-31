@@ -13,6 +13,7 @@
 
 #include "client_metric.h"
 #include "device/cuda_ipc_buffer_handle.h"
+#include <shared_mutex>
 #include "pyclient.h"
 #include "rpc_types.h"
 #include "store_rpc_client_io_context.h"
@@ -29,6 +30,10 @@ class DummyClient : public PyClient {
         std::optional<bool> cuda_ipc_persistent_registration = std::nullopt);
     // Drains in-flight RPCs before the pool member is released (#3909).
     ~DummyClient();
+
+    bool has_pending_cleanup() const override {
+        return cuda_transfer_pending() || local_cleanup_pending_.load();
+    }
 
     bool cuda_transfer_pending() const {
         return cuda_transfer_state_.load() == CudaTransferState::kPending;
@@ -370,12 +375,15 @@ class DummyClient : public PyClient {
     std::atomic<CudaTransferState> cuda_transfer_state_{
         CudaTransferState::kActive};
     ErrorCode drain_failed_cuda_transfer();
-    ErrorCode buffer_rpc_error(ErrorCode error,
+    ErrorCode buffer_rpc_error(bool dispatched, ErrorCode error,
                                std::span<const PreparedBuffer> buffers);
     int unmap_client_locked();
-    mutable std::mutex registered_cuda_buffers_mutex_;
-    std::unordered_map<uintptr_t, CudaBufferRegistration>
-        registered_cuda_buffers_;
+    void mark_cuda_cleanup_pending();
+    // Only control operations serialize on this mutex. Lookups may proceed
+    // while the control operation waits for a daemon acknowledgement.
+    std::mutex cuda_control_mutex_;
+    mutable std::shared_mutex registered_cuda_buffers_mutex_;
+    std::map<uintptr_t, CudaBufferRegistration> registered_cuda_buffers_;
 
     ErrorCode connect(const std::string &server_address);
     tl::expected<PingResponse, ErrorCode> ping_daemon(
@@ -384,9 +392,10 @@ class DummyClient : public PyClient {
     int register_ascend_shm(const ShmHelper::ShmSegment *shm,
                             bool is_local = false);
 
-    int map_shm(const ShmHelper::ShmSegment *shm, bool local);
+    int map_shm(const ShmHelper::ShmSegment *shm, bool local,
+                bool *sent = nullptr);
     int register_shm_via_ipc(const ShmHelper::ShmSegment *shm,
-                             bool is_local = false);
+                             bool is_local = false, bool *sent = nullptr);
 
 #if defined(USE_ASCEND_DIRECT)
     int register_device_buffer_for_reconnect(void *buffer, size_t size);
@@ -408,7 +417,15 @@ class DummyClient : public PyClient {
      */
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
-        Args &&...args);
+        Args &&...args) {
+        bool dispatched = false;
+        return invoke_rpc_tracked<ServiceMethod, ReturnType>(
+            dispatched, std::forward<Args>(args)...);
+    }
+
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_tracked(
+        bool &dispatched, Args &&...args);
 
     /**
      * @brief Generic RPC invocation helper for batch operations
@@ -449,6 +466,8 @@ class DummyClient : public PyClient {
 
     // The client identification.
     const UUID client_id_;
+    // Set once by setup_dummy before the heartbeat thread starts.
+    UUID daemon_id_{};
 
     // Mutex to insure the Connect function is atomic.
     mutable Mutex connect_mutex_;
@@ -481,6 +500,7 @@ class DummyClient : public PyClient {
     std::atomic<bool> connected_{false};
     // A failed close still needs its unmap RPC after connected_ is cleared.
     bool remote_cleanup_pending_ = false;
+    std::atomic<bool> local_cleanup_pending_{false};
 
 #if defined(USE_ASCEND_DIRECT)
     mutable std::mutex external_fabric_registration_mutex_;

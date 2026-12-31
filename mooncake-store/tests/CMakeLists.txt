@@ -579,6 +579,9 @@ if(USE_CUDA)
 endif()
 set_tests_properties(dummy_client_cuda_lifecycle_test PROPERTIES TIMEOUT 90)
 add_store_test(dummy_client_get_buffer_test dummy_client_get_buffer_test.cpp)
+set_tests_properties(
+  dummy_client_get_buffer_test
+  PROPERTIES ENVIRONMENT "GTEST_FILTER=-DummyClientSessionTest.*")
 add_store_test(dummy_client_probe_key_test dummy_client_probe_key_test.cpp)
 add_test(NAME dummy_client_session_test
          COMMAND dummy_client_get_buffer_test

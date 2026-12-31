@@ -64,7 +64,7 @@ class DummyClientCudaLifecycleTest : public ::testing::Test {
                 std::lock_guard lock(events_mutex_);
                 events_.push_back(type);
             }
-            int status = 0;
+            int status = response_.exchange(0);
             if (type == IPC_CUDA_UNMAP_CLIENT && daemon_) {
                 if (!draining_.exchange(true)) drain_requested_.set_value();
                 auto drained = daemon_->unmap_shm_internal(client_.client_id_);
@@ -133,6 +133,8 @@ class DummyClientCudaLifecycleTest : public ::testing::Test {
         worker_ =
             std::async(std::launch::async, [this, reply, ptr, put]() mutable {
                 std::shared_lock lock(daemon_->dummy_client_mutex_);
+                std::shared_lock io_lock(
+                    daemon_->shm_contexts_.at(client_.client_id_).io_mutex);
                 reply.get_context_info()->close();
                 ASSERT_EQ(finish_io_.get_future().wait_for(10s),
                           std::future_status::ready);
@@ -245,6 +247,8 @@ class DummyClientCudaLifecycleTest : public ::testing::Test {
     std::mutex events_mutex_;
     std::vector<IpcRequestType> events_;
     std::atomic<uintptr_t> address_{0};
+    void SetConnected(bool value) { client_.connected_.store(value); }
+    std::atomic<int> response_{0};
     std::atomic<bool> drop_reply_{false};
     std::atomic<bool> delay_register_{false};
     std::promise<void> finish_register_;
@@ -291,6 +295,50 @@ TEST_F(DummyClientCudaLifecycleTest, LostBulkUnmapIsRetriedOnTheOrderedSocket) {
     EXPECT_EQ(client_.tearDownAll(), 0);
     EXPECT_EQ(Events(), (std::vector<IpcRequestType>{IPC_CUDA_UNMAP_CLIENT,
                                                      IPC_CUDA_UNMAP_CLIENT}));
+}
+
+TEST_F(DummyClientCudaLifecycleTest, FirstCloseRequiresConfirmedDrain) {
+    int buffer;
+    SeedRegistration(&buffer, 1);
+    response_ = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+    EXPECT_EQ(client_.tearDownAll(), toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+    EXPECT_TRUE(client_.cuda_transfer_pending());
+    drop_reply_ = true;
+    EXPECT_EQ(client_.tearDownAll(), toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+    EXPECT_TRUE(client_.cuda_transfer_pending());
+    EXPECT_EQ(client_.tearDownAll(), 0);
+    EXPECT_FALSE(client_.cuda_transfer_pending());
+}
+
+TEST_F(DummyClientCudaLifecycleTest, FirstLostCloseKeepsCleanupPending) {
+    int buffer;
+    SeedRegistration(&buffer, 1);
+    drop_reply_ = true;
+    EXPECT_EQ(client_.tearDownAll(), toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+    EXPECT_TRUE(client_.cuda_transfer_pending());
+    EXPECT_EQ(client_.tearDownAll(), 0);
+}
+
+TEST_F(DummyClientCudaLifecycleTest, BusyUnregisterRequiresClose) {
+    int buffer;
+    SeedRegistration(&buffer, 1);
+    response_ = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+    EXPECT_EQ(client_.unregister_buffer(&buffer),
+              toInt(ErrorCode::CUDA_BUFFER_IN_USE));
+    EXPECT_TRUE(client_.cuda_transfer_pending());
+    EXPECT_EQ(client_.tearDownAll(), 0);
+}
+
+TEST_F(DummyClientCudaLifecycleTest, LocalRejectionDoesNotDrain) {
+    int buffer;
+    SeedRegistration(&buffer, 1);
+    SetConnected(false);
+    EXPECT_EQ(client_.batch_get_into({"key"}, {&buffer}, {1}),
+              std::vector<int64_t>{toInt(ErrorCode::RPC_FAIL)});
+    EXPECT_TRUE(Events().empty());
+    SetConnected(true);
+    EXPECT_TRUE(CanTransfer(&buffer));
+    EXPECT_EQ(client_.tearDownAll(), 0);
 }
 
 TEST_F(DummyClientCudaLifecycleTest, BusyBatchReplyRequiresConfirmedDrain) {

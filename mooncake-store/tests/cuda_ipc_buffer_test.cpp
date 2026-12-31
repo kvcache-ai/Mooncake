@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <utility>
+#include <thread>
 
 #include "device/cuda_ipc_buffer.h"
 
@@ -99,6 +100,36 @@ int Export(int fd, void *&allocation) {
     }
     auto handle = mooncake::device::ExportCudaIpcBuffer(allocation, kBytes);
     if (!handle || !handle->has_device_uuid) return 3;
+    int supported = 0;
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
+            &supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
+            handle->device_id) == CUDA_SUCCESS &&
+        supported) {
+        bool replay_ok = false;
+        std::thread reconnect([&] {
+            CUcontext current = nullptr;
+            if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current) !=
+                    CUDA_SUCCESS ||
+                current)
+                return;
+            auto exported =
+                mooncake::device::ExportCudaIpcDmabuf(*handle, allocation);
+            if (!exported) return;
+            close(*exported);
+            if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current) !=
+                    CUDA_SUCCESS ||
+                current)
+                return;
+            auto second =
+                mooncake::device::ExportCudaIpcBuffer(allocation, kBytes);
+            replay_ok = second &&
+                        MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current) ==
+                            CUDA_SUCCESS &&
+                        !current;
+        });
+        reconnect.join();
+        if (!replay_ok) return 5;
+    }
     // An invalid exporter ordinal forces the importer to use the UUID.
     handle->device_id = -1;
     return Transfer(fd, *handle, true) ? 0 : 4;

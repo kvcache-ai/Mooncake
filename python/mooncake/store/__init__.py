@@ -9,6 +9,7 @@ from types import ModuleType
 _CPP_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
+        "CUDA_BUFFER_IN_USE",
         "RangedReadSnapshot",
         "KeyProber",
         "ObjectDataType",
@@ -81,6 +82,7 @@ _CPP_INTERNAL_EXPORTS = frozenset(
 _RS_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
+        "CUDA_BUFFER_IN_USE",
         "MooncakeDistributedStore",
         "MooncakeHostMemAllocator",
         "BufferPool",

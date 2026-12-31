@@ -219,7 +219,8 @@ static bool cuda_buffer_in_use(const std::vector<T>& results) {
 }
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
-tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
+tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc_tracked(
+    bool& dispatched, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -239,6 +240,7 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {
+                    dispatched = true;
                     return client.send_request<ServiceMethod>(
                         std::forward<Args>(args)...);
                 });
@@ -271,15 +273,20 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
     std::span<const PreparedBuffer> buffers, size_t input_size,
     Args&&... args) {
     using Results = std::vector<tl::expected<ResultType, ErrorCode>>;
-    auto response =
-        invoke_rpc<ServiceMethod, Results>(std::forward<Args>(args)...);
-    if (response &&
-        (!cuda_ipc_persistent_registration_ || !cuda_buffer_in_use(*response)))
+    bool dispatched = false;
+    auto response = invoke_rpc_tracked<ServiceMethod, Results>(
+        dispatched, std::forward<Args>(args)...);
+    if (response) {
+        if (cuda_ipc_persistent_registration_ &&
+            cuda_buffer_in_use(*response)) {
+            const auto status = drain_failed_cuda_transfer();
+            for (auto& row : *response)
+                if (cuda_buffer_in_use(row)) row = tl::unexpected(status);
+        }
         return std::move(*response);
-    const auto error =
-        response ? ErrorCode::CUDA_BUFFER_IN_USE : response.error();
-    return Results(input_size,
-                   tl::unexpected(buffer_rpc_error(error, buffers)));
+    }
+    return Results(input_size, tl::unexpected(buffer_rpc_error(
+                                   dispatched, response.error(), buffers)));
 }
 
 DummyClient::DummyClient(std::optional<bool> cuda_ipc_persistent_registration)
@@ -463,13 +470,17 @@ int DummyClient::register_ascend_shm(const ShmHelper::ShmSegment* shm,
     return 0;
 }
 
-int DummyClient::map_shm(const ShmHelper::ShmSegment* shm, bool local) {
-    return globalConfig().ascend_agent_mode ? register_ascend_shm(shm, local)
-                                            : register_shm_via_ipc(shm, local);
+int DummyClient::map_shm(const ShmHelper::ShmSegment* shm, bool local,
+                         bool* sent) {
+    if (globalConfig().ascend_agent_mode) {
+        if (sent) *sent = true;
+        return register_ascend_shm(shm, local);
+    }
+    return register_shm_via_ipc(shm, local, sent);
 }
 
 int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
-                                      bool is_local) {
+                                      bool is_local, bool* sent) {
     if (shm->fd < 0) {
         LOG(ERROR) << "Invalid shm_fd during IPC registration";
         return -1;
@@ -502,6 +513,7 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
                                                      : kInvalidPhysicalDeviceId;
     req.is_local_buffer = is_local;
 
+    if (sent) *sent = true;
     if (connection->sendFd(shm->fd, &req, sizeof(req)) < 0) {
         LOG(ERROR) << "Failed to send FD to RealClient: " << strerror(errno);
         return -1;
@@ -571,6 +583,7 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
     if (cuda_ipc_persistent_registration_) {
         auto result = ping_daemon(true);
         if (!result || result->client_status == ClientStatus::NEED_REMOUNT) {
+            connected_.store(false);
             LOG(ERROR) << "Failed to establish persistent DummyClient context";
             return -1;
         }
@@ -638,7 +651,7 @@ int DummyClient::tearDownAll() {
 
     int cleanup_status = 0;
     {
-        std::lock_guard<std::mutex> lock(registered_cuda_buffers_mutex_);
+        std::lock_guard control(cuda_control_mutex_);
         if (cuda_transfer_pending() || !registered_cuda_buffers_.empty() ||
             remote_cleanup_pending_)
             cleanup_status = unmap_client_locked();
@@ -653,9 +666,9 @@ int DummyClient::tearDownAll() {
         } else if (shm_helper_ && shm_helper_->get_shm(local_buffer_base_) &&
                    shm_helper_->free(local_buffer_base_) != 0) {
             LOG(ERROR) << "Failed to free dummy local shared memory";
-        } else {
-            local_buffer_base_ = nullptr;
+            cleanup_status = toInt(ErrorCode::INTERNAL_ERROR);
         }
+        if (!cleanup_status) local_buffer_base_ = nullptr;
     }
 
     // Cleanup hot cache shm mapping
@@ -678,6 +691,8 @@ int DummyClient::tearDownAll() {
         registered_device_buffers_.clear();
     }
 #endif
+    local_cleanup_pending_.store(cleanup_status ==
+                                 toInt(ErrorCode::INTERNAL_ERROR));
     return cleanup_status;
 }
 
@@ -830,14 +845,16 @@ std::optional<size_t> DummyClient::registered_cuda_buffer_remaining(
     void* buffer) const {
     if (!cuda_ipc_persistent_registration_) return std::nullopt;
     const auto address = reinterpret_cast<uintptr_t>(buffer);
-    std::lock_guard<std::mutex> lock(registered_cuda_buffers_mutex_);
-    if (!connected_.load()) return std::nullopt;
-    for (const auto& [base, registration] : registered_cuda_buffers_) {
-        if (registration.state == CudaRegistrationState::kRegistered &&
-            address >= base && address - base < registration.size) {
-            return registration.size - (address - base);
-        }
-    }
+    std::shared_lock lock(registered_cuda_buffers_mutex_);
+    // During reconnect a valid registration may still exist. Reject at RPC
+    // dispatch so a disconnected client reports RPC_FAIL without a drain.
+    if (cuda_transfer_state_ != CudaTransferState::kActive) return std::nullopt;
+    auto it = registered_cuda_buffers_.upper_bound(address);
+    if (it == registered_cuda_buffers_.begin()) return std::nullopt;
+    const auto& [base, registration] = *std::prev(it);
+    if (registration.state == CudaRegistrationState::kRegistered &&
+        address - base < registration.size)
+        return registration.size - (address - base);
     return std::nullopt;
 }
 
@@ -866,6 +883,8 @@ DummyClient::CudaBufferIpcResult DummyClient::cuda_buffer_ipc_request(
         return {toInt(ErrorCode::RPC_FAIL), false};
     }
     CudaRegisterRequest request{};
+    request.daemon_id_first = daemon_id_.first;
+    request.daemon_id_second = daemon_id_.second;
     request.client_id_first = client_id_.first;
     request.client_id_second = client_id_.second;
     request.dummy_addr = dummy_addr;
@@ -895,21 +914,26 @@ DummyClient::CudaBufferIpcResult DummyClient::register_cuda_via_ipc(
     return result;
 }
 
-ErrorCode DummyClient::drain_failed_cuda_transfer() {
-    std::lock_guard lock(registered_cuda_buffers_mutex_);
-    if (cuda_transfer_state_ == CudaTransferState::kDrained)
-        return ErrorCode::RPC_FAIL;
+void DummyClient::mark_cuda_cleanup_pending() {
     cuda_transfer_state_ = CudaTransferState::kPending;
     ping_scheduler_.RequestStop();
     connected_.store(false);
+}
+
+ErrorCode DummyClient::drain_failed_cuda_transfer() {
+    std::lock_guard control(cuda_control_mutex_);
+    if (cuda_transfer_state_ == CudaTransferState::kDrained)
+        return ErrorCode::RPC_FAIL;
+    mark_cuda_cleanup_pending();
     return unmap_client_locked() == 0 ? ErrorCode::RPC_FAIL
                                       : ErrorCode::CUDA_BUFFER_IN_USE;
 }
 
 ErrorCode DummyClient::buffer_rpc_error(
-    ErrorCode error, std::span<const PreparedBuffer> buffers) {
+    bool dispatched, ErrorCode error, std::span<const PreparedBuffer> buffers) {
     if (error == ErrorCode::CUDA_BUFFER_IN_USE ||
-        ((error == ErrorCode::RPC_FAIL || error == ErrorCode::RPC_TIMEOUT) &&
+        (dispatched &&
+         (error == ErrorCode::RPC_FAIL || error == ErrorCode::RPC_TIMEOUT) &&
          std::any_of(buffers.begin(), buffers.end(),
                      [](const auto& item) { return item.direct_cuda; }))) {
         return drain_failed_cuda_transfer();
@@ -922,7 +946,8 @@ int DummyClient::register_cuda_buffer(void* buffer, size_t size) {
     if (size == 0 || size > std::numeric_limits<uintptr_t>::max() - base) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }
-    std::lock_guard<std::mutex> lock(registered_cuda_buffers_mutex_);
+    std::lock_guard control(cuda_control_mutex_);
+    std::unique_lock lock(registered_cuda_buffers_mutex_);
     if (cuda_transfer_pending()) return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
     if (cuda_transfer_state_ == CudaTransferState::kDrained)
         return toInt(ErrorCode::RPC_FAIL);
@@ -931,8 +956,12 @@ int DummyClient::register_cuda_buffer(void* buffer, size_t size) {
     if (it != registered_cuda_buffers_.end() && it->second.references == 0) {
         // A failed initial request may have installed the MR. Retire it before
         // exporting the allocation currently occupying this address.
+        lock.unlock();
         auto result = cuda_buffer_ipc_request(IPC_CUDA_UNREGISTER, base,
                                               it->second.handle);
+        if (result.status == toInt(ErrorCode::CUDA_BUFFER_IN_USE))
+            mark_cuda_cleanup_pending();
+        lock.lock();
         if (result.status != 0) return result.status;
         registered_cuda_buffers_.erase(it);
         it = registered_cuda_buffers_.end();
@@ -948,24 +977,32 @@ int DummyClient::register_cuda_buffer(void* buffer, size_t size) {
             return 0;
         }
     } else {
-        for (const auto& [other_base, registration] :
-             registered_cuda_buffers_) {
-            if (base < other_base + registration.size &&
-                other_base < base + size) {
-                return toInt(ErrorCode::INVALID_PARAMS);
-            }
-        }
+        auto next = registered_cuda_buffers_.lower_bound(base);
+        if ((next != registered_cuda_buffers_.end() &&
+             next->first < base + size) ||
+            (next != registered_cuda_buffers_.begin() &&
+             base - std::prev(next)->first < std::prev(next)->second.size))
+            return toInt(ErrorCode::INVALID_PARAMS);
+        lock.unlock();
         auto handle = device::ExportCudaIpcBuffer(buffer, size);
+        lock.lock();
         if (!handle) return toInt(handle.error());
         it = registered_cuda_buffers_
                  .emplace(base, CudaBufferRegistration{size, *handle})
                  .first;
     }
+    lock.unlock();
     auto result = register_cuda_via_ipc(base, it->second.handle);
+    lock.lock();
+    if (result.status == toInt(ErrorCode::CUDA_BUFFER_IN_USE))
+        mark_cuda_cleanup_pending();
     if (result.status == 0) {
         it->second.state = CudaRegistrationState::kRegistered;
         ++it->second.references;
-    } else if (!result.sent && it->second.references == 0) {
+    } else if (it->second.references == 0 &&
+               (!result.sent ||
+                result.status == toInt(ErrorCode::INVALID_PARAMS) ||
+                result.status == toInt(ErrorCode::NOT_SUPPORTED))) {
         registered_cuda_buffers_.erase(it);
     }
     return result.status;
@@ -973,7 +1010,8 @@ int DummyClient::register_cuda_buffer(void* buffer, size_t size) {
 
 std::optional<int> DummyClient::unregister_cuda_buffer(void* buffer) {
     const auto base = reinterpret_cast<uintptr_t>(buffer);
-    std::lock_guard<std::mutex> lock(registered_cuda_buffers_mutex_);
+    std::lock_guard control(cuda_control_mutex_);
+    std::unique_lock lock(registered_cuda_buffers_mutex_);
     auto it = registered_cuda_buffers_.find(base);
     if (it == registered_cuda_buffers_.end()) return std::nullopt;
     if (cuda_transfer_state_ == CudaTransferState::kPending)
@@ -985,16 +1023,21 @@ std::optional<int> DummyClient::unregister_cuda_buffer(void* buffer) {
     // The daemon may release the MR even when we lose its reply. Keep the
     // handle for a retry and stop exposing this address to transfers/replay.
     it->second.state = CudaRegistrationState::kReleasing;
+    lock.unlock();
     auto result =
         cuda_buffer_ipc_request(IPC_CUDA_UNREGISTER, base, it->second.handle);
+    if (result.status == toInt(ErrorCode::CUDA_BUFFER_IN_USE))
+        mark_cuda_cleanup_pending();
+    lock.lock();
     if (result.status == 0) registered_cuda_buffers_.erase(it);
     return result.status;
 }
 
 int DummyClient::reregister_cuda_buffers() {
-    std::lock_guard<std::mutex> lock(registered_cuda_buffers_mutex_);
+    std::lock_guard control(cuda_control_mutex_);
+    std::unique_lock lock(registered_cuda_buffers_mutex_);
     if (cuda_transfer_state_ != CudaTransferState::kActive)
-        return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        return 0;  // No registrations are eligible for replay during drain.
     auto last_ping = std::chrono::steady_clock::now();
     for (auto& [base, registration] : registered_cuda_buffers_) {
         if (registration.references == 0 ||
@@ -1002,14 +1045,18 @@ int DummyClient::reregister_cuda_buffers() {
             continue;
         }
         registration.state = CudaRegistrationState::kUnconfirmed;
+        lock.unlock();
         auto result = register_cuda_via_ipc(base, registration.handle);
+        lock.lock();
         if (result.status != 0) return result.status;
         registration.state = CudaRegistrationState::kRegistered;
         // Replay runs on the heartbeat thread. Renew the context while a
         // large pool's multiple registrations are being restored.
         if (std::chrono::steady_clock::now() - last_ping >=
             std::chrono::seconds(DEFAULT_CLIENT_LIVE_TTL_SEC / 2)) {
+            lock.unlock();
             auto ping = ping_daemon();
+            lock.lock();
             if (!ping || ping->client_status != ClientStatus::OK)
                 return toInt(ErrorCode::RPC_FAIL);
             last_ping = std::chrono::steady_clock::now();
@@ -1074,7 +1121,7 @@ DummyClient::prepare_ranged_read_buffer(
         return PreparedBuffer{nullptr, nullptr, 0, nullptr};
     }
     if (auto remaining = registered_cuda_buffer_remaining(buffer)) {
-        return prepare_buffer(buffer, *remaining, false);
+        return PreparedBuffer{buffer, buffer, *remaining, nullptr, true};
     }
 #if defined(USE_ASCEND_DIRECT)
     if (auto remaining = registered_ascend_buffer_remaining(buffer)) {
@@ -1175,28 +1222,29 @@ DummyClient::prepare_multi_buffers(
 }
 
 int64_t DummyClient::unregister_shm() {
-    std::lock_guard lock(registered_cuda_buffers_mutex_);
+    std::lock_guard control(cuda_control_mutex_);
     return unmap_client_locked();
 }
 
 // The daemon's exclusive unmap waits for active handlers and removes the
 // mappings used to translate requests that have not started yet.
 int DummyClient::unmap_client_locked() {
-    std::lock_guard lock(shm_mutex_);
     if (cuda_transfer_pending() || !registered_cuda_buffers_.empty()) {
-        for (auto& [address, registration] : registered_cuda_buffers_)
-            registration.state = CudaRegistrationState::kReleasing;
-        const int rc =
-            cuda_buffer_ipc_request(IPC_CUDA_UNMAP_CLIENT, 0, {}).status;
-        if (rc != 0)
-            return cuda_transfer_pending()
-                       ? toInt(ErrorCode::CUDA_BUFFER_IN_USE)
-                       : rc;
-        registered_cuda_buffers_.clear();
-        if (cuda_transfer_pending()) {
-            cuda_transfer_state_ = CudaTransferState::kDrained;
-            remote_cleanup_pending_ = false;
+        {
+            std::unique_lock lock(registered_cuda_buffers_mutex_);
+            for (auto& [address, registration] : registered_cuda_buffers_)
+                registration.state = CudaRegistrationState::kReleasing;
         }
+        auto result = cuda_buffer_ipc_request(IPC_CUDA_UNMAP_CLIENT, 0, {});
+        if (result.status != 0) {
+            // Even a failed connect leaves the previous import unaccounted for.
+            mark_cuda_cleanup_pending();
+            return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+        }
+        std::unique_lock lock(registered_cuda_buffers_mutex_);
+        registered_cuda_buffers_.clear();
+        if (cuda_transfer_pending())
+            cuda_transfer_state_ = CudaTransferState::kDrained;
     } else {
         auto result =
             globalConfig().ascend_agent_mode
@@ -1205,10 +1253,14 @@ int DummyClient::unmap_client_locked() {
                 : invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
         if (!result) return toInt(result.error());
     }
+    std::lock_guard lock(shm_mutex_);
     registered_shms_.clear();
     std::erase_if(pending_session_staging_, [this](void* address) {
         return shm_helper_->free(address) == 0;
     });
+    if (!pending_session_staging_.empty())
+        return toInt(ErrorCode::INTERNAL_ERROR);
+    remote_cleanup_pending_ = false;
     return 0;
 }
 
@@ -1512,11 +1564,17 @@ int DummyClient::upsert_from(const std::string& key, void* buffer, size_t size,
     auto prepared = prepare_buffer(buffer, size, true);
     if (!prepared) return toInt(ErrorCode::INVALID_PARAMS);
     const uint64_t dummy_addr = reinterpret_cast<uint64_t>(prepared->dummy);
-    const int rc =
-        invoke_observed_void_rpc<&RealClient::upsert_from_dummy_helper>(
-            TransferOperationKind::kWrite, "upsert_from", size, false, key,
-            dummy_addr, size, config, client_id_);
-    return toInt(buffer_rpc_error(static_cast<ErrorCode>(rc), {&*prepared, 1}));
+    bool dispatched = false;
+    const auto start = std::chrono::steady_clock::now();
+    auto result =
+        invoke_rpc_tracked<&RealClient::upsert_from_dummy_helper, void>(
+            dispatched, key, dummy_addr, size, config, client_id_);
+    if (!result)
+        return toInt(
+            buffer_rpc_error(dispatched, result.error(), {&*prepared, 1}));
+    ObserveTransferMetric(TransferOperationKind::kWrite, "upsert_from", size,
+                          elapsed_us_since(start), false);
+    return 0;
 }
 
 std::vector<int> DummyClient::batch_upsert_from(
@@ -1836,11 +1894,13 @@ int64_t DummyClient::get_into(const std::string& key, void* buffer,
     if (!prepared) return toInt(ErrorCode::INVALID_PARAMS);
     const uint64_t dummy_addr = reinterpret_cast<uint64_t>(prepared->dummy);
     const auto start_time = std::chrono::steady_clock::now();
-    auto result = invoke_rpc<&RealClient::get_into_range_shm_helper,
-                             tl::expected<int64_t, ErrorCode>>(
-        key, dummy_addr, 0, 0, size, true, true, client_id_);
+    bool dispatched = false;
+    auto result = invoke_rpc_tracked<&RealClient::get_into_range_shm_helper,
+                                     tl::expected<int64_t, ErrorCode>>(
+        dispatched, key, dummy_addr, 0, 0, size, true, true, client_id_);
     if (!result || !*result)
-        return toInt(buffer_rpc_error(result ? result->error() : result.error(),
+        return toInt(buffer_rpc_error(dispatched,
+                                      result ? result->error() : result.error(),
                                       {&*prepared, 1}));
 
     const int64_t bytes_read = **result;
@@ -1914,23 +1974,25 @@ std::vector<std::vector<std::vector<int64_t>>> DummyClient::get_into_ranges(
     const auto start_time = std::chrono::steady_clock::now();
     using RangedReadResults =
         std::vector<std::vector<std::vector<tl::expected<int64_t, ErrorCode>>>>;
+    bool dispatched = false;
     auto internal_results =
         requires_staging
-            ? invoke_rpc<&RealClient::get_into_ranges_staged_shm_helper,
-                         RangedReadResults>(
-                  dummy_buffers, dummy_buffer_sizes, all_keys,
+            ? invoke_rpc_tracked<&RealClient::get_into_ranges_staged_shm_helper,
+                                 RangedReadResults>(
+                  dispatched, dummy_buffers, dummy_buffer_sizes, all_keys,
                   dummy_dst_offsets, all_src_offsets, all_sizes,
                   cached_query_results, device_id_, client_id_)
-            : invoke_rpc<&RealClient::get_into_ranges_shm_helper,
-                         RangedReadResults>(
-                  dummy_buffers, all_keys, all_dst_offsets, all_src_offsets,
-                  all_sizes, cached_query_results, device_id_, client_id_);
+            : invoke_rpc_tracked<&RealClient::get_into_ranges_shm_helper,
+                                 RangedReadResults>(
+                  dispatched, dummy_buffers, all_keys, all_dst_offsets,
+                  all_src_offsets, all_sizes, cached_query_results, device_id_,
+                  client_id_);
 
     if (!internal_results) {
         LOG(ERROR) << "get_into_ranges RPC failed";
         return build_ranged_read_error_results(
             buffers.size(), all_keys, all_dst_offsets,
-            buffer_rpc_error(internal_results.error(), prepared));
+            buffer_rpc_error(dispatched, internal_results.error(), prepared));
     }
     if (cuda_ipc_persistent_registration_ &&
         cuda_buffer_in_use(*internal_results))
@@ -2038,22 +2100,6 @@ std::vector<int> DummyClient::batch_put_from(
     const std::vector<size_t>& sizes, const ReplicateConfig& config) {
     if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
         return std::vector<int>(keys.size(), toInt(ErrorCode::INVALID_PARAMS));
-    }
-    if (cuda_ipc_persistent_registration_ &&
-        std::any_of(buffer_ptrs.begin(), buffer_ptrs.end(), [this](void* ptr) {
-            return registered_cuda_buffer_remaining(ptr).has_value();
-        })) {
-        // Use the same positional rows and placement policy as CUDA IPC
-        // writes, with each persistent address translated by the daemon.
-        std::vector<std::vector<void*>> rows;
-        std::vector<std::vector<size_t>> row_sizes;
-        rows.reserve(keys.size());
-        row_sizes.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            rows.push_back({buffer_ptrs[i]});
-            row_sizes.push_back({sizes[i]});
-        }
-        return batch_put_from_multi_buffers(keys, rows, row_sizes, config);
     }
     if (can_export_cuda_buffers(buffer_ptrs, sizes)) {
         if (auto payloads = try_export_cuda_ipc_buffers(buffer_ptrs, sizes);
@@ -2290,9 +2336,15 @@ std::vector<int> DummyClient::transfer_session_ranges(
         address = alloc_from_mem_pool(capacity);
         if (!address) return fail(ErrorCode::NO_AVAILABLE_HANDLE);
         auto shm = shm_helper_->get_shm(reinterpret_cast<void*>(address));
-        if (map_shm(shm.get(), false) != 0) {
-            // A late registration can still refer to this VA. Leave it
-            // reserved.
+        bool sent = false;
+        if (!shm || map_shm(shm.get(), false, &sent) != 0) {
+            // Before dispatch the address is ours to recycle. Otherwise wait
+            // for a confirmed client unmap before releasing the reservation.
+            void* buffer = reinterpret_cast<void*>(address);
+            if (sent || shm_helper_->free(buffer) != 0) {
+                std::lock_guard lock(shm_mutex_);
+                pending_session_staging_.push_back(buffer);
+            }
             return fail(ErrorCode::RPC_FAIL);
         }
     }
@@ -2324,14 +2376,19 @@ std::vector<int> DummyClient::transfer_session_ranges(
     }
 
     const auto start_time = std::chrono::steady_clock::now();
+    bool dispatched = false;
     auto response =
-        invoke_rpc<&RealClient::execute_dummy_session_ranges, std::vector<int>>(
-            keys, addresses, all_sizes, all_offsets, device_id_, client_id_,
-            is_write);
-    if ((direct_cuda && !response) ||
-        (cuda_ipc_persistent_registration_ && response &&
-         cuda_buffer_in_use(*response)))
+        invoke_rpc_tracked<&RealClient::execute_dummy_session_ranges,
+                           std::vector<int>>(dispatched, keys, addresses,
+                                             all_sizes, all_offsets, device_id_,
+                                             client_id_, is_write);
+    if (direct_cuda && dispatched && !response) {
         response = tl::unexpected(drain_failed_cuda_transfer());
+    } else if (direct_cuda && response && cuda_buffer_in_use(*response)) {
+        const int status = toInt(drain_failed_cuda_transfer());
+        for (auto& row : *response)
+            if (row == toInt(ErrorCode::CUDA_BUFFER_IN_USE)) row = status;
+    }
     auto reply = session_results(std::move(response), keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         if (results[i] < 0) continue;
@@ -2356,14 +2413,15 @@ std::vector<int> DummyClient::transfer_session_ranges(
     }
     // A transport failure can leave the handler or a lower-level transfer
     // using staging. Unmapping the client reclaims these allocations.
-    const bool uncertain = std::any_of(reply.begin(), reply.end(), [](int rc) {
-        return rc == toInt(ErrorCode::RPC_FAIL) ||
-               rc == toInt(ErrorCode::CUDA_BUFFER_IN_USE) ||
-               rc == toInt(ErrorCode::RPC_TIMEOUT) ||
-               rc == toInt(ErrorCode::TRANSFER_FAIL) ||
-               rc == toInt(ErrorCode::WRITE_FAIL) ||
-               rc == toInt(ErrorCode::INTERNAL_ERROR);
-    });
+    const bool uncertain =
+        dispatched && std::any_of(reply.begin(), reply.end(), [](int rc) {
+            return rc == toInt(ErrorCode::RPC_FAIL) ||
+                   rc == toInt(ErrorCode::CUDA_BUFFER_IN_USE) ||
+                   rc == toInt(ErrorCode::RPC_TIMEOUT) ||
+                   rc == toInt(ErrorCode::TRANSFER_FAIL) ||
+                   rc == toInt(ErrorCode::WRITE_FAIL) ||
+                   rc == toInt(ErrorCode::INTERNAL_ERROR);
+        });
     if (pooled && !uncertain) {
         (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(address,
                                                                   client_id_);
@@ -2374,9 +2432,7 @@ std::vector<int> DummyClient::transfer_session_ranges(
             auto unmapped =
                 invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
                     address, client_id_);
-            // An unconfirmed unregister can still arrive after client teardown.
-            // Keep its VA reserved; only a confirmed unregister permits reuse.
-            retry_free = unmapped && shm_helper_->free(buffer) != 0;
+            retry_free = !unmapped || shm_helper_->free(buffer) != 0;
         }
         if (retry_free) {
             std::lock_guard lock(shm_mutex_);
@@ -2776,8 +2832,17 @@ tl::expected<QueryTaskResponse, ErrorCode> DummyClient::query_task(
 tl::expected<PingResponse, ErrorCode> DummyClient::ping_daemon(
     bool establish_context) {
     if (cuda_ipc_persistent_registration_) {
-        return invoke_rpc<&RealClient::ping_persistent_dummy, PingResponse>(
+        auto response = invoke_rpc<&RealClient::ping_persistent_dummy,
+                                   std::pair<UUID, PingResponse>>(
             client_id_, establish_context);
+        if (!response) return tl::unexpected(response.error());
+        if (daemon_id_ == UUID{}) daemon_id_ = response->first;
+        if (response->first != daemon_id_) {
+            LOG_EVERY_N(ERROR, 10)
+                << "Persistent CUDA daemon changed for " << client_id_;
+            return tl::unexpected(ErrorCode::RPC_FAIL);
+        }
+        return response->second;
     }
     return invoke_rpc<&RealClient::ping, PingResponse>(client_id_);
 }
@@ -2865,7 +2930,7 @@ TimerScheduler::Duration DummyClient::run_ping_tick() {
         auto check_rpc = ping_daemon();
         if (check_rpc.has_value() &&
             check_rpc.value().client_status == ClientStatus::OK) {
-            std::lock_guard lock(registered_cuda_buffers_mutex_);
+            std::lock_guard control(cuda_control_mutex_);
             if (cuda_transfer_state_ != CudaTransferState::kActive)
                 return TimerScheduler::Duration::zero();
             LOG(INFO) << "RPC connection restored";

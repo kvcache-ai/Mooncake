@@ -141,6 +141,12 @@ class TransferEngineImpl {
 
     void releaseFailedRegistrationBuffer(TransferEngine::OwnedBuffer buffer);
 
+    bool supportsExternalDmabuf() const;
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata,
+                            const RegisterMemoryOptions& options);
+
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
@@ -232,8 +238,9 @@ class TransferEngineImpl {
         return multi_transports_->allocateBatchID(batch_size);
     }
 
-    bool hasPendingBatchCleanup() const {
-        return multi_transports_ && multi_transports_->hasPendingBatchCleanup();
+    bool hasPendingTransfer(const void* address, size_t length) const {
+        return multi_transports_ &&
+               multi_transports_->hasPendingTransfer(address, length);
     }
 
     Status freeBatchID(BatchID batch_id) {

@@ -143,6 +143,8 @@ TEST(UdsTransportTest, SendsFdFromClientToServer) {
         uint32_t marker = 0;
         int fd = connection.recvFd(&marker, sizeof(marker));
         ASSERT_GE(fd, 0);
+        EXPECT_EQ(fcntl(connection.fd(), F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
+        EXPECT_EQ(fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
         EXPECT_EQ(marker, 7u);
         EXPECT_EQ(readFdContent(fd), "client-to-server");
         close(fd);
@@ -244,7 +246,7 @@ TEST(UdsTransportTest, StopWakesAcceptLoop) {
     EXPECT_FALSE(connector.connect());
 }
 
-TEST(UdsTransportTest, QuarantinedNameRejectsConnectionsAndRebindUntilExit) {
+TEST(UdsTransportTest, StoppedAcceptorReleasesNameBeforeProcessExit) {
     const auto name = testSocketPath("quarantine");
     const pid_t owner = fork();
     ASSERT_GE(owner, 0);
@@ -253,11 +255,11 @@ TEST(UdsTransportTest, QuarantinedNameRejectsConnectionsAndRebindUntilExit) {
             UdsAcceptor acceptor(name);
             acceptor.registerHandler([](UdsConnection &) {});
             if (!acceptor.start()) _exit(1);
-            acceptor.stop(/*retain_socket_name=*/true);
+            acceptor.stop();
         }
         UdsAcceptor replacement(name);
         replacement.registerHandler([](UdsConnection &) {});
-        if (UdsConnector(name).connect() || replacement.start()) _exit(2);
+        if (UdsConnector(name).connect() || !replacement.start()) _exit(2);
         _exit(0);
     }
     int status = 0;
@@ -425,7 +427,7 @@ TEST_P(RealClientBacklogTest, PassesEnvironmentBacklogToAcceptor) {
     } else {
         EXPECT_EQ(queued, 8u);
     }
-    client.stop_ipc_server(false);
+    client.stop_ipc_server();
 }
 
 INSTANTIATE_TEST_SUITE_P(Environment, RealClientBacklogTest,

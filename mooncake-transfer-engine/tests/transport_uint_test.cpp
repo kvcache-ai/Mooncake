@@ -44,7 +44,6 @@
 #include "transfer_engine_c.h"
 #include "transfer_engine_impl.h"
 #include "task_congestion_status.h"
-#include "transport/rdma_transport/rdma_context.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
 #include "tent/common/config.h"
@@ -1289,16 +1288,21 @@ TEST_F(TransportTest, RealSliceTimeoutDefersBatchCleanup) {
     auto batch_id = multi_transport.allocateBatchID(1);
     auto* slice = TransferEngineImplTestPeer::prepareAgedSliceBatch(
         multi_transport, batch_id, /*slice_age_ns=*/2'000'000'000LL);
+    std::array<char, 16> region{};
+    slice->source_addr = region.data() + 4;
+    slice->length = 8;
 
     Transport::TransferStatus status;
     ASSERT_EQ(multi_transport.getTransferStatus(batch_id, 0, status),
               Status::OK());
     EXPECT_EQ(status.s, Transport::TransferStatusEnum::TIMEOUT);
 
-    EXPECT_FALSE(multi_transport.hasPendingBatchCleanup());
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
     Status free_status = multi_transport.freeBatchID(batch_id);
     EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
-    EXPECT_TRUE(multi_transport.hasPendingBatchCleanup());
+    EXPECT_TRUE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data(), 4));
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 12, 4));
     EXPECT_EQ(free_status.ToString(),
               "BatchCleanupDeferred: BatchID is invalid because cleanup has "
               "been deferred");
@@ -1317,7 +1321,7 @@ TEST_F(TransportTest, RealSliceTimeoutDefersBatchCleanup) {
     }
     EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
                                                                batch_id));
-    EXPECT_FALSE(multi_transport.hasPendingBatchCleanup());
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
 }
 
 TEST_F(TransportTest, TimedOutBatchIsReclaimedAfterCallbacksFinish) {
@@ -1778,12 +1782,14 @@ TEST_F(TransportTest, MemoryRegistrationReuseKeepsCudaImportsExclusive) {
     std::array<char, 192> allocation{};
     auto* base = allocation.data();
     auto registerImport = [&](char* addr) {
-        // TCP leaves the descriptor untouched; only the import marker matters.
-        RdmaContext::setExternalDmabufForThread(0);
-        int result = engine.registerLocalMemory(addr, 64);
-        RdmaContext::setExternalDmabufForThread(-1);
-        return result;
+        return engine.registerLocalMemory(
+            addr, 64, kWildcardLocation, true, true,
+            RegisterMemoryOptions{.exclusive = true});
     };
+    EXPECT_EQ(engine.registerLocalMemory(
+                  base, 64, kWildcardLocation, true, true,
+                  RegisterMemoryOptions{.dmabuf_fd = 0, .exclusive = true}),
+              ERR_NOT_IMPLEMENTED);
     ASSERT_EQ(registerImport(base), 0);
     ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
     ASSERT_EQ(registerImport(base + 64), 0);

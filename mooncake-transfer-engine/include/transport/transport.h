@@ -42,6 +42,13 @@
 
 namespace mooncake {
 
+struct RegisterMemoryOptions {
+    // Borrowed only for the synchronous call. An imported allocation must
+    // remain exclusively owned until the last transport confirms removal.
+    int dmabuf_fd = -1;
+    bool exclusive = false;
+};
+
 class RdmaEndPoint;
 class RdmaRegistrationLease;
 class TransferMetadata;
@@ -1051,6 +1058,19 @@ class Transport {
                                     const std::string &location,
                                     bool remote_accessible,
                                     bool update_metadata = true) = 0;
+
+    virtual bool supportsExternalDmabuf() const { return false; }
+    virtual bool missingRegistrationConfirmsRemoval() const { return false; }
+
+    virtual int registerLocalMemory(void *addr, size_t length,
+                                    const std::string &location,
+                                    bool remote_accessible,
+                                    bool update_metadata,
+                                    const RegisterMemoryOptions &options) {
+        if (options.dmabuf_fd >= 0) return ERR_NOT_IMPLEMENTED;
+        return registerLocalMemory(addr, length, location, remote_accessible,
+                                   update_metadata);
+    }
 
     virtual int unregisterLocalMemory(void *addr,
                                       bool update_metadata = true) = 0;

@@ -154,7 +154,7 @@ class TransferEngineImplTestPeer : public TransferEngineImpl {
         std::map<std::string, std::shared_ptr<Transport>> transports) {
         metadata_ = std::move(metadata);
         multi_transports_ =
-            std::make_shared<MultiTransport>(metadata_, local_server_name_);
+            std::make_unique<MultiTransport>(metadata_, local_server_name_);
         multi_transports_->transport_map_ = std::move(transports);
     }
 };
@@ -227,6 +227,9 @@ class MissingRegistrationTransport : public RdmaTransport {
     }
 
     const char *getName() const override { return name_; }
+    bool missingRegistrationConfirmsRemoval() const override {
+        return std::string_view(name_) == "tcp";
+    }
     int registerLocalMemory(void *, size_t, const std::string &, bool,
                             bool) override {
         return 0;
@@ -421,10 +424,9 @@ TEST_F(RdmaUnregisterRepublishTest, ReuseRetainsUnconfirmedCudaImport) {
     auto missing =
         std::make_shared<MissingRegistrationTransport>("efa", metadata_);
     TransferEngineImplTestPeer engine(metadata_, {{"efa", missing}});
-    RdmaContext::setExternalDmabufForThread(0);
     int result =
-        engine.registerLocalMemory(addrA(), kLen, "cpu:0", true, false);
-    RdmaContext::setExternalDmabufForThread(-1);
+        engine.registerLocalMemory(addrA(), kLen, "cpu:0", true, false,
+                                   RegisterMemoryOptions{.exclusive = true});
     ASSERT_EQ(result, 0);
     ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
     EXPECT_EQ(engine.unregisterLocalMemory(addrA(), true), ERR_CONTEXT);

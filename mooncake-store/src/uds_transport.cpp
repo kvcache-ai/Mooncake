@@ -354,7 +354,11 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
 
     ssize_t received = 0;
     while (true) {
+#ifdef MSG_CMSG_CLOEXEC
+        received = recvmsg(fd_, &msg, MSG_CMSG_CLOEXEC);
+#else
         received = recvmsg(fd_, &msg, 0);
+#endif
         if (received < 0 && errno == EINTR) continue;
         if (received <= 0) return -1;
         break;
@@ -372,6 +376,12 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
             ::close(received_fd);
             return -1;
         }
+#ifndef MSG_CMSG_CLOEXEC
+        if (fcntl(received_fd, F_SETFD, FD_CLOEXEC) < 0) {
+            ::close(received_fd);
+            return -1;
+        }
+#endif
         return received_fd;
     }
     return -1;
@@ -481,7 +491,7 @@ tl::expected<void, std::string> UdsAcceptor::start(int backlog) {
     return {};
 }
 
-void UdsAcceptor::stop(bool retain_socket_name) {
+void UdsAcceptor::stop() {
     if (!running_.exchange(false)) return;
     // Remove the path while still listening: once the listener closes, a
     // successor could treat the file as stale and rebind it, and unlinking
@@ -495,18 +505,7 @@ void UdsAcceptor::stop(bool retain_socket_name) {
     }
     if (thread_.joinable()) thread_.join();
     if (listen_fd_ >= 0) {
-        if (retain_socket_name) {
-            // Keep the name reserved until process exit. Abstract names are
-            // held by the shut-down socket, filesystem names by the flock.
-            LOG(ERROR) << "Retaining IPC address for quarantined CUDA memory: "
-                       << socket_name_;
-            if (lock_fd_ >= 0) {
-                ::close(listen_fd_);
-                lock_fd_ = -1;
-            }
-        } else {
-            ::close(listen_fd_);
-        }
+        ::close(listen_fd_);
         listen_fd_ = -1;
     }
     // Release last, after the path is gone, so a successor that takes the lock
@@ -516,7 +515,15 @@ void UdsAcceptor::stop(bool retain_socket_name) {
 
 void UdsAcceptor::acceptLoop() {
     while (running_.load()) {
+#if defined(__linux__)
+        int client_sock = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+#else
         int client_sock = accept(listen_fd_, nullptr, nullptr);
+        if (client_sock >= 0 && fcntl(client_sock, F_SETFD, FD_CLOEXEC) < 0) {
+            ::close(client_sock);
+            client_sock = -1;
+        }
+#endif
         if (client_sock < 0) {
             if (running_.load()) {
                 LOG(ERROR) << "Accept failed: " << strerror(errno);

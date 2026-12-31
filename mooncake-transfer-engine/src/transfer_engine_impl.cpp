@@ -36,7 +36,6 @@
 #include "common.h"
 #include "error.h"
 #include "transport/transport.h"
-#include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_twosided/rdma_twosided_transport.h"
 #include "transport/shm_transport/shm_transport.h"
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
@@ -669,11 +668,14 @@ int TransferEngineImpl::freeEngine() {
     return 0;
 }
 
-// TCP and SHM remove only a descriptor. Classic RDMA also tracks pending
-// MR deregistration. Other backends may lose the descriptor before the MR.
-static bool missingRegistrationConfirmsRemoval(std::string_view transport) {
-    return transport == "tcp" || transport == "shm" || transport == "rdma" ||
-           transport == "rdma_twosided";
+bool TransferEngineImpl::supportsExternalDmabuf() const {
+    if (!multi_transports_) return false;
+    auto transports = multi_transports_->listTransports();
+    return !transports.empty() &&
+           std::all_of(transports.begin(), transports.end(),
+                       [](auto* transport) {
+                           return transport->supportsExternalDmabuf();
+                       });
 }
 
 static bool supportsRegistrationReuse(const std::string& proto) {
@@ -935,7 +937,6 @@ int TransferEngineImpl::registerReusableMemory(
     const std::vector<BufferEntry>& buffers, const std::string& location) {
     std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
     retryFailedRollbacks();
-    const bool importing = RdmaContext::hasExternalDmabufForThread();
     std::vector<BufferEntry> new_buffers;
     std::vector<uintptr_t> bases;
     std::set<uintptr_t> addresses;
@@ -955,8 +956,7 @@ int TransferEngineImpl::registerReusableMemory(
                     if (region.releasing) return ERR_CONTEXT;
                     if (region.location != location)
                         return ERR_INVALID_ARGUMENT;
-                    if (region.exclusive || importing ||
-                        !region.remote_accessible)
+                    if (region.exclusive || !region.remote_accessible)
                         return ERR_ADDRESS_OVERLAPPED;
                     bases.push_back(base);
                     continue;
@@ -972,7 +972,9 @@ int TransferEngineImpl::registerReusableMemory(
     }
     std::unique_lock<std::shared_mutex> lock(mutex_);
     for (size_t i = 0; i < buffers.size(); ++i) {
-        ++local_memory_regions_.at(bases[i]).users;
+        auto region = local_memory_regions_.find(bases[i]);
+        if (region == local_memory_regions_.end()) return ERR_CONTEXT;
+        ++region->second.users;
         ++registration_users_[reinterpret_cast<uintptr_t>(buffers[i].addr)];
     }
     return 0;
@@ -1030,11 +1032,12 @@ int TransferEngineImpl::releaseReusableRegions(
         for (auto addr : regions) {
             int ret = transport->unregisterLocalMemory(addr, false);
             if (ret == ERR_ADDRESS_NOT_REGISTERED) {
-                if (missingRegistrationConfirmsRemoval(transport->getName()))
-                    continue;
+                if (transport->missingRegistrationConfirmsRemoval()) continue;
                 std::shared_lock lock(mutex_);
-                if (!local_memory_regions_.at(reinterpret_cast<uintptr_t>(addr))
-                         .exclusive)
+                auto region = local_memory_regions_.find(
+                    reinterpret_cast<uintptr_t>(addr));
+                if (region != local_memory_regions_.end() &&
+                    !region->second.exclusive)
                     continue;
                 ret = ERR_CONTEXT;
             }
@@ -1075,8 +1078,25 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,
                                             bool update_metadata) {
-    if (memory_registration_reuse_)
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata, {});
+}
+
+int TransferEngineImpl::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata,
+    const RegisterMemoryOptions& options) {
+    if (options.dmabuf_fd >= 0) {
+        if (!supportsExternalDmabuf()) return ERR_NOT_IMPLEMENTED;
+        if (!options.exclusive) return ERR_INVALID_ARGUMENT;
+    }
+    if (memory_registration_reuse_ && !options.exclusive)
         return registerReusableMemory({{addr, length}}, location);
+    std::unique_lock transaction(registration_reuse_mutex_, std::defer_lock);
+    if (memory_registration_reuse_) {
+        transaction.lock();
+        retryFailedRollbacks();
+    }
     if (length == 0) {
         LOG(ERROR)
             << "Transfer Engine does not support zero length memory region";
@@ -1084,8 +1104,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     }
 
     std::vector<MemoryRegion> regions = {
-        {addr, length, location, remote_accessible,
-         RdmaContext::hasExternalDmabufForThread()}};
+        {addr, length, location, remote_accessible, options.exclusive}};
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)
             << "Transfer Engine does not support overlapped memory region";
@@ -1095,8 +1114,9 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
         attempted_transports.push_back(transport);
-        int ret = transport->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata);
+        int ret = transport->registerLocalMemory(addr, length, location,
+                                                 remote_accessible,
+                                                 update_metadata, options);
         if (ret < 0) {
             // Roll back the transports that already registered so a partial
             // failure doesn't leave the region registered on some of them.
@@ -1117,7 +1137,12 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
         }
     }
 
+    if (memory_registration_reuse_) regions.front().users = 1;
     commitMemoryRegions(regions);
+    if (memory_registration_reuse_) {
+        std::unique_lock lock(mutex_);
+        registration_users_[reinterpret_cast<uintptr_t>(addr)] = 1;
+    }
     return 0;
 }
 
@@ -1135,7 +1160,7 @@ int TransferEngineImpl::unregisterLocalMemory(void* addr,
         int ret = transport->unregisterLocalMemory(addr, update_metadata);
         if (ret == ERR_ADDRESS_NOT_REGISTERED) {
             already_removed = true;
-            if (!missingRegistrationConfirmsRemoval(transport->getName()))
+            if (!transport->missingRegistrationConfirmsRemoval())
                 unconfirmed_removal = true;
         } else if (ret && !first_error) {
             first_error = ret;
@@ -1336,10 +1361,8 @@ int TransferEngineImpl::registerLocalMemoryBatchImpl(
     std::vector<void*> addr_list;
     regions.reserve(buffer_list.size());
     addr_list.reserve(buffer_list.size());
-    const bool importing = RdmaContext::hasExternalDmabufForThread();
     for (const auto& buffer : buffer_list) {
-        regions.push_back(
-            {buffer.addr, buffer.length, location, true, importing});
+        regions.push_back({buffer.addr, buffer.length, location, true, false});
         addr_list.push_back(buffer.addr);
     }
     if (!tryReserveMemoryRegions(regions)) {
@@ -1365,9 +1388,7 @@ int TransferEngineImpl::registerLocalMemoryBatchImpl(
                  it != attempted_transports.rend(); ++it) {
                 int rollback_ret = (*it)->unregisterLocalMemoryBatch(addr_list);
                 if (rollback_ret != 0 &&
-                    (rollback_ret != ERR_ADDRESS_NOT_REGISTERED ||
-                     (importing &&
-                      !missingRegistrationConfirmsRemoval((*it)->getName())))) {
+                    rollback_ret != ERR_ADDRESS_NOT_REGISTERED) {
                     rollback_failed = true;
                     LOG(WARNING)
                         << "Failed to roll back batch registration for "

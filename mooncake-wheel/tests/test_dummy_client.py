@@ -1352,6 +1352,13 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
 
 
 class TestDummyClientConfiguration(unittest.TestCase):
+    def test_cleanup_status_and_keyword_only_option(self):
+        self.assertEqual(mooncake_store.CUDA_BUFFER_IN_USE, -802)
+        store = MooncakeDistributedStore()
+        with self.assertRaises(TypeError):
+            store.setup_dummy(0, 0, "", "", True)
+        self.assertEqual(store.close(), 0)
+
     def test_setup_dummy_rejects_non_boolean_persistent_registration(self):
         store = MooncakeDistributedStore()
         for value in (0, 1, 0.0, "false", [], {}, object()):

@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -30,10 +31,9 @@ namespace mooncake {
 enum IpcRequestType : uint32_t {
     IPC_SHM_REGISTER = 0,    // dummy → real: register a shm fd
     IPC_SHM_FD_REQUEST = 1,  // dummy → real: request a shm fd from real
-    // Value 2 belonged to daemons that released the IPC name before draining.
+    IPC_CUDA_REGISTER = 2,
     IPC_CUDA_UNREGISTER = 3,
     IPC_CUDA_UNMAP_CLIENT = 4,
-    IPC_CUDA_REGISTER = 5,  // dummy → real: register a CUDA DMA-BUF fd
 };
 
 // Segment types for IPC_SHM_FD_REQUEST
@@ -135,15 +135,17 @@ struct ShmRegisterRequest {
     bool is_local_buffer;
 };
 
-// CUDA lifecycle requests share the serialized UDS acceptor. Registration
-// carries a DMA-BUF fd via SCM_RIGHTS. Unregistration and client cleanup send
-// the payload directly, and client cleanup only uses the client ID.
+// The daemon identity returned by the persistent handshake fences old
+// requests after a restart. Only registration carries an SCM_RIGHTS fd.
 struct CudaRegisterRequest {
+    uint64_t daemon_id_first;
+    uint64_t daemon_id_second;
     uint64_t client_id_first;
     uint64_t client_id_second;
     uint64_t dummy_addr;
     CudaIpcBufferHandle handle;
 };
+static_assert(std::is_trivially_copyable_v<CudaRegisterRequest>);
 
 // Payload for IPC_SHM_FD_REQUEST
 struct ShmFdRequest {
@@ -671,6 +673,7 @@ class PyClient {
         const std::vector<std::string> &keys,
         const std::string &segment_name = "") = 0;
 
+    virtual bool has_pending_cleanup() const { return false; }
     virtual int tearDownAll() = 0;
 
     virtual int health_check() = 0;

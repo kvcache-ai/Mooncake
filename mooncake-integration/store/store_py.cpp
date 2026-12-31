@@ -806,10 +806,16 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
-    bool cuda_transfer_pending() const {
-        const auto *dummy = dynamic_cast<const DummyClient *>(store_.get());
-        return dummy && dummy->cuda_transfer_pending();
-    }
+    // Setup and close enter and leave under the GIL. Reject overlapping
+    // transitions instead of waiting for another thread to reacquire the GIL.
+    bool lifecycle_busy_ = false;
+    struct LifecycleGuard {
+        explicit LifecycleGuard(MooncakeStorePyWrapper &self) : owner(self) {
+            owner.lifecycle_busy_ = true;
+        }
+        ~LifecycleGuard() { owner.lifecycle_busy_ = false; }
+        MooncakeStorePyWrapper &owner;
+    };
 
 #ifdef MOONCAKE_STORE_COMPRESSION
     std::mutex kv_lifecycle_mutex_;
@@ -849,7 +855,8 @@ class MooncakeStorePyWrapper {
     bool is_client_initialized() const {
         // Check if the store and client are initialized
         // Dummy client does not use client_ instance
-        return (store_ && (use_dummy_client_ || store_->client_));
+        return !lifecycle_busy_ && store_ &&
+               (use_dummy_client_ || store_->client_);
     }
 
     int health_check() {
@@ -3037,6 +3044,7 @@ void BindEngramControl(py::module_ &module) {
 }  // namespace
 
 NB_MODULE(_store, m) {
+    m.attr("CUDA_BUFFER_IN_USE") = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
 #ifdef USE_NOF
     m.attr("NOF_ENABLED") = py::bool_(true);
 #else
@@ -3530,8 +3538,11 @@ NB_MODULE(_store, m) {
                bool enable_client_http_server = false,
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_embedded_master = false) {
-                if (self.cuda_transfer_pending())
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
                     return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
                 auto real_client = self.init_real_client();
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
@@ -3567,8 +3578,11 @@ NB_MODULE(_store, m) {
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
-                if (self.cuda_transfer_pending())
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
                     return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
                 auto real_client = self.init_real_client();
 
                 // Convert py::dict to ConfigDict (all values as strings)
@@ -3635,20 +3649,31 @@ NB_MODULE(_store, m) {
                     throw py::type_error(
                         "cuda_ipc_persistent_registration must be bool or "
                         "None");
-                if (self.cuda_transfer_pending())
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
                     return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
-                auto &resource_tracker = ResourceTracker::getInstance();
-                self.use_dummy_client_ = true;
-                self.store_ =
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
+                auto dummy =
                     std::make_shared<DummyClient>(py::cast<std::optional<bool>>(
                         cuda_ipc_persistent_registration));
-                self.real_client_.reset();
-                resource_tracker.registerInstance(
-                    std::static_pointer_cast<PyClient>(self.store_));
                 auto [ip, port] = parseHostNameWithPort(server_address);
-                return self.store_->setup_dummy(
-                    mem_pool_size, local_buffer_size, server_address,
-                    resolveClientIpcSocketName(ipc_socket_path, port));
+                const auto socket =
+                    resolveClientIpcSocketName(ipc_socket_path, port);
+                int rc;
+                {
+                    py::gil_scoped_release release;
+                    rc = dummy->setup_dummy(mem_pool_size, local_buffer_size,
+                                            server_address, socket);
+                    if (rc != 0) dummy.reset();
+                }
+                if (rc != 0) return rc;
+                self.use_dummy_client_ = true;
+                self.store_ = dummy;
+                self.real_client_.reset();
+                ResourceTracker::getInstance().registerInstance(
+                    std::static_pointer_cast<PyClient>(dummy));
+                return rc;
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
             py::arg("server_address"), py::arg("ipc_socket_path") = "",
@@ -3990,13 +4015,24 @@ NB_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
 #ifdef MOONCAKE_STORE_COMPRESSION
-                std::lock_guard lock(self.kv_lifecycle_mutex_);
-                if (self.active_kv_operations_)
-                    throw std::runtime_error("Store has active KV operations");
+                {
+                    std::lock_guard lock(self.kv_lifecycle_mutex_);
+                    if (self.active_kv_operations_)
+                        throw std::runtime_error(
+                            "Store has active KV operations");
+                }
 #endif
-                int rc = self.store_ ? self.store_->tearDownAll() : 0;
-                if (rc == toInt(ErrorCode::CUDA_BUFFER_IN_USE)) return rc;
+                const auto store = self.store_;
+                int rc = 0;
+                if (store) {
+                    py::gil_scoped_release release;
+                    rc = store->tearDownAll();
+                }
+                if (store && store->has_pending_cleanup()) return rc;
                 self.store_.reset();
                 self.real_client_.reset();
                 self.use_dummy_client_ = false;

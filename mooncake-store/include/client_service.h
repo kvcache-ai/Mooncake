@@ -652,6 +652,11 @@ class Client {
      */
     tl::expected<void, ErrorCode> RegisterLocalMemory(
         void* addr, size_t length, const std::string& location,
+        bool remote_accessible, bool update_metadata,
+        const RegisterMemoryOptions& options);
+
+    tl::expected<void, ErrorCode> RegisterLocalMemory(
+        void* addr, size_t length, const std::string& location,
         bool remote_accessible = true, bool update_metadata = true);
 
     /**
@@ -997,12 +1002,13 @@ class Client {
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
-    [[nodiscard]] bool HasPendingBatchCleanup() const {
-        return transfer_engine_ && transfer_engine_->hasPendingBatchCleanup();
+    [[nodiscard]] bool HasPendingTransfer(const void* addr, size_t size) const {
+        return transfer_engine_ &&
+               transfer_engine_->hasPendingTransfer(addr, size);
     }
 
-    [[nodiscard]] bool IsUsingTent() const {
-        return transfer_engine_ && transfer_engine_->isUsingTent();
+    [[nodiscard]] bool SupportsExternalDmabuf() const {
+        return transfer_engine_ && transfer_engine_->supportsExternalDmabuf();
     }
 
     [[nodiscard]] bool SupportsStrictDirectRead() const {

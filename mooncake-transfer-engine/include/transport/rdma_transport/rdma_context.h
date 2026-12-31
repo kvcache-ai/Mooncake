@@ -189,13 +189,10 @@ class RdmaContext {
     // register (chunked registrations derive their own offset from out.offset),
     // and is used to guarantee the exported dma_buf really covers that range —
     // see the VMM note in exportDmabuf().
-    static int exportDmabuf(void *addr, size_t length, DmabufExport &out);
-
-    // Borrow an exporter-owned fd for synchronous registration on this thread.
-    // exportDmabuf duplicates it; the caller retains ownership and must reset
-    // this override to -1 before registering any unrelated buffer.
-    static void setExternalDmabufForThread(int fd);
-    static bool hasExternalDmabufForThread();
+    // An optional, borrowed DMA-BUF is duplicated for the duration of
+    // registration.
+    static int exportDmabuf(void *addr, size_t length, DmabufExport &out,
+                            int external_dmabuf_fd = -1);
 
     // Closes the fd held by a DmabufExport, if any. Idempotent.
     static void closeDmabufExport(DmabufExport &exp);

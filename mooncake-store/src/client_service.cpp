@@ -5259,6 +5259,20 @@ std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
 
 tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata,
+    const RegisterMemoryOptions& options) {
+    auto check = CheckRegisterMemoryParams(addr, length, protocol_);
+    if (!check) return tl::unexpected(check.error());
+    const int rc = transfer_engine_->registerLocalMemory(
+        addr, length, location, remote_accessible, update_metadata, options);
+    if (rc == ERR_NOT_IMPLEMENTED)
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (rc) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    return {};
+}
+
+tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
+    void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
     auto check_result = CheckRegisterMemoryParams(addr, length, protocol_);
     if (!check_result) {

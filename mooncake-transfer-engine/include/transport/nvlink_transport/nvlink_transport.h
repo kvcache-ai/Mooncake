@@ -173,6 +173,7 @@ class NvlinkTransport : public Transport {
     // gets it back only after every importer unmaps it.
     void reclaimIdleMappings(uint64_t idle_ns);
 
+    bool missingRegistrationConfirmsRemoval() const override { return true; }
     const char* getName() const override { return policy_->protocol(); }
 
    private:
