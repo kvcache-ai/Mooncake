@@ -25,12 +25,15 @@
 #include <functional>
 #include <iosfwd>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "cq.h"
 #include "params.h"
@@ -331,6 +334,18 @@ class RdmaContext {
     // unregisterMemReg must not madvise() their range. Guarded by
     // mr_set_mutex_.
     std::unordered_set<ibv_mr *> dmabuf_mr_set_;
+    // Live widened HugeTLB host MR ranges (begin -> end), all live plain host
+    // MRs keyed by MR pointer, and short-lived reservations for plain host and
+    // widened registrations in flight. A widened MR covers whole huge pages,
+    // and ibv_dereg_mr() restores fork state over that full range; overlapping
+    // another live HugeTLB MR would therefore make the still-registered range
+    // fork-visible. These are guarded by mr_set_mutex_, which is never held
+    // across ibv_reg_mr().
+    std::map<uintptr_t, uintptr_t> hugetlb_widened_ranges_;
+    std::unordered_map<ibv_mr *, std::pair<uintptr_t, uintptr_t>>
+        host_mr_ranges_;
+    std::vector<std::pair<uintptr_t, uintptr_t>> host_reg_inflight_;
+    std::vector<std::pair<uintptr_t, uintptr_t>> hugetlb_widen_inflight_;
     DmabufExporter dmabuf_exporter_;
     HugeTlbRangeDetector huge_tlb_range_detector_;
 
