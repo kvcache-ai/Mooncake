@@ -1142,4 +1142,81 @@ TEST_F(WorkerPoolRailStateTest,
         0u);
 }
 
+TEST_F(WorkerPoolRailStateTest,
+       SingleSliceFastPathRunsTerminalCleanupBeforePublish) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 2;
+    batch.event_enabled = false;
+    batch.task_list.resize(2);
+    for (auto &t : batch.task_list) {
+        t.batch_id = batch.id;
+        __atomic_store_n(&t.slice_count, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&t.completion_state,
+                         Transport::Slice::kCompletionSealBit,
+                         __ATOMIC_RELEASE);
+    }
+
+    struct CleanupProbe {
+        Transport::BatchDesc *batch = nullptr;
+        int runs = 0;
+        bool saw_published = false;
+    };
+    CleanupProbe terminal_probe{&batch, 0, false};
+    CleanupProbe deferred_probe{&batch, 0, false};
+
+    auto terminal_slice = std::make_unique<Transport::Slice>();
+    terminal_slice->length = 4096;
+    terminal_slice->task = &batch.task_list[0];
+    terminal_slice->source_addr = &terminal_probe;
+    terminal_slice->cleanup_on_terminal = true;
+    terminal_slice->cleanup_callback = [](Transport::Slice *released) {
+        auto *probe = static_cast<CleanupProbe *>(released->source_addr);
+        auto *t = released->task.load(std::memory_order_acquire);
+        const uint64_t succ =
+            __atomic_load_n(&t->success_slice_count, __ATOMIC_ACQUIRE);
+        const bool pub =
+            __atomic_load_n(&t->completion_published, __ATOMIC_ACQUIRE);
+        const uint64_t done =
+            __atomic_load_n(&t->completion_state, __ATOMIC_ACQUIRE) &
+            Transport::Slice::kCompletionDoneMask;
+        const size_t finished =
+            probe->batch->finished_task_count.load(std::memory_order_acquire);
+        probe->saw_published = (succ != 0 || pub || done != 0 || finished != 0);
+        ++probe->runs;
+    };
+
+    auto deferred_slice = std::make_unique<Transport::Slice>();
+    deferred_slice->length = 4096;
+    deferred_slice->task = &batch.task_list[1];
+    deferred_slice->source_addr = &deferred_probe;
+    deferred_slice->cleanup_on_terminal = false;
+    deferred_slice->cleanup_callback = [](Transport::Slice *released) {
+        auto *probe = static_cast<CleanupProbe *>(released->source_addr);
+        ++probe->runs;
+    };
+
+    ibv_wc wcs[2]{};
+    wcs[0].wr_id = reinterpret_cast<uint64_t>(terminal_slice.get());
+    wcs[0].status = IBV_WC_SUCCESS;
+    wcs[1].wr_id = reinterpret_cast<uint64_t>(deferred_slice.get());
+    wcs[1].status = IBV_WC_SUCCESS;
+
+    WorkerPoolTestPeer::processCompletions(*worker_pool_, 0, wcs, 2);
+
+    EXPECT_EQ(terminal_probe.runs, 1);
+    EXPECT_FALSE(terminal_probe.saw_published);
+    EXPECT_EQ(terminal_slice->cleanup_callback, nullptr);
+    EXPECT_EQ(deferred_probe.runs, 0);
+    EXPECT_NE(deferred_slice->cleanup_callback, nullptr);
+    EXPECT_EQ(batch.finished_task_count.load(std::memory_order_acquire), 2u);
+    EXPECT_EQ(batch.active_completion_callbacks.load(std::memory_order_acquire),
+              0u);
+    for (const auto &t : batch.task_list) {
+        EXPECT_EQ(__atomic_load_n(&t.success_slice_count, __ATOMIC_ACQUIRE),
+                  1u);
+        EXPECT_TRUE(__atomic_load_n(&t.completion_published, __ATOMIC_ACQUIRE));
+    }
+}
+
 }  // namespace
