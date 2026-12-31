@@ -1,3 +1,34 @@
+use super::deletion::RouteDeleteAction;
+use super::health::{ClientLeasePublisher, HealthChannel, HealthUpdate, HeartbeatLease};
+use super::helpers::{scatter_into_buffers, ResolvedObject};
+use super::membership_sync::flush_async_delete_pending;
+use super::remote::{ColdDeleteTarget, DeletePendingEntry};
+use super::runtime_io::ReadableRuntimeRefresh;
+use super::runtime_write::{BatchCreatePlan, BatchPutItem};
+use super::state_core::WriteMode;
+use super::types::{
+    GetRequest, MultiBufferGetRequest, MultiBufferPutRequest, ObjectRef, PutFromRequest,
+    PutRequest, ReadQueryResultCache, ReplicationPolicy,
+};
+use super::{
+    cold_tier, ColdTierShutdownMode, StoreClient, DEFAULT_PUT_WRITE_RETRY_LIMIT,
+    PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY,
+};
+use crate::memory::StorageSegmentSpec;
+use crate::observability::{
+    record_api_items, registry, ApiItemTrace, ApiItemsTraceRecord, OperationTracker,
+};
+use mooncake_store_core::{
+    ClientEpoch, ClientLifecycleState, ClientRuntimeId, HandoffKind, HandoffPlan, LogicalObjectId,
+    NamespaceScope, ObjectKey, ObjectRoute, Result, RouteUpdateResult as CasResult, RouteVersion,
+    SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::sync::Arc;
+use tracing::{debug, info, info_span, warn};
+
 pub trait MooncakeCompatibilityFacade {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()>;
     fn enter_standby(&mut self) -> Result<()>;
@@ -35,7 +66,10 @@ pub trait MooncakeCompatibilityFacade {
         keys: &[&str],
     ) -> Result<ReadQueryResultCache>;
     fn list_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>>;
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>>;
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>>;
     fn cas_route(
         &self,
         key: &str,
@@ -100,8 +134,14 @@ pub trait MooncakeCompatibilityFacade {
         policy: &ReplicationPolicy,
     ) -> Result<ObjectRoute>;
     fn batch_put(&self, requests: &[PutRequest<'_>]) -> Result<Vec<ObjectRoute>>;
+    fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>>;
     fn batch_put_from(&self, requests: &[PutFromRequest<'_>]) -> Result<Vec<ObjectRoute>>;
     fn batch_put_from_multi_buffers(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Result<Vec<ObjectRoute>>;
+    /// Create or explicitly replace objects from caller-provided buffer slices.
+    fn batch_upsert_from_multi_buffers(
         &self,
         requests: &[MultiBufferPutRequest<'_>],
     ) -> Result<Vec<ObjectRoute>>;
@@ -180,7 +220,7 @@ fn common_value<'a>(mut values: impl Iterator<Item = &'a str>) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AllocationLifecycleOwnerMode {
+pub(super) enum AllocationLifecycleOwnerMode {
     Lifecycle,
     Legacy,
     Unknown,
@@ -219,9 +259,11 @@ impl StoreClient {
         result
     }
 
-    fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
+    pub(super) fn expect_exactly_one<T>(mut items: Vec<T>, operation: &str) -> Result<T> {
         match items.len() {
-            1 => Ok(items.pop().expect("single-item vector should contain one element")),
+            1 => Ok(items
+                .pop()
+                .expect("single-item vector should contain one element")),
             0 => Err(StoreError::InvalidState(format!(
                 "expected exactly one {operation} result, got 0"
             ))),
@@ -231,7 +273,7 @@ impl StoreClient {
         }
     }
 
-    fn query_routes_by_object_keys_bounded(
+    pub(super) fn query_routes_by_object_keys_bounded(
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRoute>>> {
@@ -240,7 +282,10 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", keys.len() as u64);
         let result: Result<Vec<Option<ObjectRoute>>> =
             self.route_ops().load_active_routes_bounded(keys);
-        tracker.finish(&result, result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|routes| routes.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -251,91 +296,8 @@ impl StoreClient {
         self.filter_routes_to_readable(self.query_routes_by_object_keys_bounded(keys)?)
     }
 
-    fn route_delete_can_follow_rollout_handoff(
-        &self,
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if current.state != RouteState::Active
-            || previous.compatibility != current.compatibility
-            || previous.replicas.len() != current.replicas.len()
-        {
-            return false;
-        }
-
-        let mut changed_replica = false;
-        let mut handoffs =
-            std::collections::BTreeMap::<String, Option<mooncake_store_core::HandoffPlan>>::new();
-        for (before, after) in previous.replicas.iter().zip(current.replicas.iter()) {
-            if before.owner.stable_id != after.owner.stable_id
-                || before.length != after.length
-                || before.checksum.is_none()
-                || before.checksum != after.checksum
-                || before.tier != after.tier
-                || before.priority != after.priority
-            {
-                return false;
-            }
-            if before.owner == after.owner {
-                continue;
-            }
-            if after.owner.epoch <= before.owner.epoch {
-                return false;
-            }
-
-            changed_replica = true;
-            let handoff = handoffs
-                .entry(before.owner.stable_id.0.clone())
-                .or_insert_with(|| match self.metadata.get_handoff(&before.owner.stable_id) {
-                    Ok(handoff) => handoff,
-                    Err(error) => {
-                        warn!(
-                            runtime = %self.lease.runtime,
-                            stable_id = %before.owner.stable_id,
-                            error = %error,
-                            "failed to load handoff plan while validating rollout delete follow"
-                        );
-                        None
-                    }
-                });
-            let Some(handoff) = handoff.as_ref() else {
-                return false;
-            };
-            if !matches!(
-                handoff.kind,
-                HandoffKind::HotUpgrade | HandoffKind::HotStandbyPromotion
-            ) || handoff.from != before.owner
-                || handoff.to != after.owner
-            {
-                return false;
-            }
-        }
-
-        changed_replica
-    }
-
-    fn route_delete_can_follow_cold_restore(
-        previous: &ObjectRoute,
-        current: &ObjectRoute,
-    ) -> bool {
-        if previous.state != RouteState::Active
-            || current.state != RouteState::Active
-            || !previous.replicas.is_empty()
-            || current.replicas.is_empty()
-            || current.version <= previous.version
-        {
-            return false;
-        }
-
-        let mut restored = current.clone();
-        restored.version = previous.version;
-        restored.replicas.clear();
-        restored == *previous
-    }
-
     fn delete_nof_content(&self, route: &ObjectRoute) -> Result<()> {
-        self
-            .storage_owner
+        self.storage_owner
             .cold_tier_devices
             .nof_targets
             .delete_object(route)
@@ -351,24 +313,27 @@ impl StoreClient {
         tenant: &str,
         key: &str,
     ) -> Result<Option<ObjectRoute>> {
-        match current {
-            Some(current)
-                if force
-                    && attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT
-                    && (Self::route_delete_can_follow_cold_restore(previous, &current)
-                        || self.route_delete_can_follow_rollout_handoff(previous, &current)) =>
-            {
-                Ok(Some(current))
-            }
-            Some(current) if current.state == RouteState::Active => Err(StoreError::Conflict(
-                format!("route delete lost race for tenant={tenant} key={key}"),
-            )),
-            _ if force => Ok(None),
-            _ => Err(StoreError::NotFound(format!("tenant={tenant} key={key}"))),
-        }
+        RouteDeleteAction::after_conflict(
+            previous,
+            current,
+            force,
+            attempt < DEFAULT_PUT_WRITE_RETRY_LIMIT,
+            tenant,
+            key,
+            |stable_id| match self.nodes.get_handoff(stable_id) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    warn!(
+                        runtime = %self.lease.runtime,
+                        %stable_id,
+                        %error,
+                        "failed to load handoff plan while validating rollout delete follow"
+                    );
+                    None
+                }
+            },
+        )
     }
-
-
 
     /// Prepare every lifecycle-capable allocation owner before deleting the route.
     /// The same owner-local queue used by post-delete notifications is used as the
@@ -423,22 +388,19 @@ impl StoreClient {
         }
         for (owner, entries) in remote {
             let lease = self.lookup_runtime_lease(&owner)?;
-            if !lease.compatibility.supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY) {
+            if !lease
+                .compatibility
+                .supports(ALLOCATION_LIFECYCLE_CLOCK_CAPABILITY)
+            {
                 return Err(StoreError::Unsupported(format!(
                     "allocation owner {} does not support owner-local delete reclaim",
                     owner
                 )));
             }
-            self.control_client.batch_notify_delete_pending(&lease, &entries)?;
+            self.remote.batch_notify_delete_pending(&lease, &entries)?;
         }
         Ok(())
     }
-
-
-
-
-
-
 
     pub(super) fn remove_object_route_with_retry(
         &self,
@@ -452,61 +414,43 @@ impl StoreClient {
         let mut attempt = 0usize;
 
         loop {
-            let Some(mut route) = current.take() else {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
+            let Some((mut route, action)) = RouteDeleteAction::prepare(
+                current.take(),
+                force,
+                !self.storage_owner.cold_tier_devices.nof_targets.is_empty(),
+                tenant,
+                key,
+            )?
+            else {
+                return Ok(());
             };
-            let has_nof = !self.storage_owner.cold_tier_devices.nof_targets.is_empty();
-            let has_cold_backing = route.cold_backing.is_some();
-            if route.state != RouteState::Active
-                && !(has_nof && route.state == RouteState::Deleting)
-                && !(has_cold_backing && route.state == RouteState::Deleting)
-            {
-                return if force {
-                    Ok(())
-                } else {
-                    Err(StoreError::NotFound(format!("tenant={tenant} key={key}")))
-                };
-            }
-
             attempt = attempt.saturating_add(1);
-            if route.state == RouteState::Active {
+            if action.prepare_reclaim() {
                 self.prepare_route_storage_reclaim(&route)?;
             }
-            if !has_nof && has_cold_backing {
-                if route.state == RouteState::Deleting {
-                    // A re-delete of an already-Deleting cold route re-arms the
-                    // owner-local reclaim token (idempotent: the queue dedups by
-                    // cold target and the drain is a version-fenced point lookup).
-                    // This recovers the window where a prior delete was killed
-                    // between the route CAS and the enqueue, which under
-                    // EmbeddedWrh has no index-scan fallback.
-                    self.dispatch_cold_backing_delete(&route);
-                    return Ok(());
-                }
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
-                if let Some(backing) = deleting.cold_backing.as_mut() {
-                    backing.state = mooncake_store_core::ColdBackingState::PendingDelete;
-                }
-                let quota_reservation =
-                    self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
+            if action == RouteDeleteAction::RearmCold {
+                // Recover the window between committing Deleting and queueing reclaim.
+                self.dispatch_cold_backing_delete(&route);
+                return Ok(());
+            }
+            if action == RouteDeleteAction::MarkCold {
+                let deleting = action.deleting_route(&route);
+                let quota_reservation = self
+                    .tenant_quota
+                    .reserve_delete(object_id, object_key, &route)?;
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
                     Some(&deleting),
                 )?;
                 if cas.applied {
-                    self.finalize_tenant_quota_delete(quota_reservation.as_ref())?;
+                    self.tenant_quota
+                        .finalize_delete(quota_reservation.as_ref())?;
                     self.storage_owner.sync_route(&deleting);
                     self.dispatch_cold_backing_delete(&deleting);
                     return Ok(());
                 }
-                let _ = self.abort_tenant_quota_reservation(
+                let _ = self.tenant_quota.abort(
                     quota_reservation.as_ref(),
                     "cold_route_delete_compare_and_swap_conflict",
                 );
@@ -520,10 +464,8 @@ impl StoreClient {
                 )?;
                 continue;
             }
-            if has_nof && route.state == RouteState::Active {
-                let mut deleting = route.clone();
-                deleting.version = route.version.next();
-                deleting.state = RouteState::Deleting;
+            if action == RouteDeleteAction::MarkNof {
+                let deleting = action.deleting_route(&route);
                 let cas = self.route_ops().compare_and_swap_route(
                     object_key,
                     Some(route.version),
@@ -543,38 +485,35 @@ impl StoreClient {
                     continue;
                 }
             }
-            if has_nof {
+            if action.requires_provider_delete() {
                 // Keep a deleting route while the provider delete is in progress so a failed
                 // provider operation remains retryable without persisted provider placement.
                 self.delete_nof_content(&route)?;
             }
-            let quota_reservation =
-                self.reserve_tenant_quota_for_delete(object_id, object_key, &route)?;
-            let cas = if has_nof {
+            let quota_reservation = self
+                .tenant_quota
+                .reserve_delete(object_id, object_key, &route)?;
+            let cas = if action.requires_provider_delete() {
                 self.route_ops()
                     .delete_route(object_key, Some(route.version))?
             } else {
-                self.route_ops().delete_route_with_version_fence(&route)?
+                self.route_ops().remove_route(&route)?
             };
             if cas.applied {
-                let finalize_result = self.finalize_tenant_quota_delete(quota_reservation.as_ref());
+                let finalize_result = self
+                    .tenant_quota
+                    .finalize_delete(quota_reservation.as_ref());
                 self.schedule_reclaim_after_logical_remove(&route);
                 finalize_result?;
                 return Ok(());
             }
 
-            let _ = self.abort_tenant_quota_reservation(
+            let _ = self.tenant_quota.abort(
                 quota_reservation.as_ref(),
                 "route_delete_compare_and_swap_conflict",
             );
-            current = self.retry_route_delete_conflict(
-                &route,
-                cas.current,
-                force,
-                attempt,
-                tenant,
-                key,
-            )?;
+            current =
+                self.retry_route_delete_conflict(&route, cas.current, force, attempt, tenant, key)?;
         }
     }
 
@@ -583,16 +522,17 @@ impl StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let result: Result<Vec<bool>> = (|| {
             for object in objects {
-                self.ensure_control_plane_tenant(
-                    object.tenant.unwrap_or(self.default_tenant()),
-                )?;
+                self.ensure_control_plane_tenant(object.tenant.unwrap_or(self.default_tenant()))?;
             }
             let keys = objects
                 .iter()
                 .map(|object| {
                     let tenant = object.tenant.unwrap_or(self.default_tenant());
-                    let scope =
-                        NamespaceScope::with_defaults(Some(tenant), object.domain, object.object_set);
+                    let scope = NamespaceScope::with_defaults(
+                        Some(tenant),
+                        object.domain,
+                        object.object_set,
+                    );
                     ObjectKey::from_scope(&scope, object.key)
                 })
                 .collect::<Vec<_>>();
@@ -603,7 +543,10 @@ impl StoreClient {
                 .collect();
             Ok(result)
         })();
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -668,7 +611,9 @@ impl StoreClient {
                 index,
                 key: request.key,
                 tenant: request.tenant.unwrap_or(self.default_tenant()),
-                domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                domain: request
+                    .domain
+                    .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                 object_set: request
                     .object_set
                     .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -714,7 +659,9 @@ impl StoreClient {
                     index,
                     key: request.key,
                     tenant: request.tenant.unwrap_or(self.default_tenant()),
-                    domain: request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
+                    domain: request
+                        .domain
+                        .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN),
                     object_set: request
                         .object_set
                         .unwrap_or(mooncake_store_core::DEFAULT_OBJECT_SET),
@@ -736,17 +683,20 @@ impl StoreClient {
         });
     }
 
-    fn put_from_batch_namespace(&self, requests: &[PutFromRequest<'_>]) -> (String, String, String) {
+    fn put_from_batch_namespace(
+        &self,
+        requests: &[PutFromRequest<'_>],
+    ) -> (String, String, String) {
         let tenant = common_value(
             requests
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -761,11 +711,11 @@ impl StoreClient {
                 .iter()
                 .map(|request| request.tenant.unwrap_or(self.default_tenant())),
         );
-        let domain = common_value(
-            requests
-                .iter()
-                .map(|request| request.domain.unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)),
-        );
+        let domain = common_value(requests.iter().map(|request| {
+            request
+                .domain
+                .unwrap_or(mooncake_store_core::DEFAULT_DOMAIN)
+        }));
         let object_set = common_value(requests.iter().map(|request| {
             request
                 .object_set
@@ -777,6 +727,16 @@ impl StoreClient {
     pub fn batch_put_from_statuses(
         &self,
         requests: &[PutFromRequest<'_>],
+    ) -> Vec<Result<ObjectRoute>> {
+        self.batch_put_from_statuses_with_protection(requests, &[])
+    }
+
+    /// Write a shard of a registered-buffer batch. When nonempty, protected_keys
+    /// contains all scoped keys from the original batch, including this shard.
+    pub fn batch_put_from_statuses_with_protection(
+        &self,
+        requests: &[PutFromRequest<'_>],
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<ObjectRoute>> {
         let bytes_in = requests
             .iter()
@@ -790,11 +750,174 @@ impl StoreClient {
         )
         .entered();
         let tracker = OperationTracker::new("batch_put_from").input_bytes(bytes_in);
-        let statuses = self.batch_put_from_statuses_inner(requests);
+        let statuses = self.batch_put_from_statuses_inner(requests, protected_keys);
         let aggregate = Self::aggregate_batch_put_statuses(&statuses);
         self.record_batch_put_from_items(&tracker, requests, &statuses, bytes_in);
         tracker.finish(&aggregate, bytes_in);
         statuses
+    }
+
+    pub fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>> {
+        let bytes_in = requests
+            .iter()
+            .map(|request| request.value.len() as u64)
+            .sum::<u64>();
+        let _span = info_span!(
+            "store.batch_put",
+            runtime = %self.lease.runtime,
+            items = requests.len(),
+            bytes_in
+        )
+        .entered();
+        let tracker = OperationTracker::new("batch_put")
+            .attribute_u64("mooncake.item_count", requests.len() as u64)
+            .input_bytes(bytes_in);
+        let statuses = if matches!(self.write_mode, WriteMode::Routed { .. }) {
+            if let Some(shared_policy) = Self::shared_batch_replication_policy(requests) {
+                let items = requests
+                    .iter()
+                    .map(BatchPutItem::from_put_request)
+                    .collect::<Vec<_>>();
+                self.batch_put_scoped_routed_statuses(&items, shared_policy.as_ref())
+            } else {
+                self.batch_put_serial(requests)
+            }
+        } else {
+            self.batch_put_serial(requests)
+        };
+        let aggregate = Self::aggregate_batch_put_statuses(&statuses);
+        tracker.finish(&aggregate, bytes_in);
+        statuses
+    }
+
+    /// Return a status for every request, continuing after individual failures.
+    pub fn batch_put_from_multi_buffers_statuses(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Vec<Result<ObjectRoute>> {
+        self.write_multi_buffers(requests, true)
+    }
+
+    // Collecting into Result stops on the first error. Collecting into Vec
+    // keeps each result so that Python can invalidate only successful keys.
+    fn write_multi_buffers<T: FromIterator<Result<ObjectRoute>>>(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+        create_only: bool,
+    ) -> T {
+        let bytes_in = requests
+            .iter()
+            .flat_map(|request| request.buffers.iter())
+            .map(|buffer| buffer.len() as u64)
+            .sum::<u64>();
+        let _span = info_span!(
+            "store.batch_put_from_multi_buffers",
+            runtime = %self.lease.runtime,
+            items = requests.len(),
+            bytes_in
+        )
+        .entered();
+        let operation = if create_only {
+            "batch_put_from_multi_buffers"
+        } else {
+            "batch_upsert_from_multi_buffers"
+        };
+        let tracker = OperationTracker::new(operation)
+            .attribute_u64("mooncake.item_count", requests.len() as u64)
+            .input_bytes(bytes_in);
+        let mut plan = if create_only {
+            BatchCreatePlan::new(requests.iter().map(|request| {
+                self.batch_scoped_key(
+                    request.tenant,
+                    request.domain,
+                    request.object_set,
+                    request.key,
+                )
+            }))
+        } else {
+            BatchCreatePlan::default()
+        };
+        let mut outcome = Ok(());
+        let results = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| match plan.duplicates.remove(&index) {
+                Some(error) => Err(error),
+                None => self.write_multi_buffer(request, create_only, &plan.keys),
+            })
+            .inspect(|result| {
+                if let Err(error) = result {
+                    if outcome.is_ok() {
+                        outcome = Err(error.clone());
+                    }
+                }
+            })
+            .collect();
+        tracker.finish(&outcome, bytes_in);
+        results
+    }
+
+    fn write_multi_buffer(
+        &self,
+        request: &MultiBufferPutRequest<'_>,
+        create_only: bool,
+        protected_keys: &[ObjectKey],
+    ) -> Result<ObjectRoute> {
+        self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
+        let payload = flatten_buffers_with_device_staging(request.buffers)?;
+        let object = ObjectRef {
+            tenant: request.tenant,
+            domain: request.domain,
+            object_set: request.object_set,
+            qos_tier: request.qos_tier,
+            key: request.key,
+        };
+        let policy = compat_put_policy(request.policy.as_ref());
+        self.put_object_with_mode_protected(
+            &object,
+            &payload,
+            policy.as_ref(),
+            create_only,
+            protected_keys,
+        )
+    }
+
+    fn batch_put_serial<T: FromIterator<Result<ObjectRoute>>>(
+        &self,
+        requests: &[PutRequest<'_>],
+    ) -> T {
+        let mut plan = BatchCreatePlan::new(requests.iter().map(|request| {
+            self.batch_scoped_key(
+                request.tenant,
+                request.domain,
+                request.object_set,
+                request.key,
+            )
+        }));
+        requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| {
+                if let Some(error) = plan.duplicates.remove(&index) {
+                    return Err(error);
+                }
+                let object = ObjectRef {
+                    tenant: request.tenant,
+                    domain: request.domain,
+                    object_set: request.object_set,
+                    qos_tier: request.qos_tier,
+                    key: request.key,
+                };
+                let policy = compat_put_policy(request.policy.as_ref());
+                self.put_object_with_mode_protected(
+                    &object,
+                    request.value,
+                    policy.as_ref(),
+                    true,
+                    &plan.keys,
+                )
+            })
+            .collect()
     }
 
     fn aggregate_batch_put_statuses(statuses: &[Result<ObjectRoute>]) -> Result<Vec<ObjectRoute>> {
@@ -811,7 +934,21 @@ impl StoreClient {
     fn batch_put_from_statuses_inner(
         &self,
         requests: &[PutFromRequest<'_>],
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<ObjectRoute>> {
+        let mut plan = BatchCreatePlan::new(requests.iter().map(|request| {
+            self.batch_scoped_key(
+                request.tenant,
+                request.domain,
+                request.object_set,
+                request.key,
+            )
+        }));
+        let protected_keys = if protected_keys.is_empty() {
+            &plan.keys
+        } else {
+            protected_keys
+        };
         let mut statuses = std::iter::repeat_with(|| None)
             .take(requests.len())
             .collect::<Vec<_>>();
@@ -821,6 +958,10 @@ impl StoreClient {
         let use_batch_put_from = shared_put_from_policy.is_some();
 
         for (index, request) in requests.iter().enumerate() {
+            if let Some(error) = plan.duplicates.remove(&index) {
+                statuses[index] = Some(Err(error));
+                continue;
+            }
             let tenant = request.tenant.unwrap_or(self.default_tenant());
             if let Err(error) = self.ensure_control_plane_tenant(tenant) {
                 statuses[index] = Some(Err(error));
@@ -872,24 +1013,25 @@ impl StoreClient {
             if let Some(qos_tier) = request.qos_tier {
                 object = object.qos_tier(qos_tier);
             }
-            statuses[index] = Some(self.put_object_from_registered(
+            statuses[index] = Some(self.put_object_from_registered_protected(
                 &object,
                 request.buffer.cast_mut(),
                 request.size,
                 request.policy.as_ref(),
+                protected_keys,
             ));
         }
 
         if !routed_requests.is_empty() {
-            let routed_statuses =
-                if let Some(shared_policy) = shared_put_from_policy {
-                    self.batch_put_scoped_routed_accept_existing_statuses(
-                        &routed_requests,
-                        shared_policy.as_ref(),
-                    )
-                } else {
-                    unreachable!("routed requests are only built for shared put_from policy")
-                };
+            let routed_statuses = if let Some(shared_policy) = shared_put_from_policy {
+                self.batch_put_scoped_routed_statuses_inner(
+                    &routed_requests,
+                    shared_policy.as_ref(),
+                    protected_keys,
+                )
+            } else {
+                unreachable!("routed requests are only built for shared put_from policy")
+            };
 
             for (index, status) in routed_indices.into_iter().zip(routed_statuses) {
                 statuses[index] = Some(status);
@@ -907,7 +1049,7 @@ impl StoreClient {
             })
             .collect()
     }
-    fn allocation_lifecycle_owner_mode(
+    pub(super) fn allocation_lifecycle_owner_mode(
         &self,
         owner: &ClientRuntimeId,
     ) -> AllocationLifecycleOwnerMode {
@@ -940,7 +1082,7 @@ impl StoreClient {
             })
     }
 
-    fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
+    pub(super) fn schedule_reclaim_after_logical_remove(&self, route: &ObjectRoute) {
         let mut legacy_route = route.clone();
         legacy_route.replicas.clear();
         legacy_route.cold_backing = None;
@@ -949,7 +1091,9 @@ impl StoreClient {
         let reclaim_grace_ms = self.local_memory.reclaim_grace_ms;
 
         for replica in &route.replicas {
-            let Some(allocation_id) = replica.allocation_id.filter(|allocation_id| *allocation_id != 0)
+            let Some(allocation_id) = replica
+                .allocation_id
+                .filter(|allocation_id| *allocation_id != 0)
             else {
                 legacy_route.replicas.push(replica.clone());
                 continue;
@@ -1036,7 +1180,7 @@ impl StoreClient {
         let cold_entry = DeletePendingEntry {
             route_key: route.key.clone(),
             identity: None,
-            cold_backing: Some(crate::control_plane::ColdDeleteTarget {
+            cold_backing: Some(ColdDeleteTarget {
                 owner: cold_backing.owner.clone(),
                 cold_tier_id: cold_backing.cold_tier_id.clone(),
                 object_locator: cold_backing.object_locator.clone(),
@@ -1061,7 +1205,8 @@ impl StoreClient {
             }
         } else {
             self.retain_remote_delete_pending_for_shutdown(std::slice::from_ref(&cold_entry));
-            self.async_delete_pending.enqueue(std::slice::from_ref(&cold_entry));
+            self.async_delete_pending
+                .enqueue(std::slice::from_ref(&cold_entry));
         }
     }
 
@@ -1071,7 +1216,9 @@ impl StoreClient {
         }
         let overflow = {
             let mut state = self.state.lock();
-            state.pending_delete_notifications.extend(entries.iter().cloned());
+            state
+                .pending_delete_notifications
+                .extend(entries.iter().cloned());
             if state.pending_delete_notifications.len() <= PENDING_DELETE_SHUTDOWN_FLUSH_CAPACITY {
                 BTreeSet::new()
             } else {
@@ -1093,8 +1240,8 @@ impl StoreClient {
         }
         flush_async_delete_pending(
             &self.lease.runtime,
-            self.metadata.as_ref(),
-            self.control_client.as_ref(),
+            &self.nodes,
+            &self.remote,
             &self.live_client_cache,
             &forced,
         );
@@ -1107,32 +1254,16 @@ impl StoreClient {
         };
         self.flush_remote_delete_pending_now(entries);
     }
-
-
 }
 
 impl MooncakeCompatibilityFacade for StoreClient {
     fn heartbeat(&mut self, expires_at_ms: u64) -> Result<()> {
         let _ = self.flush_due_reclaims();
-        let result = self.prepare_heartbeat(expires_at_ms).publish();
-        match result {
-            Ok(()) => {
-                let previous_failures =
-                    self.heartbeat_repair_pending.swap(0, Ordering::SeqCst);
-                if previous_failures == 0 {
-                    return Ok(());
-                }
-                if let Err(error) = self.repair_local_metadata_after_heartbeat_recovery() {
-                    self.heartbeat_repair_pending.store(1, Ordering::SeqCst);
-                    return Err(error);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.heartbeat_repair_pending.fetch_add(1, Ordering::SeqCst);
-                Err(error)
-            }
-        }
+        let update = self.prepare_heartbeat(expires_at_ms);
+        self.heartbeat_recovery.renew(
+            || update.publish(),
+            || self.repair_local_metadata_after_heartbeat_recovery(),
+        )
     }
 
     fn enter_standby(&mut self) -> Result<()> {
@@ -1167,22 +1298,16 @@ impl MooncakeCompatibilityFacade for StoreClient {
         )
         .entered();
         let tracker = OperationTracker::new("plan_handoff");
-        let plan = HandoffPlan {
-            stable_id: self.lease.runtime.stable_id.clone(),
-            from: self.lease.runtime.clone(),
-            to: ClientRuntimeId {
-                stable_id: self.lease.runtime.stable_id.clone(),
-                epoch: successor_epoch,
-            },
+        let result = self.nodes.plan_handoff(
+            &self.lease.runtime,
+            successor_epoch,
             kind,
             barrier_version,
             created_at_ms,
             deadline_ms,
-        };
-        let put_result = self.metadata.put_handoff(&plan);
-        tracker.finish(&put_result, 0);
-        put_result?;
-        Ok(plan)
+        );
+        tracker.finish(&result, 0);
+        result
     }
 
     fn mount_segment(&self, capacity_bytes: u64, used_bytes: u64, tags: Vec<String>) -> Result<()> {
@@ -1208,7 +1333,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tags,
         };
         self.allocator.lock().upsert(&segment);
-        let result = self.metadata.publish_segment(&segment);
+        let result = self.nodes.publish_segment(&segment);
         tracker.finish(&result, used_bytes);
         registry::record_segment_lifecycle(
             "mount_segment",
@@ -1222,7 +1347,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
         if !local.is_empty() {
             return Ok(local);
         }
-        self.metadata.list_segments(Some(&self.lease.runtime))
+        self.nodes.list_segments(Some(&self.lease.runtime))
     }
 
     fn expand_local_memory(&self, storage_bytes: usize) -> Result<SegmentAnnouncement> {
@@ -1243,6 +1368,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             return result;
         }
         let primary = self.segment_name()?;
+        let page_mode = self.local_memory.page_mode()?;
         let mut announcements = Vec::new();
         for plan in self.storage_segment_plans(storage_bytes)? {
             let attach_primary = {
@@ -1274,8 +1400,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                         tags: self.local_memory.tags.clone(),
                         location: plan.location,
                         alignment: self.local_memory.alignment,
-                        hugepage_enabled: self.local_memory.hugepage_enabled,
-                        hugepage_size_bytes: self.local_memory.hugepage_size_bytes,
+                        page_mode,
                     },
                 )?;
                 if !attach_primary {
@@ -1309,7 +1434,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 storage_bytes = announcement.capacity_bytes,
                 "expanded local memory with a new active segment"
             );
-            self.metadata.publish_segment(&announcement)?;
+            self.nodes.publish_segment(&announcement)?;
             announcements.push(announcement);
         }
         let result = announcements.into_iter().next().ok_or_else(|| {
@@ -1399,7 +1524,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
             "retired drained segment"
         );
         let result = self
-            .metadata
+            .nodes
             .unpublish_segment(&self.lease.runtime, segment)
             .map(|_| true);
         tracker.finish(&result, 0);
@@ -1420,9 +1545,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let tracker = OperationTracker::new("evacuate_owned_replicas");
         let result: Result<usize> = (|| {
             self.ensure_local_memory()?;
-            if self.lifecycle_state() != ClientLifecycleState::Draining {
-                self.enter_draining()?;
-            }
+            mooncake_store_lifecycle::prepare_evacuation(self.lifecycle_state(), || {
+                self.enter_draining()
+            })?;
             self.evacuate_owned_replicas_when_draining()
         })();
         tracker.finish(&result, 0);
@@ -1434,7 +1559,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn query_route_in_tenant(&self, tenant: &str, key: &str) -> Result<Option<ObjectRoute>> {
-        self.query_route_in_scope(&NamespaceScope::with_defaults(Some(tenant), None, None), key)
+        self.query_route_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            key,
+        )
     }
 
     fn query_route_in_scope(
@@ -1451,7 +1579,13 @@ impl MooncakeCompatibilityFacade for StoreClient {
         let result = self
             .ensure_control_plane_tenant(&object_id.scope.tenant)
             .and_then(|()| self.query_route_by_object_id_inner(object_id));
-        tracker.finish(&result, result.as_ref().map(|route| route.is_some() as u64).unwrap_or(0));
+        tracker.finish(
+            &result,
+            result
+                .as_ref()
+                .map(|route| route.is_some() as u64)
+                .unwrap_or(0),
+        );
         result
     }
 
@@ -1460,30 +1594,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         tenant: &str,
         keys: &[&str],
     ) -> Result<ReadQueryResultCache> {
-        let tracker = OperationTracker::new("route_lookup_many")
-            .scope("route_lookup")
-            .attribute_u64("mooncake.item_count", keys.len() as u64);
-        let result = (|| {
-            self.ensure_control_plane_tenant(tenant)?;
-            let object_keys = keys
-                .iter()
-                .map(|key| {
-                    let object_id = LogicalObjectId::new(
-                        NamespaceScope::with_defaults(Some(tenant), None, None),
-                        *key,
-                    );
-                    ObjectKey::from_logical_id(&object_id)
-                })
-                .collect::<Vec<_>>();
-            let routes = self.route_ops().load_routes(&object_keys)?;
-            let mut cache = ReadQueryResultCache::default();
-            for (object_key, route) in object_keys.into_iter().zip(routes) {
-                cache.entries.insert(object_key, route);
-            }
-            Ok(cache)
-        })();
-        tracker.finish(&result, result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64);
-        result
+        self.batch_query_read_cache_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            keys,
+        )
     }
 
     fn list_routes_in_scope(&self, scope: &NamespaceScope) -> Result<Vec<ObjectRoute>> {
@@ -1491,7 +1605,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
         self.route_ops().list_routes_in_scope(scope)
     }
 
-    fn list_reuse_candidates(&self, reuse: &mooncake_store_core::ReuseIdentity) -> Result<Vec<ObjectRoute>> {
+    fn list_reuse_candidates(
+        &self,
+        reuse: &mooncake_store_core::ReuseIdentity,
+    ) -> Result<Vec<ObjectRoute>> {
         self.ensure_control_plane_tenant(&reuse.tenant)?;
         self.route_ops().list_reuse_candidates(reuse)
     }
@@ -1626,7 +1743,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             })
             .collect::<Result<Vec<_>>>()?;
         let result = self.route_ops().contains_active_routes_bounded(&keys);
-        tracker.finish(&result, result.as_ref().map(|items| items.len()).unwrap_or(0) as u64);
+        tracker.finish(
+            &result,
+            result.as_ref().map(|items| items.len()).unwrap_or(0) as u64,
+        );
         result
     }
 
@@ -1635,22 +1755,11 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn remove_in_tenant(&self, tenant: &str, key: &str, force: bool) -> Result<()> {
-        let _span = info_span!(
-            "store.remove",
-            runtime = %self.lease.runtime,
-            tenant,
+        self.remove_in_scope(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
             key,
-            force
+            force,
         )
-        .entered();
-        let tracker = OperationTracker::new("remove");
-        self.ensure_control_plane_tenant(tenant)?;
-        let object_id = mooncake_store_core::scoped_logical_object_id(tenant, key);
-        let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
-        let result = self.remove_object_route_with_retry(&object_id, &object_key, force);
-        let _ = self.flush_due_reclaims();
-        tracker.finish(&result, 0);
-        result
     }
 
     fn batch_remove(&self, objects: &[ObjectRef<'_>], force: bool) -> Result<()> {
@@ -1670,7 +1779,8 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 object.key,
             );
             let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
-            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force) {
+            if let Err(error) = self.remove_object_route_with_retry(&object_id, &object_key, force)
+            {
                 let result: Result<()> = Err(error.clone());
                 tracker.finish(&result, 0);
                 return Err(error);
@@ -1844,27 +1954,13 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 return result;
             }
         }
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object(&object, request.value, policy.as_ref())?);
-        }
-        let result = Ok(routes);
+        let result = self.batch_put_serial(requests);
         tracker.finish(&result, bytes_in);
         result
+    }
+
+    fn batch_put_statuses(&self, requests: &[PutRequest<'_>]) -> Vec<Result<ObjectRoute>> {
+        StoreClient::batch_put_statuses(self, requests)
     }
 
     fn batch_put_from(&self, requests: &[PutFromRequest<'_>]) -> Result<Vec<ObjectRoute>> {
@@ -1876,48 +1972,14 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &[MultiBufferPutRequest<'_>],
     ) -> Result<Vec<ObjectRoute>> {
-        let bytes_in = requests
-            .iter()
-            .flat_map(|request| request.buffers.iter())
-            .map(|buffer| buffer.len() as u64)
-            .sum::<u64>();
-        let _span = info_span!(
-            "store.batch_put_from_multi_buffers",
-            runtime = %self.lease.runtime,
-            items = requests.len(),
-            bytes_in
-        )
-        .entered();
-        let tracker = OperationTracker::new("batch_put_from_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64)
-            .input_bytes(bytes_in);
-        let mut routes = Vec::with_capacity(requests.len());
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-            // NPU device buffers cannot be flattened with a CPU copy; stage
-            // them into host memory with an ACL D2H copy first.
-            let payload = flatten_buffers_with_device_staging(request.buffers)?;
-            let mut object = ObjectRef::new(request.key);
-            if let Some(tenant) = request.tenant {
-                object = object.tenant(tenant);
-            }
-            if let Some(domain) = request.domain {
-                object = object.domain(domain);
-            }
-            if let Some(object_set) = request.object_set {
-                object = object.object_set(object_set);
-            }
-            if let Some(qos_tier) = request.qos_tier {
-                object = object.qos_tier(qos_tier);
-            }
-            let policy = compat_put_policy(request.policy.as_ref());
-            routes.push(self.put_object(&object, &payload, policy.as_ref())?);
-        }
-        let result = Ok(routes);
-        tracker.finish(&result, bytes_in);
-        result
+        self.write_multi_buffers(requests, true)
+    }
+
+    fn batch_upsert_from_multi_buffers(
+        &self,
+        requests: &[MultiBufferPutRequest<'_>],
+    ) -> Result<Vec<ObjectRoute>> {
+        self.write_multi_buffers(requests, false)
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>> {
@@ -1947,23 +2009,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
     }
 
     fn get_into_in_tenant(&self, tenant: &str, key: &str, buffer: &mut [u8]) -> Result<usize> {
-        let _span = info_span!(
-            "store.get_into",
-            runtime = %self.lease.runtime,
-            tenant,
-            key,
-            buffer_capacity = buffer.len()
-        )
-        .entered();
-        let tracker = OperationTracker::new("get_into")
-            .attribute_str("mooncake.tenant", tenant)
-            .attribute_u64("mooncake.item_count", 1)
-            .attribute_u64("mooncake.buffer_capacity", buffer.len() as u64);
-        let mut requests = [GetRequest::new(key, buffer).tenant(tenant)];
-        let result = Self::expect_exactly_one(self.batch_get_into(&mut requests)?, "batch_get_into");
-        let bytes_out = result.as_ref().copied().unwrap_or(0) as u64;
-        tracker.finish(&result, bytes_out);
-        result
+        self.get_into_request(GetRequest::new(key, buffer).tenant(tenant))
     }
 
     fn batch_get(&self, objects: &[ObjectRef<'_>]) -> Result<Vec<Vec<u8>>> {
@@ -1977,8 +2023,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .attribute_u64("mooncake.item_count", objects.len() as u64);
         let (mut resolved, resolved_indices) = self.resolve_objects(objects)?;
         if resolved.is_empty() && !objects.is_empty() {
-            let result: Result<Vec<Vec<u8>>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<Vec<u8>>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2039,8 +2086,9 @@ impl MooncakeCompatibilityFacade for StoreClient {
             .collect::<Vec<_>>();
         let (mut resolved, resolved_indices) = self.resolve_objects(&objects)?;
         if resolved.is_empty() && !requests.is_empty() {
-            let result: Result<Vec<usize>> =
-                Err(StoreError::NotFound("no resolvable objects in batch".into()));
+            let result: Result<Vec<usize>> = Err(StoreError::NotFound(
+                "no resolvable objects in batch".into(),
+            ));
             tracker.finish(&result, 0);
             return result;
         }
@@ -2071,22 +2119,38 @@ impl MooncakeCompatibilityFacade for StoreClient {
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
     ) -> Result<Vec<usize>> {
+        // Record the operation from this single entry point: the direct path
+        // finishes it on success, and the payload fallback reuses the same
+        // tracker instead of creating a second one. A second tracker would
+        // double the in-flight gauge while both are alive (0 -> 1 -> 2 -> 1
+        // -> 0) and leave the entry tracker to be dropped unfinished, which
+        // shows up in traces as a "dropped" span for the same request.
+        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
+            .attribute_u64("mooncake.item_count", requests.len() as u64);
         match self.batch_get_into_multi_buffers_direct(requests) {
-            Ok(sizes) => Ok(sizes),
+            Ok(sizes) => {
+                let bytes_out = sizes.iter().copied().sum::<usize>() as u64;
+                let result = Ok(sizes.len());
+                tracker.finish(&result, bytes_out);
+                Ok(sizes)
+            }
             Err(error) => {
                 // The payload fallback copies through the CPU into the caller's
                 // buffers; that is invalid for NPU device memory. Surface the
                 // original error instead of corrupting the device buffer.
                 if multi_buffer_requests_have_device_targets(requests) {
-                    return Err(error);
+                    let result: Result<Vec<usize>> = Err(error.clone());
+                    tracker.finish(&result, 0);
+                    Err(error)
+                } else {
+                    debug!(
+                        runtime = %self.lease.runtime,
+                        items = requests.len(),
+                        error = %error,
+                        "direct multi-buffer read unavailable, falling back to payload path"
+                    );
+                    self.batch_get_into_multi_buffers_payload(requests, tracker)
                 }
-                debug!(
-                    runtime = %self.lease.runtime,
-                    items = requests.len(),
-                    error = %error,
-                    "direct multi-buffer read unavailable, falling back to payload path"
-                );
-                self.batch_get_into_multi_buffers_payload(requests)
             }
         }
     }
@@ -2134,7 +2198,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             tracker.finish(&result, 0);
             return result;
         }
-        if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+        if dst_offset
+            .checked_add(size)
+            .is_none_or(|end| end > buffer_size)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "destination overflow: dst_offset={dst_offset} + size={size} > buffer_size={buffer_size}"
             )));
@@ -2147,7 +2214,10 @@ impl MooncakeCompatibilityFacade for StoreClient {
             StoreError::NotFound(format!("tenant={tenant} key={key} could not be resolved"))
         })?;
         let object_length = entry.replica.length as usize;
-        if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+        if src_offset
+            .checked_add(size)
+            .is_none_or(|end| end > object_length)
+        {
             let result: Result<usize> = Err(StoreError::InvalidState(format!(
                 "source overflow: src_offset={src_offset} + size={size} > object_length={object_length}"
             )));
@@ -2195,6 +2265,109 @@ impl MooncakeCompatibilityFacade for StoreClient {
         all_sizes: &[&[&[usize]]],
         query_cache: Option<&ReadQueryResultCache>,
     ) -> Vec<Vec<Vec<i64>>> {
+        self.get_into_ranges_in_scope_with_query_cache(
+            &NamespaceScope::with_defaults(Some(tenant), None, None),
+            buffer_ptrs,
+            buffer_sizes,
+            all_keys,
+            all_dst_offsets,
+            all_src_offsets,
+            all_sizes,
+            query_cache,
+        )
+    }
+}
+
+impl StoreClient {
+    pub fn batch_query_read_cache_in_scope(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[&str],
+    ) -> Result<ReadQueryResultCache> {
+        let tracker = OperationTracker::new("route_lookup_many")
+            .scope("route_lookup")
+            .attribute_u64("mooncake.item_count", keys.len() as u64);
+        let result = (|| {
+            self.ensure_control_plane_tenant(&scope.tenant)?;
+            let object_keys = keys
+                .iter()
+                .map(|key| ObjectKey::from_scope(scope, key))
+                .collect::<Vec<_>>();
+            let routes = self.route_ops().load_routes(&object_keys)?;
+            Ok(ReadQueryResultCache::from_routes(
+                object_keys.into_iter().zip(routes),
+            ))
+        })();
+        tracker.finish(
+            &result,
+            result.as_ref().map(|cache| cache.len()).unwrap_or(0) as u64,
+        );
+        result
+    }
+
+    pub fn remove_in_scope(&self, scope: &NamespaceScope, key: &str, force: bool) -> Result<()> {
+        let tenant = scope.tenant.as_str();
+        let _span = info_span!(
+            "store.remove",
+            runtime = %self.lease.runtime,
+            tenant,
+            key,
+            force
+        )
+        .entered();
+        let tracker = OperationTracker::new("remove");
+        self.ensure_control_plane_tenant(tenant)?;
+        let object_id = LogicalObjectId::new(scope.clone(), key);
+        let object_key = mooncake_store_core::ObjectKey::from_logical_id(&object_id);
+        let result = self.remove_object_route_with_retry(&object_id, &object_key, force);
+        let _ = self.flush_due_reclaims();
+        tracker.finish(&result, 0);
+        result
+    }
+
+    pub fn get_into_request(&self, mut request: GetRequest<'_>) -> Result<usize> {
+        let tenant = request.tenant.unwrap_or(self.default_tenant());
+        let key = request.key;
+        let buffer_capacity = request.buffer.len();
+        let _span = info_span!(
+            "store.get_into",
+            runtime = %self.lease.runtime,
+            tenant,
+            key,
+            buffer_capacity
+        )
+        .entered();
+        let tracker = OperationTracker::new("get_into")
+            .attribute_str("mooncake.tenant", tenant)
+            .attribute_u64("mooncake.item_count", 1)
+            .attribute_u64("mooncake.buffer_capacity", buffer_capacity as u64);
+        let result = Self::expect_exactly_one(
+            self.batch_get_into(std::slice::from_mut(&mut request))?,
+            "batch_get_into",
+        );
+        let bytes_out = result.as_ref().copied().unwrap_or(0) as u64;
+        tracker.finish(&result, bytes_out);
+        result
+    }
+
+    /// Read fragments using the same namespace for cached and fresh route lookups.
+    ///
+    /// # Safety
+    /// Each destination must be writable for its advertised size and registered
+    /// for RDMA transfer. All nested slices must match the shape of `all_keys`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn get_into_ranges_in_scope_with_query_cache(
+        &self,
+        scope: &NamespaceScope,
+        buffer_ptrs: &[*mut u8],
+        buffer_sizes: &[usize],
+        all_keys: &[&[&str]],
+        all_dst_offsets: &[&[&[usize]]],
+        all_src_offsets: &[&[&[usize]]],
+        all_sizes: &[&[&[usize]]],
+        query_cache: Option<&ReadQueryResultCache>,
+    ) -> Vec<Vec<Vec<i64>>> {
+        let tenant = scope.tenant.as_str();
         const RANGE_READ_ERROR: i64 = -1;
 
         let buffer_count = buffer_ptrs.len();
@@ -2244,6 +2417,7 @@ impl MooncakeCompatibilityFacade for StoreClient {
                     .collect();
             }
         };
+        let refreshed_readable_runtimes = ReadableRuntimeRefresh::new();
         let mut results: Vec<Vec<Vec<i64>>> = Vec::with_capacity(buffer_count);
 
         for i in 0..buffer_count {
@@ -2263,30 +2437,27 @@ impl MooncakeCompatibilityFacade for StoreClient {
                 }
 
                 let resolved = metadata_cache.entry(key).or_insert_with(|| {
-                    let object_key = self.scoped_object_key_for_tenant(tenant, key);
-                    if let Some(cached) =
-                        query_cache.and_then(|cache| cache.entries.get(&object_key))
-                    {
+                    let object_key = ObjectKey::from_scope(scope, key);
+                    if let Some(cached) = query_cache.and_then(|cache| cache.get(&object_key)) {
                         self.resolve_readable_route(
                             tenant,
                             key,
                             cached.clone(),
                             &local_segments,
                             &readable_runtimes,
+                            &refreshed_readable_runtimes,
                         )
                     } else {
-                        let route =
-                            self.route_ops()
-                                .load_route(&object_key)
-                                .and_then(|route| {
-                                    self.resolve_readable_route(
-                                        tenant,
-                                        key,
-                                        route,
-                                        &local_segments,
-                                        &readable_runtimes,
-                                    )
-                                });
+                        let route = self.route_ops().load_route(&object_key).and_then(|route| {
+                            self.resolve_readable_route(
+                                tenant,
+                                key,
+                                route,
+                                &local_segments,
+                                &readable_runtimes,
+                                &refreshed_readable_runtimes,
+                            )
+                        });
                         if route.is_err() {
                             warn!(
                                 runtime = %self.lease.runtime,
@@ -2321,12 +2492,18 @@ impl MooncakeCompatibilityFacade for StoreClient {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
-                    if dst_offset.checked_add(size).is_none_or(|end| end > buffer_size) {
+                    if dst_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > buffer_size)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
                     let object_length = resolved_obj.replica.length as usize;
-                    if src_offset.checked_add(size).is_none_or(|end| end > object_length) {
+                    if src_offset
+                        .checked_add(size)
+                        .is_none_or(|end| end > object_length)
+                    {
                         fragment_results.push(RANGE_READ_ERROR);
                         continue;
                     }
@@ -2354,7 +2531,7 @@ impl StoreClient {
     }
 
     pub fn health_channel(&self) -> HealthChannel {
-        HealthChannel::new(self.metadata.clone(), self.lease(), self.lease_ttl_ms)
+        HealthChannel::new(self.nodes.clone(), self.lease(), self.lease_ttl_ms)
     }
 
     pub fn evacuate_owned_replicas_when_draining(&self) -> Result<usize> {
@@ -2373,9 +2550,13 @@ impl StoreClient {
     }
 
     pub fn prepare_heartbeat(&mut self, expires_at_ms: u64) -> HeartbeatLease {
-        self.lease.state = self.lifecycle_state();
-        self.lease.expires_at_ms = expires_at_ms;
-        HealthUpdate::heartbeat(self.metadata.clone(), self.lease.clone())
+        let state = self.lifecycle_state();
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::heartbeat(
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
+            &mut self.lease,
+            state,
+            expires_at_ms,
+        ))
     }
 
     pub fn prepare_state_update(
@@ -2384,13 +2565,17 @@ impl StoreClient {
         operation: &'static str,
     ) -> HealthUpdate {
         let _route_write_guard = self.route_write_gate.lock();
-        self.lease.state = next_state;
-        self.lease.expires_at_ms = self
-            .lease
-            .expires_at_ms
-            .max(now_ms().saturating_add(self.lease_ttl_ms));
+        mooncake_store_lifecycle::LeaseUpdate::stage_transition(
+            &mut self.lease,
+            next_state,
+            self.lease_ttl_ms,
+        );
         self.set_lifecycle_state(next_state);
-        HealthUpdate::state_transition(self.metadata.clone(), self.lease.clone(), operation)
+        HealthUpdate(mooncake_store_lifecycle::LeaseUpdate::transition(
+            Arc::new(ClientLeasePublisher(self.nodes.clone())),
+            &self.lease,
+            operation,
+        ))
     }
 }
 
@@ -2414,7 +2599,7 @@ impl Drop for StoreClient {
             // targets. Only then withdraw the owner label so a replacement
             // cannot start recovery while accepted writes are still flushing.
             self.storage_owner
-                .release_nof_ownership_on_shutdown(self.control_client.as_ref());
+                .release_nof_ownership_on_shutdown(&self.remote);
         }
         self.cold_tier.shutdown();
         if self.owns_local_state_lifecycle
@@ -2424,10 +2609,11 @@ impl Drop for StoreClient {
         }
         if self.owns_cold_tier_lifecycle {
             self.cleanup_owned_routes_on_shutdown();
-            self.storage_owner.unregister_cold_tier_devices_on_shutdown();
+            self.storage_owner
+                .unregister_cold_tier_devices_on_shutdown();
         }
         if !self.owns_local_state_lifecycle {
-            self._control_plane.shutdown();
+            self.peer_server.shutdown(&self.remote);
             return;
         }
         match self.cold_tier_shutdown_mode {
@@ -2440,8 +2626,7 @@ impl Drop for StoreClient {
                 let _ = self.flush_all_reclaims();
             }
         }
-        self.control_client.clear_channels();
-        self._control_plane.shutdown();
+        self.peer_server.shutdown(&self.remote);
         // Worker clones (restore-promotion threads) share the same
         // Arc<Mutex<StoreState>> as the primary client.  They must NOT
         // clean up shared state (memory, remote segments, local transports)
@@ -2476,13 +2661,16 @@ impl Drop for StoreClient {
             let _ = memory.release_scratch(transport);
         }
     }
-
 }
 
 impl StoreClient {
     fn batch_get_into_multi_buffers_payload(
         &self,
         requests: &mut [MultiBufferGetRequest<'_>],
+        // Reuse the caller's tracker so a fallback records exactly one
+        // operation, starting from the entry point (including the direct
+        // attempt). See `batch_get_into_multi_buffers`.
+        tracker: OperationTracker,
     ) -> Result<Vec<usize>> {
         let _span = info_span!(
             "store.batch_get_into_multi_buffers",
@@ -2490,8 +2678,6 @@ impl StoreClient {
             items = requests.len()
         )
         .entered();
-        let tracker = OperationTracker::new("batch_get_into_multi_buffers")
-            .attribute_u64("mooncake.item_count", requests.len() as u64);
         let objects = requests
             .iter()
             .map(|request| {
@@ -2543,7 +2729,7 @@ fn multi_buffer_requests_have_device_targets(requests: &[MultiBufferGetRequest<'
         request.buffers.iter().any(|buffer| {
             !buffer.is_empty()
                 && mooncake_store_rs_transport::ascend_pointer_is_device(
-                    buffer.as_ptr() as *mut c_void,
+                    buffer.as_ptr() as *mut c_void
                 ) == Some(true)
         })
     })
@@ -2562,15 +2748,24 @@ fn compat_put_policy(policy: Option<&ReplicationPolicy>) -> Option<ReplicationPo
     }
 }
 
-fn flatten_buffers_with_device_staging(buffers: &[&[u8]]) -> Result<Vec<u8>> {
+pub(super) fn flatten_buffers_with_device_staging<'a>(
+    buffers: &'a [&'a [u8]],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
     use std::ffi::c_void;
+    if let [buffer] = buffers {
+        if buffer.is_empty()
+            || mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                != Some(true)
+        {
+            return Ok(std::borrow::Cow::Borrowed(buffer));
+        }
+    }
     let total = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
     let mut flattened = Vec::with_capacity(total);
     for buffer in buffers {
         if !buffer.is_empty()
-            && mooncake_store_rs_transport::ascend_pointer_is_device(
-                buffer.as_ptr() as *mut c_void,
-            ) == Some(true)
+            && mooncake_store_rs_transport::ascend_pointer_is_device(buffer.as_ptr() as *mut c_void)
+                == Some(true)
         {
             let mut host = vec![0u8; buffer.len()];
             mooncake_store_rs_transport::ascend_copy_d2h(
@@ -2584,5 +2779,5 @@ fn flatten_buffers_with_device_staging(buffers: &[&[u8]]) -> Result<Vec<u8>> {
             flattened.extend_from_slice(buffer);
         }
     }
-    Ok(flattened)
+    Ok(std::borrow::Cow::Owned(flattened))
 }

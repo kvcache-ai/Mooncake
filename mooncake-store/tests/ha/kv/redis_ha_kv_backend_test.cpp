@@ -112,6 +112,11 @@ class RedisOpLogBackendTest : public ::testing::Test {
         if (FLAGS_redis_endpoint.empty()) {
             GTEST_SKIP() << "Redis endpoint is not configured";
         }
+        if (const auto* profile = std::getenv("MC_REDIS_DURABILITY_PROFILE")) {
+            previous_profile_ = profile;
+            had_previous_profile_ = true;
+        }
+        ASSERT_EQ(0, ::setenv("MC_REDIS_DURABILITY_PROFILE", "memory", 1));
         cluster_id_ = MakeClusterId();
         auto backend = CreateHaKvBackend(ha::HABackendSpec{
             .type = ha::HABackendType::REDIS,
@@ -124,15 +129,24 @@ class RedisOpLogBackendTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        if (!backend_) {
-            return;
+        if (backend_) {
+            const std::string begin = "/oplog/" + cluster_id_ + "/\x01";
+            const std::string end = "/oplog/" + cluster_id_ + "/~";
+            EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(begin, end));
         }
-        const std::string begin = "/oplog/" + cluster_id_ + "/\x01";
-        const std::string end = "/oplog/" + cluster_id_ + "/~";
-        EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(begin, end));
+        // Restore after the backend is done so its lazy connect still sees the
+        // profile this fixture pinned.
+        if (had_previous_profile_) {
+            ::setenv("MC_REDIS_DURABILITY_PROFILE", previous_profile_.c_str(),
+                     1);
+        } else {
+            ::unsetenv("MC_REDIS_DURABILITY_PROFILE");
+        }
     }
 
     std::string cluster_id_;
+    std::string previous_profile_;
+    bool had_previous_profile_ = false;
     std::shared_ptr<HaKvBackend> backend_;
 };
 
@@ -185,6 +199,9 @@ TEST_F(RedisOpLogBackendTest, AllWritesReportReplicationAcknowledgement) {
     ASSERT_EQ(KvWriteStatus::kCommitted, put.status);
     EXPECT_EQ(1u, put.replicas_required);
     EXPECT_EQ(1u, put.replicas_acked);
+    const auto policy = backend_->GetWriteDurabilityPolicy();
+    EXPECT_EQ(policy.require_local_aof, put.local_aof_acked);
+    EXPECT_EQ(policy.replica_aof_required, put.replica_aof_acked);
 
     KvTxn txn;
     txn.compares.push_back({.key = key,
@@ -194,6 +211,8 @@ TEST_F(RedisOpLogBackendTest, AllWritesReportReplicationAcknowledgement) {
     const auto changed = backend_->TxnWithResult(txn);
     ASSERT_EQ(KvWriteStatus::kCommitted, changed.status);
     EXPECT_EQ(1u, changed.replicas_acked);
+    EXPECT_EQ(policy.require_local_aof, changed.local_aof_acked);
+    EXPECT_EQ(policy.replica_aof_required, changed.replica_aof_acked);
     const auto failed = backend_->TxnWithResult(txn);
     EXPECT_EQ(KvWriteStatus::kCompareFailed, failed.status);
     EXPECT_EQ(0u, failed.replicas_acked);
@@ -201,6 +220,8 @@ TEST_F(RedisOpLogBackendTest, AllWritesReportReplicationAcknowledgement) {
     const auto deleted = backend_->DeleteRangeWithResult(key, key + "0");
     ASSERT_EQ(KvWriteStatus::kCommitted, deleted.status);
     EXPECT_EQ(1u, deleted.replicas_acked);
+    EXPECT_EQ(policy.require_local_aof, deleted.local_aof_acked);
+    EXPECT_EQ(policy.replica_aof_required, deleted.replica_aof_acked);
 }
 
 TEST_F(RedisOpLogBackendTest,

@@ -58,7 +58,7 @@ if grep -q '^MOONCAKE_OSS_ADAPTER_ENABLED:INTERNAL=TRUE$' "${BUILD_DIR}/CMakeCac
 fi
 
 if [ -d "/usr/local/cuda/lib64" ]; then
-    CGO_LDFLAGS+=" -L/usr/local/cuda/lib64 -lcudart"
+    CGO_LDFLAGS+=" -L/usr/local/cuda/lib64 -lcudart -ldl"
 fi
 
 CGO_LDFLAGS+=" -luring"

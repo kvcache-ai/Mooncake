@@ -1,4 +1,6 @@
+from datetime import timedelta
 import os
+import threading
 import unittest
 
 import torch
@@ -9,7 +11,10 @@ from pg_test_utils import (
     MooncakePGCPUBackendTestCase,
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
+    MooncakePGXPUBackendTestCase,
     resolve_device_filters,
+    wait_until,
+    xpu_runtime_available,
 )
 
 
@@ -278,6 +283,45 @@ def _p2p_fault_detection_worker(
     ctx.record_result({"role": "survivor"})
 
 
+def _p2p_work_timeout_and_post_release_worker(
+    ctx: MooncakePGWorkerContext, allow_send
+) -> None:
+    dev = ctx.init_group()
+    if ctx.rank == 0:
+        assert allow_send.wait(timeout=10.0)
+        w = dist.isend(torch.tensor([10, 20, 30, 40], dtype=torch.int64, device=dev), 1)
+        wait_until(w.is_completed, timeout_s=10.0, poll_interval_s=0.001)
+        assert w.is_completed() and w.is_success() and w.wait()
+        assert pg.get_local_success(w)
+        ctx.record_result({"value": "sent"})
+        return
+
+    view = torch.zeros((4, 2), dtype=torch.int64, device=dev)[:, 0]
+    work = dist.irecv(view, src=0)
+    assert not work.wait(timedelta(milliseconds=20))
+    assert not (work.is_completed() or work.is_success() or pg.get_local_success(work))
+    allow_send.set()
+    barrier, results, errs = threading.Barrier(4), [], []
+
+    def _poll() -> None:
+        try:
+            barrier.wait(timeout=10.0)
+            results.append((work.wait(), work.is_completed(), work.is_success()))
+        except BaseException as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_poll) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    assert not errs and results == [(True, True, True)] * 4
+    assert pg.get_local_success(work)
+    assert pg.get_failed_ranks_hint(work).cpu().tolist() == [0, 0]
+    ctx.synchronize()
+    ctx.record_result({"value": view.cpu().tolist()})
+
+
 class _P2PMixin:
     world_size = 4
 
@@ -370,6 +414,18 @@ class _P2PMixin:
         receiver = next(row for row in rows if row["rank"] == 1)
         self.assertEqual(receiver["value"], {"large_ok": True, "small_ok": True})
 
+    def test_p2p_work_timeout_and_post_release_queries(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _p2p_work_timeout_and_post_release_worker,
+            mp.get_context("spawn").Event(),
+            world_size=2,
+            nprocs=2,
+        )
+        self.assert_all_ok(rows)
+        self.assertEqual(
+            next(r for r in rows if r["rank"] == 1)["value"], [10, 20, 30, 40]
+        )
+
 
 class TestMooncakePGP2PCPU(_P2PMixin, MooncakePGCPUBackendTestCase):
     pass
@@ -381,6 +437,16 @@ class TestMooncakePGP2PCUDA(_P2PMixin, MooncakePGCUDABackendTestCase):
         if device_count < 2:
             return
         cls.world_size = min(device_count, 4)
+
+
+class TestMooncakePGP2PXPU(_P2PMixin, MooncakePGXPUBackendTestCase):
+    world_size = 2
+
+    def test_p2p_fault_detection(self) -> None:
+        # The test spawns three ranks whatever the class's world size is.
+        if not xpu_runtime_available(3):
+            self.skipTest("P2P fault detection requires 3 visible XPU devices")
+        super().test_p2p_fault_detection()
 
 
 if __name__ == "__main__":

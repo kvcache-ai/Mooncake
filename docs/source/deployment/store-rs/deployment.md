@@ -64,7 +64,7 @@ Typical settings:
 - `label("storage", "true")`
 - non-zero `LocalMemoryConfig`
 - `register_local_memory()` after `build(...)`
-- optional hugepage-backed local memory through `LocalMemoryConfig`
+- optional HugeTLB-backed or THP-advised local memory through `LocalMemoryConfig`
 
 Operational behavior:
 
@@ -197,8 +197,7 @@ mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
   policy set \
   --tenant tenant-a \
-  --route-topk 3 \
-  --route-control embedded-wrh
+  --route-topk 3
 
 mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
@@ -221,6 +220,7 @@ mooncake-store-rs-admin \
 Useful options:
 
 - `--keyspace <prefix>` to target a non-default metadata namespace for either policy management or stale cleanup
+- `policy set` patches tenant-scoped policy only; `route_control` is a client startup setting (`--route-control` / `MC_STORE_RS_ROUTE_CONTROL`), not an admin flag
 - `policy list --tenant <tenant>` narrows Redis / etcd metadata reads to that tenant's root policy and nested policy subtree
 - `MC_REDIS_USERNAME` / `MC_REDIS_PASSWORD` for Redis ACL authentication
 - terminal tenant-quota reservations (`Finalized` / `Aborted`) expire automatically after `24h` by default; if a deployment needs a different retention window, configure `RedisMetadataConfig::tenant_quota_terminal_ttl(...)`
@@ -336,7 +336,9 @@ The runtime also manages some labels internally, such as route capability and co
 - mount local memory before serving data traffic
 - keep `heartbeat_interval_ms` comfortably below the default `lease_ttl_ms=30000`
 - use a dedicated metadata keyspace per environment or test run
-- if hugepage mode is enabled, preallocate matching hugepages on the host before starting clients
+- for `--use-hugepage`, reserve enough HugeTLB pages of the requested size before starting clients
+- With `MC_STORE_MADV_HUGEPAGE=1`, Store-RS checks the host policy once per process for each mapping type. A warning identifies the policy file when `enabled` is `never` for anonymous memory or `shmem_enabled` is `never` or `deny` for dummy buffers. Both files are in `/sys/kernel/mm/transparent_hugepage/`. The policy for advised mappings is `madvise` for anonymous memory and `advise` for shared memory.
+- To verify promotion, find the address range in `/proc/<pid>/smaps`. Check `AnonHugePages` for anonymous memory and `ShmemPmdMapped` for shared memory mapped with huge PMDs.
 
 ## Next Reading
 

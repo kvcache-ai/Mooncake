@@ -13,6 +13,9 @@
 #if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
 #include <jit/combine_jit.h>
 #include <jit/dispatch_jit.h>
+#elif defined(MOONCAKE_EP_USE_MUSA)
+#include <jit/musa_combine_jit.h>
+#include <jit/musa_dispatch_jit.h>
 #endif
 
 namespace mooncake {
@@ -152,7 +155,6 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
               int qp_num_ranks, bool use_fp8,
               void* workspace, cudaStream_t stream,
               int64_t timeout_ticks, int phases, int active_qps_per_rank) {
-    constexpr int kNumMaxTopK = 17;
     constexpr int kNumWarpsPerGroup = 4;
     int num_warp_groups = 8;
 #ifdef MOONCAKE_EP_USE_MUSA
@@ -161,16 +163,17 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaGetDeviceProperties(&device_prop, device));
     num_warp_groups = cell_div(num_experts, device_prop.multiProcessorCount);
-    // Select the group count from the device shape. The S5000's 56 SMs select
-    // six groups for 288 experts and five groups for the 256-expert shape.
-    // Five is the minimum valid value for the kNumMaxTopK capacity check.
+    // Select the group count from the device shape, reserving one full warp
+    // group for counting and one data warp per top-k selection.
     num_warp_groups = max(5, min(8, num_warp_groups));
+    num_warp_groups = max(num_warp_groups,
+                          cell_div(num_topk, kNumWarpsPerGroup) + 1);
 #endif
-    EP_HOST_ASSERT(kNumMaxTopK + 1 <= num_warp_groups * kNumWarpsPerGroup &&
+    EP_HOST_ASSERT(kEpKernelMaxTopk + 1 <= num_warp_groups * kNumWarpsPerGroup &&
                    "Too many top-k selections");
 
     const auto num_sms = max(2, cell_div(num_experts, num_warp_groups));
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
 
     // Workspace checks
     auto atomic_counter_per_expert = reinterpret_cast<int*>(workspace);
@@ -212,10 +215,16 @@ void dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         active_qps_per_rank,
     };
 
-#if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
+#if !defined(MOONCAKE_EP_USE_MACA)
+#ifdef MOONCAKE_EP_USE_MUSA
+    jit::launch_dispatch_jit_musa(hidden, use_fp8, num_warp_groups,
+                                  kNumWarpsPerGroup, num_sms, args,
+                                  reinterpret_cast<void*>(stream));
+#else
     jit::launch_dispatch_jit(hidden, use_fp8, num_warp_groups,
                              kNumWarpsPerGroup, num_sms, args, stream);
-#else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
+#endif
+#else // MACA-only AOT launch
 #define DISPATCH_LAUNCH_GROUP(hidden, groups) case groups: { \
 constexpr int kNumWarpGroups = groups; \
 auto dispatch_func = use_fp8 ? dispatch<true, kNumWarpGroups, kNumWarpsPerGroup, hidden> : \
@@ -237,7 +246,7 @@ default: EP_HOST_ASSERT(false && "Unsupported dispatch warp-group count"); \
     SWITCH_HIDDEN(DISPATCH_LAUNCH_CASE);
 #undef DISPATCH_LAUNCH_CASE
 #undef DISPATCH_LAUNCH_GROUP
-#endif // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
+#endif // !defined(MOONCAKE_EP_USE_MACA)
 }
 
 void combine(void* combined_x, int32_t* active_ranks,
@@ -256,14 +265,13 @@ void combine(void* combined_x, int32_t* active_ranks,
              int active_qps_per_rank) {
     constexpr int kNumWarpsPerGroup = 4;
     constexpr int kNumWarpGroups = 8;
-    constexpr int kNumMaxTopk = 17;
 
     const auto num_sms = cell_div(num_experts, kNumWarpGroups);
 
     // Check workspace
     auto atomic_clean_flag = reinterpret_cast<int*>(workspace);
     EP_HOST_ASSERT(sizeof(int) <= NUM_WORKSPACE_BYTES);
-    EP_HOST_ASSERT(num_topk <= kNumMaxTopk);
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
 
     const CombineKernelArgs args {
         combined_x,
@@ -298,18 +306,24 @@ void combine(void* combined_x, int32_t* active_ranks,
         active_qps_per_rank
     };
 
-#if !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
-    jit::launch_combine_jit(hidden, kNumMaxTopk,
+#if !defined(MOONCAKE_EP_USE_MACA)
+#ifdef MOONCAKE_EP_USE_MUSA
+    jit::launch_combine_jit_musa(hidden, kEpKernelMaxTopk, kNumWarpGroups,
+                                 kNumWarpsPerGroup, num_sms, args,
+                                 reinterpret_cast<void*>(stream));
+#else
+    jit::launch_combine_jit(hidden, kEpKernelMaxTopk,
                             kNumWarpGroups, kNumWarpsPerGroup, num_sms, args, stream);
-#else // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
+#endif
+#else // MACA-only AOT launch
 #define COMBINE_LAUNCH_CASE(hidden) { \
-auto combine_func = combine<kNumWarpGroups, kNumWarpsPerGroup, hidden, kNumMaxTopk>; \
+auto combine_func = combine<kNumWarpGroups, kNumWarpsPerGroup, hidden, kEpKernelMaxTopk>; \
 LAUNCH_KERNEL(&cfg, combine_func, args); } break
 
     SETUP_LAUNCH_CONFIG(num_sms, kNumWarpGroups * kNumWarpsPerGroup * 32, stream);
     SWITCH_HIDDEN(COMBINE_LAUNCH_CASE);
 #undef COMBINE_LAUNCH_CASE
-#endif // !defined(MOONCAKE_EP_USE_MUSA) && !defined(MOONCAKE_EP_USE_MACA)
+#endif // !defined(MOONCAKE_EP_USE_MACA)
 }
 
 __global__ void update_active_mask_kernel(int32_t* active_ranks, int rank,

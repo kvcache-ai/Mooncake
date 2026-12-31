@@ -39,10 +39,8 @@ std::atomic<uint32_t> g_agent_alloc_next{0};
 // without the TE either sets runtime flags or relies on the env default.
 constexpr int kRuntimeAgentMode = 1 << 0;
 constexpr int kRuntimeFabricMem = 1 << 1;
-constexpr int kRuntimeSingleSegment = 1 << 2;
 std::atomic<AscendConfigBoolFn> g_agent_mode_provider{nullptr};
 std::atomic<AscendConfigBoolFn> g_use_fabric_mem_provider{nullptr};
-std::atomic<AscendConfigBoolFn> g_single_segment_provider{nullptr};
 std::atomic<int> g_runtime_flags{-1};
 
 bool AgentModeEnabled() {
@@ -86,19 +84,6 @@ bool FabricMemEnabled() {
     const auto parsed = ParseBoolValue(value);
     // Classic store semantics: any non-falsy value enables fabric memory.
     return parsed.value_or(true);
-}
-
-bool SingleSegmentEnabled() {
-    AscendConfigBoolFn provider =
-        g_single_segment_provider.load(std::memory_order_acquire);
-    if (provider != nullptr) {
-        return provider();
-    }
-    const int flags = g_runtime_flags.load(std::memory_order_acquire);
-    if (flags >= 0) {
-        return (flags & kRuntimeSingleSegment) != 0;
-    }
-    return false;
 }
 
 // Small self-contained bool parser (the classic bool_parser.h dependency is a
@@ -554,7 +539,8 @@ void* RunBoundAlloc(const std::function<void*()>& alloc,
     return ptr;
 }
 
-void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol) {
+void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol,
+                              bool use_host_mmap) {
     if (FabricMemEnabled()) {
 #ifdef ASCEND_SUPPORT_FABRIC_MEM
         return allocate_fabric_exact(total_size);
@@ -572,14 +558,15 @@ void* AllocateStoreMemoryImpl(size_t total_size, const std::string& protocol) {
         return nullptr;
     }
 
-    // A5 host RoCE cannot drive aclrtMallocHost memory. That only applies when
-    // protocol_desc contains roce:host, or the user set MC_CUSTOM_TOPO_JSON.
     // Sharing is a separate opt-in: ASCEND_USE_SHMEM asks for a memfd that a
     // peer process on this machine can map too.
     if (SharedHostMemRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/true);
     }
-    if (HostMmapRequested()) {
+    // Private mmap + THP when requested by the caller (for example, Store
+    // O_DIRECT offload, which requires OS-pinnable pages that aclrtMallocHost
+    // cannot provide) or when A5 host RoCE drives the segment.
+    if (use_host_mmap || HostMmapRequested()) {
         return allocate_host_mapping(total_size, /*shared=*/false);
     }
 
@@ -600,11 +587,18 @@ void* AllocateExactOnBoundDevice(size_t total_size, const std::string& protocol,
                                  size_t* actual_size,
                                  AscendHostAllocFn host_alloc,
                                  size_t host_alignment,
-                                 bool defer_hugetlb_population) {
+                                 bool defer_hugetlb_population,
+                                 bool use_host_mmap) {
+    if (protocol == "ubshmem") {
+        LOG(ERROR) << "ubshmem protocol only support fabric mem, please "
+                      "configure MC_ASCEND_ENABLE_USE_FABRIC_MEM/"
+                      "ASCEND_ENABLE_USE_FABRIC_MEM environment.";
+        return nullptr;
+    }
     void* ptr =
         host_alloc != nullptr
             ? host_alloc(total_size, host_alignment, defer_hugetlb_population)
-            : AllocateStoreMemoryImpl(total_size, protocol);
+            : AllocateStoreMemoryImpl(total_size, protocol, use_host_mmap);
     if (ptr == nullptr) {
         return nullptr;
     }
@@ -677,7 +671,8 @@ aclrtDrvMemHandle ascend_get_physical_handle_from_va(void* va) {
 #endif
 }
 
-void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
+void* ascend_allocate_memory(size_t total_size, const std::string& protocol,
+                             bool use_host_mmap) {
     int32_t logic_device_id = -1;
     if (!BindNextAgentDevice(&logic_device_id)) {
         return nullptr;
@@ -685,7 +680,9 @@ void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
     // Fabric and non-fabric allocations both first-touch host pages, so both
     // must run on the affinity pool selected for this device slot.
     void* ptr = RunBoundAlloc(
-        [&] { return AllocateStoreMemoryImpl(total_size, protocol); },
+        [&] {
+            return AllocateStoreMemoryImpl(total_size, protocol, use_host_mmap);
+        },
         logic_device_id);
     if (ptr) {
         CommitAgentDeviceSlot();
@@ -693,12 +690,10 @@ void* ascend_allocate_memory(size_t total_size, const std::string& protocol) {
     return ptr;
 }
 
-void* ascend_allocate_memory_best_effort(size_t target_size,
-                                         const std::string& protocol,
-                                         size_t* actual_size,
-                                         AscendHostAllocFn host_alloc,
-                                         size_t host_alignment,
-                                         bool defer_hugetlb_population) {
+void* ascend_allocate_memory_best_effort(
+    size_t target_size, const std::string& protocol, size_t* actual_size,
+    AscendHostAllocFn host_alloc, size_t host_alignment,
+    bool defer_hugetlb_population, bool use_host_mmap) {
     if (actual_size == nullptr) {
         LOG(ERROR) << "ascend_allocate_memory_best_effort: actual_size is null";
         return nullptr;
@@ -713,7 +708,7 @@ void* ascend_allocate_memory_best_effort(size_t target_size,
             [&] {
                 return AllocateExactOnBoundDevice(
                     target_size, protocol, actual_size, host_alloc,
-                    host_alignment, defer_hugetlb_population);
+                    host_alignment, defer_hugetlb_population, use_host_mmap);
             },
             logic_device_id);
     }
@@ -721,6 +716,7 @@ void* ascend_allocate_memory_best_effort(size_t target_size,
     (void)host_alloc;
     (void)host_alignment;
     (void)defer_hugetlb_population;
+    (void)use_host_mmap;
 #ifdef ASCEND_SUPPORT_FABRIC_MEM
     return RunBoundAlloc(
         [&] { return AllocateFabricBestEffort(target_size, actual_size); },
@@ -848,12 +844,7 @@ void ascend_allocator_set_config_provider(AscendConfigBoolFn agent_mode,
     g_use_fabric_mem_provider.store(use_fabric_mem, std::memory_order_release);
 }
 
-void ascend_allocator_set_single_segment_provider(AscendConfigBoolFn fn) {
-    g_single_segment_provider.store(fn, std::memory_order_release);
-}
-
-void ascend_allocator_set_runtime_flags(bool agent_mode, bool use_fabric_mem,
-                                        bool single_segment) {
+void ascend_allocator_set_runtime_flags(bool agent_mode, bool use_fabric_mem) {
     int flags = 0;
     if (agent_mode) {
         flags |= kRuntimeAgentMode;
@@ -861,18 +852,10 @@ void ascend_allocator_set_runtime_flags(bool agent_mode, bool use_fabric_mem,
     if (use_fabric_mem) {
         flags |= kRuntimeFabricMem;
     }
-    if (single_segment) {
-        flags |= kRuntimeSingleSegment;
-    }
     g_runtime_flags.store(flags, std::memory_order_release);
 }
 
 size_t ascend_agent_mode_store_chunk_cap(size_t total_size) {
-    if (SingleSegmentEnabled()) {
-        LOG(INFO) << "Standalone single-segment mode: " << total_size
-                  << " bytes shared by all local NPU engines";
-        return 0;
-    }
     const uint32_t n = ContextManager::getInstance().getDeviceCount();
     if (n <= 1 || total_size == 0) {
         return 0;

@@ -64,7 +64,7 @@ class NVLinkTransportTestPeer {
     // Number of distinct peer buffer addresses with at least one open mapping.
     static size_t mappingCount(NVLinkTransport& transport,
                                SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         return it == transport.relocate_map_.end() ? 0 : it->second.size();
     }
@@ -74,7 +74,7 @@ class NVLinkTransportTestPeer {
     // peer buffer from two different source devices must yield two entries.
     static size_t deviceMappingCount(NVLinkTransport& transport,
                                      SegmentID target_id) {
-        RWSpinlock::ReadGuard guard(transport.relocate_lock_);
+        std::lock_guard<std::mutex> guard(transport.relocate_lock_);
         auto it = transport.relocate_map_.find(target_id);
         if (it == transport.relocate_map_.end()) return 0;
         size_t total = 0;
@@ -538,6 +538,120 @@ TEST(NVLinkVmmMemoryTest, FailedFixedMappingCanBeRetriedOnSameObject) {
     EXPECT_EQ(retry->address(), cuda_memory_test::kAddress);
 }
 
+TEST(NVLinkTransportTest, SmallCopyIsVisibleWhenCompleted) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || !count) GTEST_SKIP();
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    struct Buffers {
+        uint8_t *src = nullptr, *host = nullptr;
+        cudaStream_t work = nullptr, reader = nullptr;
+        ~Buffers() {
+            if (reader) cudaStreamDestroy(reader);
+            if (work) cudaStreamDestroy(work);
+            if (host) cudaFreeHost(host);
+            if (src) cudaFree(src);
+        }
+    } buf;
+    constexpr size_t len = kBufferLength, scratch = 32 * 1024 * 1024;
+    ASSERT_EQ(cudaMalloc(&buf.src, 2 * len + scratch), cudaSuccess);
+    ASSERT_EQ(cudaMallocHost(&buf.host, len), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreate(&buf.work), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&buf.reader, cudaStreamNonBlocking),
+              cudaSuccess);
+    auto* dst = buf.src + len;
+    ASSERT_EQ(cudaMemset(buf.src, 0x5a, len), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dst, 0, len), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    NVLinkTransport transport;
+    auto meta = std::make_shared<ControlService>("p2p", "", nullptr);
+    auto config = std::make_shared<Config>();
+    std::string name = "nvlink_test_segment";
+    const auto base = reinterpret_cast<uint64_t>(buf.src);
+    auto reg =
+        installLocalSegmentWithIpcHandle(*meta, {}, "cuda:0", base, 2 * len);
+    ASSERT_TRUE(reg.ok()) << reg.ToString();
+    ASSERT_TRUE(transport.install(name, meta, nullptr, config).ok());
+    NVLinkSubBatch batch;
+    batch.max_size = 1;
+    Request req{Request::WRITE, buf.src,     LOCAL_SEGMENT_ID, base + len, len,
+                PRIO_HIGH,      std::nullopt};
+
+    // Expose early completion if the copy uses the legacy default stream.
+    ASSERT_EQ(cudaMemsetAsync(dst + len, 1, scratch, buf.work), cudaSuccess);
+    ASSERT_TRUE(transport.submitTransferTasks(&batch, {req}).ok());
+    TransferStatus status{};
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    do {
+        ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
+    } while (status.s == PENDING && Clock::now() < deadline);
+    ASSERT_EQ(status.s, COMPLETED);
+    ASSERT_EQ(
+        cudaMemcpyAsync(buf.host, dst, len, cudaMemcpyDeviceToHost, buf.reader),
+        cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(buf.reader), cudaSuccess);
+    for (size_t i = 0; i < len; ++i)
+        ASSERT_EQ(buf.host[i], 0x5a) << "byte " << i;
+}
+
+TEST(NVLinkTransportTest, WaitSubBatchOnStreamHandlesSyncAndAsyncTasks) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 1) {
+        GTEST_SKIP() << "Requires at least one CUDA device";
+    }
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    NVLinkTransport transport;
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
+    auto* nv_batch = dynamic_cast<NVLinkSubBatch*>(batch);
+    ASSERT_NE(nv_batch, nullptr);
+
+    cudaStream_t consumer_stream = nullptr;
+    ASSERT_EQ(
+        cudaStreamCreateWithFlags(&consumer_stream, cudaStreamNonBlocking),
+        cudaSuccess);
+
+    // Small synchronous copy: COMPLETED with empty completion_events.
+    NVLinkTask task{};
+    task.status_word = TransferStatusEnum::COMPLETED;
+    nv_batch->task_list.push_back(task);
+    EXPECT_TRUE(
+        transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
+    EXPECT_TRUE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    EXPECT_TRUE(transport.validateSubBatchStreamWait(batch, nullptr)
+                    .IsInvalidArgument());
+
+    // Failed or eventless pending task must fail closed in preflight.
+    nv_batch->task_list[0].status_word = TransferStatusEnum::FAILED;
+    EXPECT_FALSE(
+        transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
+    nv_batch->task_list[0].status_word = TransferStatusEnum::PENDING;
+    EXPECT_FALSE(
+        transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
+
+    // Pending task with a recorded completion event succeeds.
+    CUDAStreamPool pool;
+    ASSERT_TRUE(pool.acquire(nv_batch->async_stream, 0).ok());
+    nv_batch->stream_device_id = 0;
+    cudaEvent_t ev = nullptr;
+    ASSERT_EQ(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
+              cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(ev, nv_batch->async_stream.get()), cudaSuccess);
+    nv_batch->completion_events.push_back(ev);
+    nv_batch->task_list[0].completion_event = ev;
+
+    EXPECT_TRUE(
+        transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
+    ASSERT_TRUE(transport.waitSubBatchOnStream(batch, consumer_stream).ok());
+    ASSERT_EQ(cudaStreamSynchronize(consumer_stream), cudaSuccess);
+
+    ASSERT_EQ(cudaStreamDestroy(consumer_stream), cudaSuccess);
+    ASSERT_TRUE(transport.freeSubBatch(batch).ok());
+}
+
 TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -555,7 +669,6 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     ASSERT_NE(nv_batch, nullptr);
     nv_batch->stream_device_id = 0;
     nv_batch->async_stream = std::move(stream);
-
     struct CallbackBarrier {
         std::mutex mutex;
         std::condition_variable cv;

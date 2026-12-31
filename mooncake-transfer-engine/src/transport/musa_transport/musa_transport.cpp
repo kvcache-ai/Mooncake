@@ -145,6 +145,9 @@ class MusaTransportPolicy final : public GpuIpcTransportPolicy {
 
     bool groupTransfersByDevice() const override { return true; }
     bool requiresStreamDeviceGuard() const override { return true; }
+    // MUSA retains its metadata-device ownership and guard inside
+    // openIpcMemHandle.
+    bool useSourceDeviceForIpcOpen() const override { return false; }
     bool preserveExistingMetadata() const override { return true; }
 
     std::string normalizeMemoryLocation(

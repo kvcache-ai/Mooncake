@@ -317,28 +317,31 @@ LOW_LATENCY_COMBINE_RECV:
                      "Invalid vectorization");
 #ifdef MOONCAKE_EP_USE_MUSA
     // A completion word is stable for the entire combine. When the expert
-    // count is smaller than the token/expert fanout, acquire every expert
-    // once per reduction CTA instead of repeatedly acquiring the same words
-    // for every token.
+    // count is smaller than the token/expert fanout, acquire the experts
+    // selected by every token assigned to this CTA before reducing tokens.
     const bool wait_all_experts = num_experts <= num_combined_tokens * num_topk;
     if (wait_all_experts) {
-        const int entry_idx = thread_id;
-        const int token_offset = entry_idx / num_topk;
-        const int topk_offset = entry_idx % num_topk;
-        const int token_idx = sm_id + token_offset * num_sms;
-        if (token_idx < num_combined_tokens) {
-            const int expert_idx = static_cast<int>(
-                __ldg(topk_idx + token_idx * num_topk + topk_offset));
-            if (expert_idx >= 0) {
-                const int expert_src_rank = expert_idx / num_local_experts;
-                const unsigned long long start_time = clock64();
-                while (mc_ld_acquire(rdma_recv_signal_buffer + expert_idx) ==
-                           0 &&
-                       active_ranks[expert_src_rank]) {
-                    const unsigned long long end_time = clock64();
-                    if (timeout_ticks != -1 &&
-                        end_time - start_time > timeout_ticks)
-                        active_ranks[expert_src_rank] = 0;
+        const int num_entries =
+            cell_div(num_combined_tokens, num_sms) * num_topk;
+        for (int entry_idx = thread_id; entry_idx < num_entries;
+             entry_idx += num_threads) {
+            const int token_offset = entry_idx / num_topk;
+            const int topk_offset = entry_idx % num_topk;
+            const int token_idx = sm_id + token_offset * num_sms;
+            if (token_idx < num_combined_tokens) {
+                const int expert_idx = static_cast<int>(
+                    __ldg(topk_idx + token_idx * num_topk + topk_offset));
+                if (expert_idx >= 0) {
+                    const int expert_src_rank = expert_idx / num_local_experts;
+                    const unsigned long long start_time = clock64();
+                    while (mc_ld_acquire(rdma_recv_signal_buffer +
+                                         expert_idx) == 0 &&
+                           active_ranks[expert_src_rank]) {
+                        const unsigned long long end_time = clock64();
+                        if (timeout_ticks != -1 &&
+                            end_time - start_time > timeout_ticks)
+                            active_ranks[expert_src_rank] = 0;
+                    }
                 }
             }
         }

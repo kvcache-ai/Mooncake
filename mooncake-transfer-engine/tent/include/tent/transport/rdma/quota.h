@@ -259,6 +259,74 @@ class DeviceSelector {
     // fed by the meter instead, see maybeSampleTransmit().
     Status release(int dev_id, uint64_t length, double latency);
 
+    // release() for a run of slices on one device: `length` is their total,
+    // and `samples` of them observed `sum_observed_bps` between them (the
+    // sum of each sample's length / latency). The selection EWMA takes the
+    // run's mean as one step weighted as `samples` steps would be.
+    Status releaseBatch(int dev_id, uint64_t length, uint32_t samples,
+                        double sum_observed_bps);
+
+    // Device choice for the single-slice allocations one worker makes in a
+    // posting round. The round looks its candidates up once and then places
+    // its slices as allocate() would, but counts its own placements locally
+    // instead of in the shared counters every worker writes.
+    // - Baseline mode: round robin over the first tier with a usable device;
+    //   endRound() adds the bytes placed to each device's total.
+    // - Smart mode: one at a time on the device with the least predicted
+    //   completion time, from the load read when the round first needed it.
+    //   The round charges the shared counters ahead of its placements, in
+    //   steps of at least kRoundCreditBytes, so they never hold less than
+    //   what has been placed and a release cannot take one below zero;
+    //   endRound() returns whatever it charged and did not place.
+    // Only while no GPUDirect exclusion has been learned. allocateInRound()
+    // returns false for anything it does not serve, and the caller uses
+    // allocate(). Not thread-safe: one round per worker.
+    class SliceRound {
+       public:
+        bool active() const { return active_; }
+
+       private:
+        friend class DeviceSelector;
+        static constexpr size_t kMaxSets = 4;
+        static constexpr size_t kMaxCandidates = 16;
+        static constexpr size_t kMaxDevices = 32;
+        // A device the round has placed slices on.
+        struct Device {
+            DeviceInfo *info;
+            uint64_t placed;   // bytes placed on it in this round
+            uint64_t charged;  // bytes the round has charged to it
+        };
+        // The candidates for one (memory, device mask, priority).
+        struct Candidate {
+            uint32_t device;   // index into devices_
+            double load;       // inflight bytes when the set was built
+            uint64_t placed0;  // the device's `placed` at that time
+            double weight;     // rank penalty / EWMA bandwidth
+        };
+        struct Set {
+            const Topology::MemEntry
+                *entry;  // owned by the selector's topology
+            uint64_t device_mask;
+            int priority;
+            uint32_t count;
+            Candidate candidates[kMaxCandidates];
+        };
+        bool active_ = false;
+        bool smart_ = false;
+        uint64_t round_robin_ = 0;  // goes on from round to round
+        size_t num_sets_ = 0;
+        size_t num_devices_ = 0;
+        Set sets_[kMaxSets];
+        Device devices_[kMaxDevices];
+    };
+    static constexpr uint64_t kRoundCreditBytes = 256 * 1024;
+
+    void beginRound(SliceRound &round) const;
+    bool allocateInRound(SliceRound &round, const Topology::MemEntry *entry,
+                         uint64_t length, int priority, uint64_t device_mask,
+                         int &chosen_dev_id);
+    void endRound(SliceRound &round);
+
     Status getNicLoadStats(std::vector<NicLoadStats> &stats) const;
 
     void updateTrafficStats(int dev_id, uint64_t length) {

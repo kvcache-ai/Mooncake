@@ -192,6 +192,14 @@ inline size_t get_ep_buffer_size_hint(int num_max_dispatch_tokens_per_rank,
         .total_bytes;
 }
 
+// An elastic buffer is laid out for its full capacity of rank slots.
+inline size_t get_ep_elastic_buffer_size_hint(
+    int num_max_dispatch_tokens_per_rank, int hidden, int num_ranks,
+    int num_experts_per_rank) {
+    return get_ep_buffer_size_hint(num_max_dispatch_tokens_per_rank, hidden,
+                                   num_ranks, num_ranks * num_experts_per_rank);
+}
+
 // Dispatch message: [hidden BF16 or FP8 values][FP8 only: hidden / 128
 // float scales], padded to whole cache lines. Message t is source token t, so
 // it needs no header.
@@ -311,6 +319,13 @@ XPU_EP_INLINE uint8_t float_to_e4m3(float f) {
     const uint32_t man = (rounded >> 20) & 0x7u;
     const uint32_t bits = (exp << 3) | man;
     return sign | static_cast<uint8_t>(bits > 0x7e ? 0x7e : bits);
+}
+
+// Whether q records into a graph (a torch.xpu graph capture) rather than
+// runs what is submitted to it.
+inline bool is_recording(const sycl::queue& q) {
+    return q.ext_oneapi_get_state() ==
+           sycl::ext::oneapi::experimental::queue_state::recording;
 }
 
 }  // namespace xpu_ep

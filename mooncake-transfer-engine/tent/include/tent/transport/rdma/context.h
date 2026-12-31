@@ -230,6 +230,10 @@ class RdmaContext {
     // Notification CQ (dedicated for notification QPs)
     RdmaCQ *notifyCq() { return notify_cq_; }
 
+    int notifyEventFd() const;
+    bool armNotifyCq();
+    void consumeNotifyEvents();
+
    private:
     static uint8_t clampRdAtomicRequest(uint8_t requested, int device_max) {
         if (requested == 0) return 0;
@@ -238,6 +242,14 @@ class RdmaContext {
             return static_cast<uint8_t>(device_max);
         return requested;
     }
+
+    // Ask libibverbs for fork protection, once per process. A failure is
+    // logged and the context goes on: kernels with copy-on-fork support do
+    // not need it (ibv_is_fork_initialized() reports IBV_FORK_UNNEEDED), yet
+    // ibv_fork_init() still returns EINVAL there once any memory region has
+    // been registered in the process. The classic engine handles it the same
+    // way.
+    static void initForkCompatibility(const IbvSymbols &verbs);
 
     int openDevice(const std::string &device_name, uint8_t port);
     // Decode one ibv_query_port result into active_speed_/active_width_.
@@ -305,6 +317,7 @@ class RdmaContext {
 
     // Dedicated CQ for notification QPs (one per device)
     RdmaCQ *notify_cq_ = nullptr;
+    ibv_comp_channel *notify_comp_channel_ = nullptr;
 
     // PCIe Relaxed Ordering support
     bool relaxed_ordering_enabled_ = false;

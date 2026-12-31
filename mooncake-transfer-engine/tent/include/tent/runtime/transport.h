@@ -26,6 +26,7 @@
 #include <iostream>
 #include <memory>
 #include <queue>
+#include <span>
 #include <string>
 
 #include "tent/common/status.h"
@@ -35,6 +36,9 @@
 
 namespace mooncake {
 namespace tent {
+struct TentConfigBundle;
+class ConfigResolver;
+
 struct Capabilities {
     bool dram_to_dram = false;
     bool dram_to_gpu = false;  // dram as local side, gpu as peer side
@@ -79,6 +83,15 @@ class Transport {
         return Status::OK();
     }
 
+    // The bundle and resolver are borrowed for installation only.
+    virtual Status installWithConfig(std::string& local_segment_name,
+                                     std::shared_ptr<ControlService> metadata,
+                                     std::shared_ptr<Topology> local_topology,
+                                     std::shared_ptr<Config> conf,
+                                     const TentConfigBundle&, ConfigResolver&) {
+        return install(local_segment_name, metadata, local_topology, conf);
+    }
+
     virtual Status uninstall() { return Status::OK(); }
 
     // Called before registered ranges and sub-batches are reclaimed.  Most
@@ -112,10 +125,33 @@ class Transport {
             "submitTransferTasks not implemented" LOC_MARK);
     }
 
+    // submitTransferTasks() for requests that lie next to each other in the
+    // caller's list. A transport that can read them where they are overrides
+    // this.
+    virtual Status submitTransferRange(SubBatchRef batch,
+                                       std::span<const Request> request_list) {
+        return submitTransferTasks(
+            batch,
+            std::vector<Request>(request_list.begin(), request_list.end()));
+    }
+
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus& status) {
         return Status::NotImplemented(
             "getTransferStatus not implemented" LOC_MARK);
+    }
+
+    // Read-only preflight check: verify `batch` and `stream` are eligible for
+    // waitSubBatchOnStream() without mutating state or enqueuing device waits.
+    virtual Status validateSubBatchStreamWait(SubBatchRef batch,
+                                              void* stream) const {
+        return Status::NotImplemented(
+            "waitSubBatchOnStream not implemented" LOC_MARK);
+    }
+
+    virtual Status waitSubBatchOnStream(SubBatchRef batch, void* stream) {
+        return Status::NotImplemented(
+            "waitSubBatchOnStream not implemented" LOC_MARK);
     }
 
     virtual Status retryTransferTask(SubBatchRef batch, int task_id,

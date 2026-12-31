@@ -1,9 +1,8 @@
 #pragma once
 
-// EvictionPolicy: which objects eviction may take memory from, and which of
-// their replicas it takes. The evictor enforces what no policy may override,
-// that a hard-pinned object or one whose lease has not run out is left alone,
-// and asks the policy about the rest.
+// EvictionPolicy decides which replicas a candidate may release. The memory
+// evictor checks hard pins and leases before consulting its policy. A local
+// disk bucket policy checks them only when removing the last readable copy.
 //
 // A policy may also defer an object: take it only when the run falls short of
 // its minimum without it (a soft pin, say). The evictor comes back to deferred
@@ -16,6 +15,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "metadata/object_view.h"
 #include "object_metadata.h"
 #include "replica.h"
 #include "tenant_id.h"
@@ -25,15 +25,22 @@ namespace eviction {
 
 using Clock = std::chrono::system_clock;
 
-// An object the evictor may take memory from, as the policy sees it under the
-// object's write lock.
+// An object as the policy sees it under the object's write lock.
 struct Candidate {
-    const TenantId& tenant_id;
-    const std::string& key;
-    const ObjectMetadata& metadata;
+    metadata::ObjectView object;
     Clock::time_point now;
     // Set when the evictor comes back to an object the policy deferred.
     bool fallback;
+
+    [[nodiscard]] const TenantId& tenant_id() const noexcept {
+        return object.tenant_id();
+    }
+    [[nodiscard]] const std::string& key() const noexcept {
+        return object.key();
+    }
+    [[nodiscard]] const ObjectMetadata& metadata() const noexcept {
+        return object.metadata();
+    }
 };
 
 // The replicas to take off the candidate.
@@ -51,10 +58,14 @@ enum class SkipReason : uint8_t {
     kDeferred,
     // The policy never takes it while soft pinned.
     kSoftPinned,
+    // The object's KV cache kind is configured PROTECT.
+    kKindProtected,
     // Another component evicts it, such as a managed weight's lifecycle.
     kExternalEvict,
     // No replica the policy would release.
     kNothingToRelease,
+    // An in-flight operation holds a replica in the physical bucket.
+    kReplicaBusy,
 };
 
 class EvictionPolicy {

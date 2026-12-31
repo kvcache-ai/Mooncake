@@ -1,20 +1,22 @@
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientRuntimeId, ClientStableId, ColdBackingState, NamespaceScope, ObjectKey, ObjectRoute,
-    Result, ReuseIdentity, RouteCasRequest, RouteVersion, StoreError,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState,
+    ClientRuntimeId, ClientStableId, NamespaceScope, ObjectKey, ObjectRoute, Result, ReuseIdentity,
+    RouteVersion, StoreError,
 };
-use parking_lot::Mutex as ParkingMutex;
 
 use crate::metrics::record_delete_marker_state;
 use crate::shim::RouteAuthorityService;
-use crate::table::{LocalRouteTable, RouteGaugeSnapshot};
 use crate::{
     RouteAuthorityPresence, RouteAuthorityRecord, RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE,
 };
+use mooncake_store_authority::{RouteGaugeSnapshot, RouteTable};
+
+#[cfg(test)]
+mod readable_filter_tests;
 
 pub(crate) fn bind_local_authority_service(
     namespace: &str,
@@ -114,38 +116,35 @@ pub(crate) fn authority_contains_many(
     keys: &[ObjectKey],
 ) -> Result<Vec<bool>> {
     let mesh = route_mesh(namespace);
-    let filter = mesh.readable_filter.lock().clone();
+    let filter_disabled = !crate::is_readable_filter_active(namespace);
+    if filter_disabled {
+        let slot = mesh
+            .authorities
+            .get(&authority.0)
+            .ok_or_else(|| not_attached(authority))?;
+        if slot.ref_count == 0 {
+            return Err(not_attached(authority));
+        }
+        // Recheck membership under the table guard before taking the read-only path.
+        if !crate::is_readable_filter_active(namespace) && !slot.table.has_suspects(keys) {
+            return Ok(slot.table.contains_many(keys));
+        }
+    }
+    let mut slot = mesh
+        .authorities
+        .get_mut(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    // Sample membership after acquiring the table, not before waiting for it.
+    let filter = crate::readability::readable_filter(namespace);
     match filter {
         None => {
-            let slot = mesh
-                .authorities
-                .get(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
+            slot.table.clear_suspects(keys);
             Ok(slot.table.contains_many(keys))
         }
-        Some(readable) => {
-            let mut slot = mesh
-                .authorities
-                .get_mut(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
-            let results = slot.table.contains_readable_many(keys, &readable);
-            if results.iter().any(|r| !r) {
-                let evict_keys: Vec<_> = keys
-                    .iter()
-                    .zip(results.iter())
-                    .filter(|(_, &r)| !r)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                slot.table.evict_unreadable_routes(&evict_keys, &readable);
-            }
-            Ok(results)
-        }
+        Some(readable) => Ok(slot.table.contains_and_evict_unreadable(keys, &readable)),
     }
 }
 
@@ -246,6 +245,25 @@ pub(crate) fn authority_list_routes_by_replica_owner_page(
     }
     slot.table
         .list_by_replica_owner_page_at_epoch(owner, cursor, limit, snapshot_epoch)
+}
+
+pub(crate) fn authority_list_routes_by_cold_backing_page(
+    namespace: &str,
+    authority: &ClientStableId,
+    cold_tier_id: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<RouteOwnerPage> {
+    let mesh = route_mesh(namespace);
+    let slot = mesh
+        .authorities
+        .get(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    slot.table
+        .list_by_cold_backing_page(cold_tier_id, cursor, limit)
 }
 
 pub(crate) fn authority_list_routes(
@@ -366,48 +384,19 @@ pub(crate) fn authority_replace_many(
 
 struct ClusterRouteMesh {
     authorities: DashMap<String, AuthoritySlot>,
-    readable_filter: ParkingMutex<Option<Arc<BTreeSet<ClientRuntimeId>>>>,
 }
 
 impl ClusterRouteMesh {
     fn new() -> Self {
         Self {
             authorities: DashMap::new(),
-            readable_filter: ParkingMutex::new(None),
         }
     }
 }
 
-pub fn update_readable_filter(namespace: &str, filter: Option<BTreeSet<ClientRuntimeId>>) {
-    let mesh = route_mesh(namespace);
-    *mesh.readable_filter.lock() = filter.map(Arc::new);
-}
-
-pub fn is_readable_filter_active(namespace: &str) -> bool {
-    let mesh = route_mesh(namespace);
-    let active = mesh.readable_filter.lock().is_some();
-    active
-}
-
-pub fn route_has_readable_replicas(namespace: &str, route: &ObjectRoute) -> bool {
-    let mesh = route_mesh(namespace);
-    let filter = mesh.readable_filter.lock().clone();
-    match filter {
-        None => true,
-        Some(readable) => {
-            route.replicas.iter().any(|r| readable.contains(&r.owner))
-                || route
-                    .cold_backing
-                    .as_ref()
-                    .is_some_and(|cb| cb.state == ColdBackingState::Materialized)
-        }
-    }
-}
-
-#[derive(Default)]
 struct AuthoritySlot {
     ref_count: usize,
-    table: LocalRouteTable,
+    table: Box<dyn RouteTable>,
     service: Option<Arc<dyn RouteAuthorityService>>,
 }
 
@@ -421,16 +410,12 @@ pub(crate) fn register_local_authority(
         .authorities
         .entry(authority.0.clone())
         .or_insert_with(|| AuthoritySlot {
-            table: LocalRouteTable::with_delete_marker_budget(delete_marker_budget_bytes),
-            ..AuthoritySlot::default()
+            ref_count: 0,
+            table: <dyn RouteTable>::new(delete_marker_budget_bytes),
+            service: None,
         });
     slot.ref_count += 1;
-    let snapshot = slot.table.delete_marker_snapshot();
-    record_delete_marker_state(
-        snapshot.entries as u64,
-        snapshot.accounted_bytes as u64,
-        snapshot.budget_bytes as u64,
-    );
+    slot.table.record_delete_marker_state();
 }
 
 pub(crate) fn unregister_local_authority(namespace: &str, authority: &ClientStableId) {
@@ -521,6 +506,7 @@ mod gauge_tests {
 
     fn route() -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant-a::shared-key"),
             namespace: None,
             logical_key: None,
