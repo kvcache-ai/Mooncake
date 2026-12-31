@@ -22,16 +22,16 @@ _MAX_UNMOUNT_LOCAL_DISK_GRACE_PERIOD_SECONDS = 3600
 def _ascend_numa_options(protocol):
     # Keep the opt-in local to the standalone service, even when a reader
     # inherits the same environment.
-    enabled = os.getenv("MC_ASCEND_NUMA_STRIPED_SEGMENTS") or os.getenv(
-        "ASCEND_NUMA_STRIPED_SEGMENTS"
+    enabled = os.getenv(
+        "MC_ASCEND_NUMA_STRIPED_SEGMENTS", os.getenv("ASCEND_NUMA_STRIPED_SEGMENTS")
     )
     if protocol != "ascend" or not enabled:
         return {}
-    return {
-        "standalone_ascend_numa_stripes": enabled,
-        "ascend_numa_nodes": os.getenv("MC_ASCEND_NUMA_NODES")
-        or os.getenv("ASCEND_NUMA_NODES", "auto"),
-    }
+    options = {"standalone_ascend_numa_stripes": enabled}
+    nodes = os.getenv("MC_ASCEND_NUMA_NODES", os.getenv("ASCEND_NUMA_NODES"))
+    if nodes is not None:
+        options["ascend_numa_nodes"] = nodes
+    return options
 
 
 def _timed_handler(operation_name, handler):

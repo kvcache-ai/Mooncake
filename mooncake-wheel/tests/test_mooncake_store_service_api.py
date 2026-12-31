@@ -142,7 +142,20 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(
                 "standalone_ascend_numa_stripes", self.fake_store.setup_calls[-1][0]
             )
+            env["ASCEND_NUMA_STRIPED_SEGMENTS"] = "1"
+            env["MC_ASCEND_NUMA_STRIPED_SEGMENTS"] = ""
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn(
+                "standalone_ascend_numa_stripes", self.fake_store.setup_calls[-1][0]
+            )
             env["MC_ASCEND_NUMA_STRIPED_SEGMENTS"] = "1"
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            self.assertNotIn("ascend_numa_nodes", self.fake_store.setup_calls[-1][0])
+            env["ASCEND_NUMA_NODES"] = "2,4"
+            env["MC_ASCEND_NUMA_NODES"] = ""
+            self.assertTrue(await self.service.start_store_service(max_wait_time=1))
+            config = self.fake_store.setup_calls[-1][0]
+            self.assertEqual(config["ascend_numa_nodes"], "")
             env["MC_ASCEND_NUMA_NODES"] = "0,2,4,6"
             self.assertTrue(await self.service.start_store_service(max_wait_time=1))
             config = self.fake_store.setup_calls[-1][0]
