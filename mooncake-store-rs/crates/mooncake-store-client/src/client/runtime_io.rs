@@ -4606,7 +4606,10 @@ impl StoreClient {
         resolved
     }
 
-    pub(super) fn replica_target_chunks(&self, replica: &ReplicaRoute) -> Result<Vec<SegmentTargetChunk>> {
+    pub(super) fn replica_target_chunks(
+        &self,
+        replica: &ReplicaRoute,
+    ) -> Result<Vec<SegmentTargetChunk>> {
         {
             let state = self.state.lock();
             if let Some(target_chunks) =
@@ -5696,8 +5699,9 @@ impl StoreClient {
             // unreachable peer is not retried for every fragment targeting it.
             let segment_meta = remote_segments.entry(seg_key).or_insert_with(|| {
                 let target_chunks = self.replica_target_chunks(&entry.replica).ok()?;
-                let open_segment_name =
-                    self.replica_transport_open_segment_name(&entry.replica).ok()?;
+                let open_segment_name = self
+                    .replica_transport_open_segment_name(&entry.replica)
+                    .ok()?;
                 let (segment, info) = {
                     let mut state = self.state.lock();
                     let (segment, mut info) = state
@@ -5778,9 +5782,9 @@ impl StoreClient {
                     .wait_for_peer_batch(
                         transport,
                         batch_id,
-                        chunk
-                            .iter()
-                            .map(|(frag_idx, _)| &resolved[fragments[*frag_idx].resolved_idx].replica.owner),
+                        chunk.iter().map(|(frag_idx, _)| {
+                            &resolved[fragments[*frag_idx].resolved_idx].replica.owner
+                        }),
                         request_deadline,
                     )
                     .map_err(StoreError::from);

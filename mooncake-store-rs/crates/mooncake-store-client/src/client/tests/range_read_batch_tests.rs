@@ -5,9 +5,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
 use mooncake_store_core::{ClientLifecycleState, Result, StoreError};
 use mooncake_store_rs_metadata::InMemoryMetadataBackend;
-use mooncake_store_rs_transport::{
-    SegmentInfo, TransferProgress, TransferRequest, TransferStatus,
-};
+use mooncake_store_rs_transport::{SegmentInfo, TransferProgress, TransferRequest, TransferStatus};
 use mooncake_store_test_utils::transport::TestTransport;
 use parking_lot::Mutex;
 
@@ -295,7 +293,8 @@ fn get_into_ranges_batches_remote_fragments_into_single_transfer_batch() {
     let dst_offsets_owned: Vec<[usize; 4]> = (0..4)
         .map(|j| [j * 64, j * 64 + 16, j * 64 + 32, j * 64 + 48])
         .collect();
-    let dst_offsets_slices: Vec<&[usize]> = dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
+    let dst_offsets_slices: Vec<&[usize]> =
+        dst_offsets_owned.iter().map(|a| a.as_slice()).collect();
     let src_offsets_one = [0usize, 16, 32, 48];
     let sizes_one = [16usize; 4];
     let src_offsets = vec![src_offsets_one.as_slice(); 4];
@@ -487,15 +486,27 @@ fn get_into_ranges_handles_mixed_local_remote_and_unregistered_buffers() {
             &[reg_buf.len(), unreg_buf.len()],
             &[&keys_reg, &keys_unreg],
             &[
-                &[dst_reg_0.as_slice(), dst_reg_1.as_slice(), dst_reg_2.as_slice()],
+                &[
+                    dst_reg_0.as_slice(),
+                    dst_reg_1.as_slice(),
+                    dst_reg_2.as_slice(),
+                ],
                 &[dst_unreg_0.as_slice(), dst_unreg_1.as_slice()],
             ],
             &[
-                &[src_reg_0.as_slice(), src_reg_1.as_slice(), src_reg_2.as_slice()],
+                &[
+                    src_reg_0.as_slice(),
+                    src_reg_1.as_slice(),
+                    src_reg_2.as_slice(),
+                ],
                 &[src_unreg_0.as_slice(), src_unreg_1.as_slice()],
             ],
             &[
-                &[sz_reg_0.as_slice(), sz_reg_1.as_slice(), sz_reg_2.as_slice()],
+                &[
+                    sz_reg_0.as_slice(),
+                    sz_reg_1.as_slice(),
+                    sz_reg_2.as_slice(),
+                ],
                 &[sz_unreg_0.as_slice(), sz_unreg_1.as_slice()],
             ],
         )
@@ -523,9 +534,12 @@ fn get_into_ranges_handles_mixed_local_remote_and_unregistered_buffers() {
 
 #[test]
 fn get_into_ranges_respects_bandwidth_shaping_remote_chunk_limit() {
-    let (owner, reader, transport) =
-        build_remote_pair(Some(BandwidthShaping::new().max_remote_batch_burst_items(4)));
-    let keys = (0..10).map(|i| format!("kv/shaped-{i}")).collect::<Vec<_>>();
+    let (owner, reader, transport) = build_remote_pair(Some(
+        BandwidthShaping::new().max_remote_batch_burst_items(4),
+    ));
+    let keys = (0..10)
+        .map(|i| format!("kv/shaped-{i}"))
+        .collect::<Vec<_>>();
     for (i, key) in keys.iter().enumerate() {
         owner
             .put(key, &vec![0x70u8 + i as u8; 32])
@@ -562,7 +576,10 @@ fn get_into_ranges_respects_bandwidth_shaping_remote_chunk_limit() {
 
     assert_eq!(result, vec![vec![vec![32i64]; 10]]);
     for i in 0..10 {
-        assert_eq!(&dst[i * 32..(i + 1) * 32], vec![0x70u8 + i as u8; 32].as_slice());
+        assert_eq!(
+            &dst[i * 32..(i + 1) * 32],
+            vec![0x70u8 + i as u8; 32].as_slice()
+        );
     }
     // 10 fragments split by burst limit 4 -> 3 batches (4 + 4 + 2).
     assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 3);
@@ -622,7 +639,10 @@ fn get_into_ranges_local_multi_fragment_copies_exact_slices_across_buffers() {
         for j in 0..8 {
             for (k, &src_off) in src_one.iter().enumerate() {
                 let dst_off = j * 64 + k * 16;
-                assert_eq!(&dst[dst_off..dst_off + 16], &payloads[j][src_off..src_off + 16]);
+                assert_eq!(
+                    &dst[dst_off..dst_off + 16],
+                    &payloads[j][src_off..src_off + 16]
+                );
             }
         }
         assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 0);
@@ -701,7 +721,9 @@ fn get_into_ranges_falls_back_per_fragment_on_wait_phase_failure() {
     let sizes = vec![size_one.as_slice(); 4];
 
     transport.reset_counts();
-    transport.skip_next_submit_copy.store(true, Ordering::SeqCst);
+    transport
+        .skip_next_submit_copy
+        .store(true, Ordering::SeqCst);
     transport
         .fail_next_overall_status
         .store(true, Ordering::SeqCst);
@@ -806,9 +828,7 @@ fn get_into_ranges_isolates_remote_segment_open_failure() {
         )
         .build(test_future_expiry_ms())
         .expect("owner_ok should build");
-    owner_ok
-        .register_local_memory()
-        .expect("owner_ok register");
+    owner_ok.register_local_memory().expect("owner_ok register");
 
     let owner_bad = StoreClientBuilder::new(metadata.clone(), "range-open-owner-bad")
         .state(ClientLifecycleState::Active)
@@ -843,8 +863,12 @@ fn get_into_ranges_isolates_remote_segment_open_failure() {
     let bad_payload_1 = vec![0x62u8; 64];
     let ok_route_0 = owner_ok.put("kv/ok-0", &ok_payload_0).expect("put ok-0");
     let ok_route_1 = owner_ok.put("kv/ok-1", &ok_payload_1).expect("put ok-1");
-    let bad_route_0 = owner_bad.put("kv/bad-0", &bad_payload_0).expect("put bad-0");
-    let bad_route_1 = owner_bad.put("kv/bad-1", &bad_payload_1).expect("put bad-1");
+    let bad_route_0 = owner_bad
+        .put("kv/bad-0", &bad_payload_0)
+        .expect("put bad-0");
+    let bad_route_1 = owner_bad
+        .put("kv/bad-1", &bad_payload_1)
+        .expect("put bad-1");
     assert_eq!(ok_route_0.replicas[0].owner, *owner_ok.runtime_id());
     assert_eq!(ok_route_1.replicas[0].owner, *owner_ok.runtime_id());
     assert_eq!(bad_route_0.replicas[0].owner, *owner_bad.runtime_id());
@@ -882,19 +906,17 @@ fn get_into_ranges_isolates_remote_segment_open_failure() {
 
     assert_eq!(
         result,
-        vec![vec![
-            vec![32, 32],
-            vec![-1, -1],
-            vec![32, 32],
-            vec![-1, -1],
-        ]]
+        vec![vec![vec![32, 32], vec![-1, -1], vec![32, 32], vec![-1, -1],]]
     );
     assert_eq!(&dst[0..64], ok_payload_0.as_slice());
     assert_eq!(&dst[64..128], &[0u8; 64]);
     assert_eq!(&dst[128..192], ok_payload_1.as_slice());
     assert_eq!(&dst[192..256], &[0u8; 64]);
     assert_eq!(reader_transport.submit_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(reader_transport.submitted_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        reader_transport.submitted_requests.load(Ordering::SeqCst),
+        4
+    );
     let bad_open_attempts = reader_transport
         .opened_segments
         .lock()
@@ -928,7 +950,10 @@ fn get_into_ranges_isolates_remote_segment_open_failure() {
     assert_eq!(&dst[64..128], bad_payload_0.as_slice());
     assert_eq!(&dst[192..256], bad_payload_1.as_slice());
     assert_eq!(reader_transport.submit_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(reader_transport.submitted_requests.load(Ordering::SeqCst), 8);
+    assert_eq!(
+        reader_transport.submitted_requests.load(Ordering::SeqCst),
+        8
+    );
 }
 
 #[test]
