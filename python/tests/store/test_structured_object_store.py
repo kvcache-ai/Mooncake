@@ -6283,6 +6283,73 @@ def test_kv_kind_survives_structured_physical_key_expansion(group_ids):
             sos._config_for_grouped_keys(config, 2)
 
 
+@pytest.mark.parametrize(
+    "chunk_bytes, rows, chunk_ids, builds",
+    [
+        (13, [4, 2, 4, 3], [2, 3, 1, 2, 3, 1, 2], 1),
+        (13, [4], [2, 3], 0),
+        (40, [4, 2, 4, 3], [0, 0, 0, 0], 0),
+        (13, [1, 0], [0, 1, 0], 0),
+        (20, [4, 0], [1, 0], 0),
+    ],
+    ids=[
+        "multiple-ranges",
+        "single-range",
+        "single-chunk",
+        "first-chunk-starts",
+        "two-chunks",
+    ],
+)
+def test_dataproto_registered_rows_reuse_chunk_offsets(
+    monkeypatch, chunk_bytes, rows, chunk_ids, builds
+) -> None:
+    store, transfer = make_transfer()
+    # Rank three bypasses the matrix reader. Odd chunk sizes split uint16 values.
+    values = np.arange(128, 168, dtype=np.uint8).view(np.uint16).reshape(5, 2, 2)
+    ref = transfer.put_dataproto(
+        SimpleDataProto(batch={"field": values}),
+        chunk_bytes=chunk_bytes,
+        config=GroupConfig([""]),
+    )
+    chunks = ref.stage_refs["default"].manifest["buffers"]["batch.field"]["chunks"]
+    expected = values[rows]
+    output = np.zeros_like(expected)
+    ptr = output.ctypes.data
+    destination = raw_destination(ptr, output.nbytes, output, pre_registered=True)
+    indexes = []
+    chunk_offsets = sos._chunk_offsets
+
+    def record_offsets(parts, **kwargs):
+        offsets = chunk_offsets(parts, **kwargs)
+        if parts == chunks:  # Exclude the independent metadata reads.
+            indexes.append(offsets)
+        return offsets
+
+    monkeypatch.setattr(sos, "_chunk_offsets", record_offsets)
+    search = Mock(wraps=sos.bisect_right)
+    monkeypatch.setattr(sos, "bisect_right", search)
+    assert store.register_buffer(ptr, output.nbytes) == 0
+    try:
+        result = transfer.get_dataproto(
+            ref, rows=rows, destinations={"field": destination}
+        )
+    finally:
+        assert store.unregister_buffer(ptr) == 0
+
+    assert result["batch"]["field"].ctypes.data == ptr
+    assert np.array_equal(result["batch"]["field"], expected)
+    assert output.tobytes() == expected.tobytes()
+    assert store.get_into_ranges_calls == 1
+    pointers, keys, *_ = store.get_into_ranges_requests[0]
+    assert pointers == [ptr]
+    assert keys == [[chunks[i]["key"] for i in chunk_ids]]
+    assert len(indexes) == builds
+    if builds:
+        assert indexes[0] == [0, 13, 26]  # Last row spans into chunk 3.
+    assert search.call_count == builds * len(rows)
+    assert all(call.args[0] is indexes[0] for call in search.call_args_list)
+
+
 def test_dataproto_indexed_copy_fallback_preserves_bytes_and_reuses_chunk() -> None:
     store, transfer = make_transfer(PlainStore())
     values = np.arange(49, 58, dtype=np.uint8)
