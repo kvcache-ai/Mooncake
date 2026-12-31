@@ -465,6 +465,15 @@ Status NVLinkTransport::submitTransferTasks(
     if (!shm_batch)
         return Status::InvalidArgument("Invalid NVLink sub-batch" LOC_MARK);
 
+    // A successful append may reuse a batch whose previous poll retired.
+    // Wake only after the new task IDs and their completion events are visible.
+    CHECK_STATUS(appendTransferTasks(shm_batch, request_list));
+    if (!request_list.empty()) shm_batch->notifyProgress();
+    return Status::OK();
+}
+
+Status NVLinkTransport::appendTransferTasks(
+    NVLinkSubBatch* shm_batch, const std::vector<Request>& request_list) {
     if (request_list.size() + shm_batch->task_list.size() > shm_batch->max_size)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
 

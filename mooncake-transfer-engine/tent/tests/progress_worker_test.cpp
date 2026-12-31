@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -39,6 +40,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -49,6 +51,7 @@
 #include "tent/common/types.h"
 #include "tent/rpc/rpc.h"
 #include "tent/runtime/segment.h"
+#include "tent/runtime/slab.h"
 #include "tent/runtime/proxy_manager.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
@@ -61,6 +64,11 @@ class TransferEngineImplTestPeer {
    public:
     static constexpr size_t kBatchLockShards =
         tent::TransferEngineImpl::kBatchLockShards;
+
+    static auto lockBatch(tent::TransferEngineImpl& engine, tent::BatchID id) {
+        return std::unique_lock<std::recursive_mutex>(
+            engine.progressLockFor(id));
+    }
 
     static size_t batchShardIndex(tent::TransferEngineImpl& engine,
                                   tent::BatchID batch_id) {
@@ -645,6 +653,202 @@ TEST(ProgressWorker, SingleNotifyOnlyRepollsOptedInBatches) {
         EXPECT_TRUE(engine.freeBatch(batch_id).ok());
         EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
     }
+}
+
+class PollingProgress : public ::testing::Test {
+   protected:
+    struct Probe : FakeTransport {
+        Probe() : FakeTransport(TCP) {}
+        struct PollingBatch : FakeSubBatch {
+            bool needsProgressPolling() const override { return true; }
+        };
+        Status allocateSubBatch(SubBatchRef& batch, size_t) override {
+            batch = new PollingBatch;
+            return Status::OK();
+        }
+        // Hold back the wake to control delivery order, including after free.
+        std::function<void(BatchID)> notify;
+        bool wake_on_submit = false;
+        Status submitTransferTasks(SubBatchRef batch,
+                                   const std::vector<Request>& reqs) override {
+            notify = batch->notify_progress;
+            auto result = FakeTransport::submitTransferTasks(batch, reqs);
+            if (result.ok() && wake_on_submit) batch->notifyProgress();
+            return result;
+        }
+        std::atomic<int> polls{0};
+        int pending = 0;
+        int fail_on = 0;
+        Status getTransferStatus(SubBatchRef batch, int task,
+                                 TransferStatus& status) override {
+            const int poll = ++polls;
+            status = {PENDING, 0};
+            if (poll == fail_on)
+                return Status::InvalidArgument("injected transient poll error");
+            if (poll <= pending) return Status::OK();
+            return FakeTransport::getTransferStatus(batch, task, status);
+        }
+    };
+
+    void init(unsigned long fallback_us, bool queue = false) {
+        auto cfg = makeMinimalP2PConfig();
+        cfg->set("enable_runtime_queue", queue);
+        cfg->set("enable_progress_worker", true);
+        cfg->set("runtime_queue/progress_fallback_interval_us", fallback_us);
+        engine = std::make_unique<TransferEngineImpl>(cfg);
+        ASSERT_TRUE(engine->available());
+        engine->swapTransportForTest(TCP, tcp);
+        ASSERT_TRUE(
+            engine->registerLocalMemory(bytes.data(), bytes.size()).ok());
+        req.opcode = Request::WRITE;
+        req.source = bytes.data();
+        req.target_id = LOCAL_SEGMENT_ID;
+        req.target_offset = reinterpret_cast<uint64_t>(bytes.data() + 2048);
+        req.length = 1024;
+        req.transport_hint = TCP;
+    }
+    void expectNotice() {
+        std::vector<Notification> received;
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            (void)engine->receiveNotification(received);
+            if (!received.empty()) break;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < end);
+        ASSERT_EQ(received.size(), 1u);
+        EXPECT_EQ(received.front().msg, note.msg);
+    }
+    void runToCompletion() {
+        const auto id = engine->allocateBatch(1);
+        ASSERT_TRUE(engine->submitTransfer(id, {req}, note).ok());
+        ASSERT_TRUE(tcp->notify);
+        tcp->notify(id);
+        expectNotice();
+        EXPECT_EQ(tcp->polls.load(), tcp->pending + 1);
+        EXPECT_TRUE(engine->freeBatch(id).ok());
+        EXPECT_TRUE(engine->unregisterLocalMemory(bytes.data()).ok());
+    }
+    void checkHandoff(bool queue, uint64_t timeout, bool event) {
+        ASSERT_NO_FATAL_FAILURE(init(0UL, queue));
+        tcp->pending = 1;
+        tcp->fail_on = 2;
+        const auto id = engine->allocateBatch(1);
+        const auto other = engine->allocateBatch(1);
+        Notification barrier{"poll", "other"};
+        {
+            // Hold publication until both wakes and the wait are visible.
+            auto lock = TransferEngineImplTestPeer::lockBatch(*engine, id);
+            tcp->wake_on_submit = true;
+            ASSERT_TRUE(engine->submitTransfer(id, {req}, note).ok());
+            // A pending poll followed by an error leaves a live batch with
+            // no further polls from the caller, even for an unbounded wait.
+            ASSERT_FALSE(engine->waitTransfer(id, nullptr, timeout).ok());
+            ASSERT_EQ(tcp->polls.load(), 2);
+            if (event) engine->notifyBatchMaybeReady(id);
+            tcp->wake_on_submit = !queue;
+            // In queue mode the worker must find this batch by sweeping
+            // the window. It receives no transport wake for this batch.
+            ASSERT_TRUE(engine->submitTransfer(other, {req}, barrier).ok());
+        }
+        std::vector<std::string> messages;
+        const auto end =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (messages.size() < 2 && std::chrono::steady_clock::now() < end) {
+            std::vector<Notification> received;
+            (void)engine->receiveNotification(received);
+            for (const auto& item : received) messages.push_back(item.msg);
+            std::this_thread::yield();
+        }
+        // The waiter covers one poll, never an actual completion wake.
+        // Without such a wake, a timer must take over after the other batch.
+        std::vector<std::string> expected{barrier.msg, note.msg};
+        if (event) std::swap(expected[0], expected[1]);
+        EXPECT_EQ(messages, expected);
+        EXPECT_EQ(tcp->polls.load(), 4);
+        EXPECT_TRUE(engine->freeBatch(id).ok());
+        EXPECT_TRUE(engine->freeBatch(other).ok());
+        EXPECT_TRUE(engine->unregisterLocalMemory(bytes.data()).ok());
+    }
+    std::array<uint8_t, 4096> bytes{};
+    std::shared_ptr<Probe> tcp = std::make_shared<Probe>();
+    std::unique_ptr<TransferEngineImpl> engine;
+    Request req{};
+    Notification note{"poll", "done"};
+};
+
+TEST_F(PollingProgress, DoesNotWaitForTheQueueSweep) {
+    // A single wake, two pending polls and a deliberately distant fallback.
+    ASSERT_NO_FATAL_FAILURE(init(30000000UL));
+    tcp->pending = 2;
+    runToCompletion();
+}
+
+TEST_F(PollingProgress, PollErrorDoesNotRetireALiveBatch) {
+    ASSERT_NO_FATAL_FAILURE(init(1000UL));
+    tcp->pending = 2;
+    tcp->fail_on = 1;
+    runToCompletion();
+}
+
+TEST_F(PollingProgress, WorkerResumesAfterUnboundedWaitStopsPolling) {
+    checkHandoff(false, 0, false);
+}
+
+TEST_F(PollingProgress, QueueSweepProgressesOtherBatchDuringHandoff) {
+    checkHandoff(true, 5000, false);
+}
+
+TEST_F(PollingProgress, CoalescedCompletionBypassesWaiterBackoff) {
+    checkHandoff(false, 0, true);
+}
+
+TEST_F(PollingProgress, LargeErrorDelayDoesNotWrapIntoThePast) {
+    // Microseconds that fit the config but overflow a nanosecond clock.
+    ASSERT_NO_FATAL_FAILURE(init(10000000000000000UL));
+    tcp->fail_on = 1;
+    const auto id = engine->allocateBatch(1);
+    ASSERT_TRUE(engine->submitTransfer(id, {req}).ok());
+    auto first = tcp->notify;
+    const auto barrier = engine->allocateBatch(1);
+    ASSERT_TRUE(engine->submitTransfer(barrier, {req}, note).ok());
+    first(id);
+    tcp->notify(barrier);
+    expectNotice();
+    EXPECT_EQ(tcp->polls.load(), 2);
+    EXPECT_TRUE(engine->freeBatch(id).ok());
+    EXPECT_TRUE(engine->freeBatch(barrier).ok());
+    EXPECT_TRUE(engine->unregisterLocalMemory(bytes.data()).ok());
+}
+
+TEST_F(PollingProgress, StaleWakeCannotPollARecycledBatch) {
+    ASSERT_NO_FATAL_FAILURE(init(0UL));
+    const auto old = engine->allocateBatch(1);
+    ASSERT_TRUE(engine->submitTransfer(old, {req}).ok());
+    auto stale = tcp->notify;
+    ASSERT_TRUE(stale);
+    ASSERT_TRUE(engine->freeBatch(old).ok());
+    // The thread-local free list is FIFO. Rotate it to reuse this BatchID.
+    BatchID id = 0;
+    for (size_t i = 0; i < SlabBase::kMaxFreeListSizeInThread; ++i) {
+        id = engine->allocateBatch(1);
+        if (id == old) break;
+        ASSERT_TRUE(engine->freeBatch(id).ok());
+    }
+    ASSERT_EQ(id, old);
+    ASSERT_TRUE(engine->submitTransfer(id, {req}).ok());
+    const auto barrier = engine->allocateBatch(1);
+    ASSERT_TRUE(engine->submitTransfer(barrier, {req}, note).ok());
+    const auto before = tcp->polls.load();
+    stale(id);
+    tcp->notify(barrier);
+
+    // A later FIFO wake proves the stale one was consumed.
+    expectNotice();
+    EXPECT_EQ(tcp->polls.load(), before + 1);
+    EXPECT_TRUE(engine->freeBatch(id).ok());
+    EXPECT_TRUE(engine->freeBatch(barrier).ok());
+    EXPECT_TRUE(engine->unregisterLocalMemory(bytes.data()).ok());
 }
 
 // ---------------------------------------------------------------------------

@@ -18,10 +18,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <mutex>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "tent/common/types.h"
 
@@ -36,7 +37,7 @@ class TransferEngineImpl;
 // progressBatch step per notification. When the runtime queue has active work,
 // the worker also uses a low-frequency fallback tick so transports that do not
 // yet emit completion wakes can still drain the queue. Sub-batches without
-// completion wakes can also opt into periodic polling outside that queue.
+// completion wakes can opt into per-batch polling with or without that queue.
 class ProgressWorker {
    public:
     explicit ProgressWorker(TransferEngineImpl* impl,
@@ -53,11 +54,10 @@ class ProgressWorker {
     // returns, notifyBatchMaybeReady becomes a no-op.
     void stop();
 
-    // Safe from any thread. De-duplicates: enqueueing a batch that is already
-    // queued is a no-op. No-op if the worker has been stopped or never
-    // started.
-    void notifyBatchMaybeReady(BatchID batch_id,
-                               bool poll_until_terminal = false);
+    // Coalesce wakes for one allocation. A late wake cannot replace work
+    // for a newer batch at the same address. Safe from any thread.
+    void notifyBatchMaybeReady(BatchID batch_id, bool poll_until_terminal,
+                               uint64_t generation);
 
     // Safe from any thread. Coalesces multiple runtime queue wakes into one
     // bounded refill step.
@@ -73,8 +73,12 @@ class ProgressWorker {
 
     std::mutex mu_;
     std::condition_variable cv_;
-    std::unordered_set<BatchID> queued_;
-    std::unordered_set<BatchID> polling_;
+    struct Wake {
+        uint64_t generation{0};
+        bool poll{false};
+        bool event{false};  // never defer a real completion behind a poll
+    };
+    std::unordered_map<BatchID, Wake> queued_;
     std::deque<BatchID> order_;
     bool queue_ready_{false};
 };

@@ -28,6 +28,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include "tent/common/config.h"
 #include "tent/common/status.h"
@@ -93,6 +94,9 @@ struct Batch {
     std::vector<TaskInfo> task_list;
     size_t max_size;
     size_t runtime_refs{0};
+    // One waitTransfer polling step can cover one periodic worker poll.
+    bool waiter_polled{false};
+    bool reclaim_abandoned{false};
     bool free_requested{false};
     bool sealed_for_stream_wait{false};
     uint64_t queue_token{0};
@@ -102,7 +106,8 @@ struct Batch {
     // reclaim_abandoned: the sweep stops retrying (and warning) and leaves
     // it for deconstruct(), which reclaims the freelist unconditionally.
     size_t reclaim_failures{0};
-    bool reclaim_abandoned{false};
+    // Distinguish delayed wakes when the slab recycles this BatchID.
+    uint64_t progress_generation{0};
     // Number of tasks the last finished getBatchStatus() found all terminal,
     // 0 if it found any pending or a poll is under way. freeBatch() trusts
     // it only while the task list still has that many tasks.
@@ -1910,6 +1915,8 @@ BatchID TransferEngineImpl::allocateBatch(size_t batch_size) {
         BatchShard& shard = batchShard(batch_id);
         std::lock_guard<std::recursive_mutex> lk(shard.mtx);
         shard.active_batches.insert(batch);
+        if (progress_worker_)
+            batch->progress_generation = shard.next_progress_generation++;
         shard.alive_batches.insert(batch_id);
     }
     return batch_id;
@@ -3901,14 +3908,35 @@ Status TransferEngineImpl::prepareSubmit(
 
 uint64_t TransferEngineImpl::nextBatchToken() { return next_batch_token_++; }
 
+TransferEngineImpl::WorkerPoll TransferEngineImpl::prepareWorkerPoll(
+    BatchID id, uint64_t generation, bool poll) {
+    auto* batch = reinterpret_cast<Batch*>(id);
+    if (!isBatchAlive(id) || batch->progress_generation != generation)
+        return WorkerPoll::Stale;
+    // Consume the hint. If the caller stalls, times out or returns an error,
+    // the next retry takes over without needing a wake from that caller.
+    if (poll && std::exchange(batch->waiter_polled, false) &&
+        !batch->all_terminal_tasks)
+        return WorkerPoll::RecentWait;
+    return WorkerPoll::Ready;
+}
+
 void TransferEngineImpl::attachProgressNotifier(
     Batch* batch, Transport::SubBatchRef sub_batch) {
     if (!batch || !sub_batch) return;
     sub_batch->progress_batch_id = (BatchID)batch;
-    sub_batch->notify_progress =
-        [this, poll = sub_batch->needsProgressPolling()](BatchID batch_id) {
-            notifyBatchMaybeReady(batch_id, poll);
+    if (!progress_worker_) return;
+    const auto generation = batch->progress_generation;
+    // Capture just this and the generation so both callbacks fit inline.
+    if (sub_batch->needsProgressPolling()) {
+        sub_batch->notify_progress = [this, generation](BatchID id) {
+            progress_worker_->notifyBatchMaybeReady(id, true, generation);
         };
+    } else {
+        sub_batch->notify_progress = [this, generation](BatchID id) {
+            progress_worker_->notifyBatchMaybeReady(id, false, generation);
+        };
+    }
 }
 
 Status TransferEngineImpl::commitPreparedSubmit(
@@ -4912,7 +4940,8 @@ Status TransferEngineImpl::refillDispatchWindow() {
     return Status::OK();
 }
 
-Status TransferEngineImpl::progressRuntimeQueue() {
+Status TransferEngineImpl::progressRuntimeQueue(BatchID polled,
+                                                uint64_t generation) {
     std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
     if (!runtime_queue_config_.enabled) return Status::OK();
 
@@ -4933,6 +4962,10 @@ Status TransferEngineImpl::progressRuntimeQueue() {
         if (!queued.in_dispatch_window) continue;
         auto* batch = queued.batch;
         if (!batch || !isBatchAlive((BatchID)batch)) continue;
+        // This allocation already has a batch-local poll and a retry.
+        if (generation && reinterpret_cast<BatchID>(batch) == polled &&
+            batch->progress_generation == generation)
+            continue;
         if (queued.owner_task_id >= batch->task_list.size()) {
             return Status::InternalError(
                 "queued owner task id out of range" LOC_MARK);
@@ -5003,6 +5036,8 @@ Status TransferEngineImpl::submitTransfer(
             return Status::InvalidArgument(
                 "Cannot submit to a batch after waitBatchOnStream" LOC_MARK);
         }
+        // A previous wait cannot cover newly appended work.
+        batch_ref.get()->waiter_polled = false;
         const size_t start_task_id = batch_ref.get()->task_list.size();
         if (shouldSubmitInSegments(request_list, owner_kind,
                                    require_post_submit_cancellation)) {
@@ -5782,13 +5817,16 @@ Status TransferEngineImpl::getTransferStatus(
 
 Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
                                           TransferStatus& overall_status,
-                                          bool force_failover) {
+                                          PollSource source) {
+    const bool force_failover = source != PollSource::StatusOnly;
     if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
     if (!isBatchAlive(batch_id))
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
     CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
+    if (source == PollSource::Wait && progress_worker_)
+        batch->waiter_polled = true;
     // A poll can resubmit a task through failover and still return early;
     // until it reaches the end, nothing is known to be terminal.
     batch->all_terminal_tasks = 0;
@@ -5897,12 +5935,12 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
 
 Status TransferEngineImpl::getTransferStatus(BatchID batch_id,
                                              TransferStatus& overall_status) {
-    return getBatchStatus(batch_id, overall_status, false);
+    return getBatchStatus(batch_id, overall_status, PollSource::StatusOnly);
 }
 
 Status TransferEngineImpl::progressBatch(BatchID batch_id,
                                          TransferStatus& overall_status) {
-    return getBatchStatus(batch_id, overall_status, true);
+    return getBatchStatus(batch_id, overall_status, PollSource::Progress);
 }
 
 Status TransferEngineImpl::getNicLoadStats(
@@ -5918,8 +5956,17 @@ Status TransferEngineImpl::getNicLoadStats(
 
 void TransferEngineImpl::notifyBatchMaybeReady(BatchID batch_id,
                                                bool poll_until_terminal) {
-    if (progress_worker_)
-        progress_worker_->notifyBatchMaybeReady(batch_id, poll_until_terminal);
+    if (!progress_worker_) return;
+    // Explicit wakes (e.g. staging completion) have no SubBatch callback.
+    auto& shard = batchShard(batch_id);
+    uint64_t generation;
+    {
+        std::lock_guard<std::recursive_mutex> lk(shard.mtx);
+        if (!shard.alive_batches.count(batch_id)) return;
+        generation = reinterpret_cast<Batch*>(batch_id)->progress_generation;
+    }
+    progress_worker_->notifyBatchMaybeReady(batch_id, poll_until_terminal,
+                                            generation);
 }
 
 void TransferEngineImpl::notifyRuntimeQueueReady() {
@@ -6106,7 +6153,8 @@ Status TransferEngineImpl::waitTransfer(
 
     TransferStatus overall_status{};
     for (uint64_t poll_count = 0;; ++poll_count) {
-        CHECK_STATUS(progressBatch(batch_id, overall_status));
+        CHECK_STATUS(
+            getBatchStatus(batch_id, overall_status, PollSource::Wait));
         if (overall_status.s != PENDING) break;
         if (!timed_out()) {
             waitBeforeNextPoll(poll_count);

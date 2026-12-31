@@ -333,6 +333,22 @@ active the worker also refills on a timer, `progress_fallback_interval_us`
 (50 ms by default). That timer is the upper bound on how long a dispatch slot
 can sit free after an RDMA transfer finishes.
 
+NVLink, MLU and XPU submit a wake because their device events do not signal
+the worker when they finish. If a poll returns pending, the worker retries
+that batch after 50 µs and doubles the delay up to the fallback interval.
+The interval also caps the first delay. A poll error on a live batch uses
+the full interval. Setting the interval to zero disables queue-wide timer
+scans but keeps these per-batch retries with a 50 ms cap. They also work
+with the queue off and `enable_progress_worker` set explicitly. Both the
+queue and the worker remain off by default.
+
+A caller running `waitTransfer` is already checking the batch. Each poll
+can defer one redundant worker check for up to twice the wait loop's
+maximum sleep (400 µs, capped by the retry interval). If the caller stops,
+the next timer takes over without a new submit. A new append clears the
+hint. Completion wakes from other transports still trigger an immediate
+check. A simultaneous queue wake continues to drive other batches.
+
 ### Worked Example: Three Requests
 
 Two RNICs whose transmit estimates sum to 800 Gb/s (100 GB/s), `deadline_aware`
@@ -491,7 +507,7 @@ Device selection is documented in [Slice Spraying](slice-spraying.md).
 | `deadline_aware` | bool | `false` | Earliest-deadline-first dispatch; owners without a deadline keep FIFO order behind those with one. Required by promotion and drop |
 | `promotion_slack_ns` | int | `0` | Owners with positive remaining slack below this (`0 < deadline_ns - now < promotion_slack_ns`) move to the front of the queue; already-expired deadlines are excluded. `0` disables promotion |
 | `mlu_local_threshold` | float | `0.0` | θ_local. Eligible owners whose predicted MLU reaches this value are canceled instead of dispatched. `0` disables the drop. Values below `1.0` cancel requests predicted to succeed |
-| `progress_fallback_interval_us` | int | `50000` | Timer on which the progress worker refills the dispatch window when no completion wake arrives. `0` disables the timer |
+| `progress_fallback_interval_us` | int | `50000` | Timer on which the progress worker refills the dispatch window when no completion wake arrives. `0` disables queue-wide timer scans |
 
 ### RDMA Arbitration and the Transmit Estimate
 

@@ -482,6 +482,9 @@ class TransferEngineImpl {
 
    private:
     friend class ProgressWorker;
+    // The worker holds progressLockFor(id) through the check and poll.
+    enum class WorkerPoll { Stale, RecentWait, Ready };
+    WorkerPoll prepareWorkerPoll(BatchID id, uint64_t generation, bool poll);
 
     // The outer TransferEngine freezes this resolver after creating its
     // BatchSubmitExecutor. Direct construction uses a local resolver.
@@ -628,7 +631,7 @@ class TransferEngineImpl {
 
     Status refillDispatchWindow();
 
-    Status progressRuntimeQueue();
+    Status progressRuntimeQueue(BatchID polled = 0, uint64_t generation = 0);
 
     bool hasActiveRuntimeQueue();
 
@@ -695,8 +698,9 @@ class TransferEngineImpl {
                                    TransferStatus& task_status,
                                    bool allow_failover);
 
+    enum class PollSource { StatusOnly, Progress, Wait };
     Status getBatchStatus(BatchID batch_id, TransferStatus& overall_status,
-                          bool force_failover);
+                          PollSource source);
 
     SelectionResult resolveTransport(const Request& req, int transport_index,
                                      bool invalidate_on_fail = true,
@@ -961,6 +965,8 @@ class TransferEngineImpl {
         std::recursive_mutex mtx;
         std::unordered_set<Batch*> active_batches;
         std::unordered_set<BatchID> alive_batches;
+        // A reused slab address always maps to the same shard.
+        uint64_t next_progress_generation{1};
     };
     BatchShard& batchShard(BatchID batch_id) {
         // Batches come from a slab in sizeof(Batch) steps, so the low address
