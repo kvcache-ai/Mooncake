@@ -465,10 +465,11 @@ use extent_store_io_worker::{
     direct_reads_enabled, env_bool_default, env_u64, io_uring_unavailable, iouring_read_lane,
     iouring_reads_enabled, packed_block_entry_count, packed_span_max_read_bytes,
     pinned_cold_ordinary_fallback_enabled, pinned_prefetch_mode, read_io_worker_thread_count,
-    read_pipeline_max_inflight_ops, segment_preallocate_enabled, submit_read_batch_io_worker, submit_write_batch_io_worker,
-    ExtentStoreBufferLease, ExtentStoreBufferPoolState, ExtentStoreIoPriority,
-    ExtentStoreIoPriorityPermit, ExtentStoreIoPriorityState, ExtentStoreIoWorkerPool,
-    ExtentStoreReadWorker, ExtentStoreScratchArena, ExtentStoreScratchLease,
+    read_pipeline_max_inflight_ops, segment_preallocate_enabled, submit_read_batch_io_worker,
+    submit_write_batch_io_worker, ExtentStoreBufferLease, ExtentStoreBufferPoolState,
+    ExtentStoreIoPriority, ExtentStoreIoPriorityPermit, ExtentStoreIoPriorityState,
+    ExtentStoreIoWorkerPool, ExtentStoreReadWorker, ExtentStoreScratchArena,
+    ExtentStoreScratchLease,
 };
 #[cfg(test)]
 use extent_store_io_worker::{direct_scratch_read_len, ExtentStoreScratchArenaState};
@@ -2184,7 +2185,12 @@ impl ExtentStoreEngine {
                 let live_packed = packed_state.is_some_and(|state| {
                     state.live_count > 0 && state.live_count <= state.entry_count
                 });
-                Ok((files_for_segment.0, files_for_segment.1, packed, live_packed))
+                Ok((
+                    files_for_segment.0,
+                    files_for_segment.1,
+                    packed,
+                    live_packed,
+                ))
             })
             .collect()
     }
