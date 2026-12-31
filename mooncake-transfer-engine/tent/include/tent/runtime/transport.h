@@ -46,6 +46,8 @@ struct Capabilities {
     bool gpu_to_gpu = false;
     bool dram_to_file = false;
     bool gpu_to_file = false;
+    // A published chunk can make a staged WRITE unsafe to replay.
+    bool suppress_staged_write_replay = false;
 };
 
 class Transport {
@@ -248,6 +250,24 @@ class Transport {
     // Worker submission must preserve caller-thread context and execution
     // dependencies. Ordinary failure/timeout and cleanup semantics still apply.
     virtual bool supportsParallelBatchSubmit() const { return false; }
+
+    // Opt-in registration ownership. The default keeps the engine's defensive
+    // rollback. Owners roll back failed adds themselves and report overlapping
+    // ranges, including unpublished ones. CleanupPending takes precedence over
+    // Active and means access has been withdrawn even if removal failed.
+    virtual bool managesRegistrations() const { return false; }
+
+    enum class RegistrationState { Absent, Active, CleanupPending };
+
+    virtual RegistrationState registrationState(const BufferDesc&) const {
+        return RegistrationState::Absent;
+    }
+
+    // Retry only unfinished cleanup for the exact base and size (zero size
+    // accepts any length). A live registration must never be removed here.
+    virtual Status retryRegistrationCleanup(const BufferDesc&) {
+        return Status::OK();
+    }
 
    protected:
     Capabilities caps;
