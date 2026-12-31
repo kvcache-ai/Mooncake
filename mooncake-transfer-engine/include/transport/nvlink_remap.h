@@ -36,12 +36,12 @@ inline uint64_t nvlinkRemapIdleSeconds() {
     // strtoull accepts a sign and leading spaces, and wraps "-1".
     if (!isdigit(static_cast<unsigned char>(value[0])) || *end != '\0' ||
         errno == ERANGE) {
-        LOG(WARNING) << "NvlinkTransport: invalid MC_NVLINK_REMAP_IDLE_SEC="
+        LOG(WARNING) << "NVLink remap: invalid MC_NVLINK_REMAP_IDLE_SEC="
                      << value << ", using " << kDefaultSec;
         return kDefaultSec;
     }
     if (sec > kMaxSec) {
-        LOG(WARNING) << "NvlinkTransport: MC_NVLINK_REMAP_IDLE_SEC=" << value
+        LOG(WARNING) << "NVLink remap: MC_NVLINK_REMAP_IDLE_SEC=" << value
                      << " capped at " << kMaxSec;
         return kMaxSec;
     }
