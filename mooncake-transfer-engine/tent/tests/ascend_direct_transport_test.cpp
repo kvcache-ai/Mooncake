@@ -734,6 +734,7 @@ TEST_F(AscendDirectTransportTest, ThreadPoolSizeAndBasePortFromEnvAndConfig) {
     auto defaults = LoadAscendDirectOptions(nullptr);
     EXPECT_EQ(defaults.thread_pool_size, kAscendDefaultThreadPoolSize);
     EXPECT_EQ(defaults.base_port, kAscendDefaultBasePort);
+    EXPECT_FALSE(defaults.native_stream_wait);
 
     setenv("ASCEND_THREAD_POOL_SIZE", "8", 1);
     setenv("ASCEND_BASE_PORT", "21000", 1);
@@ -750,9 +751,11 @@ TEST_F(AscendDirectTransportTest, ThreadPoolSizeAndBasePortFromEnvAndConfig) {
     auto conf = std::make_shared<Config>();
     conf->set("transports/ascend_direct/thread_pool_size", 4);
     conf->set("transports/ascend_direct/base_port", 23000);
+    conf->set("transports/ascend_direct/native_stream_wait", true);
     auto from_conf = LoadAscendDirectOptions(conf);
     EXPECT_EQ(from_conf.thread_pool_size, 4u);
     EXPECT_EQ(from_conf.base_port, 23000);
+    EXPECT_TRUE(from_conf.native_stream_wait);
 
     setenv("MC_ASCEND_THREAD_POOL_SIZE", "0", 1);
     EXPECT_EQ(LoadAscendDirectOptions(nullptr).thread_pool_size,

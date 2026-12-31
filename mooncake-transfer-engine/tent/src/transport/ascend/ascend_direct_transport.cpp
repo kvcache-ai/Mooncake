@@ -804,6 +804,7 @@ Status AscendDirectTransport::freeSubBatch(SubBatchRef& batch) {
     // Sub-batches are pooled, so their destructor need not run on free.
     const bool completed =
         options_.completion_event_pool_capacity &&
+        !hixl_batch->completion_groups.empty() &&
         std::all_of(hixl_batch->task_list.begin(), hixl_batch->task_list.end(),
                     [](const auto& task) {
                         return LoadTaskStatus(task) ==
@@ -1714,7 +1715,7 @@ void AscendDirectTransport::startLocalCopy(HixlSubBatch* batch,
     }
     // Coalesce contiguous adjacent (remote_addr, local_addr) copies to match
     // Classic LocalCopyEngine::Copy() and cut aclrtMemcpyAsync launches.
-    // Sorting by remote_addr also keeps SHMEM host addresses sorted for A5
+    // Sorting by remote_addr first keeps SHMEM host addresses pre-sorted for A5
     // UBDMA.
     if (op_descs.size() > 1) {
         if (!already_sorted) {
