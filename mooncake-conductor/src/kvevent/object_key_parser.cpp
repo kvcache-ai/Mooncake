@@ -306,4 +306,161 @@ std::string ParseVllmObjectKey(const std::string& object_key,
     return "unrecognized vLLM/vLLM-Ascend object_key";
 }
 
+MemcacheKeyParseResult ParseMemcacheObjectKey(std::string_view object_key) {
+    if (object_key.empty()) {
+        return {.status = MemcacheKeyParseStatus::kError,
+                .parsed = {},
+                .error = "MemCache object_key is empty"};
+    }
+    if (object_key.find("@partial@") != std::string_view::npos) {
+        return {.status = MemcacheKeyParseStatus::kIgnored,
+                .parsed = {},
+                .error = ""};
+    }
+
+    const auto parts = SplitAt(object_key, '@');
+    if (parts.empty() || parts[0].empty()) {
+        return {.status = MemcacheKeyParseStatus::kError,
+                .parsed = {},
+                .error = "MemCache object_key missing model prefix"};
+    }
+
+    // 1. Current vllm-ascend whole-block PoolKey and LayerPoolKey:
+    //    {model}[@pcp:<N>]@dcp:<N>@head_or_tp_rank:<N>[@pp_rank:<N>][@group:<N>]
+    //    [@cache_role:<str>][@cache_family:<str>][@layer_id:<N>]@{hash}
+    for (size_t index = 1; index < parts.size(); ++index) {
+        if (!HasDecimalLabel(parts[index], "dcp:") ||
+            index + 2 >= parts.size() ||
+            !HasDecimalLabel(parts[index + 1], "head_or_tp_rank:")) {
+            continue;
+        }
+        const auto prev = parts[index - 1];
+        const bool colon_pcp = HasDecimalLabel(prev, "pcp:");
+        if (HasDecimalLabel(prev, "pcp") ||
+            (prev.starts_with("pcp:") && !colon_pcp)) {
+            continue;
+        }
+        const size_t prefix_end = colon_pcp ? index - 1 : index;
+        if (prefix_end == 0) {
+            continue;
+        }
+        const size_t hash_index = parts.size() - 1;
+        if (hash_index <= index + 1 || !IsVllmHashText(parts[hash_index])) {
+            continue;
+        }
+        size_t cursor = index + 2;
+        if (cursor < hash_index && HasDecimalLabel(parts[cursor], "pp_rank:")) {
+            ++cursor;
+        }
+        if (cursor < hash_index && HasDecimalLabel(parts[cursor], "group:")) {
+            ++cursor;
+        }
+        if (cursor < hash_index && HasLabel(parts[cursor], "cache_role:")) {
+            ++cursor;
+        }
+        if (cursor < hash_index && HasLabel(parts[cursor], "cache_family:")) {
+            ++cursor;
+        }
+        if (cursor < hash_index &&
+            HasDecimalLabel(parts[cursor], "layer_id:")) {
+            ++cursor;
+        }
+        if (cursor != hash_index) {
+            continue;
+        }
+        ParsedSglangObjectKey parsed;
+        parsed.logical_key = std::string(object_key);
+        parsed.namespace_prefix = JoinParts(parts, 0, prefix_end);
+        if (std::string err = FillProjectedHash(parts[hash_index], &parsed);
+            !err.empty()) {
+            return {.status = MemcacheKeyParseStatus::kError,
+                    .parsed = {},
+                    .error = std::move(err)};
+        }
+        return {.status = MemcacheKeyParseStatus::kOk,
+                .parsed = std::move(parsed),
+                .error = ""};
+    }
+
+    // 2. MemCache layerwise GVA:
+    //    {model}[@{group}][@pp{pp}]@{hash}@{rank}
+    //    with optional trailing @layout:<ns>, @pcp_size:<P>@pcp_rank:<p>,
+    //    and @dcp_size:<D>@dcp_rank:<d>.
+    {
+        size_t end = parts.size();
+        if (end >= 2 && HasDecimalLabel(parts[end - 2], "dcp_size:") &&
+            HasDecimalLabel(parts[end - 1], "dcp_rank:") &&
+            TryParseInteger<uint64_t>(parts[end - 2].substr(9)).value_or(0) >
+                0) {
+            end -= 2;
+        }
+        if (end >= 2 && HasDecimalLabel(parts[end - 2], "pcp_size:") &&
+            HasDecimalLabel(parts[end - 1], "pcp_rank:") &&
+            TryParseInteger<uint64_t>(parts[end - 2].substr(9)).value_or(0) >
+                0) {
+            end -= 2;
+        }
+        if (end >= 1 && HasLabel(parts[end - 1], "layout:")) {
+            end -= 1;
+        }
+
+        if (end >= 3 && end <= 5) {
+            const size_t hash_index = end - 2;
+            const size_t rank_index = end - 1;
+            const bool valid_middle =
+                (end == 3) ||
+                (end == 4 && (IsNonNegativeDecimal(parts[1]) ||
+                              HasDecimalLabel(parts[1], "pp"))) ||
+                (end == 5 && IsNonNegativeDecimal(parts[1]) &&
+                 HasDecimalLabel(parts[2], "pp"));
+            if (valid_middle && IsVllmHashText(parts[hash_index]) &&
+                IsNonNegativeDecimal(parts[rank_index])) {
+                ParsedSglangObjectKey parsed;
+                parsed.logical_key = std::string(object_key);
+                parsed.namespace_prefix = JoinParts(parts, 0, hash_index);
+                if (std::string err =
+                        FillProjectedHash(parts[hash_index], &parsed);
+                    !err.empty()) {
+                    return {.status = MemcacheKeyParseStatus::kError,
+                            .parsed = {},
+                            .error = std::move(err)};
+                }
+                return {.status = MemcacheKeyParseStatus::kOk,
+                        .parsed = std::move(parsed),
+                        .error = ""};
+            }
+        }
+    }
+
+    // 3. Legacy vLLM / vLLM-Ascend keys (@pcp<N>@dcp<N>@head_or_tp_rank:<N>,
+    //    @tp_rank:<N>@pcp<N>@dcp<N>@pp_rank:<N>, etc.).
+    ParsedSglangObjectKey fallback;
+    if (std::string err =
+            ParseVllmObjectKey(std::string(object_key), &fallback);
+        err.empty()) {
+        return {.status = MemcacheKeyParseStatus::kOk,
+                .parsed = std::move(fallback),
+                .error = ""};
+    }
+
+    return {.status = MemcacheKeyParseStatus::kError,
+            .parsed = {},
+            .error = "unrecognized MemCache object_key"};
+}
+
+std::string ValidateMemcacheSeqHash(const std::vector<uint64_t>& seq_hashes,
+                                    size_t key_index, size_t key_count,
+                                    prefixindex::ProjectedPrefix prefix) {
+    if (seq_hashes.empty()) {
+        return "";
+    }
+    if (seq_hashes.size() != key_count) {
+        return "seq_hashes length conflicts with object_keys length";
+    }
+    if (seq_hashes[key_index] != prefix.value) {
+        return "seq_hashes conflicts with MemCache object_key low64";
+    }
+    return "";
+}
+
 }  // namespace mooncake::conductor::kvevent

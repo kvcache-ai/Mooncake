@@ -349,3 +349,59 @@ def test_query_rank_keys_match_http(conductor_endpoints, rank):
             assert client.unregister("rank-test", dp_rank=rank) == -2001
         finally:
             client.close()
+
+
+def test_register_and_list_memcache_publisher(conductor_server):
+    _, rpc_port = conductor_server
+    client = ConductorClient()
+    assert client.setup(f"127.0.0.1:{rpc_port}") == 0
+    try:
+        vllm_profile = {
+            "strategy": "vllm_v1",
+            "algorithm": "sha256_cbor",
+            "python_hash_seed": "0",
+            "index_projection": "low64_be",
+        }
+        sglang_profile = {
+            "strategy": "sglang",
+            "algorithm": "sha256_raw",
+            "python_hash_seed": "0",
+            "index_projection": "first64_be",
+        }
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-memcache-bad",
+                    "endpoint": "tcp://127.0.0.1:29606",
+                    "publisher_type": "MemCache",
+                    "model_name": "m-memcache",
+                    "block_size": 16,
+                    "dp_rank": 0,
+                    "hash_profile": sglang_profile,
+                }
+            )
+            == -600
+        )
+        assert (
+            client.register(
+                {
+                    "instance_id": "py-memcache",
+                    "endpoint": "tcp://127.0.0.1:29606",
+                    "publisher_type": "MemCache",
+                    "model_name": "m-memcache",
+                    "block_size": 16,
+                    "dp_rank": 0,
+                    "hash_profile": vllm_profile,
+                }
+            )
+            == 0
+        )
+        services = client.list_services()
+        assert services["ret"] == 0
+        assert services["count"] == 1
+        assert services["services"][0]["InstanceID"] == "py-memcache"
+        assert services["services"][0]["Type"] == "MemCache"
+        assert services["services"][0]["HashProfile"]["strategy"] == "vllm_v1"
+        assert client.unregister("py-memcache", dp_rank=0) == 0
+    finally:
+        client.close()

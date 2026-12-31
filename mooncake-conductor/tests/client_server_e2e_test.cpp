@@ -914,14 +914,20 @@ class RouterEventPublisher {
     }
 
     void Publish(const std::string& payload) {
-        uint64_t sequence = ++sequence_;
+        PublishWithTopicAndSeq("", ++sequence_, payload);
+    }
+
+    void PublishWithTopicAndSeq(const std::string& topic, uint64_t sequence,
+                                const std::string& payload) {
+        sequence_ = sequence;
         unsigned char bytes[8];
+        uint64_t encoded_seq = sequence;
         for (int index = 7; index >= 0; --index) {
-            bytes[index] = static_cast<unsigned char>(sequence & 0xff);
-            sequence >>= 8;
+            bytes[index] = static_cast<unsigned char>(encoded_seq & 0xff);
+            encoded_seq >>= 8;
         }
         const std::array<std::string_view, 3> frames{
-            "", zmq::detail::Buffer(bytes, sizeof(bytes)), payload};
+            topic, zmq::detail::Buffer(bytes, sizeof(bytes)), payload};
         ASSERT_TRUE(zmq::detail::SendMultipart(socket_, frames));
     }
 
@@ -1476,6 +1482,407 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     publish(ordinary_publisher, true, 0, ordinary_hashes);
     ASSERT_TRUE(wait_for(0));
     ASSERT_TRUE(client.Unregister(service.instance_id, "default", 0));
+    client.Close();
+    manager.Stop();
+}
+
+std::string Hex64FromLow64(uint64_t low64) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx",
+                  static_cast<unsigned long long>(low64));
+    return std::string(48, '0') + buf;
+}
+
+template <typename PackEvents>
+std::string PackMemcacheWireBatch(uint32_t event_count,
+                                  PackEvents pack_events) {
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> packer(&buffer);
+    packer.pack_map(1);
+    packer.pack("events");
+    packer.pack_array(event_count);
+    pack_events(packer);
+    return std::string(buffer.data(), buffer.size());
+}
+
+void PackMemcacheWireEvent(msgpack::packer<msgpack::sbuffer>& packer,
+                           uint64_t event_id, const char* event_type,
+                           const std::string& model_name, int64_t block_size,
+                           const std::string& backend_id,
+                           const std::optional<std::string>& medium,
+                           const std::vector<std::string>& object_keys = {},
+                           const std::vector<std::string>& hex_seq_hashes = {},
+                           const std::vector<uint64_t>& int_seq_hashes = {}) {
+    const bool is_cleared = std::string_view(event_type) == "cleared";
+    const bool is_stored = std::string_view(event_type) == "stored";
+    const uint32_t field_count = is_cleared ? 11 : (is_stored ? 16 : 14);
+    packer.pack_map(field_count);
+    packer.pack("event_id");
+    packer.pack(event_id);
+    packer.pack("timestamp");
+    packer.pack(1700000000000LL + static_cast<int64_t>(event_id));
+    packer.pack("event_type");
+    packer.pack(event_type);
+    packer.pack("model_name");
+    packer.pack(model_name);
+    packer.pack("block_size");
+    packer.pack(block_size);
+    packer.pack("additional_salt");
+    packer.pack_nil();
+    packer.pack("lora_name");
+    packer.pack_nil();
+    packer.pack("tenant_id");
+    packer.pack("default");
+    packer.pack("medium");
+    if (medium.has_value()) {
+        packer.pack(*medium);
+    } else {
+        packer.pack_nil();
+    }
+    packer.pack("backend_id");
+    packer.pack(backend_id);
+    packer.pack("dp_rank");
+    packer.pack_nil();
+    if (is_cleared) return;
+
+    packer.pack("seq_hashes");
+    if (!hex_seq_hashes.empty()) {
+        packer.pack_array(static_cast<uint32_t>(hex_seq_hashes.size()));
+        for (const auto& h : hex_seq_hashes) packer.pack(h);
+    } else {
+        packer.pack_array(static_cast<uint32_t>(int_seq_hashes.size()));
+        for (uint64_t h : int_seq_hashes) packer.pack(h);
+    }
+    packer.pack("object_keys");
+    packer.pack_array(static_cast<uint32_t>(object_keys.size()));
+    for (const auto& k : object_keys) packer.pack(k);
+    packer.pack("base_block_idx");
+    packer.pack_nil();
+    if (is_stored) {
+        packer.pack("parent_hash");
+        packer.pack_nil();
+        packer.pack("token_ids");
+        packer.pack_nil();
+    }
+}
+
+TEST(ClientServerE2E, MemcacheWholeBlockGvaMultiReplicaXpuGapAndReset) {
+    RouterEventPublisher vllm_pub;
+    RouterEventPublisher memcache_pub;
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, 0, rpc_port);
+    ASSERT_TRUE(manager.StartHTTPServer());
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+    const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
+
+    auto engine = E2EService("engine-a", vllm_pub.Endpoint());
+    auto memcache = E2EService("memcache-pool", memcache_pub.Endpoint());
+    memcache.publisher_kind = common::PublisherKind::kMemcache;
+    ASSERT_TRUE(client.Register(engine).has_value());
+    ASSERT_TRUE(vllm_pub.WaitForSubscriber());
+    ASSERT_TRUE(client.Register(memcache).has_value());
+    ASSERT_TRUE(memcache_pub.WaitForSubscriber());
+
+    const auto services = client.ListServices();
+    ASSERT_TRUE(services.has_value());
+    ASSERT_EQ(services->size(), 2u);
+
+    const QueryRequest request{.context = E2EContext(),
+                               .token_ids = Sequence(1, 48)};
+    const auto hashes =
+        ProjectedFor(request.context, E2EProfile(), request.token_ids);
+    ASSERT_EQ(hashes.size(), 3u);
+
+    const std::string model = request.context.model_name;
+    const std::string topic = "kv@" + model;
+    const std::string key0 =
+        model +
+        "@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@"
+        "cache_family:default@" +
+        Hex64FromLow64(hashes[0].value);
+    const std::string key1 =
+        model + "@0@pp1@" + Hex64FromLow64(hashes[1].value) +
+        "@0@layout:memcache-cp-v2:" + std::string(64, 'a') +
+        "@dcp_size:2@dcp_rank:0";
+    const std::string key2 =
+        model + "@" + Hex64FromLow64(hashes[2].value) + "@0";
+
+    coro_http::coro_http_client http;
+    auto wait_for = [&](int64_t expected_cpu_share,
+                        int64_t expected_disk) -> ::testing::AssertionResult {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        Json::Value last_rpc;
+        Json::Value last_http;
+        do {
+            const auto rpc = client.Query(request);
+            const auto resp =
+                HttpPost(http, http_port, "/query", QueryMsgpackBody(request));
+            if (rpc && resp.status == 200) {
+                last_rpc = QueryResultToJson(*rpc);
+                last_http = DecodeMsgpackBody(resp.body);
+                const auto& inst = last_rpc["instances"]["engine-a"];
+                if (last_rpc == last_http && inst["device"].asInt64() == 0 &&
+                    inst["cpu_share"].asInt64() == expected_cpu_share &&
+                    inst["disk"].asInt64() == expected_disk) {
+                    return ::testing::AssertionSuccess();
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return ::testing::AssertionFailure()
+               << "expected cpu_share=" << expected_cpu_share
+               << " disk=" << expected_disk << " rpc=" << last_rpc
+               << " http=" << last_http;
+    };
+
+    // Seq 1: block 0 (whole-block PoolKey on node 1 cpu) + ignored xpu +
+    // ignored @partial@.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 1, PackMemcacheWireBatch(3, [&](auto& p) {
+            PackMemcacheWireEvent(p, 0, "stored", model, 16, "10.0.0.1", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+            PackMemcacheWireEvent(p, 1, "stored", model, 16, "10.0.0.1", "xpu",
+                                  {key2}, {}, {hashes[2].value});
+            PackMemcacheWireEvent(p, 2, "stored", model, 16, "10.0.0.1", "cpu",
+                                  {model + "@partial@req1@0@4@16@0"});
+        }));
+    ASSERT_TRUE(wait_for(16, 16));
+
+    // Seq 2: cross-node replica of block 0 on node 2 + block 1 (GVA + CP
+    // suffix, empty seq_hashes) + block 2 on disk with hex string seq_hashes.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 2, PackMemcacheWireBatch(3, [&](auto& p) {
+            PackMemcacheWireEvent(p, 3, "stored", model, 16, "10.0.0.2", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+            PackMemcacheWireEvent(p, 4, "stored", model, 16, "10.0.0.1", "cpu",
+                                  {key1});
+            PackMemcacheWireEvent(p, 5, "stored", model, 16, "10.0.0.1", "disk",
+                                  {key2}, {Hex64FromLow64(hashes[2].value)});
+        }));
+    ASSERT_TRUE(wait_for(32, 48));
+
+    // Forward sequence gap (2 -> 5): tolerated without marking stale.
+    // Remove block 0 from node 1 (survives on node 2) and remove block 2 disk.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 5, PackMemcacheWireBatch(2, [&](auto& p) {
+            PackMemcacheWireEvent(p, 6, "removed", model, 16, "10.0.0.1", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+            PackMemcacheWireEvent(p, 7, "removed", model, 16, "10.0.0.1",
+                                  "disk", {key2},
+                                  {Hex64FromLow64(hashes[2].value)});
+        }));
+    ASSERT_TRUE(wait_for(32, 32));
+
+    // Seq 6: remove surviving block 0 replica on node 2 -> prefix breaks at 0.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 6, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 8, "removed", model, 16, "10.0.0.2", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+        }));
+    ASSERT_TRUE(wait_for(0, 0));
+
+    // Seq 7: re-store block 0 on node 1 -> block 0 + block 1 = 32.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 7, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 9, "stored", model, 16, "10.0.0.1", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+        }));
+    ASSERT_TRUE(wait_for(32, 32));
+
+    // HA failover / restart sequence reset (7 -> 1): clears prior state
+    // (including block 1), then ingests seq 1 (only block 0 on node 9) -> 16.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 1, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 0, "stored", model, 16, "10.0.0.9", "cpu",
+                                  {key0}, {}, {hashes[0].value});
+        }));
+    ASSERT_TRUE(wait_for(16, 16));
+
+    // Seq 2 post-reset continues normally.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 2, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 1, "stored", model, 16, "10.0.0.9", "cpu",
+                                  {key1});
+        }));
+    ASSERT_TRUE(wait_for(32, 32));
+
+    ASSERT_TRUE(client.Unregister("memcache-pool", "default", 0));
+    ASSERT_TRUE(client.Unregister("engine-a", "default", 0));
+    client.Close();
+    manager.Stop();
+}
+
+TEST(ClientServerE2E, MemcacheCrossNodeHybridAssemblyOverZmq) {
+    RouterEventPublisher vllm_pub;
+    RouterEventPublisher memcache_pub;
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    EventManager manager({}, 0, rpc_port);
+    ASSERT_TRUE(manager.StartHTTPServer());
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+    const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(rpc_port)));
+
+    const std::string model = "GLM-5.3-Flash";
+    const std::string physical = "GLM-5.3-Flash-w8a8";
+    auto engine = E2EService("hybrid-vllm", vllm_pub.Endpoint());
+    engine.model_name = model;
+    auto memcache = E2EService("hybrid-memcache", memcache_pub.Endpoint());
+    memcache.publisher_kind = common::PublisherKind::kMemcache;
+    memcache.model_name = model;
+
+    ASSERT_TRUE(client.Register(engine).has_value());
+    ASSERT_TRUE(vllm_pub.WaitForSubscriber());
+    ASSERT_TRUE(client.Register(memcache).has_value());
+    ASSERT_TRUE(memcache_pub.WaitForSubscriber());
+
+    QueryRequest request{.context = {.tenant_id = "default",
+                                     .model_name = model,
+                                     .lora_name = "",
+                                     .block_size = 16},
+                         .token_ids = Sequence(1, 128)};
+    std::string hash_err;
+    auto strategy = prefixindex::CreateHashStrategy(E2EProfile(), &hash_err);
+    ASSERT_NE(strategy, nullptr) << hash_err;
+    std::vector<prefixindex::HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(request.context, request.token_ids,
+                                std::nullopt, &blocks),
+              "");
+    ASSERT_EQ(blocks.size(), 8u);
+
+    Json::Value layout_decl;
+    layout_decl["format"] = "ascend-store-v1";
+    layout_decl["object_key_format"] = "memcache-layerwise-v1";
+    layout_decl["model_name"] = physical;
+    layout_decl["hash_unit_tokens"] = 16;
+    layout_decl["alignment_tokens"] = 64;
+    layout_decl["transient_alignment_tokens"] = 4;
+    layout_decl["storage_domain"] = "memcache://pool:1";
+    {
+        Json::Value g0;
+        g0["group_idx"] = 0;
+        g0["kind"] = "mla_attention";
+        g0["block_tokens"] = 16;
+        g0["key_prefixes"].append(physical + "@0@");
+        g0["key_suffixes"].append("@0");
+        layout_decl["groups"].append(g0);
+        Json::Value g1;
+        g1["group_idx"] = 1;
+        g1["kind"] = "mamba";
+        g1["block_tokens"] = 64;
+        g1["mamba_cache_mode"] = "align";
+        g1["key_prefixes"].append(physical + "@1@");
+        g1["key_suffixes"].append("@0");
+        g1["key_prefixes"].append(physical + "@1@");
+        g1["key_suffixes"].append("@1");
+        layout_decl["groups"].append(g1);
+    }
+
+    auto make_key = [&](int group, int rank, size_t idx) {
+        return physical + "@" + std::to_string(group) + "@" +
+               prefixindex::DigestToHex(blocks.at(idx).digest) + "@" +
+               std::to_string(rank);
+    };
+
+    coro_http::coro_http_client http;
+    auto wait_for =
+        [&](int64_t expected_cpu_share) -> ::testing::AssertionResult {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        Json::Value last_rpc;
+        Json::Value last_http;
+        do {
+            const auto rpc = client.Query(request);
+            const auto resp =
+                HttpPost(http, http_port, "/query", QueryMsgpackBody(request));
+            if (rpc && resp.status == 200) {
+                last_rpc = QueryResultToJson(*rpc);
+                last_http = DecodeMsgpackBody(resp.body);
+                if (last_rpc == last_http &&
+                    last_rpc["instances"]["hybrid-vllm"]["cpu_share"]
+                            .asInt64() == expected_cpu_share) {
+                    return ::testing::AssertionSuccess();
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return ::testing::AssertionFailure()
+               << "expected hybrid cpu_share=" << expected_cpu_share
+               << " rpc=" << last_rpc << " http=" << last_http;
+    };
+
+    const std::string topic = "kv@" + model;
+    // 1. Pre-activation MemCache batch: group 0 (all 8 blocks) + group 1 part 0
+    //    on storage node 10.0.0.1.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 1, PackMemcacheWireBatch(9, [&](auto& p) {
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                PackMemcacheWireEvent(p, i, "stored", physical, 16, "10.0.0.1",
+                                      "cpu", {make_key(0, 0, i)});
+            }
+            PackMemcacheWireEvent(p, 8, "stored", physical, 16, "10.0.0.1",
+                                  "cpu", {make_key(1, 0, 7)});
+        }));
+
+    // 2. Engine delivers kv_cache_layout declaration -> wakes & drains
+    //    MemCache pending buffer.
+    {
+        msgpack::sbuffer buffer;
+        msgpack::packer<msgpack::sbuffer> packer(&buffer);
+        packer.pack_array(3);
+        RouterEventPublisher::PackFloat64(buffer, 1.0);
+        packer.pack_array(1);
+        packer.pack_map(9);
+        packer.pack("type");
+        packer.pack("BlockStored");
+        packer.pack("block_hashes");
+        packer.pack_array(0);
+        packer.pack("parent_block_hash");
+        packer.pack_nil();
+        packer.pack("token_ids");
+        packer.pack_nil();
+        packer.pack("block_size");
+        packer.pack(16);
+        packer.pack("lora_id");
+        packer.pack_nil();
+        packer.pack("medium");
+        packer.pack("CPU");
+        packer.pack("lora_name");
+        packer.pack_nil();
+        packer.pack("kv_cache_layout");
+        packer.pack(layout_decl.toStyledString());
+        packer.pack(0);
+        vllm_pub.Publish(std::string(buffer.data(), buffer.size()));
+    }
+
+    // 3. MemCache delivers group 1 part 1 from a DIFFERENT node (10.0.0.2).
+    //    Cross-node parts assemble under the unified pool owner -> 128 tokens!
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 2, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 9, "stored", physical, 16, "10.0.0.2",
+                                  "cpu", {make_key(1, 1, 7)});
+        }));
+    ASSERT_TRUE(wait_for(128));
+
+    // 4. Scoped CLEARED on node 10.0.0.2 cpu retracts part 1 -> 0 tokens.
+    memcache_pub.PublishWithTopicAndSeq(
+        topic, 3, PackMemcacheWireBatch(1, [&](auto& p) {
+            PackMemcacheWireEvent(p, 10, "cleared", physical, 16, "10.0.0.2",
+                                  "cpu");
+        }));
+    ASSERT_TRUE(wait_for(0));
+
+    ASSERT_TRUE(client.Unregister("hybrid-memcache", "default", 0));
+    ASSERT_TRUE(client.Unregister("hybrid-vllm", "default", 0));
     client.Close();
     manager.Stop();
 }

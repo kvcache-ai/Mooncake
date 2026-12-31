@@ -87,6 +87,21 @@ func TestRegisteredServiceNestsRootDigest(t *testing.T) {
 	}
 }
 
+func TestPublisherKindRoundTrip(t *testing.T) {
+	for _, pub := range []PublisherType{PublisherVLLM, PublisherMooncake, PublisherSGLang, PublisherMemCache} {
+		kind, err := publisherKind(pub)
+		if err != nil {
+			t.Fatalf("publisherKind(%q): %v", pub, err)
+		}
+		if got := publisherType(kind); got != pub {
+			t.Fatalf("publisherType(%d): got %q want %q", kind, got, pub)
+		}
+	}
+	if PublisherMemCache != "MemCache" {
+		t.Fatalf("PublisherMemCache = %q", PublisherMemCache)
+	}
+}
+
 func TestLifecycleAndConcurrentClose(t *testing.T) {
 	c, err := New()
 	if err != nil {

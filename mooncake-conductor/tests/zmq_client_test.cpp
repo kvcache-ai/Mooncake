@@ -59,6 +59,8 @@ namespace {
 using mooncake::conductor::common::PublisherKind;
 using mooncake::conductor::zmq::DecodedBatch;
 using mooncake::conductor::zmq::EventHandler;
+using mooncake::conductor::zmq::MemcacheEventBatch;
+using mooncake::conductor::zmq::MemcacheStoredEvent;
 using mooncake::conductor::zmq::MessageMetadata;
 using mooncake::conductor::zmq::MooncakeEventBatch;
 using mooncake::conductor::zmq::MooncakeStoredEvent;
@@ -118,6 +120,26 @@ class MockEventHandler : public EventHandler {
         stale_cache_pool_key_ = cache_pool_key;
         stale_metadata_ = metadata;
         stale_reason_ = reason;
+    }
+
+    void OnSourceReset(const std::string& cache_pool_key,
+                       const MessageMetadata& metadata,
+                       const std::string& reason) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++reset_notifications_;
+        reset_last_sequences_.push_back(metadata.sequence);
+        reset_reason_ = reason;
+        (void)cache_pool_key;
+    }
+
+    size_t ResetNotificationCount() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return reset_notifications_;
+    }
+
+    std::vector<int64_t> ResetLastSequences() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return reset_last_sequences_;
     }
 
     std::optional<HandledBatch> FindBatch(int64_t sequence,
@@ -193,6 +215,9 @@ class MockEventHandler : public EventHandler {
     std::string stale_cache_pool_key_;
     MessageMetadata stale_metadata_;
     std::string stale_reason_;
+    size_t reset_notifications_ = 0;
+    std::vector<int64_t> reset_last_sequences_;
+    std::string reset_reason_;
 };
 
 std::string PackVllmStoredBatch(uint64_t hash, int64_t dp_rank = 3) {
@@ -1292,6 +1317,157 @@ TEST(ZMQClient, FailedReconnectDoesNotRequestReplayUntilSuccess) {
     ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(2)));
     EXPECT_EQ(publisher.ReplayRequestCount(), 1u);
     EXPECT_EQ(publisher.LastReplayFromSequence(), 11u);
+    client.Stop();
+}
+
+std::string PackMemcacheStoredPayload(uint64_t event_id, uint64_t seq_hash) {
+    std::stringstream buffer;
+    msgpack::packer<std::stringstream> packer(buffer);
+    packer.pack_map(1);
+    packer.pack("events");
+    packer.pack_array(1);
+    packer.pack_map(13);
+    packer.pack("event_id");
+    packer.pack(event_id);
+    packer.pack("timestamp");
+    packer.pack(1700000000000LL + static_cast<int64_t>(event_id));
+    packer.pack("event_type");
+    packer.pack("stored");
+    packer.pack("model_name");
+    packer.pack("qwen2.5");
+    packer.pack("block_size");
+    packer.pack(16);
+    packer.pack("additional_salt");
+    packer.pack_nil();
+    packer.pack("lora_name");
+    packer.pack_nil();
+    packer.pack("tenant_id");
+    packer.pack("default");
+    packer.pack("medium");
+    packer.pack("cpu");
+    packer.pack("backend_id");
+    packer.pack("10.0.0.1");
+    packer.pack("dp_rank");
+    packer.pack_nil();
+    packer.pack("seq_hashes");
+    packer.pack_array(1);
+    packer.pack(seq_hash);
+    packer.pack("object_keys");
+    packer.pack_array(1);
+    packer.pack("qwen2.5@000102030405060708090a0b0c0d0e0f@0");
+    return buffer.str();
+}
+
+bool WaitForLastSequence(const ZMQClient& client, int64_t expected,
+                         std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (client.GetLastSequence() == expected) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return client.GetLastSequence() == expected;
+}
+
+TEST(ZMQClient, MemcacheToleratesForwardSequenceGapsWithoutMarkingStale) {
+    MockPublisher publisher;
+    auto handler = std::make_shared<MockEventHandler>();
+    auto config = TestConfig(publisher);
+    config.publisher_kind = PublisherKind::kMemcache;
+    config.replay_endpoint.clear();
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    const auto payload10 = PackMemcacheStoredPayload(0, 100);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 10, endpoint, [&] {
+        publisher.Publish("kv@qwen2.5", payload10, 10);
+    }));
+    // Forward gap: 10 -> 12 (missed 1 event), followed by 13.
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(1, 200), 12);
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(2, 300), 13);
+
+    ASSERT_TRUE(handler->WaitForBatch(12, endpoint, std::chrono::seconds(2)));
+    ASSERT_TRUE(handler->WaitForBatch(13, endpoint, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitForLastSequence(client, 13, std::chrono::seconds(2)));
+    EXPECT_FALSE(client.IsStale());
+    EXPECT_EQ(handler->StaleNotificationCount(), 0u);
+    EXPECT_EQ(handler->ResetNotificationCount(), 0u);
+    EXPECT_EQ(client.GetGapCount(), 1);
+    EXPECT_EQ(client.GetDroppedEvents(), 1);
+    EXPECT_EQ(client.GetLastSequence(), 13);
+
+    const auto handled12 = handler->FindBatch(12, endpoint);
+    ASSERT_TRUE(handled12.has_value());
+    EXPECT_EQ(handled12->metadata.publisher_kind, PublisherKind::kMemcache);
+    EXPECT_EQ(handled12->metadata.topic, "kv@qwen2.5");
+    ASSERT_TRUE(std::holds_alternative<MemcacheEventBatch>(handled12->batch));
+    client.Stop();
+}
+
+TEST(ZMQClient, MemcacheSequenceResetAndRegressionInvokesOnSourceReset) {
+    MockPublisher publisher;
+    auto handler = std::make_shared<MockEventHandler>();
+    auto config = TestConfig(publisher);
+    config.publisher_kind = PublisherKind::kMemcache;
+    config.replay_endpoint.clear();
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    const auto payload100 = PackMemcacheStoredPayload(0, 100);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 100, endpoint, [&] {
+        publisher.Publish("kv@qwen2.5", payload100, 100);
+    }));
+
+    // MetaService restart/failover resets sequence to 1, then advances to 2.
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(1, 101), 1);
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(2, 102), 2);
+    ASSERT_TRUE(handler->WaitForBatch(1, endpoint, std::chrono::seconds(2)));
+    ASSERT_TRUE(handler->WaitForBatch(2, endpoint, std::chrono::seconds(2)));
+
+    // Equal sequence (2 <= 2) also triggers reset and resumes on 3.
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(3, 103), 2);
+    publisher.Publish("kv@qwen2.5", PackMemcacheStoredPayload(4, 104), 3);
+    ASSERT_TRUE(handler->WaitForBatch(3, endpoint, std::chrono::seconds(2)));
+    ASSERT_TRUE(WaitForLastSequence(client, 3, std::chrono::seconds(2)));
+
+    EXPECT_FALSE(client.IsStale());
+    EXPECT_EQ(handler->StaleNotificationCount(), 0u);
+    EXPECT_EQ(handler->ResetNotificationCount(), 2u);
+    EXPECT_EQ(handler->ResetLastSequences(), (std::vector<int64_t>{100, 2}));
+    EXPECT_EQ(client.GetLastSequence(), 3);
+    EXPECT_EQ(client.GetGapCount(), 0);
+    EXPECT_EQ(client.GetDroppedEvents(), 0);
+    client.Stop();
+}
+
+TEST(ZMQClient, MooncakeGapStillMarksSourceStale) {
+    MockPublisher publisher;
+    auto handler = std::make_shared<MockEventHandler>();
+    auto config = TestConfig(publisher);
+    config.publisher_kind = PublisherKind::kMooncake;
+    config.replay_endpoint.clear();
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    const auto payload10 = PackMooncakeStoredBatch(1, 100);
+    ASSERT_TRUE(PublishUntilHandled(
+        *handler, 10, endpoint, [&] { publisher.Publish("", payload10, 10); }));
+    publisher.Publish("", PackMooncakeStoredBatch(2, 200), 12);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!client.IsStale() || handler->StaleNotificationCount() == 0) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(client.IsStale());
+    EXPECT_EQ(handler->StaleNotificationCount(), 1u);
+    EXPECT_EQ(handler->ResetNotificationCount(), 0u);
+    EXPECT_FALSE(handler->FindBatch(12, endpoint).has_value());
+    EXPECT_EQ(client.GetLastSequence(), 10);
+    EXPECT_EQ(client.GetDroppedEvents(), 1);
+    EXPECT_EQ(client.GetGapCount(), 1);
     client.Stop();
 }
 

@@ -235,6 +235,7 @@ std::optional<EngineVersionInfo> DefaultEngineVersion(PublisherKind kind) {
             return EngineVersionInfo{
                 "0.5.21", {0, 5, 21}, EngineVersionSource::kNotConfigured};
         case PublisherKind::kMooncake:
+        case PublisherKind::kMemcache:
             return std::nullopt;
     }
     return std::nullopt;
@@ -251,7 +252,7 @@ EngineVersionSnapshot ProbeEngineVersions(
     for (const auto& entry : services) {
         const auto& service = entry.service;
         const auto kind = service.publisher_kind;
-        if (kind == PublisherKind::kMooncake) continue;
+        if (common::IsSharedStorePublisher(kind)) continue;
         if (!entry.engine_http_base_url) {
             const auto fallback = DefaultEngineVersion(kind);
             LOG(WARNING) << "engine_http_base_url is not configured; using "

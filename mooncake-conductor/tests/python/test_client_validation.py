@@ -69,13 +69,15 @@ def test_register_rejects_unknown_keys(client, key):
         client.register({key: "value"})
 
 
-def test_valid_types_reach_uninitialized_client(client):
+@pytest.mark.parametrize("publisher_type", ["vLLM", "Mooncake", "SGLang", "MemCache"])
+def test_valid_types_reach_uninitialized_client(client, publisher_type):
     # None is a valid optional cache_group. No RPC server is needed to prove
     # conversion succeeds: the native client returns an error code instead.
     result = client.register(
         {
             "instance_id": "test",
             "endpoint": "tcp://127.0.0.1:12345",
+            "publisher_type": publisher_type,
             "model_name": "model",
             "block_size": 4,
             "dp_rank": 0,

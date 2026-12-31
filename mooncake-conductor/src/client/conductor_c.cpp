@@ -78,6 +78,9 @@ bool from_c_publisher_kind(int kind, mc::common::PublisherKind *out) {
         case MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG:
             *out = mc::common::PublisherKind::kSglang;
             return true;
+        case MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE:
+            *out = mc::common::PublisherKind::kMemcache;
+            return true;
     }
     return false;
 }
@@ -90,6 +93,8 @@ int to_c_publisher_kind(mc::common::PublisherKind kind) {
             return MOONCAKE_CONDUCTOR_PUBLISHER_MOONCAKE;
         case mc::common::PublisherKind::kSglang:
             return MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG;
+        case mc::common::PublisherKind::kMemcache:
+            return MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE;
     }
     return -1;
 }

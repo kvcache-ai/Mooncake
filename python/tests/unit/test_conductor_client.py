@@ -17,6 +17,7 @@ class FakeRaw:
 
     def __init__(self) -> None:
         self.closed = False
+        self.registered: list[dict] = []
 
     def setup(self, addr, connect_timeout_ms=1000, request_timeout_ms=3000):
         return 0
@@ -31,8 +32,22 @@ class FakeRaw:
     def query(self, **kw):
         return {"ret": 0, "hits": {"i1": {"longest_matched": 4}}}
 
+    def register(self, config):
+        self.registered.append(config)
+        return 0
+
     def list_services(self):
-        return {"ret": 0, "count": 0, "services": []}
+        return {
+            "ret": 0,
+            "count": len(self.registered),
+            "services": [
+                {
+                    "InstanceID": cfg.get("instance_id", ""),
+                    "Type": cfg.get("publisher_type", "vLLM"),
+                }
+                for cfg in self.registered
+            ],
+        }
 
 
 @pytest.fixture
@@ -76,6 +91,31 @@ def test_context_manager_closes(conductor_module: ModuleType) -> None:
     with ConductorClient() as c:
         c.setup("127.0.0.1:13334")
     assert c._raw.closed
+
+
+def test_register_and_list_memcache_publisher(conductor_module: ModuleType) -> None:
+    ConductorClient = conductor_module.ConductorClient
+    with ConductorClient() as c:
+        assert c.setup("127.0.0.1:13334") == 0
+        cfg = {
+            "instance_id": "memcache-pool",
+            "endpoint": "tcp://127.0.0.1:7558",
+            "publisher_type": "MemCache",
+            "model_name": "qwen2.5",
+            "block_size": 16,
+            "dp_rank": 0,
+            "hash_profile": {
+                "strategy": "vllm_v1",
+                "algorithm": "sha256_cbor",
+                "python_hash_seed": "0",
+                "index_projection": "low64_be",
+            },
+        }
+        assert c.register(cfg) == 0
+        listed = c.list_services()
+        assert listed["ret"] == 0
+        assert listed["count"] == 1
+        assert listed["services"][0]["Type"] == "MemCache"
 
 
 @pytest.fixture

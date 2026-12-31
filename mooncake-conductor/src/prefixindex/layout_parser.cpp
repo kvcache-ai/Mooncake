@@ -6,6 +6,9 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <vector>
+
+#include "integer_parser.h"
 
 namespace mooncake::conductor::prefixindex {
 namespace {
@@ -23,6 +26,75 @@ bool IsLayerwiseNamespace(std::string_view prefix, const std::string& group,
         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
                (ch >= 'A' && ch <= 'F');
     });
+}
+
+bool IsNonNegativeDecimal(std::string_view value) {
+    return TryParseInteger<uint64_t>(value).has_value();
+}
+
+bool HasDecimalLabel(std::string_view value, std::string_view label) {
+    return value.starts_with(label) &&
+           IsNonNegativeDecimal(value.substr(label.size()));
+}
+
+bool HasPositiveDecimalLabel(std::string_view value, std::string_view label) {
+    if (!value.starts_with(label)) return false;
+    const auto parsed = TryParseInteger<uint64_t>(value.substr(label.size()));
+    return parsed.has_value() && *parsed > 0;
+}
+
+// Validates the prefix tail after `{physical_model}@` for
+// `memcache-layerwise-v1`: `{group}[@pp<N>]@`, or `[@pp<N>]@` for a
+// single-group declaration.
+bool IsMemcacheLayerwisePrefix(std::string_view tail, const std::string& group,
+                               size_t group_count) {
+    if (group_count <= 1) {
+        if (tail.empty()) return true;
+        if (!tail.ends_with('@')) return false;
+        tail.remove_suffix(1);
+        return HasDecimalLabel(tail, "pp");
+    }
+    const std::string group_head = group + "@";
+    if (tail == group_head) return true;
+    if (!tail.starts_with(group_head) || !tail.ends_with('@')) return false;
+    std::string_view stage = tail.substr(group_head.size());
+    stage.remove_suffix(1);
+    return HasDecimalLabel(stage, "pp");
+}
+
+// Validates a `memcache-layerwise-v1` suffix:
+// `@{rank}[@layout:<ns>][@pcp_size:<P>@pcp_rank:<p>][@dcp_size:<D>@dcp_rank:<d>]`
+bool IsMemcacheLayerwiseSuffix(std::string_view suffix) {
+    if (!suffix.starts_with('@') || suffix.size() < 2) return false;
+    suffix.remove_prefix(1);
+    std::vector<std::string_view> parts;
+    size_t begin = 0;
+    while (begin <= suffix.size()) {
+        const size_t end = suffix.find('@', begin);
+        if (end == std::string_view::npos) {
+            parts.emplace_back(suffix.substr(begin));
+            break;
+        }
+        parts.emplace_back(suffix.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    if (parts.empty() || !IsNonNegativeDecimal(parts[0])) return false;
+    size_t cursor = 1;
+    if (cursor < parts.size() && parts[cursor].starts_with("layout:") &&
+        parts[cursor].size() > 7) {
+        ++cursor;
+    }
+    if (cursor + 1 < parts.size() &&
+        HasPositiveDecimalLabel(parts[cursor], "pcp_size:") &&
+        HasDecimalLabel(parts[cursor + 1], "pcp_rank:")) {
+        cursor += 2;
+    }
+    if (cursor + 1 < parts.size() &&
+        HasPositiveDecimalLabel(parts[cursor], "dcp_size:") &&
+        HasDecimalLabel(parts[cursor + 1], "dcp_rank:")) {
+        cursor += 2;
+    }
+    return cursor == parts.size();
 }
 
 }  // namespace
@@ -62,8 +134,17 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         root["groups"].size() > 128)
         return "invalid deployment identity or geometry";
     const bool layerwise = root.isMember("object_key_format");
-    if (layerwise && root["object_key_format"] != "mooncake-layerwise-v1")
-        return "unsupported deployment object key format";
+    bool memcache_layerwise = false;
+    if (layerwise) {
+        if (!root["object_key_format"].isString())
+            return "unsupported deployment object key format";
+        const auto fmt = root["object_key_format"].asString();
+        if (fmt == "memcache-layerwise-v1") {
+            memcache_layerwise = true;
+        } else if (fmt != "mooncake-layerwise-v1") {
+            return "unsupported deployment object key format";
+        }
+    }
     auto layout = std::make_shared<CacheLayout>();
     layout->id = std::string(model->name);
     layout->hash_unit_tokens = service.block_size;
@@ -139,15 +220,20 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
             if (layerwise && !suffixes[part_id].isString())
                 return "invalid layerwise object suffix";
             const auto suffix = layerwise ? suffixes[part_id].asString() : "";
+            const std::string_view prefix_tail =
+                std::string_view(prefix).substr(separator + 1);
             const bool valid_namespace =
-                layerwise
-                    ? IsLayerwiseNamespace(
-                          std::string_view(prefix).substr(separator + 1),
-                          group.id, group.block_tokens) &&
-                          suffix == "@" + std::to_string(part_id)
-                    : prefix.find("@group:" + group.id + "@") !=
-                              std::string::npos &&
-                          prefix.find("@cache_role:kv@") != std::string::npos;
+                memcache_layerwise
+                    ? IsMemcacheLayerwisePrefix(prefix_tail, group.id,
+                                                root["groups"].size()) &&
+                          IsMemcacheLayerwiseSuffix(suffix)
+                    : (layerwise ? IsLayerwiseNamespace(prefix_tail, group.id,
+                                                        group.block_tokens) &&
+                                       suffix == "@" + std::to_string(part_id)
+                                 : prefix.find("@group:" + group.id + "@") !=
+                                           std::string::npos &&
+                                       prefix.find("@cache_role:kv@") !=
+                                           std::string::npos);
             if (prefix.size() > 1024 || !prefix.ends_with('@') ||
                 !valid_namespace || !namespaces.emplace(prefix, suffix).second)
                 return "invalid or duplicate object namespace";

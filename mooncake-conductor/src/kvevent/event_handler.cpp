@@ -13,6 +13,7 @@
 
 #include "ascii_string.h"
 #include "conductor/kvevent/object_key_parser.h"
+#include "conductor/prefixindex/hybrid_index.h"
 #include "conductor/prefixindex/layout_parser.h"
 #include "integer_parser.h"
 
@@ -50,6 +51,67 @@ std::optional<prefixindex::StorageTier> SharedTier(
         return prefixindex::StorageTier::kDisk;
     }
     return std::nullopt;
+}
+
+enum class MemcacheMediumKind {
+    kTier,
+    kIgnoredXpu,
+    kUnsupported,
+};
+
+struct MemcacheMediumResult {
+    MemcacheMediumKind kind = MemcacheMediumKind::kUnsupported;
+    prefixindex::StorageTier tier = prefixindex::StorageTier::kCpuShare;
+};
+
+MemcacheMediumResult ResolveMemcacheMedium(
+    const std::optional<std::string>& medium) {
+    const std::string normalized = AsciiToLower(medium.value_or(""));
+    if (normalized == "xpu") {
+        return {.kind = MemcacheMediumKind::kIgnoredXpu};
+    }
+    if (normalized == "cpu" || normalized == "cpu_pinned") {
+        return {.kind = MemcacheMediumKind::kTier,
+                .tier = prefixindex::StorageTier::kCpuShare};
+    }
+    if (normalized == "disk") {
+        return {.kind = MemcacheMediumKind::kTier,
+                .tier = prefixindex::StorageTier::kDisk};
+    }
+    return {.kind = MemcacheMediumKind::kUnsupported};
+}
+
+constexpr std::string_view kDefaultMemcacheNodeBucket = "__unnamed__";
+
+std::string NormalizeMemcacheNodeBucket(const std::string& backend_id) {
+    return backend_id.empty() ? std::string(kDefaultMemcacheNodeBucket)
+                              : backend_id;
+}
+
+std::string MemcachePoolBackendId(const common::ServiceConfig& service) {
+    return service.instance_id.empty() ? service.endpoint : service.instance_id;
+}
+
+std::string ValidateMemcacheContext(const zmq::MemcacheEventFields& fields,
+                                    const common::ServiceConfig& service,
+                                    prefixindex::ContextKey* context) {
+    *context = {
+        .tenant_id =
+            fields.tenant_id.empty() ? service.tenant_id : fields.tenant_id,
+        .model_name = fields.model_name.value_or(service.model_name),
+        .lora_name = fields.lora_name.value_or(service.lora_name),
+        .block_size = fields.block_size.value_or(service.block_size),
+    };
+    if (context->tenant_id.empty()) {
+        context->tenant_id = "default";
+    }
+    if (context->model_name.empty()) {
+        return "model_name is required";
+    }
+    if (context->block_size <= 0) {
+        return "block_size must be positive";
+    }
+    return "";
 }
 
 std::optional<prefixindex::StorageTier> VllmTier(
@@ -271,14 +333,23 @@ size_t EstimatePendingEventBytes(const Event& event) {
             if (*text) bytes += text->value().size();
     }
     if constexpr (requires { event.object; }) {
-        for (const auto* text :
-             {&event.object.object_key, &event.object.group_id,
-              &event.object.connector_block_hash, &event.object.cache_prefix})
-            if (*text) bytes += text->value().size();
+        if (event.object.group_id) bytes += event.object.group_id->size();
+        if constexpr (requires { event.object.object_key; }) {
+            for (const auto* text :
+                 {&event.object.object_key, &event.object.connector_block_hash,
+                  &event.object.cache_prefix})
+                if (*text) bytes += text->value().size();
+        }
+        if constexpr (requires { event.object.object_keys; }) {
+            for (const auto& key : event.object.object_keys)
+                bytes += key.size();
+        }
         bytes += event.object.seq_hashes.size() * sizeof(uint64_t);
-        if (event.object.legacy_block_hashes)
-            bytes +=
-                event.object.legacy_block_hashes->size() * sizeof(uint64_t);
+        if constexpr (requires { event.object.legacy_block_hashes; }) {
+            if (event.object.legacy_block_hashes)
+                bytes +=
+                    event.object.legacy_block_hashes->size() * sizeof(uint64_t);
+        }
     }
     return bytes;
 }
@@ -401,6 +472,9 @@ void KVEventHandler::DrainPending() {
         else if (const auto* store =
                      std::get_if<zmq::MooncakeEventBatch>(&batch))
             HandleMooncakeBatch(*store, metadata);
+        else if (const auto* memcache =
+                     std::get_if<zmq::MemcacheEventBatch>(&batch))
+            HandleMemcacheBatch(*memcache, metadata);
     }
 }
 
@@ -475,6 +549,14 @@ std::string KVEventHandler::HandleBatch(const zmq::DecodedBatch& batch,
         }
         return "registered SGLang source received an unsupported batch";
     }
+    if (service_.publisher_kind == common::PublisherKind::kMemcache) {
+        if (const auto* memcache_batch =
+                std::get_if<zmq::MemcacheEventBatch>(&batch);
+            memcache_batch != nullptr) {
+            return HandleMemcacheBatch(*memcache_batch, metadata);
+        }
+        return "registered MemCache source received an unsupported batch";
+    }
     const auto* mooncake_batch = std::get_if<zmq::MooncakeEventBatch>(&batch);
     if (mooncake_batch == nullptr) {
         return "registered Mooncake source received a vLLM batch";
@@ -496,6 +578,36 @@ void KVEventHandler::OnSourceStale(const std::string& cache_pool_key,
                    << " error=" << error;
     } else {
         LOG(WARNING) << "Retracted stale source service_key=" << cache_pool_key
+                     << " endpoint=" << service_.endpoint
+                     << " last_sequence=" << metadata.sequence
+                     << " reason=" << reason;
+    }
+}
+
+void KVEventHandler::OnSourceReset(const std::string& cache_pool_key,
+                                   const zmq::MessageMetadata& metadata,
+                                   const std::string& reason) {
+    if (!BeginDispatch()) {
+        return;
+    }
+    DispatchLease lease(this);
+    std::unique_lock<std::mutex> grouped_lock;
+    if (grouped_context()) {
+        grouped_lock = std::unique_lock(grouped_dispatch_mu_);
+    }
+    pending_.clear();
+    pending_event_count_ = pending_bytes_ = 0;
+
+    std::string error;
+    if (service_.publisher_kind == common::PublisherKind::kMemcache) {
+        error = ClearMemcacheBindings(std::nullopt, std::nullopt, std::nullopt);
+    }
+    if (!error.empty()) {
+        LOG(ERROR) << "Failed to reset source state service_key="
+                   << cache_pool_key << " endpoint=" << service_.endpoint
+                   << " error=" << error;
+    } else {
+        LOG(WARNING) << "Reset source state service_key=" << cache_pool_key
                      << " endpoint=" << service_.endpoint
                      << " last_sequence=" << metadata.sequence
                      << " reason=" << reason;
@@ -1293,6 +1405,392 @@ std::string KVEventHandler::HandleMooncakeCleared(
                                  event.fields.tenant_id);
 }
 
+std::string KVEventHandler::HandleMemcacheBatch(
+    const zmq::MemcacheEventBatch& batch,
+    const zmq::MessageMetadata& metadata) {
+    if (layout_.layout && !layout_.layout->unavailable_reason.empty()) {
+        if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                                   &layout_)) {
+            return QueuePending(batch, metadata);
+        }
+        layout_.source = prefixindex::LayoutSource::kMooncake;
+    }
+    if (!pending_.empty()) DrainPending();
+
+    for (size_t index = 0; index < batch.events.size(); ++index) {
+        const auto& decoded = batch.events[index];
+        if (!decoded.ok()) {
+            LOG(WARNING) << "Rejected MemCache event endpoint="
+                         << service_.endpoint << " publisher_kind="
+                         << common::PublisherKindName(metadata.publisher_kind)
+                         << " instance=" << service_.instance_id
+                         << " topic=" << metadata.topic
+                         << " seq=" << metadata.sequence
+                         << " event_index=" << index
+                         << " error=" << decoded.error;
+            continue;
+        }
+        std::string error = std::visit(
+            [&](const auto& event) -> std::string {
+                using Event = std::decay_t<decltype(event)>;
+                if constexpr (std::is_same_v<Event, zmq::MemcacheStoredEvent>) {
+                    return HandleMemcacheStored(event, metadata);
+                } else if constexpr (std::is_same_v<
+                                         Event, zmq::MemcacheRemovedEvent>) {
+                    return HandleMemcacheRemoved(event, metadata);
+                } else {
+                    return HandleMemcacheCleared(event, metadata);
+                }
+            },
+            *decoded.event);
+        if (!error.empty()) {
+            LOG(WARNING) << "Rejected MemCache event endpoint="
+                         << service_.endpoint << " publisher_kind="
+                         << common::PublisherKindName(metadata.publisher_kind)
+                         << " instance=" << service_.instance_id
+                         << " topic=" << metadata.topic
+                         << " seq=" << metadata.sequence
+                         << " event_index=" << index << " error=" << error;
+        }
+    }
+    return "";
+}
+
+std::string KVEventHandler::HandleMemcacheStored(
+    const zmq::MemcacheStoredEvent& event,
+    const zmq::MessageMetadata& metadata) {
+    if (EnsureDeployment()) {
+        return HandleGroupedMemcacheStored(event);
+    }
+    if (service_.hash_profile.strategy != "vllm_v1") {
+        return "unsupported MemCache hash strategy";
+    }
+    const auto medium_res = ResolveMemcacheMedium(event.fields.medium);
+    if (medium_res.kind == MemcacheMediumKind::kIgnoredXpu) {
+        VLOG(2) << "Ignoring MemCache xpu stored event endpoint="
+                << service_.endpoint << " backend=" << event.fields.backend_id
+                << " seq=" << metadata.sequence;
+        return "";
+    }
+    if (medium_res.kind != MemcacheMediumKind::kTier) {
+        LOG(WARNING) << "Ignoring MemCache unsupported-medium event endpoint="
+                     << service_.endpoint
+                     << " instance=" << service_.instance_id
+                     << " event_type=stored medium="
+                     << OriginalMedium(event.fields.medium)
+                     << " backend=" << event.fields.backend_id
+                     << " topic=" << metadata.topic
+                     << " seq=" << metadata.sequence;
+        return "";
+    }
+    if (std::string error = ValidateMooncakeGroup(event.object.group_id);
+        !error.empty()) {
+        return error;
+    }
+    if (event.object.object_keys.empty()) {
+        return "object_keys is required";
+    }
+
+    prefixindex::ContextKey context;
+    if (std::string error =
+            ValidateMemcacheContext(event.fields, service_, &context);
+        !error.empty()) {
+        return error;
+    }
+    if (std::string error = manager_->GetIndexer()->ValidateProfileBinding(
+            context, ProfileFromService(service_));
+        !error.empty()) {
+        return "MemCache profile binding rejected: " + error;
+    }
+
+    const std::string node_id =
+        NormalizeMemcacheNodeBucket(event.fields.backend_id);
+    const std::string pool_backend_id = MemcachePoolBackendId(service_);
+    const size_t key_count = event.object.object_keys.size();
+
+    for (size_t i = 0; i < key_count; ++i) {
+        const std::string& object_key = event.object.object_keys[i];
+        const auto parsed = ParseMemcacheObjectKey(object_key);
+        if (parsed.status == MemcacheKeyParseStatus::kIgnored) {
+            continue;
+        }
+        if (parsed.status == MemcacheKeyParseStatus::kError) {
+            return parsed.error;
+        }
+        if (std::string error = ValidateMemcacheSeqHash(
+                event.object.seq_hashes, i, key_count, parsed.parsed.prefix);
+            !error.empty()) {
+            return error;
+        }
+
+        const prefixindex::SharedObjectOwner owner{
+            .source_stream = service_.endpoint,
+            .backend_id = pool_backend_id,
+            .object_id = object_key,
+        };
+        const MemcacheReplicaKey key{
+            .tenant_id = context.tenant_id,
+            .object_key = object_key,
+            .tier = medium_res.tier,
+        };
+
+        std::lock_guard lock(bindings_mu_);
+        auto existing = memcache_bindings_.find(key);
+        if (existing != memcache_bindings_.end() &&
+            (existing->second.context != context ||
+             existing->second.prefix != parsed.parsed.prefix ||
+             existing->second.full_hash != parsed.parsed.full_hash ||
+             existing->second.owner != owner ||
+             existing->second.grouped.has_value())) {
+            return "conflicting active binding for MemCache object/tier";
+        }
+        prefixindex::SharedMutation mutation{
+            .context = context,
+            .prefixes = {parsed.parsed.prefix},
+            .tier = medium_res.tier,
+            .owner = owner,
+            .effective_block_size = context.block_size,
+            .cache_group = std::nullopt,
+        };
+        if (std::string error = manager_->GetIndexer()->StoreShared(mutation);
+            !error.empty()) {
+            return error;
+        }
+        if (existing == memcache_bindings_.end()) {
+            MemcacheReplicaBinding binding{
+                .context = context,
+                .prefix = parsed.parsed.prefix,
+                .full_hash = parsed.parsed.full_hash,
+                .owner = owner,
+                .grouped = std::nullopt,
+                .node_refcounts = {{node_id, 1}},
+            };
+            memcache_bindings_.emplace(key, std::move(binding));
+        } else {
+            existing->second.node_refcounts[node_id] += 1;
+        }
+    }
+    return "";
+}
+
+std::string KVEventHandler::HandleMemcacheRemoved(
+    const zmq::MemcacheRemovedEvent& event,
+    const zmq::MessageMetadata& metadata) {
+    if (EnsureDeployment()) {
+        return HandleGroupedMemcacheRemoved(event);
+    }
+    if (service_.hash_profile.strategy != "vllm_v1") {
+        return "unsupported MemCache hash strategy";
+    }
+    const auto medium_res = ResolveMemcacheMedium(event.fields.medium);
+    if (medium_res.kind == MemcacheMediumKind::kIgnoredXpu) {
+        VLOG(2) << "Ignoring MemCache xpu removed event endpoint="
+                << service_.endpoint << " backend=" << event.fields.backend_id
+                << " seq=" << metadata.sequence;
+        return "";
+    }
+    if (medium_res.kind != MemcacheMediumKind::kTier) {
+        LOG(WARNING) << "Ignoring MemCache unsupported-medium event endpoint="
+                     << service_.endpoint
+                     << " instance=" << service_.instance_id
+                     << " event_type=removed medium="
+                     << OriginalMedium(event.fields.medium)
+                     << " backend=" << event.fields.backend_id
+                     << " topic=" << metadata.topic
+                     << " seq=" << metadata.sequence;
+        return "";
+    }
+    if (std::string error = ValidateMooncakeGroup(event.object.group_id);
+        !error.empty()) {
+        return error;
+    }
+    if (event.object.object_keys.empty()) {
+        return "object_keys is required";
+    }
+
+    const std::string tenant_id = event.fields.tenant_id.empty()
+                                      ? service_.tenant_id
+                                      : event.fields.tenant_id;
+    const std::string node_id =
+        NormalizeMemcacheNodeBucket(event.fields.backend_id);
+    const size_t key_count = event.object.object_keys.size();
+
+    for (size_t i = 0; i < key_count; ++i) {
+        const std::string& object_key = event.object.object_keys[i];
+        const auto parsed = ParseMemcacheObjectKey(object_key);
+        if (parsed.status == MemcacheKeyParseStatus::kIgnored) {
+            continue;
+        }
+        if (parsed.status == MemcacheKeyParseStatus::kError) {
+            return parsed.error;
+        }
+        if (std::string error = ValidateMemcacheSeqHash(
+                event.object.seq_hashes, i, key_count, parsed.parsed.prefix);
+            !error.empty()) {
+            return error;
+        }
+
+        const MemcacheReplicaKey key{
+            .tenant_id = tenant_id,
+            .object_key = object_key,
+            .tier = medium_res.tier,
+        };
+        std::lock_guard lock(bindings_mu_);
+        auto binding = memcache_bindings_.find(key);
+        if (binding == memcache_bindings_.end()) {
+            continue;
+        }
+        if (event.fields.model_name.has_value() &&
+            *event.fields.model_name != binding->second.context.model_name) {
+            return "model_name conflicts with stored MemCache object binding";
+        }
+        if (event.fields.lora_name.has_value() &&
+            *event.fields.lora_name != binding->second.context.lora_name) {
+            return "lora_name conflicts with stored MemCache object binding";
+        }
+        if (event.fields.block_size.has_value() &&
+            *event.fields.block_size != binding->second.context.block_size) {
+            return "block_size conflicts with stored MemCache object binding";
+        }
+        if (parsed.parsed.prefix != binding->second.prefix) {
+            return "object_key hash conflicts with stored MemCache binding";
+        }
+        auto node_it = binding->second.node_refcounts.find(node_id);
+        if (node_it == binding->second.node_refcounts.end()) {
+            continue;
+        }
+        if (node_it->second > 1) {
+            --node_it->second;
+            continue;
+        }
+        if (binding->second.node_refcounts.size() > 1) {
+            binding->second.node_refcounts.erase(node_it);
+            continue;
+        }
+        prefixindex::SharedMutation mutation{
+            .context = binding->second.context,
+            .prefixes = {binding->second.prefix},
+            .tier = medium_res.tier,
+            .owner = binding->second.owner,
+            .effective_block_size = binding->second.context.block_size,
+            .cache_group = std::nullopt,
+        };
+        if (std::string error = manager_->GetIndexer()->RemoveShared(mutation);
+            !error.empty()) {
+            return error;
+        }
+        memcache_bindings_.erase(binding);
+    }
+    return "";
+}
+
+std::string KVEventHandler::HandleMemcacheCleared(
+    const zmq::MemcacheClearedEvent& event,
+    const zmq::MessageMetadata& metadata) {
+    std::optional<prefixindex::StorageTier> target_tier;
+    if (event.fields.medium.has_value() && !event.fields.medium->empty()) {
+        const auto medium_res = ResolveMemcacheMedium(event.fields.medium);
+        if (medium_res.kind == MemcacheMediumKind::kIgnoredXpu) {
+            VLOG(2) << "Ignoring MemCache xpu cleared event endpoint="
+                    << service_.endpoint
+                    << " backend=" << event.fields.backend_id
+                    << " seq=" << metadata.sequence;
+            return "";
+        }
+        if (medium_res.kind != MemcacheMediumKind::kTier) {
+            LOG(WARNING) << "Ignoring MemCache unsupported-medium cleared "
+                            "event endpoint="
+                         << service_.endpoint
+                         << " instance=" << service_.instance_id
+                         << " medium=" << OriginalMedium(event.fields.medium)
+                         << " backend=" << event.fields.backend_id
+                         << " seq=" << metadata.sequence;
+            return "";
+        }
+        target_tier = medium_res.tier;
+    }
+
+    const std::string tenant_id = event.fields.tenant_id.empty()
+                                      ? service_.tenant_id
+                                      : event.fields.tenant_id;
+    const std::string node_id =
+        NormalizeMemcacheNodeBucket(event.fields.backend_id);
+    VLOG(1) << "Clearing MemCache bindings endpoint=" << service_.endpoint
+            << " backend=" << node_id << " tenant=" << tenant_id
+            << " medium=" << OriginalMedium(event.fields.medium)
+            << " topic=" << metadata.topic << " seq=" << metadata.sequence;
+    return ClearMemcacheBindings(node_id, tenant_id, target_tier);
+}
+
+std::string KVEventHandler::ClearMemcacheBindings(
+    const std::optional<std::string>& node_id,
+    const std::optional<std::string>& tenant_id,
+    std::optional<prefixindex::StorageTier> tier) {
+    if (!node_id.has_value() && !tenant_id.has_value() && !tier.has_value() &&
+        layout_.layout) {
+        {
+            std::lock_guard lock(bindings_mu_);
+            memcache_bindings_.clear();
+        }
+        return manager_->GetIndexer()->ClearGroupedSource(
+            ContextFromService(service_), service_.endpoint, std::nullopt);
+    }
+
+    std::lock_guard lock(bindings_mu_);
+    for (auto binding = memcache_bindings_.begin();
+         binding != memcache_bindings_.end();) {
+        if ((tenant_id.has_value() && binding->first.tenant_id != *tenant_id) ||
+            (tier.has_value() && binding->first.tier != *tier)) {
+            ++binding;
+            continue;
+        }
+        if (node_id.has_value()) {
+            auto node_it = binding->second.node_refcounts.find(*node_id);
+            if (node_it == binding->second.node_refcounts.end()) {
+                ++binding;
+                continue;
+            }
+            if (binding->second.node_refcounts.size() > 1) {
+                binding->second.node_refcounts.erase(node_it);
+                ++binding;
+                continue;
+            }
+        }
+
+        std::string error;
+        if (binding->second.grouped.has_value()) {
+            const auto& g = *binding->second.grouped;
+            prefixindex::GroupMutation mutation{
+                .context = binding->second.context,
+                .prefixes = {binding->second.prefix},
+                .group = g.group,
+                .part = g.part,
+                .tier = binding->first.tier,
+                .owner = binding->second.owner,
+                .storage_domain = g.storage_domain,
+                .replica = g.replica,
+                .hash_domain = g.hash_domain,
+            };
+            error = manager_->GetIndexer()->RemoveGrouped(mutation);
+        } else {
+            prefixindex::SharedMutation mutation{
+                .context = binding->second.context,
+                .prefixes = {binding->second.prefix},
+                .tier = binding->first.tier,
+                .owner = binding->second.owner,
+                .effective_block_size = binding->second.context.block_size,
+                .cache_group = std::nullopt,
+            };
+            error = manager_->GetIndexer()->RemoveShared(mutation);
+        }
+        if (!error.empty()) {
+            return error;
+        }
+        binding = memcache_bindings_.erase(binding);
+    }
+    return "";
+}
+
 std::string KVEventHandler::ClearMooncakeBindings(
     const std::optional<std::string>& backend_id,
     const std::optional<std::string>& tenant_id) {
@@ -1345,6 +1843,9 @@ std::string KVEventHandler::InvalidateEndpoint() {
             .cache_group = service_.cache_group,
             .tier = std::nullopt,
         });
+    }
+    if (service_.publisher_kind == common::PublisherKind::kMemcache) {
+        return ClearMemcacheBindings(std::nullopt, std::nullopt, std::nullopt);
     }
     return ClearMooncakeBindings(std::nullopt, std::nullopt);
 }

@@ -116,6 +116,45 @@ struct MooncakeClearedEvent {
 using MooncakeEvent = std::variant<MooncakeStoredEvent, MooncakeRemovedEvent,
                                    MooncakeClearedEvent>;
 
+struct MemcacheEventFields {
+    uint64_t event_id = 0;
+    int64_t timestamp_milliseconds = 0;
+    std::optional<std::string> model_name;
+    std::optional<int64_t> block_size;
+    std::optional<std::string> additional_salt;
+    std::optional<std::string> lora_name;
+    std::string tenant_id;
+    std::string backend_id;
+    std::optional<std::string> medium;
+    std::optional<int64_t> data_parallel_rank;
+};
+
+struct MemcacheObjectFields {
+    std::optional<std::string> group_id;
+    std::vector<std::string> object_keys;
+    std::vector<uint64_t> seq_hashes;
+    std::optional<int64_t> base_block_idx;
+};
+
+struct MemcacheStoredEvent {
+    MemcacheEventFields fields;
+    MemcacheObjectFields object;
+    std::optional<uint64_t> parent_hash;
+    std::optional<std::vector<int32_t>> token_ids;
+};
+
+struct MemcacheRemovedEvent {
+    MemcacheEventFields fields;
+    MemcacheObjectFields object;
+};
+
+struct MemcacheClearedEvent {
+    MemcacheEventFields fields;
+};
+
+using MemcacheEvent = std::variant<MemcacheStoredEvent, MemcacheRemovedEvent,
+                                   MemcacheClearedEvent>;
+
 template <typename Event>
 struct DecodedEvent {
     std::optional<Event> event;
@@ -142,8 +181,12 @@ struct SglangEventBatch {
     std::optional<int64_t> data_parallel_rank;
 };
 
-using DecodedBatch =
-    std::variant<VllmEventBatch, MooncakeEventBatch, SglangEventBatch>;
+struct MemcacheEventBatch {
+    std::vector<DecodedEvent<MemcacheEvent>> events;
+};
+
+using DecodedBatch = std::variant<VllmEventBatch, MooncakeEventBatch,
+                                  SglangEventBatch, MemcacheEventBatch>;
 
 struct MessageMetadata {
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;

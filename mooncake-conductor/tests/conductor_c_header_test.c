@@ -2,6 +2,7 @@
 #include "conductor/client/conductor_c.h"
 
 int main(void) {
+    if (MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE != 3) return 2;
     mooncake_conductor_t client = mooncake_conductor_create();
     int status = -1;
     if (!client) return 1;

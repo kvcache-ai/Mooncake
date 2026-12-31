@@ -21,13 +21,20 @@
 
 namespace {
 
+using mooncake::conductor::kvevent::MemcacheKeyParseStatus;
 using mooncake::conductor::kvevent::ParsedSglangObjectKey;
+using mooncake::conductor::kvevent::ParseMemcacheObjectKey;
 using mooncake::conductor::kvevent::ParseSglangObjectKey;
 using mooncake::conductor::kvevent::ParseVllmObjectKey;
+using mooncake::conductor::kvevent::ValidateMemcacheSeqHash;
 using mooncake::conductor::test::LoadJsonFixture;
+using mooncake::conductor::zmq::DecodeMemcacheEventBatch;
 using mooncake::conductor::zmq::DecodeMooncakeEventBatch;
 using mooncake::conductor::zmq::DecodeSglangEventBatch;
 using mooncake::conductor::zmq::DecodeVllmEventBatch;
+using mooncake::conductor::zmq::MemcacheClearedEvent;
+using mooncake::conductor::zmq::MemcacheRemovedEvent;
+using mooncake::conductor::zmq::MemcacheStoredEvent;
 using mooncake::conductor::zmq::MooncakeClearedEvent;
 using mooncake::conductor::zmq::MooncakeEventFields;
 using mooncake::conductor::zmq::MooncakeRemovedEvent;
@@ -1842,6 +1849,399 @@ TEST(VllmObjectKeyParser, RejectsMalformedNumericMetadata) {
         SCOPED_TRACE(key);
         EXPECT_FALSE(ParseVllmObjectKey(key, &parsed).empty());
     }
+}
+
+template <typename PackEvents>
+std::string PackMemcacheBatch(uint32_t event_count, PackEvents pack_events,
+                              bool include_extra_top_key = false) {
+    std::stringstream buffer;
+    Packer packer(buffer);
+    packer.pack_map(include_extra_top_key ? 2 : 1);
+    if (include_extra_top_key) {
+        packer.pack("schema_version");
+        packer.pack(1);
+    }
+    packer.pack("events");
+    packer.pack_array(event_count);
+    pack_events(packer);
+    return buffer.str();
+}
+
+void PackMemcacheCommonFields(Packer& packer, uint64_t event_id,
+                              int64_t timestamp, const char* event_type,
+                              const char* tenant_id = "default",
+                              const char* backend_id = "10.0.0.1",
+                              const char* medium = "cpu",
+                              std::optional<int64_t> dp_rank = std::nullopt) {
+    packer.pack("event_id");
+    packer.pack(event_id);
+    packer.pack("timestamp");
+    packer.pack(timestamp);
+    packer.pack("event_type");
+    packer.pack(event_type);
+    packer.pack("model_name");
+    packer.pack("qwen2.5");
+    packer.pack("block_size");
+    packer.pack(16);
+    packer.pack("additional_salt");
+    packer.pack_nil();
+    packer.pack("lora_name");
+    packer.pack_nil();
+    packer.pack("tenant_id");
+    packer.pack(tenant_id);
+    packer.pack("medium");
+    if (medium != nullptr) {
+        packer.pack(medium);
+    } else {
+        packer.pack_nil();
+    }
+    packer.pack("backend_id");
+    packer.pack(backend_id);
+    packer.pack("dp_rank");
+    if (dp_rank.has_value()) {
+        packer.pack(*dp_rank);
+    } else {
+        packer.pack_nil();
+    }
+}
+
+TEST(MemcacheDecoderTest, DecodesStoredRemovedClearedWithUint64AndNilDpRank) {
+    const std::string payload = PackMemcacheBatch(
+        3,
+        [](Packer& packer) {
+            // Event 0: stored with uint64 seq_hashes, nil dp_rank, empty tenant
+            packer.pack_map(16);
+            PackMemcacheCommonFields(packer, 0, 1700000000001LL, "stored", "",
+                                     "10.0.0.1", "cpu", std::nullopt);
+            packer.pack("seq_hashes");
+            packer.pack_array(1);
+            packer.pack(kProjectedHash);
+            packer.pack("object_keys");
+            packer.pack_array(1);
+            packer.pack("qwen2.5@0123456789abcdef18191a1b1c1d1e1f@0");
+            packer.pack("base_block_idx");
+            packer.pack_nil();
+            packer.pack("parent_hash");
+            packer.pack_nil();
+            packer.pack("token_ids");
+            packer.pack_nil();
+
+            // Event 1: removed with distinct timestamp, empty backend_id,
+            // explicit dp_rank, and unknown future field
+            packer.pack_map(15);
+            PackMemcacheCommonFields(packer, 1, 1700000000099LL, "removed",
+                                     "tenant-a", "", "disk", 2);
+            packer.pack("seq_hashes");
+            packer.pack_array(0);
+            packer.pack("object_keys");
+            packer.pack_array(1);
+            packer.pack("qwen2.5@partial@req1@0@4@128@0");
+            packer.pack("base_block_idx");
+            packer.pack_nil();
+            packer.pack("future_field");
+            packer.pack("ignored");
+
+            // Event 2: cleared with nil medium
+            packer.pack_map(11);
+            PackMemcacheCommonFields(packer, 2, 1700000000250LL, "cleared",
+                                     "default", "10.0.0.2", nullptr,
+                                     std::nullopt);
+        },
+        /*include_extra_top_key=*/true);
+
+    const auto decoded =
+        DecodeMemcacheEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(decoded.ok) << decoded.error;
+    ASSERT_EQ(decoded.batch.events.size(), 3u);
+
+    ASSERT_TRUE(decoded.batch.events[0].ok()) << decoded.batch.events[0].error;
+    const auto& stored =
+        std::get<MemcacheStoredEvent>(*decoded.batch.events[0].event);
+    EXPECT_EQ(stored.fields.event_id, 0u);
+    EXPECT_EQ(stored.fields.timestamp_milliseconds, 1700000000001LL);
+    EXPECT_EQ(stored.fields.tenant_id, "default");
+    EXPECT_EQ(stored.fields.backend_id, "10.0.0.1");
+    EXPECT_EQ(stored.fields.medium, "cpu");
+    EXPECT_FALSE(stored.fields.data_parallel_rank.has_value());
+    EXPECT_FALSE(stored.object.group_id.has_value());
+    ASSERT_EQ(stored.object.seq_hashes.size(), 1u);
+    EXPECT_EQ(stored.object.seq_hashes[0], kProjectedHash);
+    ASSERT_EQ(stored.object.object_keys.size(), 1u);
+    EXPECT_EQ(stored.object.object_keys[0],
+              "qwen2.5@0123456789abcdef18191a1b1c1d1e1f@0");
+
+    ASSERT_TRUE(decoded.batch.events[1].ok()) << decoded.batch.events[1].error;
+    const auto& removed =
+        std::get<MemcacheRemovedEvent>(*decoded.batch.events[1].event);
+    EXPECT_EQ(removed.fields.timestamp_milliseconds, 1700000000099LL);
+    EXPECT_EQ(removed.fields.tenant_id, "tenant-a");
+    EXPECT_EQ(removed.fields.backend_id, "");
+    EXPECT_EQ(removed.fields.data_parallel_rank, 2);
+    EXPECT_TRUE(removed.object.seq_hashes.empty());
+    ASSERT_EQ(removed.object.object_keys.size(), 1u);
+
+    ASSERT_TRUE(decoded.batch.events[2].ok()) << decoded.batch.events[2].error;
+    const auto& cleared =
+        std::get<MemcacheClearedEvent>(*decoded.batch.events[2].event);
+    EXPECT_EQ(cleared.fields.timestamp_milliseconds, 1700000000250LL);
+    EXPECT_EQ(cleared.fields.backend_id, "10.0.0.2");
+    EXPECT_FALSE(cleared.fields.medium.has_value());
+}
+
+TEST(MemcacheDecoderTest, DecodesHexStringSeqHashesAndParentHash) {
+    const std::string full_hex =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F";
+    const std::string payload = PackMemcacheBatch(1, [&](Packer& packer) {
+        packer.pack_map(15);
+        PackMemcacheCommonFields(packer, 7, 1700000000500LL, "stored");
+        packer.pack("seq_hashes");
+        packer.pack_array(3);
+        packer.pack(full_hex);
+        packer.pack("0x" + full_hex);
+        packer.pack("0X1a2b");
+        packer.pack("object_keys");
+        packer.pack_array(1);
+        packer.pack("qwen2.5@" + full_hex + "@0");
+        packer.pack("parent_hash");
+        packer.pack("0x0000000000000042");
+        packer.pack("token_ids");
+        packer.pack_array(2);
+        packer.pack(10);
+        packer.pack(20);
+    });
+
+    const auto decoded =
+        DecodeMemcacheEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(decoded.ok) << decoded.error;
+    ASSERT_EQ(decoded.batch.events.size(), 1u);
+    ASSERT_TRUE(decoded.batch.events[0].ok()) << decoded.batch.events[0].error;
+    const auto& stored =
+        std::get<MemcacheStoredEvent>(*decoded.batch.events[0].event);
+    ASSERT_EQ(stored.object.seq_hashes.size(), 3u);
+    EXPECT_EQ(stored.object.seq_hashes[0], kProjectedHash);
+    EXPECT_EQ(stored.object.seq_hashes[1], kProjectedHash);
+    EXPECT_EQ(stored.object.seq_hashes[2], 0x1a2bULL);
+    EXPECT_EQ(stored.parent_hash, 0x42ULL);
+    ASSERT_TRUE(stored.token_ids.has_value());
+    EXPECT_EQ(*stored.token_ids, (std::vector<int32_t>{10, 20}));
+}
+
+TEST(MemcacheDecoderTest, IsolatesMalformedEventsAndPreservesValidSiblings) {
+    const std::string payload = PackMemcacheBatch(6, [](Packer& packer) {
+        // 0: unknown event_type
+        packer.pack_map(11);
+        PackMemcacheCommonFields(packer, 1, 100, "evicted");
+        // 1: valid stored
+        packer.pack_map(13);
+        PackMemcacheCommonFields(packer, 2, 101, "stored");
+        packer.pack("seq_hashes");
+        packer.pack_array(1);
+        packer.pack(kProjectedHash);
+        packer.pack("object_keys");
+        packer.pack_array(1);
+        packer.pack("qwen2.5@0123456789abcdef18191a1b1c1d1e1f@0");
+        // 2: bad hex in seq_hashes
+        packer.pack_map(13);
+        PackMemcacheCommonFields(packer, 3, 102, "stored");
+        packer.pack("seq_hashes");
+        packer.pack_array(1);
+        packer.pack("not-hex!");
+        packer.pack("object_keys");
+        packer.pack_array(1);
+        packer.pack("qwen2.5@0123456789abcdef18191a1b1c1d1e1f@0");
+        // 3: negative dp_rank
+        packer.pack_map(11);
+        PackMemcacheCommonFields(packer, 4, 103, "cleared", "default",
+                                 "10.0.0.1", "cpu", -1);
+        // 4: cleared with object-only key
+        packer.pack_map(12);
+        PackMemcacheCommonFields(packer, 5, 104, "cleared");
+        packer.pack("object_keys");
+        packer.pack_array(1);
+        packer.pack("k");
+        // 5: valid cleared
+        packer.pack_map(11);
+        PackMemcacheCommonFields(packer, 6, 105, "cleared");
+    });
+
+    const auto decoded =
+        DecodeMemcacheEventBatch(payload.data(), payload.size());
+    ASSERT_TRUE(decoded.ok) << decoded.error;
+    ASSERT_EQ(decoded.batch.events.size(), 6u);
+    EXPECT_FALSE(decoded.batch.events[0].ok());
+    EXPECT_TRUE(decoded.batch.events[1].ok());
+    EXPECT_FALSE(decoded.batch.events[2].ok());
+    EXPECT_FALSE(decoded.batch.events[3].ok());
+    EXPECT_FALSE(decoded.batch.events[4].ok());
+    EXPECT_TRUE(decoded.batch.events[5].ok());
+}
+
+TEST(MemcacheDecoderTest, RejectsInvalidEnvelopes) {
+    // Array envelope (Mooncake/vLLM style)
+    {
+        std::stringstream buf;
+        Packer p(buf);
+        p.pack_array(3);
+        p.pack(100);
+        p.pack_array(0);
+        p.pack_nil();
+        const auto s = buf.str();
+        EXPECT_FALSE(DecodeMemcacheEventBatch(s.data(), s.size()).ok);
+    }
+    // Map missing "events"
+    {
+        std::stringstream buf;
+        Packer p(buf);
+        p.pack_map(1);
+        p.pack("other");
+        p.pack_array(0);
+        const auto s = buf.str();
+        EXPECT_FALSE(DecodeMemcacheEventBatch(s.data(), s.size()).ok);
+    }
+    // Non-array "events"
+    {
+        std::stringstream buf;
+        Packer p(buf);
+        p.pack_map(1);
+        p.pack("events");
+        p.pack_map(0);
+        const auto s = buf.str();
+        EXPECT_FALSE(DecodeMemcacheEventBatch(s.data(), s.size()).ok);
+    }
+    // Trailing bytes after valid map
+    {
+        std::string s = PackMemcacheBatch(0, [](Packer&) {});
+        s.push_back('\x00');
+        EXPECT_FALSE(DecodeMemcacheEventBatch(s.data(), s.size()).ok);
+    }
+    // Empty payload
+    EXPECT_FALSE(DecodeMemcacheEventBatch("", 0).ok);
+}
+
+TEST(MemcacheObjectKeyParser, ParsesPoolKeyLayerPoolKeyAndLegacyKeys) {
+    const std::string hash =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    // Whole-block PoolKey (@dcp:<N> without @pcp)
+    {
+        const auto res = ParseMemcacheObjectKey(
+            "qwen2.5@dcp:0@head_or_tp_rank:1@pp_rank:0@group:0@"
+            "cache_role:kv@cache_family:default@" +
+            hash);
+        ASSERT_EQ(res.status, MemcacheKeyParseStatus::kOk) << res.error;
+        EXPECT_EQ(res.parsed.full_hash, hash);
+        EXPECT_EQ(res.parsed.prefix.value, kProjectedHash);
+    }
+
+    // LayerPoolKey (@layer_id:<N>, no @pp_rank)
+    {
+        const auto res = ParseMemcacheObjectKey(
+            "qwen2.5@dcp:2@head_or_tp_rank:3@group:0@cache_role:kv@"
+            "cache_family:default@layer_id:15@" +
+            hash);
+        ASSERT_EQ(res.status, MemcacheKeyParseStatus::kOk) << res.error;
+        EXPECT_EQ(res.parsed.full_hash, hash);
+        EXPECT_EQ(res.parsed.prefix.value, kProjectedHash);
+    }
+
+    // Colon-labelled @pcp:<N>@dcp:<N> preserves model namespace_prefix
+    {
+        const auto res = ParseMemcacheObjectKey(
+            "tenant@qwen2.5@pcp:1@dcp:2@head_or_tp_rank:0@pp_rank:0@group:0@"
+            "cache_role:kv@cache_family:default@" +
+            hash);
+        ASSERT_EQ(res.status, MemcacheKeyParseStatus::kOk) << res.error;
+        EXPECT_EQ(res.parsed.namespace_prefix, "tenant@qwen2.5");
+        EXPECT_EQ(res.parsed.full_hash, hash);
+        EXPECT_EQ(res.parsed.prefix.value, kProjectedHash);
+    }
+
+    // Legacy @pcp<N>@dcp<N> fallback
+    {
+        const auto res = ParseMemcacheObjectKey(
+            "qwen2.5@pcp1@dcp2@head_or_tp_rank:0@pp_rank:0@group:0@"
+            "cache_role:kv@cache_family:default@" +
+            hash);
+        ASSERT_EQ(res.status, MemcacheKeyParseStatus::kOk) << res.error;
+        EXPECT_EQ(res.parsed.full_hash, hash);
+        EXPECT_EQ(res.parsed.prefix.value, kProjectedHash);
+    }
+}
+
+TEST(MemcacheObjectKeyParser, ParsesGvaKeysWithGroupPpAndCpSuffixes) {
+    const std::string hash =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const std::string layout_digest(64, 'f');
+
+    const std::vector<std::string> keys = {
+        "qwen2.5@" + hash + "@0",
+        "qwen2.5@1@" + hash + "@3",
+        "qwen2.5@pp2@" + hash + "@0",
+        "qwen2.5@1@pp2@" + hash + "@3",
+        "qwen2.5@" + hash + "@0@layout:memcache-cp-v2:" + layout_digest,
+        "qwen2.5@1@pp2@" + hash + "@3@layout:memcache-cp-v2:" + layout_digest +
+            "@pcp_size:2@pcp_rank:1",
+        "qwen2.5@1@pp2@" + hash + "@3@layout:memcache-cp-v2:" + layout_digest +
+            "@dcp_size:4@dcp_rank:2",
+        "qwen2.5@1@pp2@" + hash + "@3@layout:memcache-cp-v2:" + layout_digest +
+            "@pcp_size:2@pcp_rank:1@dcp_size:4@dcp_rank:2",
+    };
+
+    for (const auto& key : keys) {
+        SCOPED_TRACE(key);
+        const auto res = ParseMemcacheObjectKey(key);
+        ASSERT_EQ(res.status, MemcacheKeyParseStatus::kOk) << res.error;
+        EXPECT_EQ(res.parsed.full_hash, hash);
+        EXPECT_EQ(res.parsed.prefix.value, kProjectedHash);
+    }
+}
+
+TEST(MemcacheObjectKeyParser,
+     IgnoresPartialKeysAndRejectsMalformedOrConflicts) {
+    const std::string hash =
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    // Request-private @partial@ keys are silently ignored.
+    EXPECT_EQ(ParseMemcacheObjectKey("qwen2.5@partial@req1@0@4@128@0").status,
+              MemcacheKeyParseStatus::kIgnored);
+    EXPECT_EQ(ParseMemcacheObjectKey("qwen2.5@partial@req1@0@4@128@pp1@0@"
+                                     "layout:ns@dcp_size:2@dcp_rank:0")
+                  .status,
+              MemcacheKeyParseStatus::kIgnored);
+
+    // Malformed keys return kError.
+    const std::vector<std::string> malformed = {
+        "",
+        "@" + hash + "@0",
+        "qwen2.5@not-a-hash@0",
+        "qwen2.5@" + hash + "@rankx",
+        "qwen2.5@dcp:x@head_or_tp_rank:0@" + hash,
+        "qwen2.5@pcp:x@dcp:0@head_or_tp_rank:0@" + hash,
+        "qwen2.5@pcp0@dcp:1@head_or_tp_rank:0@" + hash,
+        "qwen2.5@dcp:0@head_or_tp_rank:0@layer_id:x@" + hash,
+        "qwen2.5@" + hash + "@0@dcp_size:0@dcp_rank:0",
+        "qwen2.5@" + hash + "@0@pcp_size:2",
+        "qwen2.5@" + hash + "@0@dcp_rank:0",
+        "qwen2.5@group:0@" + hash + "@0",
+    };
+    for (const auto& key : malformed) {
+        SCOPED_TRACE(key);
+        const auto res = ParseMemcacheObjectKey(key);
+        EXPECT_EQ(res.status, MemcacheKeyParseStatus::kError);
+        EXPECT_FALSE(res.error.empty());
+    }
+
+    // seq_hashes cross-check accepts empty or matching, rejects conflict or
+    // mismatched cardinality.
+    const mooncake::conductor::prefixindex::ProjectedPrefix prefix{
+        kProjectedHash};
+    EXPECT_EQ(ValidateMemcacheSeqHash({}, 0, 1, prefix), "");
+    EXPECT_EQ(ValidateMemcacheSeqHash({kProjectedHash}, 0, 1, prefix), "");
+    EXPECT_FALSE(
+        ValidateMemcacheSeqHash({kProjectedHash + 1}, 0, 1, prefix).empty());
+    EXPECT_FALSE(
+        ValidateMemcacheSeqHash({kProjectedHash, kProjectedHash}, 0, 1, prefix)
+            .empty());
 }
 
 }  // namespace

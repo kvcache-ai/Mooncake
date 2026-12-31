@@ -455,5 +455,58 @@ TEST(ConductorCApiTest, RoundTripMatchesCppClient) {
     manager.Stop();
 }
 
+TEST(ConductorCApiTest, RegisterAndListMemcachePublisher) {
+    const int rpc_port = test::PickFreeTcpPort();
+    ASSERT_GT(rpc_port, 0);
+    kvevent::EventManager manager({}, /*http_server_port=*/0, rpc_port);
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+
+    Handle handle(mooncake_conductor_create());
+    ASSERT_NE(handle, nullptr);
+    const std::string addr = "127.0.0.1:" + std::to_string(rpc_port);
+    ASSERT_NO_FATAL_FAILURE(SetupWithRetry(handle.get(), addr));
+
+    int is_new = 0;
+    mooncake_conductor_service_config_t memcache_cfg{};
+    memcache_cfg.instance_id = "c-memcache";
+    memcache_cfg.endpoint = "tcp://127.0.0.1:29444";
+    memcache_cfg.publisher_kind = MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE;
+    memcache_cfg.model_name = "c-memcache-model";
+    memcache_cfg.block_size = 16;
+    memcache_cfg.dp_rank = 0;
+
+    // Incompatible SGLang strategy is rejected for MemCache.
+    memcache_cfg.hash_profile.strategy = "sglang";
+    memcache_cfg.hash_profile.algorithm = "sha256_raw";
+    memcache_cfg.hash_profile.index_projection = "first64_be";
+    memcache_cfg.hash_profile.python_hash_seed = "0";
+    EXPECT_EQ(mooncake_conductor_register(handle.get(), &memcache_cfg, &is_new),
+              MOONCAKE_CONDUCTOR_INVALID_PARAMS);
+
+    // Explicit vllm_v1 profile succeeds and lists with MemCache publisher kind.
+    memcache_cfg.hash_profile.strategy = "vllm_v1";
+    memcache_cfg.hash_profile.algorithm = "sha256_cbor";
+    memcache_cfg.hash_profile.index_projection = "low64_be";
+    memcache_cfg.hash_profile.python_hash_seed = "0";
+    ASSERT_EQ(mooncake_conductor_register(handle.get(), &memcache_cfg, &is_new),
+              MOONCAKE_CONDUCTOR_OK);
+    EXPECT_EQ(is_new, 1);
+
+    mooncake_conductor_service_list_t list{};
+    ASSERT_EQ(mooncake_conductor_list_services(handle.get(), &list),
+              MOONCAKE_CONDUCTOR_OK);
+    ASSERT_EQ(list.service_count, 1u);
+    EXPECT_EQ(Str(list.services[0].instance_id), "c-memcache");
+    EXPECT_EQ(list.services[0].publisher_kind,
+              MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE);
+    EXPECT_EQ(Str(list.services[0].hash_profile.strategy), "vllm_v1");
+    EXPECT_EQ(Str(list.services[0].hash_profile.root_digest).size(), 64u);
+    mooncake_conductor_service_list_free(&list);
+
+    handle.reset();
+    manager.Stop();
+}
+
 }  // namespace
 }  // namespace mooncake::conductor

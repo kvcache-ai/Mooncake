@@ -115,5 +115,78 @@ TEST(ConductorServiceTest, UnregisterRemovesFakedService) {
     EXPECT_TRUE(manager.GetService().ListServices().empty());
 }
 
+TEST(ConductorServiceTest,
+     RegisterMemcacheVllmOnlyAndSingleSharedStorePerHybridContext) {
+    EventManager manager({}, /*http_server_port=*/0);
+
+    common::ServiceConfig memcache;
+    memcache.endpoint = "tcp://127.0.0.1:29995";
+    memcache.publisher_kind = common::PublisherKind::kMemcache;
+    memcache.model_name = "GLM-5.3-Flash";
+    memcache.instance_id = "memcache-pool-1";
+    memcache.block_size = 16;
+    memcache.dp_rank = 0;
+    memcache.hash_profile.strategy = "vllm_v1";
+    memcache.hash_profile.algorithm = "sha256_cbor";
+    memcache.hash_profile.python_hash_seed = "0";
+    memcache.hash_profile.index_projection = "low64_be";
+
+    auto first = manager.GetService().Register(memcache);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->is_new);
+
+    const auto services = manager.GetService().ListServices();
+    ASSERT_EQ(services.size(), 1u);
+    EXPECT_EQ(services[0].publisher_kind, common::PublisherKind::kMemcache);
+    EXPECT_EQ(services[0].dp_rank, 0);
+    EXPECT_EQ(services[0].tenant_id, "default");
+    EXPECT_EQ(services[0].hash_profile.strategy, "vllm_v1");
+    EXPECT_EQ(services[0].hash_profile.root_digest.size(), 64u);
+    // Shared-store publisher does not register as an inference engine reader.
+    const auto view = manager.GetService().GetGlobalView();
+    ASSERT_EQ(view.contexts.size(), 1u);
+    EXPECT_TRUE(view.contexts[0].instance_ranks.empty());
+
+    // Incompatible SGLang strategy (both unresolved and pre-resolved) is
+    // rejected for MemCache.
+    common::ServiceConfig bad_sglang = memcache;
+    bad_sglang.endpoint = "tcp://127.0.0.1:29996";
+    bad_sglang.instance_id = "memcache-bad-sglang";
+    bad_sglang.model_name = "plain-model";
+    bad_sglang.hash_profile.strategy = "sglang";
+    bad_sglang.hash_profile.algorithm = "sha256_raw";
+    bad_sglang.hash_profile.index_projection = "first64_be";
+    bad_sglang.hash_profile.python_hash_seed = "0";
+    bad_sglang.hash_profile.root_digest.clear();
+    auto bad_res = manager.GetService().Register(bad_sglang);
+    ASSERT_FALSE(bad_res.has_value());
+    EXPECT_EQ(bad_res.error(), ErrorCode::INVALID_PARAMS);
+
+    bad_sglang.hash_profile.root_digest = std::string(64, '0');
+    auto bad_resolved_res = manager.GetService().Register(bad_sglang);
+    ASSERT_FALSE(bad_resolved_res.has_value());
+    EXPECT_EQ(bad_resolved_res.error(), ErrorCode::INVALID_PARAMS);
+
+    // A second shared-store publisher (either MemCache or Mooncake) for the
+    // same hybrid context is rejected.
+    common::ServiceConfig second_memcache = memcache;
+    second_memcache.endpoint = "tcp://127.0.0.1:29997";
+    second_memcache.instance_id = "memcache-pool-2";
+    auto dup_mc = manager.GetService().Register(second_memcache);
+    ASSERT_FALSE(dup_mc.has_value());
+    EXPECT_EQ(dup_mc.error(), ErrorCode::INVALID_PARAMS);
+
+    common::ServiceConfig conflicting_mooncake = memcache;
+    conflicting_mooncake.endpoint = "tcp://127.0.0.1:29998";
+    conflicting_mooncake.publisher_kind = common::PublisherKind::kMooncake;
+    conflicting_mooncake.instance_id = "mooncake-pool-conflict";
+    auto dup_store = manager.GetService().Register(conflicting_mooncake);
+    ASSERT_FALSE(dup_store.has_value());
+    EXPECT_EQ(dup_store.error(), ErrorCode::INVALID_PARAMS);
+
+    EXPECT_EQ(manager.GetService().ListServices().size(), 1u);
+    manager.Stop();
+}
+
 }  // namespace
 }  // namespace mooncake::conductor::kvevent

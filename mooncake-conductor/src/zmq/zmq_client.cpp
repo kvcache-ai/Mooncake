@@ -301,31 +301,70 @@ std::string ZMQClient::ProcessMessage() {
         return "";
     }
 
-    const bool new_gap = last_live_seq != -1 &&
-                         last_live_seq != std::numeric_limits<int64_t>::max() &&
-                         seq > last_live_seq + 1;
-    if (new_gap) {
-        const int64_t missed = seq - last_live_seq - 1;
-        const int64_t total = dropped_events_.fetch_add(missed) + missed;
-        const int64_t gaps = gap_count_.fetch_add(1) + 1;
-        LOG(WARNING) << "Event gap detected service=" << config_.cache_pool_key
-                     << " missed=" << missed << " last=" << last_live_seq
-                     << " current=" << seq << " cumulative_dropped=" << total
-                     << " gaps=" << gaps;
-        if (!ReplayEnabled(config_)) {
-            LOG(WARNING) << "No replay_endpoint configured; " << missed
-                         << " events are permanently lost from the index "
-                            "service="
-                         << config_.cache_pool_key;
-            MarkStale(
-                "sequence gap cannot be recovered without a replay "
-                "endpoint");
-            return "";
+    const bool is_memcache =
+        config_.publisher_kind == common::PublisherKind::kMemcache;
+    const bool memcache_reset =
+        is_memcache && last_live_seq != -1 && seq <= last_live_seq;
+    if (memcache_reset) {
+        const std::string reason = "MemCache sequence reset or regression (" +
+                                   std::to_string(last_live_seq) + " -> " +
+                                   std::to_string(seq) + ")";
+        LOG(WARNING) << "MemCache sequence reset detected service="
+                     << config_.cache_pool_key
+                     << " endpoint=" << config_.endpoint
+                     << " last=" << last_live_seq << " current=" << seq
+                     << "; retracting prior state and resuming";
+        if (event_handler_ != nullptr) {
+            const MessageMetadata reset_metadata{
+                .publisher_kind = config_.publisher_kind,
+                .endpoint = config_.endpoint,
+                .topic = topic,
+                .sequence = last_live_seq,
+            };
+            event_handler_->OnSourceReset(config_.cache_pool_key,
+                                          reset_metadata, reason);
         }
-    }
-    {
-        std::unique_lock lock(mu_);
-        last_live_seq_ = std::max(last_live_seq_, seq);
+        {
+            std::unique_lock lock(mu_);
+            last_live_seq_ = seq;
+            last_seq_ = -1;
+        }
+    } else {
+        const bool new_gap =
+            last_live_seq != -1 &&
+            last_live_seq != std::numeric_limits<int64_t>::max() &&
+            seq > last_live_seq + 1;
+        if (new_gap) {
+            const int64_t missed = seq - last_live_seq - 1;
+            const int64_t total = dropped_events_.fetch_add(missed) + missed;
+            const int64_t gaps = gap_count_.fetch_add(1) + 1;
+            LOG(WARNING) << "Event gap detected service="
+                         << config_.cache_pool_key << " missed=" << missed
+                         << " last=" << last_live_seq << " current=" << seq
+                         << " cumulative_dropped=" << total << " gaps=" << gaps;
+            if (!ReplayEnabled(config_)) {
+                if (is_memcache) {
+                    LOG(WARNING)
+                        << "MemCache sequence gap tolerated without "
+                           "replay; continuing consumption service="
+                        << config_.cache_pool_key << " missed=" << missed
+                        << " last=" << last_live_seq << " current=" << seq;
+                } else {
+                    LOG(WARNING) << "No replay_endpoint configured; " << missed
+                                 << " events are permanently lost from the "
+                                    "index service="
+                                 << config_.cache_pool_key;
+                    MarkStale(
+                        "sequence gap cannot be recovered without a replay "
+                        "endpoint");
+                    return "";
+                }
+            }
+        }
+        {
+            std::unique_lock lock(mu_);
+            last_live_seq_ = std::max(last_live_seq_, seq);
+        }
     }
 
     if (!ReplayEnabled(config_)) {
@@ -402,6 +441,13 @@ std::string ZMQClient::DispatchMessage(const std::string& topic,
         }
     } else if (config_.publisher_kind == common::PublisherKind::kSglang) {
         auto decoded = DecodeSglangEventBatch(payload, payload_size);
+        if (decoded.ok) {
+            batch = std::move(decoded.batch);
+        } else {
+            decode_error = std::move(decoded.error);
+        }
+    } else if (config_.publisher_kind == common::PublisherKind::kMemcache) {
+        auto decoded = DecodeMemcacheEventBatch(payload, payload_size);
         if (decoded.ok) {
             batch = std::move(decoded.batch);
         } else {

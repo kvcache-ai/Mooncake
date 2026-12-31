@@ -98,7 +98,8 @@ class KVEventHandlerTestPeer {
    public:
     static size_t BindingCount(KVEventHandler& handler) {
         std::lock_guard lock(handler.bindings_mu_);
-        return handler.pool_bindings_.size();
+        return handler.pool_bindings_.size() +
+               handler.memcache_bindings_.size();
     }
 
     static bool IsAvailable(KVEventHandler& handler) {

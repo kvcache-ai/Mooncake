@@ -7,7 +7,11 @@
 
 namespace mooncake::conductor::common {
 
-enum class PublisherKind { kVllm, kMooncake, kSglang };
+enum class PublisherKind { kVllm, kMooncake, kSglang, kMemcache };
+
+inline constexpr bool IsSharedStorePublisher(PublisherKind kind) {
+    return kind == PublisherKind::kMooncake || kind == PublisherKind::kMemcache;
+}
 
 inline constexpr std::string_view PublisherKindName(PublisherKind kind) {
     switch (kind) {
@@ -17,6 +21,8 @@ inline constexpr std::string_view PublisherKindName(PublisherKind kind) {
             return "Mooncake";
         case PublisherKind::kSglang:
             return "SGLang";
+        case PublisherKind::kMemcache:
+            return "MemCache";
     }
     return "unknown";
 }
@@ -30,6 +36,9 @@ inline std::optional<PublisherKind> ParsePublisherKind(std::string_view value) {
     }
     if (value == "SGLang") {
         return PublisherKind::kSglang;
+    }
+    if (value == "MemCache") {
+        return PublisherKind::kMemcache;
     }
     return std::nullopt;
 }
