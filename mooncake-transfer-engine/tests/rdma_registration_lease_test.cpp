@@ -314,6 +314,115 @@ TEST(RdmaSliceCleanupOrderTest, CleanupRunsBeforeMarkSuccessBatchPublish) {
     }
 }
 
+TEST(SliceMarkSuccessBatchTest, PointerOverloadEdgeCases) {
+    // Null and empty inputs are safe no-ops.
+    Transport::Slice::markSuccessBatch(nullptr, 0);
+    Transport::Slice::markSuccessBatch(nullptr, 4);
+    Transport::Slice *empty_ptr = nullptr;
+    Transport::Slice::markSuccessBatch(&empty_ptr, 0);
+
+    auto init_batch = [](size_t n, bool event_enabled) {
+        auto desc = std::make_unique<Transport::BatchDesc>();
+        desc->id = reinterpret_cast<Transport::BatchID>(desc.get());
+        desc->batch_size = n;
+        desc->event_enabled = event_enabled;
+        desc->task_list.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            auto &task = desc->task_list[i];
+            task.batch_id = desc->id;
+            __atomic_store_n(&task.slice_count, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&task.completion_state,
+                             Transport::Slice::kCompletionSealBit,
+                             __ATOMIC_RELEASE);
+        }
+        return desc;
+    };
+
+    // Single-element batch.
+    {
+        auto desc = init_batch(1, false);
+        Transport::Slice slice{};
+        slice.task = &desc->task_list[0];
+        slice.length = 4096;
+        Transport::Slice *ptrs[] = {&slice};
+        Transport::Slice::markSuccessBatch(ptrs, 1);
+        EXPECT_EQ(slice.status, Transport::Slice::SUCCESS);
+        EXPECT_EQ(desc->task_list[0].transferred_bytes, 4096u);
+        EXPECT_EQ(desc->finished_task_count.load(std::memory_order_acquire),
+                  1u);
+        EXPECT_EQ(
+            desc->active_completion_callbacks.load(std::memory_order_acquire),
+            0u);
+    }
+
+    // Multi-block chunking (> 2 * kBlockSize = 128).
+    {
+        constexpr size_t kCount = 130;
+        auto desc = init_batch(kCount, false);
+        std::vector<Transport::Slice> slices(kCount);
+        std::vector<Transport::Slice *> ptrs(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            slices[i].task = &desc->task_list[i];
+            slices[i].length = 64 + i;
+            ptrs[i] = &slices[i];
+        }
+        Transport::Slice::markSuccessBatch(ptrs.data(), ptrs.size());
+        EXPECT_EQ(desc->finished_task_count.load(std::memory_order_acquire),
+                  kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            EXPECT_EQ(slices[i].status, Transport::Slice::SUCCESS);
+            EXPECT_EQ(desc->task_list[i].transferred_bytes, 64 + i);
+            EXPECT_EQ(__atomic_load_n(&desc->task_list[i].success_slice_count,
+                                      __ATOMIC_ACQUIRE),
+                      1u);
+        }
+    }
+
+    // Mixed batches including an event_enabled batch fallback and leading null.
+    {
+        auto desc_a = init_batch(2, false);
+        auto desc_b = init_batch(2, true);
+        std::vector<Transport::Slice> slices_a(2), slices_b(2);
+        for (size_t i = 0; i < 2; ++i) {
+            slices_a[i].task = &desc_a->task_list[i];
+            slices_a[i].length = 128;
+            slices_b[i].task = &desc_b->task_list[i];
+            slices_b[i].length = 256;
+        }
+        Transport::Slice *mixed[] = {&slices_a[0], &slices_b[0], &slices_a[1],
+                                     &slices_b[1]};
+        Transport::Slice::markSuccessBatch(mixed, 4);
+        EXPECT_EQ(desc_a->finished_task_count.load(std::memory_order_acquire),
+                  2u);
+        EXPECT_EQ(desc_b->finished_task_count.load(std::memory_order_acquire),
+                  2u);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(slices_a[i].status, Transport::Slice::SUCCESS);
+            EXPECT_EQ(slices_b[i].status, Transport::Slice::SUCCESS);
+        }
+
+        auto desc_c = init_batch(1, false);
+        Transport::Slice slice_c{};
+        slice_c.task = &desc_c->task_list[0];
+        slice_c.length = 512;
+        Transport::Slice *leading_null[] = {nullptr, &slice_c};
+        Transport::Slice::markSuccessBatch(leading_null, 2);
+        EXPECT_EQ(slice_c.status, Transport::Slice::SUCCESS);
+        EXPECT_EQ(desc_c->finished_task_count.load(std::memory_order_acquire),
+                  1u);
+
+        auto desc_d = init_batch(1, true);
+        Transport::Slice slice_d{};
+        slice_d.task = &desc_d->task_list[0];
+        slice_d.length = 1024;
+        Transport::Slice *event_first[] = {&slice_d};
+        Transport::Slice::markSuccessBatch(event_first, 1);
+        EXPECT_EQ(slice_d.status, Transport::Slice::SUCCESS);
+        EXPECT_EQ(desc_d->finished_task_count.load(std::memory_order_acquire),
+                  1u);
+    }
+}
+
 class RdmaRegistrationLeaseFakeVerbsTest : public ::testing::Test {
    protected:
     void SetUp() override {

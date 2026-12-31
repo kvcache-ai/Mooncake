@@ -102,7 +102,7 @@ enum class GidRefreshResult {
     FAILED = 2,
 };
 
-struct RdmaCq {
+struct alignas(64) RdmaCq {
     RdmaCq() : native(nullptr), outstanding(0) {}
     RdmaCq(const RdmaCq &) = delete;
     RdmaCq &operator=(const RdmaCq &) = delete;
