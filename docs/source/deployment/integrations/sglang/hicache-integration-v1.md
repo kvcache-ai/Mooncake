@@ -45,7 +45,7 @@ uv pip install --force-reinstall sglang-kernel --index-url https://docs.sglang.a
 uv pip install --force-reinstall sgl-deep-gemm --index-url https://docs.sglang.ai/whl/cu129/ --no-deps
 ```
 
-See the [SGLang official compilation guide](https://docs.sglang.ai/start/install.html) if you encounter issues.
+See the [SGLang official compilation guide](https://docs.sglang.io/docs/get-started/install) if you encounter issues.
 
 ### Install Mooncake
 
