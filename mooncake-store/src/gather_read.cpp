@@ -21,6 +21,7 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
+#include "completion_waiter.h"
 #include "environ.h"
 #include "device/accelerator_registry.h"
 #include "environment_variables.h"
@@ -1572,23 +1573,31 @@ class WriteReadOperationState : public mooncake::OperationState {
         return true;
     }
 
-    void wait_for_completion() override {
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt) override {
+        if (deadline &&
+            *deadline != std::chrono::steady_clock::time_point::max()) {
+            return mooncake::WaitForCompletion(
+                deadline, [this] { return is_completed(); }, [] {});
+        }
         std::shared_ptr<mooncake::TransferFuture> fallback;
         {
             std::lock_guard lock(mutex_);
-            if (result_) return;
+            if (result_) return true;
             fallback = fallback_future_;
         }
         if (!fallback) {
             StartFallback(operation_.wait());
             std::unique_lock lock(mutex_);
             cv_.wait(lock, [&] { return result_ || fallback_future_; });
-            if (result_) return;
+            if (result_) return true;
             fallback = fallback_future_;
         }
         const auto code = fallback->get();
         std::lock_guard lock(mutex_);
         if (!result_) result_ = code;
+        return true;
     }
 
     mooncake::TransferStrategy get_strategy() const override {
@@ -1687,7 +1696,11 @@ class ErrorOperationState : public mooncake::OperationState {
    public:
     explicit ErrorOperationState(mooncake::ErrorCode code) { result_ = code; }
     bool is_completed() override { return true; }
-    void wait_for_completion() override {}
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> =
+            std::nullopt) override {
+        return true;
+    }
     mooncake::TransferStrategy get_strategy() const override {
         return mooncake::TransferStrategy::TRANSFER_ENGINE;
     }

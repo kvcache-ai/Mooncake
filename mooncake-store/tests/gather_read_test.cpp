@@ -677,8 +677,16 @@ namespace {
 class ControlledOperationState : public mooncake::OperationState {
    public:
     bool is_completed() override { return completed_.load(); }
-    void wait_for_completion() override {
-        while (!completed_.load()) std::this_thread::yield();
+    bool wait_for_completion(
+        std::optional<std::chrono::steady_clock::time_point> deadline =
+            std::nullopt) override {
+        while (!completed_.load()) {
+            if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
     }
     mooncake::TransferStrategy get_strategy() const override {
         return mooncake::TransferStrategy::TRANSFER_ENGINE;

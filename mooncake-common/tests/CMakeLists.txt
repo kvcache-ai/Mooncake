@@ -42,6 +42,11 @@ target_link_libraries(timer_scheduler_test PUBLIC mooncake_common gtest
                                                   gtest_main pthread)
 add_test(NAME timer_scheduler_test COMMAND timer_scheduler_test)
 
+add_executable(completion_waiter_test completion_waiter_test.cpp)
+target_link_libraries(completion_waiter_test PUBLIC mooncake_common gtest
+                                                    gtest_main pthread)
+add_test(NAME completion_waiter_test COMMAND completion_waiter_test)
+
 if(USE_CUDA)
   add_subdirectory(cuda_driver)
 endif()

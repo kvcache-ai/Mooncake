@@ -72,7 +72,7 @@ ctest_timeout=600
 case "$profile" in
   cuda-off)
     extra_flags=(-DUSE_CUDA=OFF -DUSE_EVENT_DRIVEN_COMPLETION=ON -DPARALLEL_HEAVY_COMPILE_JOBS=1)
-    build_targets=(mooncake-transfer-engine/all transfer_task_test standalone_client_test)
+    build_targets=(mooncake-transfer-engine/all completion_waiter_test transfer_task_test standalone_client_test)
     ;;
   cuda-off-metrics-on)
     extra_flags=(-DUSE_CUDA=OFF -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DTENT_METRICS_ENABLED=ON -DWITH_RUST_EXAMPLE=ON)
@@ -112,7 +112,7 @@ fi
 
 if [[ "$profile" == "cuda-off" ]]; then
   ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout "$ctest_timeout" \
-    -R '^(transfer_task_tent_completion_test|standalone_client_tent_test)$'
+    -R '^(completion_waiter_test|transfer_task_tent_completion_test|standalone_client_tent_test)$'
   ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout "$ctest_timeout" \
     -R '^tent_compat_notify_test$'
   ctest --test-dir "$build_dir" --output-on-failure --no-tests=error --timeout "$ctest_timeout" \

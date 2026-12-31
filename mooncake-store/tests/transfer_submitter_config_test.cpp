@@ -16,10 +16,14 @@ class TransferSubmitterConfigTest : public ::testing::Test {
         if (const char* value = std::getenv("MC_STORE_MEMCPY")) {
             original_ = value;
         }
+        if (const char* value = std::getenv("MC_STORE_BATCH_CHUNK_SLICES")) {
+            original_chunk_slices_ = value;
+        }
         google::InitGoogleLogging("TransferSubmitterConfigTest");
         original_logtostderr_ = FLAGS_logtostderr;
         FLAGS_logtostderr = true;
         ASSERT_EQ(unsetenv("MC_STORE_MEMCPY"), 0);
+        ASSERT_EQ(unsetenv("MC_STORE_BATCH_CHUNK_SLICES"), 0);
     }
 
     void TearDown() override {
@@ -28,12 +32,20 @@ class TransferSubmitterConfigTest : public ::testing::Test {
         } else {
             EXPECT_EQ(unsetenv("MC_STORE_MEMCPY"), 0);
         }
+        if (original_chunk_slices_.has_value()) {
+            EXPECT_EQ(setenv("MC_STORE_BATCH_CHUNK_SLICES",
+                             original_chunk_slices_->c_str(), 1),
+                      0);
+        } else {
+            EXPECT_EQ(unsetenv("MC_STORE_BATCH_CHUNK_SLICES"), 0);
+        }
         FLAGS_logtostderr = original_logtostderr_;
         google::ShutdownGoogleLogging();
     }
 
    private:
     std::optional<std::string> original_;
+    std::optional<std::string> original_chunk_slices_;
     bool original_logtostderr_ = false;
 };
 
@@ -110,6 +122,34 @@ TEST_F(TransferSubmitterConfigTest, NewConfigsReadCurrentEnvironment) {
     EXPECT_EQ(first.memcpy_enabled_override, std::optional<bool>{false});
     EXPECT_EQ(second.memcpy_enabled_override, std::optional<bool>{true});
     EXPECT_FALSE(third.memcpy_enabled_override.has_value());
+}
+
+TEST_F(TransferSubmitterConfigTest, ParsesBatchChunkSlices) {
+    {
+        const auto config = TransferSubmitterConfig::FromEnvironment();
+        EXPECT_EQ(config.batch_chunk_slices,
+                  TransferSubmitterConfig::kDefaultBatchChunkSlices);
+    }
+    ASSERT_EQ(setenv("MC_STORE_BATCH_CHUNK_SLICES", " 2048 ", 1), 0);
+    EXPECT_EQ(TransferSubmitterConfig::FromEnvironment().batch_chunk_slices,
+              2048u);
+
+    ASSERT_EQ(setenv("MC_STORE_BATCH_CHUNK_SLICES", "0", 1), 0);
+    EXPECT_EQ(TransferSubmitterConfig::FromEnvironment().batch_chunk_slices,
+              0u);
+
+    for (const char* bad : {"-1", " -1", "abc", "12x"}) {
+        SCOPED_TRACE(bad);
+        ASSERT_EQ(setenv("MC_STORE_BATCH_CHUNK_SLICES", bad, 1), 0);
+        ::testing::internal::CaptureStderr();
+        const auto config = TransferSubmitterConfig::FromEnvironment();
+        const auto diagnostics = ::testing::internal::GetCapturedStderr();
+        EXPECT_EQ(config.batch_chunk_slices,
+                  TransferSubmitterConfig::kDefaultBatchChunkSlices);
+        EXPECT_NE(
+            diagnostics.find("Invalid value for MC_STORE_BATCH_CHUNK_SLICES:"),
+            std::string::npos);
+    }
 }
 
 }  // namespace
