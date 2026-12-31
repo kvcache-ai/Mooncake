@@ -1225,6 +1225,11 @@ target_link_libraries(tent_c_status_test PRIVATE tent_shared tent_interface
                                                  gtest gtest_main)
 add_test(NAME tent_c_status_test COMMAND tent_c_status_test)
 
+add_executable(tent_c_api_test transfer_engine_c_test.cpp)
+target_link_libraries(tent_c_api_test PRIVATE tent_shared tent_interface gtest
+                                              gtest_main)
+add_test(NAME tent_c_api_test COMMAND tent_c_api_test)
+
 if(COMMAND mooncake_set_heavy_compile_target)
   mooncake_set_heavy_compile_target(tent_rdma_transport_test)
 endif()

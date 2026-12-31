@@ -16,6 +16,8 @@
 
 #include <glog/logging.h>
 
+#include <cstdio>
+
 #include "tent/runtime/transfer_engine_impl.h"
 
 #define CAST(ptr) ((mooncake::tent::TransferEngineImpl*)ptr)
@@ -32,16 +34,26 @@ struct Settings {
 
 thread_local Settings tl_settings;
 
-void tent_load_config_from_file(const char* path) { tl_settings.path = path; }
+void tent_load_config_from_file(const char* path) {
+    if (!path) {
+        tl_settings.path.clear();
+        return;
+    }
+    tl_settings.path = path;
+}
 
 void tent_set_config(const char* key, const char* value) {
+    if (!key || !value) {
+        LOG(ERROR) << "tent_set_config: invalid null key or value";
+        return;
+    }
     tl_settings.attrs[key] = value;
 }
 
 tent_engine_t tent_create_engine() {
     auto config = std::make_shared<mooncake::tent::Config>();
     if (!tl_settings.path.empty()) {
-        auto status = config->load(tl_settings.path);
+        auto status = config->loadFile(tl_settings.path);
         if (!status.ok()) {
             LOG(WARNING) << "tent_create_engine: " << status.ToString()
                          << ", fallback to default config";
@@ -62,8 +74,12 @@ void tent_destroy_engine(tent_engine_t engine) {
 int tent_segment_name(tent_engine_t engine, char* buf, size_t buf_len) {
     CHECK_POINTER(engine);
     CHECK_POINTER(buf);
+    if (buf_len == 0) {
+        LOG(ERROR) << "Invalid argument: buf_len";
+        return -1;
+    }
     auto result = CAST(engine)->getSegmentName();
-    strncpy(buf, result.c_str(), buf_len);
+    snprintf(buf, buf_len, "%s", result.c_str());
     return 0;
 }
 
@@ -72,8 +88,12 @@ int tent_rpc_server_addr_port(tent_engine_t engine, char* addr_buf,
     CHECK_POINTER(engine);
     CHECK_POINTER(addr_buf);
     CHECK_POINTER(port);
+    if (buf_len == 0) {
+        LOG(ERROR) << "Invalid argument: buf_len";
+        return -1;
+    }
     auto address = CAST(engine)->getRpcServerAddress();
-    strncpy(addr_buf, address.c_str(), buf_len);
+    snprintf(addr_buf, buf_len, "%s", address.c_str());
     *port = CAST(engine)->getRpcServerPort();
     return 0;
 }
@@ -129,8 +149,8 @@ int tent_get_segment_info(tent_engine_t engine, tent_segment_id_t handle,
     for (int i = 0; i < info->num_buffers; ++i) {
         info->buffers[i].base = pinfo.buffers[i].base;
         info->buffers[i].length = pinfo.buffers[i].length;
-        strncpy(info->buffers[i].location, pinfo.buffers[i].location.c_str(),
-                63);
+        snprintf(info->buffers[i].location, sizeof(info->buffers[i].location),
+                 "%s", pinfo.buffers[i].location.c_str());
     }
 
     return 0;
@@ -262,6 +282,7 @@ int tent_submit_notif(tent_engine_t engine, tent_batch_id_t batch_id,
 int tent_send_notifs(tent_engine_t engine, tent_segment_id_t handle,
                      const char* name, const char* message) {
     CHECK_POINTER(engine);
+    CHECK_POINTER(name);
     CHECK_POINTER(message);
     mooncake::tent::Notification notifi;
     notifi.name = name;
