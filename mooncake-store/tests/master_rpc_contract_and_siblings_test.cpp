@@ -131,6 +131,37 @@ TEST(MasterRpcContractAndSiblingsTest,
     VerifySiblingServicesEndToEnd(/*use_worker_pool=*/true);
 }
 
+TEST(MasterRpcContractAndSiblingsTest, CloneSessionRoundTrip) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    WrappedMasterService service(config);
+    ASSERT_EQ(service.Start(), ErrorCode::OK);
+    auto table = service.SessionBlocks();
+    ASSERT_TRUE(table);
+    ASSERT_TRUE((*table)->Put("src", 4, {"prefix", 7}));
+
+    RpcWorkerPool worker_pool(2);
+    coro_rpc::coro_rpc_server server(2, 0, "127.0.0.1", std::chrono::seconds(0),
+                                     true);
+    RegisterRpcService(server, service, &worker_pool);
+    auto started = server.async_start();
+    ASSERT_FALSE(started.hasResult());
+    MasterClient client(generate_uuid());
+    ASSERT_EQ(client.Connect("127.0.0.1:" + std::to_string(server.port())),
+              ErrorCode::OK);
+
+    ASSERT_TRUE(client.CloneSession("src", "dst"));
+    EXPECT_EQ((*table)->Get("dst", 4).value(), (*table)->Get("src", 4).value());
+    EXPECT_EQ(client.CloneSession("src", "dst").error(),
+              ErrorCode::SESSION_ALREADY_EXISTS);
+    EXPECT_EQ(client.CloneSession("missing", "new").error(),
+              ErrorCode::SESSION_NOT_FOUND);
+    EXPECT_EQ(client.CloneSession("src", "src").error(),
+              ErrorCode::INVALID_PARAMS);
+    server.stop();
+}
+
 TEST(MasterRpcContractAndSiblingsTest,
      MasterRpcRegistrationExcludesSiblingServices) {
     WrappedMasterServiceConfig config;

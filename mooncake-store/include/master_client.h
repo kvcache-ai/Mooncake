@@ -162,6 +162,9 @@ class MasterClient {
     [[nodiscard]] ErrorCode Connect(
         const std::string& master_addr = kDefaultMasterAddress);
 
+    [[nodiscard]] tl::expected<void, ErrorCode> CloneSession(
+        const SessionId& src, const SessionId& dst);
+
     /**
      * @brief Checks if an object exists
      * @param object_key Key to query

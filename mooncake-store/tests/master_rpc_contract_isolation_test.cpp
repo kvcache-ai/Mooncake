@@ -26,6 +26,8 @@ consteval uint32_t WireHash(std::string_view qualified_name) {
 }
 
 TEST(MasterRpcContractIsolationTest, WireFuncIdsMatchLegacyQualifiedNames) {
+    static_assert(coro_rpc::func_id<&MasterRpcContract::CloneSession>() ==
+                  WireHash("mooncake::WrappedMasterService::CloneSession"));
     static_assert(coro_rpc::func_id<&MasterRpcContract::ExistKey>() ==
                   WireHash("mooncake::WrappedMasterService::ExistKey"));
     static_assert(coro_rpc::func_id<&MasterRpcContract::GetReplicaList>() ==
@@ -96,6 +98,7 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     // The codes omit compatible fields and cannot detect swaps of fields
     // with identical types. Keep round-trip tests for those semantics.
     using Rpc = MasterRpcContract;
+    ExpectPayloadCodes<&Rpc::CloneSession>(2754202680u, 2938661068u);
     ExpectPayloadCodes<&Rpc::ExistKey>(2096701144u, 2431123666u);
     ExpectPayloadCodes<&Rpc::ProbeKey>(2096701144u, 2431123666u);
     ExpectPayloadCodes<&Rpc::BatchExistKey>(16223586u, 710904924u);

@@ -46,6 +46,17 @@ class WrappedMasterService {
 
     ~WrappedMasterService();
 
+    // Embedded controllers seed/read/drop snapshots locally. Only
+    // CloneSession is exposed as an RPC.
+    [[nodiscard]] tl::expected<metadata::SessionCowTable*, ErrorCode>
+    SessionBlocks(const TenantId& tenant_id = TenantId::Default()) {
+        return master_service_.SessionBlocks(tenant_id);
+    }
+
+    tl::expected<void, ErrorCode> CloneSession(
+        const SessionId& src, const SessionId& dst,
+        const std::string& tenant_id = "default");
+
     tl::expected<bool, ErrorCode> ExistKey(
         const std::string& key, const std::string& tenant_id = "default");
 
