@@ -80,6 +80,88 @@ class _PageError(ValueError):
     """An individual page cannot be decoded, planned or served within budget."""
 
 
+def _check_slot_spans(ordered: list[int], spans: tuple[tuple[int, int], ...]) -> None:
+    # Split at gaps at least as large as the target extent. Within a
+    # group, copies of any one span are displaced by at most spread.
+    extent = spans[-1][1]
+    origin = ordered[0]
+    gap = extent
+    spread = 0
+    for a, b in pairwise(ordered):
+        step = b - a
+        if step >= extent:
+            origin = b
+        else:
+            if step < gap:
+                gap = step
+            if b - origin > spread:
+                spread = b - origin
+    if gap == extent:
+        return
+    if len(ordered) * len(spans) > 10_000_000:
+        raise ValueError("Gather alias validation budget exceeded")
+
+    # With two slots, merge-scan the spans against a shifted copy.
+    # The right end of the unshifted list only needs to advance.
+    if len(ordered) == 2:
+        shift = ordered[1] - ordered[0]
+        cursor = iter(spans)
+        other = next(cursor)
+        for lo, hi in spans:
+            start = lo + shift
+            while other[1] <= start:
+                other = next(cursor, None)
+                if other is None:
+                    return
+            if other[0] < hi + shift:
+                raise ValueError("overlapping physical bytes")
+        return
+
+    # A span can collide with its own copies, or the next span can
+    # interleave. Only expand the suffix starting with the first such
+    # pair. Translating the first slot to zero reuses its span tuples.
+    end = 0
+    for i, (lo, hi) in enumerate(spans):
+        if hi - lo > gap:
+            raise ValueError("overlapping physical bytes")
+        if lo < end:
+            tail = spans[i - 1 :]
+            base = tail[0][0]
+            # For equally spaced slots, disjoint spans modulo the slot
+            # stride are sufficient. Check only already ordered residues.
+            if ordered[-1] - ordered[0] == gap * (len(ordered) - 1):
+                limit = 0
+                for left, right in tail:
+                    lane = (left - base) % gap
+                    if lane < limit:
+                        break
+                    limit = lane + (right - left)
+                    if limit > gap:
+                        break
+                else:
+                    return
+
+            # The converse layout repeats spans at a fixed pitch. Check
+            # the gap back to the first lane across the period boundary.
+            period = tail[1][0] - base
+            lanes = sorted(off % period for off in ordered)
+            room = period + lanes[0] - lanes[-1]
+            for left, right in pairwise(lanes):
+                if right - left < room:
+                    room = right - left
+            if all((lo - base) % period + hi - lo <= room for lo, hi in tail):
+                return
+
+            origins = iter(ordered)
+            first = next(origins)
+            relative = (off - first for off in origins)
+            expanded = [(lo + off, hi + off) for off in relative for lo, hi in tail]
+            expanded.extend(tail)
+            disjoint(expanded)
+            return
+        end = hi + spread
+
+
 class GatherPageReader:
     """Synchronously restore opaque physical keys. Keep the scratch and targets registered.
 
@@ -215,11 +297,11 @@ class GatherPageReader:
             ):
                 raise ValueError("Gather destination outside bound region")
             offsets.append(offset)
-        ordered = sorted(offsets)
-        if any(a + extent > b for a, b in pairwise(ordered)):
-            if len(offsets) * len(spans) > 10_000_000:
-                raise ValueError("Gather alias validation budget exceeded")
-            disjoint([(lo + off, hi + off) for off in offsets for lo, hi in spans])
+        # Two disjoint slot extents need neither a sort nor an interval walk.
+        if len(offsets) > 2 or (
+            len(offsets) == 2 and abs(offsets[1] - offsets[0]) < extent
+        ):
+            _check_slot_spans(sorted(offsets), spans)
         with self._lock:
             if self._closed:
                 raise RuntimeError("GatherPageReader is closed")
