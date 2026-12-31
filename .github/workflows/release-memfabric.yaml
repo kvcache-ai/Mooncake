@@ -4,22 +4,35 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-*'
+      - 'v*-rc*'
+      - 'v*-alpha*'
+      - 'v*-beta*'
+      - 'v*-pre*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag containing MEMFABRIC_BUILD packaging support (e.g. v0.1.0)'
+        description: 'Release or pre-release tag with MEMFABRIC_BUILD support (e.g. v0.3.14 or v0.3.15-rc1)'
         required: true
         type: string
 
 jobs:
   build:
-    if: ${{ (github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v') && !contains(inputs.tag, '-')) }}
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && startsWith(inputs.tag, 'v') &&
+        (!contains(inputs.tag, '-') ||
+         contains(inputs.tag, '-rc') ||
+         contains(inputs.tag, '-alpha') ||
+         contains(inputs.tag, '-beta') ||
+         contains(inputs.tag, '-pre')))
 
     strategy:
+      fail-fast: false
       max-parallel: 2
       matrix:
         arch: [aarch64, x86_64]
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
         include:
           - arch: aarch64
             runner: ubuntu-22.04-arm
@@ -35,6 +48,7 @@ jobs:
 
     env:
       MEMFABRIC_BUILD: "1"
+      GOEXPERIMENT: "norandomizedheapbase64"
 
     steps:
       - name: Checkout code
@@ -57,6 +71,19 @@ jobs:
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Patch wheel version for pre-release
+        if: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          "${PYTHON_BIN}" -c "import packaging" 2>/dev/null || "${PYTHON_BIN}" -m pip install --quiet packaging
+          VERSION="$("${PYTHON_BIN}" scripts/ci/testpypi_wheel_gate.py normalize-version --tag "${RELEASE_TAG}")"
+          sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+          grep -Fxq "version = \"${VERSION}\"" mooncake-wheel/pyproject.toml
+          echo "Patched mooncake-wheel/pyproject.toml version to: ${VERSION}"
 
       - name: Install CANN Toolkit
         shell: bash
@@ -211,3 +238,25 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: mooncake-wheel/dist-release/
+
+  publish-prerelease:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          needs.build.result != 'skipped' &&
+          startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'v') &&
+          (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-pre')) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-prerelease-hardware.yaml
+    with:
+      tag-name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      label: Memfabric
+      artifact-pattern: mooncake-wheel-memfabric-*
+      expected-count: 10
+      build-result: ${{ needs.build.result }}
+      publish-testpypi: false
+    secrets: inherit

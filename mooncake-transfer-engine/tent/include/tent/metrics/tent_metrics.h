@@ -219,8 +219,13 @@ class TentMetrics {
     TentMetrics(const TentMetrics&) = delete;
     TentMetrics& operator=(const TentMetrics&) = delete;
 
-    // Runtime enable flag (atomic for thread-safe access with minimal overhead)
-    static inline std::atomic<bool> runtime_enabled_{true};
+    // Runtime enable flag (atomic for thread-safe access with minimal
+    // overhead). Defined out-of-line in libtent_metrics.so with default
+    // visibility so all loaded DSOs (engine.so, store.so, tent.so) share one
+    // atomic even when a consumer is compiled with hidden visibility; starts
+    // false so uninitialized builds take the fast skip path.
+    static __attribute__((visibility("default"))) std::atomic<bool>
+        runtime_enabled_;
 
     // Serializes process-wide initialize/shutdown and protects config_.
     std::mutex lifecycle_mutex_;

@@ -1,3 +1,4 @@
+use super::*;
 use crate::{
     NofBackend, NofBacking, NofHealth, NofManagedAllocationRequest, NofManagedAllocator,
     NofManagedLimits, NofManagedLocator, NofManagedRead, NofManagedReadRequest, NofManagedWrite,
@@ -7,8 +8,8 @@ use crate::{
     NofPhysicalWriteRequest, NofStorageHealth, NofTargetConfig,
 };
 
-use super::cold_tier::nof::managed_backend::NofManagedStorageBackend;
-use super::cold_tier::nof::NofManagedRecovery;
+use crate::client::cold_tier::nof::managed_backend::NofManagedStorageBackend;
+use crate::client::cold_tier::nof::NofManagedRecovery;
 use crate::client::RecoveredColdObject;
 
 struct FakePhysicalNof {
@@ -41,10 +42,7 @@ impl FakePhysicalNof {
 }
 
 impl NofPhysicalWrite for FakePhysicalNof {
-    fn put_batch(
-        &self,
-        requests: &[NofPhysicalWriteRequest<'_>],
-    ) -> Vec<Result<()>> {
+    fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>> {
         let mut records = self.records.lock();
         requests
             .iter()
@@ -210,7 +208,6 @@ impl NofManagedRecovery for FakeManagedNof {
 }
 
 impl NofBacking for FakeManagedNof {
-
     fn managed_limits(&self) -> Option<NofManagedLimits> {
         Some(NofManagedLimits {
             max_batch_items: 16,
@@ -242,12 +239,7 @@ impl NofBacking for FakeManagedNof {
 impl NofHealth for FakeManagedNof {
     fn health(&self) -> Result<NofStorageHealth> {
         let capacity = 1024usize * 1024;
-        let used = self
-            .records
-            .lock()
-            .values()
-            .map(Vec::len)
-            .sum::<usize>();
+        let used = self.records.lock().values().map(Vec::len).sum::<usize>();
         Ok(NofStorageHealth {
             capacity_bytes: Some(capacity as u64),
             available_bytes: Some(capacity.saturating_sub(used) as u64),
@@ -292,47 +284,53 @@ impl NofObjectRead for FakeObjectNof {
         key: &str,
         _known_length: Option<u64>,
     ) -> Result<NofObjectState<Vec<u8>>> {
-        Ok(match self.objects.lock().get(&(namespace.clone(), key.to_string())) {
-            Some(value) => NofObjectState::Found(value.clone()),
-            None => NofObjectState::Missing,
-        })
+        Ok(
+            match self
+                .objects
+                .lock()
+                .get(&(namespace.clone(), key.to_string()))
+            {
+                Some(value) => NofObjectState::Found(value.clone()),
+                None => NofObjectState::Missing,
+            },
+        )
     }
 }
 
 impl NofObjectQuery for FakeObjectNof {
-    fn query_object(
-        &self,
-        namespace: &NamespaceScope,
-        key: &str,
-    ) -> Result<NofObjectState<u64>> {
-        Ok(match self.objects.lock().get(&(namespace.clone(), key.to_string())) {
-            Some(value) => NofObjectState::Found(value.len() as u64),
-            None => NofObjectState::Missing,
-        })
+    fn query_object(&self, namespace: &NamespaceScope, key: &str) -> Result<NofObjectState<u64>> {
+        Ok(
+            match self
+                .objects
+                .lock()
+                .get(&(namespace.clone(), key.to_string()))
+            {
+                Some(value) => NofObjectState::Found(value.len() as u64),
+                None => NofObjectState::Missing,
+            },
+        )
     }
 }
 
 impl NofObjectDelete for FakeObjectNof {
-    fn delete_object(
-        &self,
-        namespace: &NamespaceScope,
-        key: &str,
-    ) -> Result<NofObjectState<()>> {
+    fn delete_object(&self, namespace: &NamespaceScope, key: &str) -> Result<NofObjectState<()>> {
         if self.fail_next_delete.swap(false, Ordering::Relaxed) {
             return Err(StoreError::Transport(
                 "injected NoF delete failure".to_string(),
             ));
         }
-        Ok(if self
-            .objects
-            .lock()
-            .remove(&(namespace.clone(), key.to_string()))
-            .is_some()
-        {
-            NofObjectState::Found(())
-        } else {
-            NofObjectState::Missing
-        })
+        Ok(
+            if self
+                .objects
+                .lock()
+                .remove(&(namespace.clone(), key.to_string()))
+                .is_some()
+            {
+                NofObjectState::Found(())
+            } else {
+                NofObjectState::Missing
+            },
+        )
     }
 }
 
@@ -432,6 +430,23 @@ fn single_physical_nof_client(
         .expect("physical NoF client should build");
     client.register_local_memory().unwrap();
     (client, backend)
+}
+
+#[test]
+fn managed_nof_requires_metadata_route_cas_before_registering_a_lease() {
+    let metadata: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+    let target = NofTargetConfig::new(
+        "managed-no-cas",
+        NofBackend::new(Arc::new(FakeManagedNof::default())).unwrap(),
+    )
+    .unwrap();
+    let result = StoreClientBuilder::new_embedded(metadata.clone(), "managed-no-cas-client")
+        .nof_target(target)
+        .build(test_future_expiry_ms());
+    assert!(
+        matches!(result, Err(StoreError::Unsupported(message)) if message.contains("route CAS"))
+    );
+    assert!(metadata.list_live_clients().unwrap().is_empty());
 }
 
 #[test]
@@ -550,7 +565,6 @@ fn physical_nof_persists_placement_in_object_route() {
     assert!(replica.records.lock().is_empty());
 }
 
-
 #[test]
 fn physical_nof_read_miss_removes_recorded_placement() {
     let _cold_tier_env = enable_cold_tier_for_test();
@@ -596,10 +610,12 @@ fn physical_nof_stale_miss_does_not_remove_newer_route() {
     let stale_backing = stale.cold_backing.clone().unwrap();
     let mut newer = stale.clone();
     newer.version = newer.version.next();
-    assert!(client
-        .cas_route("physical-nof-stale-miss", Some(stale.version), Some(&newer))
-        .unwrap()
-        .applied);
+    assert!(
+        client
+            .cas_route("physical-nof-stale-miss", Some(stale.version), Some(&newer))
+            .unwrap()
+            .applied
+    );
 
     assert!(!client
         .storage_owner
@@ -955,9 +971,7 @@ fn managed_nof_watermark_refreshes_capacity_and_stops_at_low() {
     client.register_local_memory().unwrap();
     for index in 0..3 {
         let key = format!("managed-nof-watermark-{index}");
-        client
-            .put(&key, &[index as u8; 100])
-            .unwrap();
+        client.put(&key, &[index as u8; 100]).unwrap();
     }
     assert_eq!(
         client
@@ -1050,9 +1064,7 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let backend_a = Arc::new(FakeManagedNof::default());
     let backend_b = Arc::new(FakeManagedNof::default());
-    backend_b
-        .fail_next_reserve
-        .store(true, Ordering::Relaxed);
+    backend_b.fail_next_reserve.store(true, Ordering::Relaxed);
     let targets = [
         NofTargetConfig::new(
             "nof-managed-replica-a",
@@ -1068,9 +1080,7 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
     let client = StoreClientBuilder::new(metadata, "nof-managed-replica-runtime")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
-        .transport(Arc::new(TestTransport::new(
-            "nof-managed-replica-segment",
-        )))
+        .transport(Arc::new(TestTransport::new("nof-managed-replica-segment")))
         .local_memory(storage_config_with_bytes(512))
         .nof_targets(targets)
         .nof_replica_count(2)
@@ -1118,7 +1128,10 @@ fn managed_nof_partial_prepare_rebuilds_deleting_offload_and_releases() {
         .unwrap();
     assert!(backend_a.records.lock().is_empty());
     assert!(backend_b.records.lock().is_empty());
-    assert!(client.query_route("managed-nof-replica-key").unwrap().is_none());
+    assert!(client
+        .query_route("managed-nof-replica-key")
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -1166,7 +1179,10 @@ fn managed_nof_hot_replica_owner_writes_for_remote_target_owner() {
                 break owner_a.clone();
             }
         }
-        assert!(Instant::now() < deadline, "managed owner views did not converge");
+        assert!(
+            Instant::now() < deadline,
+            "managed owner views did not converge"
+        );
         sleep(Duration::from_millis(25));
     };
     let (writer, non_writer) = if target_owner == *client_a.runtime_id() {
@@ -1192,7 +1208,7 @@ fn managed_nof_hot_replica_owner_writes_for_remote_target_owner() {
     let mut reassigned = route.clone();
     reassigned.version = route.version.next();
     reassigned.replicas.push(ReplicaRoute {
-            allocation_id: None,
+        allocation_id: None,
         owner: non_writer.runtime_id().clone(),
         segment_name: SegmentName::new("nof-managed-stale-writer-segment"),
         offset: None,
@@ -1252,14 +1268,13 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
     let barrier = Arc::new(std::sync::Barrier::new(workers));
     let handles = (0..workers)
         .map(|index| {
-            let metadata = metadata.clone();
             let directory = directory.clone();
             let observer = observer.clone();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 let target_id = format!("nof-recovery-target-{index}");
                 let recovered = RecoveredColdObject {
-                    manifest: super::ColdObjectManifest {
+                    manifest: crate::client::ColdObjectManifest {
                         storage_policy: None,
                         key: ObjectKey::new("nof-recovery-race-key"),
                         namespace: None,
@@ -1274,18 +1289,17 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
                         checksum: Some(71),
                     },
                     path: std::path::PathBuf::from(format!("nof://{target_id}/{index}")),
-                    metadata: super::ColdPayloadMetadata {
+                    metadata: crate::client::ColdPayloadMetadata {
                         length: 128,
                         checksum: Some(71),
                     },
                 };
                 barrier.wait();
-                super::cold_tier_storage_backend::try_register_recovered_cold_object(
-                    metadata.as_ref(),
+                crate::client::cold_tier_storage_backend::try_register_recovered_cold_object(
                     directory.as_ref(),
                     &observer,
                     &recovered,
-                    super::cold_tier_storage_backend::RecoveredBackingKind::Nof,
+                    crate::client::cold_tier_storage_backend::RecoveredBackingKind::Nof,
                 )
             })
         })
@@ -1303,7 +1317,12 @@ fn concurrent_managed_nof_recovery_keeps_every_target_for_the_same_object() {
         .unwrap();
     let backing = route.nof_backing.unwrap();
     let targets = std::iter::once(backing.target_id)
-        .chain(backing.replicas.into_iter().map(|replica| replica.target_id))
+        .chain(
+            backing
+                .replicas
+                .into_iter()
+                .map(|replica| replica.target_id),
+        )
         .collect::<BTreeSet<_>>();
     assert_eq!(targets.len(), workers);
 }
@@ -1374,20 +1393,14 @@ fn managed_nof_resolved_read_keeps_selected_target() {
     readable.insert(client.runtime_id().clone());
 
     let resolved = client
-        .resolve_cold_backing_read(
-            route,
-            "default",
-            "managed-nof-selected-key",
-            &readable,
-        )
+        .resolve_cold_backing_read(route, "default", "managed-nof-selected-key", &readable)
         .expect("managed NoF route should resolve through the local NoF target");
-    let cold = super::cold_tier::resolved_cold_backing(&resolved)
+    let cold = crate::client::cold_tier::resolved_cold_backing(&resolved)
         .expect("resolved NoF cold backing should be retained");
 
     assert_eq!(cold.cold_tier_id, "nof-managed-selected-b");
     assert_eq!(cold.object_locator, selected_locator);
 }
-
 
 #[test]
 fn managed_nof_batch_write_keeps_original_indices_after_validation_error() {
@@ -1449,7 +1462,10 @@ fn managed_nof_batch_write_keeps_original_indices_after_validation_error() {
     let stored = backend.records.lock();
     assert_eq!(stored.len(), 1);
     let locator = NofManagedLocator::from_hex(&valid_locator).expect("valid locator");
-    assert_eq!(stored.get(&locator).map(Vec::as_slice), Some(&valid_payload[..]));
+    assert_eq!(
+        stored.get(&locator).map(Vec::as_slice),
+        Some(&valid_payload[..])
+    );
 }
 
 #[test]
@@ -1465,7 +1481,9 @@ fn physical_nof_requires_the_configured_replica_count_before_offload() {
     let client = StoreClientBuilder::new(metadata, "nof-redundancy-shortage")
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
-        .transport(Arc::new(TestTransport::new("nof-redundancy-shortage-segment")))
+        .transport(Arc::new(TestTransport::new(
+            "nof-redundancy-shortage-segment",
+        )))
         .local_memory(storage_config_with_bytes(512))
         .nof_target(target)
         .nof_replica_count(2)
@@ -1684,9 +1702,7 @@ fn managed_nof_without_physical_recovery_uses_existing_routes() {
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .route_control(RouteControlMode::EmbeddedWrh)
-        .transport(Arc::new(TestTransport::new(
-            "nof-route-recovery-segment",
-        )))
+        .transport(Arc::new(TestTransport::new("nof-route-recovery-segment")))
         .local_memory(storage_config_with_bytes(512))
         .nof_target(target)
         .build(test_future_expiry_ms())
@@ -1750,7 +1766,12 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
 
     let updated_payload = b"provider-owned-object-v2";
     let updated_route = client
-        .put_object_with_mode(&ObjectRef::new("object-nof-key"), updated_payload, None, false)
+        .put_object_with_mode(
+            &ObjectRef::new("object-nof-key"),
+            updated_payload,
+            None,
+            false,
+        )
         .expect("object NoF overwrite should succeed");
     assert!(
         updated_route.version > route.version,
@@ -1778,14 +1799,22 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
         Some(updated_payload.as_slice())
     );
     assert_eq!(
-        client.get("object-nof-key").expect("updated object NoF read should succeed"),
+        client
+            .get("object-nof-key")
+            .expect("updated object NoF read should succeed"),
         updated_payload
     );
-    assert!(wait_for_nof_reclaims(&client, || provider.objects.lock().len() == 1));
+    assert!(wait_for_nof_reclaims(&client, || provider
+        .objects
+        .lock()
+        .len()
+        == 1));
 
     force_cold_only_route(&client, "object-nof-key");
     assert_eq!(
-        client.get("object-nof-key").expect("object NoF restore should succeed"),
+        client
+            .get("object-nof-key")
+            .expect("object NoF restore should succeed"),
         updated_payload
     );
     provider.fail_next_delete.store(true, Ordering::Relaxed);
@@ -1809,7 +1838,10 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
     client
         .remove("object-nof-key", true)
         .expect("object NoF delete retry should succeed");
-    assert!(wait_for_nof_reclaims(&client, || provider.objects.lock().is_empty()));
+    assert!(wait_for_nof_reclaims(&client, || provider
+        .objects
+        .lock()
+        .is_empty()));
     assert!(provider.objects.lock().is_empty());
 }
 

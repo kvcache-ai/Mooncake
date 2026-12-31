@@ -228,6 +228,19 @@ DEFINE_validator(eviction_worker_threads,
                      }
                      return true;
                  });
+DEFINE_double(eviction_age_ms_per_prefix_token,
+              mooncake::DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN,
+              "Memory eviction ranks eligible ungrouped objects this many ms "
+              "older per prefix token. Must be finite and non-negative. "
+              "Set 0 to disable prefix ranking.");
+static bool ValidatePrefixEvictionAge(const char* flagname, double value) {
+    if (!(value >= 0.0) || !std::isfinite(value)) {
+        LOG(ERROR) << flagname << " must be finite and non-negative";
+        return false;
+    }
+    return true;
+}
+DEFINE_validator(eviction_age_ms_per_prefix_token, ValidatePrefixEvictionAge);
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -477,6 +490,9 @@ DEFINE_uint64(snapshot_interval_seconds, 600,
               "Interval between standby batch OpLog snapshots in seconds");
 DEFINE_string(snapshot_object_store_type, "",
               "Batch OpLog snapshot object store type: local or s3");
+DEFINE_bool(weight_lineage_oplog_capability_confirmed, false,
+            "Confirm every configured OpLog standby supports weight lineage "
+            "entry types before enabling weight upserts");
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
@@ -670,6 +686,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("eviction_worker_threads",
                              &master_config.eviction_worker_threads,
                              FLAGS_eviction_worker_threads);
+    default_config.GetDouble("eviction_age_ms_per_prefix_token",
+                             &master_config.eviction_age_ms_per_prefix_token,
+                             FLAGS_eviction_age_ms_per_prefix_token);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
@@ -828,6 +847,10 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                              &master_config.snapshot_interval_seconds, 600);
     default_config.GetString("snapshot_object_store_type",
                              &master_config.snapshot_object_store_type, "");
+    default_config.GetBool(
+        "weight_lineage_oplog_capability_confirmed",
+        &master_config.weight_lineage_oplog_capability_confirmed,
+        FLAGS_weight_lineage_oplog_capability_confirmed);
     default_config.GetInt32("oplog_poll_interval_ms",
                             &master_config.oplog_poll_interval_ms,
                             FLAGS_oplog_poll_interval_ms);
@@ -1067,6 +1090,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.eviction_worker_threads = FLAGS_eviction_worker_threads;
+    }
+    if ((google::GetCommandLineFlagInfo("eviction_age_ms_per_prefix_token",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.eviction_age_ms_per_prefix_token =
+            FLAGS_eviction_age_ms_per_prefix_token;
     }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1406,6 +1436,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.snapshot_object_store_type =
             FLAGS_snapshot_object_store_type;
     }
+    if ((google::GetCommandLineFlagInfo(
+             "weight_lineage_oplog_capability_confirmed", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_lineage_oplog_capability_confirmed =
+            FLAGS_weight_lineage_oplog_capability_confirmed;
+    }
     if ((google::GetCommandLineFlagInfo("oplog_poll_interval_ms", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1699,6 +1736,13 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
         return 1;
     }
+    // HA standbys only construct MasterService on promotion. Check the
+    // effective value from the config file and flag overrides at startup.
+    if (!ValidatePrefixEvictionAge(
+            "eviction_age_ms_per_prefix_token",
+            master_config.eviction_age_ms_per_prefix_token)) {
+        return 1;
+    }
     if (master_config.weight_migration_max_members_per_round == 0 ||
         master_config.weight_migration_max_bytes_per_round == 0) {
         LOG(ERROR) << "weight_migration_max_members_per_round and "
@@ -1735,6 +1779,12 @@ int main(int argc, char* argv[]) {
         !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
+    }
+    if (master_config.enable_oplog &&
+        master_config.weight_lineage_oplog_capability_confirmed &&
+        !master_config.weight_management_oplog_capability_confirmed) {
+        LOG(WARNING) << "Ignoring weight_lineage_oplog_capability_confirmed "
+                        "without weight_management_oplog_capability_confirmed";
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
@@ -1849,6 +1899,8 @@ int main(int argc, char* argv[]) {
         << ", tenant_eviction_high_watermark_ratio="
         << master_config.tenant_eviction_high_watermark_ratio
         << ", eviction_worker_threads=" << master_config.eviction_worker_threads
+        << ", eviction_age_ms_per_prefix_token="
+        << master_config.eviction_age_ms_per_prefix_token
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
         << ", weight_management_oplog_capability_confirmed="
@@ -1856,6 +1908,8 @@ int main(int argc, char* argv[]) {
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
+        << ", weight_lineage_oplog_capability_confirmed="
+        << master_config.weight_lineage_oplog_capability_confirmed
         << ", oplog_prune_chunk_batch_count="
         << master_config.oplog_prune_chunk_batch_count
         << ", oplog_prune_max_batches_per_second="
@@ -1997,11 +2051,23 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
+        // Resolve KV publishing and launch workers before exposing the service
+        // to admin/RPC ingress.
+        if (const mooncake::ErrorCode start_err =
+                wrapped_master_service->Start();
+            start_err != mooncake::ErrorCode::OK) {
+            LOG(ERROR) << "MasterService::Start failed to launch workers: "
+                       << mooncake::toString(start_err);
+            wrapped_master_service->Stop();
+            return 1;
+        }
+
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),
             master_config.metrics.enabled, master_config.metrics.host);
         if (!admin_server.Start()) {
             LOG(ERROR) << "Failed to start master admin server";
+            wrapped_master_service->Stop();
             return 1;
         }
         admin_server.SetRuntimeState(
@@ -2009,25 +2075,14 @@ int main(int argc, char* argv[]) {
         admin_server.SetServiceDelegate(wrapped_master_service);
         admin_server.SetServiceAvailable(true);
 
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready ->
-        // Serving explicitly, before the RPC service is registered.
-        wrapped_master_service->MarkReadyForServing();
-        wrapped_master_service->ActivateServing();
-
-        // Sibling services hold ephemeral runtime-only state with zero
-        // MasterService dependency; declared before worker_pool so queued
-        // handlers drain before either service is destroyed.
+        // Both services must outlive the handlers queued on the shared pool.
         mooncake::SiblingRpcServices sibling_services;
-
-        // Declared after the services so that it drains before they are
-        // destroyed.
-        mooncake::RpcWorkerPool worker_pool(
+        auto worker_pool = std::make_unique<mooncake::RpcWorkerPool>(
             master_config.handler_worker_thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
+                                     worker_pool.get());
         mooncake::RegisterSiblingRpcServices(server, sibling_services,
-                                             &worker_pool);
+                                             worker_pool.get());
 
         static std::atomic<bool> shutdown_requested{false};
         auto signal_handler = [](int /* signum */) {
@@ -2047,8 +2102,14 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        // Reject new admin requests before draining the RPC worker pool.
+        admin_server.SetServiceAvailable(false);
+        wrapped_master_service->RequestStop();
         server.stop();
         server_thread.join();
+        worker_pool.reset();
+        admin_server.Stop();
+        wrapped_master_service->Stop();
 
         if (shutdown_requested.load()) {
             LOG(INFO) << "Shutdown signal received, exiting gracefully";

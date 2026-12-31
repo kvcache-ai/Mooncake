@@ -123,7 +123,7 @@ def parse_args() -> argparse.Namespace:
 def init_distributed(seed: int) -> tuple[int, int, int]:
     import_torchada_if_needed()
     if not dist.is_initialized():
-        dist.init_process_group("xccl" if DEVICE == "xpu" else "nccl")
+        dist.init_process_group(dist.get_default_backend_for_device(DEVICE))
 
     rank = dist.get_rank()
     world_size = dist.get_world_size()

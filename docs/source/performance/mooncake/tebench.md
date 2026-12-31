@@ -181,7 +181,7 @@ Each output row corresponds to one benchmark configuration.
 | -------------- | --------------------------------------------------- |
 | `BlkSize (B)`  | Block size per request (bytes)                      |
 | `Batch`        | Number of requests per submission                   |
-| `BW (GB/S)`    | Throughput (total bytes / total time)               |
+| `BW (GB/s)`    | Throughput (total bytes / total time)               |
 | `Avg Inst GB/s` | Average per-transfer instantaneous bandwidth       |
 | `Avg Lat (us)` | Average wall-clock per-operation latency, including pacing or scheduling gaps (scaled by thread count) |
 | `Avg Tx (us)`  | Average per-transfer execution time, excluding gaps |
@@ -293,8 +293,9 @@ count. `deadline_us` is optional and controls TENT deadline tagging;
 computed from each class's actual transfer size.
 
 `--workload_classes_json` is mutually exclusive with `--qos_classes`,
-`--qos_classes_json`, and the global `--tent_intent_type`. Non-default
-per-class intents and deadlines require the TENT backend.
+`--qos_classes_json`, the global `--tent_intent_type`, `--deadline_us`, and
+`--deadline_tight_threads`. Non-default per-class intents and deadlines require
+the TENT backend.
 
 ### 4.3 Per-Target Metrics
 
@@ -369,8 +370,9 @@ one-off costs of a process once and prints them as a single `[cold]` line:
 | `first_minus_steady_us` | `first_us` minus `steady_p50_us`, the one-off cost of the first transfer |
 | `unregister_us`, `free_us` | Unregistering and freeing the buffers when the process exits. With Classic TE shared-memory buffers, `freeSharedMemory` does both, so `unregister_us` is 0 and `free_us` includes unregistration |
 
-The initiator uses one thread and `--start_block_size` and
-`--start_batch_size`, and requires `--op_type=read` or `write` and a positive
+With a single target, the initiator uses one thread. Section 4.6 covers several
+targets. The initiator uses `--start_block_size` and `--start_batch_size`, and
+requires `--op_type=read` or `write` and a positive
 `--duration`. It rejects `--check_consistency`, `--target_access=random`, QoS
 and workload classes, `--deadline_us`, `--deadline_tight_threads`,
 `--request_interval_us`, `--tent_intent_type`, `--result_output_jsonl` and
@@ -387,6 +389,64 @@ submit and wait.
   --total_buffer_size=1073741824 --cold_path
 ```
 
+### 4.6 Connecting to Many Peers at Once
+
+`--cold_path` with several targets in `--target_seg_name` measures how long it
+takes to connect to all of them at the same time. The initiator uses one thread
+per target, and every thread makes its first transfer at once. The `[cold]` line
+then has these fields in place of the single-target transfer fields:
+
+| Field | Meaning |
+| ----- | ------- |
+| `connecting_targets`, `failed_targets` | Targets connected to at the same time, and how many of their first transfers failed |
+| `connect_all_us` | Time until the last first transfer finished, whether it succeeded or failed |
+| `first_p50_us`, `first_p99_us`, `first_max_us` | Distribution of the successful first transfers over the targets |
+| `connected_targets`, `connected_failed_targets` | Value of `--cold_connected_targets`, and how many of those targets had a failed transfer while the others connected; these fields and the next two rows appear only when it is set |
+| `connected_before_p50_us`, `..._p99_us`, `..._max_us` | Transfer latency to the already connected targets before the others connect, over `--duration` seconds after `--warmup_ms` |
+| `connected_during_p50_us`, `..._p99_us`, `..._max_us` | The same for the successful transfers while the others connect; left out if there were none |
+
+A target that fails while the others connect does not stop them. The line is
+still printed, and the initiator exits with an error. The connections stay open
+and idle for `--duration` seconds before the initiator exits.
+
+**One initiator, many targets**
+
+```bash
+./tebench --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> --backend=tent \
+  --op_type=write --cold_path
+```
+
+**Effect on connected peers.** `--cold_connected_targets=<N>` connects to the
+first `N` targets beforehand and keeps transferring to them while the others
+connect. `N` must be smaller than the number of targets. If one of them already
+fails before the others start to connect, the run ends without a `[cold]` line.
+
+```bash
+./tebench --target_seg_name=<SEG_A>,<SEG_B>,<SEG_C> --backend=tent \
+  --op_type=write --cold_path --cold_connected_targets=1
+```
+
+**Many initiators, one target.** Give every initiator the same
+`--cold_start_at_ms`, a Unix time in milliseconds. Each one sets itself up, waits
+for that time and then connects. It reports the fields above even with a single
+target. Choose a time late enough for every initiator to be ready: one that is
+not ready in time exits with an error. With `--cold_connected_targets`, getting
+ready also takes `--warmup_ms` plus `--duration`. Initiators on different hosts need
+synchronized clocks. `--duration` must be longer than connecting takes, so that
+no initiator closes its connection while others are still connecting.
+
+```bash
+START=$(( $(date +%s%3N) + 5000 ))
+for i in $(seq 16); do
+  ./tebench --target_seg_name=<SEG> --backend=tent --op_type=write \
+    --total_buffer_size=16777216 --cold_path --cold_start_at_ms=$START &
+done
+wait
+```
+
+Every thread polls for its own completion, so use a machine with more free cores
+than targets, or the result includes waiting for a core.
+
 ## 5. Runtime Configuration
 
 This section summarizes the key runtime options that control workload behavior,
@@ -396,9 +456,11 @@ resource usage, and backend selection.
 
 Controls the transfer pattern executed by the initiator:
 
-* `read`  — repeated READ transfers
-* `write` — repeated WRITE transfers
-* `mix`   — alternating WRITE followed by READ (both recorded)
+* `read`        — repeated READ transfers
+* `write`       — repeated WRITE transfers
+* `mix`         — alternating WRITE followed by READ (both recorded)
+* `write_seed`  — seed remote buffers with a deterministic pattern
+* `read_verify` — read back and verify the seeded pattern
 
 Example:
 
@@ -450,8 +512,9 @@ Example:
   e.g. `dram,vram`. When set, the target registers buffers of each listed
   type in one segment, and initiator threads round-robin across them so a
   single tebench process drives traffic over multiple memory types
-  concurrently. Empty falls back to `--seg_type`. See Section 5.8 for
-  transport configuration examples.
+  concurrently. TENT trims spaces, tabs, CR and LF around each type and
+  skips empty entries. An empty list falls back to `--seg_type`.
+  See Section 5.8 for transport configuration examples.
 * `--target_seg_name` : target segment name (empty → Target mode).
   A comma-separated list enables multi-target initiator mode, and worker
   threads are distributed across all listed target segments.
@@ -573,6 +636,42 @@ while throughput and latency metrics count only payload bytes.
   --start_batch_size=64 --max_batch_size=64 --addr_layout=skewed:8
 ```
 
+#### Replay a WRITE batch with independent offsets
+
+Use `--write_layout=FILE` on the initiator when source and target blocks
+have different gaps or when lengths vary within one batch. For example,
+these two adjacent source ranges leave a gap on the target:
+
+```bash
+printf '0,0,32768\n32768,4128768,98304\n' > batch.csv
+./tebench --backend=classic --xport_type=tcp --target_seg_name="$SEG" \
+  --op_type=write --write_layout=batch.csv --check_consistency
+./tebench --backend=classic --xport_type=tcp --target_seg_name="$SEG" \
+  --op_type=write --write_layout=batch.csv --warmup_ms=100 --duration=2
+```
+
+Start a matching DRAM target first and set `SEG` to its segment name.
+For TENT use `--backend=tent` at both ends. Each row contains exactly three
+unsigned decimal byte counts: `source_offset,target_offset,length`. Omit
+headers, blank lines and absolute addresses. Lengths must be positive, ranges
+must fit the respective buffers, and overlaps on either side are rejected.
+Offsets are relative to the selected buffers, after `--target_offset` on
+the target. The file specifies one nonempty batch in submission order.
+
+The default (empty path) retains the block and batch sweeps. A file replaces
+both sweeps and requires one worker, one fixed target, `--op_type=write` and
+a single segment type. Omit `--addr_layout`, cold path, QoS/workload classes,
+deadlines and JSONL outputs. Transport alignment requirements still apply.
+
+* `--check_consistency` runs one untimed DRAM check. **Use a dedicated
+  target range:** it initializes the entire target span, including holes,
+  writes the batch, then reads back sequentially to check data and gaps.
+  Verification traffic can far exceed the payload for sparse layouts.
+* Without the check, tebench repeats the batch for warmup and measurement.
+  `explicit` in the block-size column means the file supplies each length.
+  Bandwidth counts only `payload_bytes` per batch. Here that is 131072 bytes;
+  the source and target spans are 131072 and 4227072 bytes respectively.
+
 #### Multi-node orchestration
 
 `benchmark/scripts/run_tebench_multinode.sh` launches targets and initiators
@@ -659,26 +758,50 @@ Worker thread `i` uses local buffer `i % local_buffers` and target buffer
 
 * `--backend` : `classic | tent` (default: `tent`)
 
-**Transport (TENT only)**
+**Transport and Scheduling**
 
-* `--xport_type` : selects the benchmark transport, such as `tcp`, `hp_tcp`,
-  `rdma`, `shm`, or `nvlink`, and disables the other selectable transports.
-  MLU VRAM runs also enable the local-copy transport needed for host staging.
-  Empty means no transport
-  is explicitly enabled or disabled by tebench — the engine reads the
-  transport enable list from the `MC_TENT_CONF` config file (see Section
-  5.8 for multi-transport scenarios).
-  Classic `--backend=classic --xport_type=shm` also uses this flag: DRAM
-  buffers come from POSIX shm and are `mbind`'d onto the same NUMA node as
-  `numa_alloc_onnode` before registering `cpu:<node>`.
+* `--xport_type` : selects the benchmark transport — `rdma`, `tcp`, `hp_tcp`,
+  `shm`, `mnnvl`, `nvlink`, `gds`, `iouring`, `ub`, `sunrise_link`, `mpcomm`,
+  `flagcx`, `efa`, or `fabric` — and disables the other selectable transports on
+  TENT. MLU VRAM runs also enable the local-copy transport needed for host
+  staging. Empty means no transport is explicitly enabled or disabled by tebench
+  — the engine reads the transport enable list from the `MC_TENT_CONF` config
+  file (see Section 5.8 for multi-transport scenarios).
+  On `--backend=classic`, `--xport_type` is used for `shm`, `flagcx`, `efa`, and
+  (with `--use_hugepage`) `rdma`. For Linux classic SHM, DRAM buffers come from
+  POSIX shm and are placed via `CpuAffinityGuard`, best-effort
+  `numa_tonode_memory()`, and `firstTouchPages()` before registering
+  `cpu:<node>`.
+* `--tent_transport_hint` : (TENT only) per-request `transport_hint` (`unspec`
+  by default; accepts `rdma`, `tcp`, `hp_tcp`, `shm`, `nvlink`, `gds`,
+  `io_uring`, `mnnvl`, `ascend`, `ub`, `sunrise_link`, `mpcomm`, `fabric`).
 * `--tent_intent_type` : attach a standard transfer intent to every request,
   such as `foreground_get`, `background_prefetch`, or `checkpoint`. This is
   useful for validating intent-specific transport and QoS policy selection.
+* `--deadline_us` : (TENT only) relative per-transfer deadline in microseconds
+  for tight worker threads (`0` disables deadline tagging). Mutually exclusive
+  with `--workload_classes_json`.
+* `--deadline_tight_threads` : (TENT only) workers `[0, N)` that carry
+  `--deadline_us`; remaining workers have no deadline. Mutually exclusive with
+  `--workload_classes_json`.
+* `--deadline_bw_arbitration` : (TENT only) enable deadline-aware RDMA
+  bandwidth arbitration (`transports/rdma/deadline_bw_arbitration`).
+* `--local_numa_id` : (TENT only) NUMA node for local DRAM buffers (`-1`
+  allocates on all configured nodes; non-negative allocates one buffer on that
+  node).
+* `--use_hugepage` : (classic DRAM) SHM allocates on hugetlbfs; RDMA allocates
+  with `MAP_HUGETLB` (no 4K fallback). Length must be a multiple of
+  `--hugepage_size`.
+* `--hugepage_size` : hugepage size (`2MB`, `512MB`, `1GB`, or byte count; `0`
+  defaults to `2MB` when `--use_hugepage` is set).
+* `--hugetlbfs_path` : classic SHM hugepage mount path (empty uses size-specific
+  default such as `/dev/hugepages`).
 
 **Metadata service**
 
 * `--metadata_type` : `p2p | etcd | redis | http` (default: `p2p`)
 * `--metadata_url_list` : comma-separated URLs (ignored in `p2p` mode)
+* `--rpc_server_port` : RPC server port used for `p2p` metadata service (`0` = auto-select)
 
 ### 5.7 QoS Reporting
 

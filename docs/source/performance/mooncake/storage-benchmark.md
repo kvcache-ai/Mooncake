@@ -53,7 +53,7 @@ python storage_benchmark.py --scenario=all --time-scale=1.0
 
 ## Model Presets
 
-The tool includes presets for popular LLM models with accurate KVCache sizes based on the [LMCache KVCache Calculator](https://lmcache.ai/kv_cache_calculator.html).
+The tool includes presets for popular LLM models with accurate KVCache sizes based on the [LMCache KVCache Calculator](https://docs.lmcache.ai/getting_started/kv_cache_calculator.html).
 
 | Model | Bytes/Token | Size | Notes |
 |-------|-------------|------|-------|

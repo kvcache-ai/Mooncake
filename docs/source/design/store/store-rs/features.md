@@ -188,29 +188,15 @@ For simpler bring-up or debugging, the runtime can store and resolve routes dire
 
 ### Explicit route migration tasks
 
-The current implementation also exposes admin-driven explicit route migration tasks for key-level `copy` and `move`.
+A Store runtime coordinates key-level `copy` and `move` tasks for a tenant,
+domain and object set. A copy can target multiple segments with all-or-nothing
+publication. A move has one target. Rust callers can submit and query tasks on
+`StoreClient` directly. Operators can use Admin HTTP or the CLI.
 
-See [Route Migration Guide](../../../deployment/store-rs/route-migration.md) for the current
-operator workflow, task semantics, and request examples.
-
-What it provides:
-
-- explicit `source_segment -> target_segment(s)` selection
-- namespace-aware `tenant/domain/object_set/key` selection
-- multi-target `copy`, including multiple explicit target segments on the same storage runtime
-- single-target `move`
-- admin HTTP queue plus `mooncake-store-rs-admin migrate ...` operator commands
-- a task-executor model where admin submits control-plane RPC and the executor runtime performs the transfer
-- in-memory admin task queue with `pending`, `dispatching`, `running`, `retry_wait`, `succeeded`, and `failed` states
-- admin-side retry with configurable backoff and a default retry budget of `5`
-- route-based completion checks so admin can mark a task successful after executor loss when the final route is already authoritative
-
-Design boundary:
-
-- the admin queue is runtime memory only and does not recover across admin restart
-- the CLI is only an HTTP client for this queue; `migrate ...` commands must talk to a long-lived `mooncake-store-rs-admin server`
-- the authoritative durable state remains the object route, not the admin task record
-- retry is for executor loss or transient RPC failure, not for preserving a persistent migration backlog
+The coordinator polls the executor and verifies route visibility on failure.
+A transient status failure retries the same execution. The task record survives
+an Admin restart and expires when the coordinating Store runtime exits or
+evicts the completed record. See the [Route Migration Guide](../../../deployment/store-rs/route-migration.md).
 
 ## Placement and Replication
 

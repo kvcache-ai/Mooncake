@@ -1130,7 +1130,7 @@ class RealClient : public PyClient {
         const std::vector<int64_t> *object_sizes = nullptr);
 
     bool can_use_pinned_restore_arena(
-        const std::string &target_rpc_service_addr,
+        const FileStorage *storage, const std::string &target_rpc_service_addr,
         const std::unordered_map<std::string, std::vector<Slice>> &objects)
         const;
 
@@ -1568,11 +1568,31 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
+    class OffloadReadThreadPool;
+    OffloadReadThreadPool *GetOrCreateOffloadReadPool();
+    OffloadReadThreadPool *GetOrCreateOffloadVerifyPool();
+    void StopOffloadReadPool();
+    void StopOffloadVerifyPool();
+    tl::expected<void, ErrorCode> InitFileStorageAndOpenOffloadAdmission(
+        std::chrono::milliseconds drain_log_interval = std::chrono::seconds(5));
+
     // Register and unregister share this lock while using the backends.
     // Teardown takes it exclusively before destroying the client.
     std::shared_mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
+    // Separate drain guard for release_offload_buffer so failed-Init() rollback
+    // can stop new read/verify requests while still letting remote readers
+    // release already-granted staging buffer leases before Shutdown().
+    RpcDrainGuard offload_release_drain_;
+    // Protects lazy creation and teardown of offload_read_pool_ and
+    // offload_verify_pool_; fast-path atomic pointers are valid while callers
+    // hold a live offload_rpc_drain_ ScopedCall.
+    std::mutex offload_read_pool_mutex_;
+    std::unique_ptr<OffloadReadThreadPool> offload_read_pool_;
+    std::atomic<OffloadReadThreadPool *> offload_read_pool_fast_{nullptr};
+    std::unique_ptr<OffloadReadThreadPool> offload_verify_pool_;
+    std::atomic<OffloadReadThreadPool *> offload_verify_pool_fast_{nullptr};
     friend class RealClientShutdownTestPeer;
     void InitColdWrites();
     void StopColdWrites();
@@ -1703,8 +1723,16 @@ class RealClient : public PyClient {
         allocated_segment_records_;
     std::mutex allocated_segment_records_mutex_;
 
+    // An EGM VMM allocation together with the mount bookkeeping that says
+    // whether its cleanup was confirmed. Teardown needs both: a confirmed
+    // rollback means the backing can still be released even though the Client
+    // record is already gone, while an uncertain one must be retained.
+    struct EgmSegmentRecord {
+        std::unique_ptr<NvlinkHostNumaAllocation> allocation;
+        std::shared_ptr<Client::MnnvlMountState> mount_state;
+    };
     // Owners awaiting teardown, including mounts without a Client record.
-    std::vector<std::unique_ptr<NvlinkHostNumaAllocation>> egm_segment_ptrs_;
+    std::vector<EgmSegmentRecord> egm_segments_;
 
     void ReleaseMountedSegmentRecord(const std::string &segment_id);
     void ReleaseAllMountedSegmentRecords();
