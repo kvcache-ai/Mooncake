@@ -9,6 +9,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "real_client.h"
 #include "test_server_helpers.h"
@@ -104,6 +105,11 @@ class RealClientTeardownTest : public ::testing::Test {
                                           &WrappedMasterService::BatchPutStart,
                                           &WrappedMasterService::BatchPutEnd>(
             master_.service().get());
+#ifdef YLT_ENABLE_IBV
+        const char *protocol = std::getenv("MC_RPC_PROTOCOL");
+        if (protocol && std::string_view(protocol) == "rdma")
+            failing_master_->init_ibv();
+#endif
         ASSERT_FALSE(failing_master_->async_start().hasResult());
 
         client_ = std::make_shared<RealClient>();
@@ -163,6 +169,71 @@ class RealClientTeardownTest : public ::testing::Test {
         client_.reset();  // Joins the worker before releasing segment memory.
         EXPECT_TRUE(worker_saw_mapping);
         EXPECT_FALSE(IsMapped(mapping_));
+    }
+
+    void CheckDetachedCleanup() {
+        const UUID id = generate_uuid();
+        const std::string key = "detached";
+        auto &sessions = *client_->shm_contexts_[id].sessions;
+        sessions.put_sessions.try_emplace(key);
+        ASSERT_TRUE(client_->claim_session_put_owner(sessions, key));
+        // A failed Master call must fence only its key, not the reconnect.
+        auto result = client_->unmap_shm_internal(id);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::RPC_NOT_SUPPORTED);
+        EXPECT_FALSE(client_->shm_contexts_.contains(id));
+        EXPECT_TRUE(client_->session_put_owners_.contains(key));
+        client_->dummy_ping_client_ = client_->client_;
+        auto ping = client_->ping(id);
+        ASSERT_TRUE(ping);
+        EXPECT_EQ(ping->client_status, ClientStatus::NEED_REMOUNT);
+        ASSERT_TRUE(client_->ping(id));
+        EXPECT_TRUE(
+            client_->batch_get_session_start_dummy_helper({}, id).empty());
+        ASSERT_TRUE(client_->shm_contexts_.contains(id));
+        EXPECT_FALSE(client_->shm_contexts_.at(id).sessions_closing);
+        ASSERT_EQ(ReconnectMaster(), ErrorCode::OK);
+        ASSERT_EQ(client_->tearDownAll(), 0);
+        EXPECT_TRUE(PendingStateEmpty());
+    }
+
+    void CheckStaleDiskOwner(bool foreign) {
+        ASSERT_EQ(ReconnectMaster(), ErrorCode::OK);
+        auto master = master_.service();
+        const auto owner =
+            foreign ? generate_uuid() : client_->client_->getClientId();
+        Segment mem;
+        mem.id = generate_uuid();
+        mem.name = mem.te_endpoint = "disk-owner";
+        mem.protocol = "tcp";
+        mem.base = 0x300000000;
+        mem.size = 16 << 20;
+        ASSERT_TRUE(master->MountSegment(mem, owner));
+        ASSERT_TRUE(
+            master->PutStart(owner, kPendingKey, 64, ReplicateConfig{}));
+        ASSERT_TRUE(master->PutEnd(owner, ObjectMeta{kPendingKey, std::nullopt},
+                                   ReplicaType::MEMORY));
+        Replica::Descriptor disk{};
+        disk.descriptor_variant = DiskDescriptor{};
+        client_->real_sessions_.put_sessions.at(kPendingKey)
+            .replicas.push_back(disk);
+        const auto results = client_->batch_put_session_revoke({kPendingKey});
+        EXPECT_EQ(results, std::vector<int>{
+                               foreign ? toInt(ErrorCode::ILLEGAL_CLIENT) : 0});
+        EXPECT_TRUE(PendingStateEmpty());
+        ASSERT_TRUE(master->GetReplicaList(kPendingKey));
+    }
+
+    void CheckRetryLeavesOffloadAvailable() {
+        EXPECT_EQ(client_->tearDownAll(), toInt(ErrorCode::RPC_NOT_SUPPORTED));
+        {
+            RpcDrainGuard::ScopedCall cancel(client_->offload_rpc_drain_);
+            EXPECT_TRUE(cancel.ok());
+        }
+        ASSERT_EQ(ReconnectMaster(), ErrorCode::OK);
+        EXPECT_EQ(client_->tearDownAll(), 0);
+        RpcDrainGuard::ScopedCall after_close(client_->offload_rpc_drain_);
+        EXPECT_FALSE(after_close.ok());
     }
 
     bool HasPendingSession() const {
@@ -443,6 +514,22 @@ class RealClientTeardownTest : public ::testing::Test {
     size_t mapping_size_ = 0;
     std::string storage_path_;
 };
+
+TEST_F(RealClientTeardownTest, FailedCleanupKeepsColdCancelAvailableForRetry) {
+    CheckRetryLeavesOffloadAvailable();
+}
+
+TEST_F(RealClientTeardownTest, FailedRevokeDoesNotPoisonReconnectedClient) {
+    CheckDetachedCleanup();
+}
+
+TEST_F(RealClientTeardownTest, ForeignDiskReservationReleasesLocalOwner) {
+    CheckStaleDiskOwner(true);
+}
+
+TEST_F(RealClientTeardownTest, CompletedDiskReservationEndsCleanup) {
+    CheckStaleDiskOwner(false);
+}
 
 TEST_F(RealClientTeardownTest, DestructorJoinsWorkersAfterSessionCleanupFails) {
     CheckDestructorOrdering();

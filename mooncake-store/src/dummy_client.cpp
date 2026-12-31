@@ -26,7 +26,7 @@
 #include "types.h"
 #include "default_config.h"
 #include "config.h"
-#include "master_client.h"
+#include "config/rpc_timeout_config.h"
 #include "device/cuda_ipc_buffer.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_ASCEND_DIRECT
@@ -35,6 +35,13 @@
 #endif
 
 namespace {
+// These replies confirm that the daemon dropped its active mapping. TE
+// deregistration failures quarantine the daemon's mapping independently.
+bool mapping_removed(const tl::expected<void, mooncake::ErrorCode>& result) {
+    return result || result.error() == mooncake::ErrorCode::INVALID_PARAMS ||
+           result.error() == mooncake::ErrorCode::INTERNAL_ERROR;
+}
+
 std::vector<int> session_results(
     tl::expected<std::vector<int>, mooncake::ErrorCode> result,
     size_t expected_size) {
@@ -589,6 +596,7 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
         }
     }
     if (local_buffer_size > 0) {
+        std::lock_guard control(shm_control_mutex_);
         try {
             base_addr = shm_helper_->allocate(local_buffer_size);
             local_buffer_base_ = base_addr;
@@ -610,7 +618,10 @@ int DummyClient::setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
             local_buffer_base_ = nullptr;
             return -1;
         }
-        registered_shms_.emplace(base_addr, std::move(local_buffer_shm));
+        {
+            std::lock_guard lock(shm_mutex_);
+            registered_shms_.emplace(base_addr, std::move(local_buffer_shm));
+        }
 
         // Best-effort: request hot cache shm from real client
         if (request_hot_cache_fd() != 0) {
@@ -658,17 +669,18 @@ int DummyClient::tearDownAll() {
         if (cleanup_status == 0) remote_cleanup_pending_ = false;
         connected_.store(false);
     }
-    if (local_buffer_base_) {
+    if (auto* base = local_buffer_base_.load()) {
         std::lock_guard lock(shm_mutex_);
-        if (registered_shms_.contains(local_buffer_base_)) {
+        if (registered_shms_.contains(base)) {
             LOG(ERROR)
                 << "Retaining dummy local shared memory after failed unmap";
-        } else if (shm_helper_ && shm_helper_->get_shm(local_buffer_base_) &&
-                   shm_helper_->free(local_buffer_base_) != 0) {
+        } else if (shm_helper_ && shm_helper_->get_shm(base) &&
+                   shm_helper_->free(base) != 0) {
             LOG(ERROR) << "Failed to free dummy local shared memory";
             cleanup_status = toInt(ErrorCode::INTERNAL_ERROR);
+        } else {
+            local_buffer_base_.store(nullptr);
         }
-        if (!cleanup_status) local_buffer_base_ = nullptr;
     }
 
     // Cleanup hot cache shm mapping
@@ -691,8 +703,8 @@ int DummyClient::tearDownAll() {
         registered_device_buffers_.clear();
     }
 #endif
-    local_cleanup_pending_.store(cleanup_status ==
-                                 toInt(ErrorCode::INTERNAL_ERROR));
+    local_cleanup_pending_.store(cleanup_status != 0 &&
+                                 !cuda_transfer_pending());
     return cleanup_status;
 }
 
@@ -721,10 +733,12 @@ bool DummyClient::is_dummy_shm_buffer(void* buffer, size_t size,
     std::lock_guard lock(shm_mutex_);
     auto it = registered_shms_.find(shm->base_addr);
     if (it == registered_shms_.end() || it->second != shm) return false;
-    if (uses_pool && shm->base_addr == local_buffer_base_) *uses_pool = true;
     const auto offset = reinterpret_cast<uintptr_t>(buffer) -
                         reinterpret_cast<uintptr_t>(shm->base_addr);
-    return size <= shm->size - offset;
+    if (offset > shm->size || size > shm->size - offset) return false;
+    if (uses_pool && shm->base_addr == local_buffer_base_.load())
+        *uses_pool = true;
+    return true;
 }
 
 bool DummyClient::is_device_buffer(void* buffer) const {
@@ -1229,6 +1243,7 @@ int64_t DummyClient::unregister_shm() {
 // The daemon's exclusive unmap waits for active handlers and removes the
 // mappings used to translate requests that have not started yet.
 int DummyClient::unmap_client_locked() {
+    std::lock_guard shm_control(shm_control_mutex_);
     if (cuda_transfer_pending() || !registered_cuda_buffers_.empty()) {
         {
             std::unique_lock lock(registered_cuda_buffers_mutex_);
@@ -1251,7 +1266,7 @@ int DummyClient::unmap_client_locked() {
                 ? invoke_rpc<&RealClient::ascend_unmap_shm_internal, void>(
                       client_id_)
                 : invoke_rpc<&RealClient::unmap_shm_internal, void>(client_id_);
-        if (!result) return toInt(result.error());
+        if (!mapping_removed(result)) return toInt(result.error());
     }
     std::lock_guard lock(shm_mutex_);
     registered_shms_.clear();
@@ -1429,11 +1444,14 @@ int DummyClient::register_buffer(void* buffer, size_t size) {
         return -1;
     }
 
-    std::lock_guard lock(shm_mutex_);
-    if (!registered_shms_.contains(buffer)) {
-        if (map_shm(shm.get(), buffer == local_buffer_base_) != 0) return -1;
-        registered_shms_.emplace(buffer, std::move(shm));
+    std::lock_guard control(shm_control_mutex_);
+    {
+        std::lock_guard lock(shm_mutex_);
+        if (registered_shms_.contains(buffer)) return 0;
     }
+    if (map_shm(shm.get(), buffer == local_buffer_base_.load()) != 0) return -1;
+    std::lock_guard lock(shm_mutex_);
+    registered_shms_.emplace(buffer, std::move(shm));
 
     return 0;
 }
@@ -1488,10 +1506,13 @@ int DummyClient::unregister_buffer(void* buffer) {
     if (!shm) {
         return unregister_external_buffer(buffer);
     }
-    std::lock_guard lock(shm_mutex_);
-    if (!registered_shms_.contains(buffer)) {
-        LOG(ERROR) << "Buffer is not registered with RealClient";
-        return -1;
+    std::lock_guard control(shm_control_mutex_);
+    {
+        std::lock_guard lock(shm_mutex_);
+        if (!registered_shms_.contains(buffer)) {
+            LOG(ERROR) << "Buffer is not registered with RealClient";
+            return -1;
+        }
     }
     if (reinterpret_cast<uint8_t*>(buffer) !=
         reinterpret_cast<uint8_t*>(shm->base_addr)) {
@@ -1500,20 +1521,9 @@ int DummyClient::unregister_buffer(void* buffer) {
     }
     auto ret = invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
         reinterpret_cast<uint64_t>(buffer), client_id_);
-    // INTERNAL_ERROR means the receiver still executed the teardown and removed
-    // the segment from its active mappings: it unmaps normally, or -- when the
-    // SPDK or transfer engine unregister fails -- quarantines the mapping
-    // (retained, never reused for new registrations). Either way the old
-    // mapping is no longer usable on the receiver, so drop the local flag for
-    // INTERNAL_ERROR and for INVALID_PARAMS (server has no such mapping). Keep
-    // it on RPC_FAIL / RPC_TIMEOUT: the RPC may never have reached the server,
-    // or the receiver may have refused before touching anything (Ascend context
-    // setup failure in unregister_shm_buffer_internal returns RPC_FAIL for
-    // exactly that reason), so the mapping can still be alive and a retry must
-    // reach the receiver.
-    if (ret.has_value() ||
-        (!ret.has_value() && (ret.error() == ErrorCode::INTERNAL_ERROR ||
-                              ret.error() == ErrorCode::INVALID_PARAMS))) {
+    // A missing reply cannot establish that this address is reusable.
+    if (mapping_removed(ret)) {
+        std::lock_guard lock(shm_mutex_);
         registered_shms_.erase(buffer);
     }
     return to_py_ret(ret);
@@ -2271,11 +2281,9 @@ std::vector<int> DummyClient::transfer_session_ranges(
         return results;
     }
 
-    // Record the expected byte count for each valid row. Negative results
-    // are skipped both when constructing the RPC and when unpacking its reply.
     std::vector<std::vector<uint64_t>> addresses(keys.size());
     size_t total = 0;
-    bool needs_staging = false, direct_cuda = false, caller_uses_pool = false;
+    bool needs_staging = false, caller_uses_pool = false;
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& sizes = all_sizes[i];
         auto& row = addresses[i];
@@ -2283,7 +2291,8 @@ std::vector<int> DummyClient::transfer_session_ranges(
             sizes.size() != all_offsets[i].size())
             continue;
         row.reserve(sizes.size());
-        size_t bytes = 0, staged = 0, gpu_fragments = 0;
+        bool row_uses_pool = false;
+        size_t bytes = 0, staged = 0;
         for (size_t j = 0; j < sizes.size(); ++j) {
             void* buffer = all_buffers[i][j];
             const size_t size = sizes[j];
@@ -2291,11 +2300,10 @@ std::vector<int> DummyClient::transfer_session_ranges(
                 size > std::numeric_limits<size_t>::max() - all_offsets[i][j])
                 break;
             bool gpu = false;
-            if (!is_dummy_shm_buffer(buffer, size, &caller_uses_pool) &&
+            if (!is_dummy_shm_buffer(buffer, size, &row_uses_pool) &&
                 !is_registered_buffer(buffer, size, &gpu))
                 break;
             row.push_back(gpu ? reinterpret_cast<uint64_t>(buffer) : 0);
-            gpu_fragments += gpu;
             if (!gpu) staged += size;
             bytes += size;
         }
@@ -2303,8 +2311,8 @@ std::vector<int> DummyClient::transfer_session_ranges(
             staged <= std::numeric_limits<size_t>::max() - total) {
             results[i] = static_cast<int>(bytes);
             total += staged;
-            needs_staging |= gpu_fragments != row.size();
-            direct_cuda |= gpu_fragments != 0;
+            caller_uses_pool |= row_uses_pool;
+            needs_staging |= std::find(row.begin(), row.end(), 0) != row.end();
         }
     }
     if (std::none_of(results.begin(), results.end(),
@@ -2315,13 +2323,14 @@ std::vector<int> DummyClient::transfer_session_ranges(
             if (result >= 0) result = toInt(error);
         return results;
     };
+    if (!connected_.load()) return fail(ErrorCode::RPC_FAIL);
     if (needs_staging && !shm_helper_) return fail(ErrorCode::INVALID_PARAMS);
 
     // Keep a private allocation even for SHM callers: a timed-out RPC can
     // still read/write its buffers after the synchronous API has returned.
     const size_t capacity = std::max<size_t>(total, 1);
     uint64_t address = 0;
-    if (needs_staging && local_buffer_base_ && !caller_uses_pool) {
+    if (needs_staging && local_buffer_base_.load() && !caller_uses_pool) {
         auto allocation =
             invoke_rpc<&RealClient::allocate_buffer_dummy,
                        std::tuple<uint64_t, size_t>>(capacity, client_id_);
@@ -2351,80 +2360,121 @@ std::vector<int> DummyClient::transfer_session_ranges(
 
     const auto& runtime =
         device::GetAcceleratorRegistry().RuntimeAccelerators();
+    // The accelerator submits adjacent copies on the same route in one batch.
+    // Retry per row only on failure so one invalid source cannot poison peers.
+    std::vector<device::CopyRange> copies;
+    std::vector<size_t> copy_ends(keys.size());
+    auto copy_staging = [&] {
+        if (copies.empty() || runtime.CopyAuto(copies)) return;
+        size_t first = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const size_t last = copy_ends[i];
+            if (last != first && !runtime.CopyAuto(std::span(copies).subspan(
+                                     first, last - first)))
+                results[i] = toInt(ErrorCode::INTERNAL_ERROR);
+            first = last;
+        }
+    };
     size_t offset = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
-        auto& row = addresses[i];
-        if (results[i] < 0) {
-            row = {0};  // An unmappable row must never submit a partial write.
-            continue;
-        }
-        for (size_t j = 0; j < row.size(); ++j) {
-            if (row[j])
-                continue;  // The daemon translates persistent GPU addresses.
-            const size_t size = all_sizes[i][j];
-            const uint64_t slice = size ? address + offset : address;
-            if (is_write && size &&
-                !runtime.CopyToHost(reinterpret_cast<void*>(slice),
-                                    all_buffers[i][j], size)) {
-                results[i] = toInt(ErrorCode::INTERNAL_ERROR);
-                row = {0};
-                break;
+        if (results[i] >= 0) {
+            for (size_t j = 0; j < addresses[i].size(); ++j) {
+                auto& slice = addresses[i][j];
+                if (slice) continue;
+                const size_t size = all_sizes[i][j];
+                slice = size ? address + offset : address;
+                if (is_write && size)
+                    copies.push_back({reinterpret_cast<void*>(slice),
+                                      all_buffers[i][j], size});
+                offset += size;
             }
-            row[j] = slice;
-            offset += size;
         }
+        copy_ends[i] = copies.size();
     }
+    if (is_write) copy_staging();
 
     const auto start_time = std::chrono::steady_clock::now();
-    bool dispatched = false;
-    auto response =
-        invoke_rpc_tracked<&RealClient::execute_dummy_session_ranges,
-                           std::vector<int>>(dispatched, keys, addresses,
-                                             all_sizes, all_offsets, device_id_,
-                                             client_id_, is_write);
-    if (direct_cuda && dispatched && !response) {
-        response = tl::unexpected(drain_failed_cuda_transfer());
-    } else if (direct_cuda && response && cuda_buffer_in_use(*response)) {
-        const int status = toInt(drain_failed_cuda_transfer());
-        for (auto& row : *response)
-            if (row == toInt(ErrorCode::CUDA_BUFFER_IN_USE)) row = status;
-    }
-    auto reply = session_results(std::move(response), keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (results[i] < 0) continue;
-        if (reply[i] >= 0 && reply[i] != results[i]) {
-            results[i] = toInt(ErrorCode::INTERNAL_ERROR);
-            continue;
+    std::vector<size_t> active;
+    active.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (results[i] >= 0) active.push_back(i);
+    bool uncertain = false;
+    if (!active.empty()) {
+        // Send only complete rows, without copying the common all-valid batch.
+        std::vector<std::string> compact_keys;
+        std::vector<std::vector<size_t>> compact_sizes, compact_offsets;
+        const bool compact = active.size() != keys.size();
+        if (compact) {
+            for (size_t k = 0; k < active.size(); ++k) {
+                const auto i = active[k];
+                compact_keys.push_back(keys[i]);
+                compact_sizes.push_back(all_sizes[i]);
+                compact_offsets.push_back(all_offsets[i]);
+                if (k != i) addresses[k] = std::move(addresses[i]);
+            }
+            addresses.resize(active.size());
         }
-        results[i] = reply[i];
-        if (is_write || results[i] <= 0) continue;
-        for (size_t j = 0; j < addresses[i].size(); ++j) {
-            const size_t size = all_sizes[i][j];
-            if (addresses[i][j] ==
-                reinterpret_cast<uint64_t>(all_buffers[i][j]))
-                continue;
-            if (size && !runtime.CopyFromHost(
-                            all_buffers[i][j],
-                            reinterpret_cast<void*>(addresses[i][j]), size)) {
-                results[i] = toInt(ErrorCode::INTERNAL_ERROR);
-                break;
+        bool direct_cuda = false;
+        for (size_t k = 0; k < active.size() && !direct_cuda; ++k) {
+            for (size_t j = 0; j < addresses[k].size(); ++j) {
+                if (addresses[k][j] &&
+                    addresses[k][j] ==
+                        reinterpret_cast<uint64_t>(all_buffers[active[k]][j])) {
+                    direct_cuda = true;
+                    break;
+                }
             }
         }
+        bool dispatched = false;
+        auto response =
+            invoke_rpc_tracked<&RealClient::execute_dummy_session_ranges,
+                               std::vector<int>>(
+                dispatched, compact ? compact_keys : keys, addresses,
+                compact ? compact_sizes : all_sizes,
+                compact ? compact_offsets : all_offsets, device_id_, client_id_,
+                is_write);
+        uncertain =
+            dispatched && (!response || response->size() != active.size());
+        if (direct_cuda && uncertain) {
+            response = tl::unexpected(drain_failed_cuda_transfer());
+        } else if (direct_cuda && response && cuda_buffer_in_use(*response)) {
+            uncertain = true;
+            const int status = toInt(drain_failed_cuda_transfer());
+            for (auto& row : *response)
+                if (row == toInt(ErrorCode::CUDA_BUFFER_IN_USE)) row = status;
+        }
+        auto reply = session_results(std::move(response), active.size());
+        size_t k = 0;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (results[i] >= 0) {
+                const int status = reply[k];
+                results[i] = status >= 0 && status != results[i]
+                                 ? toInt(ErrorCode::INTERNAL_ERROR)
+                                 : status;
+                if (!is_write && results[i] > 0) {
+                    for (size_t j = 0; j < addresses[k].size(); ++j) {
+                        const auto size = all_sizes[i][j];
+                        auto* source = reinterpret_cast<void*>(addresses[k][j]);
+                        if (size && source != all_buffers[i][j])
+                            copies.push_back({all_buffers[i][j], source, size});
+                    }
+                }
+                ++k;
+            }
+            copy_ends[i] = copies.size();
+        }
+        if (!is_write) copy_staging();
     }
-    // A transport failure can leave the handler or a lower-level transfer
-    // using staging. Unmapping the client reclaims these allocations.
-    const bool uncertain =
-        dispatched && std::any_of(reply.begin(), reply.end(), [](int rc) {
-            return rc == toInt(ErrorCode::RPC_FAIL) ||
-                   rc == toInt(ErrorCode::CUDA_BUFFER_IN_USE) ||
-                   rc == toInt(ErrorCode::RPC_TIMEOUT) ||
-                   rc == toInt(ErrorCode::TRANSFER_FAIL) ||
-                   rc == toInt(ErrorCode::WRITE_FAIL) ||
-                   rc == toInt(ErrorCode::INTERNAL_ERROR);
-        });
+
+    // Application-level errors are complete replies. Only unconfirmed I/O
+    // keeps the private staging allocation pinned until disconnect.
     if (pooled && !uncertain) {
-        (void)invoke_rpc<&RealClient::release_buffer_dummy, void>(address,
-                                                                  client_id_);
+        auto released = invoke_rpc<&RealClient::release_buffer_dummy, void>(
+            address, client_id_);
+        if (!released) {
+            LOG_EVERY_N(WARNING, 100) << "Dummy staging release failed: "
+                                      << toString(released.error());
+        }
     } else if (needs_staging && !pooled) {
         void* buffer = reinterpret_cast<void*>(address);
         bool retry_free = uncertain;
@@ -2432,7 +2482,8 @@ std::vector<int> DummyClient::transfer_session_ranges(
             auto unmapped =
                 invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
                     address, client_id_);
-            retry_free = !unmapped || shm_helper_->free(buffer) != 0;
+            retry_free =
+                !mapping_removed(unmapped) || shm_helper_->free(buffer) != 0;
         }
         if (retry_free) {
             std::lock_guard lock(shm_mutex_);
@@ -2441,11 +2492,14 @@ std::vector<int> DummyClient::transfer_session_ranges(
                 pending_session_staging_.push_back(buffer);
         }
     }
-    ObserveTransferMetric(
-        is_write ? TransferOperationKind::kWrite : TransferOperationKind::kRead,
-        is_write ? "batch_put_from_multi_buffer_ranges"
-                 : "batch_get_into_multi_buffer_ranges",
-        sum_positive_results(results), elapsed_us_since(start_time), true);
+    const size_t transferred = sum_positive_results(results);
+    if (transferred > 0) {
+        ObserveTransferMetric(is_write ? TransferOperationKind::kWrite
+                                       : TransferOperationKind::kRead,
+                              is_write ? "batch_put_from_multi_buffer_ranges"
+                                       : "batch_get_into_multi_buffer_ranges",
+                              transferred, elapsed_us_since(start_time), true);
+    }
     return results;
 }
 
@@ -2890,12 +2944,18 @@ TimerScheduler::Duration DummyClient::run_ping_tick() {
     // Re-register ALL shms
     bool all_registered = false;
     {
-        std::lock_guard lock(shm_mutex_);
+        std::lock_guard control(shm_control_mutex_);
+        // Serialize registry mutations with reconnect. Readers only take
+        // shm_mutex_ and can proceed while the daemon is handling the IPC.
+        decltype(registered_shms_) snapshot;
+        {
+            std::lock_guard lock(shm_mutex_);
+            snapshot = registered_shms_;
+        }
         all_registered = std::all_of(
-            registered_shms_.begin(), registered_shms_.end(),
-            [this](const auto& item) {
+            snapshot.begin(), snapshot.end(), [this](const auto& item) {
                 return map_shm(item.second.get(),
-                               item.first == local_buffer_base_) == 0;
+                               item.first == local_buffer_base_.load()) == 0;
             });
     }
 

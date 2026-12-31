@@ -35,9 +35,7 @@ class ShmHelper {
         // don't re-derive the alignment.
         size_t requested_size = 0;
         std::string name;
-        bool registered = false;
         bool spdk_registered = false;
-        bool is_local = false;
     };
 
     static ShmHelper *getInstance();
@@ -49,10 +47,6 @@ class ShmHelper {
 
     // Find the segment that contains the given address
     std::shared_ptr<ShmSegment> get_shm(void *addr);
-
-    const std::vector<std::shared_ptr<ShmSegment>> &get_shms() const {
-        return shms_;
-    }
 
     bool is_hugepage() const { return use_hugepage_; }
 

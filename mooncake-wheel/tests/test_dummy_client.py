@@ -485,6 +485,38 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(self.store.remove(key1), 0)
         self.assertEqual(self.store.remove(key2), 0)
 
+    def test_cpu_session_ranges_without_local_pool(self):
+        import ctypes
+
+        store = MooncakeDistributedStore()
+        self.assertEqual(store.setup_dummy(0, 0, "127.0.0.1:50052"), 0)
+        self.addCleanup(store.close)
+        key = f"cpu_session_{uuid.uuid4().hex}"
+        data = ctypes.create_string_buffer(b"abcdefgh")
+        address = ctypes.addressof(data)
+        self.assertEqual(store.register_buffer(address, len(data)), 0)
+        self.addCleanup(store.unregister_buffer, address)
+        self.assertEqual(store.batch_put_session_start([key], [8]), [0])
+        self.assertEqual(
+            store.batch_put_from_multi_buffer_ranges(
+                [key], [[address, address + 4]], [[4, 4]], [[4, 0]]
+            ),
+            [8],
+        )
+        self.assertEqual(store.batch_put_session_end([key]), [0])
+        self.addCleanup(store.remove, key, force=True)
+        self.assertEqual(store.batch_get_session_start([key]), [0])
+        results = store.batch_get_into_multi_buffer_ranges(
+            ["bad", key], [[address], [address]], [[32], [8]], [[0], [0]]
+        )
+        self.assertLess(results[0], 0)
+        self.assertEqual(results[1], 8)
+        self.assertEqual(data.value, b"efghabcd")
+        self.assertEqual(store.batch_get_session_end([key]), 0)
+        pending = [key + "_revoke"]
+        self.assertEqual(store.batch_put_session_start(pending, [8]), [0])
+        self.assertEqual(store.batch_put_session_revoke(pending), [0])
+
     def test_external_host_registered_tensor_roundtrip(self):
         """Registered pageable CPU tensors support bounded raw transfers."""
         if torch is None:
