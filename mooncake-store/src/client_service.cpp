@@ -4763,6 +4763,40 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     const void* buffer, size_t size, const std::string& protocol,
     const std::string& location,
     std::shared_ptr<MnnvlMountState> cleanup_state) {
+    return MountSegmentImpl(buffer, size, protocol, location, nullptr,
+                            std::move(cleanup_state));
+}
+
+tl::expected<bool, ErrorCode> Client::CanStripeAscendStore() {
+    // Classic Ascend cannot confirm removal from an external metadata store.
+    if (leader_coordinator_ || metadata_connstring_ != P2PHANDSHAKE ||
+        !HasClassicTransport("ascend"))
+        return false;
+    // A replicated Master may track only one capacity per endpoint.
+    auto ping = master_client_.Ping();
+    if (!ping) return tl::unexpected(ping.error());
+    return ping->view_version_id == 0;
+}
+
+ErrorCode Client::UnmountFabricStripe(const UUID& id, bool skip_rpc) {
+    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+    auto it = mounted_segments_.find(id);
+    if (it == mounted_segments_.end()) return ErrorCode::INVALID_PARAMS;
+    ErrorCode error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    if (!skip_rpc) {
+        auto result = UnmountSegmentImpl(it);
+        if (result) return ErrorCode::OK;
+        error = result.error();
+    }
+    // Do not retry quarantined segments in the destructor or heartbeat.
+    mounted_segments_.erase(it);
+    return error;
+}
+
+tl::expected<UUID, ErrorCode> Client::MountSegmentImpl(
+    const void* buffer, size_t size, const std::string& protocol,
+    const std::string& location, FabricMount* stripe,
+    std::shared_ptr<MnnvlMountState> cleanup_state) {
     const auto normalized_protocol = NormalizeEgmStoreProtocol(protocol);
     const bool strict = protocol_ == "mnnvl";
     if (strict && (!physical_placement_ || !physical_placement_->Valid()))
@@ -4853,10 +4887,16 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                            cleanup_state->allocation_base,
                            cleanup_state->allocation_length);
         } else {
+            // A failed TE registration may need an explicit rollback.
+            if (stripe) stripe->retain = true;
             rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
                                                        location, true, true);
         }
         if (rc != 0) {
+            if (stripe && rc != ERR_ADDRESS_OVERLAPPED) {
+                stripe->retain =
+                    !unregisterLocalMemory(const_cast<void*>(buffer), true);
+            }
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
             if (strict) {
@@ -4967,6 +5007,26 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                                 : master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
+            if (stripe) {
+                // A lost reply may hide a committed mount. A successful revoke
+                // cannot fence a late RPC. Retain any possibly published range.
+                bool safe = err == ErrorCode::RPC_NOT_SUPPORTED;
+                if (!safe) {
+                    auto revoke = master_client_.UnmountSegment(segment.id);
+                    // Only a completed application reply plus a confirmed
+                    // revoke can clear these rejections, never a transport
+                    // error.
+                    safe = revoke &&
+                           (err == ErrorCode::INVALID_PARAMS ||
+                            err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                    LOG(ERROR) << "Failed FabricMem mount "
+                               << UuidToString(segment.id) << " revoke="
+                               << (revoke ? "OK" : toString(revoke.error()));
+                }
+                auto unreg =
+                    unregisterLocalMemory(const_cast<void*>(buffer), true);
+                stripe->retain = !safe || !unreg;
+            }
             if (gather_service_)
                 gather_service_->removeSource(const_cast<void*>(buffer));
             LOG(ERROR) << "mount_segment_to_master_failed base=" << buffer
@@ -4997,7 +5057,19 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                       << " exported=1 metadata_published=1 master_mounted=1";
         }
         segment_id = segment.id;
-        mounted_segments_[segment_id] = segment;
+        if (stripe) {
+            try {
+                mounted_segments_.emplace(segment_id, std::move(segment));
+            } catch (...) {
+                // No local entry for teardown. Revoke now and keep the
+                // unconfirmed registration quarantined until process exit.
+                (void)master_client_.UnmountSegment(segment_id);
+                throw;
+            }
+            stripe->id = segment_id;
+        } else {
+            mounted_segments_[segment_id] = segment;
+        }
     }
 
     if (!mnnvl_ops_for_test_) EnsureStorageControlPlaneStarted();
@@ -7070,8 +7142,18 @@ void Client::ExecuteTask(const ClientTask& client_task) {
                          << assignment.max_retry_attempts << ", will_retry=true"
                          << ", retry_delay=" << retry_delay.count() << "ms";
 
-            task_thread_pool_.enqueue(
-                [this, retry_task]() { ExecuteTask(retry_task); });
+            try {
+                task_thread_pool_.enqueue(
+                    [this, retry_task]() { ExecuteTask(retry_task); });
+            } catch (const std::runtime_error&) {
+                // Shutdown can close the queue during the retry delay.
+                if (task_running_.load()) throw;
+                TaskCompleteRequest canceled;
+                canceled.id = assignment.id;
+                canceled.status = TaskStatus::CANCELED;
+                canceled.message = "Client stopped before task retry";
+                report_completion(canceled);
+            }
         } else {
             LOG(ERROR) << "action=task_execution_failed"
                        << ", task_id=" << assignment.id

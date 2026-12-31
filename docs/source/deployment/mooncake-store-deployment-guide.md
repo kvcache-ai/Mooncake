@@ -1434,6 +1434,36 @@ The store service CLI only accepts `--config`, `-D/--define`, `--port`, and `--m
 `MooncakeConfig` (Method B) defaults `global_segment_size`/`local_buffer_size` to 3.125 GiB / 1 GiB. A direct `setup()` (Method A) has **no** default for these — they are required arguments. Unlike `MC_STORE_LOCAL_HOT_CACHE_SIZE` (raw bytes only), `MOONCAKE_GLOBAL_SEGMENT_SIZE` / `MOONCAKE_LOCAL_BUFFER_SIZE` accept human-readable suffixes (`kb`/`mb`/`gb`/…) because they are parsed by `MooncakeConfig`.
 ```
 
+**Optional Ascend FabricMem layout.** For a standalone Python service using the C++ Store backend, classic Ascend Direct, `P2PHANDSHAKE` and ADXL FabricMem, set `MC_ASCEND_NUMA_STRIPED_SEGMENTS=1` to mount multiple segments on one client and transfer endpoint. The default is off. `MC_ASCEND_NUMA_NODES` accepts an ordered list or `auto` (default). The same names without `MC_` are accepted as fallbacks.
+
+Use a fixed, direct, non-HA Master. A zero view cannot identify every HA deployment. Do not point this service at a Kubernetes HA leader or switch to HA without rebuilding the pool. Use the non-Agent path with an ACL context on the setup thread. The generic CLI examples below do not create this context. For a local Master and an initialized CANN environment with ADXL available, start a fresh process as follows.
+
+```bash
+unset MC_USE_TENT MC_USE_TEV1 MOONCAKE_CONFIG_PATH MOONCAKE_ENABLE_EMBEDDED_MASTER
+export ASCEND_RT_VISIBLE_DEVICES=0 MOONCAKE_STORE_BACKEND=cpp
+export MOONCAKE_MASTER=127.0.0.1:50051 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
+export MOONCAKE_PROTOCOL=ascend MOONCAKE_TE_META_DATA_SERVER=P2PHANDSHAKE
+export MOONCAKE_GLOBAL_SEGMENT_SIZE=17179869184 MOONCAKE_LOCAL_BUFFER_SIZE=1073741824
+export MC_ASCEND_ENABLE_USE_FABRIC_MEM=1
+export MC_ASCEND_NUMA_STRIPED_SEGMENTS=1 MC_ASCEND_NUMA_NODES=0,2,4,6
+python - <<'PY'
+import ctypes
+
+acl = ctypes.CDLL("libascendcl.so")
+if acl.aclInit(None) != 0 or acl.aclrtSetDevice(0) != 0:
+    raise RuntimeError("Could not initialize ACL on device 0")
+from mooncake.mooncake_store_service import sync_main
+
+sync_main()
+PY
+```
+
+Choose eligible nodes on your host. The pool must contain at least two whole GiB and be GiB-aligned. The default 3.125 GiB pool keeps the native layout, as do invalid lists, fewer than two usable nodes, Agent mode, external metadata stores and other allocation backends. Unusable nodes are filtered. When there are fewer GiB than nodes, the planner samples across the list (2 GiB over `0,2,4,6` selects 0 and 4). CPU binding targets locality without guaranteeing physical placement.
+
+For the example, check `/get_segments_detail` on the Master's HTTP server (default port 9003) for four distinct `segment_id` values sharing one `client_id` and `te_endpoint`. Sum `size_bytes` once per UUID. The `allocator_*` fields aggregate by name and repeat on each row. ADXL may allocate less than requested. Each replica must fit in one segment and free space across segments cannot be combined. Reduce the node count if large objects no longer fit.
+
+A failed Master probe, allocation or mount aborts setup. Start writers only after setup succeeds. The Master publishes segments individually and a later mount can fail. On shutdown, check the logs and confirm the UUIDs disappear. A zero CLI exit status alone does not confirm cleanup. If teardown retains a segment, check the Master and restart the service process before retrying.
+
 **Launch examples:**
 
 ```bash

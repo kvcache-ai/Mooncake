@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import signal
 import time
 
@@ -16,6 +17,21 @@ from mooncake.mooncake_config import MooncakeConfig
 # (e.g. milliseconds passed where seconds are expected) blocks a preStop hook
 # for minutes rather than hours.
 _MAX_UNMOUNT_LOCAL_DISK_GRACE_PERIOD_SECONDS = 3600
+
+
+def _ascend_numa_options(protocol):
+    # Keep the opt-in local to the standalone service, even when a reader
+    # inherits the same environment.
+    enabled = os.getenv("MC_ASCEND_NUMA_STRIPED_SEGMENTS") or os.getenv(
+        "ASCEND_NUMA_STRIPED_SEGMENTS"
+    )
+    if protocol != "ascend" or not enabled:
+        return {}
+    return {
+        "standalone_ascend_numa_stripes": enabled,
+        "ascend_numa_nodes": os.getenv("MC_ASCEND_NUMA_NODES")
+        or os.getenv("ASCEND_NUMA_NODES", "auto"),
+    }
 
 
 def _timed_handler(operation_name, handler):
@@ -174,6 +190,7 @@ class MooncakeStoreService:
                         "global_segment_size": self.config.global_segment_size,
                         "local_buffer_size": self.config.local_buffer_size,
                         "protocol": self.config.protocol,
+                        **_ascend_numa_options(self.config.protocol),
                         "rdma_devices": self.config.device_name,
                         "master_server_addr": self.config.master_server_address,
                         "enable_ssd_offload": self.config.enable_ssd_offload,

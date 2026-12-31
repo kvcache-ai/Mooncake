@@ -242,6 +242,7 @@ add_store_test(
   master_metadata_config_test.cpp
   dfs_enablement_config_test.cpp
   cxl_segment_config_test.cpp
+  ascend_numa_stripe_config_test.cpp
   client_numa_config_test.cpp
   nof_debug_config_test.cpp
   nof_register_config_test.cpp

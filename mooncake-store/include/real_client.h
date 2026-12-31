@@ -1290,6 +1290,14 @@ class RealClient : public PyClient {
     std::vector<std::unique_ptr<void, SegmentDeleter>> segment_ptrs_;
     std::vector<std::unique_ptr<void, AscendSegmentDeleter>>
         ascend_segment_ptrs_;
+#if defined(USE_ASCEND_DIRECT) && !defined(USE_MEMFABRIC)
+    struct FabricStripe {
+        std::unique_ptr<void, AscendSegmentDeleter> memory;
+        Client::FabricMount mount;
+        size_t bytes = 0;
+    };
+    std::vector<FabricStripe> fabric_stripes_;
+#endif
 #ifdef USE_MEMFABRIC
     std::vector<std::unique_ptr<void, MemFabricSegmentDeleter>>
         memfabric_segment_ptrs_;
@@ -1700,7 +1708,8 @@ class RealClient : public PyClient {
         const std::string &ssd_offload_path, const std::string &tenant_id,
         bool enable_client_http_server, int client_http_port,
         bool enable_embedded_master, bool enable_ssd_prefetch,
-        int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec);
+        int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec,
+        const std::string &standalone_numa_nodes = {});
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;
