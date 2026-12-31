@@ -3883,6 +3883,23 @@ NB_MODULE(_store, m) {
             "Remove all objects from the store. If force=True, skip lease "
             "and replication task checks.")
         .def(
+            "batch_update_soft_pin",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys, uint64_t ttl_ms) {
+                if (!self.is_client_initialized()) {
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return client->batchUpdateSoftPin(keys, ttl_ms);
+            },
+            py::arg("keys"), py::arg("ttl_ms"),
+            "Replace soft-pin deadlines for existing objects in this tenant. "
+            "The Master measures ttl_ms from when it processes each key. "
+            "Zero clears the hint. Returns one status per input position "
+            "(0 on success, negative on error).")
+        .def(
             "batch_remove",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys, bool force) {

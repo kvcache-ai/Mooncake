@@ -3587,6 +3587,21 @@ long RealClient::removeAll(bool force) {
     return to_py_ret(removeAll_internal(force));
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+RealClient::batchUpdateSoftPin_internal(const std::vector<std::string> &keys,
+                                        uint64_t ttl_ms) {
+    if (!client_) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+    return client_->BatchUpdateSoftPin(keys, ttl_ms);
+}
+
+std::vector<int> RealClient::batchUpdateSoftPin(
+    const std::vector<std::string> &keys, uint64_t ttl_ms) {
+    return ToPyResults(batchUpdateSoftPin_internal(keys, ttl_ms));
+}
+
 std::vector<tl::expected<void, ErrorCode>> RealClient::batchRemove_internal(
     const std::vector<std::string> &keys, bool force) {
     if (!client_) {

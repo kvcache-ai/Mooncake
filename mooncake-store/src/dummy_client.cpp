@@ -1313,6 +1313,14 @@ long DummyClient::removeAll(bool force) {
         invoke_rpc<&RealClient::removeAll_internal, int64_t>(force));
 }
 
+std::vector<int> DummyClient::batchUpdateSoftPin(
+    const std::vector<std::string>& keys, uint64_t ttl_ms) {
+    if (keys.empty()) return {};
+    return expected_results_to_py<int>(
+        invoke_batch_rpc<&RealClient::batchUpdateSoftPin_internal, void>(
+            keys.size(), keys, ttl_ms));
+}
+
 std::vector<int> DummyClient::batchRemove(const std::vector<std::string>& keys,
                                           bool force) {
     auto internal_results =

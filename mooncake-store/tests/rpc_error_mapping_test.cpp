@@ -356,6 +356,10 @@ TEST_F(TcpRpcEnvTest, DummyClientPreservesCompatibilityErrorsAndFallback) {
               (std::vector<int>{toInt(ErrorCode::RPC_NOT_SUPPORTED),
                                 toInt(ErrorCode::RPC_NOT_SUPPORTED)}));
 
+    // Older RealClient services have no fallback for soft-pin updates.
+    EXPECT_EQ(dummy.batchUpdateSoftPin({"present", "missing"}, 1000),
+              std::vector<int>(2, toInt(ErrorCode::RPC_NOT_SUPPORTED)));
+
     // Argument mismatch surfaces RPC_INCOMPATIBLE.
     EXPECT_EQ(dummy.getSize("present"), toInt(ErrorCode::RPC_INCOMPATIBLE));
 

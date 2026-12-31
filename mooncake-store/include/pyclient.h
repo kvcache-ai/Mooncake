@@ -697,6 +697,11 @@ class PyClient {
         return client_buffer_allocator_->allocate(size);
     }
 
+    virtual std::vector<int> batchUpdateSoftPin(
+        const std::vector<std::string> &keys, uint64_t /*ttl_ms*/) {
+        return std::vector<int>(keys.size(), toInt(ErrorCode::NOT_SUPPORTED));
+    }
+
     std::shared_ptr<mooncake::Client> client_ = nullptr;
     std::shared_ptr<mooncake::ClientRequester> client_requester_ = nullptr;
     std::shared_ptr<mooncake::FileStorage> file_storage_ = nullptr;

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dummy_client.h"
+#include "master_metric_manager.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
 
@@ -41,6 +42,7 @@ static void RegisterRpcHandlers(coro_rpc::coro_rpc_server &server,
     server.register_handler<&RealClient::unmap_shm_internal>(&rc);
     server.register_handler<&RealClient::unregister_shm_buffer_internal>(&rc);
     server.register_handler<&RealClient::probeKey_internal>(&rc);
+    server.register_handler<&RealClient::batchUpdateSoftPin_internal>(&rc);
     server.register_handler<&RealClient::batchProbeKey_internal>(&rc);
     server.register_handler<&RealClient::create_drain_job>(&rc);
     server.register_handler<&RealClient::create_timed_drain_job>(&rc);
@@ -135,6 +137,29 @@ TEST_F(DummyClientProbeKeyTest, ProbeKeyOverRpcReportsExistence) {
 
     EXPECT_EQ(dummy_client_->probeKey("probe_rpc_missing_key"), 0)
         << "probeKey should report a missing key as 0, not an error";
+}
+
+TEST_F(DummyClientProbeKeyTest, SoftPinUpdatesPreserveOrderAndPayload) {
+    ASSERT_TRUE(SetupStack());
+    const std::string key = "soft_pin_rpc_key";
+    const std::string payload("kv\0data", 7);
+    PutData(key, payload);
+    auto &metrics = MasterMetricManager::instance();
+    const auto before = metrics.get_soft_pin_key_count();
+
+    EXPECT_TRUE(dummy_client_->batchUpdateSoftPin({}, 0).empty());
+    EXPECT_EQ(
+        dummy_client_->batchUpdateSoftPin({key, "missing", "", key}, 30000),
+        (std::vector<int>{0, toInt(ErrorCode::OBJECT_NOT_FOUND),
+                          toInt(ErrorCode::INVALID_PARAMS), 0}));
+    EXPECT_EQ(metrics.get_soft_pin_key_count(), before + 1);
+    EXPECT_EQ(dummy_client_->batchUpdateSoftPin({key}, 0), std::vector<int>{0});
+    EXPECT_EQ(metrics.get_soft_pin_key_count(), before);
+    auto buffer = real_client_->get_buffer(key);
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(
+        std::string(static_cast<const char *>(buffer->ptr()), buffer->size()),
+        payload);
 }
 
 TEST_F(DummyClientProbeKeyTest, TimedDrainJobOverRpcCanBeRetried) {

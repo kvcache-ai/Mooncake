@@ -4589,6 +4589,12 @@ tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
     return result;
 }
 
+std::vector<tl::expected<void, ErrorCode>> Client::BatchUpdateSoftPin(
+    const std::vector<ObjectKey>& keys, uint64_t ttl_ms) {
+    if (keys.empty()) return {};
+    return master_client_.BatchUpdateSoftPin(keys, ttl_ms);
+}
+
 std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     const std::vector<ObjectKey>& keys, bool force) {
     if (hot_cache_) {
