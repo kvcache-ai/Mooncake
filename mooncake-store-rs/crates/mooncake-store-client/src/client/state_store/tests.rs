@@ -1,4 +1,5 @@
 use super::*;
+use crate::{MooncakeCompatibilityFacade, StoreClient};
 use mooncake_store_core::{ClientEpoch, CompatibilityDescriptor};
 use mooncake_store_rs_transport::{SegmentBuffer, SegmentKind, TransferProgress};
 use mooncake_store_rs_transport::{TransferBatchHints, TransferRequest};
@@ -292,6 +293,185 @@ fn test_route(key: &str, runtime: &ClientRuntimeId) -> ObjectRoute {
         cold_backing: None,
         nof_backing: None,
     }
+}
+
+fn eviction_fixture(name: &str) -> Result<(StoreClient, ObjectRoute, AllocationIdentity)> {
+    use crate::{LocalMemoryConfig, RouteControlMode, StoreClientBuilder};
+    use mooncake_store_core::ClientLifecycleState;
+    use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_test_utils::transport::TestTransport;
+
+    let client = StoreClientBuilder::new(Arc::new(InMemoryMetadataBackend::new()), name)
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .route_control(RouteControlMode::EmbeddedWrh)
+        .transport(Arc::new(TestTransport::new(name)))
+        .local_memory(
+            LocalMemoryConfig::new()
+                .numa_aware(false)
+                .storage_bytes(128)
+                .scratch_bytes(4096)
+                .alignment(1)
+                .eviction_poll_interval(std::time::Duration::ZERO),
+        )
+        .build(now_ms() + 30_000)?;
+    client.register_local_memory()?;
+    let route = client.put("victim", &[1; 64])?;
+    client.storage_owner.track_route(&route);
+    let replica = &route.replicas[0];
+    let identity = AllocationIdentity {
+        segment_name: replica.segment_name.clone(),
+        offset_bytes: replica.segment_offset,
+        length_bytes: replica.length,
+        allocation_id: replica.allocation_id.expect("local allocation has an ID"),
+    };
+    Ok((client, route, identity))
+}
+
+#[test]
+fn evict_all_does_not_recount_an_allocation_unpinned_during_confirmation() -> Result<()> {
+    let (client, route, identity) = eviction_fixture("pin-drop")?;
+    let owner = &client.storage_owner;
+    let other = client.put("other", &[2; 64])?;
+    owner.track_route(&other);
+    owner.allocator.lock().pin_allocation(&identity)?;
+    assert_eq!(client.debug_evict_all()?.evicted, 2);
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 64);
+
+    // A delayed offload notification puts the old route back in CLOCK.
+    // Its last pin drops between queuing the stale entry and confirming it.
+    owner.sync_route(&route);
+    let stale = owner
+        .hot_replicas
+        .clock
+        .lock()
+        .entry_ids_for_key(&route.key);
+    assert_eq!(stale.len(), 1);
+    owner.begin_historical_candidate_confirmation(&stale[0]);
+    assert!(owner.pending_evictions.lock().contains_key(&identity));
+    owner.allocator.lock().unpin_allocation(&identity)?;
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 0);
+    let result = client.debug_evict_all()?;
+    assert_eq!(result.evicted, 0);
+    assert!(result.completed);
+    assert!(owner.pending_evictions.lock().is_empty());
+    Ok(())
+}
+
+#[test]
+fn eviction_confirmation_does_not_count_or_free_a_reused_span() -> Result<()> {
+    let (client, _, identity) = eviction_fixture("reused-span")?;
+    let owner = &client.storage_owner;
+    owner.allocator.lock().pin_allocation(&identity)?;
+    assert_eq!(client.debug_evict_all()?.evicted, 1);
+    owner.begin_untracked_candidate_confirmation(&identity);
+    assert!(owner.pending_evictions.lock().contains_key(&identity));
+    owner.allocator.lock().unpin_allocation(&identity)?;
+
+    // The span has been reserved again but its new route is not published yet.
+    let replacement = owner.allocator.lock().reserve_any(&owner.runtime, 64)?;
+    assert_eq!(replacement.offset_bytes, identity.offset_bytes);
+    assert_ne!(replacement.allocation_id, identity.allocation_id);
+    assert_eq!(owner.process_pending_evictions(1)?, 0);
+    assert!(owner.pending_evictions.lock().is_empty());
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 64);
+    assert_eq!(
+        owner.allocator.lock().allocation_id(&AllocationSpan {
+            segment_name: replacement.segment_name,
+            offset_bytes: replacement.offset_bytes,
+            length_bytes: replacement.length_bytes,
+        }),
+        Some(replacement.allocation_id)
+    );
+    Ok(())
+}
+
+#[test]
+fn eviction_clean_reserve_retries_after_untracked_candidate_disappears() -> Result<()> {
+    let (client, _, identity) = eviction_fixture("clean-after-unpin")?;
+    let owner = &client.storage_owner;
+    owner.allocator.lock().pin_allocation(&identity)?;
+    assert_eq!(client.debug_evict_all()?.evicted, 1);
+    let keep = client.put("keep", &[2; 64])?;
+    owner.track_route(&keep);
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 128);
+
+    owner.begin_untracked_candidate_confirmation(&identity);
+    assert!(owner.pending_evictions.lock().contains_key(&identity));
+    owner.allocator.lock().unpin_allocation(&identity)?;
+    let reserved = owner
+        .evict_one_clean_and_reserve_bounded(64, Some(&identity.segment_name))?
+        .expect("the span freed during confirmation should be reusable");
+    assert_eq!(client.query_route("keep")?, Some(keep));
+    assert_eq!(reserved.offset_bytes, identity.offset_bytes);
+    assert_ne!(reserved.allocation_id, identity.allocation_id);
+    assert!(owner.pending_evictions.lock().is_empty());
+    Ok(())
+}
+
+#[test]
+fn eviction_batch_counts_only_new_releases_after_unpin() -> Result<()> {
+    let (client, _, identity) = eviction_fixture("mixed-after-unpin")?;
+    let owner = &client.storage_owner;
+    owner.allocator.lock().pin_allocation(&identity)?;
+    assert_eq!(client.debug_evict_all()?.evicted, 1);
+    let other = client.put("other", &[2; 64])?;
+    owner.track_route(&other);
+    assert!(
+        owner
+            .route_ops
+            .delete_route(&other.key, Some(other.version))?
+            .applied
+    );
+    let victim = owner
+        .hot_replicas
+        .clock
+        .lock()
+        .entry_ids_for_key(&other.key);
+    owner.begin_historical_candidate_confirmation(&victim[0]);
+    owner.begin_untracked_candidate_confirmation(&identity);
+    assert_eq!(owner.pending_evictions.lock().len(), 2);
+    owner.allocator.lock().unpin_allocation(&identity)?;
+
+    assert_eq!(owner.process_pending_evictions(2)?, 1);
+    assert_eq!(owner.allocator.lock().usage_bytes().0, 0);
+    assert!(owner.pending_evictions.lock().is_empty());
+    Ok(())
+}
+
+#[test]
+fn eviction_counts_applied_route_cas_when_local_release_wins_the_race() -> Result<()> {
+    let (client, route, identity) = eviction_fixture("applied-cas")?;
+    let owner = &client.storage_owner;
+    let victim = owner
+        .hot_replicas
+        .clock
+        .lock()
+        .entry_ids_for_key(&route.key);
+    assert_eq!(victim.len(), 1);
+    let token = owner
+        .begin_eviction(&victim[0], &route, 0, None)?
+        .expect("local replica should be evictable");
+    assert!(
+        owner
+            .route_ops
+            .delete_route(&route.key, Some(route.version))?
+            .applied
+    );
+
+    // The route was actually deleted, but another path released the allocation
+    // before this eviction could finish its local bookkeeping.
+    owner.allocator.lock().release(
+        &owner.runtime,
+        &identity.segment_name,
+        identity.offset_bytes,
+        identity.length_bytes,
+        identity.allocation_id,
+    )?;
+    assert!(owner.commit_eviction(&token)?.evicted);
+    assert!(owner.pending_evictions.lock().is_empty());
+    assert_eq!(client.debug_evict_all()?.evicted, 0);
+    Ok(())
 }
 
 #[test]
