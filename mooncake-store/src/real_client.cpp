@@ -2358,6 +2358,11 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
     }
+    // Keep release_offload_buffer available until remote readers release
+    // their staging buffers or the leases expire.
+    if (file_storage_) {
+        file_storage_->WaitForActiveBufferLeases();
+    }
     while (!offload_release_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING)
             << "Waiting for in-flight offload buffer releases during teardown";
