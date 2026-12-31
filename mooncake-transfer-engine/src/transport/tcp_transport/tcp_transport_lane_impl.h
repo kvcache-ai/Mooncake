@@ -1462,12 +1462,12 @@ void TcpTransport::handleLaneTerminal(
             // lane is still usable, wait for the group cooldown before a new
             // round can retry disconnected lanes. If this was the last usable
             // lane and the round had previously connected successfully, start
-            // a fresh round immediately so queued work is not mistaken for an
-            // all-probes-failed round.
+            // a fresh round even if the queue just drained. Otherwise the next
+            // submission can inherit an exhausted round without a single probe.
             const bool sibling_usable = hasUsableLaneLocked(*group);
             if (sibling_usable) {
                 enterReconnectCooldownLocked(*group);
-            } else if (!group->queue.empty() && group->probes_in_flight == 0 &&
+            } else if (group->probes_in_flight == 0 &&
                        group->connect_round_had_success) {
                 beginConnectRoundLocked(*group);
             }

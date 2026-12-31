@@ -4029,6 +4029,15 @@ TEST(TcpWriteVisibilityTest,
     ASSERT_TRUE(h.engine->freeBatchID(first_batch).ok());
     EXPECT_EQ(session_terminal_count.load(std::memory_order_acquire), 1);
     EXPECT_EQ(session_dirty_terminal_count.load(std::memory_order_acquire), 1);
+
+    // With no work queued when the last lane closed, the next read must
+    // reconnect on its first submission.
+    session_hooks.reset();
+    memset(first_destination, 0, kSmallLength);
+    const auto read = makeReadRequest(h, first_destination, kSmallLength);
+    ASSERT_EQ(runOne(h.engine.get(), read), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(memcmp(source, first_destination, kSmallLength), 0);
+    EXPECT_EQ(connect_failure_count.load(std::memory_order_acquire), 0);
 }
 
 TEST(TcpWriteVisibilityTest,
