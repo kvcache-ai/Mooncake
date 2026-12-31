@@ -117,6 +117,13 @@ Mooncake master exposes Prometheus-format metrics at the HTTP admin endpoint. Th
 offboarding worker admits a retired session from the registry until the job
 completes or is dropped. It includes running jobs and jobs waiting to retry.
 
+`segment_total_capacity_bytes` and `nof_segment_total_capacity_bytes` report
+capacity by segment name. Once a region enters `UNMOUNTING`, the next scrape
+excludes its capacity even if cleanup is still running. Other regions with
+the same name continue to contribute. When a name disappears from the
+storage snapshot, the master drops its series. A master that steps down
+also drops the previous leader's segment series.
+
 ### Endpoints
 
 The admin HTTP server runs on `metrics_port` (default: **9003**) and exposes the following endpoints:

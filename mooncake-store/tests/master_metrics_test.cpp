@@ -347,6 +347,43 @@ TEST_F(MasterMetricsTest, ServiceTeardownReleasesSegmentCapacity) {
     ASSERT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
 }
 
+TEST_F(MasterMetricsTest, StepDownThenDestroyDoesNotReviveCapacityLabels) {
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(port, false, "127.0.0.1");
+    ASSERT_TRUE(admin.Start());
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 100;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "previous-leader";
+    segment.base = 0x300000000;
+    segment.size = 16 * 1024 * 1024;
+    ASSERT_TRUE(service->MountSegment(segment, generate_uuid()).has_value());
+    const std::string label = "segment=\"" + segment.name + "\"";
+    auto response = FetchUrl(port, "/metrics");
+    ASSERT_EQ(response.http_status, 200);
+    ASSERT_NE(response.body.find(label), std::string::npos);
+
+    // Match the supervisor's order on leadership loss.
+    admin.SetServiceAvailable(false);
+    admin.SetServiceDelegate(nullptr);
+    admin.WaitForActiveServiceRequests();
+    service.reset();
+    auto& metrics = MasterMetricManager::instance();
+    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
+    EXPECT_EQ(metrics.get_segment_total_mem_capacity(segment.name), 0);
+    response = FetchUrl(port, "/metrics");
+    ASSERT_EQ(response.http_status, 200);
+    EXPECT_EQ(response.body.find(label), std::string::npos);
+    admin.Stop();
+}
+
 TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
     const uint64_t default_kv_lease_ttl = 100;
     auto& metrics = MasterMetricManager::instance();

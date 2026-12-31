@@ -155,30 +155,21 @@ void SegmentPool::ReleaseCapacityMetrics() noexcept {
     ReleaseCapacityMetricsLocked();
 }
 
-void SegmentPool::ReleaseCapacityMetricsLocked() noexcept {
-    std::unordered_set<std::string> mem_segment_names;
-    std::unordered_set<std::string> nof_segment_names;
+void SegmentPool::ReleaseRegionCapacity(const MountedRegion& mounted) noexcept {
     auto& metrics = MasterMetricManager::instance();
+    const auto& segment = mounted.segment;
+    if (mounted.kind == RegionKind::NOF) {
+        metrics.dec_total_nof_capacity(segment.name, segment.size);
+    } else if (mounted.kind == RegionKind::HOST_MEMORY) {
+        metrics.dec_total_mem_capacity(segment.name, segment.size);
+    }
+}
+
+void SegmentPool::ReleaseCapacityMetricsLocked() noexcept {
     for (const auto& id : capacity_accounted_region_ids_) {
-        const auto* mounted = catalog_.Find(id);
-        if (mounted == nullptr) {
-            continue;
+        if (const auto* mounted = catalog_.Find(id)) {
+            ReleaseRegionCapacity(*mounted);
         }
-        if (mounted->kind == RegionKind::NOF) {
-            metrics.dec_total_nof_capacity(mounted->segment.name,
-                                           mounted->segment.size);
-            nof_segment_names.insert(mounted->segment.name);
-        } else if (mounted->kind == RegionKind::HOST_MEMORY) {
-            metrics.dec_total_mem_capacity(mounted->segment.name,
-                                           mounted->segment.size);
-            mem_segment_names.insert(mounted->segment.name);
-        }
-    }
-    for (const auto& name : mem_segment_names) {
-        metrics.remove_segment_metrics(name);
-    }
-    for (const auto& name : nof_segment_names) {
-        metrics.remove_nof_segment_metrics(name);
     }
     capacity_accounted_region_ids_.clear();
 }

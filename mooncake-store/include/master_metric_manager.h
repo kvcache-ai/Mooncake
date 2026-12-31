@@ -102,21 +102,11 @@ class MasterMetricManager {
     int64_t get_segment_allocated_mem_size(const std::string& segment);
     int64_t get_segment_total_mem_capacity(const std::string& segment);
 
-    // Remove per-segment memory labels only when both usage and capacity are
-    // zero. Capacity release retries cleanup after the last mounted reference
-    // goes away. Allocated bytes are owned by project_storage_usage(), which
-    // removes labels for segments absent from the projected snapshot; the
-    // allocation path never writes them. The zero check and removal are
-    // best-effort and not atomic with concurrent projection.
-    void remove_segment_metrics(const std::string& segment);
-
     // NoF segment Metrics
     int64_t get_allocated_nof_size();
     int64_t get_total_nof_capacity();
     int64_t get_segment_allocated_nof_size(const std::string& segment);
     int64_t get_segment_total_nof_capacity(const std::string& segment);
-    // Remove all per-segment NoF metric labels for the given segment.
-    void remove_nof_segment_metrics(const std::string& segment);
 
     // File Storage Metrics
     void inc_allocated_file_size(int64_t val = 1);
@@ -639,6 +629,8 @@ class MasterMetricManager {
     std::mutex summary_snapshot_mutex_;
     SummarySnapshot summary_snapshot_;
 
+    // Serialize lifecycle changes with snapshot replacement. The label sets
+    // include new mounts even before the first scrape.
     std::mutex storage_projection_mutex_;
     std::set<std::string> projected_mem_segments_;
     std::set<std::string> projected_nof_segments_;

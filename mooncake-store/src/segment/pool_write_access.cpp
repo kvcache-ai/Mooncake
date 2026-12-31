@@ -4,7 +4,6 @@
 #include <utility>
 #include <vector>
 
-#include "master_metric_manager.h"
 #include "segment/pool.h"
 
 namespace mooncake {
@@ -153,8 +152,6 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
     const bool erased = driver->Erase(segment_id);
     DCHECK(erased);
 
-    const bool capacity_accounted =
-        segment_pool_.capacity_accounted_region_ids_.erase(segment_id) != 0;
     const bool removed = catalog_.Erase(segment_id);
     DCHECK(removed);
     if (record.kind == RegionKind::NOF) {
@@ -163,24 +160,6 @@ ErrorCode SegmentPool::WriteAccess::EraseUnmountedRegion(
     if (retain_name_registration && IsMemoryRegionKind(record.kind)) {
         segment_pool_.retained_unmounted_names_[record.segment.name].insert(
             segment_id);
-    }
-    if (capacity_accounted) {
-        auto& metrics = MasterMetricManager::instance();
-        if (record.kind == RegionKind::NOF) {
-            metrics.dec_total_nof_capacity(record.segment.name,
-                                           record.segment.size);
-            if (catalog_.FindPreferredByName(record.segment.name,
-                                             RegionMedia::NOF) == nullptr) {
-                metrics.remove_nof_segment_metrics(record.segment.name);
-            }
-        } else if (record.kind == RegionKind::HOST_MEMORY) {
-            metrics.dec_total_mem_capacity(record.segment.name,
-                                           record.segment.size);
-            if (catalog_.FindPreferredByName(record.segment.name,
-                                             RegionMedia::MEMORY) == nullptr) {
-                metrics.remove_segment_metrics(record.segment.name);
-            }
-        }
     }
     return ErrorCode::OK;
 }
@@ -344,6 +323,13 @@ ErrorCode SegmentPool::WriteAccess::TransitionRegion(
     } else {
         (void)segment_pool_.placement_index_.RemoveCandidate(
             mounted.segment.name, *resource.candidate, mounted.segment.host_id);
+    }
+    // Snapshots stop counting the allocator at prepare. Retire its capacity
+    // under the same pool lock, before a scrape can observe UNMOUNTING.
+    if (status == SegmentStatus::UNMOUNTING &&
+        segment_pool_.capacity_accounted_region_ids_.erase(
+            mounted.segment.id)) {
+        segment_pool_.ReleaseRegionCapacity(mounted);
     }
     const bool updated = catalog_.SetStatus(mounted.segment.id, status);
     DCHECK(updated);
