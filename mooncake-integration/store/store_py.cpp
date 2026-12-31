@@ -4401,6 +4401,18 @@ NB_MODULE(_store, m) {
             "snapshot is refreshed at the read-lease midpoint before a new "
             "transfer is submitted.")
         .def(
+            "batch_prefetch_metadata",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys) {
+                if (!self.is_client_initialized()) {
+                    return toInt(ErrorCode::INVALID_PARAMS);
+                }
+                py::gil_scoped_release release;
+                return self.store_->batch_prefetch_metadata(keys);
+            },
+            py::arg("keys"),
+            "Warm client-side lease-bounded LocationCache for upcoming reads")
+        .def(
             "batch_get_into",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,

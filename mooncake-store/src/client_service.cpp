@@ -55,6 +55,7 @@
 #include "replica_selection.h"
 #include "rpc_types.h"
 #include "local_hot_cache.h"
+#include "location_cache.h"
 #include "config/client_auto_discovery_config.h"
 #include "config/egm_store_pool_config.h"
 #include "device/accelerator_registry.h"
@@ -555,6 +556,36 @@ struct Client::StorageHeartbeatState {
     }
 };
 
+namespace {
+// RAII guard: invalidates on entry and on scope exit (post-RPC) to close
+// concurrent mutation/query TOCTOU windows.
+struct ScopedLocationCacheInvalidate {
+    LocationCache* cache;
+    bool enabled;
+    std::string tenant_id;
+    std::vector<std::string> keys;
+    bool clear_all{false};
+    ScopedLocationCacheInvalidate(LocationCache* c, std::string tid,
+                                  std::vector<std::string> ks, bool all = false)
+        : cache(c), enabled(c != nullptr && c->Enabled()), clear_all(all) {
+        if (enabled) {
+            tenant_id = std::move(tid);
+            keys = std::move(ks);
+            Run();
+        }
+    }
+    ~ScopedLocationCacheInvalidate() {
+        if (enabled) Run();
+    }
+    void Run() {
+        if (clear_all)
+            cache->Clear();
+        else
+            cache->InvalidateBatch(tenant_id, keys);
+    }
+};
+}  // namespace
+
 Client::Client(const std::string& local_hostname,
                const std::string& metadata_connstring,
                const std::string& protocol,
@@ -576,7 +607,8 @@ Client::Client(const std::string& local_hostname,
           ClientObjectChecksumConfig::IsEnabledAtFirstUse()),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
       write_thread_pool_(2),
-      task_thread_pool_(4) {
+      task_thread_pool_(4),
+      location_cache_(std::make_unique<LocationCache>(0)) {
     LOG(INFO) << "client_id=" << client_id_;
     if (!host_id_.empty()) {
         LOG(INFO) << "client_id=" << client_id_ << ", host_id=" << host_id_;
@@ -597,6 +629,18 @@ Client::Client(const std::string& local_hostname,
     } else {
         LOG(INFO) << "Client metrics disabled (set MC_STORE_CLIENT_METRIC=1 to "
                      "enable)";
+    }
+
+    if (const char* raw_cap = std::getenv("MC_STORE_LOCATION_CACHE_SIZE");
+        raw_cap != nullptr && raw_cap[0] != '\0') {
+        const auto parsed = LocationCache::ParseCapacityEnv(raw_cap);
+        if (!parsed.has_value()) {
+            LOG(WARNING) << "Invalid MC_STORE_LOCATION_CACHE_SIZE='" << raw_cap
+                         << "', disabling location cache";
+        } else if (*parsed > 0) {
+            location_cache_->SetCapacity(*parsed);
+            LOG(INFO) << "LocationCache enabled with capacity=" << *parsed;
+        }
     }
 }
 
@@ -1732,13 +1776,101 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
                        result.value().object_checksum);
 }
 
-std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
+void Client::SetLocationCacheCapacity(size_t capacity) {
+    location_cache_->SetCapacity(capacity);
+}
+
+size_t Client::LocationCacheSize() const { return location_cache_->Size(); }
+
+void Client::PrefetchMetadata(const std::vector<std::string>& object_keys) {
+    if (!location_cache_->Enabled() || object_keys.empty()) {
+        return;
+    }
+    (void)BatchQuery(object_keys, /*use_location_cache=*/true);
+}
+
+void Client::InvalidateLocationCache(
     const std::vector<std::string>& object_keys) {
-    return BatchQuery(object_keys, master_client_.tenant_id());
+    location_cache_->InvalidateBatch(master_client_.tenant_id(), object_keys);
+}
+
+void Client::PutLocationCacheForTest(const std::string& key,
+                                     const QueryResult& qr) {
+    location_cache_->Put(master_client_.tenant_id(), key, qr);
+}
+
+void Client::ClearLocationCache() { location_cache_->Clear(); }
+
+std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
+    const std::vector<std::string>& object_keys, bool use_location_cache) {
+    return BatchQuery(object_keys, master_client_.tenant_id(),
+                      use_location_cache);
 }
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
-    const std::vector<std::string>& object_keys, const std::string& tenant_id) {
+    const std::vector<std::string>& object_keys, const std::string& tenant_id,
+    bool use_location_cache) {
+    if (use_location_cache && location_cache_->Enabled() &&
+        !object_keys.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<std::optional<QueryResult>> cached_hits;
+        cached_hits.reserve(object_keys.size());
+        std::vector<size_t> miss_pos(object_keys.size(),
+                                     std::numeric_limits<size_t>::max());
+        std::vector<std::string> miss_keys;
+        for (size_t i = 0; i < object_keys.size(); ++i) {
+            cached_hits.emplace_back(
+                location_cache_->Get(tenant_id, object_keys[i], now));
+            if (!cached_hits.back().has_value()) {
+                miss_pos[i] = miss_keys.size();
+                miss_keys.push_back(object_keys[i]);
+            }
+        }
+        std::vector<tl::expected<QueryResult, ErrorCode>> results;
+        results.reserve(object_keys.size());
+        if (miss_keys.empty()) {
+            for (auto& hit : cached_hits) {
+                results.emplace_back(std::move(*hit));
+            }
+            return results;
+        }
+        const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(miss_keys)
+                                       : std::vector<HotCachePutToken>{};
+        const uint64_t snap_epoch = location_cache_->Epoch();
+        const auto start_time = std::chrono::steady_clock::now();
+        auto response =
+            master_client_.BatchGetReplicaList(miss_keys, tenant_id);
+        const auto put_now = std::chrono::steady_clock::now();
+        const bool rpc_ok = (response.size() == miss_keys.size());
+        if (!rpc_ok) {
+            LOG(ERROR) << "BatchQuery response size mismatch. Expected: "
+                       << miss_keys.size() << ", Got: " << response.size();
+        }
+        for (size_t i = 0; i < object_keys.size(); ++i) {
+            if (cached_hits[i].has_value()) {
+                results.emplace_back(std::move(*cached_hits[i]));
+                continue;
+            }
+            const size_t j = miss_pos[i];
+            if (!rpc_ok) {
+                results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
+            } else if (response[j]) {
+                QueryResult qr(
+                    std::move(response[j].value().replicas),
+                    start_time + std::chrono::milliseconds(
+                                     response[j].value().lease_ttl_ms),
+                    response[j].value().object_checksum,
+                    response[j].value().resolved_tenant_id,
+                    j < tokens.size() ? tokens[j] : HotCachePutToken{});
+                location_cache_->Put(tenant_id, miss_keys[j], qr, put_now,
+                                     snap_epoch);
+                results.emplace_back(std::move(qr));
+            } else {
+                results.emplace_back(tl::unexpected(response[j].error()));
+            }
+        }
+        return results;
+    }
     const auto tokens = hot_cache_ ? hot_cache_->AcquirePutTokens(object_keys)
                                    : std::vector<HotCachePutToken>{};
     std::chrono::steady_clock::time_point start_time =
@@ -1897,6 +2029,8 @@ tl::expected<void, ErrorCode> Client::VerifyObjectChecksum(
 tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
     const std::vector<std::string>& object_keys, const UUID& client_id,
     const std::string& segment_name) {
+    ScopedLocationCacheInvalidate lc_guard(
+        location_cache_.get(), master_client_.tenant_id(), object_keys);
     auto result =
         master_client_.BatchReplicaClear(object_keys, client_id, segment_name);
     return result;
@@ -2489,6 +2623,8 @@ tl::expected<void, ErrorCode> Client::Put(
     const ObjectKey& key, std::vector<Slice>& slices,
     const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
     bool require_direct) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), {key});
     if (require_direct &&
         (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
@@ -2766,6 +2902,8 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), {key});
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -4272,6 +4410,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), keys);
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4376,6 +4516,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), keys);
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4466,6 +4608,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
 }
 
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), {key});
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
         auto results = BatchRemove({key}, force);
         if (results.size() != 1)
@@ -4491,6 +4635,8 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
     const std::vector<std::string>& prefixes, bool force) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     if (prefixes.empty()) return 0L;
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
@@ -4508,6 +4654,8 @@ tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     // KVCS has no provider-side key listing or conditional bulk delete yet.
     // Removing only Master metadata would skip provider cleanup.
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
@@ -4531,6 +4679,8 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
@@ -4548,6 +4698,8 @@ tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     const std::vector<ObjectKey>& keys, bool force) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), keys);
     if (hot_cache_) {
         hot_cache_->BumpKeyGenerations(keys);
     }
@@ -4589,30 +4741,40 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
 tl::expected<void, ErrorCode> Client::EvictDiskReplica(
     const std::string& key, ReplicaType replica_type) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), {key});
     return master_client_.EvictDiskReplica(key, replica_type);
 }
 
 tl::expected<void, ErrorCode> Client::EvictDiskReplica(
     const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), tenant_id,
+                                           {key});
     return master_client_.EvictDiskReplica(key, tenant_id, replica_type);
 }
 
 tl::expected<bool, ErrorCode> Client::EvictDiskReplicaIfCurrent(
     const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type, ReplicaID expected_replica_id) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), tenant_id,
+                                           {key});
     return master_client_.EvictDiskReplicaIfCurrent(
         key, tenant_id, replica_type, expected_replica_id);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
     const std::vector<std::string>& keys, ReplicaType replica_type) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(),
+                                           master_client_.tenant_id(), keys);
     return master_client_.BatchEvictDiskReplica(keys, replica_type);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchEvictDiskReplica(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     ReplicaType replica_type) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), tenant_id,
+                                           keys);
     return master_client_.BatchEvictDiskReplica(keys, tenant_id, replica_type);
 }
 
@@ -4684,6 +4846,8 @@ tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
 
 tl::expected<void, ErrorCode> Client::UnmountSegmentImpl(
     std::unordered_map<UUID, Segment, boost::hash<UUID>>::iterator it) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     if (protocol_ == "mnnvl") {
         auto result = CleanupMnnvlMount(it->second);
         if (!result) return result;
@@ -5007,6 +5171,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 tl::expected<void, ErrorCode> Client::UnmountSegmentById(
     const UUID& segment_id, uint64_t grace_period_ms,
     std::function<void(const UUID&)> cleanup_callback) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     std::unique_lock<std::mutex> lock(mounted_segments_mutex_);
     auto segment = mounted_segments_.find(segment_id);
     if (segment == mounted_segments_.end() && protocol_ == "mnnvl") {
@@ -5388,6 +5554,8 @@ tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
 }
 
 tl::expected<void, ErrorCode> Client::UnmountLocalDiskSegment() {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), {}, {},
+                                           /*all=*/true);
     auto response = master_client_.UnmountLocalDiskSegment(client_id_);
     if (!response) {
         LOG(ERROR) << "UnmountLocalDiskSegment failed, error code is "
@@ -5739,6 +5907,8 @@ tl::expected<void, ErrorCode> Client::Copy(
     const std::string& source, const std::vector<std::string>& targets,
     const UUID& dynamic_replication_lease_id,
     uint64_t dynamic_replication_version_epoch, const UUID* task_id) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), tenant_id,
+                                           {key});
     if (IsTaskCancellationRequested(task_id)) {
         return tl::unexpected(ErrorCode::TASK_CANCELED);
     }
@@ -5806,6 +5976,8 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
                                            const std::string& target,
                                            const UUID* task_id,
                                            bool* target_allocation_failed) {
+    ScopedLocationCacheInvalidate lc_guard(location_cache_.get(), tenant_id,
+                                           {key});
     if (IsTaskCancellationRequested(task_id)) {
         return tl::unexpected(ErrorCode::TASK_CANCELED);
     }

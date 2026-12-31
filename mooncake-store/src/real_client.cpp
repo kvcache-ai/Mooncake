@@ -7612,6 +7612,16 @@ RealClient::get_into_ranges_shm_helper_impl(
         query_result_cache.empty() ? nullptr : &query_result_cache);
 }
 
+int RealClient::batch_prefetch_metadata(const std::vector<std::string> &keys) {
+    if (!client_) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    if (!keys.empty()) {
+        client_->PrefetchMetadata(keys);
+    }
+    return 0;
+}
+
 std::vector<tl::expected<int64_t, ErrorCode>>
 RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                                     const std::vector<void *> &buffers,
@@ -7632,9 +7642,37 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         return {};
     }
 
-    const auto query_results = client_->BatchQuery(keys);
-    return batch_get_into_internal(keys, buffers, sizes, query_results,
-                                   LocalDiskOffloadReader{});
+    const auto query_results =
+        client_->BatchQuery(keys, /*use_location_cache=*/true);
+    auto results = batch_get_into_internal(keys, buffers, sizes, query_results,
+                                           LocalDiskOffloadReader{});
+
+    // Invalidate and retry once via Master for any failed LocationCache hit.
+    std::vector<size_t> retry_idx;
+    std::vector<std::string> retry_keys;
+    std::vector<void *> retry_bufs;
+    std::vector<size_t> retry_sizes;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i] && query_results[i].has_value() &&
+            query_results[i]->from_location_cache) {
+            retry_idx.push_back(i);
+            retry_keys.push_back(keys[i]);
+            retry_bufs.push_back(buffers[i]);
+            retry_sizes.push_back(sizes[i]);
+        }
+    }
+    if (!retry_keys.empty()) {
+        client_->InvalidateLocationCache(retry_keys);
+        const auto fresh_qr =
+            client_->BatchQuery(retry_keys, /*use_location_cache=*/false);
+        auto retry_res =
+            batch_get_into_internal(retry_keys, retry_bufs, retry_sizes,
+                                    fresh_qr, LocalDiskOffloadReader{});
+        for (size_t j = 0; j < retry_idx.size(); ++j) {
+            results[retry_idx[j]] = std::move(retry_res[j]);
+        }
+    }
+    return results;
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
