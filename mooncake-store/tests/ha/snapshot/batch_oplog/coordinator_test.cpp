@@ -1,4 +1,3 @@
-#include "ha_metric_manager.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_coordinator.h"
 
 #include <gtest/gtest.h>
@@ -19,9 +18,10 @@
 #include "ha/oplog/oplog_batch_codec.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
-#include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
-#include "hot_standby_service.h"
+#include "ha/snapshot/snapshot_maintenance_lease.h"
+#include "ha_metric_manager.h"
+#include "metadata_store.h"
 
 namespace mooncake::test {
 namespace {
@@ -117,21 +117,24 @@ class RecordingBackend final : public HaKvBackend {
 
     ErrorCode Put(std::string_view key, std::string_view value) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::string owned_key(key);
-        values_[owned_key] = std::string(value);
-        create_revisions_.try_emplace(owned_key, next_revision_++);
+        const std::string key_str(key);
+        values_[key_str] = std::string(value);
+        if (create_revisions_.find(key_str) == create_revisions_.end()) {
+            create_revisions_[key_str] = next_revision_++;
+        }
         return ErrorCode::OK;
     }
 
-    ErrorCode Range(std::string_view begin, std::string_view end, size_t limit,
-                    std::vector<KvPair>& output) override {
+    ErrorCode Range(std::string_view begin_key, std::string_view end_key,
+                    size_t limit, std::vector<KvPair>& output) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (pause_replay.load()) return ErrorCode::ETCD_OPERATION_ERROR;
         output.clear();
         for (const auto& [key, value] : values_) {
-            if (key >= begin && key < end &&
-                (limit == 0 || output.size() < limit)) {
+            if (key >= begin_key && key < end_key) {
                 output.push_back({key, value});
+                if (limit != 0 && output.size() == limit) {
+                    break;
+                }
             }
         }
         return ErrorCode::OK;
@@ -142,34 +145,37 @@ class RecordingBackend final : public HaKvBackend {
     ErrorCode Txn(const KvTxn& txn) override {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& compare : txn.compares) {
-            auto it = values_.find(compare.key);
+            const auto it = values_.find(compare.key);
             if (compare.kind == KvCompareKind::kKeyNotExists) {
-                if (it != values_.end())
-                    return ErrorCode::ETCD_TRANSACTION_FAIL;
-            } else if (compare.kind == KvCompareKind::kCreateRevisionEquals) {
-                auto revision = create_revisions_.find(compare.key);
-                if (revision == create_revisions_.end() ||
-                    revision->second != compare.expected_revision) {
+                if (it != values_.end()) {
                     return ErrorCode::ETCD_TRANSACTION_FAIL;
                 }
-            } else if (it == values_.end() ||
-                       it->second != compare.expected_value) {
-                return ErrorCode::ETCD_TRANSACTION_FAIL;
+            } else if (compare.kind == KvCompareKind::kValueEquals) {
+                if (it == values_.end() ||
+                    it->second != compare.expected_value) {
+                    return ErrorCode::ETCD_TRANSACTION_FAIL;
+                }
+            } else if (compare.kind == KvCompareKind::kCreateRevisionEquals) {
+                const auto rev = create_revisions_.find(compare.key);
+                if (rev == create_revisions_.end() ||
+                    rev->second != compare.expected_revision) {
+                    return ErrorCode::ETCD_TRANSACTION_FAIL;
+                }
             }
         }
         for (const auto& put : txn.puts) {
             values_[put.key] = put.value;
-            create_revisions_.try_emplace(put.key, next_revision_++);
+            if (create_revisions_.find(put.key) == create_revisions_.end()) {
+                create_revisions_[put.key] = next_revision_++;
+            }
         }
         return ErrorCode::OK;
     }
 
-    bool Contains(std::string_view key) const {
+    bool Contains(const std::string& key) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return values_.contains(std::string(key));
+        return values_.find(key) != values_.end();
     }
-
-    std::atomic<bool> pause_replay{false};
 
    private:
     mutable std::mutex mutex_;
@@ -244,17 +250,17 @@ class RecordingObjectStore final : public SnapshotObjectStore {
     std::map<std::string, std::vector<uint8_t>> objects_;
 };
 
-OpLogBatchRecord MakeBatch() {
+OpLogBatchRecord MakeBatch(uint64_t id) {
     OpLogEntry entry;
-    entry.sequence_id = 1;
+    entry.sequence_id = id;
     entry.op_type = OpType::REMOVE;
     entry.tenant_id = "tenant";
     entry.object_key = "key";
     entry.checksum = ComputeOpLogChecksum(entry.payload);
     OpLogBatchRecord batch;
-    batch.batch_id = 1;
-    batch.first_seq = 1;
-    batch.last_seq = 1;
+    batch.batch_id = id;
+    batch.first_seq = id;
+    batch.last_seq = id;
     batch.entries.push_back(std::move(entry));
     return batch;
 }
@@ -262,9 +268,8 @@ OpLogBatchRecord MakeBatch() {
 }  // namespace
 
 TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
-    HotStandbyConfig standby_config;
-    standby_config.enable_verification = false;
-    HotStandbyService standby(standby_config);
+    StandbyMetadataStore store;
+    StandbySegmentRegistry segments;
     EmptyBackend backend;
     UnusedObjectStore object_store;
     size_t lease_factory_calls = 0;
@@ -272,12 +277,17 @@ TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
     config.snapshot_root = "snapshots";
     config.clock = [] { return std::chrono::steady_clock::now(); };
     BatchOpLogSnapshotCoordinator coordinator(
-        standby, backend, object_store, "cluster", std::move(config), [&] {
+        backend, object_store, "cluster", std::move(config), [&] {
             ++lease_factory_calls;
             return std::unique_ptr<SnapshotMaintenanceLease>();
         });
+    const StandbySnapshotView empty_view{
+        .applied_prefix = DurablePrefix{.batch_id = 0, .last_seq = 0},
+        .metadata_store = store,
+        .segment_registry = segments,
+    };
 
-    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(empty_view));
     EXPECT_EQ(0u, lease_factory_calls);
     EXPECT_FALSE(coordinator.IsAttemptInFlight());
     EXPECT_EQ(0u, coordinator.GetStatus().attempts);
@@ -288,7 +298,7 @@ TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
     const auto before = metrics.get_snapshot_operation(
         HAMetricManager::SnapshotOperation::Schedule);
     backend.get_error = ErrorCode::ETCD_OPERATION_ERROR;
-    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, coordinator.RunOnce(empty_view));
     EXPECT_EQ(before.errors + 1,
               metrics
                   .get_snapshot_operation(
@@ -304,43 +314,34 @@ TEST(BatchOpLogSnapshotCoordinatorTest, EmptyStandbySkipsWithoutLease) {
 
 TEST(BatchOpLogSnapshotCoordinatorTest,
      LeaseLossAndCatchUpAreNotPublicationSuccess) {
-    auto backend = std::make_shared<RecordingBackend>();
+    RecordingBackend backend;
+    StandbyMetadataStore store;
+    StandbySegmentRegistry segments;
     const auto add_batch = [&](uint64_t id) {
-        auto batch = MakeBatch();
-        batch.batch_id = batch.first_seq = batch.last_seq = id;
-        batch.entries[0].sequence_id = id;
-        backend->Put(BuildBatchRecordKey("cluster", id),
-                     EncodeOpLogBatchRecord(batch));
-        backend->Put(BuildDurablePrefixKey("cluster"),
-                     EncodeDurablePrefix({.batch_id = id, .last_seq = id}));
+        backend.Put(BuildBatchRecordKey("cluster", id),
+                    EncodeOpLogBatchRecord(MakeBatch(id)));
+        backend.Put(BuildDurablePrefixKey("cluster"),
+                    EncodeDurablePrefix({.batch_id = id, .last_seq = id}));
     };
     add_batch(1);
-    backend->Put(BuildProducerViewKey("cluster"), "7");
-    backend->Put(ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster"), "101");
-    HotStandbyConfig config;
-    config.enable_verification = false;
-    config.oplog_poll_interval_ms = 1;
-    HotStandbyService standby(config);
-    standby.SetCatchUpBatchKvBackendForTesting(backend);
-    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", "cluster"));
-    const auto wait_for_batch = [&](uint64_t id) {
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (std::chrono::steady_clock::now() < deadline) {
-            auto prefix = standby.GetLastAppliedBatchOpLogSnapshotPrefix();
-            if (prefix && prefix->batch_id == id) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
+    backend.Put(BuildProducerViewKey("cluster"), "7");
+    backend.Put(ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster"), "101");
+
+    const auto make_view = [&](uint64_t id) {
+        return StandbySnapshotView{
+            .applied_prefix = DurablePrefix{.batch_id = id, .last_seq = id},
+            .metadata_store = store,
+            .segment_registry = segments,
+        };
     };
-    ASSERT_TRUE(wait_for_batch(1));
+
     RecordingObjectStore objects;
     SnapshotMaintenanceLease* active_lease = nullptr;
     BatchOpLogSnapshotCoordinatorConfig coordinator_config;
     coordinator_config.snapshot_root = "snapshots";
     coordinator_config.snapshot_interval_seconds = 0;
     BatchOpLogSnapshotCoordinator coordinator(
-        standby, *backend, objects, "cluster", coordinator_config, [&] {
+        backend, objects, "cluster", coordinator_config, [&] {
             auto lease =
                 SnapshotMaintenanceLease::MakeForTesting("cluster", "101", 4);
             active_lease = lease.get();
@@ -353,74 +354,65 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
     objects.on_upload = [] {
         throw std::runtime_error("upload failed with held lease");
     };
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce(make_view(1)));
     EXPECT_EQ(lost, metrics.get_snapshot_runtime().lease_lost_total);
     objects.on_upload = [&] {
         active_lease->Release();
         throw std::runtime_error("upload failed after lease loss");
     };
-    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, coordinator.RunOnce(make_view(1)));
     EXPECT_EQ(lost + 1, metrics.get_snapshot_runtime().lease_lost_total);
 
     objects.on_upload = [&] {
-        backend->pause_replay = true;
         add_batch(2);
         active_lease->Release();
     };
-    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL,
+              coordinator.RunOnce(make_view(1)));
     EXPECT_EQ(lost + 2, metrics.get_snapshot_runtime().lease_lost_total);
     EXPECT_EQ(before.errors + 1,
               metrics.get_snapshot_operation(Operation::Publish).errors);
     EXPECT_EQ(2u, metrics.get_snapshot_runtime().catch_up_target_batch);
     EXPECT_FALSE(
-        backend->Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
-    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce());
+        backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
+    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
     EXPECT_EQ(HAMetricManager::SnapshotSkipReason::CatchUp,
               metrics.get_snapshot_runtime().skip_reason);
     EXPECT_EQ(before.total + 1,
               metrics.get_snapshot_operation(Operation::Publish).total);
     objects.on_upload = {};
-    backend->pause_replay = false;
-    ASSERT_TRUE(wait_for_batch(2));
-    EXPECT_EQ(0u, metrics.get_snapshot_runtime().catch_up_target_batch);
-    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(2)));
+    EXPECT_TRUE(
+        backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
     EXPECT_EQ(before.total + 2,
               metrics.get_snapshot_operation(Operation::Publish).total);
     EXPECT_EQ(before.errors + 1,
               metrics.get_snapshot_operation(Operation::Publish).errors);
-    standby.Stop();
 }
 
 class SnapshotMaintenanceTest : public ::testing::TestWithParam<int> {};
 
 TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
-    auto backend = std::make_shared<RecordingBackend>();
-    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildBatchRecordKey("cluster", 1),
-                                          EncodeOpLogBatchRecord(MakeBatch())));
-    ASSERT_EQ(
-        ErrorCode::OK,
-        backend->Put(BuildDurablePrefixKey("cluster"),
-                     EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    RecordingBackend backend;
+    StandbyMetadataStore store;
+    StandbySegmentRegistry segments;
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("cluster", 1),
+                                         EncodeOpLogBatchRecord(MakeBatch(1))));
     ASSERT_EQ(ErrorCode::OK,
-              backend->Put(BuildProducerViewKey("cluster"), "7"));
+              backend.Put(BuildDurablePrefixKey("cluster"),
+                          EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildProducerViewKey("cluster"), "7"));
     const auto maintenance_key =
         ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster");
-    ASSERT_EQ(ErrorCode::OK, backend->Put(maintenance_key, "101"));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(maintenance_key, "101"));
 
-    HotStandbyConfig standby_config;
-    standby_config.enable_verification = false;
-    standby_config.oplog_poll_interval_ms = 1;
-    HotStandbyService standby(standby_config);
-    standby.SetCatchUpBatchKvBackendForTesting(backend);
-    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", "cluster"));
-
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto prefix = standby.GetLastAppliedBatchOpLogSnapshotPrefix();
-        if (prefix && prefix->batch_id == 1) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const auto make_view = [&](uint64_t id) {
+        return StandbySnapshotView{
+            .applied_prefix = DurablePrefix{.batch_id = id, .last_seq = id},
+            .metadata_store = store,
+            .segment_registry = segments,
+        };
+    };
 
     RecordingObjectStore object_store;
     object_store.gc_failure = GetParam();
@@ -429,7 +421,7 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
     config.snapshot_interval_seconds = 0;
     bool lease_busy = true;
     BatchOpLogSnapshotCoordinator coordinator(
-        standby, *backend, object_store, "cluster", std::move(config), [&] {
+        backend, object_store, "cluster", std::move(config), [&] {
             return lease_busy ? nullptr
                               : SnapshotMaintenanceLease::MakeForTesting(
                                     "cluster", "101", 4);
@@ -440,40 +432,29 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
     const auto publish_before =
         metrics.get_snapshot_operation(Operation::Publish);
     const auto prune_before = metrics.get_snapshot_operation(Operation::Prune);
-    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
     EXPECT_EQ(HAMetricManager::SnapshotSkipReason::LeaseBusy,
               metrics.get_snapshot_runtime().skip_reason);
     EXPECT_EQ(publish_before.total,
               metrics.get_snapshot_operation(Operation::Publish).total);
     lease_busy = false;
 
-    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce());
+    EXPECT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(1)));
     EXPECT_TRUE(
-        backend->Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
+        backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
     EXPECT_EQ(1u, coordinator.GetStatus().attempts);
     EXPECT_TRUE(coordinator.GetStatus().catch_up_target.has_value());
-    EXPECT_FALSE(backend->Contains(
+    EXPECT_FALSE(backend.Contains(
         ha::BuildBatchOpLogSnapshotCompactionFloorKey("cluster")));
-    auto second = MakeBatch();
-    second.batch_id = second.first_seq = second.last_seq = 2;
-    second.entries[0].sequence_id = 2;
-    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildBatchRecordKey("cluster", 2),
-                                          EncodeOpLogBatchRecord(second)));
-    ASSERT_EQ(
-        ErrorCode::OK,
-        backend->Put(BuildDurablePrefixKey("cluster"),
-                     EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
-    const auto next_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (std::chrono::steady_clock::now() < next_deadline) {
-        const auto prefix = standby.GetLastAppliedBatchOpLogSnapshotPrefix();
-        if (prefix && prefix->batch_id == 2) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_EQ(2u, standby.GetLastAppliedBatchOpLogSnapshotPrefix()->batch_id);
-    ASSERT_EQ(ErrorCode::OK, coordinator.RunOnce());
+
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("cluster", 2),
+                                         EncodeOpLogBatchRecord(MakeBatch(2))));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("cluster"),
+                          EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
+    ASSERT_EQ(ErrorCode::OK, coordinator.RunOnce(make_view(2)));
     EXPECT_EQ(2u, coordinator.GetStatus().attempts);
-    EXPECT_EQ(0u, backend->delete_count);
+    EXPECT_EQ(0u, backend.delete_count);
     const auto runtime = metrics.get_snapshot_runtime();
     EXPECT_TRUE(runtime.latest_created_at_ms.has_value());
     EXPECT_TRUE(runtime.fallback_created_at_ms.has_value());
@@ -490,12 +471,88 @@ TEST_P(SnapshotMaintenanceTest, PublishesFloorAndAdvancesDespiteGcFailure) {
               metrics.get_snapshot_operation(Operation::Gc).errors);
     EXPECT_EQ(prune_before.errors,
               metrics.get_snapshot_operation(Operation::Prune).errors);
-    EXPECT_TRUE(backend->Contains(BuildBatchRecordKey("cluster", 1)));
-    EXPECT_TRUE(backend->Contains(BuildBatchRecordKey("cluster", 2)));
-    standby.Stop();
+    EXPECT_TRUE(backend.Contains(BuildBatchRecordKey("cluster", 1)));
+    EXPECT_TRUE(backend.Contains(BuildBatchRecordKey("cluster", 2)));
 }
 
 INSTANTIATE_TEST_SUITE_P(GcOutcomes, SnapshotMaintenanceTest,
                          ::testing::Values(0, 1, 2));
+
+TEST(BatchOpLogSnapshotCoordinatorTest,
+     MaybeTakeSnapshotAsyncDoesNotRecordScheduleErrorsOrSpamSkips) {
+    RecordingBackend backend;
+    StandbyMetadataStore store;
+    StandbySegmentRegistry segments;
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildBatchRecordKey("cluster", 1),
+                                         EncodeOpLogBatchRecord(MakeBatch(1))));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("cluster"),
+                          EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK, backend.Put(BuildProducerViewKey("cluster"), "7"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster"),
+                          "101"));
+
+    RecordingObjectStore object_store;
+    BatchOpLogSnapshotCoordinatorConfig config;
+    config.snapshot_root = "snapshots";
+    config.snapshot_interval_seconds = 60;
+    auto fake_now = std::chrono::steady_clock::now();
+    config.clock = [&] { return fake_now; };
+    BatchOpLogSnapshotCoordinator coordinator(
+        backend, object_store, "cluster", std::move(config), [] {
+            return SnapshotMaintenanceLease::MakeForTesting("cluster", "101",
+                                                            4);
+        });
+    const StandbySnapshotView view{
+        .applied_prefix = DurablePrefix{.batch_id = 1, .last_seq = 1},
+        .metadata_store = store,
+        .segment_registry = segments,
+    };
+
+    auto& metrics = HAMetricManager::instance();
+    using Operation = HAMetricManager::SnapshotOperation;
+    const auto sched_before =
+        metrics.get_snapshot_operation(Operation::Schedule);
+
+    coordinator.Start();
+    std::atomic<bool> cancelled{false};
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(ErrorCode::OK,
+                  coordinator.MaybeTakeSnapshot(view, cancelled));
+    }
+    EXPECT_EQ(sched_before.total,
+              metrics.get_snapshot_operation(Operation::Schedule).total);
+    EXPECT_EQ(sched_before.errors,
+              metrics.get_snapshot_operation(Operation::Schedule).errors);
+
+    fake_now += std::chrono::seconds(61);
+    EXPECT_EQ(ErrorCode::OK, coordinator.MaybeTakeSnapshot(view, cancelled));
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (coordinator.IsAttemptInFlight() &&
+           std::chrono::steady_clock::now() < deadline) {
+        EXPECT_EQ(ErrorCode::OK,
+                  coordinator.MaybeTakeSnapshot(view, cancelled));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_FALSE(coordinator.IsAttemptInFlight());
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(ErrorCode::OK,
+                  coordinator.MaybeTakeSnapshot(view, cancelled));
+    }
+    coordinator.Stop();
+
+    EXPECT_TRUE(
+        backend.Contains(ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
+    EXPECT_EQ(1u, coordinator.GetStatus().attempts);
+    const auto sched_after =
+        metrics.get_snapshot_operation(Operation::Schedule);
+    EXPECT_EQ(sched_before.total + 1, sched_after.total);
+    EXPECT_EQ(sched_before.errors, sched_after.errors);
+    EXPECT_EQ(HAMetricManager::SnapshotSkipReason::NoFallback,
+              metrics.get_snapshot_runtime().skip_reason);
+}
 
 }  // namespace mooncake::test

@@ -30,6 +30,9 @@
 namespace mooncake {
 
 class RdmaEndPointTestPeer;
+#ifdef WITH_METRICS
+struct RailCounters;
+#endif
 
 // RdmaEndPoint represents all QP connections between the local NIC1 (identified
 // by its RdmaContext) and the remote NIC2 (identified by peer_nic_path).
@@ -78,10 +81,16 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     int deconstruct();
     int deconstructLocked();
     void beginDestroyLocked();
+    Transport::Slice::RdmaCompletionToken autoGidCompletionTokenLocked() const;
 
    public:
     void setPeerNicPath(const std::string &peer_nic_path);
     std::string peerNicPath() const;
+#ifdef WITH_METRICS
+    RailCounters *railCounters() const {
+        return rail_counters_.load(std::memory_order_relaxed);
+    }
+#endif
     Transport::Slice::RdmaCompletionToken autoGidCompletionToken() const;
 
     int setupConnectionsByActive();
@@ -266,6 +275,8 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
 
     mutable RWSpinlock lock_;
     std::vector<ibv_qp *> qp_list_;
+    // Starts at the creation time, so that a restarted process does not repeat
+    // the values of the previous one.
     uint64_t qp_generation_;
     // Protected by its own mutex so send-slot waits never hold lock_.
     struct NotifyState {
@@ -290,7 +301,11 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     uint32_t peer_notify_qp_num_ = 0;
 
     std::string peer_nic_path_;
+#ifdef WITH_METRICS
+    std::atomic<RailCounters *> rail_counters_{nullptr};
+#endif
     std::vector<uint32_t> peer_qp_num_list_;
+    uint64_t peer_qp_generation_ = 0;
     std::optional<PeerAutoGidSelection> connected_auto_gid_;
     bool has_connected_;
     std::atomic<uint64_t> ready_wait_start_ts_;

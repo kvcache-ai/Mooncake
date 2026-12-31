@@ -168,7 +168,13 @@ class TentMetrics {
     // register/unregisterLocalMemory. Same pairing rule as above.
     void recordRegisteredBufferBytes(TransportType tp, int64_t delta);
 
-    enum class MnnvlEvent { FabricFallback, StrictFailure };
+    enum class MnnvlEvent {
+        FabricFallback,
+        StrictFailure,
+        PoolHit,
+        PoolMiss,
+        CompletionQuery
+    };
     void recordMnnvlEvent(MnnvlEvent event);
 
     enum class Stage {
@@ -184,6 +190,17 @@ class TentMetrics {
     std::string getPrometheusMetrics();
     std::string getJsonMetrics();
     std::string getSummaryString();
+
+    // A single consistent observation, including when another engine
+    // initialized us.
+    struct Snapshot {
+        bool initialized;
+        bool enabled;
+        bool http_start_failed;
+        uint16_t port;
+        MetricsConfig config;
+    };
+    Snapshot snapshot();
 
     // Check if initialized
     bool isInitialized() const { return initialized_; }
@@ -202,11 +219,17 @@ class TentMetrics {
     TentMetrics(const TentMetrics&) = delete;
     TentMetrics& operator=(const TentMetrics&) = delete;
 
-    // Runtime enable flag (atomic for thread-safe access with minimal overhead)
-    static inline std::atomic<bool> runtime_enabled_{true};
+    // Runtime enable flag (atomic for thread-safe access with minimal
+    // overhead). Defined out-of-line in libtent_metrics.so with default
+    // visibility so all loaded DSOs (engine.so, store.so, tent.so) share one
+    // atomic even when a consumer is compiled with hidden visibility; starts
+    // false so uninitialized builds take the fast skip path.
+    static __attribute__((visibility("default"))) std::atomic<bool>
+        runtime_enabled_;
 
     // Serializes process-wide initialize/shutdown and protects config_.
     std::mutex lifecycle_mutex_;
+    bool http_start_failed_{false};
 
     std::atomic<bool> initialized_{false};
     MetricsConfig config_;
@@ -336,8 +359,8 @@ class TentMetrics {
     }
 
     metrics::CachedDynamicCounter<1> mnnvl_events_total_{
-        "tent_mnnvl_events_total", "MNNVL fabric event activity",
-        std::array<std::string, 1>{"event"}, 2};
+        "tent_mnnvl_events_total", "MNNVL fabric and completion event activity",
+        std::array<std::string, 1>{"event"}, 5};
 
     // Per-transport counters (label: transport). Values are int64_t.
     metrics::CachedDynamicCounter<1> read_bytes_total_{

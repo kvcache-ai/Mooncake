@@ -65,15 +65,16 @@ batch the caller did not accept.
 
 The snapshot is `COMPLETED` or `FAILED`, plus a byte count. A failed task
 contributes no bytes, matching a settled `getBatchTransferStatus` walk.
-The failure flag is stored before that snapshot is taken, so a failed
-event batch is not published as `COMPLETED`. Batches that did not opt in
-still record the flag after the completion count, and their status
-sequence is unchanged.
+The failure flag is stored (release order) before `finished_task_count` is
+advanced in `Slice::markFailed()`, unconditionally for both event-enabled and
+non-opted-in batches, so a failed event batch is not published as `COMPLETED`.
 
 Tasks in the same batch are not signaled one by one. The record appears
 when the last submitted task finishes. Notification latency for an earlier
-task therefore waits on the slowest task in that batch. The RDMA or TCP
-completion of that earlier task is not delayed.
+task therefore waits on the slowest task in that batch. The RDMA completion of
+that earlier task is not delayed. Currently only `RdmaTransport` (and
+`RdmaTwoSidedTransport`) implements `supportsBatchCompletionCounter() == true`;
+TCP rejects event-enabled submission with `CompletionNotificationUnsupported`.
 
 `TIMEOUT` and `CANCELED` are not published in v1. A path that finishes a
 task without going through `finishIfComplete` would also skip the latch.

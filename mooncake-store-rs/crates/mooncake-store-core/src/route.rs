@@ -119,6 +119,53 @@ pub struct ReplicaRoute {
     pub priority: u16,
 }
 
+impl ReplicaRoute {
+    pub fn same_allocation(&self, replica: &ReplicaRoute) -> bool {
+        self.owner == replica.owner
+            && self.segment_name == replica.segment_name
+            && self.segment_offset == replica.segment_offset
+            && self.allocation_id == replica.allocation_id
+            && replica.allocation_id.is_some_and(|id| id != 0)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteUpdateResult {
+    pub applied: bool,
+    pub current: Option<ObjectRoute>,
+    /// Embedded directories may retain the version of a removed route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_version: Option<RouteVersion>,
+    /// Rolling-upgrade compatibility with authorities that still retain
+    /// unbounded version floors. New authorities always return `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_floor: Option<RouteVersion>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RouteUpdate {
+    pub key: ObjectKey,
+    pub expected: Option<RouteVersion>,
+    pub next: Option<ObjectRoute>,
+}
+
+/// Persistent object retention metadata. Snapshot cleanup explicitly uses force removal.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObjectStoragePolicy {
+    #[serde(default)]
+    pub with_hard_pin: bool,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub data_type: String,
+}
+
+impl ObjectStoragePolicy {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectRoute {
     pub key: ObjectKey,
@@ -140,6 +187,16 @@ pub struct ObjectRoute {
     pub cold_backing: Option<ColdBackingRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nof_backing: Option<NofBackingRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_policy: Option<Box<ObjectStoragePolicy>>,
+}
+
+impl ObjectRoute {
+    pub fn is_hard_pinned(&self) -> bool {
+        self.storage_policy
+            .as_ref()
+            .is_some_and(|policy| policy.with_hard_pin)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -262,25 +319,6 @@ impl AllocationRouteReference {
             route_key: None,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CasResult {
-    pub applied: bool,
-    pub current: Option<ObjectRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delete_version: Option<RouteVersion>,
-    /// Rolling-upgrade compatibility with authorities that still retain
-    /// unbounded version floors. New authorities always return `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_floor: Option<RouteVersion>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RouteCasRequest {
-    pub key: ObjectKey,
-    pub expected: Option<RouteVersion>,
-    pub next: Option<ObjectRoute>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1284,6 +1322,7 @@ mod tests {
     #[test]
     fn object_route_serde_round_trip_with_all_optional_fields_populated() {
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant::key"),
             namespace: Some(crate::NamespaceScope::new("t", "d", "s")),
             logical_key: Some("key".to_string()),
@@ -1343,6 +1382,25 @@ mod tests {
     }
 
     #[test]
+    fn object_route_preserves_snapshot_storage_policy() {
+        let encoded = json!({
+            "key": "tenant::weights/revision/manifest",
+            "version": 1,
+            "state": "Active",
+            "compatibility": CompatibilityDescriptor::default(),
+            "replicas": [],
+            "storage_policy": {
+                "with_hard_pin": true,
+                "group_ids": ["weights/revision"],
+                "data_type": "metadata"
+            }
+        });
+        let route: ObjectRoute = serde_json::from_value(encoded.clone()).unwrap();
+        let persisted = serde_json::to_value(route).unwrap();
+        assert_eq!(persisted["storage_policy"], encoded["storage_policy"]);
+    }
+
+    #[test]
     fn segment_reservation_serde_accepts_legacy_payload_without_allocation_id() {
         let encoded = r#"{
             "owner":{"stable_id":"node","epoch":1},
@@ -1358,6 +1416,7 @@ mod tests {
     #[test]
     fn object_route_serde_round_trip_without_optional_fields() {
         let route = ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new("tenant::bare"),
             namespace: None,
             logical_key: None,

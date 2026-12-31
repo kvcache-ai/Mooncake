@@ -11,7 +11,7 @@
 #include <vector>
 
 #ifdef USE_CUDA
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #endif
 
@@ -342,10 +342,10 @@ TEST_F(DummyClientCudaLifecycleTest, OnlyAcknowledgedRegistrationsAreReplayed) {
         GTEST_SKIP() << "No CUDA device";
     CUdevice device;
     int dmabuf_supported = 0;
-    ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, 0), CUDA_SUCCESS);
     ASSERT_EQ(
-        cuDeviceGetAttribute(&dmabuf_supported,
-                             CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device),
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
+            &dmabuf_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, device),
         CUDA_SUCCESS);
     if (!dmabuf_supported) GTEST_SKIP() << "CUDA device cannot export DMA-BUFs";
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);

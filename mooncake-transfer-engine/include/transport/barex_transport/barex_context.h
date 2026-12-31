@@ -18,6 +18,7 @@
 #include <infiniband/verbs.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -51,6 +52,11 @@ using SegmentID = Transport::SegmentID;
 using XContext = accl::barex::XContext;
 using BarexResult = accl::barex::BarexResult;
 
+static inline uint64_t getCurrentTimeUs() {
+    auto ret = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(ret).count();
+}
+
 class ChannelCache {
    public:
     // put channel
@@ -75,6 +81,29 @@ class ChannelCache {
             return vec[idx];
         }
         return nullptr;
+    }
+
+    // get all channels for key + nic_id
+    bool find(SegmentID key, int nic_id, std::vector<XChannel*>& chs) {
+        RWSpinlock::ReadGuard guard(lock_);
+        auto it = cache_.find(key);
+        if (it == cache_.end()) return false;
+        auto& channels = it->second;
+        auto ch_it = channels.find(nic_id);
+        if (ch_it == channels.end()) return false;
+        chs = ch_it->second;
+        return true;
+    }
+
+    // number of channels cached for key + nic_id
+    int count(SegmentID key, int nic_id) {
+        RWSpinlock::ReadGuard guard(lock_);
+        auto it = cache_.find(key);
+        if (it == cache_.end()) return 0;
+        auto& channels = it->second;
+        auto ch_it = channels.find(nic_id);
+        if (ch_it == channels.end()) return 0;
+        return static_cast<int>(ch_it->second.size());
     }
 
     // delete channel
@@ -164,15 +193,27 @@ class ChannelCache {
 class BarexContext {
    public:
     int submitPostSend(const std::vector<Transport::Slice*>& slice_list);
+    // Single-target fast path: every slice goes to `target`, so the per-slice
+    // target_id grouping of the generic overload can be skipped.
+    int submitPostSend(const std::vector<Transport::Slice*>& slice_list,
+                       SegmentID target);
     int addChannel(SegmentID sid, int device_id, XChannel* ch);
     XChannel* getChannel(SegmentID sid, int device_id, int idx);
     int checkStatus(SegmentID sid);
+    int getChannelCount(SegmentID sid, int device_id);
     XContext* getCtx();
     // int ClearAllChannel();
     std::vector<XChannel*> getAllChannel();
-    bool active() const { return active_; }
+    // Written by OpenChannel() and read by the submit threads, so it has to be
+    // atomic: a plain bool is a data race that the compiler may hoist out of
+    // the device-selection retry loop.
+    bool active() const { return active_.load(std::memory_order_acquire); }
+    void setactive() { active_.store(true, std::memory_order_release); }
     void setQpNum(int qp_num) { qp_num_per_ctx_ = qp_num; }
     int getQpNum() const { return qp_num_per_ctx_; }
+    // Index of this context in BarexTransport::client_context_list_, i.e. the
+    // local device id used to index per-device lkey arrays.
+    void setidx(int index) { index_ = index; }
 
    public:
     BarexContext(XContext* xcontext, bool use_cpu, int device_id);
@@ -185,8 +226,12 @@ class BarexContext {
 
    private:
     ChannelCache channel_cache_;
-    bool active_ = true;
+    // A client context only becomes active once OpenChannel() has installed at
+    // least one working channel for it.
+    std::atomic<bool> active_{false};
     int qp_num_per_ctx_ = 2;
+    int index_ = 0;
+    bool print_log_ = false;
 };
 #endif
 }  // namespace mooncake

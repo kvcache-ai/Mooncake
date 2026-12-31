@@ -5,7 +5,6 @@
 #include <utility>
 
 #if defined(USE_CUDA)
-#include <dlfcn.h>
 #include <unistd.h>
 
 #include "cuda_alike.h"
@@ -35,19 +34,21 @@ tl::expected<int32_t, ErrorCode> ResolveCudaDevice(
         return handle.device_id;
     }
 
-    if (cuInit(0) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuInit)(0) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     int device_count = 0;
-    if (cuDeviceGetCount(&device_count) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetCount)(&device_count) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     for (int device_id = 0; device_id < device_count; ++device_id) {
         CUdevice device = 0;
         CUuuid uuid{};
-        if (cuDeviceGet(&device, device_id) != CUDA_SUCCESS ||
-            cuDeviceGetUuid(&uuid, device) != CUDA_SUCCESS) {
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, device_id) !=
+                CUDA_SUCCESS ||
+            MOONCAKE_CUDA_SYMBOL(cuDeviceGetUuid)(&uuid, device) !=
+                CUDA_SUCCESS) {
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         static_assert(sizeof(uuid.bytes) == kCudaDeviceUuidSize,
@@ -60,34 +61,12 @@ tl::expected<int32_t, ErrorCode> ResolveCudaDevice(
     return tl::unexpected(ErrorCode::INVALID_PARAMS);
 }
 
-using CuMemGetAddressRangeFn = CUresult (*)(CUdeviceptr *, size_t *,
-                                            CUdeviceptr);
-
-CuMemGetAddressRangeFn LoadCuMemGetAddressRange() {
-    static CuMemGetAddressRangeFn fn = [] {
-        void *handle = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (handle == nullptr) {
-            handle = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
-        }
-        void *symbol = handle != nullptr
-                           ? dlsym(handle, "cuMemGetAddressRange_v2")
-                           : dlsym(RTLD_DEFAULT, "cuMemGetAddressRange_v2");
-        if (symbol == nullptr) {
-            symbol = handle != nullptr
-                         ? dlsym(handle, "cuMemGetAddressRange")
-                         : dlsym(RTLD_DEFAULT, "cuMemGetAddressRange");
-        }
-        return reinterpret_cast<CuMemGetAddressRangeFn>(symbol);
-    }();
-    return fn;
-}
-
 // Validate a possibly suballocated view before exporting or importing its base.
 bool GetCudaAllocationRange(const void *ptr, size_t length, CUdeviceptr &base,
                             size_t &capacity) {
     const auto addr = reinterpret_cast<CUdeviceptr>(ptr);
-    auto fn = LoadCuMemGetAddressRange();
-    return fn && fn(&base, &capacity, addr) == CUDA_SUCCESS && base != 0 &&
+    auto fn = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange);
+    return fn(&base, &capacity, addr) == CUDA_SUCCESS && base != 0 &&
            addr >= base && length <= capacity &&
            addr - base <= capacity - length;
 }
@@ -106,9 +85,9 @@ tl::expected<int, ErrorCode> ExportAllocationDmabuf(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     const size_t length = (capacity + page_size - 1) / page_size * page_size;
     int fd = -1;
-    if (cuMemGetHandleForAddressRange(&fd, base, length,
-                                      CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                      0) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuMemGetHandleForAddressRange)(
+            &fd, base, length, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) !=
+        CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
     return fd;
@@ -164,8 +143,9 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
     exported.device_id = attr.device;
     CUdevice device = 0;
     CUuuid uuid{};
-    if (cuDeviceGet(&device, attr.device) != CUDA_SUCCESS ||
-        cuDeviceGetUuid(&uuid, device) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, attr.device) !=
+            CUDA_SUCCESS ||
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetUuid)(&uuid, device) != CUDA_SUCCESS) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     static_assert(sizeof(uuid.bytes) == kCudaDeviceUuidSize,

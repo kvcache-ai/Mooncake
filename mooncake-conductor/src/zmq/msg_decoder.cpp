@@ -103,10 +103,20 @@ ValueResult<std::vector<uint64_t>> ParseUint64Array(const object& value) {
 }
 
 const std::set<std::string_view> kVllmFields = {
-    "type",      "block_hashes",       "parent_block_hash",
-    "token_ids", "block_size",         "lora_id",
-    "medium",    "lora_name",          "extra_keys",
-    "group_idx", "kv_cache_spec_kind", "kv_cache_spec_sliding_window",
+    "type",
+    "block_hashes",
+    "parent_block_hash",
+    "token_ids",
+    "block_size",
+    "lora_id",
+    "medium",
+    "lora_name",
+    "extra_keys",
+    "group_idx",
+    "kv_cache_spec_kind",
+    "kv_cache_spec_sliding_window",
+    "kv_cache_layout",
+    "lookahead_token_ids",
 };
 
 const std::set<std::string_view> kVllmRemovedFields = {"type", "block_hashes",
@@ -134,6 +144,30 @@ std::string ValidateVllmExtraKeys(const object& value, size_t block_count,
         }
     }
     *present = true;
+    return "";
+}
+
+// Only the number of lookahead tokens per block matters, and it is the same for
+// all blocks. vLLM's offloading connector can send more entries than block
+// hashes, so their count is not checked.
+std::string ParseVllmLookaheadLength(const object& value, size_t* length) {
+    if (value.type == object_type::NIL) {
+        return "";
+    }
+    if (value.type != object_type::ARRAY) {
+        return "expected array or nil, got " + TypeName(value);
+    }
+    for (uint32_t index = 0; index < value.via.array.size; ++index) {
+        const object& item = value.via.array.ptr[index];
+        if (item.type != object_type::ARRAY) {
+            return "element " + std::to_string(index) +
+                   ": expected array, got " + TypeName(item);
+        }
+        if (index > 0 && item.via.array.size != *length) {
+            return "entries differ in length";
+        }
+        *length = item.via.array.size;
+    }
     return "";
 }
 
@@ -172,7 +206,9 @@ ValueResult<VllmEvent> ParseVllmEvent(const object& raw) {
                            &event.kv_cache_spec_kind, &error) ||
             !ParseOptional(reader, "kv_cache_spec_sliding_window",
                            ParseNullableInt64,
-                           &event.kv_cache_spec_sliding_window, &error)) {
+                           &event.kv_cache_spec_sliding_window, &error) ||
+            !ParseOptional(reader, "kv_cache_layout", ParseNullableString,
+                           &event.kv_cache_layout, &error)) {
             return ValueResult<VllmEvent>::Err(error);
         }
         if (const object* extra_keys = reader.Get("extra_keys");
@@ -183,6 +219,15 @@ ValueResult<VllmEvent> ParseVllmEvent(const object& raw) {
                 !extra_keys_error.empty()) {
                 return ValueResult<VllmEvent>::Err("invalid extra_keys: " +
                                                    extra_keys_error);
+            }
+        }
+        if (const object* lookahead = reader.Get("lookahead_token_ids");
+            lookahead != nullptr) {
+            if (std::string lookahead_error = ParseVllmLookaheadLength(
+                    *lookahead, &event.hash_lookahead_tokens);
+                !lookahead_error.empty()) {
+                return ValueResult<VllmEvent>::Err(
+                    "invalid lookahead_token_ids: " + lookahead_error);
             }
         }
         return ValueResult<VllmEvent>::Ok(std::move(event));
@@ -479,7 +524,7 @@ ValueResult<std::optional<std::vector<int32_t>>> ParseSglangTokenIds(
 // omitted, so an absent optional key is normal and carries the default meaning.
 const std::set<std::string_view> kSglangFields = {
     "type",    "block_hashes", "parent_block_hash", "token_ids",  "block_size",
-    "lora_id", "medium",       "cache_salt",        "session_id",
+    "lora_id", "medium",       "cache_salt",        "session_id", "lora_name",
 };
 
 const std::set<std::string_view> kSglangRemovedFields = {"type", "block_hashes",
@@ -548,7 +593,9 @@ ValueResult<SglangEvent> ParseSglangEvent(const object& raw) {
             !ParseOptional(reader, "medium", ParseNullableString, &event.medium,
                            &error) ||
             !ParseOptional(reader, "cache_salt", ParseNullableString,
-                           &event.cache_salt, &error)) {
+                           &event.cache_salt, &error) ||
+            !ParseOptional(reader, "lora_name", ParseNullableString,
+                           &event.lora_name, &error)) {
             return ValueResult<SglangEvent>::Err(error);
         }
         if (event.block_size <= 0) {

@@ -98,6 +98,7 @@ fn legacy_backend_object_route_is_not_restored_on_read_miss() {
     store_test_cold_payload(&legacy_cold_backing, payload);
 
     let legacy_route = ObjectRoute {
+        storage_policy: None,
         key: route.key.clone(),
         namespace: route.namespace.clone(),
         logical_key: route.logical_key.clone(),
@@ -219,6 +220,7 @@ fn cold_restore_checksum_mismatch_does_not_promote() {
     );
     let cold_backing = test_cold_backing(&client, "checksum-restore", &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("checksum-restore-key".to_string()),
@@ -234,7 +236,7 @@ fn cold_restore_checksum_mismatch_does_not_promote() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     let backend = LocalDirPersistentStorageBackend::new_with_root(root);
     fs::create_dir_all(
@@ -294,6 +296,7 @@ fn cold_restore_missing_backend_object_does_not_promote_or_return_empty() {
     let key = ObjectKey::new("default::ns/default/default/missing-cold-object-key");
     let cold_backing = test_cold_backing(&client, "missing-cold-object", &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("missing-cold-object-key".to_string()),
@@ -309,7 +312,7 @@ fn cold_restore_missing_backend_object_does_not_promote_or_return_empty() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
 
     let error = client
@@ -360,6 +363,7 @@ fn cold_restore_unknown_cold_tier_id_does_not_use_default_backend() {
         .put_object(&default_backing, payload)
         .expect("default backend bait payload should write");
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("unknown-cold-tier-key".to_string()),
@@ -375,7 +379,7 @@ fn cold_restore_unknown_cold_tier_id_does_not_use_default_backend() {
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
 
     let error = client
@@ -425,6 +429,7 @@ fn seed_materialized_cold_only_route(
     let key = ObjectKey::new(format!("default::ns/default/default/{logical_key}"));
     let cold_backing = test_cold_backing(client, cold_tier_id, &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some(logical_key.to_string()),
@@ -440,7 +445,7 @@ fn seed_materialized_cold_only_route(
         nof_backing: None,
     };
     metadata
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     cold_backing
 }
@@ -627,7 +632,7 @@ fn debug_evict_all_completes_while_delete_reclaim_is_pending() {
         "delete must become externally visible before local reclaim finishes"
     );
     assert_eq!(
-        client.storage_owner.pending_deletes.lock().entries.len(),
+        client.storage_owner.pending_deletes.lock().len(),
         1,
         "the allocator owner must retain the exact generation until its grace expires"
     );
@@ -655,7 +660,7 @@ fn debug_evict_all_completes_while_delete_reclaim_is_pending() {
         route.replicas[0].length,
         "evict-all must not release a DeletePending allocation before its grace expires"
     );
-    assert_eq!(client.storage_owner.pending_deletes.lock().entries.len(), 1);
+    assert_eq!(client.storage_owner.pending_deletes.lock().len(), 1);
 
     let _ = std::fs::remove_dir_all(root);
 }
@@ -956,6 +961,7 @@ fn restore_promotion_queue_drains_bounded_batches_without_stalling() {
             "default::ns/default/default/promotion-drain-{index}"
         ));
         let route = ObjectRoute {
+            storage_policy: None,
             key: key.clone(),
             namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
             logical_key: Some(format!("promotion-drain-{index}")),
@@ -1021,7 +1027,7 @@ fn cold_restore_promotion_enqueues_on_first_cold_hit() {
         inner.clone(),
         "default::ns/default/default/promotion-hot-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("promotion-hot-gate");
     let transport = Arc::new(TestTransport::new("promotion-hot-gate-segment"));
     let client = Arc::new(
@@ -1047,6 +1053,7 @@ fn cold_restore_promotion_enqueues_on_first_cold_hit() {
     let key = ObjectKey::new("default::ns/default/default/promotion-hot-key");
     let cold_backing = test_cold_backing(&client, "promotion-hot-gate", &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("promotion-hot-key".to_string()),
@@ -1062,7 +1069,7 @@ fn cold_restore_promotion_enqueues_on_first_cold_hit() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root.clone())
         .put_object(&cold_backing, payload)
@@ -1109,7 +1116,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
         inner.clone(),
         "default::ns/default/default/promotion-race-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("promotion-race");
     let transport = Arc::new(TestTransport::new("promotion-race-segment"));
     let client = Arc::new(
@@ -1135,6 +1142,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
     let key = ObjectKey::new("default::ns/default/default/promotion-race-key");
     let cold_backing = test_cold_backing(&client, "promotion-race", &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("promotion-race-key".to_string()),
@@ -1150,7 +1158,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1172,7 +1180,7 @@ fn cold_restore_promotion_conflict_returns_payload_without_overwrite() {
     newer.cold_backing = None;
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(route.version), Some(&newer))
+            .compare_exchange(&key, Some(route.version), Some(&newer))
             .expect("newer route publish should succeed")
             .applied
     );
@@ -1688,7 +1696,7 @@ fn concurrent_cold_restore_dedupes_in_flight_promotion() {
         inner.clone(),
         "default::ns/default/default/restore-stampede-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("restore-stampede");
     let transport = Arc::new(TestTransport::new("restore-stampede-segment"));
     let client = Arc::new(
@@ -1714,6 +1722,7 @@ fn concurrent_cold_restore_dedupes_in_flight_promotion() {
     let key = ObjectKey::new("default::ns/default/default/restore-stampede-key");
     let cold_backing = test_cold_backing(&client, "restore-stampede", &key, payload);
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("restore-stampede-key".to_string()),
@@ -1729,7 +1738,7 @@ fn concurrent_cold_restore_dedupes_in_flight_promotion() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root.clone())
         .put_object(&cold_backing, payload)
@@ -1789,7 +1798,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
         inner.clone(),
         "default::ns/default/default/reconnect-fence-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("reconnect-fence");
     let transport = Arc::new(TestTransport::new("reconnect-fence-segment"));
     let client = Arc::new(
@@ -1815,6 +1824,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
     let key = ObjectKey::new("default::ns/default/default/reconnect-fence-key");
     let cold_backing = test_cold_backing(&client, "reconnect-fence", &key, payload);
     let original = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("reconnect-fence-key".to_string()),
@@ -1830,7 +1840,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&original))
+        .compare_exchange(&key, None, Some(&original))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1864,7 +1874,7 @@ fn metadata_route_cas_rejects_stale_restore_after_reconnect() {
     };
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(original.version), Some(&reconnected_route))
+            .compare_exchange(&key, Some(original.version), Some(&reconnected_route))
             .expect("reconnect replay should publish newer authoritative route")
             .applied
     );
@@ -1900,7 +1910,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
         inner.clone(),
         "default::ns/default/default/delete-race-key",
     ));
-    let metadata: Arc<dyn MetadataBackend> = blocking.clone();
+    let metadata = blocking.clone();
     let root = cold_tier_test_root("delete-race");
     let client = Arc::new(
         StoreClientBuilder::new(metadata, "delete-race")
@@ -1933,6 +1943,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
         replicas: Vec::new(),
     };
     let route = ObjectRoute {
+        storage_policy: None,
         key: key.clone(),
         namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
         logical_key: Some("delete-race-key".to_string()),
@@ -1948,7 +1959,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
         nof_backing: None,
     };
     inner
-        .compare_and_swap_object_route(&key, None, Some(&route))
+        .compare_exchange(&key, None, Some(&route))
         .expect("route seed should succeed");
     LocalDirPersistentStorageBackend::new_with_root(root)
         .put_object(&cold_backing, payload)
@@ -1969,7 +1980,7 @@ fn cold_restore_delete_race_does_not_republish_deleted_route() {
     );
     assert!(
         inner
-            .compare_and_swap_object_route(&key, Some(route.version), None)
+            .compare_exchange(&key, Some(route.version), None)
             .expect("delete route CAS should succeed")
             .applied
     );
@@ -2061,6 +2072,7 @@ fn test_restore_promotion_task(logical_key: &str) -> RestorePromotionTask {
         ),
         qos_tier: Some("default".to_string()),
         current: ObjectRoute {
+            storage_policy: None,
             key: route_key,
             namespace: Some(NamespaceScope::with_defaults(Some("default"), None, None)),
             logical_key: Some(logical_key.to_string()),
@@ -2790,12 +2802,7 @@ fn cold_delete_reclaims_used_bytes_via_owner_pending_queue() {
             .expect("cold device should exist");
         if device.used_bytes == 0
             && device.reserved_bytes == 0
-            && client
-                .storage_owner
-                .pending_cold_deletes
-                .lock()
-                .entries
-                .is_empty()
+            && client.storage_owner.pending_cold_deletes.lock().is_empty()
         {
             break;
         }
@@ -2918,12 +2925,7 @@ fn cold_delete_during_offload_settlement_releases_used_bytes() {
         let usage = device();
         if usage.used_bytes == 0
             && usage.reserved_bytes == 0
-            && client
-                .storage_owner
-                .pending_cold_deletes
-                .lock()
-                .entries
-                .is_empty()
+            && client.storage_owner.pending_cold_deletes.lock().is_empty()
         {
             break;
         }
@@ -2958,7 +2960,9 @@ fn cold_overwrite_during_settlement_enqueues_new_backing() {
     let original = wait_for_materialized_cold_backing(&client, key);
 
     let updated = b"replacement payload";
-    client.put(key, updated).unwrap();
+    client
+        .put_object_with_mode(&ObjectRef::new(key), updated, None, false)
+        .unwrap();
     let route = client.query_route(key).unwrap().unwrap();
     let queue = client
         .storage_owner
@@ -3218,5 +3222,212 @@ fn cold_restore_unknown_cas_preserves_modern_remote_owner_allocation() {
     );
     drop(reader);
     drop(owner);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Staged activation restart must recover cold routes without quarantining them.
+///
+/// Python `setup(initial_state="active")` uses staged activation: the metadata lease is
+/// published Active before the cold-tier replay runs. If the in-process state is still
+/// `Standby` when the replay publishes recovered routes, the route WRH selects this runtime
+/// (its metadata lease is Active) and `LocalAuthorityAdapter` rejects the CAS, so the valid
+/// cold payload is moved into `__orphan_quarantine__/` and the key becomes unreadable even
+/// though `setup()` returned success.
+#[test]
+fn staged_active_restart_recovers_cold_routes_without_quarantine() {
+    let _cold_tier_env = enable_cold_tier_for_test();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let root = cold_tier_test_root("staged-active-restart-recovery");
+    let device_id = "staged-active-restart";
+    let payload = b"staged-active-restart-payload";
+
+    let cold_backing = {
+        let transport = Arc::new(TestTransport::new("staged-active-restart-segment-v1"));
+        let client = StoreClientBuilder::new(metadata.clone(), "staged-active-restart")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .route_control(RouteControlMode::EmbeddedWrh)
+            .transport(transport)
+            .local_memory(storage_config_with_bytes(512))
+            .cold_tier_target(ColdTierTargetConfig::directory(
+                device_id,
+                ColdTierKind::Ssd,
+                root.clone(),
+            ))
+            .build(test_future_expiry_ms())
+            .expect("first incarnation build should succeed");
+        client
+            .register_local_memory()
+            .expect("first incarnation local memory should register");
+        client
+            .put("staged-restart-key", payload)
+            .expect("put should succeed");
+        let backing = wait_for_materialized_cold_backing(&client, "staged-restart-key");
+        force_cold_only_route(&client, "staged-restart-key");
+        backing
+    };
+
+    let backend = LocalDirPersistentStorageBackend::new_with_root(root.clone());
+    let object_path = backend.object_path(&cold_backing);
+    assert!(
+        object_path.exists(),
+        "cold payload should survive the first incarnation"
+    );
+
+    {
+        let transport = Arc::new(TestTransport::new("staged-active-restart-segment-v2"));
+        let client = StoreClientBuilder::new(metadata.clone(), "staged-active-restart")
+            .state(ClientLifecycleState::Active)
+            .activate_on_local_memory_registration()
+            .label("storage", "true")
+            .route_control(RouteControlMode::EmbeddedWrh)
+            .transport(transport)
+            .local_memory(storage_config_with_bytes(512))
+            .cold_tier_target(ColdTierTargetConfig::directory(
+                device_id,
+                ColdTierKind::Ssd,
+                root.clone(),
+            ))
+            .build(test_future_expiry_ms())
+            .expect("staged second incarnation build should succeed");
+
+        client
+            .register_local_memory()
+            .expect("staged registration should activate and replay cold routes");
+
+        let recovered = client
+            .query_route("staged-restart-key")
+            .expect("post-restart route query should succeed")
+            .expect("staged activation must restore the cold-only route from the manifest");
+        assert_eq!(
+            recovered
+                .cold_backing
+                .as_ref()
+                .expect("recovered route should keep cold backing")
+                .state,
+            mooncake_store_core::ColdBackingState::Materialized,
+            "recovered cold backing should be Materialized"
+        );
+        assert_eq!(
+            client
+                .get("staged-restart-key")
+                .expect("payload should read back after staged activation"),
+            payload,
+            "payload content mismatch after staged activation recovery"
+        );
+
+        let device_dir = object_path
+            .parent()
+            .expect("cold object path should have a device directory");
+        let quarantined = std::fs::read_dir(device_dir.join("__orphan_quarantine__"))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(
+            quarantined, 0,
+            "valid cold payload must not be quarantined during staged activation"
+        );
+        assert!(
+            object_path.exists(),
+            "cold payload should stay in place after staged activation recovery"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[ignore = "restart E2E; run explicitly for snapshot protection recovery"]
+fn snapshot_storage_policy_survives_cold_manifest_restart() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let root = cold_tier_test_root("snapshot-policy-restart");
+    let build = |suffix: &str| {
+        StoreClientBuilder::new(metadata.clone(), "snapshot-policy-restart")
+            .state(ClientLifecycleState::Active)
+            .label("storage", "true")
+            .route_control(RouteControlMode::EmbeddedWrh)
+            .transport(Arc::new(TestTransport::new(&format!(
+                "snapshot-policy-{suffix}"
+            ))))
+            .local_memory(storage_config_with_bytes(512))
+            .cold_tier_target(ColdTierTargetConfig::directory(
+                "snapshot-policy-restart",
+                ColdTierKind::Ssd,
+                root.clone(),
+            ))
+            .build(test_future_expiry_ms())
+            .unwrap()
+    };
+    let policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/restart".to_string()],
+            data_type: "weight".to_string(),
+        });
+    {
+        let client = build("first");
+        client.register_local_memory().unwrap();
+        let route = client
+            .put_with_policy("snapshot", b"persistent-payload", &policy)
+            .unwrap();
+        wait_for_materialized_cold_backing(&client, "snapshot");
+        assert!(metadata.get_object_route(&route.key).unwrap().is_none());
+        assert!(client.remove("snapshot", false).is_err());
+    }
+    {
+        let client = build("second");
+        client.register_local_memory().unwrap();
+        let recovered = client.query_route("snapshot").unwrap().unwrap();
+        assert_eq!(
+            recovered.storage_policy.as_deref(),
+            Some(&policy.storage_policy)
+        );
+        client
+            .put_with_policy("snapshot", b"persistent-payload", &policy)
+            .unwrap();
+        assert!(client.remove("snapshot", false).is_err());
+        assert_eq!(client.get("snapshot").unwrap(), b"persistent-payload");
+        client.remove("snapshot", true).unwrap();
+    }
+}
+
+#[test]
+fn snapshot_hard_pin_does_not_prevent_explicit_decommission() {
+    let _cold_guard = enable_cold_tier_for_test();
+    let metadata = Arc::new(RecoverableMetadataBackend::new(Arc::new(
+        InMemoryMetadataBackend::new(),
+    )));
+    let device_id = "snapshot-policy-decommission";
+    let root = cold_tier_test_root(device_id);
+    let mut client = build_cold_settlement_test_owner(metadata.clone(), device_id, &root);
+    let policy =
+        ReplicationPolicy::new().storage_policy(mooncake_store_core::ObjectStoragePolicy {
+            with_hard_pin: true,
+            group_ids: vec!["weights/decommission".to_string()],
+            data_type: "weight".to_string(),
+        });
+    let payload = b"persistent-payload";
+    let route = client
+        .put_with_policy("snapshot", payload, &policy)
+        .unwrap();
+    let backing = wait_for_materialized_cold_backing(&client, "snapshot");
+    let backend = client
+        .storage_owner
+        .cold_tier_devices
+        .backend_for(&backing)
+        .unwrap();
+    assert_eq!(
+        backend.get_object(&backing).unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+    assert!(matches!(
+        client.remove("snapshot", false),
+        Err(StoreError::Conflict(_))
+    ));
+
+    client.set_cold_tier_shutdown_mode(crate::ColdTierShutdownMode::Decommission);
+    drop(client);
+
+    assert!(metadata.get_object_route(&route.key).unwrap().is_none());
+    assert!(backend.get_object(&backing).unwrap().is_none());
     let _ = std::fs::remove_dir_all(root);
 }

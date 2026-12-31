@@ -165,6 +165,23 @@ std::string ParseVllmObjectKey(const std::string& object_key,
     *result = {};
     const auto parts = SplitAt(object_key, '@');
 
+    // Mooncake's hybrid layerwise object contains the whole stage-local
+    // group. The final rank is a physical shard, not part of its hash.
+    if (parts.size() == 6 && !parts[0].empty() &&
+        parts[1].starts_with("mooncake_hybrid_v1:") &&
+        parts[1].size() ==
+            std::string_view("mooncake_hybrid_v1:").size() + 64 &&
+        IsHashText(
+            parts[1].substr(std::string_view("mooncake_hybrid_v1:").size())) &&
+        HasDecimalLabel(parts[2], "group:") &&
+        HasDecimalLabel(parts[3], "block:") &&
+        TryParseInteger<uint64_t>(parts[3].substr(6)).value_or(0) > 0 &&
+        IsVllmHashText(parts[4]) && IsNonNegativeDecimal(parts[5])) {
+        result->logical_key = object_key;
+        result->namespace_prefix = JoinParts(parts, 0, 4);
+        return FillProjectedHash(parts[4], result);
+    }
+
     // Current vLLM-Ascend layerwise GVA keys use a compact layout without
     // field labels: model@hash@head_or_tp_rank, or
     // model@group_id@hash@head_or_tp_rank for multi-group models.
@@ -222,22 +239,34 @@ std::string ParseVllmObjectKey(const std::string& object_key,
         return FillProjectedHash(parts[hash_index], result);
     }
 
-    // vLLM-Ascend keys have pcp/dcp/head_or_tp_rank, followed by optional
-    // pp/group/cache metadata.  Layerwise keys either use the current
-    // `layer_id:N@hash` form or the historical `hash@N` form.
-    for (size_t index = 1; index < parts.size(); ++index) {
-        if (!HasDecimalLabel(parts[index], "pcp") ||
-            index + 2 >= parts.size() ||
-            !HasDecimalLabel(parts[index + 1], "dcp") ||
-            !HasDecimalLabel(parts[index + 2], "head_or_tp_rank:")) {
+    // Ascend model names can contain '@'. Locate DCP by the following head
+    // rank and keep the entire prefix preceding the rank fields.
+    for (size_t dcp = 1; dcp + 2 < parts.size(); ++dcp) {
+        if (!HasDecimalLabel(parts[dcp + 1], "head_or_tp_rank:")) {
             continue;
         }
+        // Match pcpN@dcpN, pcp:N@dcp:N or dcp:N. A malformed pcp:
+        // field must not be consumed as part of the model name.
+        const auto prev = parts[dcp - 1];
+        const bool legacy = HasDecimalLabel(prev, "pcp");
+        if (!HasDecimalLabel(parts[dcp], legacy ? "dcp" : "dcp:")) {
+            continue;
+        }
+        const bool colon_pcp = HasDecimalLabel(prev, "pcp:");
+        if (prev.starts_with("pcp:") && !colon_pcp) {
+            continue;
+        }
+        const size_t prefix_end = legacy || colon_pcp ? dcp - 1 : dcp;
+        if (prefix_end == 0 || parts[0].empty()) {
+            continue;
+        }
+
         const size_t final_part = parts.size() - 1;
         auto matches_layout = [&](size_t hash_index) {
-            if (hash_index <= index + 2 || !IsVllmHashText(parts[hash_index])) {
+            if (hash_index <= dcp + 1 || !IsVllmHashText(parts[hash_index])) {
                 return false;
             }
-            size_t cursor = index + 3;
+            size_t cursor = dcp + 2;
             if (cursor < hash_index &&
                 HasDecimalLabel(parts[cursor], "pp_rank:")) {
                 ++cursor;
@@ -261,16 +290,16 @@ std::string ParseVllmObjectKey(const std::string& object_key,
         };
 
         size_t hash_index = final_part;
-        if (!matches_layout(hash_index) && final_part > index + 3 &&
-            IsNonNegativeDecimal(parts[final_part]) &&
-            matches_layout(final_part - 1)) {
-            hash_index = final_part - 1;
-        }
-        if (hash_index == final_part && !matches_layout(hash_index)) {
-            continue;
+        if (!matches_layout(hash_index)) {
+            // Older layerwise keys end in hash@N instead of layer_id:N@hash.
+            if (!IsNonNegativeDecimal(parts[final_part]) ||
+                !matches_layout(final_part - 1)) {
+                continue;
+            }
+            --hash_index;
         }
         result->logical_key = object_key;
-        result->namespace_prefix = std::string(parts[0]);
+        result->namespace_prefix = JoinParts(parts, 0, prefix_end);
         return FillProjectedHash(parts[hash_index], result);
     }
 

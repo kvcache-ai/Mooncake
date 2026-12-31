@@ -41,8 +41,10 @@ bindings built with -DUSE_XPU=ON) and reuses its vLLM shims.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +62,7 @@ def parse_args() -> argparse.Namespace:
         "--role", default="local", choices=["local", "prefill", "decode"]
     )
     parser.add_argument("--model", required=True, help="HF model id or local path")
+    parser.add_argument("--revision", default=None, help="HF model revision or commit")
     parser.add_argument(
         "--master", default="127.0.0.1:50051", help="mooncake_master address"
     )
@@ -87,6 +90,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--decode-xpu", type=int, default=1, help="local: Level Zero index"
+    )
+    parser.add_argument(
+        "--log-dir", help="local: directory for full prefill and decode logs"
     )
     parser.add_argument(
         "--result", default=None, help="prefill: JSON written when KV is saved"
@@ -141,6 +147,7 @@ def build_llm(args: argparse.Namespace, kv_role: str):
 
     return LLM(
         model=args.model,
+        revision=args.revision,
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=False,
@@ -297,9 +304,19 @@ def run_local(args: argparse.Namespace) -> int:
     workdir = tempfile.mkdtemp(prefix="mooncake-xpu-pd-")
     result = os.path.join(workdir, "prefill.json")
     done = os.path.join(workdir, "done")
+    log_dir = args.log_dir if args.log_dir is not None else workdir
+    log_prefix = ""
+    if args.log_dir is not None:
+        os.makedirs(log_dir, exist_ok=True)
+        log_prefix = "xpu-model-pd-"
+    log_paths = {
+        role: os.path.join(log_dir, f"{log_prefix}{role}.log")
+        for role in ("prefill", "decode")
+    }
     common = [sys.executable, os.path.abspath(__file__)]
     for name in (
         "model",
+        "revision",
         "master",
         "master_bin",
         "metadata_server",
@@ -320,34 +337,43 @@ def run_local(args: argparse.Namespace) -> int:
             common += [f"--{name.replace('_', '-')}", str(value)]
     common += ["--result", result, "--reference", result, "--done-file", done]
 
+    def stop_process(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.wait()
+
     def spawn(role: str, xpu: int):
         # One Level Zero device per role; the master (if any) belongs to prefill.
         env = dict(os.environ, ONEAPI_DEVICE_SELECTOR=f"level_zero:{xpu}")
-        log = open(os.path.join(workdir, f"{role}.log"), "w")
+        if args.log_dir is not None:
+            env["PYTHONUNBUFFERED"] = "1"
+        log = stack.enter_context(open(log_paths[role], "w"))
         proc = subprocess.Popen(
-            [*common, "--role", role], env=env, stdout=log, stderr=subprocess.STDOUT
+            [*common, "--role", role],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        return proc, log
+        stack.callback(stop_process, proc)
+        return proc
 
-    prefill, plog = spawn("prefill", args.prefill_xpu)
-    decode, dlog = spawn("decode", args.decode_xpu)
-    try:
+    with ExitStack() as stack:
+        prefill = spawn("prefill", args.prefill_xpu)
+        decode = spawn("decode", args.decode_xpu)
         decode_rc = decode.wait(timeout=args.wait_timeout + 600)
         open(done, "w").close()
         prefill_rc = prefill.wait(timeout=120)
-    finally:
-        for proc in (prefill, decode):
-            if proc.poll() is None:
-                proc.kill()
-        plog.close()
-        dlog.close()
 
-    for role in ("prefill", "decode"):
-        with open(os.path.join(workdir, f"{role}.log")) as f:
+    for role, log_path in log_paths.items():
+        with open(log_path) as f:
             for line in f:
                 if line.startswith((f"[{role}]", "PASS", "FAIL", "Traceback")):
                     print(line.rstrip())
-    print(f"logs: {workdir}")
+    print(f"logs: {log_dir}")
     if prefill_rc != 0:
         print(f"FAIL: prefill side exited with {prefill_rc}", file=sys.stderr)
         return 1

@@ -127,6 +127,9 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         case OpType::WEIGHT_LEASE_DELETE:
             applied = ApplyWeightLeaseDelete(entry);
             break;
+        case OpType::WEIGHT_LINEAGE_UPSERT:
+            applied = ApplyWeightLineageUpsert(entry);
+            break;
         default:
             LOG(ERROR) << "OpLogApplier: unsupported op_type="
                        << static_cast<int>(entry.op_type)
@@ -365,13 +368,30 @@ bool OpLogApplier::ApplyWeightMetadataUpsert(const OpLogEntry& entry) {
             return false;
         }
     }
+    bool valid_transition = current->availability == next.availability ||
+                            IsValidWeightAvailabilityTransition(
+                                current->availability, next.availability);
+    if (current->availability == WeightAvailabilityState::DELETED &&
+        next.availability == WeightAvailabilityState::IMPORTING) {
+        const auto lineage = metadata_store_->GetWeightLineage(
+            ToWeightLineageIdentity(next.identity));
+        valid_transition =
+            lineage && lineage->latest_claim &&
+            lineage->latest_claim->mode == WeightUpsertMode::DELETE_FIRST &&
+            lineage->latest_claim->phase ==
+                WeightUpsertPhase::TARGET_IMPORTING &&
+            lineage->latest_claim->target_identity == next.identity &&
+            current->manifest.manifest_key.empty() &&
+            current->policy == next.policy &&
+            current->import_layout == next.import_layout &&
+            MatchesWeightImport(next, lineage->latest_claim->import) &&
+            next.last_accessed_at_ms >= current->last_accessed_at_ms &&
+            !upsert.operation;
+    }
     if (!CanAdvanceWeightMetadataGeneration(current->metadata_generation) ||
         next.metadata_generation != current->metadata_generation + 1 ||
         next.updated_at_ms < current->updated_at_ms ||
-        !SameImmutableWeightReference(*current, next) ||
-        (current->availability != next.availability &&
-         !IsValidWeightAvailabilityTransition(current->availability,
-                                              next.availability))) {
+        !SameImmutableWeightReference(*current, next) || !valid_transition) {
         LOG(ERROR) << "OpLogApplier: stale or conflicting weight metadata, "
                    << "key=" << entry.object_key
                    << ", current_generation=" << current->metadata_generation
@@ -413,17 +433,28 @@ bool OpLogApplier::ApplyWeightMetadataDelete(const OpLogEntry& entry) {
 }
 
 bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
-    WeightRevisionLease next;
-    if (struct_pack::deserialize_to(next, entry.payload) !=
+    WeightLeaseUpsertOp upsert;
+    if (struct_pack::deserialize_to(upsert, entry.payload) !=
             struct_pack::errc::ok ||
-        next.lease_id == 0 ||
-        !ValidateWeightRevisionIdentity(next.identity).ok() ||
-        !IsValidWeightComponent(next.holder) || next.expires_at_ms == 0 ||
-        next.fenced_metadata_generation == 0 ||
-        NormalizeTenantId(entry.tenant_id) != next.identity.tenant_id ||
-        entry.object_key != MakeWeightLeaseMetadataKey(next.lease_id)) {
+        upsert.last_accessed_at_ms == 0 || upsert.lease.lease_id == 0 ||
+        !ValidateWeightRevisionIdentity(upsert.lease.identity).ok() ||
+        !IsValidWeightComponent(upsert.lease.holder) ||
+        upsert.lease.expires_at_ms == 0 ||
+        upsert.lease.fenced_metadata_generation == 0 ||
+        NormalizeTenantId(entry.tenant_id) != upsert.lease.identity.tenant_id ||
+        entry.object_key != MakeWeightLeaseMetadataKey(upsert.lease.lease_id)) {
         LOG(ERROR) << "OpLogApplier: invalid weight lease upsert, key="
                    << entry.object_key << ", sequence_id=" << entry.sequence_id;
+        return false;
+    }
+    const auto& next = upsert.lease;
+    const auto revision = metadata_store_->GetWeightMetadata(next.identity);
+    if (!revision.has_value() ||
+        revision->metadata_generation < next.fenced_metadata_generation ||
+        upsert.last_accessed_at_ms < revision->created_at_ms) {
+        LOG(ERROR) << "OpLogApplier: weight lease references missing or stale "
+                      "revision, id="
+                   << next.lease_id;
         return false;
     }
     if (metadata_store_->GetWeightLeaseTombstone(next.lease_id).has_value()) {
@@ -432,37 +463,38 @@ bool OpLogApplier::ApplyWeightLeaseUpsert(const OpLogEntry& entry) {
         return false;
     }
     const auto current = metadata_store_->GetWeightLease(next.lease_id);
+    bool lease_applied = false;
     if (!current.has_value()) {
-        const auto revision = metadata_store_->GetWeightMetadata(next.identity);
-        if (!revision.has_value() ||
-            revision->metadata_generation != next.fenced_metadata_generation) {
+        if (revision->metadata_generation != next.fenced_metadata_generation) {
             LOG(ERROR)
                 << "OpLogApplier: new weight lease references stale revision, "
                 << "id=" << next.lease_id;
             return false;
         }
-        return metadata_store_->PutWeightLease(next);
+        lease_applied = metadata_store_->PutWeightLease(next);
+    } else if (*current == next) {
+        lease_applied = true;
+    } else {
+        if (current->identity != next.identity ||
+            current->holder != next.holder ||
+            current->fenced_metadata_generation !=
+                next.fenced_metadata_generation ||
+            next.expires_at_ms < current->expires_at_ms) {
+            LOG(ERROR) << "OpLogApplier: conflicting weight lease upsert, id="
+                       << next.lease_id;
+            return false;
+        }
+        lease_applied = metadata_store_->PutWeightLease(next);
     }
-    if (*current == next) {
+    if (!lease_applied) {
+        return false;
+    }
+    if (upsert.last_accessed_at_ms <= revision->last_accessed_at_ms) {
         return true;
     }
-    if (current->identity != next.identity || current->holder != next.holder ||
-        current->fenced_metadata_generation !=
-            next.fenced_metadata_generation ||
-        next.expires_at_ms < current->expires_at_ms) {
-        LOG(ERROR) << "OpLogApplier: conflicting weight lease upsert, id="
-                   << next.lease_id;
-        return false;
-    }
-    const auto revision = metadata_store_->GetWeightMetadata(next.identity);
-    if (!revision.has_value() ||
-        revision->metadata_generation < next.fenced_metadata_generation) {
-        LOG(ERROR) << "OpLogApplier: renewed weight lease references missing "
-                      "revision, id="
-                   << next.lease_id;
-        return false;
-    }
-    return metadata_store_->PutWeightLease(next);
+    auto accessed = *revision;
+    accessed.last_accessed_at_ms = upsert.last_accessed_at_ms;
+    return metadata_store_->PutWeightMetadata(accessed);
 }
 
 bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
@@ -497,6 +529,64 @@ bool OpLogApplier::ApplyWeightLeaseDelete(const OpLogEntry& entry) {
     return metadata_store_->RemoveWeightLease(
         deletion.lease_id, deletion.identity,
         deletion.fenced_metadata_generation);
+}
+
+bool OpLogApplier::ApplyWeightLineageUpsert(const OpLogEntry& entry) {
+    auto reject = [&](const char* reason) {
+        LOG(ERROR) << "OpLogApplier: " << reason << ", key=" << entry.object_key
+                   << ", sequence_id=" << entry.sequence_id;
+        return false;
+    };
+    WeightLineageUpsertOp upsert;
+    if (struct_pack::deserialize_to(upsert, entry.payload) !=
+            struct_pack::errc::ok ||
+        !ValidateWeightLineageMetadata(upsert.lineage).ok() ||
+        NormalizeTenantId(entry.tenant_id) !=
+            upsert.lineage.identity.tenant_id ||
+        entry.object_key !=
+            MakeWeightLineageMetadataKey(upsert.lineage.identity)) {
+        return reject("invalid weight lineage upsert");
+    }
+    const auto& next = *upsert.lineage.latest_claim;
+    const bool initial = next.phase == WeightUpsertPhase::PREPARING_TARGET ||
+                         next.phase == WeightUpsertPhase::DELETING_BASE;
+    const auto current =
+        metadata_store_->GetWeightLineage(upsert.lineage.identity);
+    if (!current.has_value()) {
+        if (!initial || upsert.lineage.lineage_metadata_generation != 1) {
+            return reject("invalid initial weight lineage");
+        }
+        return metadata_store_->PutWeightLineage(upsert.lineage) ||
+               reject("failed to store initial weight lineage");
+    }
+    if (*current == upsert.lineage) {
+        return true;
+    }
+    if (!CanAdvanceWeightMetadataGeneration(
+            current->lineage_metadata_generation) ||
+        upsert.lineage.lineage_metadata_generation !=
+            current->lineage_metadata_generation + 1 ||
+        upsert.lineage.committed_weight_generation <
+            current->committed_weight_generation) {
+        return reject("stale weight lineage upsert");
+    }
+    if (!current->latest_claim) {
+        return reject("missing previous weight upsert claim");
+    }
+    const auto& previous = *current->latest_claim;
+    if (SameWeightUpsertRequest(previous, next)) {
+        if (previous.created_at_ms != next.created_at_ms ||
+            !IsValidUpsertPhaseTransition(previous.phase, next.phase,
+                                          next.mode)) {
+            return reject("invalid weight upsert phase transition");
+        }
+    } else if (!IsTerminalWeightUpsertPhase(previous.phase) || !initial ||
+               next.base_identity.weight_generation !=
+                   current->committed_weight_generation) {
+        return reject("conflicting weight upsert claim");
+    }
+    return metadata_store_->PutWeightLineage(upsert.lineage) ||
+           reject("failed to store weight lineage");
 }
 
 const StandbySegmentRegistry& OpLogApplier::GetSegmentRegistry() const {

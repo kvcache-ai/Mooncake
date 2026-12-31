@@ -4,6 +4,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -78,6 +79,71 @@ class OffloadOnEvictTest : public ::testing::Test {
     }
 };
 
+// An offload in flight holds its key's one memory replica, which leaves
+// memory eviction nothing to release: the key's eviction index leaves it out
+// from the write that queues the offload until the write that ends it (the
+// copy lands, fails or expires), so eviction rounds do not lock and skip it
+// meanwhile. A write that leaves the offload in flight, such as the expiry
+// sweep every round opens with, leaves the key out too.
+TEST_F(OffloadOnEvictTest, AnInFlightOffloadLeavesItsKeyOutOfTheIndex) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;  // PutEnd queues it.
+    config.default_kv_lease_ttl = 0;
+    config.put_start_release_timeout_sec = 60;
+    auto service = std::make_unique<MasterService>(config);
+    MasterServiceTestPeer peer(*service);
+    // The test drives every round.
+    peer.EvictionRunning(*service).store(false, std::memory_order_relaxed);
+    if (peer.EvictionThread(*service).joinable()) {
+        peer.EvictionThread(*service).join();
+    }
+    auto ctx = PrepareSegment(*service, "test_segment", kDefaultSegmentBase,
+                              16 * 1024 * 1024);
+    ASSERT_TRUE(service->MountLocalDiskSegment(ctx.client_id, true));
+    std::vector<std::string> keys;
+    for (int i = 0; i < 4; ++i) {
+        keys.push_back("in_flight_" + std::to_string(i));
+        PutObject(*service, ctx.client_id, keys.back());
+    }
+    // Every look at the index is as of one time, by which every lease ran
+    // out.
+    const auto at = std::chrono::system_clock::now();
+    const auto due = [&] {
+        auto due = peer.DueEvictionKeysForTesting(TenantId::Default(), at);
+        std::sort(due.begin(), due.end());
+        return due;
+    };
+    const auto memory_replicas = [&] {
+        size_t count = 0;
+        for (const auto& listed :
+             service->BatchGetReplicaListForAdmin(keys, TenantId::Default())) {
+            if (listed) {
+                for (const auto& replica : listed->replicas) {
+                    count += replica.is_memory_replica();
+                }
+            }
+        }
+        return count;
+    };
+    EXPECT_TRUE(due().empty());
+
+    // A round, which opens with the sweep, finds nothing to take.
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_TRUE(due().empty());
+    EXPECT_EQ(memory_replicas(), keys.size());
+
+    // A sweep that ends nothing leaves them out.
+    peer.DiscardExpiredForTesting(at);
+    EXPECT_TRUE(due().empty());
+
+    // A sweep that ends the expired offloads lets go of the replicas, under
+    // each key's write lock, which files the keys by their leases again.
+    peer.DiscardExpiredForTesting(at + std::chrono::minutes(2));
+    EXPECT_EQ(due(), keys);
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_EQ(memory_replicas(), 0u);
+}
+
 // =============================================================================
 // UpsertStart interaction with an outstanding offload task.
 //
@@ -96,8 +162,8 @@ TEST_F(OffloadOnEvictTest, UpsertPreemptsQueuedOffloadWithOffloadOnEvict) {
     // PutEnd.
     const uint64_t kv_lease_ttl = 500;
     MasterServiceConfig config;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     config.default_kv_lease_ttl = kv_lease_ttl;
     auto service = std::make_unique<MasterService>(config);
 

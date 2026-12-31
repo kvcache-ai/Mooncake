@@ -1,161 +1,46 @@
-"""Deterministic KV tensors and a minimal byte backend for reshard tests."""
+"""Independent small tensor fixture; physical order varies without registering layouts."""
 
-import ctypes
-import struct
+from itertools import product
+from math import prod
 
-from mooncake.reshard.kv_cache import (
-    KVCacheComponent,
-    KVCacheRegisteredRegion,
-    KVCacheResolvedRange,
-    KVCacheStoreFormat,
-    KVCacheStoreManifest,
-    KVCacheStoreRuntimeBinding,
-    plan_kv_cache_store_upload,
-)
-from test_kv_cache_reshard import _placement
+from mooncake.reshard.kv_cache import ByteSlice, ObjectGeometry
 
-FORMATS = tuple(KVCacheStoreFormat)
+SHAPE = (4, 4, 4, 2)
+ORDERS = ((0, 1, 2, 3), (1, 0, 2, 3), (2, 1, 0, 3), (2, 3, 0, 1))
 
 
-def _layout(tp=1, layers=((0, 1), (2, 3)), fmt=FORMATS[0]):
-    return plan_kv_cache_store_upload(
-        _placement("first", layers, tp), object_format=fmt
-    ).layout
+def packed_steps(shape, order):
+    n = 2
+    steps = [0] * len(shape)
+    for i in reversed(order):
+        steps[i] = n
+        n *= shape[i]
+    return tuple(steps)
 
 
-def _manifest(layout=None):
-    return KVCacheStoreManifest(
-        "cache", "model", "revision", "semantic", layout or _layout()
-    )
+def value(coord):
+    layer, t, h, d = coord
+    return (1000 * layer + 100 * t + 10 * h + d).to_bytes(2, "little")
 
 
-def _offset(fmt, token, layer, head, layers, heads, tokens, head_bytes):
-    # Independent row-major tensor indexing; do not use production strides.
-    if fmt is KVCacheStoreFormat.PLHD:
-        return ((token * layers + layer) * heads + head) * head_bytes
-    if fmt is KVCacheStoreFormat.LPHD:
-        return ((layer * tokens + token) * heads + head) * head_bytes
-    return ((head * tokens + token) * layers + layer) * head_bytes
-
-
-def _reference(layout, layer_ids, head_start, head_count, component):
-    d = layout.descriptor
-    dim = d.key_head_dim if component is KVCacheComponent.KEY else d.value_head_dim
-    result = bytearray(len(layer_ids) * d.page_size * head_count * dim * d.itemsize)
-    for t in range(d.page_size):
-        for local_layer, layer in enumerate(layer_ids):
-            for h in range(head_count):
-                off = _offset(
-                    layout.object_format,
-                    t,
-                    local_layer,
-                    h,
-                    len(layer_ids),
-                    head_count,
-                    d.page_size,
-                    dim * d.itemsize,
+def build(order, boxes, *, pad=0, fill=True):
+    bufs = []
+    pieces = []
+    for i, (origin, shape) in enumerate(boxes):
+        steps = packed_steps(shape, order)
+        buffer = bytearray([255]) * (pad + prod(shape) * 2 + pad)
+        if fill:
+            for pos in product(*(range(n) for n in shape)):
+                offset = pad + sum(x * y for x, y in zip(pos, steps))
+                buffer[offset : offset + 2] = value(
+                    tuple(a + b for a, b in zip(origin, pos))
                 )
-                for x in range(dim):
-                    value = layer * 1000 + t * 50 + (head_start + h) * 8 + x
-                    if component is KVCacheComponent.VALUE:
-                        value += 20000
-                    struct.pack_into("<H", result, off + 2 * x, value)
-    return result
+        bufs.append(buffer)
+        pieces.append(ByteSlice(origin, shape, pad, steps, i))
+    return ObjectGeometry(SHAPE, 2, tuple(map(len, bufs)), tuple(pieces)), bufs
 
 
-def memory_binding(
-    placement,
-    participant,
-    fmt,
-    pages,
-    operation,
-    *,
-    fill=True,
-    endpoint="local",
-    allocator=None,
-    page_salts=None,
-):
-    part = placement.part(participant)
-    d = placement.descriptor
-    layout = plan_kv_cache_store_upload(placement, object_format=fmt).layout
-    regions, ranges, buffers, expected = [], [], [], []
-    for page in range(pages):
-        for component in d.components:
-            data = _reference(
-                layout, part.layer_ids, part.head_start, part.head_count, component
-            )
-            # Keep page contents distinguishable, while preserving width and shape.
-            data = bytes(
-                (b + (page if page_salts is None else page_salts[page])) % 256
-                for b in data
-            )
-            if allocator is None:
-                buffer = ctypes.create_string_buffer(
-                    data if fill else bytes(len(data)), len(data)
-                )
-            else:
-                address = allocator(len(data))
-                assert address
-                buffer = (ctypes.c_char * len(data)).from_address(address)
-                ctypes.memmove(address, data if fill else bytes(len(data)), len(data))
-            buffers.append(buffer)
-            expected.append(data)
-            region_id = f"page-{page}-{component.value}"
-            regions.append(
-                KVCacheRegisteredRegion(
-                    region_id, endpoint, ctypes.addressof(buffer), len(data)
-                )
-            )
-            dim = (
-                d.key_head_dim
-                if component is KVCacheComponent.KEY
-                else d.value_head_dim
-            )
-            width = dim * d.itemsize
-            layers, heads, tokens = len(part.layer_ids), part.head_count, d.page_size
-            if fmt is KVCacheStoreFormat.PLHD:
-                layer_stride, token_stride, head_stride = (
-                    heads * width,
-                    layers * heads * width,
-                    width,
-                )
-            elif fmt is KVCacheStoreFormat.LPHD:
-                layer_stride, token_stride, head_stride = (
-                    tokens * heads * width,
-                    heads * width,
-                    width,
-                )
-            else:
-                layer_stride, token_stride, head_stride = (
-                    width,
-                    layers * width,
-                    tokens * layers * width,
-                )
-            for local_layer, layer in enumerate(part.layer_ids):
-                for h in range(heads) if fmt is KVCacheStoreFormat.HPLD else (0,):
-                    ranges.append(
-                        KVCacheResolvedRange(
-                            layer,
-                            component,
-                            page * tokens,
-                            tokens,
-                            part.head_start + h,
-                            1 if fmt is KVCacheStoreFormat.HPLD else heads,
-                            region_id,
-                            local_layer * layer_stride + h * head_stride,
-                            token_stride,
-                            head_stride,
-                        )
-                    )
-    binding = KVCacheStoreRuntimeBinding(
-        operation,
-        placement.resource_id,
-        placement.placement_id,
-        placement.digest,
-        "instance",
-        placement.revision,
-        part.participant_id,
-        tuple(regions),
-        tuple(ranges),
-    )
-    return binding, buffers, expected
+SOURCE = [
+    ((start, 0, 0, 0), (count, 4, 4, 2)) for start, count in ((0, 1), (1, 2), (3, 1))
+]
+TARGET = [((layer, 0, h, 0), (2, 4, 2, 2)) for layer in (0, 2) for h in (0, 2)]

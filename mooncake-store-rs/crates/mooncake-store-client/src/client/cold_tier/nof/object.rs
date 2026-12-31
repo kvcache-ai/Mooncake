@@ -9,7 +9,7 @@ pub struct NofObjectLimits {
 }
 
 impl NofObjectLimits {
-    pub(crate) fn validate(self) -> Result<Self> {
+    pub(super) fn validate(self) -> Result<Self> {
         if self.max_value_size == 0 || self.max_key_size == 0 {
             return Err(StoreError::InvalidState(
                 "NoF object backing must advertise non-zero key/value limits".to_string(),
@@ -61,7 +61,7 @@ pub trait NofObjectDelete: Send + Sync {
     fn delete_object(&self, namespace: &NamespaceScope, key: &str) -> Result<NofObjectState<()>>;
 }
 
-pub(crate) fn repeated_error<T>(len: usize, error: StoreError) -> Vec<Result<T>> {
+pub(super) fn repeated_error<T>(len: usize, error: StoreError) -> Vec<Result<T>> {
     std::iter::repeat_with(|| Err(error.clone()))
         .take(len)
         .collect()

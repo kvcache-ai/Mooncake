@@ -123,6 +123,29 @@ if(WITH_TE)
     endif()
   endif()
 
+  if(BUILD_UNIT_TESTS)
+    set(_mc_py_test_ld_dirs "$<TARGET_FILE_DIR:transfer_engine>")
+    if(USE_TENT)
+      list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:tent_metrics>")
+    endif()
+    list(APPEND _mc_py_test_ld_dirs "$<TARGET_FILE_DIR:asio_shared>")
+    if(USE_ETCD AND NOT USE_ETCD_LEGACY)
+      list(APPEND _mc_py_test_ld_dirs
+           "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    endif()
+    list(JOIN _mc_py_test_ld_dirs ":" _mc_py_test_ld_path)
+    set(_mc_py_test_ld_path "${_mc_py_test_ld_path}:$ENV{LD_LIBRARY_PATH}")
+    add_test(
+      NAME classic_python_batch_status_timeout_test
+      COMMAND
+        ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_FORCE_TCP=1
+        MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 PYTHONPATH=$<TARGET_FILE_DIR:engine>
+        LD_LIBRARY_PATH=${_mc_py_test_ld_path} ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_status_timeout_boundary.py)
+    set_tests_properties(classic_python_batch_status_timeout_test
+                         PROPERTIES TIMEOUT 60)
+  endif()
+
   if(BUILD_UNIT_TESTS AND USE_TENT)
     add_test(
       NAME tent_python_send_probe_test
@@ -130,7 +153,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_send_probe.py)
     add_test(
@@ -139,7 +162,7 @@ if(WITH_TE)
         ${CMAKE_COMMAND} -E env MC_USE_TENT=1 MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
         "MC_TENT_CONF={\"transports\":{\"rdma\":{\"enable\":false},\"tcp\":{\"enable\":true},\"gds\":{\"enable\":false},\"shm\":{\"enable\":false}}}"
         PYTHONPATH=$<TARGET_FILE_DIR:engine>
-        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$ENV{LD_LIBRARY_PATH}
+        LD_LIBRARY_PATH=$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}
         ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tent_first_buffer.py)
     set_tests_properties(tent_python_first_buffer_test PROPERTIES TIMEOUT 60)
@@ -184,10 +207,8 @@ if(USE_UBSHMEM)
 endif()
 
 if(WITH_STORE)
-  if(USE_CUDA)
-    add_subdirectory(../mooncake-store/src/engram
-                     ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
-  endif()
+  add_subdirectory(../mooncake-store/src/engram
+                   ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
   nanobind_add_module(
     store
     ${MOONCAKE_NANOBIND_ABI}
@@ -196,10 +217,17 @@ if(WITH_STORE)
     store/store_py.cpp
     store/buffer_pool.cpp
     integration_utils.h)
+  if(TARGET mooncake_compression)
+    target_link_libraries(store PRIVATE mooncake_compression)
+    target_compile_definitions(store PRIVATE MOONCAKE_STORE_COMPRESSION)
+  endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
-  # transfer_engine provides TENT through tent_link_group. Linking tent
-  # directly would move its dependencies outside that archive rescan group.
+  if(COMMAND mooncake_set_heavy_compile_target)
+    mooncake_set_heavy_compile_target(store)
+  endif()
+  # transfer_engine provides TENT (tent_shared or tent_link_group). Linking
+  # static tent directly here would duplicate TENT singletons across DSOs.
   if(USE_ASCEND_DIRECT)
     target_link_libraries(
       store PUBLIC ascendcl transfer_engine glog::glog gflags::gflags
@@ -209,6 +237,28 @@ if(WITH_STORE)
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
   endif()
+
+  if(BUILD_UNIT_TESTS)
+    find_package(
+      Python3
+      COMPONENTS Development.Embed
+      REQUIRED)
+    add_executable(store_key_py_test tests/store_key_py_test.cpp)
+    target_include_directories(store_key_py_test
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # nanobind has no pybind11-style embed target; build a static helper and
+    # initialize the interpreter with the CPython C API in the test.
+    # Target name must end in "-static": nanobind_build_library keys off the
+    # name (a STATIC keyword is ignored) to choose static vs shared. Static
+    # avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
+    # otherwise fails to link/start when that .so is missing or dropped by lld).
+    # The test also registers an empty NB_MODULE and imports it after
+    # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
+    nanobind_build_library(store_key_py_nanobind-static)
+    target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
+                                                    Python3::Python)
+    add_test(NAME store_key_py_test COMMAND store_key_py_test)
+  endif()
 endif()
 
 if(WITH_CONDUCTOR)
@@ -217,6 +267,20 @@ if(WITH_CONDUCTOR)
   target_link_libraries(_conductor PRIVATE conductor_cpp_core glog::glog)
   install(TARGETS _conductor LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                                      COMPONENT python)
+endif()
+
+# Some glog packages link nongnu libunwind. If libunwind appears ahead of
+# libgcc_s in DT_NEEDED on Linux/GNU, __cxa_throw can resolve
+# _Unwind_RaiseException into libunwind and segfault inside libgcc_s's
+# personality routine (observed on Ubuntu 22.04 x86_64 Python 3.14 wheels).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  foreach(_py_ext IN ITEMS engine store _conductor)
+    if(TARGET ${_py_ext})
+      target_link_options(
+        ${_py_ext} PRIVATE
+        "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
+    endif()
+  endforeach()
 endif()
 
 if(NOT SKBUILD)
@@ -272,6 +336,12 @@ if(WITH_TE)
     COMPONENT python)
 endif()
 
+# Keep Engram available in both direct CMake installs and PEP 517 wheels.
+install(
+  FILES "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/engram.py"
+  DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+  COMPONENT python)
+
 # scikit-build-core consumes these legacy modules through python/CMakeLists.txt.
 # Retain the direct CMake install surface only outside PEP 517 builds.
 if(NOT SKBUILD)
@@ -291,6 +361,13 @@ if(NOT SKBUILD)
   install(
     DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/store/"
     DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/store"
+    COMPONENT python
+    FILES_MATCHING
+    PATTERN "*.py")
+
+  install(
+    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/compression/"
+    DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/compression"
     COMPONENT python
     FILES_MATCHING
     PATTERN "*.py")
@@ -335,12 +412,18 @@ endif()
 if(WITH_TE)
   install(TARGETS engine LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                                  COMPONENT python)
-  # Co-locate libtent_metrics.so with the Python C extensions so engine.so and
-  # _store.so resolve it via $ORIGIN RPATH. The shared TentMetrics singleton
-  # must be loadable wherever the extensions are installed; otherwise `import
-  # mooncake.engine` / `mooncake.store` fails with a missing library.
+endif()
+
+if(WITH_TE OR WITH_STORE)
+  # Co-locate libtent_metrics.so and libtent_shared.so with the Python C
+  # extensions so engine.so and _store.so resolve them via $ORIGIN RPATH and
+  # share one process-wide TENT runtime and metrics singleton.
   if(TARGET tent_metrics)
     install(TARGETS tent_metrics
+            LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
+  endif()
+  if(TARGET tent_shared)
+    install(TARGETS tent_shared
             LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR} COMPONENT python)
   endif()
 endif()
@@ -348,15 +431,15 @@ endif()
 if(WITH_EP)
   install(TARGETS _ep LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                               COMPONENT python)
-  if(USE_CUDA)
-    install(
-      FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
-      DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
-      COMPONENT python)
+  if(USE_CUDA OR USE_MUSA)
+    if(USE_CUDA)
+      install(
+        FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
+        DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
+        COMPONENT python)
+    endif()
 
-    # The CUDA EP JIT runs nvcc on the user's machine, so nvcc needs the kernel
-    # headers there too. Put them in the wheel, in a mooncake_ep_jit/ directory
-    # next to libmooncake_ep_device.so.
+    # Runtime EP JIT compilers need the kernel headers after installation.
     install(
       DIRECTORY "${CMAKE_BINARY_DIR}/mooncake_ep_jit/"
       DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/mooncake_ep_jit"

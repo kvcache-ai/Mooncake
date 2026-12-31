@@ -1,9 +1,12 @@
 #pragma once
 
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <variant>
@@ -11,6 +14,8 @@
 #include "conductor/common/types.h"
 
 namespace mooncake::conductor::prefixindex {
+
+struct CacheLayout;
 
 struct ContextKey {
     std::string tenant_id;
@@ -51,6 +56,11 @@ struct SharedObjectOwner {
 // A storage medium does not imply that another engine can access it.
 using TierOwner = std::variant<EngineOwner, SharedObjectOwner>;
 
+// How vLLM extra keys enter block hashes. vLLM < v0.31 hashes bare strings;
+// v0.31 and later hashes tagged tuples such as ("cache_salt", salt).
+// Conductor picks the format from the engine version detected at startup.
+enum class VllmExtraKeyFormat { kUntagged, kTagged };
+
 struct EngineRegistration {
     ContextKey context;
     HashProfile profile;
@@ -59,6 +69,11 @@ struct EngineRegistration {
     int64_t effective_block_size = 0;
     std::optional<int64_t> cache_group;
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;
+    std::shared_ptr<const CacheLayout> layout;
+    std::set<std::string> readable_domains;
+    // nullopt when no engine version was detected: the context's format, or
+    // kUntagged for a new context, applies.
+    std::optional<VllmExtraKeyFormat> extra_key_format;
 };
 
 struct EngineMutation {
@@ -68,6 +83,8 @@ struct EngineMutation {
     int64_t effective_block_size = 0;
     std::optional<int64_t> cache_group;
     StorageTier tier = StorageTier::kDevice;
+    // vLLM only: tokens after each block that its hash also covers.
+    size_t hash_lookahead_tokens = 0;
 };
 
 struct SharedMutation {

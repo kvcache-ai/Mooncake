@@ -16,8 +16,10 @@
 #define RDMA_TRANSPORT_H_
 
 #include <infiniband/verbs.h>
+#include <poll.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -32,12 +34,14 @@
 
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/rdma_transport/rdma_registration_lease.h"
 #include "transport/transport.h"
 
 namespace mooncake {
 
 struct DmabufExport;
 class RdmaContext;
+class RdmaDcContext;
 class RdmaEndPoint;
 class TransferMetadata;
 class RdmaTransportTestPeer;
@@ -45,6 +49,7 @@ class WorkerPool;
 
 class RdmaTransport : public Transport {
     friend class RdmaContext;
+    friend class RdmaDcContext;
     friend class RdmaEndPoint;
     friend class RdmaTransportTestPeer;
     friend class RdmaNotificationTestPeer;
@@ -73,6 +78,13 @@ class RdmaTransport : public Transport {
     // was posted locally, not that the remote application consumed it.
     int sendNativeNotify(const std::string &peer_server_name,
                          const TransferMetadata::NotifyDesc &notify);
+
+    // The engine's setRdmaNotifyEnabled() value, set by MultiTransport before
+    // install(); unset follows MC_RDMA_NOTIFY_ENABLED.
+    void setNotifyEnabled(std::optional<bool> enabled) {
+        notify_enabled_ = enabled;
+    }
+    bool notifyEnabled() const;
 
     // HugeTLB host memory is tried over the caller's own range first; only an
     // EINVAL from ibv_reg_mr (a hugetlb VMA cannot be split for the
@@ -120,6 +132,10 @@ class RdmaTransport : public Transport {
     void markPendingRepublish(uint64_t addr, std::vector<uint64_t> keys);
     void clearPending(uint64_t addr);
 
+    static void releaseSliceRegistrationLease(Slice *slice);
+    static bool acquireSliceRegistrationLease(Slice *slice,
+                                              RdmaRegistrationLease *lease);
+
     // amdgpu before 6.19.14 charges a NIC's dma-buf pin of KFD-allocated VRAM
     // against the KFD free pool a second time; only pins taken through its
     // peer-memory client are offset. Holding one such pin per allocation keeps
@@ -156,7 +172,8 @@ class RdmaTransport : public Transport {
     int allocateLocalSegmentID();
 
     int refreshLocalDeviceDesc(const std::string &device_name, uint32_t lid,
-                               const std::string &gid);
+                               const std::string &gid, uint32_t dct_num = 0,
+                               uint64_t dc_key = 0);
 
     // Pre-touches through context_list_[context_index], which must be a NIC
     // the buffer is being registered on.
@@ -184,6 +201,21 @@ class RdmaTransport : public Transport {
     int startHandshakeDaemon(std::string &local_server_name);
 
     void notifyWorkerThread();
+    void stopNotifyWorker();
+
+   protected:
+    // The notification workers of rdma and rdma_twosided keep their polling
+    // loop for kNotifyPollWindow after a completion, so notifications that
+    // follow each other are served as before; 100 ms is also the data
+    // workers' default idle spin (MC_RDMA_WORKER_IDLE_SPIN_US). Then they
+    // sleep until a CQ event, the eventfd written on stop, or
+    // kNotifyWaitTimeoutMs.
+    static constexpr auto kNotifyPollWindow = std::chrono::milliseconds(100);
+    static constexpr int kNotifyWaitTimeoutMs = 100;
+    // Waits in poll() until one of `fds` is readable or kNotifyWaitTimeoutMs
+    // passes. False when the worker has to poll its CQs from now on: poll()
+    // failed with an error other than EINTR, or reported one on an fd.
+    static bool waitForNotifyEvents(pollfd *fds, size_t count);
 
    public:
     // MC_RDMA_WRITE_PREFER_DEST_NIC: selectDevice() on the peer for a WRITE's
@@ -227,12 +259,17 @@ class RdmaTransport : public Transport {
         return context_list_;
     }
 
+    // After publishing cancellation, wait out workers already posting to a QP.
+    void synchronizePosts() const;
+
     bool supportsParallelBatchSubmit() const override { return true; }
 
    private:
     std::vector<std::shared_ptr<RdmaContext>> context_list_;
     std::atomic<bool> notify_running_{false};
     std::thread notify_worker_;
+    int notify_wakeup_fd_ = -1;
+    std::optional<bool> notify_enabled_;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     enum class ClassicCongestionControlMode {
         kUninitialized = -1,
@@ -319,6 +356,13 @@ class RdmaTransport : public Transport {
     std::mutex pending_cleanup_mutex_;
     std::unordered_set<uint64_t> pending_dereg_;
     std::unordered_map<uint64_t, std::vector<uint64_t>> pending_republish_;
+
+    std::mutex registration_leases_mutex_;
+    std::unordered_map<uint64_t,
+                       std::vector<std::shared_ptr<RdmaRegistrationLease>>>
+        registration_leases_;
+    static constexpr int64_t kUnregisterDrainTimeoutMs = 5000;
+    int64_t unregister_drain_timeout_ms_ = kUnregisterDrainTimeoutMs;
 
     struct KfdPinAnchor {
         ibv_mr *mr = nullptr;

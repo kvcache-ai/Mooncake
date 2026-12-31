@@ -276,7 +276,11 @@ TEST_F(MasterServiceTest, GroupedLeaseRefreshNearExpiryProtectsCurrentMembers) {
 TEST_F(MasterServiceTest, GroupedEvictionSkipsUnsafeMembersAndEvictsSafePeers) {
     constexpr size_t kSegmentSize = 4 * 1024 * 1024;
     constexpr size_t kObjectSize = 2 * 1024 * 1024;
-    std::unique_ptr<MasterService> service_(new MasterService());
+    auto service_config = MasterServiceConfig::builder()
+                              .set_eviction_high_watermark_ratio(1.0)
+                              .build();
+    std::unique_ptr<MasterService> service_(new MasterService(service_config));
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     [[maybe_unused]] const auto context =
         PrepareSimpleSegment(*service_, "grouped_mixed_safety_segment",
                              kDefaultSegmentBase, kSegmentSize);
@@ -399,6 +403,16 @@ TEST_F(MasterServiceTest,
                          TenantId::Default(), 3 * kObjectSize, trigger_config);
     ASSERT_FALSE(trigger.has_value());
     EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, trigger.error());
+    // Stop the background eviction worker and drive an explicit eviction pass
+    // synchronously so the managed-weight skip assertion is deterministic and
+    // the allocation-failure wakeup from `trigger` cannot race against the
+    // ordinary-object removal assertions below.
+    MasterServiceTestPeer peer(service);
+    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+    if (peer.EvictionThread(service).joinable()) {
+        peer.EvictionThread(service).join();
+    }
+    peer.RunBatchEvictForTesting(1.0, 1.0);
     EXPECT_TRUE(
         service.ExistKey(payload_key, TenantId::Default()).value_or(false));
     EXPECT_TRUE(
@@ -516,6 +530,7 @@ TEST_F(MasterServiceTest, TryEvictLeasedObject) {
                               .set_default_kv_lease_ttl(kv_lease_ttl)
                               .build();
     std::unique_ptr<MasterService> service_(new MasterService(service_config));
+    ASSERT_EQ(ErrorCode::OK, service_->Start());
     const UUID client_id = generate_uuid();
     constexpr size_t buffer = 0x300000000;
     constexpr size_t size = 1024 * 1024 * 16;

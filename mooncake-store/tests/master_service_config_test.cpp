@@ -146,12 +146,26 @@ TEST_F(MetricsBootstrapConfigTest, RejectsOutOfRangeCommandLinePort) {
                  std::invalid_argument);
 }
 
-TEST(MasterServiceConfigTest, OplogBatchMaxEntriesDefaultsTo1024) {
-    MasterConfig master_config;
-    EXPECT_EQ(1024u, master_config.oplog_batch_max_entries);
+TEST(MasterServiceConfigTest, StandbyPollPageSizeDefaultsAndPropagates) {
+    MasterConfig master_config{};
+    EXPECT_EQ(256u, master_config.oplog_standby_max_batches_per_poll);
 
-    MasterServiceConfig service_config;
-    EXPECT_EQ(1024u, service_config.oplog_batch_max_entries);
+    MasterServiceSupervisorConfig defaults(master_config);
+    EXPECT_EQ(256u, defaults.oplog_standby_max_batches_per_poll);
+
+    master_config.oplog_standby_max_batches_per_poll = 256;
+    MasterServiceSupervisorConfig configured(master_config);
+    EXPECT_EQ(256u, configured.oplog_standby_max_batches_per_poll);
+
+    WrappedMasterServiceConfig wrapped(configured, 1);
+    MasterServiceConfig service_config(wrapped);
+    EXPECT_EQ(256u, wrapped.oplog_standby_max_batches_per_poll);
+    EXPECT_EQ(256u, service_config.oplog_standby_max_batches_per_poll);
+
+    const auto built = MasterServiceConfig::builder()
+                           .set_oplog_standby_max_batches_per_poll(64)
+                           .build();
+    EXPECT_EQ(64u, built.oplog_standby_max_batches_per_poll);
 }
 
 TEST(MasterServiceConfigTest, OpLogPruningDefaultsPropagateToSupervisor) {
@@ -176,20 +190,6 @@ TEST(MasterServiceConfigTest, OpLogPruningDefaultsPropagateToSupervisor) {
                            .build();
     EXPECT_EQ(7u, built.oplog_prune_chunk_batch_count);
     EXPECT_EQ(19u, built.oplog_prune_max_batches_per_second);
-}
-
-TEST(MasterServiceConfigTest, OplogIsDisabledByDefault) {
-    MasterConfig master_config;
-    EXPECT_FALSE(master_config.enable_oplog);
-
-    MasterServiceConfig service_config;
-    EXPECT_FALSE(service_config.enable_oplog);
-}
-
-TEST(MasterServiceConfigTest, OplogBuilderOverrideIsRespected) {
-    auto config = MasterServiceConfig::builder().set_enable_oplog(true).build();
-
-    EXPECT_TRUE(config.enable_oplog);
 }
 
 TEST(MasterServiceConfigTest, OplogSnapshotDefaultsAndOverridesPropagate) {
@@ -267,23 +267,38 @@ TEST(MasterServiceConfigTest, OplogEnablementPropagatesToServingConfig) {
     EXPECT_TRUE(service_config.enable_oplog);
 }
 
-TEST(MasterServiceConfigTest, WeightCapabilityConfirmationPropagates) {
+TEST(MasterServiceConfigTest, WeightOpLogCapabilitiesPropagateIndependently) {
     MasterConfig master_config{};
     EXPECT_FALSE(master_config.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(master_config.weight_lineage_oplog_capability_confirmed);
     EXPECT_FALSE(
         MasterServiceConfig{}.weight_management_oplog_capability_confirmed);
-    master_config.weight_management_oplog_capability_confirmed = true;
-    MasterServiceSupervisorConfig supervisor_config(master_config);
-    WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
-    MasterServiceConfig service_config(wrapped_config);
-    EXPECT_TRUE(supervisor_config.weight_management_oplog_capability_confirmed);
-    EXPECT_TRUE(wrapped_config.weight_management_oplog_capability_confirmed);
-    EXPECT_TRUE(service_config.weight_management_oplog_capability_confirmed);
-    const auto built =
-        MasterServiceConfig::builder()
-            .set_weight_management_oplog_capability_confirmed(true)
-            .build();
-    EXPECT_TRUE(built.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(
+        MasterServiceConfig{}.weight_lineage_oplog_capability_confirmed);
+
+    for (bool management : {false, true}) {
+        for (bool lineage : {false, true}) {
+            master_config.weight_management_oplog_capability_confirmed =
+                management;
+            master_config.weight_lineage_oplog_capability_confirmed = lineage;
+            const auto check = [&](const auto& config) {
+                EXPECT_EQ(management,
+                          config.weight_management_oplog_capability_confirmed);
+                EXPECT_EQ(lineage,
+                          config.weight_lineage_oplog_capability_confirmed);
+            };
+            MasterServiceSupervisorConfig supervisor_config(master_config);
+            WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
+            check(supervisor_config);
+            check(wrapped_config);
+            check(MasterServiceConfig(wrapped_config));
+            check(MasterServiceConfig::builder()
+                      .set_weight_management_oplog_capability_confirmed(
+                          management)
+                      .set_weight_lineage_oplog_capability_confirmed(lineage)
+                      .build());
+        }
+    }
 }
 
 TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
@@ -311,23 +326,43 @@ TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
     EXPECT_EQ(8u, MasterServiceConfig(from_supervisor).eviction_worker_threads);
 }
 
-TEST(MasterServiceConfigTest, OplogBatchMaxEntriesBuilderOverrideRespected) {
-    auto config =
-        MasterServiceConfig::builder().set_oplog_batch_max_entries(17).build();
+TEST(MasterServiceConfigTest, OffloadOrderedBucketsPropagates) {
+    EXPECT_FALSE(MasterConfig{}.offload_ordered_buckets);
+    EXPECT_FALSE(MasterServiceConfig{}.offload_config.offload_ordered_buckets);
 
-    EXPECT_EQ(17u, config.oplog_batch_max_entries);
+    MasterConfig master_config{};
+    master_config.offload_ordered_buckets = true;
+    const WrappedMasterServiceConfig from_master(master_config, 1);
+    const MasterServiceSupervisorConfig supervisor_config(master_config);
+    const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
+
+    EXPECT_TRUE(supervisor_config.offload_ordered_buckets);
+    EXPECT_TRUE(from_master.offload_ordered_buckets);
+    EXPECT_TRUE(from_supervisor.offload_ordered_buckets);
+    EXPECT_TRUE(MasterServiceConfig(from_master)
+                    .offload_config.offload_ordered_buckets);
+    EXPECT_TRUE(MasterServiceConfig(from_supervisor)
+                    .offload_config.offload_ordered_buckets);
 }
 
-TEST(MasterServiceConfigTest,
-     RestoreRepairDurableTimeoutBuilderOverrideRespected) {
-    MasterServiceConfig defaults;
-    EXPECT_EQ(DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS,
-              defaults.restore_repair_durable_timeout_ms);
+TEST(MasterServiceConfigTest, DirectSsdModePropagates) {
+    EXPECT_FALSE(MasterConfig{}.direct_ssd_mode);
+    EXPECT_FALSE(MasterServiceConfig{}.direct_ssd_mode);
+    EXPECT_TRUE(MasterServiceConfig::builder()
+                    .set_direct_ssd_mode(true)
+                    .build()
+                    .direct_ssd_mode);
 
-    auto config = MasterServiceConfig::builder()
-                      .set_restore_repair_durable_timeout_ms(50)
-                      .build();
-    EXPECT_EQ(50u, config.restore_repair_durable_timeout_ms);
+    MasterConfig master_config{};
+    master_config.direct_ssd_mode = true;
+    const WrappedMasterServiceConfig from_master(master_config, 1);
+    const MasterServiceSupervisorConfig supervisor_config(master_config);
+    const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
+    EXPECT_TRUE(supervisor_config.direct_ssd_mode);
+    EXPECT_TRUE(from_master.direct_ssd_mode);
+    EXPECT_TRUE(from_supervisor.direct_ssd_mode);
+    EXPECT_TRUE(MasterServiceConfig(from_master).direct_ssd_mode);
+    EXPECT_TRUE(MasterServiceConfig(from_supervisor).direct_ssd_mode);
 }
 
 TEST(MasterServiceConfigTest, MetricsBootstrapConfigPropagatesToSupervisor) {

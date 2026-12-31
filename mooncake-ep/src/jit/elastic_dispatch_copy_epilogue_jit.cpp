@@ -24,8 +24,8 @@ static std::string elastic_dispatch_copy_epilogue_jit_source(
         << "#include "
         << "<elastic/mooncake_ep_elastic_dispatch_copy_epilogue.cuh>\n"
         << "\n"
-        << "extern \"C\" __global__ "
-        << "__launch_bounds__(" << num_warps << " * 32, 1)\n"
+        << "extern \"C\" __global__ " << "__launch_bounds__(" << num_warps
+        << " * 32, 1)\n"
         << "void " << kElasticDispatchCopyEpilogueJitEntryName << "(\n"
         << "    const mooncake::elastic::DispatchCopyEpilogueKernelArgs p) {\n"
         << "    mooncake::elastic::dispatch_copy_epilogue_kernel_impl<"
@@ -39,6 +39,8 @@ static std::string elastic_dispatch_copy_epilogue_jit_source(
     return source.str();
 }
 
+static constexpr int align_tma(int bytes) { return ((bytes + 31) / 32) * 32; }
+
 void launch_elastic_dispatch_copy_epilogue_jit(
     bool do_expand, bool cached_mode, int num_channels, int num_warps,
     int num_sms, int num_scaleout_ranks, int num_scaleup_ranks,
@@ -46,6 +48,26 @@ void launch_elastic_dispatch_copy_epilogue_jit(
     int num_experts, int num_topk, int smem_bytes,
     const elastic::DispatchCopyEpilogueKernelArgs& args, cudaStream_t stream) {
     static const int variant_identity = 0;
+
+    // Exact TMA-aligned dynamic shared memory required by
+    // TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t),
+    //             num_topk, true).get_num_bytes<true>() * num_warps.
+    constexpr int kSfPackBytes = 4;
+    constexpr int kTmaMbarrierBytes = 32;
+    const int metadata_bytes =
+        (3 * num_topk + 1) * static_cast<int>(sizeof(int));
+    const int required_smem_bytes =
+        num_warps *
+        (align_tma(num_hidden_bytes) + align_tma(num_sf_packs * kSfPackBytes) +
+         align_tma(metadata_bytes) + kTmaMbarrierBytes);
+    if (smem_bytes < 0 ||
+        (smem_bytes > 0 && smem_bytes < required_smem_bytes)) {
+        std::ostringstream message;
+        message << "elastic dispatch copy epilogue requires at least "
+                << required_smem_bytes << " bytes of dynamic shared memory, "
+                << "got smem_bytes=" << smem_bytes;
+        throw EPException("JIT", __FILE__, __LINE__, message.str());
+    }
 
     std::uint64_t key = kRuntimeKeySeed;
     key = runtime_key_mix(key, static_cast<std::uint64_t>(do_expand));
@@ -68,9 +90,10 @@ void launch_elastic_dispatch_copy_epilogue_jit(
     variant.runtime_key = key;
     variant.num_blocks = num_sms;
     variant.block_dim = num_warps * 32;
-    variant.dynamic_smem_bytes = smem_bytes;
+    variant.dynamic_smem_bytes = required_smem_bytes;
     variant.min_sm = 80;
-    variant.cooperative = true;
+    variant.cooperative = false;
+    variant.programmatic_stream_serialization = true;
 
     std::string error;
     JitKernelStatus status = launch_jit_kernel_cached(

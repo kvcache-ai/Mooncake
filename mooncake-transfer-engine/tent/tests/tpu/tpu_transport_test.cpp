@@ -31,9 +31,18 @@
 #include <dlfcn.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
 #include <vector>
+
+#include "tent/common/config.h"
+#ifdef USE_RDMA
+#include "tent/transport/rdma/rdma_transport.h"
+#endif
 
 #ifndef MOCK_TPU_PJRT_LIB
 #error "MOCK_TPU_PJRT_LIB must be defined by the build (path to mock adapter)"
@@ -41,6 +50,31 @@
 
 namespace mooncake {
 namespace tent {
+#ifdef USE_RDMA
+class RdmaContextTestPeer {
+   public:
+    static void enable(RdmaContext &ctx) {
+        ctx.status_ = RdmaContext::DEVICE_ENABLED;
+        ctx.verbs_.ibv_reg_dmabuf_mr = nullptr;
+        ctx.verbs_.ibv_reg_mr_default = [](ibv_pd *, void *, size_t,
+                                           int) -> ibv_mr * {
+            ADD_FAILURE() << "TPU token reached ibv_reg_mr";
+            return nullptr;
+        };
+    }
+};
+
+class RdmaTransportTestPeer {
+   public:
+    static RdmaContext &addContext(RdmaTransport &rdma) {
+        auto ctx = std::make_shared<RdmaContext>(rdma);
+        RdmaContextTestPeer::enable(*ctx);
+        rdma.context_set_.push_back(ctx);
+        return *ctx;
+    }
+};
+#endif
+
 namespace {
 
 using RegisterFn = void *(*)(size_t, int);
@@ -84,14 +118,28 @@ class TpuTransportTest : public ::testing::Test {
         if (mock_) dlclose(mock_);
     }
 
+    TransferStatus waitFor(Transport::SubBatchRef batch, int id) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        TransferStatus status{};
+        do {
+            EXPECT_TRUE(transport_.getTransferStatus(batch, id, status).ok());
+            if (status.s != TransferStatusEnum::PENDING) break;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return status;
+    }
+
     // Runs one request through the transport and returns its final status.
     TransferStatus run(const Request &request) {
         Transport::SubBatchRef batch = nullptr;
         EXPECT_TRUE(transport_.allocateSubBatch(batch, 1).ok());
         EXPECT_TRUE(transport_.submitTransferTasks(batch, {request}).ok());
-        TransferStatus status{};
-        EXPECT_TRUE(transport_.getTransferStatus(batch, 0, status).ok());
-        EXPECT_TRUE(transport_.freeSubBatch(batch).ok());
+        auto status = waitFor(batch, 0);
+        // A copy still running would write into a freed batch: keep it.
+        if (status.s != TransferStatusEnum::PENDING) {
+            EXPECT_TRUE(transport_.freeSubBatch(batch).ok());
+        }
         return status;
     }
 
@@ -113,6 +161,18 @@ class TpuTransportTest : public ::testing::Test {
     ResetFn reset_ = nullptr;
     TpuTransport transport_;
 };
+
+#ifdef USE_RDMA
+TEST_F(TpuTransportTest, RdmaSkipsTpuRegistrationAndWarmup) {
+    auto *token = register_(4096, /*index=*/0);
+    ASSERT_NE(token, nullptr);
+    RdmaTransport rdma;
+    auto &ctx = RdmaTransportTestPeer::addContext(rdma);
+    EXPECT_EQ(ctx.registerMemReg(token, 4096, IBV_ACCESS_LOCAL_WRITE), nullptr);
+    // Only the length gate needs the full warm-up size. No verb should run.
+    EXPECT_FALSE(rdma.warmupMemory(token, kMrWarmupMinBytes));
+}
+#endif
 
 // The local WRITE stage of chunk #1: source is an interior device address.
 // Before interior pointers were part of the adapter contract this silently
@@ -197,6 +257,68 @@ TEST_F(TpuTransportTest, FailsOnNonLocalTarget) {
     request.target_id = LOCAL_SEGMENT_ID + 1;
     auto status = run(request);
     EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+}
+
+// Engine teardown calls quiesce() before it frees batches.
+TEST_F(TpuTransportTest, QuiesceFinishesQueuedCopiesThenRejectsNew) {
+    constexpr size_t kCopies = 16;
+    auto *token =
+        static_cast<uint8_t *>(register_(kCopies * kChunk, /*index=*/0));
+    ASSERT_NE(token, nullptr);
+    auto *data = static_cast<uint8_t *>(device_data_(token));
+    for (size_t i = 0; i < kCopies * kChunk; ++i) data[i] = (uint8_t)(i % 233);
+    std::vector<uint8_t> staging(kCopies * kChunk, 0);
+
+    std::vector<Request> requests;
+    for (size_t i = 0; i < kCopies; ++i) {
+        requests.push_back(makeRequest(Request::WRITE, token + i * kChunk,
+                                       (uint64_t)(staging.data() + i * kChunk),
+                                       kChunk));
+    }
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(batch, kCopies + 1).ok());
+    ASSERT_TRUE(transport_.submitTransferTasks(batch, requests).ok());
+    ASSERT_TRUE(transport_.quiesce().ok());
+
+    for (size_t i = 0; i < kCopies; ++i) {
+        TransferStatus status{};
+        ASSERT_TRUE(
+            transport_.getTransferStatus(batch, static_cast<int>(i), status)
+                .ok());
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED) << "copy " << i;
+    }
+    EXPECT_EQ(0, std::memcmp(staging.data(), data, kCopies * kChunk));
+    EXPECT_FALSE(transport_.submitTransferTasks(batch, {requests[0]}).ok());
+    EXPECT_TRUE(transport_.freeSubBatch(batch).ok());
+}
+
+TEST_F(TpuTransportTest,
+       RejectsNonPositiveMaxConcurrentTasksAndSubmitBeforeInstall) {
+    TpuTransport fresh;
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(fresh.allocateSubBatch(batch, 1).ok());
+
+    std::vector<uint8_t> staging(4096, 0);
+    auto req = makeRequest(Request::WRITE, staging.data(),
+                           (uint64_t)staging.data(), staging.size());
+    EXPECT_FALSE(fresh.submitTransferTasks(batch, {req}).ok());
+    EXPECT_EQ(batch->size(), 0u);
+
+    std::string segment = "local";
+    for (int invalid : {0, -1}) {
+        auto conf = std::make_shared<Config>();
+        conf->set("transports/tpu/max_concurrent_tasks", invalid);
+        auto st = fresh.install(segment, nullptr, nullptr, conf);
+        EXPECT_TRUE(st.IsInvalidArgument()) << "value=" << invalid;
+        EXPECT_FALSE(fresh.submitTransferTasks(batch, {req}).ok());
+        EXPECT_EQ(batch->size(), 0u);
+    }
+
+    auto valid_conf = std::make_shared<Config>();
+    valid_conf->set("transports/tpu/max_concurrent_tasks", 2);
+    ASSERT_TRUE(fresh.install(segment, nullptr, nullptr, valid_conf).ok());
+    EXPECT_TRUE(fresh.freeSubBatch(batch).ok());
+    EXPECT_TRUE(fresh.uninstall().ok());
 }
 
 }  // namespace

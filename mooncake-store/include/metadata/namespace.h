@@ -26,24 +26,15 @@
 #include "common/transparent_string_hash.h"
 #include "metadata/eviction_index.h"
 #include "metadata/lease_eviction_index.h"
+#include "metadata/namespace_observer.h"
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
+#include "metadata/object_view.h"
 #include "tenant_id.h"
 #include "types.h"
 
 namespace mooncake {
 namespace metadata {
-
-// Observes object state transitions across write guards and teardowns on a
-// namespace's route, under the held key's write lock (leaf locks only).
-class NamespaceObserver {
-   public:
-    virtual ~NamespaceObserver() = default;
-    virtual void OnBeforeTearDown(const TenantId& /*tenant_id*/,
-                                  const route::WriteGuard& /*guard*/) {}
-    virtual void OnWriteRelease(const TenantId& tenant_id,
-                                const route::WriteGuard& guard) = 0;
-};
 
 class Namespace final : private route::RouteObserver {
    public:
@@ -70,6 +61,47 @@ class Namespace final : private route::RouteObserver {
     route::ObjectRoute objects;
 
     const TenantId& id() const { return id_; }
+
+    // Binds a published object held through this namespace's route to the
+    // authoritative TenantId and key owned by this namespace and its slot.
+    // Rvalue guards and rvalue namespaces are deleted so a view cannot be
+    // produced from a temporary lock that releases at the end of the
+    // expression.
+    [[nodiscard]] ObjectView View(
+        const route::WriteGuard& guard) const& noexcept {
+        assert(guard.BelongsTo(objects) && guard.has_object());
+        return ObjectView(id_, guard.key(), guard.metadata());
+    }
+    ObjectView View(const route::WriteGuard&&) const& = delete;
+    ObjectView View(const route::WriteGuard&) const&& = delete;
+    ObjectView View(const route::WriteGuard&&) const&& = delete;
+
+    [[nodiscard]] ObjectView View(
+        const route::ReadGuard& guard) const& noexcept {
+        assert(guard.BelongsTo(objects) && guard.has_object());
+        return ObjectView(id_, guard.key(), guard.metadata());
+    }
+    ObjectView View(const route::ReadGuard&&) const& = delete;
+    ObjectView View(const route::ReadGuard&) const&& = delete;
+    ObjectView View(const route::ReadGuard&&) const&& = delete;
+
+    [[nodiscard]] ObjectView View(
+        const route::ObjectRoute::Cursor<LockMode::kRead>::Object& object)
+        const& noexcept {
+        assert(object.BelongsTo(objects));
+        return ObjectView(id_, object.key(), object.metadata());
+    }
+    ObjectView View(const route::ObjectRoute::Cursor<LockMode::kRead>::Object&)
+        const&& = delete;
+
+    [[nodiscard]] ObjectView View(
+        const route::ObjectRoute::Cursor<LockMode::kWrite>::Object& object)
+        const& noexcept {
+        assert(object.BelongsTo(objects));
+        return ObjectView(id_, object.key(), object.metadata());
+    }
+    ObjectView View(const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&)
+        const&& = delete;
 
     // The policy's say on the object `guard` holds taking `bytes` more memory,
     // asked before the memory is allocated; zero bytes asks only whether the
@@ -136,6 +168,7 @@ class Namespace final : private route::RouteObserver {
         if (observer_ != nullptr) {
             observer_->OnBeforeTearDown(id_, guard);
         }
+        guard.owner_state().eviction_age_ms = 0;
     }
 
     void OnWriteRelease(const route::WriteGuard& guard) override {
@@ -154,7 +187,7 @@ class Namespace final : private route::RouteObserver {
     }
 
     static bool IsInitial(const route::SlotOwnerState& owner) {
-        return !owner.in_flight_listed &&
+        return !owner.in_flight_listed && owner.eviction_age_ms == 0 &&
                owner.eviction == route::SlotEvictionState{} &&
                owner.policy_words == decltype(owner.policy_words){};
     }

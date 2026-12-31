@@ -49,6 +49,11 @@ enum class HipKfdPinFix {
     FORCE = 2,  // hold anchors without probing
 };
 
+enum class RdmaDcDciSelection {
+    PEER_HASH = 0,
+    ROUND_ROBIN = 1,
+};
+
 struct GlobalConfig {
     size_t num_cq_per_ctx = 1;
     size_t num_comp_channels_per_ctx = 1;
@@ -109,6 +114,9 @@ struct GlobalConfig {
     // via MC_RDMA_WORKER_IDLE_SPIN_US.
     uint64_t rdma_worker_idle_spin_us = 100000;
     bool metacache = true;
+    // MC_HANDSHAKE_RECV_TIMEOUT, seconds per receive (1..3599).
+    // Use existing padding before the refresh interval to keep field offsets.
+    uint16_t handshake_recv_timeout = 60;
     // Periodically refresh Transfer Engine metadata-derived local caches. 0
     // disables the background poller and preserves the manual
     // syncSegmentCache() behavior. Currently refreshes cached remote segment
@@ -208,12 +216,19 @@ struct GlobalConfig {
     // Set via MC_HIP_KFD_PIN_FIX=0|1|force.
     HipKfdPinFix hip_kfd_pin_fix = HipKfdPinFix::PROBE;
     size_t eic_max_block_size = 64UL * 1024 * 1024;
+    // Maximum number of slices per transfer request. BarexTransport slices a
+    // request with a small fixed block size (64KB) so that it spreads over
+    // several NICs; this caps the resulting slice count and lets the block
+    // size grow back when a request is very large.
+    size_t eic_max_slices = 64;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
     int ib_traffic_class = -1;
     // InfiniBand Service Level (SL), 0-15. -1 = use default (0).
     // Maps to a Virtual Lane on the switch for QoS isolation, e.g. to
     // steer KV-cache traffic into a different VL than EP all-to-all.
     int ib_service_level = -1;
+    // RC ACK timeout: 4.096 us * 2^n; 14 preserves the 67 ms default.
+    int ib_timeout = 14;
     // mlx5 QP UDP source ports for ECMP path diversification.
     // Empty = no modification. QP at index i uses
     // mlx5_qp_udp_sports[i % size]. Requires mlx5 device + RoCEv2,
@@ -244,12 +259,16 @@ struct GlobalConfig {
     // handshake that may never complete.
     // MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS.
     uint32_t rdma_notify_connect_timeout_ms = 10000;
+    // Control whether to use HCAs on the MACA platform
+    // MC_MACA_HOST_TRANSPORT (0|false: maca_transport, 1|true: rdma_transport)
+    bool maca_host_transport = true;
     // ib_pci_relaxed_ordering_mode: 0: off, 1: on if supported, 2: auto
     int ib_pci_relaxed_ordering_mode = 1;
     bool ascend_use_fabric_mem = false;
     bool ascend_agent_mode = false;
-    // Share each standalone Store allocation across all local NPU engines.
-    bool ascend_standalone_single_segment = false;
+    // Register each standalone Store segment onto all local NPU engines for
+    // pairwise remote connections.
+    bool ascend_standalone_pairwise = false;
     bool sunrise_use_device_mem = false;
     // Transient flag scoped to a single TE init: set true by the Store entry
     // (Client::InitTransferEngine) before installing the ascend transport, and
@@ -265,6 +284,11 @@ struct GlobalConfig {
     uint64_t max_seg_size = 0x10000000000;
     size_t max_jfc_e = 4096;  // urma is temporarily using this default value.
     size_t num_jetty_per_ep = 1;
+
+    // Experimental RDMA Dynamically Connected (DC) prototype parameters
+    bool use_rdma_dc = false;
+    size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
+    RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
 };
 
 struct RpcCommunicatorConfig {

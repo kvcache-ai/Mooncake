@@ -13,7 +13,7 @@
 #include <jit/jit_utils.hpp>
 #include <jit/nvcc_compiler.hpp>
 
-#include <cuda.h>
+#include "cuda_driver.h"
 
 #include <algorithm>
 #include <chrono>
@@ -78,10 +78,11 @@ std::unordered_map<std::string, LoadedKernelModule> g_modules;
 struct FastCacheEntry {
     CUfunction function = nullptr;
     int configured_smem_bytes = 0;
+    int device_sm = 0;
 };
 
 // Small per-thread cache keeps repeated launches off the shared map.
-constexpr int kTlCacheSlots = 4;
+constexpr int kTlCacheSlots = 16;
 struct ThreadCache {
     struct Slot {
         bool valid = false;
@@ -356,8 +357,8 @@ std::filesystem::path temporary_cubin_path(
 std::string cu_error_string(CUresult result) {
     const char* name = nullptr;
     const char* message = nullptr;
-    cuGetErrorName(result, &name);
-    cuGetErrorString(result, &message);
+    MOONCAKE_CUDA_SYMBOL(cuGetErrorName)(result, &name);
+    MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(result, &message);
     std::ostringstream out;
     out << (name == nullptr ? "CUDA_ERROR_UNKNOWN" : name);
     if (message != nullptr) out << ": " << message;
@@ -397,18 +398,20 @@ JitKernelStatus load_function(const std::string& key, const std::string& cubin,
     // Load outside the mutex so unrelated threads are not blocked by CUDA
     // linking.
     CUmodule module = nullptr;
-    CUresult rc = cuInit(0);
+    CUresult rc = MOONCAKE_CUDA_SYMBOL(cuInit)(0);
     if (rc == CUDA_SUCCESS)
-        rc = cuModuleLoadDataEx(&module, cubin.data(), 0, nullptr, nullptr);
+        rc = MOONCAKE_CUDA_SYMBOL(cuModuleLoadDataEx)(&module, cubin.data(), 0,
+                                                      nullptr, nullptr);
     if (rc != CUDA_SUCCESS) {
         if (error != nullptr) *error = cu_error_string(rc);
         return JitKernelStatus::kLoadFailed;
     }
 
-    rc = cuModuleGetFunction(function, module, entry_name.c_str());
+    rc = MOONCAKE_CUDA_SYMBOL(cuModuleGetFunction)(function, module,
+                                                   entry_name.c_str());
     if (rc != CUDA_SUCCESS) {
         if (error != nullptr) *error = cu_error_string(rc);
-        cuModuleUnload(module);
+        MOONCAKE_CUDA_SYMBOL(cuModuleUnload)(module);
         return JitKernelStatus::kLoadFailed;
     }
 
@@ -416,7 +419,7 @@ JitKernelStatus load_function(const std::string& key, const std::string& cubin,
     auto [it, inserted] =
         g_modules.emplace(key, LoadedKernelModule{module, *function});
     if (!inserted) {
-        cuModuleUnload(module);
+        MOONCAKE_CUDA_SYMBOL(cuModuleUnload)(module);
         *function = it->second.function;
     }
     return JitKernelStatus::kLaunched;
@@ -424,7 +427,7 @@ JitKernelStatus load_function(const std::string& key, const std::string& cubin,
 
 JitKernelStatus configure_smem(CUfunction function, int dynamic_smem_bytes,
                                std::string* error) {
-    CUresult rc = cuFuncSetAttribute(
+    CUresult rc = MOONCAKE_CUDA_SYMBOL(cuFuncSetAttribute)(
         function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
         dynamic_smem_bytes);
     if (rc != CUDA_SUCCESS) {
@@ -435,7 +438,7 @@ JitKernelStatus configure_smem(CUfunction function, int dynamic_smem_bytes,
 }
 
 void update_thread_fast_cache(const FastCacheKey& fast_key, CUfunction function,
-                              int configured_smem_bytes) {
+                              int configured_smem_bytes, int device_sm) {
     if (fast_key.identity == nullptr) return;
 
     // Update an existing slot if the key is already present (preserves max
@@ -446,7 +449,9 @@ void update_thread_fast_cache(const FastCacheKey& fast_key, CUfunction function,
             if (slot.entry.configured_smem_bytes > configured_smem_bytes) {
                 configured_smem_bytes = slot.entry.configured_smem_bytes;
             }
-            slot.entry = FastCacheEntry{function, configured_smem_bytes};
+            if (device_sm <= 0) device_sm = slot.entry.device_sm;
+            slot.entry =
+                FastCacheEntry{function, configured_smem_bytes, device_sm};
             return;
         }
     }
@@ -455,7 +460,7 @@ void update_thread_fast_cache(const FastCacheKey& fast_key, CUfunction function,
     ThreadCache::Slot& slot = g_thread_cache.slots[g_thread_cache.next_evict];
     slot.valid = true;
     slot.key = fast_key;
-    slot.entry = FastCacheEntry{function, configured_smem_bytes};
+    slot.entry = FastCacheEntry{function, configured_smem_bytes, device_sm};
     g_thread_cache.next_evict = (g_thread_cache.next_evict + 1) % kTlCacheSlots;
 }
 
@@ -469,7 +474,7 @@ void erase_thread_fast_cache(const FastCacheKey& fast_key) {
 }
 
 void update_fast_cache(const FastCacheKey& fast_key, CUfunction function,
-                       int configured_smem_bytes) {
+                       int configured_smem_bytes, int device_sm) {
     if (fast_key.identity == nullptr) return;
 
     {
@@ -479,9 +484,14 @@ void update_fast_cache(const FastCacheKey& fast_key, CUfunction function,
         if (configured_smem_bytes > entry.configured_smem_bytes) {
             entry.configured_smem_bytes = configured_smem_bytes;
         }
+        if (device_sm > 0) {
+            entry.device_sm = device_sm;
+        }
         configured_smem_bytes = entry.configured_smem_bytes;
+        device_sm = entry.device_sm;
     }
-    update_thread_fast_cache(fast_key, function, configured_smem_bytes);
+    update_thread_fast_cache(fast_key, function, configured_smem_bytes,
+                             device_sm);
 }
 
 void erase_fast_cache(const FastCacheKey& fast_key) {
@@ -493,8 +503,8 @@ void erase_fast_cache(const FastCacheKey& fast_key) {
 }
 
 CUresult launch_function(CUfunction function, const JitKernelVariant& variant,
-                         void* kernel_param, std::size_t kernel_param_size,
-                         cudaStream_t stream) {
+                         int device_sm, void* kernel_param,
+                         std::size_t kernel_param_size, cudaStream_t stream) {
     // A zero size means kernel_param points to one fixed-size kernel argument.
     // Non-zero size means kernel_param points to a byte buffer with all kernel
     // arguments.
@@ -504,13 +514,20 @@ CUresult launch_function(CUfunction function, const JitKernelVariant& variant,
                      CU_LAUNCH_PARAM_BUFFER_SIZE, &kernel_param_size,
                      CU_LAUNCH_PARAM_END};
 
-    // Default path: plain cuLaunchKernel (no cooperative / cluster
+    // Default path: plain cuLaunchKernel (no cooperative / cluster / PDL
     // attributes).
     const bool needs_cluster =
         (variant.cluster_dim_x > 1 || variant.cluster_dim_y > 1 ||
          variant.cluster_dim_z > 1);
-    if (!variant.cooperative && !needs_cluster) {
-        return cuLaunchKernel(
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 11080)
+    const bool needs_pdl =
+        variant.programmatic_stream_serialization && (device_sm >= 90);
+#else
+    (void)device_sm;
+    const bool needs_pdl = false;
+#endif
+    if (!variant.cooperative && !needs_cluster && !needs_pdl) {
+        return MOONCAKE_CUDA_SYMBOL(cuLaunchKernel)(
             function, variant.num_blocks, 1, 1, variant.block_dim, 1, 1,
             static_cast<unsigned int>(variant.dynamic_smem_bytes),
             reinterpret_cast<CUstream>(stream),
@@ -518,9 +535,10 @@ CUresult launch_function(CUfunction function, const JitKernelVariant& variant,
             single_arg ? nullptr : extra);
     }
 
-    // Attributes path: use cuLaunchKernelEx with cooperative and/or cluster
-    // dim. Value-initialize attrs[] so the union/pad bytes are well-defined.
-    CUlaunchAttribute attrs[2]{};
+    // Attributes path: use cuLaunchKernelEx with cooperative, cluster dim,
+    // and/or SM90+ PDL stream serialization. Value-initialize attrs[] so the
+    // union/pad bytes are well-defined.
+    CUlaunchAttribute attrs[3]{};
     unsigned int num_attrs = 0;
     if (variant.cooperative) {
         attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
@@ -537,6 +555,14 @@ CUresult launch_function(CUfunction function, const JitKernelVariant& variant,
             static_cast<unsigned int>(variant.cluster_dim_z);
         ++num_attrs;
     }
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 11080)
+    if (needs_pdl) {
+        attrs[num_attrs].id =
+            CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attrs[num_attrs].value.programmaticStreamSerializationAllowed = 1;
+        ++num_attrs;
+    }
+#endif
 
     CUlaunchConfig config{};
     config.gridDimX = static_cast<unsigned int>(variant.num_blocks);
@@ -551,9 +577,9 @@ CUresult launch_function(CUfunction function, const JitKernelVariant& variant,
     config.attrs = attrs;
     config.numAttrs = num_attrs;
 
-    return cuLaunchKernelEx(&config, function,
-                            single_arg ? single_arg_array : nullptr,
-                            single_arg ? nullptr : extra);
+    return MOONCAKE_CUDA_SYMBOL(cuLaunchKernelEx)(
+        &config, function, single_arg ? single_arg_array : nullptr,
+        single_arg ? nullptr : extra);
 }
 
 JitKernelStatus try_fast_launch(const FastCacheKey& fast_key,
@@ -587,7 +613,7 @@ JitKernelStatus try_fast_launch(const FastCacheKey& fast_key,
             entry = it->second;
         }
         update_thread_fast_cache(fast_key, entry.function,
-                                 entry.configured_smem_bytes);
+                                 entry.configured_smem_bytes, entry.device_sm);
         log_memory_cache_event(fast_key, variant, "hit", "process");
     } else {
         log_memory_cache_event(fast_key, variant, "hit", "thread");
@@ -600,11 +626,12 @@ JitKernelStatus try_fast_launch(const FastCacheKey& fast_key,
             erase_fast_cache(fast_key);
             return JitKernelStatus::kDisabled;
         }
-        update_fast_cache(fast_key, entry.function, variant.dynamic_smem_bytes);
+        update_fast_cache(fast_key, entry.function, variant.dynamic_smem_bytes,
+                          entry.device_sm);
     }
 
-    CUresult rc = launch_function(entry.function, variant, kernel_param,
-                                  kernel_param_size, stream);
+    CUresult rc = launch_function(entry.function, variant, entry.device_sm,
+                                  kernel_param, kernel_param_size, stream);
     if (rc != CUDA_SUCCESS) {
         if (error != nullptr) *error = cu_error_string(rc);
         return JitKernelStatus::kLaunchFailed;
@@ -811,7 +838,7 @@ JitKernelStatus ensure_cubin(const JitKernelVariant& variant,
 JitKernelStatus load_and_launch_kernel(
     const JitKernelVariant& variant, const FastCacheKey& fast_key,
     const CachePaths& paths, const std::string& key, const std::string& cubin,
-    const std::string& log_prefix, void* kernel_param,
+    const std::string& log_prefix, int sm, void* kernel_param,
     std::size_t kernel_param_size, cudaStream_t stream, std::string* error) {
     JitCache& cache = JitCache::instance();
     const std::string module_key = key +
@@ -840,9 +867,9 @@ JitKernelStatus load_and_launch_kernel(
         return status;
     }
 
-    update_fast_cache(fast_key, function, variant.dynamic_smem_bytes);
+    update_fast_cache(fast_key, function, variant.dynamic_smem_bytes, sm);
 
-    CUresult rc = launch_function(function, variant, kernel_param,
+    CUresult rc = launch_function(function, variant, sm, kernel_param,
                                   kernel_param_size, stream);
     if (rc != CUDA_SUCCESS) {
         if (error != nullptr) *error = cu_error_string(rc);
@@ -891,10 +918,10 @@ JitKernelStatus resolve_launch_target(int* device, CUcontext* context,
         return JitKernelStatus::kUnsupportedDevice;
     }
 
-    CUresult rc = cuCtxGetCurrent(context);
+    CUresult rc = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(context);
     if (rc == CUDA_SUCCESS && *context == nullptr) {
         cudaFree(nullptr);
-        rc = cuCtxGetCurrent(context);
+        rc = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(context);
     }
     if (rc != CUDA_SUCCESS || *context == nullptr) {
         if (error != nullptr)
@@ -996,8 +1023,8 @@ JitKernelStatus launch_jit_kernel(const JitKernelVariant& variant,
     if (status != JitKernelStatus::kLaunched) return status;
 
     return load_and_launch_kernel(variant, fast_key, paths, key, cubin,
-                                  log_prefix, kernel_param, kernel_param_size,
-                                  stream, error);
+                                  log_prefix, sm, kernel_param,
+                                  kernel_param_size, stream, error);
 }
 
 // This overload is for kernels that don't need to pass kernel arguments.

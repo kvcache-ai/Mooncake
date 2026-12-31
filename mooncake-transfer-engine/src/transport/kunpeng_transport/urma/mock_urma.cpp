@@ -1,4 +1,8 @@
 #include "urma_api.h"
+#include "mock_urma_init.h"
+#include <fcntl.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -17,6 +21,17 @@ struct JfcState {
 
 std::shared_mutex g_rw_mutex;
 bool initialized = false;
+
+// Accessed under g_rw_mutex, like the handle maps below.
+using mock_urma::InitFailure;
+InitFailure failure_stage = InitFailure::None;
+int calls_until_failure = 0;
+int jfce_delete_calls = 0;
+
+bool shouldFail(InitFailure stage) {
+    return failure_stage == stage && calls_until_failure > 0 &&
+           --calls_until_failure == 0;
+}
 std::vector<urma_device_t *> device_list;
 std::map<urma_context_t *, int> context_map;
 std::map<urma_jfce_t *, int> jfce_map;
@@ -44,6 +59,33 @@ urma_eid_info_t mock_eid_info = {
     .eid_index = 0};
 
 }  // namespace
+
+namespace mock_urma {
+
+void failCreation(InitFailure stage, int call) {
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    failure_stage = stage;
+    calls_until_failure = call;
+    jfce_delete_calls = 0;
+}
+
+bool failureTriggered() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return failure_stage != InitFailure::None && calls_until_failure == 0;
+}
+
+int jfceDeleteCalls() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return jfce_delete_calls;
+}
+
+bool contextResourcesReleased() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return context_map.empty() && jfce_map.empty() && jfc_state_map.empty() &&
+           jfr_map.empty();
+}
+
+}  // namespace mock_urma
 
 urma_status_t urma_init(urma_init_attr_t *init_attr) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
@@ -190,8 +232,15 @@ urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     if (!device) {
         return nullptr;
     }
+    // A private fd that never becomes readable. Using fd 0 made epoll
+    // registration fail whenever stdin was a file or /dev/null.
+    // /dev/null accepts fcntl but cannot be registered with epoll.
+    int async_fd = shouldFail(InitFailure::EpollRegistration)
+                       ? open("/dev/null", O_RDONLY | O_CLOEXEC)
+                       : eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (async_fd < 0) return nullptr;
     urma_context_t *ctx = new urma_context_t;
-    ctx->async_fd = 0;
+    ctx->async_fd = async_fd;
     ctx->dev = device;
     context_map[ctx] = 1;
     return ctx;
@@ -203,6 +252,7 @@ urma_status_t urma_delete_context(urma_context_t *ctx) {
         return URMA_EINVAL;
     }
     context_map.erase(ctx);
+    close(ctx->async_fd);
     delete ctx;
     return URMA_SUCCESS;
 }
@@ -212,6 +262,7 @@ urma_jfce_t *urma_create_jfce(urma_context_t *ctx) {
     if (!ctx || context_map.find(ctx) == context_map.end()) {
         return nullptr;
     }
+    if (shouldFail(InitFailure::Jfce)) return nullptr;
     urma_jfce_t *jfce = reinterpret_cast<urma_jfce_t *>(new int(1));
     jfce_map[jfce] = 1;
     return jfce;
@@ -219,6 +270,7 @@ urma_jfce_t *urma_create_jfce(urma_context_t *ctx) {
 
 urma_status_t urma_delete_jfce(urma_jfce_t *jfce) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    ++jfce_delete_calls;
     if (!jfce || jfce_map.find(jfce) == jfce_map.end()) {
         return URMA_EINVAL;
     }
@@ -232,6 +284,7 @@ urma_jfc_t *urma_create_jfc(urma_context_t *ctx, urma_jfc_cfg_t *cfg) {
     if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
         return nullptr;
     }
+    if (shouldFail(InitFailure::Jfc)) return nullptr;
     urma_jfc_t *jfc = new urma_jfc_t;
     memset(&jfc->jfc_id.eid, 0, sizeof(urma_eid_t));
     jfc->jfc_id.eid.raw[0] = 1;
@@ -261,6 +314,7 @@ urma_jfr_t *urma_create_jfr(urma_context_t *ctx, urma_jfr_cfg_t *cfg) {
     if (!ctx || !cfg || context_map.find(ctx) == context_map.end()) {
         return nullptr;
     }
+    if (shouldFail(InitFailure::Jfr)) return nullptr;
     urma_jfr_t *jfr = reinterpret_cast<urma_jfr_t *>(new int(1));
     jfr_map[jfr] = 1;
     return jfr;

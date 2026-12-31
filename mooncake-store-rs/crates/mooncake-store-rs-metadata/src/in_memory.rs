@@ -1,4 +1,5 @@
 mod cold_tier;
+mod route_store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,14 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mooncake_store_core::error::QuotaKind;
 use mooncake_store_core::{
-    CasResult, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
+    ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
     ColdTierDeviceFilter, ColdTierDeviceRecord, ColdTierDeviceUpdate, ColdTierPutDeviceResult,
-    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, ObjectRoute, Result, RoutePolicy,
-    RoutePolicyDomain, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
-    SegmentReservation, StoreError, TenantObjectAccounting, TenantObjectAccountingState,
-    TenantPolicy, TenantPolicyScope, TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome,
-    TenantQuotaFinalizeRequest, TenantQuotaReservation, TenantQuotaReservationOutcome,
-    TenantQuotaReservationRequest, TenantQuotaReservationState, TenantQuotaState,
+    ColdTierUsageDelta, HandoffPlan, MetadataBackend, ObjectKey, Result, RoutePolicy,
+    RoutePolicyDomain, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+    TenantObjectAccounting, TenantObjectAccountingState, TenantPolicy, TenantPolicyScope,
+    TenantQuotaAbortOutcome, TenantQuotaFinalizeOutcome, TenantQuotaFinalizeRequest,
+    TenantQuotaReservation, TenantQuotaReservationOutcome, TenantQuotaReservationRequest,
+    TenantQuotaReservationState, TenantQuotaState,
 };
 use parking_lot::RwLock;
 
@@ -30,7 +31,6 @@ struct InMemoryState {
     client_epoch_hwm: BTreeMap<String, u64>,
     stable_runtimes: BTreeMap<ClientStableId, String>,
     handoffs: BTreeMap<String, HandoffPlan>,
-    objects: BTreeMap<String, ObjectRoute>,
     cold_tier_devices: BTreeMap<String, ColdTierDeviceRecord>,
     route_policies: BTreeMap<RoutePolicyDomain, RoutePolicy>,
     tenant_index: BTreeSet<String>,
@@ -43,6 +43,7 @@ struct InMemoryState {
 
 pub struct InMemoryMetadataBackend {
     state: Arc<RwLock<InMemoryState>>,
+    routes: Arc<route_store::InMemoryRoutes>,
     namespace_id: u64,
     tenant_prefix: Option<String>,
     default_tenant_legacy_mode: bool,
@@ -58,6 +59,7 @@ impl InMemoryMetadataBackend {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(InMemoryState::default())),
+            routes: Arc::default(),
             namespace_id: NEXT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
             tenant_prefix: None,
             default_tenant_legacy_mode: true,
@@ -67,6 +69,7 @@ impl InMemoryMetadataBackend {
     pub fn new_hard_isolated() -> Self {
         Self {
             state: Arc::new(RwLock::new(InMemoryState::default())),
+            routes: Arc::default(),
             namespace_id: NEXT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
             tenant_prefix: None,
             default_tenant_legacy_mode: false,
@@ -258,6 +261,24 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+impl InMemoryMetadataBackend {
+    fn tenant_view(&self, tenant: &str) -> Option<Arc<Self>> {
+        if self
+            .bound_tenant()
+            .is_some_and(|bound_tenant| bound_tenant != tenant)
+        {
+            return None;
+        }
+        Some(Arc::new(Self {
+            state: self.state.clone(),
+            routes: self.routes.clone(),
+            namespace_id: self.namespace_id,
+            tenant_prefix: Some(tenant.to_string()),
+            default_tenant_legacy_mode: self.default_tenant_legacy_mode,
+        }))
+    }
+}
+
 impl MetadataBackend for InMemoryMetadataBackend {
     fn route_namespace(&self) -> String {
         match self.effective_tenant_prefix() {
@@ -271,18 +292,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
     }
 
     fn for_tenant(&self, tenant: &str) -> Option<Arc<dyn MetadataBackend>> {
-        if self
-            .bound_tenant()
-            .is_some_and(|bound_tenant| bound_tenant != tenant)
-        {
-            return None;
-        }
-        Some(Arc::new(Self {
-            state: self.state.clone(),
-            namespace_id: self.namespace_id,
-            tenant_prefix: Some(tenant.to_string()),
-            default_tenant_legacy_mode: self.default_tenant_legacy_mode,
-        }))
+        self.tenant_view(tenant)
+            .map(|view| view as Arc<dyn MetadataBackend>)
     }
 
     fn backend_kind(&self) -> &'static str {
@@ -434,6 +445,60 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .collect())
     }
 
+    fn list_live_clients_bounded(&self, limit: usize) -> Result<Vec<ClientLease>> {
+        let state = self.state.read();
+        let prefix = self
+            .tenant_storage_prefix()
+            .map(|prefix| format!("{prefix}/"))
+            .unwrap_or_default();
+        let now = now_ms();
+        let mut leases = Vec::new();
+        for (index, (_, lease)) in state
+            .clients
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .enumerate()
+        {
+            if index == limit {
+                return Err(StoreError::InvalidState(format!(
+                    "client lease index exceeds limit {limit}"
+                )));
+            }
+            if lease.expires_at_ms >= now {
+                leases.push(self.unscope_lease(lease.clone()));
+            }
+        }
+        Ok(leases)
+    }
+
+    fn list_live_clients_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ClientLease>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let prefix = self
+            .tenant_storage_prefix()
+            .map(|s| format!("{s}/"))
+            .unwrap_or_default();
+        let state = self.state.read();
+        let start = cursor.map_or(Included(prefix.as_str()), Excluded);
+        let mut entries = state
+            .clients
+            .range::<str, _>((start, Unbounded))
+            .take_while(|(k, _)| k.starts_with(&prefix));
+        let mut last = None;
+        let now = now_ms();
+        let mut page = Vec::new();
+        for (key, lease) in entries.by_ref().take(limit) {
+            last = Some(key);
+            if lease.expires_at_ms >= now {
+                page.push(self.unscope_lease(lease.clone()));
+            }
+        }
+        Ok((page, entries.next().and(last.cloned())))
+    }
+
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()> {
         let key = self.segment_key(&segment.owner, &segment.segment_name);
         let mut segment = segment.clone();
@@ -516,104 +581,6 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .ok_or_else(|| StoreError::NotFound(key.clone()))?;
         segment_state.announcement.state = next;
         Ok(())
-    }
-
-    fn reserve_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        length_bytes: u64,
-    ) -> Result<SegmentReservation> {
-        let mut state = self.state.write();
-        let key = self.segment_key(owner, segment);
-        let scoped_owner = self.scoped_runtime(owner);
-        let segment_state = state
-            .segments
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-        segment_state.reserve(&scoped_owner, segment, length_bytes)
-    }
-
-    fn release_segment(
-        &self,
-        owner: &ClientRuntimeId,
-        segment: &SegmentName,
-        offset_bytes: u64,
-        length_bytes: u64,
-    ) -> Result<()> {
-        let mut state = self.state.write();
-        let key = self.segment_key(owner, segment);
-        let scoped_owner = self.scoped_runtime(owner);
-        let segment_state = state
-            .segments
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::NotFound(key.clone()))?;
-        segment_state.release(&scoped_owner, segment, offset_bytes, length_bytes)
-    }
-
-    fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
-        Ok(self
-            .state
-            .read()
-            .objects
-            .get(&self.scoped_key(&key.0))
-            .cloned())
-    }
-
-    fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
-        Ok(self
-            .state
-            .read()
-            .objects
-            .iter()
-            .filter(|(key, _)| {
-                self.tenant_storage_prefix()
-                    .as_deref()
-                    .is_none_or(|prefix| key.starts_with(&format!("{prefix}/")))
-            })
-            .map(|(_, route)| route.clone())
-            .collect())
-    }
-
-    fn compare_and_swap_object_route(
-        &self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> Result<CasResult> {
-        let mut state = self.state.write();
-        let storage_key = self.scoped_key(&key.0);
-        let current = state.objects.get(&storage_key).cloned();
-        let matches = match (expected, current.as_ref()) {
-            (None, None) => true,
-            (Some(version), Some(route)) => route.version == version,
-            _ => false,
-        };
-
-        if !matches {
-            return Ok(CasResult {
-                applied: false,
-                current,
-                delete_version: None,
-                version_floor: None,
-            });
-        }
-
-        match next {
-            Some(route) => {
-                state.objects.insert(storage_key.clone(), route.clone());
-            }
-            None => {
-                state.objects.remove(&storage_key);
-            }
-        }
-
-        Ok(CasResult {
-            applied: true,
-            current: next.cloned(),
-            delete_version: None,
-            version_floor: None,
-        })
     }
 
     fn put_cold_tier_device_if_absent(
@@ -705,6 +672,21 @@ impl MetadataBackend for InMemoryMetadataBackend {
 
     fn list_tenants(&self) -> Result<Vec<String>> {
         Ok(self.state.read().tenant_index.iter().cloned().collect())
+    }
+
+    fn list_tenants_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<String>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state.read();
+        let mut entries = state
+            .tenant_index
+            .range::<str, _>((cursor.map_or(Unbounded, Excluded), Unbounded));
+        let page = entries.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next = entries.next().and_then(|_| page.last().cloned());
+        Ok((page, next))
     }
 
     fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {
@@ -949,28 +931,26 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }
         }
 
-        let quota = state
-            .tenant_quota_states
-            .entry(scope.clone())
-            .or_insert_with(|| TenantQuotaState {
-                scope: scope.clone(),
-                version: 0,
-                used_bytes: 0,
-                used_objects: 0,
-                pending_reserved_bytes: 0,
-                pending_reserved_objects: 0,
-                updated_at_ms: request.created_at_ms,
-                updated_by: request.writer_runtime.to_string(),
-            });
-        quota.validate()?;
+        let (used_bytes, used_objects, pending_reserved_bytes, pending_reserved_objects) =
+            match state.tenant_quota_states.get(&scope) {
+                Some(quota) => {
+                    quota.validate()?;
+                    (
+                        quota.used_bytes,
+                        quota.used_objects,
+                        quota.pending_reserved_bytes,
+                        quota.pending_reserved_objects,
+                    )
+                }
+                None => (0, 0, 0, 0),
+            };
 
         let positive_bytes = non_negative_i64_to_u64(request.delta_bytes.max(0), "delta_bytes")?;
         let positive_objects =
             non_negative_i64_to_u64(request.delta_objects.max(0), "delta_objects")?;
         if let Some(limit) = request.limit.max_bytes.filter(|_| positive_bytes > 0) {
-            let admitted = quota
-                .used_bytes
-                .checked_add(quota.pending_reserved_bytes)
+            let admitted = used_bytes
+                .checked_add(pending_reserved_bytes)
                 .and_then(|value| value.checked_add(positive_bytes))
                 .ok_or_else(|| {
                     StoreError::InvalidState(format!(
@@ -984,8 +964,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     message: format!(
                         "tenant quota bytes exceeded for {}: used={} pending={} requested={} limit={}",
                         scope.tenant,
-                        quota.used_bytes,
-                        quota.pending_reserved_bytes,
+                        used_bytes,
+                        pending_reserved_bytes,
                         positive_bytes,
                         limit
                     ),
@@ -999,9 +979,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     scope.tenant
                 ))
             })?;
-            let admitted = quota
-                .used_objects
-                .checked_add(quota.pending_reserved_objects)
+            let admitted = used_objects
+                .checked_add(pending_reserved_objects)
                 .and_then(|value| value.checked_add(positive_objects))
                 .ok_or_else(|| {
                     StoreError::InvalidState(format!(
@@ -1015,8 +994,8 @@ impl MetadataBackend for InMemoryMetadataBackend {
                     message: format!(
                         "tenant quota objects exceeded for {}: used={} pending={} requested={} limit={}",
                         scope.tenant,
-                        quota.used_objects,
-                        quota.pending_reserved_objects,
+                        used_objects,
+                        pending_reserved_objects,
                         positive_objects,
                         limit
                     ),
@@ -1024,20 +1003,16 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }
         }
 
-        quota.pending_reserved_bytes = apply_positive_delta(
-            quota.pending_reserved_bytes,
+        let next_pending_bytes = apply_positive_delta(
+            pending_reserved_bytes,
             request.delta_bytes,
             "pending_reserved_bytes",
         )?;
-        quota.pending_reserved_objects = apply_positive_delta(
-            quota.pending_reserved_objects,
+        let next_pending_objects = apply_positive_delta(
+            pending_reserved_objects,
             request.delta_objects,
             "pending_reserved_objects",
         )?;
-        quota.version = quota.version.saturating_add(1);
-        quota.updated_at_ms = request.created_at_ms;
-        quota.updated_by = request.writer_runtime.to_string();
-        let updated_quota = quota.clone();
 
         let reservation = TenantQuotaReservation {
             reservation_id: request.reservation_id.clone(),
@@ -1053,12 +1028,37 @@ impl MetadataBackend for InMemoryMetadataBackend {
             writer_runtime: request.writer_runtime.clone(),
         };
         reservation.validate()?;
+
+        let quota = match state.tenant_quota_states.get_mut(&scope) {
+            Some(quota) => {
+                quota.pending_reserved_bytes = next_pending_bytes;
+                quota.pending_reserved_objects = next_pending_objects;
+                quota.version = quota.version.saturating_add(1);
+                quota.updated_at_ms = request.created_at_ms;
+                quota.updated_by = request.writer_runtime.to_string();
+                quota.clone()
+            }
+            None => {
+                let quota = TenantQuotaState {
+                    scope: scope.clone(),
+                    version: 1,
+                    used_bytes: 0,
+                    used_objects: 0,
+                    pending_reserved_bytes: next_pending_bytes,
+                    pending_reserved_objects: next_pending_objects,
+                    updated_at_ms: request.created_at_ms,
+                    updated_by: request.writer_runtime.to_string(),
+                };
+                state.tenant_quota_states.insert(scope, quota.clone());
+                quota
+            }
+        };
         state
             .tenant_quota_reservations
             .insert(request.reservation_id.clone(), reservation.clone());
 
         Ok(TenantQuotaReservationOutcome {
-            quota: updated_quota,
+            quota,
             object: current_object,
             reservation,
         })
@@ -1133,35 +1133,40 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }
         }
 
-        let updated_quota = {
-            let quota = state.tenant_quota_states.get_mut(&scope).ok_or_else(|| {
-                StoreError::InvalidState(format!(
-                    "tenant quota state missing for {} while finalizing reservation {}",
-                    scope.tenant, reservation.reservation_id
-                ))
-            })?;
-            quota.pending_reserved_bytes = apply_signed_delta(
-                quota.pending_reserved_bytes,
-                -reservation.delta_bytes.max(0),
-                "pending_reserved_bytes",
-            )?;
-            quota.pending_reserved_objects = apply_signed_delta(
-                quota.pending_reserved_objects,
-                -reservation.delta_objects.max(0),
-                "pending_reserved_objects",
-            )?;
-            quota.used_bytes =
-                apply_signed_delta(quota.used_bytes, reservation.delta_bytes, "used_bytes")?;
-            quota.used_objects = apply_signed_delta(
-                quota.used_objects,
-                reservation.delta_objects,
-                "used_objects",
-            )?;
-            quota.version = quota.version.saturating_add(1);
-            quota.updated_at_ms = request.updated_at_ms;
-            quota.updated_by = request.updated_by.clone();
-            quota.clone()
-        };
+        let mut updated_quota =
+            state
+                .tenant_quota_states
+                .get(&scope)
+                .cloned()
+                .ok_or_else(|| {
+                    StoreError::InvalidState(format!(
+                        "tenant quota state missing for {} while finalizing reservation {}",
+                        scope.tenant, reservation.reservation_id
+                    ))
+                })?;
+        updated_quota.pending_reserved_bytes = apply_signed_delta(
+            updated_quota.pending_reserved_bytes,
+            -reservation.delta_bytes.max(0),
+            "pending_reserved_bytes",
+        )?;
+        updated_quota.pending_reserved_objects = apply_signed_delta(
+            updated_quota.pending_reserved_objects,
+            -reservation.delta_objects.max(0),
+            "pending_reserved_objects",
+        )?;
+        updated_quota.used_bytes = apply_signed_delta(
+            updated_quota.used_bytes,
+            reservation.delta_bytes,
+            "used_bytes",
+        )?;
+        updated_quota.used_objects = apply_signed_delta(
+            updated_quota.used_objects,
+            reservation.delta_objects,
+            "used_objects",
+        )?;
+        updated_quota.version = updated_quota.version.saturating_add(1);
+        updated_quota.updated_at_ms = request.updated_at_ms;
+        updated_quota.updated_by = request.updated_by.clone();
 
         let next_object = match request.state {
             TenantObjectAccountingState::Active => Some(TenantObjectAccounting {
@@ -1178,9 +1183,19 @@ impl MetadataBackend for InMemoryMetadataBackend {
             }),
             TenantObjectAccountingState::Deleted => None,
         };
+        if let Some(object) = next_object.as_ref() {
+            object.validate()?;
+        }
+
+        let mut updated_reservation = reservation.clone();
+        updated_reservation.state = TenantQuotaReservationState::Finalized;
+        updated_reservation.version = updated_reservation.version.saturating_add(1);
+
+        state
+            .tenant_quota_states
+            .insert(scope, updated_quota.clone());
         match next_object.as_ref() {
             Some(object) => {
-                object.validate()?;
                 state
                     .tenant_object_accounting
                     .insert(reservation.key.clone(), object.clone());
@@ -1189,10 +1204,6 @@ impl MetadataBackend for InMemoryMetadataBackend {
                 state.tenant_object_accounting.remove(&reservation.key);
             }
         }
-
-        let mut updated_reservation = reservation.clone();
-        updated_reservation.state = TenantQuotaReservationState::Finalized;
-        updated_reservation.version = updated_reservation.version.saturating_add(1);
         state.tenant_quota_reservations.insert(
             updated_reservation.reservation_id.clone(),
             updated_reservation.clone(),
@@ -1206,6 +1217,11 @@ impl MetadataBackend for InMemoryMetadataBackend {
     }
 
     fn abort_tenant_quota(&self, reservation_id: &str) -> Result<TenantQuotaAbortOutcome> {
+        if reservation_id.is_empty() {
+            return Err(StoreError::InvalidState(
+                "tenant quota abort reservation_id must not be empty".to_string(),
+            ));
+        }
         let mut state = self.state.write();
         let reservation = state
             .tenant_quota_reservations
@@ -1235,35 +1251,37 @@ impl MetadataBackend for InMemoryMetadataBackend {
             TenantQuotaReservationState::Pending => {}
         }
 
-        let updated_quota = {
-            let quota = state
-                .tenant_quota_states
-                .get_mut(&reservation.scope)
-                .ok_or_else(|| {
-                    StoreError::InvalidState(format!(
-                        "tenant quota state missing for {} while aborting reservation {}",
-                        reservation.scope.tenant, reservation.reservation_id
-                    ))
-                })?;
-            quota.pending_reserved_bytes = apply_signed_delta(
-                quota.pending_reserved_bytes,
-                -reservation.delta_bytes.max(0),
-                "pending_reserved_bytes",
-            )?;
-            quota.pending_reserved_objects = apply_signed_delta(
-                quota.pending_reserved_objects,
-                -reservation.delta_objects.max(0),
-                "pending_reserved_objects",
-            )?;
-            quota.version = quota.version.saturating_add(1);
-            quota.updated_at_ms = reservation.created_at_ms;
-            quota.updated_by = reservation.writer_runtime.to_string();
-            quota.clone()
-        };
+        let mut updated_quota = state
+            .tenant_quota_states
+            .get(&reservation.scope)
+            .cloned()
+            .ok_or_else(|| {
+                StoreError::InvalidState(format!(
+                    "tenant quota state missing for {} while aborting reservation {}",
+                    reservation.scope.tenant, reservation.reservation_id
+                ))
+            })?;
+        updated_quota.pending_reserved_bytes = apply_signed_delta(
+            updated_quota.pending_reserved_bytes,
+            -reservation.delta_bytes.max(0),
+            "pending_reserved_bytes",
+        )?;
+        updated_quota.pending_reserved_objects = apply_signed_delta(
+            updated_quota.pending_reserved_objects,
+            -reservation.delta_objects.max(0),
+            "pending_reserved_objects",
+        )?;
+        updated_quota.version = updated_quota.version.saturating_add(1);
+        updated_quota.updated_at_ms = reservation.created_at_ms;
+        updated_quota.updated_by = reservation.writer_runtime.to_string();
 
         let mut updated_reservation = reservation.clone();
         updated_reservation.state = TenantQuotaReservationState::Aborted;
         updated_reservation.version = updated_reservation.version.saturating_add(1);
+
+        state
+            .tenant_quota_states
+            .insert(reservation.scope, updated_quota.clone());
         state.tenant_quota_reservations.insert(
             updated_reservation.reservation_id.clone(),
             updated_reservation.clone(),
@@ -1310,6 +1328,7 @@ impl MetadataBackend for InMemoryMetadataBackend {
 #[cfg(test)]
 mod tests {
     use mooncake_store_core::error::QuotaKind;
+    use mooncake_store_core::RouteStore;
     use mooncake_store_core::{
         ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId, ClientStableId,
         CompatibilityDescriptor, HandoffKind, MetadataBackend, ObjectKey, RouteControlMode,
@@ -1350,6 +1369,7 @@ mod tests {
 
     fn sample_route(key_str: &str, owner_id: &str, seg_name: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key_str),
             namespace: None,
             logical_key: None,
@@ -1379,7 +1399,13 @@ mod tests {
     fn tenant_views_isolate_runtime_segments_objects_and_handoffs() {
         let metadata = InMemoryMetadataBackend::new_hard_isolated();
         let tenant_a = metadata.for_tenant("tenant-a").expect("tenant view");
+        let routes_a = metadata
+            .for_route_tenant("tenant-a")
+            .expect("tenant routes");
         let tenant_b = metadata.for_tenant("tenant-b").expect("tenant view");
+        let routes_b = metadata
+            .for_route_tenant("tenant-b")
+            .expect("tenant routes");
         assert_ne!(tenant_a.route_namespace(), tenant_b.route_namespace());
 
         let lease = active_lease("writer", 1);
@@ -1409,15 +1435,15 @@ mod tests {
         let key = ObjectKey::new("object-a");
         let route = sample_route("object-a", "writer", "seg-a");
         assert!(
-            tenant_a
-                .compare_and_swap_object_route(&key, None, Some(&route))
+            routes_a
+                .compare_exchange(&key, None, Some(&route))
                 .unwrap()
                 .applied
         );
-        assert!(tenant_a.get_object_route(&key).unwrap().is_some());
-        assert!(tenant_b.get_object_route(&key).unwrap().is_none());
-        assert_eq!(tenant_a.list_object_routes().unwrap().len(), 1);
-        assert!(tenant_b.list_object_routes().unwrap().is_empty());
+        assert!(routes_a.get_object_route(&key).unwrap().is_some());
+        assert!(routes_b.get_object_route(&key).unwrap().is_none());
+        assert_eq!(routes_a.list_object_routes().unwrap().len(), 1);
+        assert!(routes_b.list_object_routes().unwrap().is_empty());
 
         let handoff = mooncake_store_core::HandoffPlan {
             stable_id: ClientStableId::new("writer"),
@@ -1438,6 +1464,29 @@ mod tests {
             .get_handoff(&ClientStableId::new("writer"))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn bounded_live_clients_preserves_tenant_scope_and_rejects_overflow() {
+        let metadata = InMemoryMetadataBackend::new_hard_isolated();
+        let tenant = metadata.for_tenant("tenant-a").expect("tenant view");
+        for id in ["writer-a", "writer-b", "writer-c"] {
+            tenant
+                .upsert_client_lease(&active_lease(id, 1))
+                .expect("lease should publish");
+        }
+
+        assert_eq!(tenant.list_live_clients_bounded(3).unwrap().len(), 3);
+        assert!(matches!(
+            tenant.list_live_clients_bounded(2),
+            Err(StoreError::InvalidState(_))
+        ));
+        assert!(metadata
+            .for_tenant("tenant-b")
+            .unwrap()
+            .list_live_clients_bounded(1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1493,7 +1542,9 @@ mod tests {
     fn tenant_views_do_not_overlap_when_tenant_names_share_prefixes() {
         let metadata = InMemoryMetadataBackend::new_hard_isolated();
         let tenant_a = metadata.for_tenant("a").expect("tenant view");
+        let routes_a = metadata.for_route_tenant("a").expect("tenant routes");
         let tenant_ab = metadata.for_tenant("a/b").expect("tenant view");
+        let routes_ab = metadata.for_route_tenant("a/b").expect("tenant routes");
         let lease = active_lease("writer", 1);
 
         tenant_ab
@@ -1504,133 +1555,21 @@ mod tests {
             .expect("tenant a/b segment should write");
         let key = ObjectKey::new("object");
         assert!(
-            tenant_ab
-                .compare_and_swap_object_route(
-                    &key,
-                    None,
-                    Some(&sample_route("object", "writer", "seg"))
-                )
+            routes_ab
+                .compare_exchange(&key, None, Some(&sample_route("object", "writer", "seg")))
                 .unwrap()
                 .applied
         );
 
         assert!(tenant_a.list_live_clients().unwrap().is_empty());
         assert!(tenant_a.list_segments(None).unwrap().is_empty());
-        assert!(tenant_a.list_object_routes().unwrap().is_empty());
+        assert!(routes_a.list_object_routes().unwrap().is_empty());
         assert!(tenant_a.get_client_lease(&lease.runtime).unwrap().is_none());
         assert!(tenant_a
             .get_segment(&lease.runtime, &SegmentName::new("seg"))
             .unwrap()
             .is_none());
-        assert!(tenant_a.get_object_route(&key).unwrap().is_none());
-    }
-
-    #[test]
-    fn segment_reservation_is_aligned_and_monotonic() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node-a", ClientEpoch(1));
-        metadata
-            .upsert_client_lease(&ClientLease {
-                runtime: owner.clone(),
-                state: ClientLifecycleState::Active,
-                compatibility: CompatibilityDescriptor::default(),
-                endpoints: Default::default(),
-                expires_at_ms: now_ms() + 10_000,
-            })
-            .expect("lease should upsert");
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-a"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 1024,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 64,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let first = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-a"), 17)
-            .expect("first reserve should work");
-        let second = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-a"), 17)
-            .expect("second reserve should work");
-
-        assert_eq!(first.offset_bytes, 0);
-        assert_eq!(second.offset_bytes, 64);
-    }
-
-    #[test]
-    fn segment_reservation_rejects_exhaustion() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId {
-            stable_id: ClientStableId::new("node-b"),
-            epoch: ClientEpoch(1),
-        };
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-b"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 32,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 1,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let error = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-b"), 64)
-            .expect_err("reserve should fail");
-        assert!(error.to_string().contains("segment capacity exhausted"));
-    }
-
-    #[test]
-    fn released_segment_space_is_reused() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node-c", ClientEpoch(1));
-        metadata
-            .publish_segment(&SegmentAnnouncement {
-                owner: owner.clone(),
-                segment_name: SegmentName::new("seg-c"),
-                transport_endpoint: None,
-                transport_segment_descriptor: None,
-                capacity_bytes: 256,
-                used_bytes: 0,
-                target_chunks: Vec::new(),
-                state: SegmentLifecycleState::Active,
-                alignment_bytes: 64,
-                tags: vec![],
-            })
-            .expect("segment should publish");
-
-        let first = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-c"), 33)
-            .expect("first reserve should work");
-        metadata
-            .release_segment(
-                &owner,
-                &SegmentName::new("seg-c"),
-                first.offset_bytes,
-                first.length_bytes,
-            )
-            .expect("release should work");
-        let second = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg-c"), 17)
-            .expect("second reserve should work");
-
-        assert_eq!(second.offset_bytes, first.offset_bytes);
-        let segments = metadata
-            .list_segments(Some(&owner))
-            .expect("list should work");
-        assert_eq!(segments[0].used_bytes, 64);
+        assert!(routes_a.get_object_route(&key).unwrap().is_none());
     }
 
     #[test]
@@ -2143,6 +2082,185 @@ mod tests {
         assert_eq!(quota.pending_reserved_objects, 1);
     }
 
+    #[test]
+    fn tenant_quota_reserve_rejection_does_not_create_phantom_quota_state() {
+        let metadata = InMemoryMetadataBackend::new();
+        let scope = TenantPolicyScope::new("tenant-phantom", None::<String>, None::<String>);
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        let err = metadata
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-over".to_string(),
+                scope: scope.clone(),
+                key: ObjectKey::new("tenant-phantom::one"),
+                expected_object_version: None,
+                delta_bytes: 128,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(64),
+                    max_objects: Some(4),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer,
+            })
+            .expect_err("over-limit reservation must fail");
+        assert!(matches!(
+            err,
+            StoreError::QuotaExceeded {
+                kind: QuotaKind::Bytes,
+                ..
+            }
+        ));
+        assert!(
+            metadata
+                .get_tenant_quota_state(&scope)
+                .expect("lookup should succeed")
+                .is_none(),
+            "rejected first reservation must not persist a phantom quota state"
+        );
+    }
+
+    #[test]
+    fn tenant_quota_finalize_underflow_is_atomic_and_reservation_remains_abortable() {
+        let metadata = InMemoryMetadataBackend::new();
+        let scope = TenantPolicyScope::new("tenant-atomic", None::<String>, None::<String>);
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        // Reserve positive delta_objects (+1) and negative delta_bytes (-64) when used_bytes == 0.
+        // Reservation succeeds (only positive deltas are admitted), while finalize must fail on
+        // used_bytes underflow without mutating pending_reserved_objects.
+        let reserved = metadata
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-underflow".to_string(),
+                scope: scope.clone(),
+                key: ObjectKey::new("tenant-atomic::key"),
+                expected_object_version: None,
+                delta_bytes: -64,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(1024),
+                    max_objects: Some(10),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer,
+            })
+            .expect("reservation should succeed");
+        assert_eq!(reserved.quota.pending_reserved_objects, 1);
+        assert_eq!(reserved.quota.version, 1);
+
+        let err = metadata
+            .finalize_tenant_quota(&TenantQuotaFinalizeRequest {
+                reservation_id: "resv-underflow".to_string(),
+                expected_object_version: None,
+                committed_length: Some(16),
+                route_version: None,
+                state: TenantObjectAccountingState::Active,
+                updated_at_ms: 20,
+                updated_by: "writer".to_string(),
+            })
+            .expect_err("used_bytes underflow must fail finalize");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+
+        // Quota state and reservation must be completely unchanged after the failed finalize.
+        let quota_after_fail = metadata
+            .get_tenant_quota_state(&scope)
+            .expect("lookup should succeed")
+            .expect("quota state should exist");
+        assert_eq!(quota_after_fail.pending_reserved_objects, 1);
+        assert_eq!(quota_after_fail.pending_reserved_bytes, 0);
+        assert_eq!(quota_after_fail.used_bytes, 0);
+        assert_eq!(quota_after_fail.used_objects, 0);
+        assert_eq!(quota_after_fail.version, 1);
+        assert_eq!(
+            metadata
+                .get_tenant_quota_reservation("resv-underflow")
+                .expect("lookup should succeed")
+                .expect("reservation should remain")
+                .state,
+            TenantQuotaReservationState::Pending
+        );
+
+        // Because pending_reserved_objects was preserved, abort must still succeed cleanly.
+        let aborted = metadata
+            .abort_tenant_quota("resv-underflow")
+            .expect("abort after failed finalize should succeed");
+        assert_eq!(aborted.quota.pending_reserved_objects, 0);
+        assert_eq!(
+            aborted.reservation.state,
+            TenantQuotaReservationState::Aborted
+        );
+    }
+
+    #[test]
+    fn tenant_quota_abort_rejects_empty_reservation_id() {
+        let metadata = InMemoryMetadataBackend::new();
+        let err = metadata
+            .abort_tenant_quota("")
+            .expect_err("empty reservation_id must be rejected");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+    }
+
+    #[test]
+    fn tenant_quota_abort_underflow_is_atomic_and_preserves_state() {
+        let metadata = InMemoryMetadataBackend::new();
+        let scope =
+            TenantPolicyScope::new("tenant-abort-underflow", None::<String>, None::<String>);
+        let writer = ClientRuntimeId::new("writer", ClientEpoch(1));
+
+        metadata
+            .reserve_tenant_quota(&TenantQuotaReservationRequest {
+                reservation_id: "resv-abort-underflow".to_string(),
+                scope: scope.clone(),
+                key: ObjectKey::new("tenant-abort-underflow::key"),
+                expected_object_version: None,
+                delta_bytes: 32,
+                delta_objects: 1,
+                limit: TenantQuotaPolicy {
+                    max_bytes: Some(1024),
+                    max_objects: Some(10),
+                },
+                expires_at_ms: 100,
+                created_at_ms: 10,
+                writer_runtime: writer,
+            })
+            .expect("reservation should succeed");
+
+        // Force pending_reserved_objects underflow while pending_reserved_bytes has enough room.
+        metadata
+            .state
+            .write()
+            .tenant_quota_states
+            .get_mut(&scope)
+            .expect("quota state should exist")
+            .pending_reserved_objects = 0;
+
+        let err = metadata
+            .abort_tenant_quota("resv-abort-underflow")
+            .expect_err("pending_reserved_objects underflow must fail abort");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+
+        let quota = metadata
+            .get_tenant_quota_state(&scope)
+            .expect("lookup should succeed")
+            .expect("quota state should exist");
+        assert_eq!(
+            quota.pending_reserved_bytes, 32,
+            "failed abort must not partially decrement pending_reserved_bytes"
+        );
+        assert_eq!(quota.pending_reserved_objects, 0);
+        assert_eq!(quota.version, 1);
+        assert_eq!(
+            metadata
+                .get_tenant_quota_reservation("resv-abort-underflow")
+                .expect("lookup should succeed")
+                .expect("reservation should remain")
+                .state,
+            TenantQuotaReservationState::Pending
+        );
+    }
+
     fn make_lease(stable_id: &str, epoch: u64) -> ClientLease {
         ClientLease {
             runtime: ClientRuntimeId::new(stable_id, ClientEpoch(epoch)),
@@ -2309,9 +2427,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 let owner_id = format!("racer-{i}");
                 let route = sample_route("cas-race-key", &owner_id, "seg");
-                let result = meta
-                    .compare_and_swap_object_route(&k, None, Some(&route))
-                    .unwrap();
+                let result = meta.compare_exchange(&k, None, Some(&route)).unwrap();
                 if result.applied {
                     w.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2325,41 +2441,6 @@ mod tests {
             1,
             "exactly one CAS insert should apply"
         );
-    }
-
-    #[test]
-    fn concurrent_segment_reserves_are_serialized_without_oversubscribing() {
-        use std::sync::Arc;
-        use std::thread;
-
-        let metadata = Arc::new(InMemoryMetadataBackend::new());
-        let owner = ClientRuntimeId::new("reserve-node", ClientEpoch(1));
-        metadata
-            .upsert_client_lease(&active_lease("reserve-node", 1))
-            .unwrap();
-        metadata
-            .publish_segment(&sample_segment(&owner, "seg", 640))
-            .unwrap();
-
-        let mut handles = Vec::new();
-        for _ in 0..10 {
-            let md = Arc::clone(&metadata);
-            let o = owner.clone();
-            handles.push(thread::spawn(move || {
-                md.reserve_segment(&o, &SegmentName::new("seg"), 64)
-            }));
-        }
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let ok = results.iter().filter(|r| r.is_ok()).count();
-        assert_eq!(
-            ok, 10,
-            "capacity is exactly 10x64 — all reserves must succeed"
-        );
-
-        let no_room = metadata
-            .reserve_segment(&owner, &SegmentName::new("seg"), 1)
-            .expect_err("segment is exhausted");
-        assert!(matches!(no_room, StoreError::Allocator(_)));
     }
 
     #[test]
@@ -2411,32 +2492,6 @@ mod tests {
         metadata
             .unpublish_segment(&owner, &SegmentName::new("nonexistent"))
             .expect("unpublishing unknown segment is a no-op");
-    }
-
-    #[test]
-    fn reserve_on_unpublished_segment_returns_not_found() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node", ClientEpoch(1));
-        let err = metadata
-            .reserve_segment(&owner, &SegmentName::new("missing"), 64)
-            .expect_err("reserve on missing segment must fail");
-        assert!(matches!(err, StoreError::NotFound(_)));
-    }
-
-    #[test]
-    fn reserve_on_retired_segment_is_rejected() {
-        let metadata = InMemoryMetadataBackend::new();
-        let owner = ClientRuntimeId::new("node", ClientEpoch(1));
-        let mut ann = sample_segment(&owner, "retired-seg", 1024);
-        ann.state = SegmentLifecycleState::Retired;
-        metadata.publish_segment(&ann).unwrap();
-        let err = metadata
-            .reserve_segment(&owner, &SegmentName::new("retired-seg"), 64)
-            .expect_err("retired segment must reject");
-        assert!(matches!(
-            err,
-            StoreError::InvalidState(_) | StoreError::NotFound(_)
-        ));
     }
 
     #[test]
@@ -2500,14 +2555,12 @@ mod tests {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("stale-cas");
         let route = sample_route("stale-cas", "owner", "seg");
-        metadata
-            .compare_and_swap_object_route(&key, None, Some(&route))
-            .unwrap();
+        metadata.compare_exchange(&key, None, Some(&route)).unwrap();
 
         let mut updated = route.clone();
         updated.version = RouteVersion(2);
         let result = metadata
-            .compare_and_swap_object_route(&key, Some(RouteVersion(999)), Some(&updated))
+            .compare_exchange(&key, Some(RouteVersion(999)), Some(&updated))
             .unwrap();
         assert!(!result.applied);
         // Current stored version must still be 1
@@ -2519,9 +2572,7 @@ mod tests {
     fn cas_delete_on_nonexistent_with_expected_none_succeeds() {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("ghost");
-        let result = metadata
-            .compare_and_swap_object_route(&key, None, None)
-            .unwrap();
+        let result = metadata.compare_exchange(&key, None, None).unwrap();
         assert!(
             result.applied,
             "expected=None with next=None on absent key is a no-op apply"
@@ -2545,9 +2596,7 @@ mod tests {
         let metadata = InMemoryMetadataBackend::new();
         let key = ObjectKey::new("α-tenant/β-set/layer-42");
         let route = sample_route("α-tenant/β-set/layer-42", "owner-1", "seg-1");
-        let result = metadata
-            .compare_and_swap_object_route(&key, None, Some(&route))
-            .unwrap();
+        let result = metadata.compare_exchange(&key, None, Some(&route)).unwrap();
         assert!(result.applied);
         let found = metadata.get_object_route(&key).unwrap();
         assert!(found.is_some());

@@ -145,5 +145,28 @@ TEST_F(RpcWorkerPoolTest, BlockedPooledHandlerLeavesIoThreadFree) {
     slow_caller.join();
 }
 
+TEST_F(RpcWorkerPoolTest, ExplicitRouteKeyDispatchesToAdapterMethod) {
+    struct AdapterService {
+        int CustomAnswer() { return 99; }
+    };
+
+    AdapterService adapter;
+    RpcWorkerPool pool(1);
+    coro_rpc::coro_rpc_server server(/*thread_num=*/1, port_, "127.0.0.1",
+                                     std::chrono::seconds(0),
+                                     /*tcp_no_delay=*/true);
+    pool.Register<&AdapterService::CustomAnswer>(
+        server, adapter, coro_rpc::func_id<&TestService::Answer>());
+    ASSERT_NO_FATAL_FAILURE(Start(server));
+
+    coro_rpc::coro_rpc_client client;
+    ASSERT_NO_FATAL_FAILURE(Connect(client));
+
+    auto answer = syncAwait(
+        client.call_for<&TestService::Answer>(std::chrono::seconds(5)));
+    ASSERT_TRUE(answer.has_value()) << answer.error().msg;
+    EXPECT_EQ(answer.value(), 99);
+}
+
 }  // namespace
 }  // namespace mooncake

@@ -9,8 +9,11 @@
 #include <ylt/struct_pack/compatible.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <variant>
@@ -20,6 +23,8 @@
 #include <string_view>
 #include <ostream>
 
+#include "kv_cache_kind.h"
+#include "local_ssd/mount_state.h"
 #include "types.h"
 #include "allocator.h"
 #include "master_metric_manager.h"
@@ -42,7 +47,8 @@ inline std::ostream& operator<<(std::ostream& os,
                              {ReplicaType::LOCAL_DISK, "LOCAL_DISK"},
                              {ReplicaType::NOF_SSD, "NOF_SSD"},
                              {ReplicaType::ALL, "ALL"},
-                             {ReplicaType::DFS, "DFS"}};
+                             {ReplicaType::DFS, "DFS"},
+                             {ReplicaType::SHARED_NVME_KV, "SHARED_NVME_KV"}};
 
     os << (replica_type_strings.count(replicaType)
                ? replica_type_strings.at(replicaType)
@@ -84,6 +90,13 @@ inline std::ostream& operator<<(std::ostream& os,
     return os << "UNKNOWN";
 }
 
+struct ResolvedSoftPinRequest {
+    SoftPinAction action{SoftPinAction::PRESERVE};
+    std::chrono::milliseconds ttl{0};
+
+    bool operator==(const ResolvedSoftPinRequest&) const = default;
+};
+
 /**
  * @brief Stream operator for ReplicaStatus
  */
@@ -105,10 +118,13 @@ inline std::ostream& operator<<(std::ostream& os,
 /**
  * @brief Configuration for replica management
  */
+inline constexpr size_t kMaxSharedKvReplicaCount = 1;
+
 struct ReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     // Optional request-level override. When omitted, ENABLE uses the
     // master's default soft-pin TTL.
@@ -140,15 +156,39 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    bool HasPerKeyHints() const {
+        return group_ids || session_ids || residency_affinity_ids ||
+               per_key_preferred_hca_names || kv_cache_kinds ||
+               prefix_positions;
+    }
+
+    bool ValidKVCacheKinds(size_t key_count) const {
+        if (!kv_cache_kinds) return true;
+        return kv_cache_kinds->size() == key_count &&
+               std::all_of(kv_cache_kinds->begin(), kv_cache_kinds->end(),
+                           IsKnownKVCacheKind);
+    }
+
+    // The kind selected for one key after SetKeyIds / ForSingleKey. An
+    // absent list is UNSPECIFIED.
+    KVCacheKind KVCacheKindForKey(size_t key_index) const {
+        if (!kv_cache_kinds || key_index >= kv_cache_kinds->size()) {
+            return KVCacheKind::UNSPECIFIED;
+        }
+        return kv_cache_kinds->at(key_index);
+    }
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
                 residency_affinity_ids->size() == key_count) &&
                (!per_key_preferred_hca_names ||
-                per_key_preferred_hca_names->size() == key_count);
+                per_key_preferred_hca_names->size() == key_count) &&
+               ValidKVCacheKinds(key_count) &&
+               (!prefix_positions || prefix_positions->size() == key_count);
     }
 
-    ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
+    ReplicateConfig ForKeySubset(std::span<const size_t> indices) const {
         ReplicateConfig result = *this;
         if (residency_affinity_ids) {
             result.residency_affinity_ids = std::vector<std::string>{};
@@ -166,6 +206,11 @@ struct ReplicateConfig {
             for (auto index : indices)
                 result.session_ids->push_back(session_ids->at(index));
         }
+        if (prefix_positions) {
+            result.prefix_positions = std::vector<uint64_t>{};
+            for (auto index : indices)
+                result.prefix_positions->push_back(prefix_positions->at(index));
+        }
         if (per_key_preferred_hca_names) {
             result.per_key_preferred_hca_names =
                 std::vector<std::vector<std::string>>{};
@@ -174,8 +219,45 @@ struct ReplicateConfig {
                     per_key_preferred_hca_names->at(index));
             }
         }
+        if (kv_cache_kinds) {
+            result.kv_cache_kinds = std::vector<KVCacheKind>{};
+            for (auto index : indices) {
+                result.kv_cache_kinds->push_back(kv_cache_kinds->at(index));
+            }
+        }
         return result;
     }
+
+    ReplicateConfig ForKeySubset(std::initializer_list<size_t> indices) const {
+        return ForKeySubset(
+            std::span<const size_t>(indices.begin(), indices.size()));
+    }
+
+    ReplicateConfig ForRepeatedKeySubset(const std::vector<size_t>& indices,
+                                         size_t shards_per_key) const {
+        if (!HasPerKeyHints()) return *this;
+        std::vector<size_t> shard_indices;
+        shard_indices.reserve(indices.size() * shards_per_key);
+        for (size_t index : indices) {
+            shard_indices.insert(shard_indices.end(), shards_per_key, index);
+        }
+        return ForKeySubset(shard_indices);
+    }
+
+    // Versioned RPC additions: physical identity is separate from host_id and
+    // from the returned replica's routable transport endpoint. Version 4 is
+    // reserved for upstream residency affinity; placement starts at version 5.
+    struct_pack::compatible<std::string, 5> requester_self_id;
+    struct_pack::compatible<std::string, 5> fabric_domain;
+    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+    // Per-key KV cache kind, aligned with the request's keys. Absent means
+    // every key is UNSPECIFIED, which keeps the legacy eviction behavior.
+    // Version 5 is physical placement on main, so the kind is the next
+    // extension and stays behind those fields on the wire.
+    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    // Per-key token offset of the object within the prefix it caches, for
+    // prefix KV pages whose later pages are useless without earlier ones.
+    struct_pack::compatible<std::vector<uint64_t>, 7> prefix_positions;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -196,8 +278,18 @@ struct ReplicateConfig {
                             }));
     }
 
+    bool HasValidBatchPerKeyHints(size_t key_count) const {
+        return HasValidKeyHints(key_count) && ValidSessionIds(key_count);
+    }
+
     std::string SessionId() const {
         return session_ids && !session_ids->empty() ? session_ids->front() : "";
+    }
+
+    uint64_t PrefixPosition() const {
+        return prefix_positions && !prefix_positions->empty()
+                   ? prefix_positions->front()
+                   : 0;
     }
 
     // Reuse a copy of the batch config; select metadata from the original
@@ -211,6 +303,10 @@ struct ReplicateConfig {
             session_ids = std::vector<std::string>{
                 batch_config.session_ids->at(key_index)};
         }
+        if (batch_config.prefix_positions) {
+            prefix_positions = std::vector<uint64_t>{
+                batch_config.prefix_positions->at(key_index)};
+        }
         if (batch_config.per_key_preferred_hca_names) {
             preferred_hca_names =
                 batch_config.per_key_preferred_hca_names->at(key_index);
@@ -219,6 +315,10 @@ struct ReplicateConfig {
         if (batch_config.residency_affinity_ids) {
             residency_affinity_ids = std::vector<std::string>{
                 batch_config.residency_affinity_ids->at(key_index)};
+        }
+        if (batch_config.kv_cache_kinds) {
+            kv_cache_kinds = std::vector<KVCacheKind>{
+                batch_config.kv_cache_kinds->at(key_index)};
         }
     }
 
@@ -233,6 +333,8 @@ struct ReplicateConfig {
         os << "ReplicateConfig: { replica_num: " << config.replica_num
            << ", nof_replica_num: " << config.nof_replica_num
            << ", dfs_replica_num: " << config.dfs_replica_num
+           << ", shared_nvme_kv_replica_num: "
+           << config.shared_nvme_kv_replica_num
            << ", soft_pin_action: " << config.soft_pin_action
            << ", soft_pin_ttl_ms: ";
         if (config.soft_pin_ttl_ms.has_value()) {
@@ -260,8 +362,30 @@ struct ReplicateConfig {
         os << ", prefer_alloc_in_same_node: "
            << config.prefer_alloc_in_same_node
            << ", data_type: " << config.data_type;
+        if (config.kv_cache_kinds.has_value()) {
+            os << ", kv_cache_kinds: [";
+            for (size_t i = 0; i < config.kv_cache_kinds->size(); ++i) {
+                os << config.kv_cache_kinds->at(i);
+                if (i + 1 < config.kv_cache_kinds->size()) os << ", ";
+            }
+            os << "]";
+        }
+        if (config.prefix_positions) {
+            os << ", prefix_positions: [";
+            for (size_t i = 0; i < config.prefix_positions->size(); ++i) {
+                if (i) os << ", ";
+                os << config.prefix_positions->at(i);
+            }
+            os << "]";
+        }
         if (!config.host_id.empty()) {
             os << ", host_id: " << config.host_id;
+        }
+        if (config.requester_self_id) {
+            os << ", requester_self_id: " << *config.requester_self_id;
+        }
+        if (config.fabric_domain) {
+            os << ", fabric_domain: " << *config.fabric_domain;
         }
         if (config.group_ids.has_value()) {
             os << ", group_ids: [";
@@ -312,14 +436,25 @@ struct ExistOptions {
 
 inline ReplicaWriteMode DetermineReplicaWriteMode(
     const ReplicateConfig& config) {
-    if (config.dfs_replica_num == 0 && config.replica_num == 1 &&
-        config.nof_replica_num == 1) {
+    // One memory replica plus one NoF or shared-KV replica.
+    const bool one_secondary =
+        (config.nof_replica_num == 1 &&
+         config.shared_nvme_kv_replica_num == 0) ||
+        (config.nof_replica_num == 0 && config.shared_nvme_kv_replica_num == 1);
+
+    if (config.replica_num == 1 && config.dfs_replica_num == 0 &&
+        one_secondary) {
         return ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA;
     }
-    if (config.replica_num > 1 || config.nof_replica_num > 1 ||
-        config.dfs_replica_num > 0) {
+
+    const size_t total = config.replica_num + config.nof_replica_num +
+                         config.dfs_replica_num +
+                         config.shared_nvme_kv_replica_num;
+
+    if (total > 1 || config.dfs_replica_num > 0) {
         return ReplicaWriteMode::RELIABLE_MULTI_REPLICA;
     }
+
     return ReplicaWriteMode::SINGLE_REPLICA;
 }
 
@@ -345,6 +480,30 @@ struct LocalDiskReplicaData {
     // set before the replica is published and not changed while readers can
     // see it, so it needs no atomic access.
     ClientSessionSharedPtr owner_session;
+    std::shared_ptr<LocalDiskMountState> mount;
+    mutable std::atomic<bool> usage_accounted{false};
+
+    LocalDiskReplicaData(UUID client_id, uint64_t object_size,
+                         std::string transport_endpoint,
+                         ClientSessionSharedPtr owner_session = nullptr,
+                         std::shared_ptr<LocalDiskMountState> mount = nullptr,
+                         bool usage_accounted = false)
+        : client_id(client_id),
+          object_size(object_size),
+          transport_endpoint(std::move(transport_endpoint)),
+          owner_session(std::move(owner_session)),
+          mount(std::move(mount)),
+          usage_accounted(usage_accounted) {}
+    ~LocalDiskReplicaData() { ReleaseUsage(); }
+
+    [[nodiscard]] const ClientSessionSharedPtr& Session() const noexcept {
+        return (mount && mount->owner_session) ? mount->owner_session
+                                               : owner_session;
+    }
+    void ReleaseUsage() const noexcept {
+        if (mount && usage_accounted.exchange(false, std::memory_order_relaxed))
+            mount->ReleaseBytes(object_size);
+    }
 };
 
 struct DistributedFSDescriptor {
@@ -355,6 +514,21 @@ struct DistributedFSDescriptor {
     int shard_idx = 0;
     YLT_REFL(DistributedFSDescriptor, file_path, offset, object_size,
              aligned_size, shard_idx);
+};
+
+// Shared replicas are independent of the writer client lifetime.
+struct SharedKvDescriptor {
+    // Payload bytes, excluding the inline metadata.
+    uint64_t object_size = 0;
+
+    // Assigned by Master in PutStart to construct the physical key.
+    // Reused for retries of the same write; recreated objects get a new ID.
+    uint64_t allocation_id = 0;
+    YLT_REFL(SharedKvDescriptor, object_size, allocation_id);
+};
+
+struct SharedKvReplicaData {
+    SharedKvDescriptor descriptor;
 };
 
 struct DfsReplicaData {
@@ -385,6 +559,102 @@ struct LocalDiskDescriptor {
     YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint);
 };
 
+namespace detail {
+
+// Refcounted pin control block shared between a Replica and all active
+// ReplicaPin handles. Allocated lazily on first Replica::Pin() so unpinned
+// replicas incur zero heap allocations.
+//
+// Packed atomic uint64_t layout:
+//   - Upper 32 bits: handle_count (1 for the owning Replica + 1 per active
+//     ReplicaPin). Deletes itself when handle_count reaches 0.
+//   - Lower 32 bits: pin_count (number of active ReplicaPin handles; equals
+//     Replica::get_refcnt()).
+struct ReplicaPinState {
+    static constexpr uint64_t kHandleOne = uint64_t{1} << 32;
+    static constexpr uint64_t kPinOne = uint64_t{1};
+    static constexpr uint64_t kPinMask = 0xFFFFFFFFULL;
+
+    // Initialized with handle_count = 1 (the owning Replica), pin_count = 0.
+    std::atomic<uint64_t> state{kHandleOne};
+
+    void AcquirePin() noexcept {
+        state.fetch_add(kHandleOne + kPinOne, std::memory_order_relaxed);
+    }
+
+    void ReleasePin() noexcept {
+        const uint64_t prev =
+            state.fetch_sub(kHandleOne + kPinOne, std::memory_order_acq_rel);
+        if (static_cast<uint32_t>(prev >> 32) == 1) {
+            delete this;
+        }
+    }
+
+    void ReleaseReplicaOwner() noexcept {
+        const uint64_t prev =
+            state.fetch_sub(kHandleOne, std::memory_order_acq_rel);
+        if (static_cast<uint32_t>(prev >> 32) == 1) {
+            delete this;
+        }
+    }
+
+    [[nodiscard]] uint32_t PinCount() const noexcept {
+        return static_cast<uint32_t>(state.load(std::memory_order_acquire) &
+                                     kPinMask);
+    }
+};
+
+}  // namespace detail
+
+// Move-only RAII handle keeping a Replica busy (protected from eviction,
+// in-place overwrite, and move removal) for the lifetime of an async task
+// (Copy/Move, Offload, Promotion, etc.).
+//
+// Destroying or resetting a ReplicaPin atomically unpins the replica from any
+// thread without acquiring the key lock or accessing ObjectMetadata, and
+// remains safe even if the Replica has already been moved or destroyed.
+class ReplicaPin {
+   public:
+    ReplicaPin() noexcept = default;
+    ~ReplicaPin() { Reset(); }
+
+    ReplicaPin(const ReplicaPin&) = delete;
+    ReplicaPin& operator=(const ReplicaPin&) = delete;
+
+    ReplicaPin(ReplicaPin&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)),
+          replica_id_(std::exchange(other.replica_id_, 0)) {}
+
+    ReplicaPin& operator=(ReplicaPin&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            state_ = std::exchange(other.state_, nullptr);
+            replica_id_ = std::exchange(other.replica_id_, 0);
+        }
+        return *this;
+    }
+
+    void Reset() noexcept {
+        if (state_ != nullptr) {
+            state_->ReleasePin();
+            state_ = nullptr;
+            replica_id_ = 0;
+        }
+    }
+
+    [[nodiscard]] bool Active() const noexcept { return state_ != nullptr; }
+    explicit operator bool() const noexcept { return Active(); }
+    [[nodiscard]] ReplicaID replica_id() const noexcept { return replica_id_; }
+
+   private:
+    friend class Replica;
+    ReplicaPin(detail::ReplicaPinState* state, ReplicaID replica_id) noexcept
+        : state_(state), replica_id_(replica_id) {}
+
+    detail::ReplicaPinState* state_{nullptr};
+    ReplicaID replica_id_{0};
+};
+
 class Replica {
    public:
     struct Descriptor;
@@ -404,19 +674,42 @@ class Replica {
         : Replica(next_id_.fetch_add(1), std::move(file_path), object_size,
                   status) {}
 
-    // local disk replica constructor
+    // local disk replica constructors
     Replica(UUID client_id, uint64_t object_size,
             std::string transport_endpoint, ReplicaStatus status,
-            ClientSessionSharedPtr owner_session = nullptr)
+            ClientSessionSharedPtr owner_session = nullptr,
+            std::shared_ptr<LocalDiskMountState> mount = nullptr,
+            bool usage_accounted = false)
         : Replica(next_id_.fetch_add(1), client_id, object_size,
                   std::move(transport_endpoint), status,
-                  std::move(owner_session)) {}
+                  (mount && mount->owner_session) ? nullptr
+                                                  : std::move(owner_session),
+                  std::move(mount), usage_accounted) {}
+
+    Replica(UUID client_id, uint64_t object_size,
+            std::string transport_endpoint, ReplicaStatus status,
+            std::shared_ptr<LocalDiskMountState> mount,
+            bool usage_accounted = false)
+        : Replica(client_id, object_size, std::move(transport_endpoint), status,
+                  nullptr, std::move(mount), usage_accounted) {}
+
+    // shared KV replica constructor
+    Replica(SharedKvDescriptor descriptor, ReplicaStatus status)
+        : id_(next_id_.fetch_add(1)),
+          data_(std::make_unique<SharedKvReplicaData>(
+              SharedKvReplicaData{std::move(descriptor)})),
+          status_(status) {}
 
     // dfs replica constructor
     Replica(DistributedFSDescriptor descriptor, ReplicaStatus status)
         : Replica(next_id_.fetch_add(1), std::move(descriptor), status) {}
 
     ~Replica() {
+        if (auto* state =
+                pin_state_.exchange(nullptr, std::memory_order_acq_rel);
+            state != nullptr) {
+            state->ReleaseReplicaOwner();
+        }
         if (status_ == ReplicaStatus::UNDEFINED) return;
         if (is_disk_replica()) {
             MasterMetricManager::instance().dec_allocated_file_size(
@@ -436,7 +729,8 @@ class Replica {
         : id_(src.id_),
           data_(std::move(src.data_)),
           status_(src.status_),
-          refcnt_(src.refcnt_.exchange(0)) {
+          pin_state_(
+              src.pin_state_.exchange(nullptr, std::memory_order_acq_rel)) {
         // Mark the source as moved-from so its destructor doesn't
         // double-decrement metrics.
         src.status_ = ReplicaStatus::UNDEFINED;
@@ -462,7 +756,12 @@ class Replica {
         id_ = src.id_;
         data_ = std::move(src.data_);
         status_ = src.status_;
-        refcnt_.store(src.refcnt_.exchange(0));
+        if (auto* old = pin_state_.exchange(
+                src.pin_state_.exchange(nullptr, std::memory_order_acq_rel),
+                std::memory_order_acq_rel);
+            old != nullptr) {
+            old->ReleaseReplicaOwner();
+        }
         // Mark src as moved-from.
         src.status_ = ReplicaStatus::UNDEFINED;
 
@@ -470,6 +769,11 @@ class Replica {
     }
 
     [[nodiscard]] Descriptor get_descriptor() const;
+
+    // Descriptor shifted to a sub-range `[offset, offset + length)` of a
+    // memory replica's backing buffer. Callers validate bounds before calling.
+    [[nodiscard]] Descriptor get_sliced_descriptor(uint64_t offset,
+                                                   uint64_t length) const;
 
     // The endpoint get_descriptor() would send a reader to, without building
     // the descriptor; none for kinds whose descriptor names no endpoint.
@@ -485,10 +789,13 @@ class Replica {
         if (const auto* data = std::get_if<NoFReplicaData>(&data_)) {
             return data->buffer && data->buffer->isAvailable();
         }
-        if (const auto* local =
-                std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
-            const auto* record = (*local)->owner_session.get();
-            return record != nullptr && record->IsServing();
+        if (const auto* local = LocalDiskDataPtr()) {
+            if (local->mount &&
+                !local->mount->valid.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const auto& session = local->Session();
+            return session != nullptr && session->IsServing();
         }
         return true;
     }
@@ -523,7 +830,7 @@ class Replica {
         return replica.is_processing();
     }
 
-    [[nodiscard]] bool is_busy() const { return refcnt_.load() > 0; }
+    [[nodiscard]] bool is_busy() const noexcept { return get_refcnt() > 0; }
 
     [[nodiscard]] static bool fn_is_busy(const Replica& replica) {
         return replica.is_busy();
@@ -539,6 +846,11 @@ class Replica {
 
     [[nodiscard]] static bool fn_is_memory_replica(const Replica& replica) {
         return replica.is_memory_replica();
+    }
+
+    [[nodiscard]] bool is_live_memory_replica() const {
+        return is_memory_replica() && status_ != ReplicaStatus::REMOVED &&
+               status_ != ReplicaStatus::FAILED;
     }
 
     [[nodiscard]] bool is_nof_replica() const {
@@ -564,6 +876,16 @@ class Replica {
 
     [[nodiscard]] static bool fn_is_local_disk_replica(const Replica& replica) {
         return replica.is_local_disk_replica();
+    }
+
+    [[nodiscard]] bool is_shared_kv_replica() const {
+        return std::holds_alternative<std::unique_ptr<SharedKvReplicaData>>(
+            data_);
+    }
+
+    [[nodiscard]] const SharedKvDescriptor& get_shared_kv_descriptor() const {
+        return std::get<std::unique_ptr<SharedKvReplicaData>>(data_)
+            ->descriptor;
     }
 
     [[nodiscard]] bool is_dfs_replica() const {
@@ -619,12 +941,22 @@ class Replica {
     // Read atomic state without taking a transition guard under metadata locks.
     // OFFLINE is terminal, so a stale decision cannot race with recovery.
     [[nodiscard]] bool has_stale_local_disk_client() const noexcept {
-        if (const auto* local =
-                std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
-            const auto& record = (*local)->owner_session;
-            return !record || !record->ShouldRetainResources();
-        }
-        return false;
+        const auto* local = LocalDiskDataPtr();
+        return local && (!local->Session() ||
+                         !local->Session()->ShouldRetainResources());
+    }
+    [[nodiscard]] bool has_unmounted_local_disk_mount() const noexcept {
+        const auto* local = LocalDiskDataPtr();
+        return local && local->mount &&
+               !local->mount->valid.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool has_invalid_local_disk_handle() const noexcept {
+        return has_unmounted_local_disk_mount() ||
+               has_stale_local_disk_client();
+    }
+    [[nodiscard]] bool has_local_disk_mount() const noexcept {
+        const auto* local = LocalDiskDataPtr();
+        return local && local->mount != nullptr;
     }
 
     /**
@@ -646,15 +978,58 @@ class Replica {
         }
     }
 
+    void BindLocalDiskMount(std::shared_ptr<LocalDiskMountState> mount,
+                            bool account_usage = false) {
+        auto* local = LocalDiskDataPtr();
+        if (!local || local->usage_accounted.load(std::memory_order_relaxed))
+            return;
+        if (mount && mount->owner_session) local->owner_session.reset();
+        local->mount = std::move(mount);
+        if (account_usage && local->mount &&
+            !local->usage_accounted.exchange(true, std::memory_order_relaxed) &&
+            local->object_size > 0) {
+            local->mount->used_bytes.fetch_add(
+                static_cast<int64_t>(local->object_size),
+                std::memory_order_relaxed);
+        }
+    }
+
+    void release_local_disk_usage() const noexcept {
+        if (const auto* local = LocalDiskDataPtr()) local->ReleaseUsage();
+    }
+
+    void update_local_disk_metadata(const std::string& endpoint,
+                                    uint64_t new_size) {
+        auto* local = LocalDiskDataPtr();
+        if (!local) return;
+        if (const uint64_t old_size = local->object_size;
+            new_size != old_size) {
+            if (local->mount &&
+                local->usage_accounted.load(std::memory_order_relaxed)) {
+                local->mount->used_bytes.fetch_add(
+                    static_cast<int64_t>(new_size) -
+                        static_cast<int64_t>(old_size),
+                    std::memory_order_relaxed);
+            }
+            auto& metrics = MasterMetricManager::instance();
+            if (new_size > old_size) {
+                metrics.inc_allocated_file_size(new_size - old_size);
+            } else {
+                metrics.dec_allocated_file_size(old_size - new_size);
+            }
+            local->object_size = new_size;
+        }
+        local->transport_endpoint = endpoint;
+    }
+
     [[nodiscard]] const ClientSessionSharedPtr& getClientSession()
         const noexcept {
         static const ClientSessionSharedPtr kNoSession;
         if (const auto* data = std::get_if<MemoryReplicaData>(&data_)) {
             return data->buffer ? data->buffer->getClientSession() : kNoSession;
         }
-        if (const auto* local =
-                std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
-            return (*local)->owner_session;
+        if (const auto* local = LocalDiskDataPtr()) {
+            return local->Session();
         }
         return kNoSession;
     }
@@ -714,11 +1089,16 @@ class Replica {
         }
     }
 
-    void inc_refcnt() { refcnt_.fetch_add(1); }
+    [[nodiscard]] ReplicaPin Pin() {
+        auto* state = GetOrCreatePinState();
+        state->AcquirePin();
+        return ReplicaPin(state, id_);
+    }
 
-    void dec_refcnt() { refcnt_.fetch_sub(1); }
-
-    uint32_t get_refcnt() const { return refcnt_.load(); }
+    [[nodiscard]] uint32_t get_refcnt() const noexcept {
+        const auto* state = pin_state_.load(std::memory_order_acquire);
+        return state != nullptr ? state->PinCount() : 0;
+    }
 
     friend std::ostream& operator<<(std::ostream& os, const Replica& replica);
 
@@ -736,6 +1116,10 @@ class Replica {
             const std::unique_ptr<LocalDiskReplicaData>&) const {
             return ReplicaType::LOCAL_DISK;
         }
+        ReplicaType operator()(
+            const std::unique_ptr<SharedKvReplicaData>&) const {
+            return ReplicaType::SHARED_NVME_KV;
+        }
         ReplicaType operator()(const std::unique_ptr<DfsReplicaData>&) const {
             return ReplicaType::DFS;
         }
@@ -744,7 +1128,8 @@ class Replica {
     struct Descriptor {
         ReplicaID id{0};
         std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                     LocalDiskDescriptor, DistributedFSDescriptor>
+                     LocalDiskDescriptor, DistributedFSDescriptor,
+                     SharedKvDescriptor>
             descriptor_variant;
         ReplicaStatus status;
         YLT_REFL(Descriptor, id, descriptor_variant, status);
@@ -794,6 +1179,11 @@ class Replica {
                 descriptor_variant);
         }
 
+        bool is_shared_kv_replica() const noexcept {
+            return std::holds_alternative<SharedKvDescriptor>(
+                descriptor_variant);
+        }
+
         MemoryDescriptor& get_memory_descriptor() {
             if (auto* desc =
                     std::get_if<MemoryDescriptor>(&descriptor_variant)) {
@@ -830,6 +1220,10 @@ class Replica {
                 return *desc;
             }
             throw std::runtime_error("Expected DistributedFSDescriptor");
+        }
+
+        SharedKvDescriptor& get_shared_kv_descriptor() {
+            return std::get<SharedKvDescriptor>(descriptor_variant);
         }
 
         const MemoryDescriptor& get_memory_descriptor() const {
@@ -869,16 +1263,21 @@ class Replica {
             }
             throw std::runtime_error("Expected DistributedFSDescriptor");
         }
+
+        const SharedKvDescriptor& get_shared_kv_descriptor() const {
+            return std::get<SharedKvDescriptor>(descriptor_variant);
+        }
     };
 
    private:
     // A memory or NoF replica keeps its buffer inline: one pointer, and the
     // case every read goes through. The other kinds are rare and live behind a
-    // pointer so they do not size the variant (Disk 40 B, LocalDisk 72 B,
+    // pointer so they do not size the variant (Disk 40 B, LocalDisk 96 B,
     // DFS 64 B) for the replicas that never use them.
     using Data = std::variant<
         MemoryReplicaData, NoFReplicaData, std::unique_ptr<DiskReplicaData>,
-        std::unique_ptr<LocalDiskReplicaData>, std::unique_ptr<DfsReplicaData>>;
+        std::unique_ptr<LocalDiskReplicaData>, std::unique_ptr<DfsReplicaData>,
+        std::unique_ptr<SharedKvReplicaData>>;
 
     static Data MakeBufferedData(std::unique_ptr<AllocatedBuffer> buffer,
                                  ReplicaType replica_type) {
@@ -906,6 +1305,17 @@ class Replica {
     static LocalDiskReplicaData& LocalDiskData(Data& data) {
         return *std::get<std::unique_ptr<LocalDiskReplicaData>>(data);
     }
+    [[nodiscard]] const LocalDiskReplicaData* LocalDiskDataPtr()
+        const noexcept {
+        const auto* replica_ptr =
+            std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_);
+        return replica_ptr ? replica_ptr->get() : nullptr;
+    }
+    [[nodiscard]] LocalDiskReplicaData* LocalDiskDataPtr() noexcept {
+        auto* replica_ptr =
+            std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_);
+        return replica_ptr ? replica_ptr->get() : nullptr;
+    }
     static const DfsReplicaData& DfsData(const Data& data) {
         return *std::get<std::unique_ptr<DfsReplicaData>>(data);
     }
@@ -918,35 +1328,33 @@ class Replica {
             ReplicaStatus status)
         : id_(id),
           data_(MemoryReplicaData{std::move(buffer)}),
-          status_(status),
-          refcnt_(0) {}
+          status_(status) {}
 
     Replica(ReplicaID id, std::unique_ptr<AllocatedBuffer> buffer,
             ReplicaStatus status, ReplicaType replica_type)
         : id_(id),
           data_(MakeBufferedData(std::move(buffer), replica_type)),
-          status_(status),
-          refcnt_(0) {}
+          status_(status) {}
 
     Replica(ReplicaID id, std::string file_path, uint64_t object_size,
             ReplicaStatus status)
         : id_(id),
           data_(std::make_unique<DiskReplicaData>(
               DiskReplicaData{std::move(file_path), object_size})),
-          status_(status),
-          refcnt_(0) {
+          status_(status) {
         MasterMetricManager::instance().inc_allocated_file_size(object_size);
     }
 
     Replica(ReplicaID id, UUID client_id, uint64_t object_size,
             std::string transport_endpoint, ReplicaStatus status,
-            ClientSessionSharedPtr owner_session = nullptr)
+            ClientSessionSharedPtr owner_session = nullptr,
+            std::shared_ptr<LocalDiskMountState> mount = nullptr,
+            bool usage_accounted = false)
         : id_(id),
-          data_(std::make_unique<LocalDiskReplicaData>(LocalDiskReplicaData{
+          data_(std::make_unique<LocalDiskReplicaData>(
               client_id, object_size, std::move(transport_endpoint),
-              std::move(owner_session)})),
-          status_(status),
-          refcnt_(0) {
+              std::move(owner_session), std::move(mount), usage_accounted)),
+          status_(status) {
         MasterMetricManager::instance().inc_allocated_file_size(object_size);
     }
 
@@ -955,8 +1363,23 @@ class Replica {
         : id_(id),
           data_(std::make_unique<DfsReplicaData>(
               DfsReplicaData{std::move(descriptor)})),
-          status_(status),
-          refcnt_(0) {}
+          status_(status) {}
+
+    detail::ReplicaPinState* GetOrCreatePinState() const {
+        if (auto* state = pin_state_.load(std::memory_order_acquire);
+            state != nullptr) {
+            return state;
+        }
+        auto* fresh = new detail::ReplicaPinState();
+        detail::ReplicaPinState* expected = nullptr;
+        if (pin_state_.compare_exchange_strong(expected, fresh,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            return fresh;
+        }
+        delete fresh;
+        return expected;
+    }
 
     // Process-wide and monotonic. Standby restores bump it past the max
     // restored id and never roll back: a failed restore keeps the counter
@@ -968,7 +1391,7 @@ class Replica {
     ReplicaStatus status_{ReplicaStatus::UNDEFINED};
 
     friend class MasterService;  // Standby restore advances next_id_
-    std::atomic<uint32_t> refcnt_{0};
+    mutable std::atomic<detail::ReplicaPinState*> pin_state_{nullptr};
 };
 
 inline Replica::Descriptor Replica::get_descriptor() const {
@@ -1015,8 +1438,24 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         desc.descriptor_variant = std::move(local_disk_desc);
     } else if (is_dfs_replica()) {
         desc.descriptor_variant = DfsData(data_).descriptor;
+    } else if (is_shared_kv_replica()) {
+        desc.descriptor_variant = get_shared_kv_descriptor();
     }
 
+    return desc;
+}
+
+inline Replica::Descriptor Replica::get_sliced_descriptor(
+    uint64_t offset, uint64_t length) const {
+    auto desc = get_descriptor();
+    DCHECK(desc.is_memory_replica());
+    if (desc.is_memory_replica()) {
+        auto& buf = desc.get_memory_descriptor().buffer_descriptor;
+        DCHECK_LE(offset, buf.size_);
+        DCHECK_LE(length, buf.size_ - offset);
+        buf.buffer_address_ += offset;
+        buf.size_ = length;
+    }
     return desc;
 }
 
@@ -1096,7 +1535,7 @@ inline std::ostream& operator<<(std::ostream& os, const Replica& replica) {
            << ", shard_idx: " << dfs_data.descriptor.shard_idx;
     }
 
-    os << ", refcnt: " << replica.refcnt_.load() << " }";
+    os << ", refcnt: " << replica.get_refcnt() << " }";
     return os;
 }
 

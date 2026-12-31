@@ -156,10 +156,7 @@ fn check_failed_batch_transfer_releases_reservations(lifecycle: bool) {
         assert_eq!(route.replicas[0].owner, *store_b.runtime_id());
     }
     assert!(
-        writer
-            .suspect_runtime_cache
-            .lock()
-            .contains(store_a.runtime_id()),
+        writer.suspect_runtime_cache.contains(store_a.runtime_id()),
         "failed batch write target should be quarantined before retrying placement"
     );
     assert_eq!(

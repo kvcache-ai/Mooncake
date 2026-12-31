@@ -6,6 +6,8 @@
 
 #include <string>
 
+#include "environ.h"
+
 namespace mooncake {
 namespace {
 
@@ -122,6 +124,19 @@ TEST(RpcClientIoContextPoolTest, RegistrySharesPoolOnlyForIdenticalConfig) {
     EXPECT_NE(first_pool.get(), second.GetOrCreateClientPool(address).get());
 }
 
+TEST(RpcClientIoContextPoolTest, RegistrySplitsPoolWhenReuseLimitDiffers) {
+    const std::string address = "127.0.0.1:59997";
+    RpcClientPool::PoolConfig default_cfg;
+    RpcClientPool::PoolConfig custom_reuse_cfg;
+    custom_reuse_cfg.reuse_limit = 1024;
+
+    RpcClientPool first(GetFirstTestRpcClientIoContextPool(), default_cfg);
+    RpcClientPool second(GetFirstTestRpcClientIoContextPool(),
+                         custom_reuse_cfg);
+    EXPECT_NE(first.GetOrCreateClientPool(address).get(),
+              second.GetOrCreateClientPool(address).get());
+}
+
 TEST(RpcClientIoContextPoolTest, KeepClientPoolsAliveRetainsCollection) {
     using Pools = coro_io::client_pools<coro_rpc::coro_rpc_client>;
     std::weak_ptr<Pools> weak;
@@ -135,6 +150,41 @@ TEST(RpcClientIoContextPoolTest, KeepClientPoolsAliveRetainsCollection) {
     // The collection must outlive its owner (#3909/#3943): pools inside host
     // reconnect coroutines that reference pool storage past teardown.
     EXPECT_FALSE(weak.expired());
+}
+
+TEST(RpcClientIoThreadsTest, UsesComponentOverrides) {
+    const MapEnvironSource source{{"MC_RPC_CLIENT_IO_THREADS", "8"},
+                                  {"MC_STORE_RPC_CLIENT_IO_THREADS", "4"},
+                                  {"MC_TE_RPC_CLIENT_IO_THREADS", "6"}};
+    const auto config =
+        RpcClientIoThreadsConfig::FromEnvironment(Environ(source));
+
+    EXPECT_EQ(config.common, 8U);
+    EXPECT_EQ(config.store, 4U);
+    EXPECT_EQ(config.transfer_engine, 6U);
+}
+
+TEST(RpcClientIoThreadsTest, ComponentValuesUseCommonFallback) {
+    const MapEnvironSource source{{"MC_RPC_CLIENT_IO_THREADS", "8"},
+                                  {"MC_STORE_RPC_CLIENT_IO_THREADS", "0"},
+                                  {"MC_TE_RPC_CLIENT_IO_THREADS", "invalid"}};
+    const auto config =
+        RpcClientIoThreadsConfig::FromEnvironment(Environ(source));
+
+    EXPECT_EQ(config.common, 8U);
+    EXPECT_EQ(config.store, 8U);
+    EXPECT_EQ(config.transfer_engine, 8U);
+}
+
+TEST(RpcClientIoThreadsTest, DefaultsToBoundedHardwareConcurrency) {
+    const MapEnvironSource source;
+    const auto config =
+        RpcClientIoThreadsConfig::FromEnvironment(Environ(source));
+
+    EXPECT_GE(config.common, 1U);
+    EXPECT_LE(config.common, 16U);
+    EXPECT_EQ(config.store, config.common);
+    EXPECT_EQ(config.transfer_engine, config.common);
 }
 
 }  // namespace

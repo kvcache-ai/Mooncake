@@ -5,13 +5,16 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::RouteRecoveryIndex;
+use crate::{RouteDirectory, RouteOwnerScanStatus, RouteReplicaReference};
+use mooncake_store_authority::{CasResult, RouteCasRequest};
 use mooncake_store_core::{
-    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, CasResult,
-    ClientLease, ClientRuntimeId, ClientStableId, MetadataBackend, NamespaceScope, ObjectKey,
-    ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteCasRequest, RouteDirectory,
-    RouteOwnerScanStatus, RouteReplicaReference, RouteState, RouteVersion, StoreError,
+    AllocationRouteIdentity, AllocationRouteReference, AllocationRouteReferenceState, ClientLease,
+    ClientRuntimeId, ClientStableId, MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute,
+    ReplicaRoute, Result, ReuseIdentity, RouteVersion, StoreError,
     ROUTE_OWNER_LIST_PAGINATION_CAPABILITY, ROUTE_OWNER_LIST_SNAPSHOT_CAPABILITY,
 };
+use mooncake_store_core::{ColdBackingRouteFilter, RouteState, RouteStore};
 use tracing::{debug, trace, warn};
 
 use crate::control::{RouteControlAuthorityClient, RouteControlTransport};
@@ -19,37 +22,41 @@ use crate::mesh::async_mirror::{
     maybe_mark_authority_suspect, mirror_secondary_batch, AsyncRouteMirrorWorker,
 };
 use crate::mesh::read_repair::{
-    compute_backfill_requests, merge_authority_value, merge_route_listing, set_repair_observation,
-    RouteAuthorityObservation, RouteAuthorityValue, RouteReadRepairState,
+    compute_backfill_requests, set_repair_observation, RouteReadRepairState,
 };
 use crate::mesh::registry::{
     authority_compare_and_swap, authority_compare_and_swap_many, authority_contains_many,
     authority_get_allocation_route_reference_keys, authority_get_allocation_route_references,
     authority_get_delete_marker, authority_get_delete_markers, authority_get_presence_many,
     authority_get_records, authority_is_local, authority_list_reuse_candidates,
-    authority_list_routes, authority_list_routes_by_replica_owner_page,
-    authority_list_routes_in_scope, local_authority_service, register_local_authority,
-    unregister_local_authority,
+    authority_list_routes, authority_list_routes_by_cold_backing_page,
+    authority_list_routes_by_replica_owner_page, authority_list_routes_in_scope,
+    local_authority_service, register_local_authority, unregister_local_authority,
 };
 use crate::mesh::selection::{
     authority_candidates, merge_authority_candidates, owner_scan_authority_candidates,
     ranked_authorities, ranked_merged_authorities, ranked_top_authorities,
     retained_authority_candidates, select_authorities_for_requests, RouteAuthoritySelection,
 };
-use crate::metrics::{record_cas_outcome, record_delete_marker_event};
+use crate::metrics::record_cas_outcome;
 use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
-    RouteMembershipProvider,
+    RouteColdBackingPageQuery, RouteMembershipProvider,
 };
-#[cfg(test)]
-use crate::table::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 use crate::util::{route_read_source, sampled_per_key_debug_log};
 use crate::DEFAULT_ROUTE_OWNER_PAGE_SIZE;
+use mooncake_store_authority::{
+    RouteAuthorityObservation, RouteAuthorityValue, RoutePresenceVersion,
+};
+#[cfg(test)]
+const DEFAULT_DELETE_MARKER_BUDGET_BYTES: usize =
+    <dyn mooncake_store_authority::RouteTable>::DEFAULT_DELETE_MARKER_BUDGET_BYTES;
 
-pub(crate) fn build_embedded_wrh_route_directory(
+pub fn build_embedded_wrh_route_directory(
     route_topk: usize,
     delete_marker_budget_bytes: usize,
     metadata: Arc<dyn MetadataBackend>,
+    routes: Option<Arc<dyn RouteStore>>,
     lease: &ClientLease,
     control_transport: Arc<dyn RouteControlTransport>,
     membership: Arc<dyn RouteMembershipProvider>,
@@ -58,6 +65,7 @@ pub(crate) fn build_embedded_wrh_route_directory(
         route_topk,
         delete_marker_budget_bytes,
         metadata,
+        routes,
         lease,
         Arc::new(RouteControlAuthorityClient::new(control_transport)),
         membership,
@@ -65,89 +73,6 @@ pub(crate) fn build_embedded_wrh_route_directory(
 }
 
 const BASELINE_TTL: Duration = Duration::from_secs(300);
-
-/// Merges allocation observations from a sharded route directory. A route is
-/// present only on its ranked authorities, so `Exact` from those authorities
-/// naturally coexists with `Absent` from the remaining authorities. The exact
-/// key is then verified by `confirm_replica_reference` before lifecycle state
-/// is finalized.
-fn merge_allocation_route_reference(
-    previous: Option<&AllocationRouteReference>,
-    observed: AllocationRouteReference,
-) -> AllocationRouteReference {
-    let Some(previous) = previous else {
-        return observed;
-    };
-    if previous.state == AllocationRouteReferenceState::Conflict
-        || observed.state == AllocationRouteReferenceState::Conflict
-    {
-        return AllocationRouteReference::conflict();
-    }
-    match (previous.state, observed.state) {
-        (AllocationRouteReferenceState::Absent, AllocationRouteReferenceState::Absent) => {
-            AllocationRouteReference::absent()
-        }
-        (AllocationRouteReferenceState::Absent, AllocationRouteReferenceState::Exact)
-            if observed.route_key.is_some() =>
-        {
-            observed
-        }
-        (AllocationRouteReferenceState::Exact, AllocationRouteReferenceState::Absent)
-            if previous.route_key.is_some() =>
-        {
-            previous.clone()
-        }
-        (AllocationRouteReferenceState::Exact, AllocationRouteReferenceState::Exact)
-            if previous.route_key.is_some() && previous.route_key == observed.route_key =>
-        {
-            previous.clone()
-        }
-        _ => AllocationRouteReference::conflict(),
-    }
-}
-
-/// Resolves one authority record with the cluster-wide version rule: a live
-/// route wins only when its version is strictly newer than the delete marker.
-fn value_from_authority_record(record: RouteAuthorityRecord) -> Option<RouteAuthorityValue> {
-    if let Some(route) = record.route {
-        if record
-            .delete_version
-            .is_none_or(|version| route.version > version)
-        {
-            return Some(RouteAuthorityValue::Route(Box::new(route)));
-        }
-        record_delete_marker_event("route_marker_conflict", 1);
-    }
-    record.delete_version.map(RouteAuthorityValue::DeleteMarker)
-}
-
-fn value_from_presence(presence: RouteAuthorityPresence) -> Option<ContainsVersion> {
-    match (presence.live_version, presence.delete_version) {
-        (Some(live), Some(delete)) => {
-            if live > delete {
-                Some(ContainsVersion::Live(live))
-            } else {
-                record_delete_marker_event("route_marker_conflict", 1);
-                Some(ContainsVersion::Delete(delete))
-            }
-        }
-        (Some(live), None) => Some(ContainsVersion::Live(live)),
-        (None, Some(delete)) => Some(ContainsVersion::Delete(delete)),
-        (None, None) => None,
-    }
-}
-
-fn merge_contains_version(resolved: &mut Option<ContainsVersion>, candidate: ContainsVersion) {
-    let should_replace = resolved.is_none_or(|current| {
-        candidate.version() > current.version()
-            || (candidate.version() == current.version()
-                && matches!(candidate, ContainsVersion::Delete(_))
-                && matches!(current, ContainsVersion::Live(_)))
-    });
-    if should_replace {
-        *resolved = Some(candidate);
-    }
-}
 
 fn observer_start_rank(observer: &ClientLease, topk: usize) -> usize {
     if topk <= 1 {
@@ -171,6 +96,7 @@ struct EmbeddedWrhRouteDirectory {
     namespace: String,
     local_stable_id: ClientStableId,
     metadata: Arc<dyn MetadataBackend>,
+    recovery_index: Option<RouteRecoveryIndex>,
     authority_client: Arc<dyn RouteAuthorityClient>,
     membership: Arc<dyn RouteMembershipProvider>,
     async_mirror: AsyncRouteMirrorWorker,
@@ -180,20 +106,14 @@ struct EmbeddedWrhRouteDirectory {
 struct RouteReadOptions<'a> {
     repairs: Option<&'a mut [RouteReadRepairState]>,
     read_all: bool,
+    source_ranks: Option<&'a [usize]>,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ContainsVersion {
-    Live(RouteVersion),
-    Delete(RouteVersion),
-}
-
-impl ContainsVersion {
-    fn version(self) -> RouteVersion {
-        match self {
-            Self::Live(version) | Self::Delete(version) => version,
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PresenceObservation {
+    Unobserved,
+    Observed,
+    Unsupported,
 }
 
 struct RouteContainsProbe<'a> {
@@ -262,6 +182,7 @@ impl EmbeddedWrhRouteDirectory {
             route_topk,
             DEFAULT_DELETE_MARKER_BUDGET_BYTES,
             metadata,
+            None,
             lease,
             authority_client,
             membership,
@@ -272,6 +193,7 @@ impl EmbeddedWrhRouteDirectory {
         route_topk: usize,
         delete_marker_budget_bytes: usize,
         metadata: Arc<dyn MetadataBackend>,
+        routes: Option<Arc<dyn RouteStore>>,
         lease: &ClientLease,
         authority_client: Arc<dyn RouteAuthorityClient>,
         membership: Arc<dyn RouteMembershipProvider>,
@@ -299,6 +221,7 @@ impl EmbeddedWrhRouteDirectory {
             namespace,
             local_stable_id: lease.runtime.stable_id.clone(),
             metadata,
+            recovery_index: routes.map(RouteRecoveryIndex::new),
             authority_client,
             membership,
             async_mirror,
@@ -316,6 +239,14 @@ impl EmbeddedWrhRouteDirectory {
         error: &StoreError,
         context: &'static str,
     ) {
+        let error = match error {
+            StoreError::RouteCasUnknown(cause)
+                if matches!(cause.as_ref(), StoreError::Transport(_)) =>
+            {
+                cause.as_ref()
+            }
+            _ => error,
+        };
         maybe_mark_authority_suspect(
             &self.namespace,
             self.membership.as_ref(),
@@ -346,7 +277,7 @@ impl EmbeddedWrhRouteDirectory {
         key: &ObjectKey,
         current_candidates: &[ClientLease],
     ) -> Vec<ClientLease> {
-        let limit = self.route_topk.saturating_mul(2);
+        let limit = <dyn mooncake_store_authority::RouteCas>::delete_fanout_limit(self.route_topk);
         let retained =
             retained_authority_candidates(self.membership.as_ref(), observer).unwrap_or_default();
         ranked_merged_authorities(&self.namespace, current_candidates, &retained, key, limit)
@@ -448,6 +379,39 @@ impl EmbeddedWrhRouteDirectory {
             &authority.runtime.stable_id,
             keys,
         )
+    }
+
+    fn read_authority_batches<T>(
+        &self,
+        batches: &[(&ClientLease, &[ObjectKey])],
+        local_read: impl Fn(&ClientLease, &[ObjectKey]) -> Result<Vec<Result<T>>>,
+        remote_read: impl Fn(&[(&ClientLease, &[ObjectKey])]) -> Vec<Result<Vec<Result<T>>>>,
+    ) -> Vec<Result<Vec<Result<T>>>> {
+        let local = batches
+            .iter()
+            .map(|(authority, keys)| {
+                self.authority_is_local(authority)
+                    .then(|| local_read(authority, keys))
+            })
+            .collect::<Vec<_>>();
+        let remote = batches
+            .iter()
+            .zip(&local)
+            .filter_map(|(batch, outcome)| outcome.is_none().then_some(*batch))
+            .collect::<Vec<_>>();
+        let mut replies = remote_read(&remote).into_iter();
+        local
+            .into_iter()
+            .map(|outcome| {
+                outcome.unwrap_or_else(|| {
+                    replies.next().unwrap_or_else(|| {
+                        Err(StoreError::Transport(
+                            "route authority batch reply missing".to_string(),
+                        ))
+                    })
+                })
+            })
+            .collect()
     }
 
     fn get_allocation_route_references_from_authority(
@@ -765,11 +729,11 @@ impl EmbeddedWrhRouteDirectory {
             let mut merged = BTreeMap::new();
             for scan in &mut scans {
                 if let Some(route) = scan.routes.pop_front_if(|route| route.key.0 == next_key) {
-                    merge_route_listing(
+                    RouteAuthorityValue::merge_listing(
                         &mut merged,
                         route,
                         &scan.authority.runtime.to_string(),
-                        &self.namespace,
+                        |route| crate::route_has_readable_replicas(&self.namespace, route),
                     );
                 }
             }
@@ -929,12 +893,37 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
-        for (_, (authority, indices)) in groups {
-            let batch_keys = indices
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
                 .iter()
-                .map(|index| keys[*index].clone())
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            match self.contains_authority_batch(&authority, &batch_keys) {
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.contains_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_contains_routes_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.contains_authority_batch(&authority, &batch_keys));
+            match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
                         if let Some(retry) = probe.retry_on_error.as_deref_mut() {
@@ -1036,22 +1025,52 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
-        for (_, (authority, indices)) in groups {
-            let batch_keys = indices
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
                 .iter()
-                .map(|index| keys[*index].clone())
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            match self.read_authority_batch(&authority, &batch_keys) {
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.read_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_get_routes_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.read_authority_batch(&authority, &batch_keys));
+            match outcome {
                 Ok(results) => {
                     for ((index, key), result) in indices.into_iter().zip(batch_keys).zip(results) {
-                        match result.map(value_from_authority_record) {
+                        let source_rank = options
+                            .source_ranks
+                            .and_then(|ranks| ranks.get(index))
+                            .copied()
+                            .unwrap_or(rank);
+                        match result.map(RouteAuthorityRecord::resolve) {
                             Ok(Some(route)) => {
                                 trace!(
                                     namespace = %self.namespace,
                                     key = %key.0,
                                     authority = %authority.runtime,
-                                    rank,
-                                    source = route_read_source(rank, self.route_topk),
+                                    rank = source_rank,
+                                    source = route_read_source(source_rank, self.route_topk),
                                     route_version = route.version().0,
                                     replica_count = match &route { RouteAuthorityValue::Route(route) => route.replicas.len(), RouteAuthorityValue::DeleteMarker(_) => 0 },
                                     "route authority returned object route"
@@ -1065,7 +1084,7 @@ impl EmbeddedWrhRouteDirectory {
                                     debug!(
                                         key = %key.0,
                                         authority = %authority.runtime,
-                                        source = route_read_source(rank, self.route_topk),
+                                        source = route_read_source(source_rank, self.route_topk),
                                         route_version = route.version().0,
                                         replica_count = match &route { RouteAuthorityValue::Route(route) => route.replicas.len(), RouteAuthorityValue::DeleteMarker(_) => 0 },
                                         "sampled route authority object route"
@@ -1078,12 +1097,14 @@ impl EmbeddedWrhRouteDirectory {
                                         RouteAuthorityObservation::Present(route.clone()),
                                     );
                                 }
-                                merge_authority_value(
+                                RouteAuthorityValue::merge_into(
                                     &mut resolved[index],
                                     route,
                                     &authority.runtime.to_string(),
                                     &key,
-                                    &self.namespace,
+                                    |route| {
+                                        crate::route_has_readable_replicas(&self.namespace, route)
+                                    },
                                 );
                             }
                             Ok(None) => {
@@ -1150,11 +1171,11 @@ impl EmbeddedWrhRouteDirectory {
                 Ok(found) => {
                     successful_queries = successful_queries.saturating_add(1);
                     for route in found {
-                        merge_route_listing(
+                        RouteAuthorityValue::merge_listing(
                             &mut routes,
                             route,
                             &authority.runtime.to_string(),
-                            &self.namespace,
+                            |route| crate::route_has_readable_replicas(&self.namespace, route),
                         );
                     }
                 }
@@ -1184,7 +1205,7 @@ impl EmbeddedWrhRouteDirectory {
         for (_, (authority, requests)) in backfills {
             let (markers, requests): (Vec<_>, Vec<_>) = requests
                 .into_iter()
-                .partition(|request| request.next.is_none());
+                .partition(<dyn mooncake_store_authority::RouteCas>::is_delete_marker);
             if !markers.is_empty() {
                 mirror_secondary_batch(
                     &self.namespace,
@@ -1367,6 +1388,14 @@ impl EmbeddedWrhRouteDirectory {
                                     resolved[index] = Some(Ok(result));
                                     resolved_authorities[index] = Some(authority.clone());
                                 }
+                                Err(error @ StoreError::RouteCasUnknown(_)) => {
+                                    self.maybe_mark_authority_suspect(
+                                        &authority,
+                                        &error,
+                                        "route_batch_cas_outcome_unknown",
+                                    );
+                                    resolved[index] = Some(Err(error));
+                                }
                                 Err(error) => {
                                     self.maybe_mark_authority_suspect(
                                         &authority,
@@ -1382,6 +1411,16 @@ impl EmbeddedWrhRouteDirectory {
                                     last_errors[index] = Some(error);
                                 }
                             }
+                        }
+                    }
+                    Err(error @ StoreError::RouteCasUnknown(_)) => {
+                        self.maybe_mark_authority_suspect(
+                            &authority,
+                            &error,
+                            "route_batch_cas_outcome_unknown",
+                        );
+                        for index in indices {
+                            resolved[index] = Some(Err(error.clone()));
                         }
                     }
                     Err(error) => {
@@ -1536,8 +1575,7 @@ impl EmbeddedWrhRouteDirectory {
     ) -> Result<Option<Vec<bool>>> {
         let rank_count = ranked_authorities.iter().map(Vec::len).max().unwrap_or(0);
         let mut resolved = vec![None; keys.len()];
-        let mut observations = vec![vec![false; rank_count]; keys.len()];
-        let mut unsupported = false;
+        let mut observations = vec![vec![PresenceObservation::Unobserved; rank_count]; keys.len()];
         let mut groups =
             BTreeMap::<String, (ClientLease, Vec<ObjectKey>, Vec<(usize, usize)>)>::new();
         for (index, authorities) in ranked_authorities.iter().enumerate() {
@@ -1549,8 +1587,27 @@ impl EmbeddedWrhRouteDirectory {
                 entry.2.push((index, rank));
             }
         }
-        for (authority, batch_keys, assignments) in groups.into_values() {
-            let outcome = self.presence_authority_batch(&authority, &batch_keys);
+        let groups = groups.into_values().collect::<Vec<_>>();
+        let mut replies = (groups.len() > 1).then(|| {
+            let batches = groups
+                .iter()
+                .map(|(authority, keys, _)| (authority, keys.as_slice()))
+                .collect::<Vec<_>>();
+            self.read_authority_batches(
+                &batches,
+                |authority, keys| self.presence_authority_batch(authority, keys),
+                |remote| {
+                    self.authority_client
+                        .batch_get_route_presence_many(&self.namespace, remote)
+                },
+            )
+            .into_iter()
+        });
+        for (authority, batch_keys, assignments) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.presence_authority_batch(&authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
@@ -1565,13 +1622,13 @@ impl EmbeddedWrhRouteDirectory {
                     for ((index, rank), result) in assignments.into_iter().zip(results) {
                         match result {
                             Ok(presence) => {
-                                observations[index][rank] = true;
-                                if let Some(value) = value_from_presence(presence) {
-                                    merge_contains_version(&mut resolved[index], value);
+                                observations[index][rank] = PresenceObservation::Observed;
+                                if let Some(value) = presence.resolve() {
+                                    RoutePresenceVersion::merge_into(&mut resolved[index], value);
                                 }
                             }
                             Err(StoreError::Unsupported(error)) => {
-                                unsupported = true;
+                                observations[index][rank] = PresenceObservation::Unsupported;
                                 debug!(
                                     runtime = %authority.runtime,
                                     error,
@@ -1595,7 +1652,9 @@ impl EmbeddedWrhRouteDirectory {
                     }
                 }
                 Err(StoreError::Unsupported(error)) => {
-                    unsupported = true;
+                    for (index, rank) in assignments {
+                        observations[index][rank] = PresenceObservation::Unsupported;
+                    }
                     debug!(
                         runtime = %authority.runtime,
                         error,
@@ -1618,26 +1677,85 @@ impl EmbeddedWrhRouteDirectory {
             }
         }
 
-        if unsupported {
+        let mut has_unsupported = false;
+        let mut unobserved_index = None;
+        for (index, authorities) in ranked_authorities.iter().enumerate() {
+            if authorities.is_empty() {
+                unobserved_index.get_or_insert(index);
+            }
+            for observation in &observations[index][..authorities.len()] {
+                match observation {
+                    PresenceObservation::Unobserved => {
+                        unobserved_index.get_or_insert(index);
+                    }
+                    PresenceObservation::Unsupported => has_unsupported = true,
+                    PresenceObservation::Observed => {}
+                }
+            }
+        }
+        if has_unsupported && unobserved_index.is_some() {
+            // Compatibility plus another presence failure retains the complete fallback.
             return Ok(None);
         }
-        for (index, key) in keys.iter().enumerate() {
-            let selected = ranked_authorities[index].len();
-            let incomplete = selected == 0
-                || observations[index][..selected]
-                    .iter()
-                    .any(|observed| !observed);
-            if incomplete {
-                return Err(StoreError::Transport(format!(
-                    "contains presence validation could not confirm route state for key {}",
-                    key.0
-                )));
+        if let Some(index) = unobserved_index {
+            return Err(StoreError::Transport(format!(
+                "contains presence validation could not confirm route state for key {}",
+                keys[index].0
+            )));
+        }
+
+        if has_unsupported {
+            let mut fallback_keys = Vec::new();
+            let mut fallback_authorities = Vec::new();
+            let mut fallback_targets = Vec::new();
+            for (index, authorities) in ranked_authorities.iter().enumerate() {
+                for (rank, authority) in authorities.iter().enumerate() {
+                    if observations[index][rank] == PresenceObservation::Unsupported {
+                        fallback_keys.push(keys[index].clone());
+                        fallback_authorities.push(vec![authority.clone()]);
+                        fallback_targets.push((index, rank));
+                    }
+                }
+            }
+
+            let fallback_source_ranks = fallback_targets
+                .iter()
+                .map(|(_, rank)| *rank)
+                .collect::<Vec<_>>();
+            let mut fallback_resolved = vec![None; fallback_keys.len()];
+            let mut fallback_observations =
+                vec![vec![RouteAuthorityObservation::Unobserved]; fallback_keys.len()];
+            self.read_ranked_authorities(
+                &fallback_keys,
+                &fallback_authorities,
+                0,
+                &mut fallback_resolved,
+                RouteReadOptions {
+                    repairs: Some(fallback_observations.as_mut_slice()),
+                    read_all: true,
+                    source_ranks: Some(&fallback_source_ranks),
+                },
+                "contains selective legacy fallback read failed",
+            )?;
+            for (work_index, (key_index, _)) in fallback_targets.into_iter().enumerate() {
+                if matches!(
+                    fallback_observations[work_index][0],
+                    RouteAuthorityObservation::Unobserved
+                ) {
+                    return Err(StoreError::Transport(format!(
+                        "contains legacy fallback could not confirm route state for key {}",
+                        keys[key_index].0
+                    )));
+                }
+                if let Some(value) = fallback_resolved[work_index].take() {
+                    RoutePresenceVersion::merge_into(&mut resolved[key_index], value.into());
+                }
             }
         }
         Ok(Some(
             resolved
                 .into_iter()
-                .map(|value| matches!(value, Some(ContainsVersion::Live(_))))
+                .map(|value| value.is_some_and(RoutePresenceVersion::is_live))
                 .collect(),
         ))
     }
@@ -1660,6 +1778,7 @@ impl EmbeddedWrhRouteDirectory {
                 RouteReadOptions {
                     repairs: Some(observations.as_mut_slice()),
                     read_all: true,
+                    source_ranks: None,
                 },
                 "contains validation route batch read failed",
             )?;
@@ -1679,7 +1798,12 @@ impl EmbeddedWrhRouteDirectory {
         }
         Ok(resolved
             .into_iter()
-            .map(|value| matches!(value, Some(RouteAuthorityValue::Route(_))))
+            .map(|value| {
+                matches!(
+                    value,
+                    Some(RouteAuthorityValue::Route(route)) if route.state == RouteState::Active
+                )
+            })
             .collect())
     }
 }
@@ -1692,6 +1816,145 @@ impl Drop for EmbeddedWrhRouteDirectory {
 }
 
 impl RouteDirectory for EmbeddedWrhRouteDirectory {
+    fn remove_route(&self, observer: &ClientLease, current: &ObjectRoute) -> Result<CasResult> {
+        <dyn mooncake_store_authority::RouteCas>::delete_with_version_fence(
+            current,
+            |expected, next| {
+                self.compare_and_swap_object_route(observer, &current.key, Some(expected), next)
+            },
+        )
+    }
+
+    fn next_route_version(
+        &self,
+        observer: &ClientLease,
+        current: Option<&ObjectRoute>,
+        key: &ObjectKey,
+    ) -> RouteVersion {
+        <dyn mooncake_store_authority::RouteCas>::next_for_publish(current, || {
+            self.get_delete_marker(observer, key)
+        })
+    }
+
+    fn next_route_versions(
+        &self,
+        observer: &ClientLease,
+        current: &[Option<ObjectRoute>],
+        keys: &[ObjectKey],
+    ) -> Vec<RouteVersion> {
+        <dyn mooncake_store_authority::RouteCas>::next_for_batch(current, keys, |missing| {
+            self.get_delete_markers(observer, missing)
+        })
+    }
+
+    fn cold_backing_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        self.recovery_index
+            .as_ref()
+            .ok_or_else(|| {
+                StoreError::Unsupported("cold backing check requires a route store".into())
+            })?
+            .cold_backing_route(key)
+    }
+
+    fn list_routes_by_cold_backing(
+        &self,
+        _observer: &ClientLease,
+        filter: &ColdBackingRouteFilter,
+    ) -> Result<Vec<ObjectRoute>> {
+        self.recovery_index
+            .as_ref()
+            .ok_or_else(|| {
+                StoreError::Unsupported("cold backing queries require a route store".into())
+            })?
+            .list_cold_routes(filter)
+    }
+
+    fn list_routes_by_cold_backing_page(
+        &self,
+        observer: &ClientLease,
+        device_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<ObjectRoute>, Option<String>)> {
+        let mut authorities = self.owner_scan_authority_candidates(observer)?;
+        authorities.sort_by(|left, right| left.runtime.cmp(&right.runtime));
+        let (index, inner_cursor) = match cursor {
+            None => (0, None),
+            Some(value) => {
+                let (owner, inner) = value
+                    .split_once('\0')
+                    .ok_or_else(|| StoreError::InvalidState("invalid drain cursor".into()))?;
+                let index = authorities
+                    .iter()
+                    .position(|lease| lease.runtime.to_string() == owner)
+                    .ok_or_else(|| {
+                        StoreError::StaleEpoch("route authority changed during drain".into())
+                    })?;
+                (index, (!inner.is_empty()).then_some(inner))
+            }
+        };
+        let authority = authorities
+            .get(index)
+            .ok_or_else(|| StoreError::NotFound("no live route authority for drain".into()))?;
+        let page = if self.authority_is_local(authority) {
+            if let Some(service) = self.local_authority_service(&authority.runtime.stable_id) {
+                service.list_routes_by_cold_backing_page(
+                    &self.namespace,
+                    &authority.runtime.stable_id,
+                    device_id,
+                    inner_cursor,
+                    limit,
+                )?
+            } else {
+                authority_list_routes_by_cold_backing_page(
+                    &self.namespace,
+                    &authority.runtime.stable_id,
+                    device_id,
+                    inner_cursor,
+                    limit,
+                )?
+            }
+        } else {
+            self.authority_client.list_routes_by_cold_backing_page(
+                authority,
+                &self.namespace,
+                &authority.runtime.stable_id,
+                &RouteColdBackingPageQuery {
+                    cold_tier_id: device_id.to_owned(),
+                    cursor: inner_cursor.map(ToOwned::to_owned),
+                    limit,
+                },
+            )?
+        };
+        let next = page
+            .next_cursor
+            .map(|inner| format!("{}\0{}", authority.runtime, inner))
+            .or_else(|| {
+                authorities
+                    .get(index + 1)
+                    .map(|next| format!("{}\0", next.runtime))
+            });
+        // A mirror may still index a backing removed by the primary. Always
+        // resolve the live version before handing a key to the drain worker.
+        let keys: Vec<_> = page.routes.into_iter().map(|route| route.key).collect();
+        let live = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.get_object_routes(observer, &keys)?
+        };
+        let routes = live
+            .into_iter()
+            .flatten()
+            .filter(|route| {
+                route
+                    .cold_backing
+                    .as_ref()
+                    .is_some_and(|backing| backing.contains_cold_tier_id(device_id))
+            })
+            .collect();
+        Ok((routes, next))
+    }
+
     fn metadata(&self) -> &dyn MetadataBackend {
         self.metadata.as_ref()
     }
@@ -1755,27 +2018,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                     continue;
                 }
             };
-            let response =
-                value_from_authority_record(response).and_then(RouteAuthorityValue::into_route);
-            let references_replica = response.as_ref().is_some_and(|route| {
-                route.replicas.iter().any(|candidate| {
-                    candidate.owner == replica.owner
-                        && candidate.segment_name == replica.segment_name
-                        && candidate.segment_offset == replica.segment_offset
-                        && candidate.allocation_id == replica.allocation_id
-                        && replica
-                            .allocation_id
-                            .is_some_and(|allocation_id| allocation_id != 0)
-                })
-            });
-            if references_replica {
-                if let Some(route) = response {
-                    match referenced.as_ref() {
-                        Some(current) if current.version >= route.version => {}
-                        _ => referenced = Some(route),
-                    }
-                }
-            }
+            RouteAuthorityValue::confirm_reference(&mut referenced, response, replica);
         }
         let refreshed_members = self
             .authority_candidates(observer)?
@@ -1830,11 +2073,9 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 )));
             }
             for (slot, observed) in consensus.iter_mut().zip(references) {
-                *slot = Some(match *slot {
-                    None => observed,
-                    Some(previous) if previous == observed => previous,
-                    Some(_) => AllocationRouteReferenceState::Conflict,
-                });
+                *slot = Some(RouteAuthorityRecord::merge_allocation_state(
+                    *slot, observed,
+                ));
             }
         }
         let refreshed_members = self
@@ -1908,7 +2149,10 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             }
             reachable_authorities = reachable_authorities.saturating_add(1);
             for (slot, observed) in consensus.iter_mut().zip(references) {
-                *slot = Some(merge_allocation_route_reference(slot.as_ref(), observed));
+                *slot = Some(RouteAuthorityRecord::merge_allocation_reference(
+                    slot.as_ref(),
+                    observed,
+                ));
             }
         }
         let refreshed_members = self
@@ -1935,13 +2179,10 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             .map(|reference| {
                 let reference = reference
                     .expect("reachable authorities populate every allocation reference key");
-                if has_unavailable_authority
-                    && reference.state == AllocationRouteReferenceState::Absent
-                {
-                    AllocationRouteReference::conflict()
-                } else {
-                    reference
-                }
+                RouteAuthorityRecord::finish_allocation_reference(
+                    reference,
+                    has_unavailable_authority,
+                )
             })
             .collect())
     }
@@ -1978,6 +2219,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 RouteReadOptions {
                     repairs: Some(repairs.as_mut_slice()),
                     read_all: false,
+                    source_ranks: None,
                 },
                 if rank == 0 {
                     "authority route batch read failed; trying mirrored authorities"
@@ -1996,6 +2238,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             RouteReadOptions {
                 repairs: None,
                 read_all: false,
+                source_ranks: None,
             },
             "fallback authority route batch read failed; trying other authorities",
         )? {
@@ -2032,6 +2275,7 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 RouteReadOptions {
                     repairs: None,
                     read_all: false,
+                    source_ranks: None,
                 },
                 if rank == 0 {
                     "authority bounded route batch read failed; trying mirrored authorities"
@@ -2132,14 +2376,46 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         })?
     }
 
-    fn compare_and_swap_local_route(
+    fn get_route_for_recovery(
         &self,
-        _observer: &ClientLease,
+        observer: &ClientLease,
+        key: &ObjectKey,
+    ) -> Result<Option<ObjectRoute>> {
+        match self.get_object_route(observer, key) {
+            Err(error) if <dyn mooncake_store_authority::RouteCas>::can_retry_locally(&error) => {
+                Ok(None)
+            }
+            observed => observed,
+        }
+    }
+
+    fn recovery_hint(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
+        match &self.recovery_index {
+            Some(index) => index.recovery_hint(key),
+            None => Ok(None),
+        }
+    }
+
+    fn publish_recovered_route(
+        &self,
+        observer: &ClientLease,
         key: &ObjectKey,
         expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
+        next: &ObjectRoute,
     ) -> Result<CasResult> {
-        authority_compare_and_swap(&self.namespace, &self.local_stable_id, key, expected, next)
+        match self.compare_and_swap_object_route(observer, key, expected, Some(next)) {
+            Err(error) if <dyn mooncake_store_authority::RouteCas>::can_retry_locally(&error) => {
+                tracing::warn!(route_key = %key.0, ?expected, %error, "startup cold-tier recovery: retrying local authority");
+                authority_compare_and_swap(
+                    &self.namespace,
+                    &self.local_stable_id,
+                    key,
+                    expected,
+                    Some(next),
+                )
+            }
+            result => result,
+        }
     }
 
     fn compare_and_swap_object_routes(
@@ -2166,13 +2442,23 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 .enumerate()
                 .filter_map(|(index, result)| result.is_none().then_some(index))
                 .collect::<Vec<_>>();
-            if !retry_indices.is_empty() {
+            'refresh: {
                 debug!(
                     runtime = %observer.runtime,
                     items = retry_indices.len(),
                     "refreshing live-client snapshot before retrying route authority selection"
                 );
-                let refreshed_candidates = self.authority_candidates_force_refresh(observer)?;
+                let refreshed_candidates = match self.authority_candidates_force_refresh(observer) {
+                    Ok(candidates) => candidates,
+                    Err(error) if retry_indices.len() == requests.len() => return Err(error),
+                    Err(error) => {
+                        // Preserve completed and uncertain results from the first attempt.
+                        for index in retry_indices {
+                            attempt.last_errors[index] = Some(error.clone());
+                        }
+                        break 'refresh;
+                    }
+                };
                 let retry_requests = retry_indices
                     .iter()
                     .map(|index| requests[*index].clone())
@@ -2207,46 +2493,21 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                     ))
                 })),
             };
-            if result.as_ref().ok().is_some_and(|cas| cas.applied) {
-                if let Some(served) = attempt.resolved_authorities[index].as_ref() {
-                    let is_delete_marker = request
-                        .next
-                        .as_ref()
-                        .is_none_or(|route| route.state == RouteState::Tombstone);
-                    let delete_version = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|cas| cas.delete_version)
-                        .or(request.expected);
-                    let fanout = if is_delete_marker {
-                        self.delete_marker_fanout_authorities(observer, &request.key, &candidates)
-                    } else {
-                        selections[index].authorities.clone()
-                    };
-                    for secondary in &fanout {
-                        if secondary.runtime.stable_id == served.runtime.stable_id {
-                            continue;
-                        }
-                        let next = if is_delete_marker {
-                            None
-                        } else {
-                            request.next.clone()
-                        };
+            if let (Ok(cas), Some(served)) = (&result, &attempt.resolved_authorities[index]) {
+                <dyn mooncake_store_authority::RouteCas>::visit_mirrors(
+                    request,
+                    cas,
+                    &served.runtime.stable_id,
+                    &selections[index].authorities,
+                    || self.delete_marker_fanout_authorities(observer, &request.key, &candidates),
+                    |peer, update| {
                         mirrors
-                            .entry(secondary.runtime.stable_id.0.clone())
-                            .or_insert_with(|| (secondary.clone(), Vec::new()))
+                            .entry(peer.runtime.stable_id.0.clone())
+                            .or_insert_with(|| (peer.clone(), Vec::new()))
                             .1
-                            .push(RouteCasRequest {
-                                key: request.key.clone(),
-                                expected: if is_delete_marker {
-                                    delete_version
-                                } else {
-                                    request.expected
-                                },
-                                next,
-                            });
-                    }
-                }
+                            .push(update);
+                    },
+                );
             }
             if let Ok(cas) = &result {
                 record_cas_outcome(cas);
@@ -2387,7 +2648,9 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
             .filter_map(|authority| {
                 authority_get_delete_marker(&self.namespace, &authority.runtime.stable_id, key)
             })
-            .max()
+            .fold(None, |current, marker| {
+                <dyn mooncake_store_authority::RouteCas>::merge_delete_marker(current, Some(marker))
+            })
     }
 
     fn get_delete_markers(
@@ -2428,12 +2691,11 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
                 for ((index, _), delete_version) in entries.into_iter().zip(
                     authority_get_delete_markers(&self.namespace, &authority, &lookup_keys),
                 ) {
-                    if let Some(delete_version) = delete_version {
-                        delete_versions[index] = Some(
-                            delete_versions[index]
-                                .map_or(delete_version, |current| current.max(delete_version)),
+                    delete_versions[index] =
+                        <dyn mooncake_store_authority::RouteCas>::merge_delete_marker(
+                            delete_versions[index],
+                            delete_version,
                         );
-                    }
                 }
             }
         }
@@ -2451,22 +2713,13 @@ impl RouteDirectory for EmbeddedWrhRouteDirectory {
         if routes.is_empty() {
             return;
         }
-        // After drain, routes that still list the local runtime as a replica owner
-        // are stale secondary copies — the CAS migration happened on the primary
-        // authority but the async mirror back was dropped.  Skip them to avoid
-        // overwriting correctly-migrated state on peers.
-        let requests: Vec<RouteCasRequest> = routes
+        let requests: Vec<_> = routes
             .into_iter()
-            .filter(|route| {
-                !route
-                    .replicas
-                    .iter()
-                    .any(|r| r.owner.stable_id == self.local_stable_id)
-            })
-            .map(|route| RouteCasRequest {
-                key: route.key.clone(),
-                expected: None,
-                next: Some(route),
+            .filter_map(|route| {
+                <dyn mooncake_store_authority::RouteCas>::mirror_on_shutdown(
+                    route,
+                    &self.local_stable_id,
+                )
             })
             .collect();
         if requests.is_empty() {
@@ -2596,6 +2849,7 @@ mod owner_page_contract_tests {
 
     struct CachedOnlyMembership {
         leases: Vec<ClientLease>,
+        suspects: Mutex<Vec<ClientRuntimeId>>,
     }
 
     struct RetainedMembership {
@@ -2657,10 +2911,11 @@ mod owner_page_contract_tests {
 
         fn mark_suspect(
             &self,
-            _runtime: ClientRuntimeId,
+            runtime: ClientRuntimeId,
             _quarantine_until: Instant,
             _observed: Option<&ClientLease>,
         ) {
+            self.suspects.lock().push(runtime);
         }
     }
 
@@ -2795,10 +3050,14 @@ mod owner_page_contract_tests {
         }
     }
 
+    type FullRouteQueries = Arc<Mutex<Vec<(String, Vec<ObjectKey>)>>>;
+
     struct PresenceConfirmationClient {
         inner: RecordingConfirmationClient,
         presence_queries: Arc<Mutex<Vec<String>>>,
+        full_queries: Option<FullRouteQueries>,
         item_failures: BTreeSet<String>,
+        item_unsupported: BTreeSet<(String, String)>,
         malformed: bool,
         contains_present: bool,
         unsupported: BTreeSet<String>,
@@ -2837,11 +3096,20 @@ mod owner_page_contract_tests {
                 .unwrap_or(None);
             Ok(keys
                 .iter()
-                .map(|_| {
+                .map(|key| {
                     if self.item_failures.contains(&authority.0) {
                         return Err(StoreError::Transport(format!(
                             "injected presence item failure for {}",
                             authority.0
+                        )));
+                    }
+                    if self
+                        .item_unsupported
+                        .contains(&(authority.0.clone(), key.0.clone()))
+                    {
+                        return Err(StoreError::Unsupported(format!(
+                            "injected legacy presence item for {}/{}",
+                            authority.0, key.0
                         )));
                     }
                     Ok(RouteAuthorityPresence {
@@ -2859,6 +3127,9 @@ mod owner_page_contract_tests {
             authority: &ClientStableId,
             keys: &[ObjectKey],
         ) -> Result<Vec<Result<RouteAuthorityRecord>>> {
+            if let Some(queries) = &self.full_queries {
+                queries.lock().push((authority.0.clone(), keys.to_vec()));
+            }
             self.inner
                 .batch_get_routes(lease, namespace, authority, keys)
         }
@@ -3029,6 +3300,7 @@ mod owner_page_contract_tests {
 
     fn route(key: &str) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key),
             namespace: None,
             logical_key: None,
@@ -3108,6 +3380,7 @@ mod owner_page_contract_tests {
 
     fn test_route(key: &str, owner: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             nof_backing: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
@@ -3254,6 +3527,7 @@ mod owner_page_contract_tests {
                 allocation_references: BTreeMap::new(),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
@@ -3421,6 +3695,166 @@ mod owner_page_contract_tests {
         assert!(actual.len() <= 4);
     }
 
+    #[test]
+    fn unknown_route_cas_is_not_replayed_when_a_sibling_forces_refresh() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ObjectKey>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                _lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { requests, .. } = request else {
+                    panic!("failed CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.extend(requests.iter().map(|request| request.key.clone()));
+                if requests.iter().any(|request| request.key.0 == "batch") {
+                    return Err(StoreError::InvalidState("batch".into()).into_route_cas_unknown());
+                }
+                Ok(RouteControlResponse::BatchCompareAndSwap(
+                    requests
+                        .iter()
+                        .map(|request| match request.key.0.as_str() {
+                            "item" => {
+                                Err(StoreError::InvalidState("item".into())
+                                    .into_route_cas_unknown())
+                            }
+                            _ => Err(StoreError::Transport("unreachable".into())),
+                        })
+                        .collect(),
+                ))
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            None,
+            &observer,
+            transport.clone(),
+            Arc::new(TestMembership {
+                leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            }),
+        );
+        let requests = ["item", "retry", "batch"].map(|key| RouteCasRequest {
+            key: ObjectKey::new(key),
+            expected: None,
+            next: Some(route(key)),
+        });
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Transport(_))));
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[2..])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        let calls = transport.0.lock();
+        let count = |key: &str| calls.iter().filter(|call| call.0 == key).count();
+        assert_eq!(count("retry"), 4);
+        assert_eq!(count("item"), 1);
+        assert_eq!(count("batch"), 1);
+        drop(calls);
+
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            None,
+            &observer,
+            transport,
+            Arc::new(RetainedMembership {
+                current: vec![test_lease("cas-a"), test_lease("cas-b")],
+                retained: Vec::new(),
+            }),
+        );
+        let results = directory
+            .compare_and_swap_object_routes(&observer, &requests[..2])
+            .unwrap();
+        assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+        assert!(matches!(&results[1], Err(StoreError::Metadata(_))));
+    }
+
+    #[test]
+    fn route_cas_only_failed_readback_marks_the_authority_suspect() {
+        use crate::control::{RouteControlRequest, RouteControlResponse};
+
+        #[derive(Default)]
+        struct Transport(Mutex<Vec<ClientRuntimeId>>);
+
+        impl RouteControlTransport for Transport {
+            fn send_route_control(
+                &self,
+                lease: &ClientLease,
+                request: RouteControlRequest,
+            ) -> Result<RouteControlResponse> {
+                let RouteControlRequest::BatchCompareAndSwap { .. } = request else {
+                    panic!("uncertain CAS must not be mirrored");
+                };
+                let mut calls = self.0.lock();
+                calls.push(lease.runtime.clone());
+                match calls.len() {
+                    1 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::InvalidState("route changed".into()).into_route_cas_unknown(),
+                    )])),
+                    2 => {
+                        Err(StoreError::Transport("readback timed out".into())
+                            .into_route_cas_unknown())
+                    }
+                    3 => Ok(RouteControlResponse::BatchCompareAndSwap(vec![Err(
+                        StoreError::Transport("item readback timed out".into())
+                            .into_route_cas_unknown(),
+                    )])),
+                    _ => panic!("uncertain CAS must not be retried"),
+                }
+            }
+        }
+
+        let observer = test_lease("cas-observer");
+        let transport = Arc::new(Transport::default());
+        let membership = Arc::new(CachedOnlyMembership {
+            leases: vec![test_lease("cas-a"), test_lease("cas-b")],
+            suspects: Mutex::default(),
+        });
+        let directory = build_embedded_wrh_route_directory(
+            2,
+            DEFAULT_DELETE_MARKER_BUDGET_BYTES,
+            Arc::new(InMemoryMetadataBackend::new()),
+            None,
+            &observer,
+            transport.clone(),
+            membership.clone(),
+        );
+        for key in ["changed", "timeout", "item-timeout"] {
+            let results = directory
+                .compare_and_swap_object_routes(
+                    &observer,
+                    &[RouteCasRequest {
+                        key: ObjectKey::new(key),
+                        expected: None,
+                        next: Some(route(key)),
+                    }],
+                )
+                .unwrap();
+            assert!(matches!(&results[0], Err(StoreError::RouteCasUnknown(_))));
+            if key == "changed" {
+                assert!(membership.suspects.lock().is_empty());
+            }
+        }
+        let calls = transport.0.lock();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(&*membership.suspects.lock(), &calls[1..]);
+    }
+
     fn mirror_regression_directory(
         observer: &ClientLease,
         peers: Vec<ClientLease>,
@@ -3486,6 +3920,7 @@ mod owner_page_contract_tests {
             1,
             256,
             Arc::new(InMemoryMetadataBackend::new()),
+            None,
             &observer,
             Arc::new(ConfirmationClient {
                 routes: BTreeMap::new(),
@@ -3547,10 +3982,14 @@ mod owner_page_contract_tests {
             route.version = version;
             authority.replace_route(&key, Some(&route)).unwrap();
             assert!(
-                authority
-                    .compare_and_swap_route(&key, Some(version), None)
-                    .unwrap()
-                    .applied
+                mooncake_store_authority::RouteCas::compare_and_swap_object_route(
+                    &authority,
+                    &key,
+                    Some(version),
+                    None
+                )
+                .unwrap()
+                .applied
             );
         }
         let single = directory.get_version_floor(&observer, &key);
@@ -3702,13 +4141,13 @@ mod owner_page_contract_tests {
     #[test]
     fn presence_value_resolves_delete_conflicts_within_one_snapshot() {
         for (live_version, expected) in [(2, false), (5, false), (6, true)] {
-            let value = value_from_presence(RouteAuthorityPresence {
+            let value = RouteAuthorityPresence::resolve(RouteAuthorityPresence {
                 live_version: Some(RouteVersion(live_version)),
                 delete_version: Some(RouteVersion(5)),
             })
             .expect("presence should contain a version");
             assert_eq!(value.version(), RouteVersion(if expected { 6 } else { 5 }));
-            assert_eq!(matches!(value, ContainsVersion::Live(_)), expected);
+            assert_eq!(matches!(value, RoutePresenceVersion::Live(_)), expected);
         }
     }
 
@@ -3750,6 +4189,8 @@ mod owner_page_contract_tests {
                         queried_authorities: full_queries.clone(),
                     },
                     presence_queries: presence_queries.clone(),
+                    full_queries: None,
+                    item_unsupported: BTreeSet::new(),
                     item_failures: BTreeSet::new(),
                     malformed: false,
                     contains_present: true,
@@ -3813,6 +4254,8 @@ mod owner_page_contract_tests {
                     queried_authorities: full_queries.clone(),
                 },
                 presence_queries: presence_queries.clone(),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
                 item_failures: BTreeSet::new(),
                 malformed: false,
                 contains_present: false,
@@ -3850,6 +4293,8 @@ mod owner_page_contract_tests {
                     queried_authorities: full_queries.clone(),
                 },
                 presence_queries: presence_queries.clone(),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
                 item_failures: BTreeSet::new(),
                 malformed: false,
                 contains_present: true,
@@ -3895,6 +4340,8 @@ mod owner_page_contract_tests {
                     queried_authorities: full_queries.clone(),
                 },
                 presence_queries: presence_queries.clone(),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
                 item_failures: BTreeSet::new(),
                 malformed: false,
                 contains_present: true,
@@ -3946,6 +4393,8 @@ mod owner_page_contract_tests {
                         queried_authorities: full_queries.clone(),
                     },
                     presence_queries: presence_queries.clone(),
+                    full_queries: None,
+                    item_unsupported: BTreeSet::new(),
                     item_failures: if item_failure {
                         BTreeSet::from([ranked[1].runtime.stable_id.0.clone()])
                     } else {
@@ -3968,7 +4417,222 @@ mod owner_page_contract_tests {
     }
 
     #[test]
-    fn contains_presence_unsupported_uses_complete_full_record_fallback() {
+    fn contains_presence_error_identifies_real_cell_in_variable_length_rows() {
+        let observer = test_lease("contains-presence-variable-rows-observer");
+        let candidates = vec![
+            test_lease("contains-presence-variable-rows-a"),
+            test_lease("contains-presence-variable-rows-b"),
+        ];
+        let keys = vec![
+            ObjectKey::new("contains-presence-variable-rows-first"),
+            ObjectKey::new("contains-presence-variable-rows-second"),
+        ];
+        let ranked = vec![
+            vec![candidates[0].clone()],
+            vec![candidates[0].clone(), candidates[1].clone()],
+        ];
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            Arc::new(InMemoryMetadataBackend::new()),
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::new(),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: None,
+                item_failures: BTreeSet::from([candidates[1].runtime.stable_id.0.clone()]),
+                item_unsupported: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                unsupported: BTreeSet::new(),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        let error = directory
+            .validate_contains_object_routes_presence(&keys, &ranked)
+            .expect_err("the failed presence item should fail closed");
+        assert!(error.to_string().contains(&keys[1].0));
+        assert!(!error.to_string().contains(&keys[0].0));
+    }
+
+    #[test]
+    fn contains_validation_treats_deleting_route_as_absent_over_stale_active_mirror() {
+        let observer = test_lease("contains-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-deleting-a"),
+            test_lease("contains-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let mut stale_active = test_route(&key.0, &observer.runtime);
+        stale_active.version = RouteVersion(3);
+        stale_active.state = RouteState::Active;
+
+        let mut deleting = stale_active.clone();
+        deleting.version = RouteVersion(4);
+        deleting.state = RouteState::Deleting;
+        deleting.replicas.clear();
+        deleting.nof_backing = Some(mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        });
+
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::from([
+                        (ranked[0].runtime.stable_id.0.clone(), Some(deleting)),
+                        (ranked[1].runtime.stable_id.0.clone(), Some(stale_active)),
+                    ]),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: None,
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                // Force ranked[0] through legacy full-route read in presence validation.
+                unsupported: BTreeSet::from([ranked[0].runtime.stable_id.0.clone()]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked];
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                .expect("presence validation should succeed"),
+            Some(vec![false])
+        );
+        assert_eq!(
+            directory
+                .validate_contains_object_routes_full(&keys, &ranked_vec)
+                .expect("full validation should succeed"),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn contains_validation_full_treats_equal_version_deleting_as_absent_over_readable_active() {
+        struct ReadableFilterGuard(String);
+        impl Drop for ReadableFilterGuard {
+            fn drop(&mut self) {
+                crate::update_readable_filter(&self.0, None);
+            }
+        }
+
+        let observer = test_lease("contains-eq-deleting-observer");
+        let candidates = vec![
+            test_lease("contains-eq-deleting-a"),
+            test_lease("contains-eq-deleting-b"),
+        ];
+        let key = ObjectKey::new("contains-eq-deleting-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let _guard = ReadableFilterGuard(namespace.clone());
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+
+        let nof_backing = mooncake_store_core::NofBackingRoute {
+            target_id: "nof-target".to_string(),
+            owner: observer.runtime.clone(),
+            object_locator: "nof-eq-loc".to_string(),
+            length: 64,
+            checksum: None,
+            state: mooncake_store_core::ColdBackingState::Materialized,
+            replicas: Vec::new(),
+        };
+
+        let mut active = test_route(&key.0, &observer.runtime);
+        active.version = RouteVersion(4);
+        active.state = RouteState::Active;
+        active.replicas.clear();
+        active.nof_backing = Some(nof_backing.clone());
+
+        let mut deleting = active.clone();
+        deleting.state = RouteState::Deleting;
+
+        let keys = vec![key];
+        let ranked_vec = vec![ranked.clone()];
+
+        for filter in [
+            None,
+            Some(BTreeSet::new()),
+            Some(BTreeSet::from([observer.runtime.clone()])),
+        ] {
+            crate::update_readable_filter(&namespace, filter);
+
+            for (r0, r1) in [
+                (deleting.clone(), active.clone()),
+                (active.clone(), deleting.clone()),
+            ] {
+                let directory = EmbeddedWrhRouteDirectory::new(
+                    2,
+                    metadata.clone(),
+                    &observer,
+                    Arc::new(PresenceConfirmationClient {
+                        inner: RecordingConfirmationClient {
+                            routes: BTreeMap::from([
+                                (ranked[0].runtime.stable_id.0.clone(), Some(r0)),
+                                (ranked[1].runtime.stable_id.0.clone(), Some(r1)),
+                            ]),
+                            delete_versions: BTreeMap::new(),
+                            read_failures: BTreeSet::new(),
+                            queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                        },
+                        presence_queries: Arc::new(Mutex::new(Vec::new())),
+                        full_queries: None,
+                        item_unsupported: BTreeSet::new(),
+                        item_failures: BTreeSet::new(),
+                        malformed: false,
+                        contains_present: true,
+                        unsupported: BTreeSet::from([
+                            ranked[0].runtime.stable_id.0.clone(),
+                            ranked[1].runtime.stable_id.0.clone(),
+                        ]),
+                    }),
+                    Arc::new(TestMembership {
+                        leases: candidates.clone(),
+                    }),
+                );
+
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_presence(&keys, &ranked_vec)
+                        .expect("presence validation should succeed"),
+                    Some(vec![false])
+                );
+                assert_eq!(
+                    directory
+                        .validate_contains_object_routes_full(&keys, &ranked_vec)
+                        .expect("full validation should succeed"),
+                    vec![false]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contains_presence_unsupported_reads_only_the_legacy_authority() {
         let observer = test_lease("contains-presence-legacy-observer");
         let candidates = vec![
             test_lease("contains-presence-legacy-a"),
@@ -3997,9 +4661,11 @@ mod owner_page_contract_tests {
                         Some(RouteVersion(5)),
                     )]),
                     read_failures: BTreeSet::new(),
-                    queried_authorities: full_queries.clone(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
                 },
                 presence_queries: presence_queries.clone(),
+                full_queries: Some(full_queries.clone()),
+                item_unsupported: BTreeSet::new(),
                 item_failures: BTreeSet::new(),
                 malformed: false,
                 contains_present: true,
@@ -4010,7 +4676,352 @@ mod owner_page_contract_tests {
 
         assert!(directory.contains_object_route(&observer, &key).unwrap());
         assert_eq!(presence_queries.lock().len(), 2);
-        assert_eq!(full_queries.lock().len(), 2);
+        assert_eq!(
+            full_queries.lock().as_slice(),
+            &[(ranked[0].runtime.stable_id.0.clone(), vec![key])]
+        );
+    }
+
+    #[test]
+    fn contains_presence_item_unsupported_reads_only_that_key() {
+        let observer = test_lease("contains-presence-item-legacy-observer");
+        let candidates = (0..4)
+            .map(|index| test_lease(&format!("contains-presence-item-legacy-{index}")))
+            .collect::<Vec<_>>();
+        let keys = (0..16)
+            .map(|index| ObjectKey::new(format!("contains-presence-item-legacy-key-{index}")))
+            .collect::<Vec<_>>();
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = keys
+            .iter()
+            .map(|key| ranked_top_authorities(&namespace, &candidates, key, 2))
+            .collect::<Vec<_>>();
+        let (legacy_id, legacy_keys) = candidates
+            .iter()
+            .map(|authority| {
+                let assigned = keys
+                    .iter()
+                    .zip(&ranked)
+                    .filter(|(_, authorities)| {
+                        authorities.iter().any(|selected| {
+                            selected.runtime.stable_id == authority.runtime.stable_id
+                        })
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                (authority.runtime.stable_id.0.clone(), assigned)
+            })
+            .max_by_key(|(_, assigned)| assigned.len())
+            .expect("an authority should be selected");
+        assert!(legacy_keys.len() >= 2);
+        let unsupported_key = legacy_keys[0].clone();
+        let mut live = test_route("contains-presence-item-legacy-route", &observer.runtime);
+        live.version = RouteVersion(6);
+        let full_queries = Arc::new(Mutex::new(Vec::new()));
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: candidates
+                        .iter()
+                        .map(|authority| {
+                            (authority.runtime.stable_id.0.clone(), Some(live.clone()))
+                        })
+                        .collect(),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: Some(full_queries.clone()),
+                item_unsupported: BTreeSet::from([(legacy_id.clone(), unsupported_key.0.clone())]),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                unsupported: BTreeSet::new(),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        assert_eq!(
+            directory
+                .contains_object_routes_bounded(&observer, &keys)
+                .unwrap(),
+            vec![true; keys.len()]
+        );
+        assert_eq!(
+            full_queries.lock().as_slice(),
+            &[(legacy_id, vec![unsupported_key])]
+        );
+    }
+
+    #[test]
+    fn contains_presence_legacy_fallback_groups_keys_per_authority() {
+        let observer = test_lease("contains-presence-legacy-grouping-observer");
+        let candidates = (0..4)
+            .map(|index| test_lease(&format!("contains-presence-legacy-grouping-{index}")))
+            .collect::<Vec<_>>();
+        let keys = (0..64)
+            .map(|index| ObjectKey::new(format!("contains-presence-legacy-grouping-key-{index}")))
+            .collect::<Vec<_>>();
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = keys
+            .iter()
+            .map(|key| ranked_top_authorities(&namespace, &candidates, key, 2))
+            .collect::<Vec<_>>();
+        let live_legacy = ranked[0][0].clone();
+        let delete_legacy = ranked[0][1].clone();
+        let expected_fallback_keys = |authority: &ClientLease| {
+            keys.iter()
+                .zip(&ranked)
+                .filter(|(_, authorities)| {
+                    authorities
+                        .iter()
+                        .any(|selected| selected.runtime.stable_id == authority.runtime.stable_id)
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+        let live_fallback_keys = expected_fallback_keys(&live_legacy);
+        let delete_fallback_keys = expected_fallback_keys(&delete_legacy);
+        assert!(live_fallback_keys.len() > 1);
+        assert!(delete_fallback_keys.len() > 1);
+        let expected = ranked
+            .iter()
+            .map(|authorities| {
+                authorities
+                    .iter()
+                    .any(|authority| authority.runtime.stable_id == live_legacy.runtime.stable_id)
+            })
+            .collect::<Vec<_>>();
+        assert!(expected.iter().any(|present| *present));
+        assert!(expected.iter().any(|present| !*present));
+        let mut live = test_route("contains-presence-legacy-grouping-route", &observer.runtime);
+        live.version = RouteVersion(6);
+        let full_queries = Arc::new(Mutex::new(Vec::new()));
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::from([(live_legacy.runtime.stable_id.0.clone(), Some(live))]),
+                    delete_versions: BTreeMap::from([(
+                        delete_legacy.runtime.stable_id.0.clone(),
+                        Some(RouteVersion(5)),
+                    )]),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: Some(full_queries.clone()),
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                unsupported: BTreeSet::from([
+                    live_legacy.runtime.stable_id.0.clone(),
+                    delete_legacy.runtime.stable_id.0.clone(),
+                ]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        assert_eq!(
+            directory
+                .contains_object_routes_bounded(&observer, &keys)
+                .unwrap(),
+            expected
+        );
+        let queries = full_queries.lock();
+        assert_eq!(queries.len(), 2);
+        let queries = queries.iter().cloned().collect::<BTreeMap<_, _>>();
+        assert_eq!(queries.len(), 2);
+        assert_eq!(
+            queries.get(&live_legacy.runtime.stable_id.0),
+            Some(&live_fallback_keys)
+        );
+        assert_eq!(
+            queries.get(&delete_legacy.runtime.stable_id.0),
+            Some(&delete_fallback_keys)
+        );
+    }
+
+    #[test]
+    fn contains_presence_legacy_fallback_merges_delete_versions() {
+        for (live_version, expected) in [(2, false), (5, false), (6, true)] {
+            let observer = test_lease(&format!(
+                "contains-presence-legacy-version-observer-{live_version}"
+            ));
+            let candidates = vec![
+                test_lease(&format!(
+                    "contains-presence-legacy-version-a-{live_version}"
+                )),
+                test_lease(&format!(
+                    "contains-presence-legacy-version-b-{live_version}"
+                )),
+            ];
+            let key = ObjectKey::new(format!(
+                "contains-presence-legacy-version-key-{live_version}"
+            ));
+            let metadata = Arc::new(InMemoryMetadataBackend::new());
+            let namespace = metadata.route_namespace();
+            let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+            let legacy = &ranked[0];
+            let modern = &ranked[1];
+            let mut live = test_route(&key.0, &observer.runtime);
+            live.version = RouteVersion(live_version);
+            let full_queries = Arc::new(Mutex::new(Vec::new()));
+            let directory = EmbeddedWrhRouteDirectory::new(
+                2,
+                metadata,
+                &observer,
+                Arc::new(PresenceConfirmationClient {
+                    inner: RecordingConfirmationClient {
+                        routes: BTreeMap::from([
+                            (legacy.runtime.stable_id.0.clone(), None),
+                            (modern.runtime.stable_id.0.clone(), Some(live)),
+                        ]),
+                        delete_versions: BTreeMap::from([(
+                            legacy.runtime.stable_id.0.clone(),
+                            Some(RouteVersion(5)),
+                        )]),
+                        read_failures: BTreeSet::new(),
+                        queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                    },
+                    presence_queries: Arc::new(Mutex::new(Vec::new())),
+                    full_queries: Some(full_queries.clone()),
+                    item_unsupported: BTreeSet::new(),
+                    item_failures: BTreeSet::new(),
+                    malformed: false,
+                    contains_present: true,
+                    unsupported: BTreeSet::from([legacy.runtime.stable_id.0.clone()]),
+                }),
+                Arc::new(TestMembership { leases: candidates }),
+            );
+
+            assert_eq!(
+                directory.contains_object_route(&observer, &key).unwrap(),
+                expected
+            );
+            assert_eq!(
+                full_queries.lock().as_slice(),
+                &[(legacy.runtime.stable_id.0.clone(), vec![key])]
+            );
+        }
+    }
+
+    #[test]
+    fn contains_presence_mixed_compatibility_and_errors_use_complete_fallback() {
+        let observer = test_lease("contains-presence-mixed-fallback-observer");
+        let candidates = vec![
+            test_lease("contains-presence-mixed-fallback-a"),
+            test_lease("contains-presence-mixed-fallback-b"),
+        ];
+        let key = ObjectKey::new("contains-presence-mixed-fallback-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+        let legacy = &ranked[0];
+        let failed = &ranked[1];
+        let live = test_route(&key.0, &observer.runtime);
+        let full_queries = Arc::new(Mutex::new(Vec::new()));
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: ranked
+                        .iter()
+                        .map(|authority| {
+                            (authority.runtime.stable_id.0.clone(), Some(live.clone()))
+                        })
+                        .collect(),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::new(),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: Some(full_queries.clone()),
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::from([failed.runtime.stable_id.0.clone()]),
+                malformed: false,
+                contains_present: true,
+                unsupported: BTreeSet::from([legacy.runtime.stable_id.0.clone()]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        assert!(directory.contains_object_route(&observer, &key).unwrap());
+        let full_queries = full_queries.lock();
+        assert_eq!(full_queries.len(), 2);
+        assert_eq!(
+            full_queries
+                .iter()
+                .map(|(authority, _)| authority.clone())
+                .collect::<BTreeSet<_>>(),
+            ranked
+                .iter()
+                .map(|authority| authority.runtime.stable_id.0.clone())
+                .collect::<BTreeSet<_>>()
+        );
+        assert!(full_queries
+            .iter()
+            .all(|(_, keys)| keys.as_slice() == std::slice::from_ref(&key)));
+    }
+
+    #[test]
+    fn contains_presence_legacy_read_failure_fails_closed() {
+        let observer = test_lease("contains-presence-legacy-read-error-observer");
+        let candidates = vec![
+            test_lease("contains-presence-legacy-read-error-a"),
+            test_lease("contains-presence-legacy-read-error-b"),
+        ];
+        let key = ObjectKey::new("contains-presence-legacy-read-error-key");
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let namespace = metadata.route_namespace();
+        let ranked = ranked_top_authorities(&namespace, &candidates, &key, 2);
+        let legacy = &ranked[0];
+        let modern = &ranked[1];
+        let full_queries = Arc::new(Mutex::new(Vec::new()));
+        let directory = EmbeddedWrhRouteDirectory::new(
+            2,
+            metadata,
+            &observer,
+            Arc::new(PresenceConfirmationClient {
+                inner: RecordingConfirmationClient {
+                    routes: BTreeMap::from([(
+                        modern.runtime.stable_id.0.clone(),
+                        Some(test_route(&key.0, &observer.runtime)),
+                    )]),
+                    delete_versions: BTreeMap::new(),
+                    read_failures: BTreeSet::from([legacy.runtime.stable_id.0.clone()]),
+                    queried_authorities: Arc::new(Mutex::new(Vec::new())),
+                },
+                presence_queries: Arc::new(Mutex::new(Vec::new())),
+                full_queries: Some(full_queries.clone()),
+                item_unsupported: BTreeSet::new(),
+                item_failures: BTreeSet::new(),
+                malformed: false,
+                contains_present: true,
+                unsupported: BTreeSet::from([legacy.runtime.stable_id.0.clone()]),
+            }),
+            Arc::new(TestMembership { leases: candidates }),
+        );
+
+        let error = directory
+            .contains_object_route(&observer, &key)
+            .expect_err("a failed legacy full read must fail closed");
+        assert!(matches!(error, StoreError::Transport(_)));
+        assert_eq!(
+            full_queries.lock().as_slice(),
+            &[(legacy.runtime.stable_id.0.clone(), vec![key])]
+        );
     }
 
     #[test]
@@ -4066,16 +5077,12 @@ mod owner_page_contract_tests {
                     .iter()
                     .map(|key| ranked_top_authorities(&namespace, &candidates, key, 2))
                     .collect::<Vec<_>>();
-                let expected_record_queries = (0..2)
-                    .map(|rank| {
-                        ranked
-                            .iter()
-                            .filter_map(|authorities| authorities.get(rank))
-                            .map(|authority| authority.runtime.stable_id.0.clone())
-                            .collect::<BTreeSet<_>>()
-                            .len()
-                    })
-                    .sum::<usize>();
+                let expected_record_queries = ranked
+                    .iter()
+                    .flatten()
+                    .map(|authority| authority.runtime.stable_id.0.clone())
+                    .collect::<BTreeSet<_>>()
+                    .len();
                 let route = test_route("contains-single-pass-route", &observer.runtime);
                 let routes = candidates
                     .iter()
@@ -4463,13 +5470,24 @@ mod owner_page_contract_tests {
     }
 
     #[test]
-    fn contains_presence_keeps_baseline_growth_bounded_without_full_route_reads() {
-        for (live_version, expected) in [(2, false), (6, true)] {
-            let observer = test_lease(&format!("contains-presence-growth-observer-{live_version}"));
-            let original = test_lease(&format!("contains-presence-growth-original-{live_version}"));
+    fn contains_presence_keeps_baseline_growth_bounded() {
+        for (live_version, expected, legacy_baseline) in [
+            (2, false, false),
+            (6, true, false),
+            (2, false, true),
+            (6, true, true),
+        ] {
+            let observer = test_lease(&format!(
+                "contains-presence-growth-observer-{live_version}-{legacy_baseline}"
+            ));
+            let original = test_lease(&format!(
+                "contains-presence-growth-original-{live_version}-{legacy_baseline}"
+            ));
             let current = std::iter::once(original.clone())
                 .chain((1..32).map(|index| {
-                    test_lease(&format!("contains-presence-growth-{live_version}-{index}"))
+                    test_lease(&format!(
+                        "contains-presence-growth-{live_version}-{legacy_baseline}-{index}"
+                    ))
                 }))
                 .collect::<Vec<_>>();
             let metadata = Arc::new(InMemoryMetadataBackend::new());
@@ -4477,7 +5495,7 @@ mod owner_page_contract_tests {
             let key = (0..1000)
                 .map(|index| {
                     ObjectKey::new(format!(
-                        "contains-presence-growth-key-{live_version}-{index}"
+                        "contains-presence-growth-key-{live_version}-{legacy_baseline}-{index}"
                     ))
                 })
                 .find(|key| {
@@ -4511,13 +5529,19 @@ mod owner_page_contract_tests {
                             Some(RouteVersion(5)),
                         )]),
                         read_failures: BTreeSet::new(),
-                        queried_authorities: full_queries.clone(),
+                        queried_authorities: Arc::new(Mutex::new(Vec::new())),
                     },
                     presence_queries: presence_queries.clone(),
+                    full_queries: Some(full_queries.clone()),
+                    item_unsupported: BTreeSet::new(),
                     item_failures: BTreeSet::new(),
                     malformed: false,
                     contains_present: true,
-                    unsupported: BTreeSet::new(),
+                    unsupported: if legacy_baseline {
+                        BTreeSet::from([original.runtime.stable_id.0.clone()])
+                    } else {
+                        BTreeSet::new()
+                    },
                 }),
                 membership.clone(),
             );
@@ -4527,7 +5551,14 @@ mod owner_page_contract_tests {
                 directory.contains_object_route(&observer, &key).unwrap(),
                 expected
             );
-            assert!(full_queries.lock().is_empty());
+            if legacy_baseline {
+                assert_eq!(
+                    full_queries.lock().as_slice(),
+                    &[(original.runtime.stable_id.0.clone(), vec![key.clone()])]
+                );
+            } else {
+                assert!(full_queries.lock().is_empty());
+            }
             let expected_queries = current_top
                 .iter()
                 .chain(std::iter::once(&original))
@@ -4766,6 +5797,7 @@ mod owner_page_contract_tests {
                 ]),
             }),
             Arc::new(CachedOnlyMembership {
+                suspects: Mutex::default(),
                 leases: vec![test_lease("authority-a"), test_lease("authority-b")],
             }),
         );
@@ -4784,14 +5816,14 @@ mod owner_page_contract_tests {
         let exact = AllocationRouteReference::exact(route_key.clone());
 
         assert_eq!(
-            merge_allocation_route_reference(
+            RouteAuthorityRecord::merge_allocation_reference(
                 Some(&AllocationRouteReference::absent()),
                 exact.clone(),
             ),
             exact
         );
         assert_eq!(
-            merge_allocation_route_reference(
+            RouteAuthorityRecord::merge_allocation_reference(
                 Some(&AllocationRouteReference::exact(route_key.clone())),
                 AllocationRouteReference::absent(),
             ),
@@ -4804,14 +5836,17 @@ mod owner_page_contract_tests {
         let exact = AllocationRouteReference::exact(ObjectKey::new("route-a".to_string()));
 
         assert_eq!(
-            merge_allocation_route_reference(
+            RouteAuthorityRecord::merge_allocation_reference(
                 Some(&exact),
                 AllocationRouteReference::exact(ObjectKey::new("route-b".to_string())),
             ),
             AllocationRouteReference::conflict()
         );
         assert_eq!(
-            merge_allocation_route_reference(Some(&exact), AllocationRouteReference::conflict(),),
+            RouteAuthorityRecord::merge_allocation_reference(
+                Some(&exact),
+                AllocationRouteReference::conflict(),
+            ),
             AllocationRouteReference::conflict()
         );
     }
@@ -5239,6 +6274,7 @@ mod snapshot_tests {
 
     fn test_route(key: &str, owner: &ClientRuntimeId) -> ObjectRoute {
         ObjectRoute {
+            storage_policy: None,
             key: ObjectKey::new(key.to_string()),
             namespace: None,
             logical_key: None,

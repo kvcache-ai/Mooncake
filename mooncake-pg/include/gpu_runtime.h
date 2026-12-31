@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 
 #include "device_comm/device_collective/device_collective_feature.h"
 #include "error_types.h"
@@ -109,6 +109,8 @@ class GpuStream {
 
     [[nodiscard]] PGResult<void> waitEvent(const GpuEvent& event) const;
     [[nodiscard]] PGResult<void> synchronize() const;
+    // Synchronize a private stream while another thread captures a graph.
+    [[nodiscard]] PGResult<void> synchronizeIndependent() const;
 
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
     [[nodiscard]] PGResult<GpuCaptureInfo> captureInfo() const;

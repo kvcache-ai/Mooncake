@@ -48,7 +48,7 @@ The design should:
   - remote storage-owner tracking
 - correctly handle:
   - create
-  - overwrite
+  - existing-object conflict
   - delete
   - conflict retry
   - client crash during write publication
@@ -105,7 +105,7 @@ From the [Store-RS architecture](architecture.md), the current Store-RS write pa
 Those constraints matter because a strict quota design must answer:
 
 1. where quota usage becomes authoritative
-2. how overwrite delta is computed
+2. how an existing-object put is rejected before quota admission
 3. what happens if data bytes are written but final publication does not commit
 4. how retries avoid double-charging or double-refunding
 
@@ -123,16 +123,11 @@ This creates several correctness gaps:
 
 Two writers can both observe usage below limit and both admit writes that together exceed quota.
 
-### 2. Incorrect overwrite accounting
+### 2. Existing-object conflict admission
 
-Quota should be charged on **delta**:
-
-- create: `+new_size`
-- overwrite larger value: `+(new_size - old_size)`
-- overwrite smaller value: `-(old_size - new_size)` or immediate refund to usage
-- delete: `-old_size`
-
-A preflight check on `new_size` alone is not sufficient.
+Public puts are create-only. Route lookup rejects an existing object before quota admission, while
+the create-only route CAS resolves concurrent writers. Quota therefore charges `+new_size` for a
+successful create and `-old_size` for an authoritative delete.
 
 ### 3. Publish-after-write crash window
 
@@ -235,7 +230,7 @@ TenantObjectAccounting {
 Pros:
 
 - quota is anchored in one durable metadata plane
-- overwrite/delete delta is explicit
+- create/delete accounting is explicit
 - route authority remains responsible for route ownership while quota correctness remains metadata-authoritative
 
 Cons:
@@ -271,7 +266,7 @@ Current implementation status:
 
 Phase 1 backend parity tests now cover:
 
-- create / overwrite / delete reservation state transitions
+- create / existing-object conflict / delete reservation state transitions
 - finalize idempotency
 - abort idempotency
 - byte and object limit admission
@@ -402,8 +397,7 @@ used_bytes + pending_reserved_bytes + requested_positive_bytes_delta <= max_byte
 used_objects + pending_reserved_objects + requested_positive_objects_delta <= max_objects
 ```
 
-Non-positive deltas from shrink / overwrite-same / overwrite-smaller / delete should not require
-quota headroom on that dimension.
+Delete refunds do not require quota headroom.
 
 ### Why include pending reservations in admission
 
@@ -429,18 +423,9 @@ If object does not exist:
 - `delta_bytes = new_size`
 - `delta_objects = +1`
 
-### Overwrite same object
+### Existing object
 
-If object exists:
-
-- `delta_bytes = new_size - old_size`
-- `delta_objects = 0`
-
-This means:
-
-- larger overwrite may require headroom
-- same-size overwrite needs no quota expansion
-- smaller overwrite frees quota on finalize
+If an object exists, public put returns conflict and creates no quota reservation.
 
 ### Delete
 
@@ -725,25 +710,10 @@ Delete should not rely on asynchronous reclaim to refund tenant quota. The quota
 
 ---
 
-## Overwrite Path
+## Duplicate Put
 
-Overwrite is the most important correctness case.
-
-### Required invariant
-
-Quota is charged on **committed object delta**, not on raw incoming payload size.
-
-Example:
-
-- current object size = 64 MiB
-- max tenant bytes = 100 MiB
-- current committed usage = 90 MiB
-- overwrite with 65 MiB should succeed
-  - delta = +1 MiB
-- overwrite with 120 MiB should fail
-  - delta = +56 MiB
-
-This is one of the main reasons an explicit object accounting row is useful.
+A public put that finds an existing route returns a conflict before quota admission.
+A concurrent creator that loses route publication aborts its pending quota reservation.
 
 ---
 

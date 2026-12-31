@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <future>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -68,6 +69,62 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
             config.residency_affinity_ids = std::vector<std::string>{key};
         }
         PutCompletedObject(service, client_id, key, config, size);
+    }
+
+    void ExpectExpiredColdReservationReturnsCapacity() {
+        MasterServiceConfig service_config;
+        service_config.offload_config.enable_offload = true;
+        service_config.default_kv_lease_ttl = 0;
+        MasterService service(service_config);
+        PauseReplicaCleanup(service);
+        const auto owner = generate_uuid();
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-owner")
+                        .has_value());
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 400).has_value());
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"expired", 400, "expired"}, {"replacement", 400, "replacement"}};
+        auto importing = service.BeginWeightImport({
+            .identity = Identity(),
+            .expected_payload_count = layout.size(),
+            .expected_logical_bytes = 800,
+            .policy = WeightStoragePolicy{.preferred_residency =
+                                              WeightResidencyState::COLD},
+            .affinity_summary = {.affinity_count = layout.size(),
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
+        ASSERT_TRUE(importing.has_value());
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>{importing->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"expired"};
+        auto reservation = service.PutStart(owner, "expired",
+                                            TenantId::Default(), 400, config);
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(reservation->front().is_local_disk_replica());
+        auto usage = [&] {
+            return MasterServiceTestPeer::LocalSsdManager(service)
+                .GetUsage(owner)
+                ->used_bytes;
+        };
+        ASSERT_EQ(usage(), 400);
+        auto expire = [&] {
+            MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+                TenantId::Default(),
+                std::chrono::system_clock::time_point::max());
+        };
+        expire();
+        EXPECT_EQ(usage(), 0);
+        expire();
+        EXPECT_EQ(usage(), 0);
+        config.residency_affinity_ids = std::vector<std::string>{"replacement"};
+        auto replacement = service.PutStart(owner, "replacement",
+                                            TenantId::Default(), 400, config);
+        EXPECT_TRUE(replacement.has_value());
+        EXPECT_EQ(usage(), 400);
     }
 
     static CommitWeightImportRequest CommitRequest(
@@ -267,13 +324,17 @@ TEST_F(MasterServiceWeightManagementTest, RejectsWrongManifestType) {
     PutObject(service, client_id, "payload-a",
               importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
               1024);
-    PutObject(service, client_id, ManifestKey(),
-              importing.manifest.payload_group_id, ObjectDataType::WEIGHT, 128);
-
-    auto result = service.CommitWeightImport(
-        CommitRequest(importing, {"payload-a"}, 1024));
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.with_hard_pin = true;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing.manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{ManifestKey()};
+    auto result = service.PutStart(client_id, ManifestKey(),
+                                   TenantId::Default(), 128, config);
     ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(WeightManagementError::CONFLICT, result.error());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
 }
 
 TEST_F(MasterServiceWeightManagementTest, RejectsManifestInWrongGroup) {
@@ -512,6 +573,190 @@ TEST_F(MasterServiceWeightManagementTest,
     auto result = operation.get();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(WeightOperationKind::MIGRATING, result->kind);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       ExpiredColdReservationReturnsSsdCapacity) {
+    ExpectExpiredColdReservationReturnsCapacity();
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       ColdReservationNotificationsDoNotDoubleChargeSsdCapacity) {
+    MasterServiceConfig service_config;
+    service_config.offload_config.enable_offload = true;
+    service_config.default_kv_lease_ttl = 0;
+    MasterService service(service_config);
+    const auto owner = generate_uuid();
+    ASSERT_TRUE(
+        service.MountLocalDiskSegment(owner, true, "cold-owner").has_value());
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 1000).has_value());
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"first", 400, "first"},
+        {"second", 600, "second"},
+        {"overflow", 1, "overflow"}};
+    auto importing = service.BeginWeightImport({
+        .identity = Identity(),
+        .expected_payload_count = layout.size(),
+        .expected_logical_bytes = 1001,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = layout.size(),
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing.has_value());
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"first"};
+    auto first =
+        service.PutStart(owner, "first", TenantId::Default(), 400, config);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    ASSERT_TRUE(first->front().is_local_disk_replica());
+    const OffloadTaskItem task{.tenant_id = "default",
+                               .key = "first",
+                               .size = 400,
+                               .managed_weight = true};
+    StorageObjectMetadata metadata;
+    metadata.data_size = 400;
+    metadata.transport_endpoint = "cold-owner";
+    // Rescan and duplicate completion notifications must reuse the reservation.
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    const auto deadline =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count() +
+        300000;
+    ColdWriteRequest request{owner,   owner, first->front().id, "default",
+                             "first", 400,   deadline};
+    ASSERT_TRUE(service.FinishColdWrite(request).has_value());
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    config.residency_affinity_ids = std::vector<std::string>{"second"};
+    auto second =
+        service.PutStart(owner, "second", TenantId::Default(), 600, config);
+    ASSERT_TRUE(second.has_value());
+    config.residency_affinity_ids = std::vector<std::string>{"overflow"};
+    auto overflow =
+        service.PutStart(owner, "overflow", TenantId::Default(), 1, config);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       AbortUpsertRejectsExhaustedLineageBeforeTargetMutation) {
+    MasterService service;
+    const auto base = Identity();
+    auto target = base;
+    target.weight_generation = base.weight_generation + 1;
+    const BeginWeightImportRequest import{
+        .identity = target,
+        .payload_group_id = MakeWeightPayloadGroupId(target),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'd'),
+            },
+    };
+    WeightMetadataSnapshot snapshot{
+        .metadata = {WeightRevisionMetadata{
+            .identity = base,
+            .manifest =
+                WeightManifestReference{
+                    .manifest_key = MakeWeightManifestKey(base),
+                    .manifest_sha256 = std::string(64, 'a'),
+                    .payload_group_id = MakeWeightPayloadGroupId(base),
+                    .payload_keys_sha256 = std::string(64, 'b'),
+                    .payload_count = 1,
+                    .logical_bytes = 1024,
+                },
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = 100,
+            .last_accessed_at_ms = 100,
+        }},
+        .leases = {},
+        .operations = {},
+        .next_lease_id = 1,
+        .next_operation_id = 1,
+        .lineages =
+            std::vector<WeightLineageMetadata>{
+                WeightLineageMetadata{
+                    .identity = ToWeightLineageIdentity(base),
+                    .lineage_metadata_generation =
+                        std::numeric_limits<uint64_t>::max() - 1,
+                    .committed_weight_generation = base.weight_generation,
+                    .latest_claim =
+                        WeightUpsertClaim{
+                            .request_id = "abort-generation-exhaustion",
+                            .base_identity = base,
+                            .target_identity = target,
+                            .mode = WeightUpsertMode::PUT_FIRST,
+                            .phase = WeightUpsertPhase::PREPARING_TARGET,
+                            .expected_base_metadata_generation = 2,
+                            .import =
+                                WeightUpsertImportSummary{
+                                    .payload_group_id = import.payload_group_id,
+                                    .expected_payload_count =
+                                        import.expected_payload_count,
+                                    .expected_logical_bytes =
+                                        import.expected_logical_bytes,
+                                    .policy = import.policy,
+                                    .affinity_summary = import.affinity_summary,
+                                },
+                            .created_at_ms = 100,
+                            .updated_at_ms = 100,
+                        },
+                },
+            },
+    };
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, snapshot));
+    auto importing = service.BeginWeightUpsert(BeginWeightUpsertRequest{
+        .request_id = "abort-generation-exhaustion",
+        .base_identity = base,
+        .expected_base_metadata_generation = 2,
+        .target_identity = target,
+        .import = import,
+    });
+    ASSERT_TRUE(importing.has_value());
+
+    auto aborted = service.AbortWeightUpsert(AbortWeightUpsertRequest{
+        .request_id = "abort-generation-exhaustion",
+        .base_identity = base,
+        .target_identity = target,
+    });
+
+    ASSERT_FALSE(aborted.has_value());
+    EXPECT_EQ(WeightManagementError::GENERATION_EXHAUSTED, aborted.error());
+    auto after =
+        service.GetWeightRevision(GetWeightRevisionRequest{.identity = target});
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(WeightAvailabilityState::IMPORTING, after->metadata.availability);
 }
 
 }  // namespace

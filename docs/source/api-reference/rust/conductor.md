@@ -287,7 +287,7 @@ public fields before registration when needed:
 
 | Strategy | Algorithm | Index projection | Python hash seed |
 |---|---|---|---|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | The publisher's decimal seed in `0..=4294967295`, or `"random"`. |
+| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | The publisher's decimal seed in `0..=4294967295`, `"random"`, or `"vllm-none-hash"`. |
 | `sglang`, `sglang_bigram` | `sha256_raw` | `first64_be` | Unused; an empty string is accepted. |
 
 The profile must reproduce the publisher's block hashes. All services in one
