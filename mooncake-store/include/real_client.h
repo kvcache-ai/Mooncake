@@ -1495,6 +1495,8 @@ class RealClient : public PyClient {
         SessionState &sessions, const std::vector<std::string> &keys);
     ErrorCode cleanup_dummy_sessions(ShmContext &context);
     ErrorCode cleanup_session_state(SessionState &sessions);
+    ShmContext *start_dummy_context(const UUID &client_id,
+                                    std::shared_lock<std::shared_mutex> &lock);
     ShmContext *find_open_dummy_context_locked(const UUID &client_id);
 
     // Dummy VA -> real VA using mapped_shms; last_hit_shm caches locality.
@@ -1561,6 +1563,8 @@ class RealClient : public PyClient {
     struct DummyClientHeartbeat {
         std::chrono::steady_clock::time_point last_seen;
         bool needs_remount = false;
+        // A zero-pool client can start a session before mapping its first SHM.
+        bool allow_empty_context = false;
     };
     // Never hold this mutex while waiting for dummy_client_mutex_ or doing
     // memory registration/teardown. Ping must make progress during those calls.

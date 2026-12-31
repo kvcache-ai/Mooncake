@@ -470,13 +470,17 @@ int DummyClient::register_ascend_shm(const ShmHelper::ShmSegment* shm,
     return 0;
 }
 
-int DummyClient::map_shm(const ShmHelper::ShmSegment* shm, bool local) {
-    return globalConfig().ascend_agent_mode ? register_ascend_shm(shm, local)
-                                            : register_shm_via_ipc(shm, local);
+int DummyClient::map_shm(const ShmHelper::ShmSegment* shm, bool local,
+                         bool* sent) {
+    if (globalConfig().ascend_agent_mode) {
+        if (sent) *sent = true;
+        return register_ascend_shm(shm, local);
+    }
+    return register_shm_via_ipc(shm, local, sent);
 }
 
 int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
-                                      bool is_local) {
+                                      bool is_local, bool* sent) {
     if (shm->fd < 0) {
         LOG(ERROR) << "Invalid shm_fd during IPC registration";
         return -1;
@@ -509,6 +513,7 @@ int DummyClient::register_shm_via_ipc(const ShmHelper::ShmSegment* shm,
                                                      : kInvalidPhysicalDeviceId;
     req.is_local_buffer = is_local;
 
+    if (sent) *sent = true;
     if (connection->sendFd(shm->fd, &req, sizeof(req)) < 0) {
         LOG(ERROR) << "Failed to send FD to RealClient: " << strerror(errno);
         return -1;
@@ -636,18 +641,25 @@ int DummyClient::tearDownAll() {
     ping_scheduler_.Stop();
     ping_timer_.reset();
 
-    unregister_shm();
+    const auto unmap_status = unregister_shm();
+    int cleanup_status = 0;
     if (local_buffer_base_) {
         std::lock_guard lock(shm_mutex_);
         if (registered_shms_.contains(local_buffer_base_)) {
             LOG(ERROR)
                 << "Retaining dummy local shared memory after failed unmap";
+            cleanup_status = unmap_status;
         } else if (shm_helper_ && shm_helper_->get_shm(local_buffer_base_) &&
                    shm_helper_->free(local_buffer_base_) != 0) {
             LOG(ERROR) << "Failed to free dummy local shared memory";
+            cleanup_status = toInt(ErrorCode::INTERNAL_ERROR);
         }
+        if (!cleanup_status) local_buffer_base_ = nullptr;
     }
-    local_buffer_base_ = nullptr;
+    {
+        std::lock_guard lock(shm_mutex_);
+        if (!pending_session_staging_.empty()) cleanup_status = unmap_status;
+    }
 
     // Cleanup hot cache shm mapping
     if (hot_cache_base_) {
@@ -670,7 +682,7 @@ int DummyClient::tearDownAll() {
         registered_device_buffers_.clear();
     }
 #endif
-    return 0;
+    return cleanup_status;
 }
 
 std::optional<BufferHandle> DummyClient::allocate_client_buffer(size_t size) {
@@ -961,6 +973,8 @@ int64_t DummyClient::unregister_shm() {
         std::erase_if(pending_session_staging_, [this](void* address) {
             return shm_helper_->free(address) == 0;
         });
+        if (!pending_session_staging_.empty())
+            return toInt(ErrorCode::INTERNAL_ERROR);
     }
     return to_py_ret(result);
 }
@@ -2052,9 +2066,15 @@ std::vector<int> DummyClient::transfer_session_ranges(
         address = alloc_from_mem_pool(capacity);
         if (!address) return fail(ErrorCode::NO_AVAILABLE_HANDLE);
         auto shm = shm_helper_->get_shm(reinterpret_cast<void*>(address));
-        if (map_shm(shm.get(), false) != 0) {
-            // A late registration can still refer to this VA. Leave it
-            // reserved.
+        bool sent = false;
+        if (!shm || map_shm(shm.get(), false, &sent) != 0) {
+            // Before dispatch the address is ours to recycle. Otherwise wait
+            // for a confirmed client unmap before releasing the reservation.
+            void* buffer = reinterpret_cast<void*>(address);
+            if (sent || shm_helper_->free(buffer) != 0) {
+                std::lock_guard lock(shm_mutex_);
+                pending_session_staging_.push_back(buffer);
+            }
             return fail(ErrorCode::RPC_FAIL);
         }
     }
@@ -2128,9 +2148,7 @@ std::vector<int> DummyClient::transfer_session_ranges(
             auto unmapped =
                 invoke_rpc<&RealClient::unregister_shm_buffer_internal, void>(
                     address, client_id_);
-            // An unconfirmed unregister can still arrive after client teardown.
-            // Keep its VA reserved; only a confirmed unregister permits reuse.
-            retry_free = unmapped && shm_helper_->free(buffer) != 0;
+            retry_free = !unmapped || shm_helper_->free(buffer) != 0;
         }
         if (retry_free) {
             std::lock_guard lock(shm_mutex_);

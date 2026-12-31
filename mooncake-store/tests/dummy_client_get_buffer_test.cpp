@@ -828,7 +828,11 @@ TEST_F(DummyClientGetBufferTest, Perf_BatchHotVsCold) {
 class DummyClientSessionTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+        // The delayed RPC and disconnect tests deliberately outlive CI's
+        // 500 ms default lease. Keep the snapshot valid through both waits.
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_default_kv_lease_ttl(10000)
+                                      .build()));
         real_ = RealClient::create();
         const auto port = std::to_string(getFreeTcpPort());
         ipc_ = "@dummy_sessions_" + std::to_string(getpid()) + "_" + port;
@@ -891,6 +895,19 @@ class DummyClientSessionTest : public ::testing::Test {
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
     std::string ipc_, address_;
 };
+
+TEST_F(DummyClientSessionTest, ZeroPoolCanStartBeforeFirstShmRegistration) {
+    auto dummy = Connect(0);
+    ASSERT_NE(dummy, nullptr);
+    const std::vector<std::string> keys{"zero_pool"};
+    ASSERT_EQ(dummy->batch_put_session_start(keys, {64}), std::vector<int>{0});
+    EXPECT_EQ(dummy->batch_put_session_revoke(keys), std::vector<int>{0});
+    dummy = Connect(0);
+    ASSERT_NE(dummy, nullptr);
+    ASSERT_EQ(real_->put(keys[0], std::span<const char>(payload_)), 0);
+    ASSERT_EQ(dummy->batch_get_session_start(keys), std::vector<int>{0});
+    EXPECT_EQ(dummy->batch_get_session_end(keys), 0);
+}
 
 TEST_F(DummyClientSessionTest, FragmentedRangesPreserveRowResultsAndBounds) {
     // With no local pool, use a separate SHM mapping, even for a large batch.

@@ -572,6 +572,9 @@ add_store_test(task_manager_test task_manager_test.cpp)
 add_store_test(task_integration_test task_integration_test.cpp)
 add_store_test(dummy_client_teardown_test dummy_client_teardown_test.cpp)
 add_store_test(dummy_client_get_buffer_test dummy_client_get_buffer_test.cpp)
+set_tests_properties(
+  dummy_client_get_buffer_test
+  PROPERTIES ENVIRONMENT "GTEST_FILTER=-DummyClientSessionTest.*")
 add_store_test(dummy_client_probe_key_test dummy_client_probe_key_test.cpp)
 add_test(NAME dummy_client_session_test
          COMMAND dummy_client_get_buffer_test

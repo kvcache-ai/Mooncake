@@ -3982,6 +3982,12 @@ tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
     const UUID &client_id) {
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
+        std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+        auto heartbeat = dummy_heartbeats_.find(client_id);
+        if (heartbeat != dummy_heartbeats_.end() &&
+            std::exchange(heartbeat->second.allow_empty_context, false)) {
+            return {};
+        }
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -8341,10 +8347,28 @@ RealClient::ShmContext *RealClient::find_open_dummy_context_locked(
     return &it->second;
 }
 
+RealClient::ShmContext *RealClient::start_dummy_context(
+    const UUID &client_id, std::shared_lock<std::shared_mutex> &lock) {
+    if (!shm_contexts_.contains(client_id)) {
+        lock.unlock();
+        {
+            std::unique_lock write_lock(dummy_client_mutex_);
+            std::lock_guard heartbeat_lock(dummy_heartbeat_mutex_);
+            auto it = dummy_heartbeats_.find(client_id);
+            if (!closed_.load() && it != dummy_heartbeats_.end() &&
+                std::exchange(it->second.allow_empty_context, false)) {
+                shm_contexts_.try_emplace(client_id);
+            }
+        }
+        lock.lock();
+    }
+    return find_open_dummy_context_locked(client_id);
+}
+
 std::vector<int> RealClient::batch_get_session_start_dummy_helper(
     const std::vector<std::string> &keys, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    auto *context = start_dummy_context(client_id, lock);
     if (!context) return InvalidDummySessions(keys.size());
     return batch_get_session_start_impl(context->sessions, keys);
 }
@@ -8361,7 +8385,7 @@ std::vector<int> RealClient::batch_put_session_start_dummy_helper(
     const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
     const ReplicateConfig &config, const UUID &client_id) {
     std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto *context = find_open_dummy_context_locked(client_id);
+    auto *context = start_dummy_context(client_id, lock);
     if (!context) return InvalidDummySessions(keys.size());
     return batch_put_session_start_impl(context->sessions, keys, sizes, config);
 }
@@ -10578,6 +10602,7 @@ void RealClient::DummyRegistrationGuard::mark_registered(bool is_local_buffer) {
                                DummyClientHeartbeat{now, !is_local_buffer})
                   .first;
     it->second.last_seen = now;
+    it->second.allow_empty_context = false;
 }
 
 tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
@@ -10592,6 +10617,7 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
         healthy = client->is_ping_healthy();
         auto [it, inserted] = dummy_heartbeats_.try_emplace(client_id);
         it->second.last_seen = std::chrono::steady_clock::now();
+        if (inserted) it->second.allow_empty_context = true;
         needs_remount = inserted || it->second.needs_remount;
         // Existing dummy clients synchronously re-register all buffers after
         // a non-OK ping, then ping again to acknowledge recovery (also with

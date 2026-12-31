@@ -331,9 +331,10 @@ class DummyClient : public PyClient {
     int register_ascend_shm(const ShmHelper::ShmSegment *shm,
                             bool is_local = false);
 
-    int map_shm(const ShmHelper::ShmSegment *shm, bool local);
+    int map_shm(const ShmHelper::ShmSegment *shm, bool local,
+                bool *sent = nullptr);
     int register_shm_via_ipc(const ShmHelper::ShmSegment *shm,
-                             bool is_local = false);
+                             bool is_local = false, bool *sent = nullptr);
 
 #if defined(USE_ASCEND_DIRECT)
     int register_device_buffer_for_reconnect(void *buffer, size_t size);
