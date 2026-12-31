@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <string>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -13,6 +14,19 @@ namespace mooncake {
 
 using detail::ConsumeIovecs;
 using detail::SkipEmptyIovecs;
+
+namespace {
+
+int max_iovcnt() {
+#ifdef IOV_MAX
+    return IOV_MAX;
+#else
+    static const long limit = ::sysconf(_SC_IOV_MAX);
+    return limit > 0 ? static_cast<int>(limit) : 1024;
+#endif
+}
+
+}  // namespace
 
 PosixFile::PosixFile(const std::string &filename, int fd)
     : StorageFile(filename, fd) {
@@ -126,19 +140,22 @@ tl::expected<size_t, ErrorCode> PosixFile::vector_write(const iovec *iov,
     if (fd_ < 0) {
         return make_error<size_t>(ErrorCode::FILE_NOT_FOUND);
     }
-    if (iovcnt < 0) {
+    if (iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) {
         return make_error<size_t>(ErrorCode::FILE_INVALID_BUFFER);
     }
 
     // A short pwritev is not an error (e.g. the filesystem shut down in the
     // middle of the write): write the rest, and if the device is failing the
-    // next call reports why with errno.
+    // next call reports why with errno. Cap each syscall to IOV_MAX so large
+    // batches do not fail with EINVAL.
     std::vector<iovec> rest(iov, iov + iovcnt);
+    const size_t iov_limit = static_cast<size_t>(max_iovcnt());
     size_t first = 0;
     size_t written = 0;
     while (SkipEmptyIovecs(rest, first)) {
-        ssize_t ret = ::pwritev(fd_, rest.data() + first,
-                                static_cast<int>(rest.size() - first),
+        const int chunk =
+            static_cast<int>(std::min(rest.size() - first, iov_limit));
+        ssize_t ret = ::pwritev(fd_, rest.data() + first, chunk,
                                 offset + static_cast<off_t>(written));
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -161,19 +178,22 @@ tl::expected<size_t, ErrorCode> PosixFile::vector_read(const iovec *iov,
     if (fd_ < 0) {
         return make_error<size_t>(ErrorCode::FILE_NOT_FOUND);
     }
-    if (iovcnt < 0) {
+    if (iovcnt < 0 || (iovcnt > 0 && iov == nullptr)) {
         return make_error<size_t>(ErrorCode::FILE_INVALID_BUFFER);
     }
 
     // Read until the iovecs are full or EOF. A short preadv before EOF (e.g.
     // a bad block) is not an error; the next call reports it with errno.
-    // Returning fewer bytes than asked therefore always means EOF.
+    // Returning fewer bytes than asked therefore always means EOF. Cap each
+    // syscall to IOV_MAX so large batches do not fail with EINVAL.
     std::vector<iovec> rest(iov, iov + iovcnt);
+    const size_t iov_limit = static_cast<size_t>(max_iovcnt());
     size_t first = 0;
     size_t read_bytes = 0;
     while (SkipEmptyIovecs(rest, first)) {
-        ssize_t ret = ::preadv(fd_, rest.data() + first,
-                               static_cast<int>(rest.size() - first),
+        const int chunk =
+            static_cast<int>(std::min(rest.size() - first, iov_limit));
+        ssize_t ret = ::preadv(fd_, rest.data() + first, chunk,
                                offset + static_cast<off_t>(read_bytes));
         if (ret < 0) {
             if (errno == EINTR) continue;
