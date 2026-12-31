@@ -1,4 +1,5 @@
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from _store_test_utils import ORDERS, SOURCE, build
@@ -9,6 +10,7 @@ from mooncake.reshard.kv_cache import (
     encode_geometry,
     plan_byte_ranges,
 )
+from mooncake.reshard.kv_cache._store import planner
 
 
 def test_unlabelled_boxes_and_column_major_subset():
@@ -88,3 +90,26 @@ def test_signed_inner_stride_restarts_at_each_outer_row():
     )
     with pytest.raises(ValueError, match="expansion limit"):
         plan_byte_ranges(src, dst, max_ranges=5)
+
+
+def test_exact_matches_avoid_rescanning_unrelated_slices():
+    pieces = tuple(ByteSlice((i,), (2,), i, (1,)) for i in range(0, 8, 2))
+    source = ObjectGeometry((8,), 1, (8,), pieces)
+    # The outer slices swap places. The middle slice spans two source boxes.
+    target = replace(
+        source,
+        slices=(
+            replace(pieces[3], offset=0),
+            ByteSlice((2,), (4,), 2, (1,)),
+            replace(pieces[0], offset=6),
+        ),
+    )
+    with patch.object(
+        planner, "box_intersection", wraps=planner.box_intersection
+    ) as intersect:
+        assert plan_byte_ranges(source, target) == (
+            (0, 0, 0, 6, 2),
+            (0, 2, 0, 2, 4),
+            (0, 6, 0, 0, 2),
+        )
+    assert intersect.call_count <= 2 + len(pieces)

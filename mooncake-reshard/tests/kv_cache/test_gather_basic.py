@@ -117,6 +117,141 @@ def test_short_reads_invalid_destinations_and_oversize_pages():
         ).batch_get_into(["ok"], [ptr], [size])
 
 
+def test_layer_first_slots_check_live_intervals_without_expansion():
+    src = ObjectGeometry((6,), 1, (6,), (ByteSlice((0,), (6,), 0, (1,)),))
+    header = encode_gather_object_header(src)
+    store = Store({name: header + name.encode() * 6 for name in "abc"})
+    pool = bytearray(37)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    layout = ObjectGeometry(
+        (6,),
+        1,
+        (len(pool),),
+        (ByteSlice((0,), (2,), 1, (1,)), ByteSlice((2,), (4,), 15, (1,))),
+    )
+    reader = GatherPageReader(store, StoreReadTarget(layout, ptr), bytearray(4096))
+
+    def read(*offsets):
+        return reader.batch_get_into(
+            list("abc"[: len(offsets)]),
+            [ptr + off for off in offsets],
+            [19] * len(offsets),
+        )
+
+    # The last copy of the first span ends exactly where the second starts.
+    with patch.object(gather, "disjoint", side_effect=AssertionError("expanded slots")):
+        assert read(12, 0, 4) == [6] * 3
+        assert pool[13:15] == b"aa" and pool[15:23] == b"bbbbcccc"
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        read(12, 0, 3)  # Only the wider second span overlaps.
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        read(12, 0, 0)
+
+    # Spans from different slots can also interleave. The general check
+    # must still distinguish touching endpoints from a one-byte overlap.
+    assert read(0, 18) == [6, 6]
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        read(0, 17)
+    reader.close()
+
+
+def test_gather_interleaved_slots():
+    src = ObjectGeometry((4,), 1, (4,), (ByteSlice((0,), (4,), 0, (1,)),))
+    header = encode_gather_object_header(src)
+    store = Store({name: header + name.encode() * 4 for name in "abc"})
+    pool = bytearray(17)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    # Slots at offsets 0 and 4 are disjoint at bytes 0, 5, 10, 12.
+    layout = ObjectGeometry(
+        (4,),
+        1,
+        (len(pool),),
+        (ByteSlice((0,), (3,), 0, (5,)), ByteSlice((3,), (1,), 12, (1,))),
+    )
+    reader = GatherPageReader(store, StoreReadTarget(layout, ptr), bytearray(4096))
+    with patch.object(gather, "disjoint", wraps=gather.disjoint) as check:
+        assert reader.batch_get_into(["a", "b"], [ptr, ptr + 4], [13, 13]) == [4, 4]
+        check.assert_not_called()
+    assert pool[10:17] == b"a\0a\0b\0b"
+    # Three slots leave just the final two spans interleaved.
+    with patch.object(gather, "disjoint", wraps=gather.disjoint) as check:
+        assert (
+            reader.batch_get_into(["a", "b", "c"], [ptr, ptr + 4, ptr + 1], [13] * 3)
+            == [4] * 3
+        )
+        assert len(check.call_args.args[0]) == 6
+    assert pool[10:17] == b"acacb\0b"
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        reader.batch_get_into(["a", "b", "c"], [ptr, ptr + 4, ptr + 2], [13] * 3)
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        reader.batch_get_into(["a", "b"], [ptr, ptr + 2], [13, 13])
+    reader.close()
+
+
+def test_gather_periodic_slots_check_wraparound():
+    # Width 2 at offsets 0, 7, 14. Slot starts 6, 9 and 18 occupy
+    # residues 6, 2 and 4, including a lane crossing the period boundary.
+    src = ObjectGeometry((3, 2), 1, (6,), (ByteSlice((0, 0), (3, 2), 0, (2, 1)),))
+    header = encode_gather_object_header(src)
+    store = Store({name: header + name.encode() * 6 for name in "abc"})
+    pool = bytearray(34)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    layout = ObjectGeometry(
+        (3, 2), 1, (len(pool),), (ByteSlice((0, 0), (3, 2), 0, (7, 1)),)
+    )
+    reader = GatherPageReader(store, StoreReadTarget(layout, ptr), bytearray(4096))
+    with patch.object(gather, "disjoint", wraps=gather.disjoint) as check:
+        assert (
+            reader.batch_get_into(
+                ["a", "b", "c"], [ptr + 6, ptr + 9, ptr + 18], [16] * 3
+            )
+            == [6] * 3
+        )
+        check.assert_not_called()
+    assert pool[18:25] == b"ccaa\0bb"
+    # Starts 6 and 14 have residues 6 and 0 and meet at byte 14.
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        reader.batch_get_into(["a", "b", "c"], [ptr + 6, ptr + 9, ptr + 14], [16] * 3)
+    reader.close()
+
+
+def test_gather_slot_stride():
+    src = ObjectGeometry((3,), 1, (3,), (ByteSlice((0,), (3,), 0, (1,)),))
+    header = encode_gather_object_header(src)
+    keys = list("abcd")
+    store = Store({name: header + name.encode() * 3 for name in keys})
+    pool = bytearray(18)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    layout = ObjectGeometry((3,), 1, (18,), (ByteSlice((0,), (3,), 0, (4,)),))
+    reader = GatherPageReader(store, StoreReadTarget(layout, ptr), bytearray(4096))
+    # Slot stride 3 and span stride 4 give distinct residues of 0, 1 and 2.
+    with patch.object(gather, "disjoint", wraps=gather.disjoint) as check:
+        assert (
+            reader.batch_get_into(keys, [ptr, ptr + 3, ptr + 6, ptr + 9], [9] * 4)
+            == [3] * 4
+        )
+        check.assert_not_called()
+    assert pool[::3] == b"abcd\0\0"
+    assert pool[4::3] == b"abcd\0"
+    assert pool[8::3] == b"abcd"
+    # A stride of two repeats lanes. The third slot aliases byte 4 of the first.
+    with pytest.raises(ValueError, match="overlapping physical bytes"):
+        reader.batch_get_into(keys, [ptr, ptr + 2, ptr + 4, ptr + 6], [9] * 4)
+    reader.close()
+
+
+def test_gather_alias_budget_only_for_intersecting_extents():
+    # 3200 slots x 3200 spans exceeds the expansion budget.
+    n = 3200
+    spans = tuple((2 * i, 2 * i + 1) for i in range(n))
+    extent = spans[-1][1]
+    offsets = [i * extent for i in range(n)]
+    gather._check_slot_spans(offsets, spans)
+    offsets[-1] -= 1
+    with pytest.raises(ValueError, match="Gather alias validation budget exceeded"):
+        gather._check_slot_spans(offsets, spans)
+
+
 def test_long_header_and_bad_body():
     n = 1100
     geo = ObjectGeometry(

@@ -4804,6 +4804,11 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         std::vector<Slice> slices;
         allocateSlices(slices, replica, buffer_handle->ptr());
         auto filtered_qr = FilterQueryResult(query_result.value(), replica);
+        Client::GatherOutputs outputs(*client_);
+        if (store::ForceReadViaWrite() && replica.is_memory_replica() &&
+            client_buffer_allocator == client_buffer_allocator_ &&
+            client_->SupportsGatherRead())
+            outputs.add(buffer_handle);
         auto get_result = client_->Get(key, filtered_qr, slices);
         if (get_result) {
             return buffer_handle;
@@ -5125,7 +5130,7 @@ RealClient::batch_get_buffer_internal(
         size_t original_index;
         std::string key;
         QueryResult query_result;
-        std::unique_ptr<BufferHandle> buffer_handle;
+        std::shared_ptr<BufferHandle> buffer_handle;
         std::vector<Slice> slices;
         uint64_t total_size;
     };
@@ -5133,7 +5138,7 @@ RealClient::batch_get_buffer_internal(
         size_t original_index;
         std::string key;
         QueryResult query_result;
-        std::unique_ptr<BufferHandle> buffer_handle;
+        std::shared_ptr<BufferHandle> buffer_handle;
         uint64_t total_size;
     };
     std::vector<KeyOp> valid_ops;
@@ -5182,7 +5187,7 @@ RealClient::batch_get_buffer_internal(
         }
 
         auto buffer_handle =
-            std::make_unique<BufferHandle>(std::move(*alloc_result));
+            std::make_shared<BufferHandle>(std::move(*alloc_result));
         std::vector<Slice> slices;
         allocateSlices(slices, replica, buffer_handle->ptr());
 
@@ -5238,8 +5243,15 @@ RealClient::batch_get_buffer_internal(
         // onto one destination. Transfer each unique key once (first
         // occurrence as primary) and fan the verified bytes out locally.
         const auto dedup = PlanDuplicateKeys(valid_ops);
+        Client::GatherOutputs outputs(*client_);
+        const bool retain_outputs =
+            store::ForceReadViaWrite() &&
+            (!client_buffer_allocator ||
+             client_buffer_allocator == client_buffer_allocator_) &&
+            client_->SupportsGatherRead();
         for (const size_t op_idx : dedup.primaries) {
             auto &op = valid_ops[op_idx];
+            if (retain_outputs) outputs.add(op.buffer_handle);
             batch_keys.push_back(op.key);
             batch_query_results.push_back(op.query_result);
             batch_slices[op.key] = op.slices;
@@ -5291,9 +5303,7 @@ RealClient::batch_get_buffer_internal(
         for (size_t i = 0; i < valid_ops.size(); ++i) {
             if (op_status[i]) {
                 auto &op = valid_ops[i];
-                final_results[op.original_index] =
-                    std::make_shared<BufferHandle>(
-                        std::move(*op.buffer_handle));
+                final_results[op.original_index] = std::move(op.buffer_handle);
             } else if (op_status[i].error() == ErrorCode::TRANSFER_FAIL &&
                        valid_ops[i]
                            .query_result.replicas.front()
@@ -5511,9 +5521,7 @@ RealClient::batch_get_buffer_internal(
         for (size_t idx = 0; idx < disk_ops.size(); ++idx) {
             if (op_status[idx]) {
                 auto &op = disk_ops[idx];
-                final_results[op.original_index] =
-                    std::make_shared<BufferHandle>(
-                        std::move(*op.buffer_handle));
+                final_results[op.original_index] = std::move(op.buffer_handle);
             }
         }
     }
@@ -6185,6 +6193,7 @@ RealClient::get_into_ranges_internal(
     };
     std::unordered_map<std::string, ScatterLease> scatter_leases;
     std::vector<TransferEngine::ScatterTransferRange> memory_transfers;
+    const bool strict = store::ForceReadViaWriteNoFallback();
     std::vector<std::string> gather_endpoints;
     std::vector<const ScatterLease *> transfer_leases;
     auto append_memory_transfer =
@@ -6196,7 +6205,8 @@ RealClient::get_into_ranges_internal(
                     replica.get_memory_descriptor().buffer_descriptor);
             }
             gather_endpoints.push_back(
-                buffer_capacities || client_->CanUseLocalMemcpy(replica)
+                (buffer_capacities && !strict) ||
+                        client_->CanUseLocalMemcpy(replica)
                     ? ""
                     : transfer.remote_segment);
             memory_transfers.push_back(std::move(transfer));
@@ -6244,9 +6254,12 @@ RealClient::get_into_ranges_internal(
                 continue;
             }
             if (metadata.replica.is_memory_replica()) {
+                // A local copy never issues a transport READ. Handle it before
+                // the strict-mode check rejects unplanned scatter transfers.
                 if (!direct_only &&
                     client_->CanUseLocalMemcpy(metadata.replica) &&
-                    runtime_accelerator.FindDeviceForPointer(buffers[i])) {
+                    (strict ||
+                     runtime_accelerator.FindDeviceForPointer(buffers[i]))) {
                     if (!allow_query_refresh) {
                         for (size_t k = 0; k < range_results.size(); ++k) {
                             if (dst_offsets[k] > capacities[i] ||
@@ -6280,7 +6293,7 @@ RealClient::get_into_ranges_internal(
                         continue;
                     }
                     // Planning cache entries may be close to expiry. Renew and
-                    // reselect the replica before copying into device memory.
+                    // reselect the replica before copying into the destination.
                     auto refresh_result = resolve_ranged_read_metadata(keys[j]);
                     if (!refresh_result) {
                         std::fill(range_results.begin(), range_results.end(),
@@ -6504,7 +6517,12 @@ RealClient::get_into_ranges_internal(
         !direct_only && client_->SupportsGatherRead()
             ? store::PlanGatherReads(memory_transfers, gather_endpoints)
             : std::vector<store::GatherReadPlan>{};
-    std::vector<std::pair<size_t, store::GatherReadOperation>> gathered;
+    struct SubmittedBatch {
+        std::vector<size_t> plans;
+        store::GatherReadBatchOperation operation;
+    };
+    std::vector<SubmittedBatch> gathered;
+    std::vector<bool> submitted(plans.size(), false);
     if (!plans.empty()) {
         // The worker only uses the leases already valid at launch. If one
         // expires while an earlier plan is submitted, leave it for scatter
@@ -6519,7 +6537,8 @@ RealClient::get_into_ranges_internal(
         // Discovery, pool contention and session negotiation can all block.
         // Keep renewing every source lease, including earlier submissions,
         // while one worker prepares and submits the plans.
-        auto submitting = std::async(std::launch::async, [&] {
+        auto submit_plans = [&] {
+            std::unordered_map<std::string, std::vector<size_t>> groups;
             for (size_t i = 0; i < plans.size(); ++i) {
                 const auto &plan = plans[i];
                 const auto now = std::chrono::steady_clock::now();
@@ -6528,12 +6547,40 @@ RealClient::get_into_ranges_internal(
                     })) {
                     continue;
                 }
-                auto operation = client_->SubmitGatherRead(
-                    plan.endpoint, plan.ranges, plan.destination, plan.bytes);
-                if (operation) gathered.emplace_back(i, std::move(*operation));
+                groups[plan.endpoint].push_back(i);
             }
-        });
+            const bool batch_ranges =
+                store::GetOwnerPushSettings().batch_ranges;
+            for (auto &[endpoint, indices] : groups) {
+                const size_t limit =
+                    batch_ranges ? store::kOwnerPushTargetsPerRpc : 1;
+                for (size_t begin = 0; begin < indices.size(); begin += limit) {
+                    const size_t stop = std::min(indices.size(), begin + limit);
+                    std::vector<size_t> part(indices.begin() + begin,
+                                             indices.begin() + stop);
+                    std::vector<store::GatherReadTarget> targets;
+                    targets.reserve(part.size());
+                    for (size_t index : part) {
+                        const auto &plan = plans[index];
+                        targets.push_back(
+                            {reinterpret_cast<uint64_t>(plan.destination),
+                             plan.bytes, plan.ranges,
+                             plan.ranges.size() <= 8 ? uint8_t{1}
+                                                     : uint8_t{0}});
+                    }
+                    auto operation =
+                        client_->SubmitGatherReadBatch(endpoint, targets);
+                    if (!operation && strict) break;
+                    if (operation) {
+                        for (size_t index : part) submitted[index] = true;
+                        gathered.push_back(
+                            {std::move(part), std::move(*operation)});
+                    }
+                }
+            }
+        };
         if (allow_query_refresh) {
+            auto submitting = std::async(std::launch::async, submit_plans);
             while (true) {
                 const auto delay = next_refresh_delay();
                 if (delay == std::chrono::nanoseconds::max() ||
@@ -6541,41 +6588,95 @@ RealClient::get_into_ranges_internal(
                     break;
                 refresh_leases();
             }
+            submitting.get();
+        } else {
+            submit_plans();
         }
-        submitting.get();
     }
     std::vector<bool> handled(memory_transfers.size(), false);
-    for (auto &[index, operation] : gathered) {
-        store::GatherReadResult result;
-        do {
-            auto delay = allow_query_refresh ? next_refresh_delay()
-                                             : std::chrono::nanoseconds::max();
-            result =
-                delay == std::chrono::nanoseconds::max()
-                    ? operation.wait()
-                    : operation.waitFor(
-                          std::chrono::duration_cast<std::chrono::milliseconds>(
-                              delay));
-            if (result.completion == store::GatherReadCompletion::Pending)
-                refresh_leases();
-        } while (result.completion == store::GatherReadCompletion::Pending);
-        // Rejection guarantees no writes: unsupported/busy owners safely use
-        // scatter. A submitted, drained failure must not silently retry.
-        if (result.rejected()) continue;
+    const auto mark_plan_failed = [&](size_t index, const std::string &error) {
         for (size_t i : plans[index].transfers) {
             handled[i] = true;
             const auto &transfer = memory_transfers[i];
-            const auto failure = Status::Socket(result.error);
-            for (size_t k = 0; k < transfer.lengths.size(); ++k) {
-                const auto offset =
-                    reinterpret_cast<uintptr_t>(transfer.local_buffer) +
-                    transfer.local_offsets[k] -
-                    reinterpret_cast<uintptr_t>(plans[index].destination);
-                transfer.on_fragment_complete(
-                    k, result.completedRange(offset, transfer.lengths[k])
-                           ? Status::OK()
-                           : failure);
+            const auto failure = Status::Socket(error);
+            for (size_t k = 0; k < transfer.lengths.size(); ++k)
+                transfer.on_fragment_complete(k, failure);
+        }
+    };
+    if (strict) {
+        for (size_t index = 0; index < plans.size(); ++index) {
+            if (!submitted[index])
+                mark_plan_failed(index, "owner-push batch unavailable");
+        }
+    }
+    for (auto &batch : gathered) {
+        store::GatherReadBatchResult result;
+        for (;;) {
+            // The data RPC owns its timeout. Keep leases live through fencing.
+            const auto delay = allow_query_refresh
+                                   ? next_refresh_delay()
+                                   : std::chrono::nanoseconds::max();
+            if (delay == std::chrono::nanoseconds::max()) {
+                result = batch.operation.wait();
+                break;
             }
+            result = batch.operation.waitFor(
+                std::max(std::chrono::milliseconds(1),
+                         std::chrono::ceil<std::chrono::milliseconds>(delay)));
+            if (result.completion != store::GatherReadCompletion::Pending)
+                break;
+            refresh_leases();
+        }
+        // Rejection guarantees no writes: unsupported/busy owners safely use
+        // scatter. A submitted, drained failure must not silently retry.
+        if (result.rejected()) {
+            if (strict) {
+                for (size_t index : batch.plans)
+                    mark_plan_failed(index, result.error);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < batch.plans.size(); ++i) {
+            const size_t index = batch.plans[i];
+            store::GatherReadResult target_result;
+            if (i < result.targets.size())
+                target_result = result.targets[i];
+            else {
+                target_result.completion = store::GatherReadCompletion::Unknown;
+                target_result.error = "missing gather batch target result";
+            }
+            if (target_result.rejected()) {
+                if (store::ForceReadViaWriteNoFallback())
+                    mark_plan_failed(index, target_result.error);
+                continue;
+            }
+            for (size_t transfer_index : plans[index].transfers) {
+                handled[transfer_index] = true;
+                const auto &transfer = memory_transfers[transfer_index];
+                const auto failure = Status::Socket(target_result.error);
+                for (size_t k = 0; k < transfer.lengths.size(); ++k) {
+                    const auto offset =
+                        reinterpret_cast<uintptr_t>(transfer.local_buffer) +
+                        transfer.local_offsets[k] -
+                        reinterpret_cast<uintptr_t>(plans[index].destination);
+                    transfer.on_fragment_complete(
+                        k, target_result.completedRange(offset,
+                                                        transfer.lengths[k])
+                               ? Status::OK()
+                               : failure);
+                }
+            }
+        }
+    }
+    if (strict) {
+        for (size_t i = 0; i < memory_transfers.size(); ++i) {
+            if (handled[i]) continue;
+            handled[i] = true;
+            const auto &transfer = memory_transfers[i];
+            const auto failure =
+                Status::Socket("owner-push unavailable without READ fallback");
+            for (size_t k = 0; k < transfer.lengths.size(); ++k)
+                transfer.on_fragment_complete(k, failure);
         }
     }
     size_t retained = 0;

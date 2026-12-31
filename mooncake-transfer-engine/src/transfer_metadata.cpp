@@ -2437,6 +2437,15 @@ int TransferMetadata::getRpcMetaEntryInternal(const std::string &server_name,
 
 int TransferMetadata::startHandshakeDaemon(
     OnReceiveHandShake on_receive_handshake, uint16_t listen_port, int sockfd) {
+    if (!handshake_plugin_) {
+        LOG(ERROR) << "startHandshakeDaemon: metadata handshake plugin is not "
+                      "initialized";
+        if (sockfd >= 0) {
+            if (sockfd == local_rpc_meta_.sockfd) local_rpc_meta_.sockfd = -1;
+            close(sockfd);
+        }
+        return ERR_METADATA;
+    }
     handshake_plugin_->registerOnConnectionCallBack(
         [on_receive_handshake](const Json::Value &peer,
                                Json::Value &local) -> int {
