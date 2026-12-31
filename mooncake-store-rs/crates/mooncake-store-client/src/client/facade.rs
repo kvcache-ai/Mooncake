@@ -2534,7 +2534,11 @@ impl StoreClient {
             results.push(key_results);
         }
         if !pending_fragments.is_empty() {
-            self.execute_range_reads_batched(&resolved_objects, &pending_fragments, &mut results);
+            self.execute_range_reads_batched(
+                &mut resolved_objects,
+                &pending_fragments,
+                &mut results,
+            );
         }
         results
     }

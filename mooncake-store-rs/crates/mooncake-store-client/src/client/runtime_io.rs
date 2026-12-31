@@ -5425,19 +5425,62 @@ impl StoreClient {
         Ok(size)
     }
 
+    fn has_overlapping_destination_ranges(fragments: &[PendingRangeReadFragment]) -> bool {
+        if fragments.len() <= 1 {
+            return false;
+        }
+        let mut monotonic_non_overlapping = true;
+        let mut prev_end = (fragments[0].dst_ptr as usize).saturating_add(fragments[0].size);
+        for frag in &fragments[1..] {
+            let start = frag.dst_ptr as usize;
+            if start < prev_end {
+                monotonic_non_overlapping = false;
+                break;
+            }
+            prev_end = start.saturating_add(frag.size);
+        }
+        if monotonic_non_overlapping {
+            return false;
+        }
+        let mut spans: Vec<(usize, usize)> = fragments
+            .iter()
+            .map(|frag| {
+                let start = frag.dst_ptr as usize;
+                (start, start.saturating_add(frag.size))
+            })
+            .collect();
+        spans.sort_unstable_by_key(|&(start, end)| (start, end));
+        spans.windows(2).any(|pair| pair[1].0 < pair[0].1)
+    }
+
     /// Execute validated non-zero range-read fragments in batched local and remote passes.
     ///
     /// Local fragments prepare copy instructions under a single state lock and execute
     /// `memcpy` lock-free. Remote fragments share per-segment metadata lookups and submit
     /// bounded RDMA/TCP transfer batches, falling back per fragment if a batch fails so
-    /// healthy fragments preserve partial-success semantics.
+    /// healthy fragments preserve partial-success semantics. If any destination ranges
+    /// overlap, falls back to sequential per-fragment execution to preserve write ordering.
     pub(super) fn execute_range_reads_batched(
         &self,
-        resolved: &[ResolvedObject],
+        resolved: &mut [ResolvedObject],
         fragments: &[PendingRangeReadFragment],
         results: &mut [Vec<Vec<i64>>],
     ) {
         if fragments.is_empty() {
+            return;
+        }
+        if Self::has_overlapping_destination_ranges(fragments) {
+            for frag in fragments {
+                let target_slice =
+                    unsafe { std::slice::from_raw_parts_mut(frag.dst_ptr, frag.size) };
+                if let Ok(read_bytes) = self.execute_range_read(
+                    &mut resolved[frag.resolved_idx],
+                    target_slice,
+                    frag.src_offset,
+                ) {
+                    results[frag.buf_idx][frag.key_idx][frag.frag_idx] = read_bytes as i64;
+                }
+            }
             return;
         }
         if self.ensure_local_memory().is_err() {
@@ -5558,7 +5601,7 @@ impl StoreClient {
                 SegmentName,
                 (SegmentInfo, Vec<SegmentTargetChunk>),
             > = BTreeMap::new();
-            for entry in resolved {
+            for entry in resolved.iter() {
                 if !cache_miss_local_segments.contains(&entry.replica.segment_name)
                     || miss_segment_metadata.contains_key(&entry.replica.segment_name)
                 {

@@ -1007,3 +1007,165 @@ fn get_into_ranges_handles_concurrent_unregister_buffer() {
     assert_eq!(transport.submit_calls.load(Ordering::SeqCst), 2);
     assert_eq!(transport.submitted_requests.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn get_into_ranges_preserves_write_order_for_overlapping_remote_then_local() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let reader_base = TestTransport::new("range-overlap-reader-seg");
+    let remote_transport = reader_base.peer("range-overlap-remote-seg");
+    let reader_transport = Arc::new(CountingTransport::from_inner(reader_base));
+    let reader = StoreClientBuilder::new(metadata.clone(), "range-overlap-reader")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .segment_name("range-overlap-reader-seg")
+        .transport(reader_transport.clone())
+        .local_memory(storage_config_with_bytes(32 * 1024))
+        .build(test_future_expiry_ms())
+        .expect("reader should build");
+    reader.register_local_memory().expect("reader register");
+
+    let local_payload = vec![0xAAu8; 64];
+    let local_route = reader
+        .put("kv/overlap-local", &local_payload)
+        .expect("local put should succeed");
+    assert_eq!(local_route.replicas[0].owner, *reader.runtime_id());
+
+    let remote_owner = StoreClientBuilder::new(metadata.clone(), "range-overlap-remote")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .label("role", "remote")
+        .segment_name("range-overlap-remote-seg")
+        .transport(Arc::new(remote_transport))
+        .local_memory(storage_config_with_bytes(32 * 1024))
+        .routed_writes(
+            PlacementPlanner::new(metadata).require_label("role", "remote"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("remote owner should build");
+    remote_owner
+        .register_local_memory()
+        .expect("remote owner register");
+
+    let remote_payload = vec![0xBBu8; 64];
+    let remote_route = remote_owner
+        .put("kv/overlap-remote", &remote_payload)
+        .expect("remote put should succeed");
+    assert_eq!(remote_route.replicas[0].owner, *remote_owner.runtime_id());
+
+    let mut dst = vec![0u8; 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+
+    let keys = ["kv/overlap-remote", "kv/overlap-local"];
+    let zero_off = [0usize];
+    let size_32 = [32usize];
+
+    // Exact 32-byte overlap: remote requested first, local requested last -> local wins.
+    let exact_result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[&[zero_off.as_slice(), zero_off.as_slice()]],
+            &[&[zero_off.as_slice(), zero_off.as_slice()]],
+            &[&[size_32.as_slice(), size_32.as_slice()]],
+        )
+    };
+    assert_eq!(exact_result, vec![vec![vec![32], vec![32]]]);
+    assert_eq!(&dst[0..32], &[0xAAu8; 32]);
+
+    // Partial overlap: remote writes [0..32), local writes [16..48) -> [0..16) remote, [16..48) local.
+    dst.fill(0);
+    let off_16 = [16usize];
+    let partial_result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys],
+            &[&[zero_off.as_slice(), off_16.as_slice()]],
+            &[&[zero_off.as_slice(), zero_off.as_slice()]],
+            &[&[size_32.as_slice(), size_32.as_slice()]],
+        )
+    };
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(partial_result, vec![vec![vec![32], vec![32]]]);
+    assert_eq!(&dst[0..16], &[0xBBu8; 16]);
+    assert_eq!(&dst[16..48], &[0xAAu8; 32]);
+}
+
+#[test]
+fn get_into_ranges_handles_aliased_remote_overlap_and_out_of_order_non_overlap() {
+    let (owner, reader, transport) = build_remote_pair(None);
+    let payload_a = vec![0x11u8; 64];
+    let payload_b = vec![0x22u8; 64];
+    owner.put("kv/ord-a", &payload_a).expect("put ord-a");
+    owner.put("kv/ord-b", &payload_b).expect("put ord-b");
+
+    let mut dst = vec![0u8; 64];
+    reader
+        .register_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst register");
+
+    let keys_a = ["kv/ord-a"];
+    let keys_b = ["kv/ord-b"];
+    let zero_off = [0usize];
+    let off_32 = [32usize];
+    let size_32 = [32usize];
+
+    // Cross-buffer pointer alias: buf0=[0..32) and buf1=[16..48) overlap -> sequential fallback.
+    transport.reset_counts();
+    let aliased_result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr(), dst.as_mut_ptr().add(16)],
+            &[64, 48],
+            &[&keys_a, &keys_b],
+            &[&[zero_off.as_slice()], &[zero_off.as_slice()]],
+            &[&[zero_off.as_slice()], &[zero_off.as_slice()]],
+            &[&[size_32.as_slice()], &[size_32.as_slice()]],
+        )
+    };
+    assert_eq!(aliased_result, vec![vec![vec![32]], vec![vec![32]]]);
+    assert_eq!(&dst[0..16], &[0x11u8; 16]);
+    assert_eq!(&dst[16..48], &[0x22u8; 32]);
+    assert_eq!(
+        transport.submit_calls.load(Ordering::SeqCst),
+        2,
+        "overlapping remote fragments should execute sequentially to preserve write order"
+    );
+
+    // Out-of-order but non-overlapping offsets ([32..64) then [0..32)) should still batch.
+    dst.fill(0);
+    transport.reset_counts();
+    let keys_both = ["kv/ord-a", "kv/ord-b"];
+    let batched_result = unsafe {
+        reader.get_into_ranges(
+            "default",
+            &[dst.as_mut_ptr()],
+            &[dst.len()],
+            &[&keys_both],
+            &[&[off_32.as_slice(), zero_off.as_slice()]],
+            &[&[zero_off.as_slice(), zero_off.as_slice()]],
+            &[&[size_32.as_slice(), size_32.as_slice()]],
+        )
+    };
+    reader
+        .unregister_buffer(dst.as_mut_ptr().cast(), dst.len())
+        .expect("dst unregister");
+
+    assert_eq!(batched_result, vec![vec![vec![32], vec![32]]]);
+    assert_eq!(&dst[0..32], &[0x22u8; 32]);
+    assert_eq!(&dst[32..64], &[0x11u8; 32]);
+    assert_eq!(
+        transport.submit_calls.load(Ordering::SeqCst),
+        1,
+        "non-overlapping out-of-order ranges should keep using the batched remote path"
+    );
+}
