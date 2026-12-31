@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "transport/rdma_transport/rdma_transport.h"
 #include "transport/rdma_twosided/ctrl_frame.h"
@@ -75,7 +76,8 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     // RAII publisher for one connect attempt. On construction it installs the
     // placeholder entry and marks the peer as having a connect in flight; on
     // destruction it always retracts the marker and wakes waiters, and drops
-    // the placeholder unless markSuccess() was called. Callers must hold
+    // the placeholder unless markSuccess() was called, from ctrl_superseded_
+    // too if a passive accept has moved it there. Callers must hold
     // ctrl_mutex_ for the whole lifetime of the scope, so a blocking handshake
     // has to be wrapped in an UnlockGuard rather than releasing the lock by
     // hand.
@@ -105,6 +107,19 @@ class RdmaTwoSidedTransport : public RdmaTransport {
     std::condition_variable ctrl_cv_;
     std::unordered_map<std::string, std::shared_ptr<CtrlChannel>>
         ctrl_channels_;
+    // Active channels that a passive accept from the same peer replaced in
+    // ctrl_channels_. When both ends request a channel at once, each answers
+    // the other's request and then sends on the channel it accepted, so each
+    // receives on the one it requested. That one stays open here and the
+    // worker polls it; sends use ctrl_channels_ only. At most one per peer: a
+    // later one closes the earlier. Guarded by ctrl_mutex_.
+    std::unordered_map<std::string, std::shared_ptr<CtrlChannel>>
+        ctrl_superseded_;
+    // Channels that a handshake replaced or ensureCtrlChannel() reclaimed,
+    // listed once they are disconnected: from then on no sender takes a
+    // receive off their CQ. The worker dispatches the receives that senders
+    // took off before and drops the channels. Guarded by ctrl_mutex_.
+    std::vector<std::shared_ptr<CtrlChannel>> ctrl_retired_;
     // Peers with a connect handshake in flight. Only such peers are worth
     // waiting for: an entry in ctrl_channels_ that is not connected and not
     // listed here is a dead channel, which the next caller reclaims instead of

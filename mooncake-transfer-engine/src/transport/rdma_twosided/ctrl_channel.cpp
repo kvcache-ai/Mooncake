@@ -59,10 +59,11 @@ int parseGidString(const std::string &gid_str, ibv_gid &gid_out) {
 }  // namespace
 
 CtrlChannel::CtrlChannel(RdmaTwoSidedTransport &transport, RdmaContext &context,
-                         std::string peer_server_name)
+                         std::string peer_server_name, bool active)
     : transport_(transport),
       context_(context),
-      peer_server_name_(std::move(peer_server_name)) {
+      peer_server_name_(std::move(peer_server_name)),
+      active_(active) {
     auto &cfg = globalConfig();
     recv_count_ = cfg.rdma_notify_recv_count;
     buffer_size_ = cfg.rdma_notify_buffer_size;
@@ -177,8 +178,10 @@ void CtrlChannel::releaseIbResources() {
         if (mr) ibv_dereg_mr(mr);
     }
     recv_mrs_.clear();
-    recv_buffers_.clear();
     send_buffer_.clear();
+    // recv_buffers_ stay until the channel is destroyed: after disconnect()
+    // the worker still copies the payloads of the RECV WCs in received_ and
+    // of a batch it has taken from there.
 }
 
 void CtrlChannel::destroyResources() {
@@ -555,21 +558,31 @@ void CtrlChannel::handleRecvComplete(const ibv_wc &wc) {
     }
 }
 
-int CtrlChannel::drainCompletions(int max_entries, bool log_poll_error) {
+int CtrlChannel::drainCompletions(int max_entries, bool worker, bool *drained) {
     std::vector<ibv_wc> wc(static_cast<size_t>(max_entries));
+    std::vector<ibv_wc> received;
     int n = 0;
     {
         std::lock_guard<std::mutex> lock(resource_mutex_);
-        if (!cq_) return 0;
-        n = ibv_poll_cq(cq_, max_entries, wc.data());
+        if (cq_) n = ibv_poll_cq(cq_, max_entries, wc.data());
+        for (int i = 0; i < n; ++i) {
+            if (wc[i].status == IBV_WC_SUCCESS && wc[i].opcode == IBV_WC_RECV)
+                received_.push_back(wc[i]);
+        }
+        if (worker) received.swap(received_);
     }
+    // A sender that waits for a send slot polls this CQ too. If it dispatched
+    // the RECV WCs it finds, two threads would hand frames to the transport
+    // and their order would be lost.
+    for (const auto &recv : received) handleRecvComplete(recv);
+    if (drained) *drained = n < max_entries;
     if (n < 0) {
-        if (log_poll_error) {
+        if (worker) {
             LOG(ERROR) << "CtrlChannel: ibv_poll_cq failed";
         }
         return n;
     }
-    int handled = 0;
+    int handled = static_cast<int>(received.size());
     for (int i = 0; i < n; ++i) {
         if (wc[i].status != IBV_WC_SUCCESS) {
             LOG(ERROR) << "CtrlChannel: WC error status=" << wc[i].status
@@ -590,11 +603,6 @@ int CtrlChannel::drainCompletions(int max_entries, bool log_poll_error) {
         if (wc[i].opcode == IBV_WC_SEND) {
             handleSendComplete();
             handled++;
-        } else if (wc[i].opcode == IBV_WC_RECV) {
-            // Also required on send-path poll: opportunistic SEND polling must
-            // not drop RECV WCs stolen from the ctrl worker.
-            handleRecvComplete(wc[i]);
-            handled++;
         }
     }
     return handled;
@@ -606,11 +614,11 @@ bool CtrlChannel::armCq() {
 }
 
 int CtrlChannel::pollSendCompletions(int max_entries) {
-    return drainCompletions(max_entries, /*log_poll_error=*/false);
+    return drainCompletions(max_entries, /*worker=*/false);
 }
 
-int CtrlChannel::pollCompletions(int max_entries) {
-    return drainCompletions(max_entries, /*log_poll_error=*/true);
+int CtrlChannel::pollCompletions(int max_entries, bool *drained) {
+    return drainCompletions(max_entries, /*worker=*/true, drained);
 }
 
 }  // namespace mooncake

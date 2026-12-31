@@ -78,6 +78,10 @@ RdmaTwoSidedTransport::ConnectScope::~ConnectScope() {
         if (it != transport_.ctrl_channels_.end() && it->second == channel_) {
             transport_.ctrl_channels_.erase(it);
         }
+        it = transport_.ctrl_superseded_.find(peer_);
+        if (it != transport_.ctrl_superseded_.end() && it->second == channel_) {
+            transport_.ctrl_superseded_.erase(it);
+        }
     }
     transport_.ctrl_cv_.notify_all();
 }
@@ -110,9 +114,13 @@ int RdmaTwoSidedTransport::onSetupCtrlChannel(const HandShakeDesc &peer_desc,
     std::shared_ptr<CtrlChannel> old;
     auto it = ctrl_channels_.find(peer_server_name);
     if (it != ctrl_channels_.end()) old = it->second;
+    // The peer answers a request of this end too and then sends on that
+    // channel, so it stays open in ctrl_superseded_, in place of an earlier
+    // one, which is closed below instead.
+    if (old && old->active()) old.swap(ctrl_superseded_[peer_server_name]);
 
-    auto channel =
-        std::make_shared<CtrlChannel>(*this, *contexts[0], peer_server_name);
+    auto channel = std::make_shared<CtrlChannel>(
+        *this, *contexts[0], peer_server_name, /*active=*/false);
     // Publishes the placeholder; retracted automatically unless we succeed.
     ConnectScope scope(*this, peer_server_name, channel);
     int ret = 0;
@@ -121,6 +129,8 @@ int RdmaTwoSidedTransport::onSetupCtrlChannel(const HandShakeDesc &peer_desc,
         if (old) old->disconnect();
         ret = channel->acceptPassive(peer_desc, local_desc);
     }
+    // Only after disconnect(): see ctrl_retired_.
+    if (old) ctrl_retired_.push_back(std::move(old));
     if (ret == 0) scope.markSuccess();
     return ret;
 }
@@ -154,13 +164,17 @@ std::shared_ptr<CtrlChannel> RdmaTwoSidedTransport::ensureCtrlChannel(
                 // rebuild on the next iteration.
                 auto dead = it->second;
                 ctrl_channels_.erase(it);
-                UnlockGuard unlocked(lock);
-                dead->disconnect();
+                {
+                    UnlockGuard unlocked(lock);
+                    dead->disconnect();
+                }
+                // Only after disconnect(): see ctrl_retired_.
+                ctrl_retired_.push_back(std::move(dead));
                 continue;
             }
         } else if (!connect_in_flight) {
-            auto channel = std::make_shared<CtrlChannel>(*this, *contexts[0],
-                                                         peer_server_name);
+            auto channel = std::make_shared<CtrlChannel>(
+                *this, *contexts[0], peer_server_name, /*active=*/true);
             ConnectScope scope(*this, peer_server_name, channel);
             int ret = 0;
             {
@@ -172,14 +186,17 @@ std::shared_ptr<CtrlChannel> RdmaTwoSidedTransport::ensureCtrlChannel(
                 // deadline; the caller decides whether to use OOB notify.
                 return nullptr;
             }
+            scope.markSuccess();
             auto again = ctrl_channels_.find(peer_server_name);
             if (again == ctrl_channels_.end() || again->second != channel) {
-                // A passive accept superseded us while the lock was released.
-                UnlockGuard unlocked(lock);
-                channel->disconnect();
-                continue;
+                // A passive accept superseded us while the lock was released
+                // and kept this channel in ctrl_superseded_, where the peer's
+                // frames arrive. Report a failure, as when that accept closed
+                // this channel, so that the caller still falls back to OOB: a
+                // peer whose accept closes its own request has dropped the QP
+                // that the channel in ctrl_channels_ now leads to.
+                return nullptr;
             }
-            scope.markSuccess();
             return channel;
         }
 
@@ -275,20 +292,48 @@ void RdmaTwoSidedTransport::ctrlWorkerLoop() {
     bool armed = false;
     // Starts asleep: the window opens with the first completion.
     auto last_completion = std::chrono::steady_clock::now() - kNotifyPollWindow;
-    const auto listChannels = [this] {
-        std::vector<std::shared_ptr<CtrlChannel>> channels;
+    // Per peer: its channel in ctrl_channels_ and its superseded one.
+    struct PeerChannels {
+        std::shared_ptr<CtrlChannel> channel, superseded;
+    };
+    const auto listChannels = [this](bool dispatch) {
+        std::vector<PeerChannels> peers;
         std::lock_guard<std::mutex> lock(ctrl_mutex_);
-        channels.reserve(ctrl_channels_.size());
-        for (auto &entry : ctrl_channels_) {
-            if (entry.second) channels.push_back(entry.second);
+        peers.reserve(ctrl_channels_.size() + ctrl_superseded_.size() +
+                      ctrl_retired_.size());
+        if (dispatch) {
+            // First: their receives are older than what the channels that
+            // took their place receive.
+            for (auto &channel : ctrl_retired_)
+                peers.push_back({std::move(channel), nullptr});
+            ctrl_retired_.clear();
         }
-        return channels;
+        for (auto &entry : ctrl_channels_) {
+            auto same_peer = ctrl_superseded_.find(entry.first);
+            peers.push_back({entry.second, same_peer == ctrl_superseded_.end()
+                                               ? nullptr
+                                               : same_peer->second});
+        }
+        for (auto &entry : ctrl_superseded_) {
+            if (!ctrl_channels_.count(entry.first))
+                peers.push_back({nullptr, entry.second});
+        }
+        return peers;
     };
     while (ctrl_worker_running_.load(std::memory_order_acquire)) {
-        const auto channels = listChannels();
+        const auto channels = listChannels(/*dispatch=*/true);
         int processed = 0;
-        for (auto &channel : channels) {
-            int ret = channel->pollCompletions(16);
+        for (auto &peer : channels) {
+            bool drained = true;
+            int ret =
+                peer.channel ? peer.channel->pollCompletions(16, &drained) : 0;
+            if (ret > 0) processed += ret;
+            // A peer sends on the channel it requested before it sends on
+            // the one it accepted, which is this end's superseded request.
+            // So that one waits until a poll has reached the end of the
+            // other's CQ, where SEND completions can lie ahead of a frame.
+            if (!drained || !peer.superseded) continue;
+            ret = peer.superseded->pollCompletions(16);
             if (ret > 0) processed += ret;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -306,7 +351,10 @@ void RdmaTwoSidedTransport::ctrlWorkerLoop() {
                 // can take the event of a CQ created since `channels` was
                 // listed, and that CQ has to be armed again too.
                 context.ackNotifyEvents();
-                for (auto &channel : listChannels()) ok &= channel->armCq();
+                for (auto &peer : listChannels(/*dispatch=*/false)) {
+                    if (peer.channel) ok &= peer.channel->armCq();
+                    if (peer.superseded) ok &= peer.superseded->armCq();
+                }
             } else {
                 ok = waitForNotifyEvents(fds, 2);
             }

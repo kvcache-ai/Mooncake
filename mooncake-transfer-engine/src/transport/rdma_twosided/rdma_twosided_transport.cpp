@@ -40,6 +40,8 @@ RdmaTwoSidedTransport::~RdmaTwoSidedTransport() {
         if (entry.second) entry.second->disconnect();
     }
     ctrl_channels_.clear();
+    for (auto &entry : ctrl_superseded_) entry.second->disconnect();
+    ctrl_superseded_.clear();
     ctrl_cv_.notify_all();
     if (ctrl_wakeup_fd_ >= 0) close(ctrl_wakeup_fd_);
 }

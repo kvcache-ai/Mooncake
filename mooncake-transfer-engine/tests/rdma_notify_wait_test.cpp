@@ -265,7 +265,8 @@ class NotifyWaitTest : public ::testing::Test {
 
     void publishCtrlChannel(const std::string &peer, FakeCq &cq) {
         auto channel =
-            std::make_shared<CtrlChannel>(*twosided_, *context_, peer);
+            std::make_shared<CtrlChannel>(*twosided_, *context_, peer,
+                                          /*active=*/true);
         CtrlChannelTestPeer::bindCq(*channel, &cq);
         RdmaTwoSidedTransportTestPeer::publish(*twosided_, std::move(channel));
     }

@@ -43,8 +43,10 @@ class CtrlChannel {
     using NotifyDesc = TransferMetadata::NotifyDesc;
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
 
+    // `active`: this end requests the channel with connectActive(); otherwise
+    // it accepts the peer's request with acceptPassive().
     CtrlChannel(RdmaTwoSidedTransport &transport, RdmaContext &context,
-                std::string peer_server_name);
+                std::string peer_server_name, bool active);
     ~CtrlChannel();
 
     CtrlChannel(const CtrlChannel &) = delete;
@@ -69,6 +71,8 @@ class CtrlChannel {
         return static_cast<uint16_t>(recv_count_);
     }
 
+    bool active() const { return active_; }
+
     const std::string &peerServerName() const { return peer_server_name_; }
     RdmaContext &context() const { return context_; }
 
@@ -85,8 +89,11 @@ class CtrlChannel {
     int sendNotify(const NotifyDesc &notify);
 
     // Poll notify CQ; dispatch inbound frames via transport callbacks.
-    // Returns number of WC processed.
-    int pollCompletions(int max_entries = 16);
+    // Returns number of WC processed; `*drained`, if given, is set to whether
+    // the call reached the end of the CQ, that is, polled fewer than
+    // `max_entries` WCs. For the ctrl worker only: it is the one thread that
+    // dispatches, so frames reach the transport in CQ order.
+    int pollCompletions(int max_entries = 16, bool *drained = nullptr);
 
     // Requests one completion-channel event for the next completion.
     bool armCq();
@@ -106,10 +113,13 @@ class CtrlChannel {
     void dispatchRecvPayload(const uint8_t *data, size_t byte_len);
     void handleSendComplete();
     void handleRecvComplete(const ibv_wc &wc);
-    // Shared CQ drain for worker poll and send-path opportunistic poll.
+    // Shared CQ drain for worker poll (`worker`) and send-path opportunistic
+    // poll. RECV WCs go to received_: the worker poll hands all of them to
+    // the transport, the send-path poll leaves them there for the worker.
     // Returns successfully handled SEND/RECV count, or <0 on poll failure.
-    int drainCompletions(int max_entries, bool log_poll_error);
-    // Drain SEND (and any stolen RECV) WCs without blocking on send slots.
+    int drainCompletions(int max_entries, bool worker, bool *drained = nullptr);
+    // Drain SEND WCs without blocking on send slots. RECV WCs that come with
+    // them are left to the ctrl worker.
     int pollSendCompletions(int max_entries = 16);
     void fillLocalDesc(HandShakeDesc &local_desc) const;
     int postSessionOpen();
@@ -117,6 +127,7 @@ class CtrlChannel {
     RdmaTwoSidedTransport &transport_;
     RdmaContext &context_;
     std::string peer_server_name_;
+    const bool active_;
 
     ibv_cq *cq_ = nullptr;
     ibv_qp *qp_ = nullptr;
@@ -140,6 +151,9 @@ class CtrlChannel {
     uint64_t next_frame_seq_ = 1;
 
     std::mutex resource_mutex_;
+    // RECV WCs polled and not dispatched yet, in CQ order: they are appended
+    // under the resource_mutex_ hold that polled them.
+    std::vector<ibv_wc> received_;
     std::atomic<bool> connected_{false};
 };
 
