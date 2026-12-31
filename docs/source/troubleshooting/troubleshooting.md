@@ -49,7 +49,7 @@ Numeric parsing failures also omit the input literal. Review other log fields
 and attachments for sensitive data before sharing them.
 
 1. At startup, a `TransferMetadata` object is constructed according to the incoming `metadata_server` parameter. During program execution, this object is used to communicate with the etcd server to maintain internal data required for connection.
-2. At startup, the current node is registered with the cluster according to the incoming `connectable_name` parameter and `rpc_port` parameter, and the TCP port specified by the `rpc_port` parameter is listened. Before other nodes send the first read/write request to the current node, they will use the above information, resolve DNS, and initiate a connection through socket's `connect()` method.
+2. At startup, the engine registers its RPC endpoint in the cluster. In the default RPC mapping mode, `TransferEngineImpl::init()` ignores the `ip_or_host_name` and `rpc_port` parameters, binding `MC_TCP_BIND_ADDRESS` (or the first local IP) and an available port in `MC_MIN_RPC_PORT`..`MC_MAX_RPC_PORT`. With `MC_LEGACY_RPC_PORT_BINDING` (or P2P mode), host and port are parsed from `local_server_name` (P2P still picks an available port from `findAvailableTcpPort()`). Before other nodes send the first read/write request to the current node, they resolve this advertised address and initiate a TCP connection with `connect()`.
 
 Errors in this part usually indicate that the error occurred within the `mooncake-transfer-engine/src/transfer_metadata.cpp` file.
 
@@ -67,12 +67,12 @@ Errors in this part usually indicate that the error occurred within the `mooncak
       unset https_proxy
       ```
 
-2. Other nodes cannot establish a socket out-of-band communication with the current node through the incoming `connectable_name` parameter and `rpc_port` parameter to implement connection establishment operations. The types of errors in this case may include:
-    - A `bind address already in use` error is displayed when starting the process, usually because the port number corresponding to the `rpc_port` parameter is occupied. Try using another port number.
-    - Another node displays a `connection refused` type of error when initiating a Batch Transfer to the current node, which requires a focus on checking the correctness of these two parameters when the current node is created.
-      - `connectable_name` must be a non-Loopback IP address of the current node or a valid Hostname (with records in DNS or `/etc/hosts`), and other nodes in the cluster can use `connectable_name` and `rpc_port` parameters to connect to the current node.
+2. Other nodes cannot establish a socket out-of-band communication with the current node for connection establishment. The types of errors in this case may include:
+    - A `bind address already in use` error is displayed when starting the process, usually because the bound RPC port is occupied. Adjust `MC_MIN_RPC_PORT` / `MC_MAX_RPC_PORT` (or the port in `local_server_name` when `MC_LEGACY_RPC_PORT_BINDING` is enabled).
+    - Another node displays a `connection refused` type of error when initiating a Batch Transfer to the current node, which requires checking the advertised RPC address and port:
+      - In default RPC mapping mode, check `MC_TCP_BIND_ADDRESS` and `MC_MIN_RPC_PORT` / `MC_MAX_RPC_PORT` (since `ip_or_host_name` and `rpc_port` are ignored). In `MC_LEGACY_RPC_PORT_BINDING` / P2P mode, ensure `local_server_name` uses a reachable non-loopback IP or valid hostname.
       - There may be firewall mechanisms in some networks that need to be added to the whitelist in advance.
-    - If the correspondence between `local_server_name` and `connectable_name`/`rpc_port` parameters changes and various errors occur, you can try clearing the etcd database and restarting the cluster.
+    - If the correspondence between `local_server_name` and its advertised RPC address/port changes and errors occur, you can try clearing the etcd database and restarting the cluster.
 
 ## RDMA Resource Initialization
 
@@ -84,9 +84,9 @@ Errors in this part usually indicate that the error occurred within the `mooncak
 ### Recommended Troubleshooting Directions
 1. If the error `No matched device found` is displayed, check if there are any network card names in the `nic_priority_matrix` parameter that do not exist on the machine. You can use the `ibv_devinfo` command to view the list of installed network cards on the machine.
 2. If the error `Device XXX port not active` is displayed, it indicates that the default RDMA Port of the corresponding device (RDMA device port, to be distinguished from the `rpc_port` TCP port) is not in the ACTIVE state. This is usually due to RDMA cables not being installed properly or the driver not being configured correctly. You can use the `MC_IB_PORT` environment variable to change the default RDMA Port used.
-3. If both the error `Worker: Cannot make connection for endpoint` and `Failed to exchange handshake description` are displayed, it indicates that the two parties cannot establish a reliable RDMA connection path. In most cases, it is usually due to incorrect configuration on one side or the inability of both parties to reach each other. First, use tools like `ib_send_bw` to confirm the reachability of the two nodes and pay attention to the output of GID, LID, MTU, and other parameter information. Then, analyze the possible error points based on the error message:
+3. If handshake errors such as `Worker: Cannot make connection for endpoint` or `Handshake rejected by <peer_server_name>: <reply_msg>` are displayed, it indicates that the two parties cannot establish a reliable RDMA connection path. In most cases, it is usually due to incorrect configuration on one side or the inability of both parties to reach each other. First, use tools like `ib_send_bw` to confirm the reachability of the two nodes and pay attention to the output of GID, LID, MTU, and other parameter information. Then, analyze the possible error points based on the error message:
     1. After starting, the log output usually includes several lines of log information like `RDMA device: XXX, LID: XXX, GID: (X) XX:XX:XX:...`. If the displayed GID address is all 0 (the bracket indicates GID Index), you need to choose the correct GID Index according to the network environment and specify it at startup using the `MC_GID_INDEX` environment variable.
-    2. If the error `Failed to modify QP to RTR, check mtu, gid, peer lid, peer qp num` is displayed, first determine which party the error occurred on. If there is no prefix `Handshake request rejected by peer endpoint: `, it indicates that the problem comes from the party displaying the error. According to the error message, you need to check the MTU length configuration (adjust using the `MC_MTU` environment variable), whether your own and the other party's GID addresses are valid, etc. At the same time, if the two nodes cannot achieve physical connection, it may also be hang/interrupted at this step, please pay attention.
+    2. If the error `Failed to modify QP to RTR, check mtu, gid, peer lid, peer qp num` is displayed, first determine which party the error occurred on. If there is no `Handshake rejected by <peer_server_name>: ` prefix, it indicates that the problem comes from the party displaying the error. According to the error message, you need to check the MTU length configuration (adjust using the `MC_MTU` environment variable), whether your own and the other party's GID addresses are valid, etc. At the same time, if the two nodes cannot achieve physical connection, it may also be hang/interrupted at this step, please pay attention.
 
 4. If you encounter an error like `Failed to register memory 0x7efb94000000: Input/output error [5]`, this may indicate that RDMA memory registration has failed. This is usually caused by device limitations where some machines can only register a maximum of 64GB of memory. When the registration exceeds this limit, it will fail.
 
@@ -153,7 +153,7 @@ Errors in this part usually indicate that the error occurred within the `mooncak
    - Set the environment variable `MC_ENABLE_DEST_DEVICE_AFFINITY=1` before starting the application
    - If the leak persists under sustained peer failures (many `endpoint evicted` log lines accompanying the QP growth), update to a version that includes the fix for [issue #1845](https://github.com/kvcache-ai/Mooncake/issues/1845). Prior to that fix, the endpoint store's `waiting_list_` only drained when new endpoints were inserted, so evictions under failure load accumulated QPs until the driver limit was hit. The fix adds a periodic reclaim tick to `monitorWorker`.
 
-8. If you encounter `Failed to register memory 0x...: Bad address [14]` when registering **GPU** memory (for example a vLLM or SGLang KV cache), usually followed by `Memory region not registered by any active device(s)` and `AddressNotRegistered` on every transfer, Mooncake is registering GPU memory with the legacy `ibv_reg_mr` path, which needs the `nvidia-peermem` kernel module. This is the default while `WITH_NVIDIA_PEERMEM` is unset.
+8. If you encounter `Failed to register memory 0x...: Bad address [14]` when registering **GPU** memory (for example a vLLM or SGLang KV cache), usually followed by `Memory region not registered by any active device(s)` and `AddressNotRegistered` on every transfer, Mooncake is registering GPU memory with the legacy `ibv_reg_mr` path, which needs the `nvidia-peermem` kernel module. When `WITH_NVIDIA_PEERMEM` is unset, current builds auto-detect `/sys/module/nvidia_peermem` (and `nv_peer_mem`) and default to DMA-BUF when neither module is loaded; this error occurs when `WITH_NVIDIA_PEERMEM=1` is explicitly forced without `nvidia-peermem` (or on older builds).
 
    **Diagnostic Commands:**
    ```bash
@@ -283,7 +283,7 @@ lsmod | grep -E 'ib_core|mlx4_core|mlx5_core|nvidia_peer_mem'
 If no RDMA devices appear: (1) Confirm physical NIC presence via lspci
 (2) Install vendor-specific drivers (e.g., Mellanox MLNX_OFED)
 
-2. check GDR driver is ready. With the legacy `ibv_reg_mr` path (the default while `WITH_NVIDIA_PEERMEM` is unset), the peer_memory module (part of MLNX_OFED) should be installed. Without it, set `WITH_NVIDIA_PEERMEM=0` to use the DMA-BUF path instead, which needs the NVIDIA open kernel modules and Linux 5.12 or later (see item 8 under RDMA Resource Initialization)
+2. check GDR driver is ready. When `WITH_NVIDIA_PEERMEM` is unset, Mooncake auto-detects `/sys/module/nvidia_peermem` (and `nv_peer_mem`) and defaults to DMA-BUF if neither module is loaded. If you force the legacy `ibv_reg_mr` path (`WITH_NVIDIA_PEERMEM=1`), the peer_memory module (part of MLNX_OFED) must be installed; otherwise, leave `WITH_NVIDIA_PEERMEM` unset or set `WITH_NVIDIA_PEERMEM=0` to use the DMA-BUF path, which needs the NVIDIA open kernel modules and Linux 5.12 or later (see item 8 under RDMA Resource Initialization)
 ```
 # Check peer_memory module (from MLNX_OFED)
 lsmod | grep peer_mem

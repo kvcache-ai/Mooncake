@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <map>
 #include <utility>
 
@@ -40,11 +41,13 @@ struct Attributes {
 std::map<CUdeviceptr, Attributes> pointers;
 int copies, frees, host_frees, numa_probes, stream_creates, stream_destroys;
 bool fail_copy, fail_next_stream_create, fail_next_restore_device;
+bool fail_get_context = false;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
 int current_device;
 char allocation[64];
+int cuda_driver_handle;
 
 class CudaPointerTest : public testing::Test {
    protected:
@@ -53,6 +56,7 @@ class CudaPointerTest : public testing::Test {
         copies = frees = host_frees = numa_probes = stream_creates =
             stream_destroys = 0;
         fail_copy = fail_next_stream_create = fail_next_restore_device = false;
+        fail_get_context = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -127,6 +131,7 @@ CUresult __wrap_cuPointerGetAttribute(void* value, CUpointer_attribute attr,
     return CUDA_SUCCESS;
 }
 CUresult __wrap_cuCtxGetCurrent(CUcontext* ctx) {
+    if (fail_get_context) return CUDA_ERROR_UNKNOWN;
     *ctx = current_context;
     return CUDA_SUCCESS;
 }
@@ -146,6 +151,10 @@ cudaError_t __wrap_cudaRuntimeGetVersion(int* version) {
     return cudaSuccess;
 }
 cudaError_t __wrap_cudaGetDevice(int* device) {
+    if (current_context == nullptr) {
+        current_device = 0;
+        current_context = reinterpret_cast<CUcontext>(0x2000);
+    }
     *device = current_device;
     return cudaSuccess;
 }
@@ -188,6 +197,35 @@ cudaError_t __wrap_cudaFree(void*) {
     ++frees;
     return fail_free ? cudaErrorUnknown : cudaSuccess;
 }
+// Intercept the loader so fault injection also applies to the CUDA plugin DSO.
+void* __real_dlopen(const char* filename, int flags);
+void* __real_dlsym(void* handle, const char* name);
+
+void* __wrap_dlopen(const char* filename, int flags) {
+    if (filename && std::strcmp(filename, "libcuda.so.1") == 0) {
+        if (std::getenv("TENT_TEST_CUDA_NO_DRIVER")) return nullptr;
+        return &cuda_driver_handle;
+    }
+    return __real_dlopen(filename, flags);
+}
+
+void* __wrap_dlsym(void* handle, const char* name) {
+    if (handle != &cuda_driver_handle) return __real_dlsym(handle, name);
+    if (std::strcmp(name, "cuInit") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuInit);
+    if (std::strcmp(name, "cuDeviceGet") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuDeviceGet);
+    if (std::strcmp(name, "cuPointerGetAttributes") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttributes);
+    if (std::strcmp(name, "cuPointerGetAttribute") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuPointerGetAttribute);
+    if (std::strcmp(name, "cuCtxGetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxGetCurrent);
+    if (std::strcmp(name, "cuCtxSetCurrent") == 0)
+        return reinterpret_cast<void*>(&__wrap_cuCtxSetCurrent);
+    return nullptr;
+}
+
 void __wrap_numa_free(void*, size_t) { ++host_frees; }
 int __wrap_numa_move_pages(int, unsigned long, void**, const int*, int*, int) {
     ++numa_probes;
@@ -232,6 +270,35 @@ TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
     EXPECT_EQ(0, device);
 }
 
+TEST_F(CudaPointerTest, CurrentDeviceAcquireReportsContextQueryFailure) {
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    // Keep a cached stream so falling back to cudaGetDevice would succeed.
+    ASSERT_TRUE(pool.acquire(stream, 0).ok());
+    stream = CUDAStreamHandle{};
+
+    fail_get_context = true;
+    const auto failure = pool.acquire(stream);
+    fail_get_context = false;
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(failure.message().find("cuCtxGetCurrent"), std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+}
+
+TEST_F(CudaPointerTest, StreamDeviceSwitchFailureRestoresCallerState) {
+    const CUcontext callerContext = current_context;
+    const int callerDevice = current_device;
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_set_device = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(callerDevice, current_device);
+    EXPECT_EQ(callerContext, current_context);
+}
+
 TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
     ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
     CUDAStreamPool pool;
@@ -242,6 +309,60 @@ TEST_F(CudaPointerTest, StreamCreationRestoreFailureDestroysStream) {
     EXPECT_TRUE(failure.IsInternalError()) << failure;
     EXPECT_NE(failure.message().find(cudaGetErrorString(cudaErrorUnknown)),
               std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    EXPECT_EQ(1, stream_destroys);
+}
+
+TEST_F(CudaPointerTest,
+       StreamCreationRestoresNonPrimaryContextAndContextFreeCaller) {
+    const CUcontext custom = current_context;
+    {
+        CUDAStreamPool pool;
+        CUDAStreamHandle other, same, failed;
+        ASSERT_TRUE(pool.acquire(other, 1).ok());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+        ASSERT_TRUE(pool.acquire(same, 0).ok());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+        fail_next_stream_create = true;
+        EXPECT_TRUE(pool.acquire(failed, 1).IsInternalError());
+        EXPECT_EQ(nullptr, failed.get());
+        EXPECT_EQ(custom, current_context);
+        EXPECT_EQ(0, current_device);
+    }
+    EXPECT_EQ(custom, current_context);
+    EXPECT_EQ(0, current_device);
+
+    current_context = nullptr;
+    {
+        CUDAStreamPool pool;
+        CUDAStreamHandle other, stream;
+        ASSERT_TRUE(pool.acquire(other, 1).ok());
+        EXPECT_EQ(nullptr, current_context);
+        ASSERT_TRUE(pool.acquire(stream).ok());
+        EXPECT_EQ(nullptr, current_context);
+        EXPECT_EQ(0, current_device);
+        const auto coldStream = stream.get();
+        stream = CUDAStreamHandle{};
+        const int createsBeforeWarmHit = stream_creates;
+        ASSERT_TRUE(pool.acquire(stream).ok());
+        EXPECT_EQ(coldStream, stream.get());
+        EXPECT_EQ(createsBeforeWarmHit, stream_creates);
+        EXPECT_EQ(nullptr, current_context);
+    }
+    EXPECT_EQ(nullptr, current_context);
+}
+
+TEST_F(CudaPointerTest, StreamCreationContextRestoreFailureDestroysStream) {
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_restore_context = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(failure.message().find("cuCtxSetCurrent"), std::string::npos);
     EXPECT_EQ(nullptr, stream.get());
     EXPECT_EQ(1, stream_creates);
     EXPECT_EQ(1, stream_destroys);
@@ -302,8 +423,9 @@ TEST_F(CudaPointerTest, ManagedRegistrationDoesNotPublish) {
 TEST_F(CudaPointerTest, QueryErrorsNeverAuthorizeHostHandling) {
     CudaPlatform platform(nullptr);
     char src[] = "data", dst[sizeof(src)] = {};
-    for (CUresult error : {CUDA_ERROR_UNKNOWN, CUDA_ERROR_INVALID_VALUE,
-                           CUDA_ERROR_NO_DEVICE, CUDA_ERROR_INVALID_CONTEXT}) {
+    for (CUresult error :
+         {CUDA_ERROR_UNKNOWN, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NO_DEVICE,
+          CUDA_ERROR_INVALID_CONTEXT, CUDA_ERROR_SHARED_OBJECT_INIT_FAILED}) {
         for (void* bad : {static_cast<void*>(src), static_cast<void*>(dst)}) {
             pointers.clear();
             pointers[(CUdeviceptr)bad] = {CU_MEMORYTYPE_DEVICE, 0, 2, error};
@@ -411,11 +533,14 @@ TEST_F(CudaPointerTest, PluginErrorsStopCpuFallback) {
     auto& prober = MemoryProber::Instance();
     ASSERT_TRUE(prober.loadPlugins(CUDA_POINTER_TEST_PLUGIN_DIR).ok());
     char src[] = "data", dst[sizeof(src)] = {};
-    pointers[(CUdeviceptr)src].error = CUDA_ERROR_UNKNOWN;
-    EXPECT_FALSE(prober.memcpy(dst, src, sizeof(src)).ok());
-    EXPECT_EQ('\0', dst[0]);
-    EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
-    EXPECT_EQ("", prober.type(src));
+    for (CUresult error : {CUDA_ERROR_UNKNOWN, CUDA_ERROR_NO_DEVICE,
+                           CUDA_ERROR_SHARED_OBJECT_INIT_FAILED}) {
+        pointers[(CUdeviceptr)src].error = error;
+        EXPECT_FALSE(prober.memcpy(dst, src, sizeof(src)).ok());
+        EXPECT_EQ('\0', dst[0]);
+        EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
+        EXPECT_EQ("", prober.type(src));
+    }
     EXPECT_EQ(0, numa_probes);
     pointers[(CUdeviceptr)src] = {CU_MEMORYTYPE_HOST, 1, 2};
     EXPECT_TRUE(prober.locate(src, sizeof(src)).empty());
@@ -523,16 +648,33 @@ TEST(CudaPointerInitTest, FailureIsNotHostMemory) {
 }
 
 TEST(CudaPointerInitTest, NoVisibleDevicePreservesHostOnlyOperation) {
-    if (!std::getenv("TENT_TEST_CUDA_NO_DEVICE")) GTEST_SKIP();
+    if (!std::getenv("TENT_TEST_CUDA_NO_DEVICE") &&
+        !std::getenv("TENT_TEST_CUDA_NO_DRIVER"))
+        GTEST_SKIP();
+    EXPECT_EQ(CUDA_ERROR_NO_DEVICE, cudaDriverInitResult());
     CudaPlatform platform(nullptr);
     char src[] = "host", dst[sizeof(src)] = {};
     EXPECT_EQ(MTYPE_CPU, platform.getMemoryType(src));
+    EXPECT_FALSE(platform.getLocation(src, sizeof(src), true).empty());
     CudaPointerInfo info;
     EXPECT_TRUE(platform.validateMemoryRegistration(src, info).ok());
     EXPECT_EQ(CudaMemoryKind::Host, info.kind);
     EXPECT_TRUE(platform.copy(dst, src, sizeof(src)).ok());
     EXPECT_STREQ(src, dst);
     EXPECT_TRUE(platform.free(src, sizeof(src)).ok());
-    EXPECT_EQ(0, copies);
     EXPECT_EQ(1, host_frees);
+
+    auto& prober = MemoryProber::Instance();
+    ASSERT_TRUE(prober.loadPlugins(CUDA_POINTER_TEST_PLUGIN_DIR).ok());
+    std::vector<std::string> plugins;
+    ASSERT_TRUE(prober.listPlugins(plugins).ok());
+    ASSERT_EQ(std::vector<std::string>{"cuda"}, plugins);
+    EXPECT_EQ("cpu", prober.type(src));
+    EXPECT_FALSE(prober.locate(src, sizeof(src), true).empty());
+    char plugin_dst[sizeof(src)] = {};
+    EXPECT_TRUE(prober.memcpy(plugin_dst, src, sizeof(src)).ok());
+    EXPECT_STREQ(src, plugin_dst);
+    prober.unloadPlugins();
+    EXPECT_EQ(0, copies);
+    EXPECT_EQ(2, numa_probes);
 }

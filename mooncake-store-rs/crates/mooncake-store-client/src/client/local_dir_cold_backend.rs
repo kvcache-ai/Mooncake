@@ -14,7 +14,7 @@ const COLD_OBJECT_MANIFEST_HEADER_LEN: usize = 44;
 const COLD_OBJECT_CHECKSUM_NONE: u16 = 0;
 const COLD_OBJECT_CHECKSUM_XXH3: u16 = 1;
 
-pub(crate) fn encode_backend_payload(
+pub(in crate::client) fn encode_backend_payload(
     payload: &[u8],
     expected_length: u64,
     checksum: Option<u64>,
@@ -226,7 +226,7 @@ fn cold_object_payload_metadata_and_manifest(
     ))
 }
 
-pub(crate) fn decode_backend_payload(
+pub(in crate::client) fn decode_backend_payload(
     path: &std::path::Path,
     label: &str,
     mut encoded: Vec<u8>,
@@ -293,7 +293,7 @@ pub(crate) fn decode_backend_payload(
 /// ```
 ///
 /// All writes use atomic temp-file + rename via `write_backend_payload_atomically`.
-pub(crate) struct LocalDirPersistentStorageBackend {
+pub(in crate::client) struct LocalDirPersistentStorageBackend {
     root: std::path::PathBuf,
 }
 
@@ -303,11 +303,11 @@ impl LocalDirPersistentStorageBackend {
         Self::new_with_root(default_cold_tier_root())
     }
 
-    pub(crate) fn new_with_root(root: impl Into<std::path::PathBuf>) -> Self {
+    pub(in crate::client) fn new_with_root(root: impl Into<std::path::PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
-    pub(crate) fn object_path(
+    pub(in crate::client) fn object_path(
         &self,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
     ) -> std::path::PathBuf {
@@ -465,169 +465,16 @@ fn route_from_recovered_cold_object(
         cold_backing: None,
         nof_backing: None,
     };
-    apply_recovered_backing(&mut route, &recovered_backing, backing_kind);
+    backing_kind.apply(&mut route, &recovered_backing);
     route
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::client) enum RecoveredBackingKind {
-    Cold,
-    Nof,
-}
-
-pub(in crate::client) enum RecoveredObjectOutcome {
-    Registered,
-    AlreadyConsistent,
-    Superseded,
-}
-
-fn should_retry_recovered_route_locally(error: &StoreError) -> bool {
-    matches!(
-        error,
-        StoreError::NotFound(message) if message.contains("no reachable mirrored route authority")
-    )
-}
-
-fn compare_and_swap_recovered_route(
-    route_directory: &dyn RouteDirectory,
-    observer: &ClientLease,
-    key: &ObjectKey,
-    expected: Option<RouteVersion>,
-    next: &ObjectRoute,
-) -> Result<CasResult> {
-    match route_directory.compare_and_swap_object_route(observer, key, expected, Some(next)) {
-        Ok(cas) => Ok(cas),
-        Err(error) => {
-            if !should_retry_recovered_route_locally(&error) {
-                return Err(error);
-            }
-            tracing::warn!(
-                route_key = %key.0,
-                expected_version = ?expected.map(|version| version.0),
-                %error,
-                "startup cold-tier manifest recovery: distributed route CAS failed, retrying local authority"
-            );
-            route_directory.compare_and_swap_local_route(observer, key, expected, Some(next))
-        }
-    }
-}
-
-fn recovered_backing_is_consistent(
-    current: &ObjectRoute,
-    manifest_backing: &mooncake_store_core::ColdBackingRoute,
-    backing_kind: RecoveredBackingKind,
-) -> bool {
-    match backing_kind {
-        RecoveredBackingKind::Cold => current.cold_backing.as_ref().is_some_and(|backing| {
-            backing.cold_tier_id == manifest_backing.cold_tier_id
-                && backing.object_locator == manifest_backing.object_locator
-                && backing.owner == manifest_backing.owner
-                && backing.state == mooncake_store_core::ColdBackingState::Materialized
-        }),
-        RecoveredBackingKind::Nof => current.nof_backing.as_ref().is_some_and(|backing| {
-            (backing.target_id == manifest_backing.cold_tier_id
-                && backing.object_locator == manifest_backing.object_locator
-                && backing.owner == manifest_backing.owner
-                || backing.replicas.iter().any(|replica| {
-                    replica.target_id == manifest_backing.cold_tier_id
-                        && replica.object_locator == manifest_backing.object_locator
-                        && replica.owner == manifest_backing.owner
-                }))
-                && backing.state == mooncake_store_core::ColdBackingState::Materialized
-        }),
-    }
-}
-
-fn apply_recovered_backing(
-    route: &mut ObjectRoute,
-    manifest_backing: &mooncake_store_core::ColdBackingRoute,
-    backing_kind: RecoveredBackingKind,
-) {
-    match backing_kind {
-        RecoveredBackingKind::Cold => {
-            route.cold_backing = Some(manifest_backing.clone());
-            route.nof_backing = None;
-        }
-        RecoveredBackingKind::Nof => {
-            route.cold_backing = None;
-            let Some(backing) = route.nof_backing.as_mut() else {
-                route.nof_backing = Some(mooncake_store_core::NofBackingRoute::from_cold(
-                    manifest_backing,
-                ));
-                return;
-            };
-            backing.length = manifest_backing.length;
-            backing.checksum = manifest_backing.checksum;
-            backing.state = mooncake_store_core::ColdBackingState::Materialized;
-            if backing.target_id == manifest_backing.cold_tier_id {
-                backing.owner = manifest_backing.owner.clone();
-                backing.object_locator = manifest_backing.object_locator.clone();
-            } else if let Some(replica) = backing
-                .replicas
-                .iter_mut()
-                .find(|replica| replica.target_id == manifest_backing.cold_tier_id)
-            {
-                replica.owner = manifest_backing.owner.clone();
-                replica.object_locator = manifest_backing.object_locator.clone();
-            } else {
-                backing
-                    .replicas
-                    .push(mooncake_store_core::NofBackingReplica {
-                        target_id: manifest_backing.cold_tier_id.clone(),
-                        owner: manifest_backing.owner.clone(),
-                        object_locator: manifest_backing.object_locator.clone(),
-                    });
-            }
-        }
-    }
-}
-
-fn recovered_nof_matches_current_object(
-    current: &ObjectRoute,
-    manifest_backing: &mooncake_store_core::ColdBackingRoute,
-) -> bool {
-    if let Some(backing) = current.nof_backing.as_ref() {
-        return backing.length == manifest_backing.length
-            && backing.checksum == manifest_backing.checksum;
-    }
-    if let Some(backing) = current.cold_backing.as_ref() {
-        return backing.length == manifest_backing.length
-            && backing.checksum == manifest_backing.checksum;
-    }
-    if current.replicas.is_empty() {
-        // A long-failure downline intentionally leaves an empty logical route so the same
-        // physical record can rebuild it when the target returns.
-        return true;
-    }
-    current.replicas.iter().any(|replica| {
-        replica.length == manifest_backing.length && replica.checksum == manifest_backing.checksum
-    })
-}
-
-fn recovered_nof_disposition(
-    current: &ObjectRoute,
-    manifest_backing: &mooncake_store_core::ColdBackingRoute,
-) -> Option<RecoveredObjectOutcome> {
-    if current.state == mooncake_store_core::RouteState::Tombstone {
-        return Some(RecoveredObjectOutcome::Superseded);
-    }
-    current
-        .nof_backing
-        .as_ref()
-        .is_some_and(|backing| {
-            backing.state == mooncake_store_core::ColdBackingState::PendingDelete
-                && ((backing.target_id == manifest_backing.cold_tier_id
-                    && backing.object_locator == manifest_backing.object_locator)
-                    || backing.replicas.iter().any(|replica| {
-                        replica.target_id == manifest_backing.cold_tier_id
-                            && replica.object_locator == manifest_backing.object_locator
-                    }))
-        })
-        .then_some(RecoveredObjectOutcome::AlreadyConsistent)
-}
+#[path = "manifest_recovery.rs"]
+mod manifest_recovery;
+use manifest_recovery::RouteRecovery;
+pub(in crate::client) use manifest_recovery::{RecoveredBackingKind, RecoveredObjectOutcome};
 
 pub(in crate::client) fn try_register_recovered_cold_object(
-    metadata: &dyn MetadataBackend,
     route_directory: &dyn RouteDirectory,
     observer: &ClientLease,
     recovered: &RecoveredColdObject,
@@ -643,137 +490,29 @@ pub(in crate::client) fn try_register_recovered_cold_object(
         replicas: Vec::new(),
     };
 
-    let repair_current = |mut current: ObjectRoute| -> Result<RecoveredObjectOutcome> {
-        for _ in 0..16 {
-            if backing_kind == RecoveredBackingKind::Nof {
-                if let Some(outcome) = recovered_nof_disposition(&current, &manifest_backing) {
-                    return Ok(outcome);
-                }
-            }
-            if recovered_backing_is_consistent(&current, &manifest_backing, backing_kind) {
-                return Ok(RecoveredObjectOutcome::AlreadyConsistent);
-            }
-            if backing_kind == RecoveredBackingKind::Nof
-                && !recovered_nof_matches_current_object(&current, &manifest_backing)
-            {
-                return Ok(RecoveredObjectOutcome::Superseded);
-            }
-
-            let mut next = current.clone();
-            next.version = current.version.next();
-            apply_recovered_backing(&mut next, &manifest_backing, backing_kind);
-            let cas = compare_and_swap_recovered_route(
-                route_directory,
+    RouteRecovery {
+        key: &recovered.manifest.key,
+        version: recovered.manifest.route_version,
+        kind: backing_kind,
+        backing: manifest_backing,
+    }
+    .reconcile(
+        route_directory.get_route_for_recovery(observer, &recovered.manifest.key)?,
+        || route_directory.recovery_hint(&recovered.manifest.key),
+        || route_from_recovered_cold_object(recovered, observer.runtime.clone(), backing_kind),
+        |expected, next| {
+            route_directory.publish_recovered_route(
                 observer,
                 &recovered.manifest.key,
-                Some(current.version),
-                &next,
-            )?;
-            if cas.applied {
-                tracing::info!(
-                    route_key = %recovered.manifest.key.0,
-                    current_version = current.version.0,
-                    recovered_version = recovered.manifest.route_version.0,
-                    cold_tier_id = %recovered.manifest.cold_tier_id,
-                    object_locator = %recovered.manifest.object_locator,
-                    had_cold_backing = current.cold_backing.is_some(),
-                    had_nof_backing = current.nof_backing.is_some(),
-                    "startup cold-tier manifest recovery: repaired route from disk manifest"
-                );
-                return Ok(RecoveredObjectOutcome::Registered);
-            }
-            tracing::warn!(
-                route_key = %recovered.manifest.key.0,
-                current_version = current.version.0,
-                recovered_version = recovered.manifest.route_version.0,
-                conflict_version = ?cas.current.as_ref().map(|route| route.version.0),
-                "startup cold-tier manifest recovery: route repair CAS conflict"
-            );
-            if backing_kind == RecoveredBackingKind::Cold {
-                return Ok(RecoveredObjectOutcome::Superseded);
-            }
-            let Some(observed) = cas.current else {
-                return Err(StoreError::Conflict(format!(
-                    "managed NoF recovery lost route {} during repair",
-                    recovered.manifest.key.0
-                )));
-            };
-            current = observed;
-        }
-        Err(StoreError::Conflict(format!(
-            "cold-tier recovery could not reconcile concurrent updates for route {}",
-            recovered.manifest.key.0
-        )))
-    };
-
-    let authority_current =
-        match route_directory.get_object_route(observer, &recovered.manifest.key) {
-            Ok(current) => current,
-            Err(error) if should_retry_recovered_route_locally(&error) => None,
-            Err(error) => return Err(error),
-        };
-    if let Some(current) = authority_current {
-        return repair_current(current);
-    }
-
-    let route = if let Some(current) = metadata.get_object_route(&recovered.manifest.key)? {
-        if backing_kind == RecoveredBackingKind::Nof {
-            if let Some(outcome) = recovered_nof_disposition(&current, &manifest_backing) {
-                return Ok(outcome);
-            }
-        }
-        if backing_kind == RecoveredBackingKind::Nof
-            && !recovered_nof_matches_current_object(&current, &manifest_backing)
-        {
-            return Ok(RecoveredObjectOutcome::Superseded);
-        }
-        let mut next = current;
-        // The persistent copy is a recovery hint, not the route authority. If no
-        // authority survived, its memory replicas refer to dead runtime epochs.
-        next.replicas.clear();
-        next.version = next.version.next();
-        apply_recovered_backing(&mut next, &manifest_backing, backing_kind);
-        next
-    } else {
-        route_from_recovered_cold_object(recovered, observer.runtime.clone(), backing_kind)
-    };
-    let cas = compare_and_swap_recovered_route(
-        route_directory,
-        observer,
-        &recovered.manifest.key,
-        None,
-        &route,
-    )?;
-    if cas.applied {
-        tracing::info!(
-            route_key = %recovered.manifest.key.0,
-            route_version = recovered.manifest.route_version.0,
-            cold_tier_id = %recovered.manifest.cold_tier_id,
-            object_locator = %recovered.manifest.object_locator,
-            "startup cold-tier manifest recovery: registered disk-backed route"
-        );
-        Ok(RecoveredObjectOutcome::Registered)
-    } else if let Some(current) = cas.current {
-        tracing::info!(
-            route_key = %recovered.manifest.key.0,
-            route_version = recovered.manifest.route_version.0,
-            current_version = current.version.0,
-            had_cold_backing = current.cold_backing.is_some(),
-            "startup cold-tier manifest recovery: create CAS conflict, repairing current route from disk manifest"
-        );
-        repair_current(current)
-    } else {
-        tracing::info!(
-            route_key = %recovered.manifest.key.0,
-            route_version = recovered.manifest.route_version.0,
-            "startup cold-tier manifest recovery: superseded by newer version on disk"
-        );
-        Ok(RecoveredObjectOutcome::Superseded)
-    }
+                expected,
+                next,
+            )
+        },
+    )
 }
 
 pub(super) fn reconcile_cold_tier_startup(
-    metadata: &dyn MetadataBackend,
+    device_manager: &ColdTierDeviceManager,
     route_directory: &dyn RouteDirectory,
     observer: &ClientLease,
     backend: &LocalDirPersistentStorageBackend,
@@ -783,6 +522,18 @@ pub(super) fn reconcile_cold_tier_startup(
         return Ok(());
     }
     for device in devices {
+        let final_dir = device
+            .root_dir
+            .join(encode_backend_component(&device.cold_tier_id));
+        let pending_dir = device
+            .root_dir
+            .join("__pending__")
+            .join(encode_backend_component(&device.cold_tier_id));
+        // Snapshot both directories before the recovery scan starts. The metadata lease is
+        // already Active while this replay runs, so concurrent offloads can create new files
+        // here; the orphan sweep below must only judge what existed when the replay began.
+        let final_candidates = snapshot_cold_tier_directory(&final_dir)?;
+        let pending_candidates = snapshot_cold_tier_directory(&pending_dir)?;
         let routes = route_directory.list_routes_by_cold_backing(
             observer,
             &mooncake_store_core::ColdBackingRouteFilter {
@@ -802,7 +553,6 @@ pub(super) fn reconcile_cold_tier_startup(
         let mut recovered_used_bytes = 0u64;
         for recovered in &recovered_objects {
             match try_register_recovered_cold_object(
-                metadata,
                 route_directory,
                 observer,
                 recovered,
@@ -952,20 +702,13 @@ pub(super) fn reconcile_cold_tier_startup(
                 );
             }
         }
-        let final_dir = device
-            .root_dir
-            .join(encode_backend_component(&device.cold_tier_id));
-        let pending_dir = device
-            .root_dir
-            .join("__pending__")
-            .join(encode_backend_component(&device.cold_tier_id));
-        quarantine_orphan_cold_tier_files(&final_dir, &live_final_paths)?;
-        quarantine_orphan_cold_tier_files(&pending_dir, &live_pending_paths)?;
+        quarantine_orphan_cold_tier_files(&final_dir, &final_candidates, &live_final_paths)?;
+        quarantine_orphan_cold_tier_files(&pending_dir, &pending_candidates, &live_pending_paths)?;
         gc_orphan_quarantine(&final_dir);
         gc_orphan_quarantine(&pending_dir);
         let routes_used_bytes = used_bytes;
         let used_bytes = used_bytes.max(recovered_used_bytes);
-        if let Some(existing) = metadata.get_cold_tier_device(&device.cold_tier_id)? {
+        if let Some(existing) = device_manager.get_device(&device.cold_tier_id)? {
             let used_bytes = used_bytes.max(existing.used_bytes);
             tracing::info!(
                 runtime = %observer.runtime,
@@ -981,7 +724,7 @@ pub(super) fn reconcile_cold_tier_startup(
             update.expected_updated_at_ms = Some(existing.updated_at_ms);
             update.used_bytes = Some(used_bytes);
             update.reserved_bytes = Some(0);
-            let updated = metadata.update_cold_tier_device(&device.cold_tier_id, update)?;
+            let updated = device_manager.update_device(&device.cold_tier_id, update)?;
             tracing::info!(
                 runtime = %observer.runtime,
                 cold_tier_id = %device.cold_tier_id,
@@ -1000,8 +743,40 @@ pub(super) fn reconcile_cold_tier_startup(
     Ok(())
 }
 
+fn snapshot_cold_tier_directory(
+    directory: &std::path::Path,
+) -> Result<BTreeSet<std::path::PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => {
+            return Err(StoreError::Transport(format!(
+                "failed to snapshot cold tier directory {}: {error}",
+                directory.display()
+            )))
+        }
+    };
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            StoreError::Transport(format!(
+                "failed to snapshot cold tier directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        paths.insert(entry.path());
+    }
+    Ok(paths)
+}
+
+/// Moves orphaned cold-tier objects into `__orphan_quarantine__` and drops leftover temp files.
+///
+/// `candidates` is the snapshot taken before the startup replay began. Files that appear in the
+/// directory afterwards are concurrent writes or renames made by this reconcile, so they are left
+/// in place and judged by the next startup reconcile instead of being swept as orphans.
 fn quarantine_orphan_cold_tier_files(
     directory: &std::path::Path,
+    candidates: &BTreeSet<std::path::PathBuf>,
     live_paths: &BTreeSet<std::path::PathBuf>,
 ) -> Result<()> {
     let entries = match std::fs::read_dir(directory) {
@@ -1023,6 +798,9 @@ fn quarantine_orphan_cold_tier_files(
             ))
         })?;
         let path = entry.path();
+        if !candidates.contains(&path) {
+            continue;
+        }
         let extension = path.extension().and_then(|ext| ext.to_str());
         if extension
             .map(|ext| ext.starts_with("tmp-"))
@@ -1180,7 +958,7 @@ fn collect_local_dir_file_stats(
     Ok(())
 }
 
-pub(crate) fn read_file_optional(path: &std::path::Path, label: &str) -> Result<Option<Vec<u8>>> {
+fn read_file_optional(path: &std::path::Path, label: &str) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(data) => Ok(Some(data)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1191,7 +969,7 @@ pub(crate) fn read_file_optional(path: &std::path::Path, label: &str) -> Result<
     }
 }
 
-pub(crate) fn remove_file_optional(path: &std::path::Path, label: &str) -> Result<bool> {
+fn remove_file_optional(path: &std::path::Path, label: &str) -> Result<bool> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1337,32 +1115,6 @@ impl PersistentStorageBackend for LocalDirPersistentStorageBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TestTempDir(std::path::PathBuf);
-    impl TestTempDir {
-        fn new(path: std::path::PathBuf) -> Self {
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("test temp dir should be creatable");
-            Self(path)
-        }
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-    }
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-            if let Some(parent) = self.0.parent() {
-                if parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("mooncake-store-client-cold-backend-"))
-                {
-                    let _ = std::fs::remove_dir(parent);
-                }
-            }
-        }
-    }
 
     #[test]
     fn encode_backend_payload_roundtrips_with_checksum() {
@@ -1587,7 +1339,7 @@ mod tests {
 
     #[test]
     fn local_dir_backend_put_get_delete_cycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-put-get-delete"));
+        let root = TestTempDir::new("local-dir-put-get-delete");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"cycle-payload";
         let checksum = payload_checksum(payload);
@@ -1619,7 +1371,7 @@ mod tests {
 
     #[test]
     fn local_dir_scan_recovered_objects_reads_self_describing_bin() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-scan-manifest"));
+        let root = TestTempDir::new("local-dir-scan-manifest");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"recover-me";
         let checksum = payload_checksum(payload);
@@ -1759,36 +1511,20 @@ mod tests {
                 tier: mooncake_store_core::ReplicaTier::Dram,
                 priority: 0,
             });
-        assert!(!recovered_nof_matches_current_object(
+        assert!(!RouteRecovery::matches_nof_object(
             &replacement,
             &manifest_backing
         ));
         replacement.replicas[0].checksum = nof.checksum;
-        assert!(recovered_nof_matches_current_object(
+        assert!(RouteRecovery::matches_nof_object(
             &replacement,
             &manifest_backing
-        ));
-    }
-
-    #[test]
-    fn recovered_route_local_retry_only_covers_unreachable_authority() {
-        assert!(should_retry_recovered_route_locally(&StoreError::NotFound(
-            "no reachable mirrored route authority for recover-key".to_string()
-        )));
-        assert!(!should_retry_recovered_route_locally(
-            &StoreError::NotFound("different missing object".to_string())
-        ));
-        assert!(!should_retry_recovered_route_locally(
-            &StoreError::InvalidState("route codec rejected manifest".to_string())
-        ));
-        assert!(!should_retry_recovered_route_locally(
-            &StoreError::Metadata("redis authentication failed".to_string())
         ));
     }
 
     #[test]
     fn local_dir_backend_pending_source_lifecycle() {
-        let root = TestTempDir::new(default_cold_tier_root().join("local-dir-pending-source"));
+        let root = TestTempDir::new("local-dir-pending-source");
         let backend = LocalDirPersistentStorageBackend::new_with_root(root.path());
         let payload = b"pending-src";
         let checksum = payload_checksum(payload);
@@ -1814,7 +1550,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_counts_recursive_files() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-recursive"));
+        let root = TestTempDir::new("file-stats-recursive");
         let sub = root.path().join("a").join("b");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(root.path().join("top.bin"), b"12345").unwrap();
@@ -1827,7 +1563,7 @@ mod tests {
 
     #[test]
     fn collect_local_dir_file_stats_returns_zero_for_missing_dir() {
-        let root = TestTempDir::new(default_cold_tier_root().join("file-stats-missing"));
+        let root = TestTempDir::new("file-stats-missing");
         let missing = root.path().join("nonexistent");
         let (count, bytes) =
             LocalDirPersistentStorageBackend::collect_file_stats(&missing).unwrap();
@@ -1851,11 +1587,77 @@ mod tests {
 
     #[test]
     fn remove_file_optional_removes_existing_file() {
-        let root = TestTempDir::new(default_cold_tier_root().join("remove-optional-existing"));
+        let root = TestTempDir::new("remove-optional-existing");
         let path = root.path().join("to-remove.bin");
         std::fs::write(&path, b"removable").unwrap();
         let result = remove_file_optional(&path, "test").unwrap();
         assert!(result);
         assert!(!path.exists());
+    }
+
+    /// The orphan sweep runs after the startup replay, while this node already accepts
+    /// writes, so files created during the replay must not be judged by the pre-replay snapshot.
+    #[test]
+    fn quarantine_sweep_skips_files_created_after_startup_snapshot() {
+        let root = TestTempDir::new("local-dir-quarantine-snapshot");
+        let device_dir = root.path().join("device-snapshot");
+        std::fs::create_dir_all(&device_dir).unwrap();
+        let stale_orphan = device_dir.join("snapshot-orphan.bin");
+        let stale_tmp = device_dir.join("snapshot-orphan.tmp-111-222-333");
+        std::fs::write(&stale_orphan, b"stale").unwrap();
+        std::fs::write(&stale_tmp, b"partial").unwrap();
+        let candidates = snapshot_cold_tier_directory(&device_dir).unwrap();
+
+        // Written by a concurrent offload once the replay is already running.
+        let late_object = device_dir.join("concurrent-write.bin");
+        let late_tmp = device_dir.join("concurrent-write.tmp-444-555-666");
+        std::fs::write(&late_object, b"fresh").unwrap();
+        std::fs::write(&late_tmp, b"in-flight").unwrap();
+
+        quarantine_orphan_cold_tier_files(&device_dir, &candidates, &BTreeSet::new()).unwrap();
+
+        let quarantine = device_dir.join("__orphan_quarantine__");
+        assert!(
+            quarantine.join("snapshot-orphan.bin").exists(),
+            "orphan from before the replay should be quarantined"
+        );
+        assert!(!stale_orphan.exists());
+        assert!(
+            !stale_tmp.exists(),
+            "temp files from before the replay are still cleaned up"
+        );
+        assert!(
+            late_object.exists(),
+            "objects written during the replay must stay in place"
+        );
+        assert!(
+            late_tmp.exists(),
+            "temp files written during the replay must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read_dir(&quarantine).unwrap().count(),
+            1,
+            "only the pre-snapshot orphan may be quarantined"
+        );
+    }
+
+    #[test]
+    fn quarantine_sweep_keeps_snapshot_files_listed_as_live() {
+        let root = TestTempDir::new("local-dir-quarantine-live");
+        let device_dir = root.path().join("device-live");
+        std::fs::create_dir_all(&device_dir).unwrap();
+        let recovered = device_dir.join("recovered.bin");
+        std::fs::write(&recovered, b"recovered").unwrap();
+        let candidates = snapshot_cold_tier_directory(&device_dir).unwrap();
+        let mut live_paths = BTreeSet::new();
+        live_paths.insert(recovered.clone());
+
+        quarantine_orphan_cold_tier_files(&device_dir, &candidates, &live_paths).unwrap();
+
+        assert!(
+            recovered.exists(),
+            "recovered payload listed as live must stay in place"
+        );
+        assert!(!device_dir.join("__orphan_quarantine__").exists());
     }
 }

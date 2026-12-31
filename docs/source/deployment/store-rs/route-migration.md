@@ -1,13 +1,11 @@
 # Route Migration Guide
 
-Last updated: 2026-04-23
-
 This guide is for operators and control-plane callers that need to submit
-explicit key-level route migration tasks in `mooncake-store-rs`.
+key-level migrations and asynchronous cold-device drains in `mooncake-store-rs`.
 
 ## 1. Capability Summary
 
-The current implementation exposes two explicit route-migration task types.
+The coordinator supports two object operations and one device operation.
 
 - `copy`
   - requires an explicit `source_segment`
@@ -20,11 +18,15 @@ The current implementation exposes two explicit route-migration task types.
   - removes the source replica from the authoritative route after the target
     replica is committed
 
-Shared constraints:
+- `drain`
+  - runs on the device owner and consumes one task slot for the entire device
+  - pauses on backpressure and verifies remaining references before completion
+
+Object operation constraints
 
 - the migration granularity is `tenant/domain/object_set/key`
-- the durable truth remains the object route, not the admin task record
-- the admin task queue exists only in the memory of `mooncake-store-rs-admin server`
+- the object route determines which replicas are visible
+- the coordinating Store runtime keeps the queue and status in memory
 - multi-target `copy` currently uses all-or-nothing semantics
 - `task_executor` must be explicitly selected
 
@@ -52,6 +54,7 @@ Current commands:
 - `mooncake-store-rs-admin ... migrate move`
 - `mooncake-store-rs-admin ... migrate task list`
 - `mooncake-store-rs-admin ... migrate task get`
+- `mooncake-store-rs-admin ... migrate task cancel` (device drains)
 
 Implementation entry point:
 
@@ -67,32 +70,49 @@ Key constraints:
 
 ## 3. Execution Flow and Responsibility Boundaries
 
-The current end-to-end flow is:
+1. A Rust caller can use `StoreClient::submit_route_migration_task` on a
+   coordinating Store node. Admin HTTP selects the live node named by
+   `authority` in the requested tenant. If that lease is absent before submission,
+   Admin resolves `task_executor` instead.
+2. The Store node accepts the request and returns an opaque task ID. Keep that
+   ID for later queries. It identifies the tenant, coordinating runtime and epoch.
+3. The coordinator dispatches one execution to `task_executor`. The executor
+   copies data and publishes the new object route.
+4. The coordinator polls the execution. After an error it checks the route
+   through the active directory before retrying. A failed status query keeps
+   the same execution ID. A failed execution may start a fresh attempt.
+5. Use `StoreClient::get_route_migration_task` or
+   `StoreClient::list_route_migration_tasks` on the coordinating runtime.
+   Any Admin server using the same deployment metadata can query by ID.
 
-1. the caller submits a task through admin HTTP or through
-   `mooncake-store-rs-admin --admin-url ...`
-2. `mooncake-store-rs-admin server` stores the task in an in-memory queue
-3. admin resolves the live lease for the selected `task_executor`
-4. admin submits `SubmitMigrationTask` through control-plane RPC to the chosen
-   executor runtime
-5. the executor runtime receives the task in `LocalMigrationAdapter`
-6. the executor runtime reuses `execute_explicit_route_migration(...)`
-7. the executor writes the target replica set and CAS-publishes the new route
-8. admin polls `GetMigrationExecutionStatus`; if executor status is lost, admin
-   falls back to authoritative route visibility
+Restarting Admin leaves accepted tasks running. Restarting the coordinator
+loses its in-memory queue. Check the route before submitting again if a reply
+is lost. See [queue settings](configuration.md#store-migration-queue).
 
-Key implementation locations:
+### Draining a cold device
 
-- admin scheduling and retry:
-  - [service.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-rs-admin/src/admin/service.rs)
-- control-plane migration service:
-  - [peer RPC entry point](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/lib.rs)
-  - [server.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/server.rs)
-  - [client.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-peer-rpc/src/client.rs)
-- executor-side worker:
-  - [state_adapters.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/client/state_adapters.rs)
-- migration execution kernel:
-  - [runtime_io.rs](https://github.com/kvcache-ai/Mooncake/blob/main/mooncake-store-rs/crates/mooncake-store-client/src/client/runtime_io.rs)
+Submit the request once. Keep the task ID from the HTTP 202 response.
+
+```bash
+curl -X POST 'http://127.0.0.1:18080/v1/cold-tier/devices/ssd-0/drain?tenant=tenant-a' \
+  -H 'Content-Type: application/json' \
+  -d '{"migration_target_segments":["segment-b"],"migration_task_executor":"store-b"}'
+```
+
+The owner stops scheduling new offloads to the device. It reads bounded
+index pages, moves cold-only objects and reclaims redundant backings. The
+coordinator checks the device again before reporting success. If a task
+fails, inspect `last_error` and outstanding references before resubmitting.
+A device that is only a secondary backing requires the primary owner to
+resolve that reference first. A missing device index fails the task. For
+persistent deployments, ensure all writers maintain the device index before
+draining. Existing devices need a complete index before they can be drained.
+
+For large deployments, query by ID or specify a tenant. Use `migrate task
+list --tenant tenant-a --limit 64`, then pass the returned token as
+`--cursor "$NEXT_CURSOR"` with the same tenant. Use `migrate task cancel
+--task-id "$TASK_ID"` to request cancellation. See the
+{ref}`device drain API <store-rs-device-drain>`.
 
 ## 4. What `task_executor` Means
 
@@ -135,19 +155,19 @@ mooncake-store-rs-admin \
   --max-retries 5
 ```
 
-Query tasks:
+Set `TASK_ID` to the ID returned by the submit command, then query the task.
 
 ```bash
 mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
   --admin-url http://127.0.0.1:18080 \
-  migrate task list
+  migrate task list --tenant tenant-a
 
 mooncake-store-rs-admin \
   --metadata-url redis://127.0.0.1:6380/0 \
   --admin-url http://127.0.0.1:18080 \
   migrate task get \
-  --task-id route-migration-1
+  --task-id "$TASK_ID"
 ```
 
 ### 5.2 Programmatic Controller Usage
@@ -170,7 +190,7 @@ curl -X POST http://127.0.0.1:18080/v1/route-migrations/copy \
   }'
 ```
 
-Query tasks:
+Set `TASK_ID` to the ID returned by the submit command, then query the task.
 
 ```bash
 curl http://127.0.0.1:18080/v1/route-migrations
@@ -196,7 +216,7 @@ What this feature is:
 What this feature is not:
 
 - not a full-segment migration API
-- not a durable scheduler that survives admin restart
+- no durable task recovery across a Store coordinator restart
 - not a replacement for the normal `put/get/remove` data plane
 
 ## 9. Related Docs

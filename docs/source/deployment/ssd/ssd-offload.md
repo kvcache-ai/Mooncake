@@ -230,13 +230,17 @@ Caveats:
 | `MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT` | `20000` | Max keys processed per iteration when scanning existing SSD metadata on startup |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | `2199023255552` (2 TB) | Maximum disk usage |
 | `MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT` | `10000000` | Maximum number of objects on disk |
-| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Interval for offload heartbeat to master (seconds) |
+| `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` | `10` | Regular interval for offload maintenance and idle heartbeat polling (seconds) |
+| `MOONCAKE_OFFLOAD_BUSY_POLL_INTERVAL_MS` | `100` | Fast offload-only re-poll interval after productive work. Must be greater than `0`; invalid values use the default |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS` | `1` | Interval in seconds for reclaiming expired offload buffers |
 | `MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS` | `5000` | Lease time for buffers returned by `batch_get_offload_object` before GC reclaims them |
 | `MOONCAKE_OFFLOAD_USE_URING` | `false` | Enable io_uring for async file I/O. If the process cannot create an io_uring (for example, a container seccomp profile blocks `io_uring_setup`), FileStorage logs an error and uses POSIX file I/O |
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+| `MOONCAKE_OFFLOAD_READ_IO_THREADS` | `clamp(hardware_concurrency, 8, 32)` | Per-client worker thread count (`1–128`) for serving offload read RPCs (`batch_get_offload_object`, `batch_get_offload_object_ranges`). Initialized lazily and drained/joined during client teardown (`verify_disk_replica` uses a separate 2-thread pool so slow Master RPCs cannot starve SSD reads) |
+
+A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Successful managed-weight `OffloadStream` writes count as stored work. A failed heartbeat ends the busy window and returns to the regular maintenance deadline. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
 The io_uring capability probe runs when each `FileStorage` is constructed; a
 failed probe is not cached across instances. Falling back to POSIX also allows
@@ -254,7 +258,8 @@ The staging buffer is registered with the NIC so that remote readers can fetch S
 - The mapping is rounded up to whole pages, so make `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` a multiple of the page size. The default (1.25 GiB) is a multiple of 2 MB pages but not of 512 MB or 1 GB pages: with 1 GB pages it maps 2 GiB. Startup logs a warning with the mapped, usable and wasted bytes when the size is not a multiple.
 - With the mmap arena enabled (`MC_MMAP_ARENA_POOL_SIZE`), the staging buffer is taken from the arena's HugeTLB pool when it fits, and is then released only when the process exits; otherwise it is mapped directly.
 - If the pages are not available, client setup fails with an error naming the page size and count; the staging buffer does not fall back to base pages.
-- Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that allocates the staging buffer itself (`ascend`, `ubshmem`, `sunrise_link`), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+- Without `MC_STORE_USE_HUGEPAGE`, or with a protocol that must allocate the staging buffer itself (`ubshmem`, `sunrise_link`, or `ascend` with FabricMem enabled), the switch is ignored with a warning. `MC_STORE_USE_HUGEPAGE` alone does not change the staging buffer.
+- On Ascend (non-FabricMem, without HugeTLB), enabling `O_DIRECT` SSD offload (`MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=aligned` or `MOONCAKE_OFFLOAD_USE_URING=true`) automatically backs the Store host segment and SSD staging buffer with OS-pinnable private `mmap` + THP mappings instead of `aclrtMallocHost`, avoiding `EFAULT` on `O_DIRECT` reads/writes while preserving zero-copy writes.
 
 ### Read chunking
 
@@ -363,8 +368,15 @@ about 8 KiB more disk space (measured: 3% with 128 KiB values; about 12% with
 64 KiB + 100 B values by the layout), and the bucket size limit and the total
 size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
-`O_DIRECT`, the same aligned writes go through the page cache. Buckets written
-this way remain readable with the option off.
+`O_DIRECT`, the same aligned writes go through the page cache. Where the kernel
+cannot pin the value buffers for `O_DIRECT` (for example USM, FabricMem,
+`ubshmem`, or external segments), the first write fails with `EFAULT`; that
+bucket is copied and written again, a warning is logged once, and from then on
+every value is copied into the per-thread buffer before it is written. That
+buffer then grows to one padded bucket per writer thread (about
+`MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES`, 256 MB by default) and is kept until the thread exits, which adds to
+the process's RSS. Buckets written this way remain readable with the option
+off.
 
 (ssd-offload-ordered-buckets)=
 
@@ -439,6 +451,13 @@ export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST=$((200 * 1024 * 1024 * 1024))
 - **Writes are spread round-robin** across the disks that can admit the incoming
   bucket, so all drives stay in use. Selection is not free-space-greedy: that
   collapses onto a single disk once the drives equalize.
+- **Reads run in parallel across active disks.** When more than one root is
+  configured, `BucketStorageBackend::Init()` creates a dedicated read I/O pool
+  of `min(max(4, 2 * disk_count), 16)` persistent threads, separate from
+  `MOONCAKE_OFFLOAD_WRITE_WORKERS`. Batches touching multiple disks group
+  bucket reads by disk and open at most one bucket file per disk at a time.
+  Single-root deployments allocate zero read-pool threads, and batches hitting
+  only one disk run inline on the caller thread.
 - **Adding disks to a node that already has data is a gradual rebalance, not an
   instant one.** Round-robin only steers *new* writes; it does not move
   existing buckets. The original disk keeps serving its existing buckets and
@@ -705,15 +724,50 @@ For OffsetAllocator, `--test=restart` enables relaxed persistence so the
 backend checkpoints its index on clean shutdown. Other tests keep the default
 persistence setting.
 
+Use `--test=concurrent_offload` with `--num_threads=N` to measure concurrent
+writes across disjoint key ranges (for example, bounded concurrent Bucket
+writes or multi-disk parallel writes). OffsetAllocator requires
+`--num_threads=1` for `concurrent_offload`, and `--test=all` does not run
+`concurrent_offload` automatically.
+
+`load` and `concurrent_load` stay `sequential` by default unless `--pattern` is
+explicitly passed. Supported `--pattern` values are `sequential`, `uniform`,
+`zipf` (requires `--zipf_skew > 0`), and `scattered`, which strides by
+`--batch_size` across pre-populated batches so each read batch spreads across
+distinct buckets and disks. Unknown `--pattern` values and
+`--flush_between_ops=true` (unimplemented) fail fast during validation.
+
 In `mixed_rw`, OffsetAllocator defaults to one writer because it requires
 serialized writes. Use `--write_threads=0` for a read-only run. The other
 backends default to two writers. Readers and writers use separate keys.
+Pass `--duration_sec=T` (`> 0`, default `0`) to run all `mixed_rw` readers and
+writers over a shared time-bounded window instead of a fixed `--num_operations`
+per thread, avoiding a solo tail when readers and writers run at different
+speeds. Even in duration mode, `--num_operations` still sizes the pre-populated
+read set (`num_operations * batch_size * (read_threads + write_threads) / 2`
+keys; with default `num_operations=1000`, `batch_size=32`, `value_size=128 KiB`,
+`read_threads=8`, and `write_threads=2`, pre-population uses ~19.53 GiB of the
+default 20 GiB `--capacity_gb`), so reduce `--num_operations` or increase
+`--capacity_gb` to leave room for writers and backend overhead. In duration
+mode writers generate monotonically increasing keys above the pre-populated read
+set, and total **logical payload** bytes (`value_size`, including pre-populated
+keys, excluding keys, metadata, and backend alignment padding such as aligned
+Bucket writes) are bounded by `--capacity_gb`. The run fails if the logical
+payload budget is exhausted, if a backend I/O error stops the run early, or if
+an enabled reader or writer group executes zero operations. Pass
+`--write_rate_mbps=R` (`> 0`,
+default `0` = unlimited) to pace aggregate write throughput evenly across
+writer threads in `mixed_rw`, `offload`, or `concurrent_offload`
+(`--duration_sec` is only supported with `mixed_rw`, `--write_rate_mbps` is not
+supported with `--run_all`/`--backend=all`, and unsupported combinations fail
+fast).
 For `churn`, choose a `--fill_ratio` in (0, 1] large enough to store one value.
 When random sampling selects a key more than once in a batch, throughput counts
-the bytes submitted for that key once. Neither workload verifies value contents.
-Use `load`, `concurrent_load` or `offload` for sampled readback verification.
-With `--verify_rate=N`, sampling starts at the first measured operation and
-continues every N operations.
+the bytes submitted for that key once. Neither `mixed_rw` nor `churn` verifies
+value contents. Use `load`, `concurrent_load`, `offload` or
+`concurrent_offload` for sampled readback verification. With `--verify_rate=N`,
+sampling starts at the first measured operation and continues every N
+operations.
 
 The benchmark exits with a nonzero status on I/O errors, including cache
 preparation failures and refused aligned direct writes. Normal Store offload

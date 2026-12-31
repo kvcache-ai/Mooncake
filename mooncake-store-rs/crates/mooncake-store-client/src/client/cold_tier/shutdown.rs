@@ -157,7 +157,7 @@ impl StoreClient {
 
         let device_ids = self.storage_owner.cold_tier_devices.local_device_ids();
         for device_id in &device_ids {
-            let routes = match self.metadata.as_ref().list_object_routes_by_cold_backing(
+            let routes = match self.route_ops().list_routes_by_cold_backing(
                 &mooncake_store_core::ColdBackingRouteFilter {
                     device_id: Some(device_id.clone()),
                     limit: Some(MAX_DECOMMISSION_COLD_BACKINGS),
@@ -178,7 +178,11 @@ impl StoreClient {
                 let Some(cold_backing) = route.cold_backing.as_ref() else {
                     continue;
                 };
-                if cold_backing.state == mooncake_store_core::ColdBackingState::PendingDelete {
+                // Replica copies are not independent backings. Decommission marks
+                // only the primary record stored on this device.
+                if cold_backing.cold_tier_id != device_id.as_str()
+                    || cold_backing.state == mooncake_store_core::ColdBackingState::PendingDelete
+                {
                     continue;
                 }
                 let mut next = route.clone();

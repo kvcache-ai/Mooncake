@@ -38,7 +38,7 @@
 #define SYS_pidfd_getfd 438 /* since Linux 5.6 */
 #endif
 
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 
 #include "cuda_memcpy_batch_compat.h"
@@ -58,10 +58,10 @@ static Status buildCUmemAllocationProp(CUmemAllocationHandleType handle_type,
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.requestedHandleTypes = handle_type;
     CUdevice device;
-    CHECK_CU(cuDeviceGet(&device, device_id));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, device_id));
     prop.location.id = device;
     int flag = 0;
-    CHECK_CU(cuDeviceGetAttribute(
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
         &flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
         device));
     if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;
@@ -70,8 +70,8 @@ static Status buildCUmemAllocationProp(CUmemAllocationHandleType handle_type,
 
 static Status roundGranularity(CUmemAllocationProp &prop, size_t &granularity,
                                size_t &size) {
-    CHECK_CU(cuMemGetAllocationGranularity(&granularity, &prop,
-                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+        &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     if (granularity == 0 || size > SIZE_MAX - (granularity - 1))
         return Status::InvalidArgument(
             "Invalid MNNVL allocation granularity or size" LOC_MARK);
@@ -100,7 +100,8 @@ static Status buildEgmAllocationProp(CUmemAllocationHandleType handle_type,
 static bool isEgmAllocation(CUmemGenericAllocationHandle handle,
                             CUmemAllocationHandleType handle_type) {
     CUmemAllocationProp prop = {};
-    if (cuMemGetAllocationPropertiesFromHandle(&prop, handle) != CUDA_SUCCESS)
+    if (MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+            &prop, handle) != CUDA_SUCCESS)
         return false;
     return prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA &&
            (prop.requestedHandleTypes & handle_type);
@@ -167,7 +168,7 @@ static bool supportFabricMem() {
 
     for (int device_id = 0; device_id < num_devices; ++device_id) {
         int device_support_fabric_mem = 0;
-        auto result = cuDeviceGetAttribute(
+        auto result = MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &device_support_fabric_mem,
             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, device_id);
         if (result != CUDA_SUCCESS || !device_support_fabric_mem) {
@@ -182,7 +183,7 @@ namespace {
 
 struct RetainedAllocation {
     CUmemGenericAllocationHandle handle;
-    ~RetainedAllocation() { (void)cuMemRelease(handle); }
+    ~RetainedAllocation() { (void)MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle); }
 };
 
 // CUDA calls below must restore the submitting/polling thread's device on
@@ -193,7 +194,8 @@ class MnnvlDeviceGuard {
     explicit MnnvlDeviceGuard(int device) {
         error_ = cudaGetDevice(&saved_);
         if (error_ != cudaSuccess || device < 0 || saved_ == device) return;
-        if (cuCtxGetCurrent(&saved_context_) != CUDA_SUCCESS)
+        if (MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_context_) !=
+            CUDA_SUCCESS)
             saved_context_ = nullptr;
         error_ = cudaSetDevice(device);
         restore_ = error_ == cudaSuccess;
@@ -201,7 +203,7 @@ class MnnvlDeviceGuard {
     ~MnnvlDeviceGuard() {
         if (!restore_) return;
         if (saved_context_) {
-            auto result = cuCtxSetCurrent(saved_context_);
+            auto result = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_context_);
             if (result == CUDA_SUCCESS) return;
             LOG(WARNING) << "MnnvlTransport: unable to restore caller CUDA "
                             "context, cuResult "
@@ -227,11 +229,11 @@ class MnnvlCompletionContextGuard {
             error_ = CUDA_ERROR_INVALID_CONTEXT;
             return;
         }
-        error_ = cuCtxGetCurrent(&saved_);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved_);
         if (error_ != CUDA_SUCCESS) return;
 #if CUDA_VERSION >= 12000
         unsigned long long id = 0;
-        error_ = cuCtxGetId(event.context, &id);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(event.context, &id);
         if (error_ != CUDA_SUCCESS) return;
         if (id != event.context_id) {
             error_ = CUDA_ERROR_INVALID_CONTEXT;
@@ -239,11 +241,12 @@ class MnnvlCompletionContextGuard {
         }
 #endif
         if (saved_ == event.context) return;
-        error_ = cuCtxSetCurrent(event.context);
+        error_ = MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(event.context);
         restore_ = error_ == CUDA_SUCCESS;
     }
     ~MnnvlCompletionContextGuard() {
-        if (restore_ && cuCtxSetCurrent(saved_) != CUDA_SUCCESS)
+        if (restore_ &&
+            MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved_) != CUDA_SUCCESS)
             LOG(WARNING) << "MnnvlTransport: unable to restore caller CUDA "
                             "context after completion event cleanup";
     }
@@ -348,15 +351,16 @@ Status MnnvlCompletionEventPool::acquire(int device,
     MnnvlDeviceGuard guard(device);
     CHECK_CUDA(guard.error());
     MnnvlCompletionEvent owner;
-    CHECK_CU(cuCtxGetCurrent(&owner.context));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&owner.context));
     if (!owner.context) {
         CHECK_CUDA(cudaFree(nullptr));
-        CHECK_CU(cuCtxGetCurrent(&owner.context));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&owner.context));
     }
     if (!owner.context)
         return Status::InternalError("No current MNNVL completion context");
 #if CUDA_VERSION >= 12000
-    CHECK_CU(cuCtxGetId(owner.context, &owner.context_id));
+    CHECK_CU(
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(owner.context, &owner.context_id));
 #endif
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -403,7 +407,8 @@ void MnnvlCompletionEventPool::release(int device,
                     events.begin(), events.end(),
                     [](const MnnvlCompletionEvent &event) {
                         unsigned long long id = 0;
-                        const auto error = cuCtxGetId(event.context, &id);
+                        const auto error = MOONCAKE_CUDA_SYMBOL(cuCtxGetId)(
+                            event.context, &id);
                         // Other errors do not establish that the owner died.
                         return error == CUDA_ERROR_INVALID_CONTEXT ||
                                error == CUDA_ERROR_CONTEXT_IS_DESTROYED ||
@@ -523,29 +528,6 @@ Status MnnvlTransport::install(std::string &local_segment_name,
     }
     CHECK_STATUS(setPeerAccess());
     installed_ = true;
-    if (conf_->get("transports/mnnvl/store_egm", false)) {
-        std::vector<int> nodes;
-        CHECK_STATUS(getEgmNumaNodes(nodes, false));
-        for (int node : nodes) {
-            size_t granularity = 0;
-            CHECK_STATUS(getEgmGranularity(node, granularity));
-            CUmemAllocationProp prop = {};
-            CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
-            CUmemGenericAllocationHandle allocation;
-            CHECK_CU(cuMemCreate(&allocation, granularity, &prop, 0));
-            CUmemFabricHandle exported;
-            auto result = cuMemExportToShareableHandle(&exported, allocation,
-                                                       handle_type_, 0);
-            LocalAllocation probe{nullptr, granularity, allocation, false};
-            auto released = releaseLocalAllocation(probe);
-            if (!released.ok()) {
-                std::lock_guard<std::mutex> lock(allocate_mutex_);
-                failed_allocations_.push_back(probe);
-            }
-            CHECK_CU(result);
-            CHECK_STATUS(released);
-        }
-    }
 #if CUDART_VERSION >= 13000
     const char *copy_api = "cudaMemcpyBatchAsync";
 #elif CUDART_VERSION >= 12080
@@ -979,10 +961,10 @@ Status MnnvlTransport::getTransferStatus(SubBatchRef batch, int task_id,
 
 Status MnnvlTransport::ensureCudaContext() {
     CUcontext context = nullptr;
-    auto result = cuCtxGetCurrent(&context);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context);
     if (result == CUDA_ERROR_NOT_INITIALIZED) {
-        CHECK_CU(cuInit(0));
-        result = cuCtxGetCurrent(&context);
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuInit)(0));
+        result = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context);
     }
     CHECK_CU(result);
     // Keep an application-supplied context rather than replacing it with
@@ -993,7 +975,7 @@ Status MnnvlTransport::ensureCudaContext() {
     CHECK_CUDA(cudaGetDevice(&device));
     CHECK_CUDA(cudaSetDevice(device));
     CHECK_CUDA(cudaFree(nullptr));
-    CHECK_CU(cuCtxGetCurrent(&context));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context));
     if (!context)
         return Status::InternalError("No current MNNVL CUDA context" LOC_MARK);
     return Status::OK();
@@ -1040,6 +1022,59 @@ Status MnnvlTransport::getLocalAllocationRange(uint64_t address, size_t length,
     return Status::OK();
 }
 
+namespace {
+
+Status collectMnnvlWaitEvents(Transport::SubBatchRef batch,
+                              std::vector<cudaEvent_t> *out_events) {
+    auto *mnnvl_batch = dynamic_cast<MnnvlSubBatch *>(batch);
+    if (!mnnvl_batch) {
+        return Status::InvalidArgument("Invalid MNNVL sub-batch" LOC_MARK);
+    }
+    std::lock_guard<std::mutex> lock(mnnvl_batch->mutex);
+    if (mnnvl_batch->task_list.empty()) {
+        return Status::InvalidArgument(
+            "Cannot wait on empty MNNVL sub-batch" LOC_MARK);
+    }
+    if (mnnvl_batch->completion_groups.empty()) {
+        return Status::InternalError(
+            "MNNVL sub-batch has no completion groups" LOC_MARK);
+    }
+    if (out_events) {
+        out_events->reserve(mnnvl_batch->completion_groups.size());
+    }
+    for (const auto &completion : mnnvl_batch->completion_groups) {
+        if (!completion || !completion->recorded || !completion->event) {
+            return Status::InternalError(
+                "MNNVL completion event is not recorded" LOC_MARK);
+        }
+        if (completion->result != cudaSuccess &&
+            completion->result != cudaErrorNotReady) {
+            return Status::InternalError(
+                std::string("MNNVL transfer failed: ") +
+                cudaGetErrorString(completion->result) + LOC_MARK);
+        }
+        if (out_events) {
+            out_events->push_back(completion->event);
+        }
+    }
+    return Status::OK();
+}
+
+}  // namespace
+
+Status MnnvlTransport::validateSubBatchStreamWait(SubBatchRef batch,
+                                                  void *stream) const {
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, nullptr));
+    return validateCudaStreamForWait(static_cast<cudaStream_t>(stream));
+}
+
+Status MnnvlTransport::waitSubBatchOnStream(SubBatchRef batch, void *stream) {
+    std::vector<cudaEvent_t> events;
+    CHECK_STATUS(collectMnnvlWaitEvents(batch, &events));
+    return enqueueStreamWaitOnEvents(static_cast<cudaStream_t>(stream),
+                                     events.data(), events.size());
+}
+
 Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
                                        const MemoryOptions &options) {
     if (desc.addr == 0 || desc.length == 0 ||
@@ -1056,6 +1091,23 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     size_t owned_size = 0;
     CHECK_STATUS(getLocalAllocationRange(desc.addr, desc.length, owned_base,
                                          owned_size));
+    if (!owned_base && options.allocation_base) {
+        // The caller owns this mapping and recorded its extent, which is the
+        // only reliable source for HOST_NUMA VMM memory: cuMemGetAddressRange
+        // is documented for cuMemAlloc/cuMemAllocPitch and may report a zero
+        // base for a cuMemCreate/cuMemMap mapping. Validate the recorded
+        // extent instead of trusting the driver query.
+        if (options.allocation_length == 0 ||
+            options.allocation_base > desc.addr ||
+            desc.addr - options.allocation_base > options.allocation_length ||
+            desc.length > options.allocation_length -
+                              (desc.addr - options.allocation_base))
+            return Status::InvalidArgument(
+                "MNNVL recorded allocation extent does not cover the "
+                "buffer" LOC_MARK);
+        owned_base = options.allocation_base;
+        owned_size = options.allocation_length;
+    }
     CHECK_STATUS(ensureCudaContext());
 
     auto pin_host = [&]() -> Status {
@@ -1081,22 +1133,36 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     if (options.perm == kLocalReadWrite) {
         if (!is_host) return Status::OK();
         CUmemGenericAllocationHandle local_handle;
-        if (cuMemRetainAllocationHandle(&local_handle, (void *)desc.addr) ==
-            CUDA_SUCCESS) {
+        if (MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+                &local_handle, (void *)desc.addr) == CUDA_SUCCESS) {
             RetainedAllocation retained{local_handle};
             if (isEgmAllocation(local_handle, handle_type_))
                 return Status::OK();
         }
         return pin_host();
     }
+    // A range that must stay remotely addressable may not silently degrade to
+    // a local-only registration. transports/mnnvl/egm_strict keeps the
+    // engine-wide policy that predates the per-buffer flag.
+    const bool required_export =
+        options.require_remote_export || (egm_strict_ && options.type == MNNVL);
+    // A POSIX-fd handle is only shareable within the host, so it cannot
+    // satisfy a request for a remote export.
+    if (options.require_remote_export &&
+        handle_type_ != CU_MEM_HANDLE_TYPE_FABRIC)
+        return Status::InvalidArgument(
+            "MnnvlTransport: require_remote_export needs fabric "
+            "handles" LOC_MARK);
     CUmemGenericAllocationHandle handle;
-    auto result = cuMemRetainAllocationHandle(&handle, (void *)desc.addr);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(
+        &handle, (void *)desc.addr);
     if (is_host) {
         bool egm = egm_enabled_ && result == CUDA_SUCCESS &&
                    isEgmAllocation(handle, handle_type_);
-        if (result == CUDA_SUCCESS && !egm) cuMemRelease(handle);
+        if (result == CUDA_SUCCESS && !egm)
+            MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
         if (!egm) {
-            if (egm_strict_ && options.type == MNNVL) {
+            if (required_export) {
                 return Status::InvalidArgument(
                     "MnnvlTransport: strict EGM registration of a host "
                     "buffer that is not an exportable EGM allocation" LOC_MARK);
@@ -1112,7 +1178,7 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
             return pin_host();
         }
     } else if (result != CUDA_SUCCESS) {
-        if (egm_strict_ && options.type == MNNVL)
+        if (required_export)
             return Status::InvalidArgument(
                 "MNNVL remote registration requires exportable VMM "
                 "memory" LOC_MARK);
@@ -1131,7 +1197,8 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     RetainedAllocation retained{handle};
     if (options_.require_fabric) {
         CUmemAllocationProp prop = {};
-        CHECK_CU(cuMemGetAllocationPropertiesFromHandle(&prop, handle));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationPropertiesFromHandle)(
+            &prop, handle));
         if (!(prop.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC)) {
             TentMetrics::instance().recordMnnvlEvent(
                 TentMetrics::MnnvlEvent::StrictFailure);
@@ -1146,8 +1213,8 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     size_t real_size = owned_size;
     result = CUDA_SUCCESS;
     if (!owned_base)
-        result = cuMemGetAddressRange(&real_base, &real_size,
-                                      (CUdeviceptr)desc.addr);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+            &real_base, &real_size, (CUdeviceptr)desc.addr);
     if (result != CUDA_SUCCESS || real_base == 0 || real_size == 0) {
         if (options_.require_fabric) {
             TentMetrics::instance().recordMnnvlEvent(
@@ -1155,7 +1222,7 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
             return Status::InternalError(
                 "Strict MNNVL cannot determine export allocation extent");
         }
-        if (egm_strict_ && options.type == MNNVL)
+        if (required_export)
             return Status::InvalidArgument(
                 std::string(
                     "MNNVL export has no covering VMM range: cuResult ") +
@@ -1180,15 +1247,15 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
 
     int exported_fd = -1;
     if (handle_type_ == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
-        result =
-            cuMemExportToShareableHandle(&exported_fd, handle, handle_type_, 0);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+            &exported_fd, handle, handle_type_, 0);
         if (result == CUDA_SUCCESS)
             desc.mnnvl_handle =
                 std::to_string(getpid()) + "-" + std::to_string(exported_fd);
     } else {
         CUmemFabricHandle export_handle;
-        result = cuMemExportToShareableHandle(&export_handle, handle,
-                                              handle_type_, 0);
+        result = MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
+            &export_handle, handle, handle_type_, 0);
         if (result == CUDA_SUCCESS)
             desc.mnnvl_handle =
                 serializeBinaryData(&export_handle, sizeof(CUmemFabricHandle));
@@ -1255,45 +1322,6 @@ Status MnnvlTransport::removeMemoryBuffer(BufferDesc &desc) {
     return Status::OK();
 }
 
-Status MnnvlTransport::getEgmNumaNodes(std::vector<int> &nodes, bool nearest) {
-    nodes.clear();
-    if (!strictFabricEgm())
-        return Status::InvalidArgument(
-            "Strict Fabric EGM is unavailable" LOC_MARK);
-    int count = 0;
-    CHECK_CUDA(cudaGetDeviceCount(&count));
-    int current = -1;
-    if (nearest) CHECK_CUDA(cudaGetDevice(&current));
-    for (int device = 0; device < count; ++device) {
-        if (nearest && device != current) continue;
-        int node = -1;
-        CHECK_CUDA(
-            cudaDeviceGetAttribute(&node, cudaDevAttrHostNumaId, device));
-        if (node < 0)
-            return Status::InvalidArgument(
-                "GPU has no EGM host NUMA attachment" LOC_MARK);
-        nodes.push_back(node);
-    }
-    std::sort(nodes.begin(), nodes.end());
-    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
-    if (nodes.empty())
-        return Status::InvalidArgument("No EGM NUMA nodes" LOC_MARK);
-    return Status::OK();
-}
-
-Status MnnvlTransport::getEgmGranularity(int node, size_t &granularity) {
-    granularity = 0;
-    if (!strictFabricEgm() || node < 0)
-        return Status::InvalidArgument("Invalid EGM NUMA query" LOC_MARK);
-    CUmemAllocationProp prop = {};
-    CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
-    CHECK_CU(cuMemGetAllocationGranularity(&granularity, &prop,
-                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
-    if (!granularity || (granularity & (granularity - 1)))
-        return Status::InvalidArgument("Invalid EGM granularity" LOC_MARK);
-    return Status::OK();
-}
-
 Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
                                            MemoryOptions &options) {
     if (!addr)
@@ -1306,6 +1334,13 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
         options.location != kWildcardLocation)
         return Status::InvalidArgument(
             "Unsupported MNNVL allocation location" LOC_MARK);
+    // Reject a requirement this transport cannot satisfy before spending a
+    // VMM allocation on it.
+    if (options.require_remote_export &&
+        handle_type_ != CU_MEM_HANDLE_TYPE_FABRIC)
+        return Status::InvalidArgument(
+            "MnnvlTransport: require_remote_export needs fabric "
+            "handles" LOC_MARK);
     if (options.global_address) {
         const bool host = location.type() != "cuda";
         if (!installed_ || (host && !egm_enabled_))
@@ -1341,7 +1376,9 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     }
     bool is_host = location.type() != "cuda";
     if (is_host && !egm_enabled_) {
-        if (egm_strict_)
+        // A requiring allocation must not hand out a plain host buffer that
+        // cannot be exported; fail here instead of at registration.
+        if (egm_strict_ || options.require_remote_export)
             return Status::InvalidArgument(
                 "MnnvlTransport: strict EGM host allocation requires "
                 "transports/mnnvl/egm" LOC_MARK);
@@ -1362,7 +1399,7 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
 
     CUmemGenericAllocationHandle handle;
     void *ptr = nullptr;
-    auto result = cuMemCreate(&handle, size, &prop, 0);
+    auto result = MOONCAKE_CUDA_SYMBOL(cuMemCreate)(&handle, size, &prop, 0);
     if (result != CUDA_SUCCESS) {
         if (is_host && egm_strict_)
             return Status::InternalError(
@@ -1396,7 +1433,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
             failed_allocations_.push_back(allocation);
         }
     };
-    result = cuMemAddressReserve((CUdeviceptr *)&ptr, size, granularity, 0, 0);
+    result = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)((CUdeviceptr *)&ptr,
+                                                       size, granularity, 0, 0);
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(
@@ -1405,7 +1443,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     }
 
     allocation.addr = ptr;
-    result = cuMemMap((CUdeviceptr)ptr, size, 0, handle, 0);
+    result =
+        MOONCAKE_CUDA_SYMBOL(cuMemMap)((CUdeviceptr)ptr, size, 0, handle, 0);
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(std::string("cuMemMap: cuResult ") +
@@ -1435,8 +1474,8 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
         accessDesc.push_back(host_access);
     }
 
-    result = cuMemSetAccess((CUdeviceptr)ptr, size, accessDesc.data(),
-                            accessDesc.size());
+    result = MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(
+        (CUdeviceptr)ptr, size, accessDesc.data(), accessDesc.size());
     if (result != CUDA_SUCCESS) {
         rollback();
         return Status::InternalError(std::string("cuMemSetAccess: cuResult ") +
@@ -1446,7 +1485,7 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     // The mapping holds its own reference to the physical allocation; drop
     // the creator reference so freeLocalMemory's unmap actually returns the
     // memory instead of leaking one reference per allocation.
-    result = cuMemRelease(handle);
+    result = MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
     if (result != CUDA_SUCCESS) {
         LOG(WARNING) << "MnnvlTransport: cuMemRelease after mapping failed: "
                      << result
@@ -1463,16 +1502,17 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
 
 Status MnnvlTransport::releaseLocalAllocation(LocalAllocation &allocation) {
     if (allocation.mapped) {
-        CHECK_CU(cuMemUnmap((CUdeviceptr)allocation.addr, allocation.size));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemUnmap)((CUdeviceptr)allocation.addr,
+                                                  allocation.size));
         allocation.mapped = false;
     }
     if (allocation.handle) {
-        CHECK_CU(cuMemRelease(allocation.handle));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation.handle));
         allocation.handle = 0;
     }
     if (allocation.addr) {
-        CHECK_CU(
-            cuMemAddressFree((CUdeviceptr)allocation.addr, allocation.size));
+        CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuMemAddressFree)(
+            (CUdeviceptr)allocation.addr, allocation.size));
         allocation.addr = nullptr;
     }
     return Status::OK();
@@ -1487,12 +1527,8 @@ Status MnnvlTransport::freeLocalMemory(void *addr, size_t size) {
         return Status::OK();
     }
     auto it = allocate_set_.find(addr);
-    if (it == allocate_set_.end()) {
-        if (conf_ && conf_->get("transports/mnnvl/store_egm", false))
-            return Status::InvalidArgument(
-                "Not an engine-owned EGM allocation" LOC_MARK);
+    if (it == allocate_set_.end())
         return Platform::getLoader().free(addr, size);
-    }
     // Retry only unfinished stages using the recorded rounded extent.
     CHECK_STATUS(releaseLocalAllocation(it->second));
     allocate_set_.erase(it);

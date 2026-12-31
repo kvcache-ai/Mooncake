@@ -11,10 +11,7 @@ use super::backend::NofBackend;
 use super::backing::validate_payload;
 use super::ensure_batch_len;
 use super::object::repeated_error;
-use super::physical::{
-    NofPhysicalDeleteRequest, NofPhysicalQueryRequest, NofPhysicalReadRequest,
-    NofPhysicalWriteRequest,
-};
+use super::physical::{NofPhysicalDeleteRequest, NofPhysicalReadRequest, NofPhysicalWriteRequest};
 
 const PHYSICAL_KEY_DOMAIN: &[u8] = b"mooncake:nof:physical";
 const ROOT_KEY_DOMAIN: &[u8] = b"root";
@@ -68,23 +65,79 @@ impl NofPhysicalStorageBackend {
             }
         }
 
-        let requests = prepared
+        let mut accepted = Vec::with_capacity(prepared.len());
+        {
+            let writer = self
+                .target
+                .backing
+                .physical_write()
+                .expect("physical write capability was checked during construction");
+            for write in prepared {
+                match writer.validate_request(&NofPhysicalWriteRequest {
+                    key: write.key.clone(),
+                    value: write.payload,
+                }) {
+                    Ok(()) => accepted.push(write),
+                    Err(error) => results[write.index] = Some(Err(error)),
+                }
+            }
+        }
+        let requests = accepted
             .iter()
             .map(|write| NofPhysicalWriteRequest {
                 key: write.key.clone(),
                 value: write.payload,
             })
             .collect::<Vec<_>>();
+        // A physical provider write is insert-only, so replacing an existing value under the
+        // stable logical key needs a delete first. Validation failures are removed above so
+        // that delete does not run for a value the provider will reject. The C++ low-level
+        // adapter documents the same non-atomic replacement; if the put fails after the
+        // delete, the previous value is not restored.
+        if !requests.is_empty() {
+            let deletes = requests
+                .iter()
+                .map(|request| NofPhysicalDeleteRequest {
+                    key: request.key.clone(),
+                })
+                .collect::<Vec<_>>();
+            if let Some(delete) = self.target.backing.physical_delete() {
+                let delete_results = delete.delete_batch(&deletes);
+                if let Err(error) =
+                    ensure_batch_len("physical delete", deletes.len(), delete_results.len())
+                {
+                    return results
+                        .into_iter()
+                        .map(|_| Err(StoreError::Transport(error.to_string())))
+                        .collect();
+                }
+                // A key that is not there yet is the normal first write.
+                if let Some(error) = delete_results
+                    .into_iter()
+                    .find_map(|result| result.err())
+                    .filter(|error| !matches!(error, StoreError::NotFound(_)))
+                {
+                    return results
+                        .into_iter()
+                        .map(|_| {
+                            Err(StoreError::Transport(format!(
+                                "physical pre-delete failed: {error}"
+                            )))
+                        })
+                        .collect();
+                }
+            }
+        }
         let put_results = self
             .target
             .backing
             .physical_write()
             .expect("physical write capability was checked during construction")
             .put_batch(&requests);
-        let put_results = ensure_batch_len("physical put", prepared.len(), put_results.len())
+        let put_results = ensure_batch_len("physical put", accepted.len(), put_results.len())
             .map(|_| put_results)
-            .unwrap_or_else(|error| repeated_error(prepared.len(), error));
-        for (write, status) in prepared.iter().zip(put_results) {
+            .unwrap_or_else(|error| repeated_error(accepted.len(), error));
+        for (write, status) in accepted.iter().zip(put_results) {
             match status {
                 Ok(()) => {
                     results[write.index] = Some(Ok(ColdBackingRoute {
@@ -153,19 +206,6 @@ impl PersistentStorageBackend for NofPhysicalStorageBackend {
             }
         }
         Ok(value)
-    }
-
-    fn query_object_length(&self, cold_backing: &ColdBackingRoute) -> Result<Option<u64>> {
-        one_batch_result(
-            "physical query",
-            self.target
-                .backing
-                .physical_query()
-                .expect("physical query capability was checked during construction")
-                .query_batch(&[NofPhysicalQueryRequest {
-                    key: self.root_key(cold_backing)?,
-                }]),
-        )
     }
 
     fn get_objects_into_batch(
@@ -252,16 +292,33 @@ fn one_batch_result<T>(operation: &str, results: Vec<Result<T>>) -> Result<T> {
 mod tests {
     use super::*;
     use crate::{
-        NofBacking, NofHealth, NofPhysicalDelete, NofPhysicalQuery, NofPhysicalRead,
-        NofPhysicalWrite, NofStorageHealth,
+        NofBacking, NofHealth, NofPhysicalDelete, NofPhysicalRead, NofPhysicalWrite,
+        NofStorageHealth,
     };
     use mooncake_store_core::{ClientEpoch, ClientRuntimeId, ClientStableId};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct MemoryExecutor {
         values: Mutex<HashMap<OpaquePhysicalKey, Vec<u8>>>,
+        max_value_size: Option<usize>,
+        delete_calls: AtomicUsize,
+    }
+    impl MemoryExecutor {
+        fn reject_oversized(&self, value: &[u8]) -> Result<()> {
+            let Some(limit) = self.max_value_size else {
+                return Ok(());
+            };
+            if value.len() > limit {
+                return Err(StoreError::InvalidState(format!(
+                    "value is {} bytes, exceeding configured limit {limit}",
+                    value.len()
+                )));
+            }
+            Ok(())
+        }
     }
 
     impl NofBacking for MemoryExecutor {
@@ -270,10 +327,6 @@ mod tests {
         }
 
         fn physical_read(&self) -> Option<&dyn NofPhysicalRead> {
-            Some(self)
-        }
-
-        fn physical_query(&self) -> Option<&dyn NofPhysicalQuery> {
             Some(self)
         }
 
@@ -293,11 +346,15 @@ mod tests {
     }
 
     impl NofPhysicalWrite for MemoryExecutor {
+        fn validate_request(&self, request: &NofPhysicalWriteRequest<'_>) -> Result<()> {
+            self.reject_oversized(request.value)
+        }
         fn put_batch(&self, requests: &[NofPhysicalWriteRequest<'_>]) -> Vec<Result<()>> {
             let mut values = self.values.lock().unwrap();
             requests
                 .iter()
                 .map(|request| {
+                    self.reject_oversized(request.value)?;
                     values.insert(request.key.clone(), request.value.to_vec());
                     Ok(())
                 })
@@ -315,18 +372,10 @@ mod tests {
         }
     }
 
-    impl NofPhysicalQuery for MemoryExecutor {
-        fn query_batch(&self, requests: &[NofPhysicalQueryRequest]) -> Vec<Result<Option<u64>>> {
-            let values = self.values.lock().unwrap();
-            requests
-                .iter()
-                .map(|request| Ok(values.get(&request.key).map(|value| value.len() as u64)))
-                .collect()
-        }
-    }
-
     impl NofPhysicalDelete for MemoryExecutor {
         fn delete_batch(&self, requests: &[NofPhysicalDeleteRequest]) -> Vec<Result<()>> {
+            self.delete_calls
+                .fetch_add(requests.len(), Ordering::Relaxed);
             let mut values = self.values.lock().unwrap();
             requests
                 .iter()
@@ -375,6 +424,29 @@ mod tests {
         assert!(executor.values.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn oversized_replacement_is_rejected_before_delete() {
+        let executor = Arc::new(MemoryExecutor {
+            max_value_size: Some(4),
+            ..MemoryExecutor::default()
+        });
+        let backend = memory_backend(executor.clone());
+        let original = b"ok".to_vec();
+        let materialized = backend
+            .put_object(&route("logical", &original), &original)
+            .unwrap();
+        let deletes_after_insert = executor.delete_calls.load(Ordering::Relaxed);
+        let replacement = vec![9; 5];
+        let error = backend
+            .put_object(&route("logical", &replacement), &replacement)
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidState(_)), "{error}");
+        assert_eq!(
+            executor.delete_calls.load(Ordering::Relaxed),
+            deletes_after_insert
+        );
+        assert_eq!(backend.get_object(&materialized).unwrap(), Some(original));
+    }
     #[test]
     fn backing_health_reports_no_capacity_when_executor_omits_it() {
         let executor = Arc::new(MemoryExecutor::default());

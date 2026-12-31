@@ -54,8 +54,8 @@ TransferNotify(name, msg)
 ### Enums: TransferOpcode
 
 ```python
-TransferOpcode.READ   # Read operation
-TransferOpcode.WRITE  # Write operation
+TransferOpcode.Read   # Read operation
+TransferOpcode.Write  # Write operation
 ```
 
 ### Scatter Transfer Completion
@@ -67,6 +67,11 @@ TransferOpcode.WRITE  # Write operation
 - `drain(timeout_ms)`: wait again for an unknown operation to become terminal.
 
 ### Initialization Methods
+
+For both methods, passing `"tcp"` as the protocol selects TCP on the classic
+engine and skips RDMA device discovery, even when `device_name` is set.
+The existing `MC_FORCE_SHM` override still selects SHM alone in single-protocol
+builds unless `MC_FORCE_TCP` is also set.
 
 #### initialize()
 
@@ -479,7 +484,7 @@ Submits a batch asynchronous read operation and returns immediately.
 #### batch_transfer_async()
 
 ```python
-batch_transfer_async(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="")
+batch_transfer_async(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="", enable_completion_notification=False)
 ```
 
 Submits a batch asynchronous transfer operation with specified opcode and returns immediately.
@@ -491,6 +496,8 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 - `lengths` (List[int]): List of byte lengths for each transfer
 - `opcode` (TransferOpcode): The transfer operation type (READ or WRITE)
 - `transport_hint` (str, optional): TENT-only per-batch transport pin. Default `""` (policy-driven).
+- `nic_hint` (str, optional): Preferred local RNIC name hint. Default `""`.
+- `enable_completion_notification` (bool, optional): Opt into batch completion notification (`CompletionNotificationFallback` is raised when unsupported). Default `False`.
 
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
@@ -601,7 +608,7 @@ Returns `0` on success, a negative error code otherwise.
 #### register_memory()
 
 ```python
-register_memory(buffer_addr, capacity)
+register_memory(buffer_addr, capacity, location="*", remote_accessible=True)
 ```
 
 Registers a memory region for RDMA access (experimental feature).
@@ -609,6 +616,8 @@ Registers a memory region for RDMA access (experimental feature).
 **Parameters:**
 - `buffer_addr` (int): The memory address to register
 - `capacity` (int): The size of the memory region in bytes
+- `location` (str, optional): Memory location hint for NIC affinity (e.g., `"cpu:0"`, `"cuda:0"`, or `"*"`). Default `"*"`.
+- `remote_accessible` (bool, optional): Whether remote peers may access the region. Default `True`.
 
 **Returns:**
 - `int`: 0 on success, negative value on failure
@@ -630,7 +639,7 @@ Unregisters a previously registered memory region.
 #### batch_register_memory()
 
 ```python
-batch_register_memory(buffer_addresses, capacities)
+batch_register_memory(buffer_addresses, capacities, location="*")
 ```
 
 Registers multiple memory regions for RDMA access in a single batch operation.
@@ -638,6 +647,7 @@ Registers multiple memory regions for RDMA access in a single batch operation.
 **Parameters:**
 - `buffer_addresses` (List[int]): List of memory addresses to register
 - `capacities` (List[int]): List of sizes in bytes for each memory region
+- `location` (str, optional): Memory location hint for NIC affinity. Default `"*"`.
 
 **Returns:**
 - `int`: 0 on success, negative value on failure
@@ -752,12 +762,11 @@ blacklist).
 The Transfer Engine respects the following environment variables:
 
 - `MC_TRANSFER_TIMEOUT`: Sets the transfer timeout in seconds (default: 30)
-- `MC_METADATA_SERVER`: Default metadata server address
 - `MC_LEGACY_RPC_PORT_BINDING`: Enables legacy RPC port binding behavior
 - `MC_TCP_BIND_ADDRESS`: Specifies the TCP bind address
 - `MC_RDMA_BIND_ADDRESS`: Specifies the RDMA bind address for NIC path construction in dual-NIC environments. When set, RDMA NIC paths use this address while TCP handshake uses the address from `local_hostname`. This is useful when TCP and RDMA traffic use separate network interfaces (e.g., `eth0` for TCP and `rdma-net1` for RDMA).
 - `MC_CUSTOM_TOPO_JSON`: Path to custom topology JSON file (classic NIC priority matrix, or under TENT also native `nics`/`mems` JSON). Honored by classic Transfer Engine and by TENT when `MC_USE_TENT=1` (maps to `topology/custom_json_path`). For TENT, prefer inlining `topology/priority_matrix` in `MC_TENT_CONF` when possible; see the {ref}`TENT C++ API <custom-nic-priority-matrix>`. In classic Transfer Engine, a non-empty `device_name` keeps only the listed devices from this JSON, and initialization fails if none of them is listed.
-- `MC_TE_FILTERS`: Optional comma-separated whitelist of IB device names (e.g. `mlx5_0,mlx5_2`) for legacy Transfer Engine topology discovery. When unset, all available devices are discovered.
+- `MC_TE_FILTERS`: Optional comma-separated whitelist of IB device names (e.g. `mlx5_0,mlx5_2`). Honored by both classic Transfer Engine and TENT (maps to `topology/rdma_whitelist`). When unset, all available devices are discovered.
 - `MC_TE_METRIC`: Enables metrics reporting (set to "1", "true", "yes", or "on"). **Note:** Not supported when using Transfer Engine TENT.
 - `MC_TE_METRIC_INTERVAL_SECONDS`: Sets metrics reporting interval in seconds
 
@@ -786,9 +795,10 @@ client_buffer = np.ones(1024 * 1024, dtype=np.uint8)  # Fill with ones
 buffer_data = client_buffer.ctypes.data
 buffer_data_len = client_buffer.nbytes
 
-# Prepare data
+# Prepare data and copy it into the registered buffer
 data = b"Hello, Transfer Engine!"
 data_len = len(data)
+client_buffer[:data_len] = np.frombuffer(data, dtype=np.uint8)
 
 engine.register_memory(buffer_data, buffer_data_len)
 
@@ -798,7 +808,7 @@ remote_addr = REMOTE_ADDR
 # Transfer data to remote node
 ret = engine.transfer_sync_write(
     "127.0.0.1:12346", # target hostname
-    data, # buffer
+    buffer_data, # registered buffer address
     remote_addr, # peer buffer address
     data_len # length
 )
@@ -808,7 +818,7 @@ if ret == 0:
 else:
     print(f"Data transfer failed with code {ret}")
 
-engine.unregister_memory(data)
+engine.unregister_memory(buffer_data)
 ```
 
 ### Asynchronous Transfer
@@ -822,8 +832,8 @@ batch_id = engine.transfer_submit_write(
     data_len # length
 )
 
-if batch_id < 0:
-    print(f"Failed to submit transfer with code {batch_id}")
+if batch_id == 0:
+    print("Failed to submit transfer")
 else:
     # Poll for completion
     while True:
@@ -913,7 +923,7 @@ ret = engine.transfer_sync(
     local_addr,
     remote_addr,
     length,
-    TransferOpcode.WRITE,
+    TransferOpcode.Write,
     notify
 )
 

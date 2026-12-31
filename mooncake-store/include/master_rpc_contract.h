@@ -125,6 +125,10 @@ class MasterRpcContract {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchFinishLocalDiskPut(
+        const UUID& client_id, const std::vector<LocalDiskObjectRef>& objects,
+        bool commit = true, const std::string& tenant_id = "default");
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,
@@ -276,6 +280,18 @@ class MasterRpcContract {
     BeginWeightImport(const BeginWeightImportRequest& request,
                       const std::string& tenant_id = "default");
     tl::expected<WeightRevisionMetadata, WeightManagementError>
+    BeginWeightUpsert(const BeginWeightUpsertRequest& request,
+                      const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError>
+    CommitWeightUpsert(const CommitWeightUpsertRequest& request,
+                       const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError>
+    AbortWeightUpsert(const AbortWeightUpsertRequest& request,
+                      const std::string& tenant_id = "default");
+    tl::expected<WeightLineageMetadata, WeightManagementError> GetWeightLineage(
+        const GetWeightLineageRequest& request,
+        const std::string& tenant_id = "default");
+    tl::expected<WeightRevisionMetadata, WeightManagementError>
     CommitWeightImport(const CommitWeightImportRequest& request,
                        const std::string& tenant_id = "default");
     tl::expected<WeightRevisionMetadata, WeightManagementError>
@@ -400,6 +416,10 @@ class MasterRpcContract {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchEvictLocalDiskBuckets(
+        const UUID& client_id, const std::vector<std::string>& scoped_keys,
+        const std::vector<uint32_t>& bucket_ends);
 };
 
 }  // namespace mooncake
@@ -480,6 +500,10 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CancelDrainJob);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(QuerySegmentStatus);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(QuerySegmentStatusById);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BeginWeightImport);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BeginWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CommitWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(AbortWeightUpsert);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetWeightLineage);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CommitWeightImport);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(AbortWeightImport);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(GetWeightRevision);
@@ -509,10 +533,12 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MoveRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchRevokeSharedKv);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchFinishLocalDiskPut);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(InvalidateSharedKv);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplica);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(EvictDiskReplicaIfCurrent);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictDiskReplica);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchEvictLocalDiskBuckets);
 
 #undef MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME
 

@@ -1,3 +1,29 @@
+use super::cold_tier::payload_checksum;
+use super::helpers::{copy_into_region, record_success_metric};
+use super::membership_sync::refresh_live_client_cache;
+use super::state_core::{
+    PendingRoutePublish, PreferredSegmentSource, PreparedObjectWrite, ReplicaPlacementCandidate,
+    ReplicaPlacementTarget, ReplicaWriteTarget, StorageRuntimeReservationRequest,
+};
+use super::state_store::remote_segment_cache_stale;
+use super::types::{ObjectRef, PutRequest, ReplicationPolicy};
+use super::StoreClient;
+use crate::memory::ScratchReservation;
+use crate::observability::{registry, OperationTracker};
+use crate::transport::wait_for_batch_completion_detailed;
+use mooncake_store_core::{
+    ClientRuntimeId, LogicalObjectId, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute,
+    ReplicaTier, Result, RouteState, RouteUpdate, RouteVersion, SegmentName, StoreError,
+    TenantQuotaReservationRequest,
+};
+use mooncake_store_rs_transport::{Opcode, SegmentInfo, TransferPacingMode};
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use std::{ptr, slice};
+use tracing::debug;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BatchPutReserveRetryReason {
     NoPlacementCandidates,
@@ -39,7 +65,7 @@ impl BatchPutReserveStageError {
     }
 }
 
-struct BatchCandidateCursor<'a> {
+pub(super) struct BatchCandidateCursor<'a> {
     ranked_indices: &'a [usize],
     next_shared: usize,
     next_ranked: usize,
@@ -48,7 +74,7 @@ struct BatchCandidateCursor<'a> {
 }
 
 impl<'a> BatchCandidateCursor<'a> {
-    fn new(
+    pub(super) fn new(
         ranked_indices: &'a [usize],
         local_fallback_allowed: bool,
         local_in_shared: bool,
@@ -90,7 +116,7 @@ impl<'a> BatchCandidateCursor<'a> {
         }
     }
 
-    fn has_remaining_candidate(
+    pub(super) fn has_remaining_candidate(
         &mut self,
         shared_candidates: &[ReplicaPlacementCandidate],
         ranked_owners: &[ClientRuntimeId],
@@ -105,7 +131,7 @@ impl<'a> BatchCandidateCursor<'a> {
         self.next_ranked < self.ranked_indices.len() || self.local_fallback_pending
     }
 
-    fn take_next_candidate(
+    pub(super) fn take_next_candidate(
         &mut self,
         shared_candidates: &[ReplicaPlacementCandidate],
         ranked_owners: &[ClientRuntimeId],
@@ -145,19 +171,19 @@ impl<'a> BatchCandidateCursor<'a> {
 }
 
 #[derive(Clone, Debug)]
-struct BatchPutItem<'a> {
-    tenant: Option<&'a str>,
-    domain: Option<&'a str>,
-    object_set: Option<&'a str>,
-    qos_tier: Option<&'a str>,
-    key: &'a str,
-    value: Option<&'a [u8]>,
-    value_len: usize,
-    registered_source: Option<*mut c_void>,
+pub(super) struct BatchPutItem<'a> {
+    pub(super) tenant: Option<&'a str>,
+    pub(super) domain: Option<&'a str>,
+    pub(super) object_set: Option<&'a str>,
+    pub(super) qos_tier: Option<&'a str>,
+    pub(super) key: &'a str,
+    pub(super) value: Option<&'a [u8]>,
+    pub(super) value_len: usize,
+    pub(super) registered_source: Option<*mut c_void>,
 }
 
 impl<'a> BatchPutItem<'a> {
-    fn from_put_request(request: &PutRequest<'a>) -> Self {
+    pub(super) fn from_put_request(request: &PutRequest<'a>) -> Self {
         Self {
             tenant: request.tenant,
             domain: request.domain,
@@ -172,6 +198,35 @@ impl<'a> BatchPutItem<'a> {
 
     fn checksum(&self) -> Option<u64> {
         self.value.map(payload_checksum)
+    }
+}
+
+// A batch can be split by policy, validation or retries. Decide which inputs
+// are eligible before any write and keep the same eviction exclusions throughout.
+#[derive(Default)]
+pub(super) struct BatchCreatePlan {
+    pub(super) keys: Vec<ObjectKey>,
+    pub(super) duplicates: HashMap<usize, StoreError>,
+}
+
+impl BatchCreatePlan {
+    pub(super) fn new(keys: impl ExactSizeIterator<Item = ObjectKey>) -> Self {
+        let mut first = HashMap::with_capacity(keys.len());
+        let mut duplicates = HashMap::new();
+        for (index, key) in keys.enumerate() {
+            if let Some(original) = first.get(&key) {
+                duplicates.insert(index, StoreError::Conflict(format!(
+                    "batch_put contains duplicate scoped key {} at index {index}; first seen at index {original}",
+                    key.0
+                )));
+            } else {
+                first.insert(key, index);
+            }
+        }
+        Self {
+            keys: first.into_keys().collect(),
+            duplicates,
+        }
     }
 }
 
@@ -216,20 +271,15 @@ impl StoreClient {
         })
     }
 
-    fn batch_put_reserve_needs_current_routes(&self, requests: &[BatchPutItem<'_>]) -> Result<bool> {
-        if self.namespace_quota.is_some() {
-            return Ok(true);
-        }
-        let tenants = requests
-            .iter()
-            .map(|request| request.tenant.unwrap_or(self.default_tenant()).to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        Ok(self
-            .load_tenant_quota_policies(&tenants)?
-            .values()
-            .any(Option::is_some))
+    fn batch_put_reserve_needs_current_routes(
+        &self,
+        requests: &[BatchPutItem<'_>],
+    ) -> Result<bool> {
+        self.tenant_quota.requires_current_routes(
+            requests
+                .iter()
+                .map(|request| request.tenant.unwrap_or(self.default_tenant())),
+        )
     }
 
     fn invalidate_remote_write_segments(&self, targets: &[ReplicaWriteTarget]) {
@@ -253,7 +303,7 @@ impl StoreClient {
         parts.join(",")
     }
 
-    fn segment_name(&self) -> Result<SegmentName> {
+    pub(super) fn segment_name(&self) -> Result<SegmentName> {
         self.lease
             .endpoints
             .segment_name
@@ -269,7 +319,7 @@ impl StoreClient {
             .map(|reason| reason.retry_delay(attempt))
             .unwrap_or_else(|| Duration::from_millis(0))
     }
-    fn write_reserved_replicas(
+    pub(super) fn write_reserved_replicas(
         &self,
         targets: &[ReplicaWriteTarget],
         reservations: &[mooncake_store_core::SegmentReservation],
@@ -346,7 +396,7 @@ impl StoreClient {
                         value.len() as u64,
                     )?,
                 };
-                remote_requests.push((handle, target_offset, info));
+                remote_requests.push((handle, target_offset, info, &target.storage_runtime));
                 absolute_offsets[index] = target_offset;
             }
 
@@ -371,7 +421,7 @@ impl StoreClient {
                     let prepared_source = self.prepare_put_source(value, registered_source)?;
                     let source = prepared_source.as_slice();
                     let mut requests = Vec::new();
-                    for (handle, target_offset, info) in &remote_requests {
+                    for (handle, target_offset, info, _) in &remote_requests {
                         requests.extend(Self::target_buffer_transfer_requests(
                             Opcode::Write,
                             *handle,
@@ -382,6 +432,8 @@ impl StoreClient {
                             transport.max_registration_bytes(),
                         )?);
                     }
+                    let peers = remote_requests.iter().map(|target| target.3);
+                    let stall = self.peer_stall_timeout(transport, peers.clone());
                     let chunk_size = self.remote_write_chunk_limit(value.len(), requests.len());
                     for chunk in requests.chunks(chunk_size) {
                         let batch_id = transport.allocate_batch(chunk.len())?;
@@ -411,7 +463,7 @@ impl StoreClient {
                         let wait_result = wait_for_batch_completion_detailed(
                             transport,
                             batch_id,
-                            self.transfer_stall_timeout,
+                            stall,
                             request_deadline.instant(),
                         );
                         let free_result = transport.free_batch(batch_id);
@@ -423,7 +475,7 @@ impl StoreClient {
                                 batch_id,
                                 chunk.len(),
                                 chunk.len() * value.len(),
-                                self.transfer_stall_timeout.as_millis(),
+                                stall.as_millis(),
                                 request_timeout_ms,
                                 error.marks_runtime_suspect(),
                                 Self::describe_write_targets(targets),
@@ -432,6 +484,10 @@ impl StoreClient {
                             return Err(store_error);
                         }
                         free_result?;
+                    }
+                    // Earlier chunks may not include every replica.
+                    if stall != self.transfer_stall_timeout {
+                        self.state.lock().confirm_transfers(peers);
                     }
                     Ok(())
                 })();
@@ -473,7 +529,7 @@ impl StoreClient {
         }
     }
 
-    fn batch_put_scoped_routed(
+    pub(super) fn batch_put_scoped_routed(
         &self,
         requests: &[PutRequest<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -482,26 +538,12 @@ impl StoreClient {
             .iter()
             .map(BatchPutItem::from_put_request)
             .collect::<Vec<_>>();
-        self.batch_put_scoped_routed_with_route_conflicts(
-            &items,
-            policy,
-            BatchPutRouteConflictPolicy::Strict,
-        )
+        self.batch_put_scoped_routed_items(&items, policy)?
+            .into_iter()
+            .collect()
     }
 
-    fn batch_put_scoped_routed_accept_existing(
-        &self,
-        requests: &[BatchPutItem<'_>],
-        policy: Option<&ReplicationPolicy>,
-    ) -> Result<Vec<Result<ObjectRoute>>> {
-        self.batch_put_scoped_routed_with_route_conflicts_statuses(
-            requests,
-            policy,
-            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute,
-        )
-    }
-
-    fn batch_put_scoped_routed_accept_existing_statuses(
+    pub(super) fn batch_put_scoped_routed_statuses(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -509,18 +551,47 @@ impl StoreClient {
         if requests.is_empty() {
             return Vec::new();
         }
-        self.batch_put_scoped_routed_accept_existing_statuses_inner(
-            requests,
-            policy,
-        )
+        let mut plan = BatchCreatePlan::new(
+            requests
+                .iter()
+                .map(|request| self.batch_put_object_key(request)),
+        );
+        if plan.duplicates.is_empty() {
+            return self.batch_put_scoped_routed_statuses_inner(requests, policy, &plan.keys);
+        }
+        let mut unique_indices = Vec::with_capacity(requests.len());
+        let mut unique_requests = Vec::with_capacity(requests.len());
+        let mut statuses = std::iter::repeat_with(|| None)
+            .take(requests.len())
+            .collect::<Vec<_>>();
+
+        for (index, request) in requests.iter().enumerate() {
+            if let Some(error) = plan.duplicates.remove(&index) {
+                statuses[index] = Some(Err(error));
+                continue;
+            }
+            unique_indices.push(index);
+            unique_requests.push(request.clone());
+        }
+
+        let unique_statuses =
+            self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy, &plan.keys);
+        for (index, status) in unique_indices.into_iter().zip(unique_statuses) {
+            statuses[index] = Some(status);
+        }
+        statuses
+            .into_iter()
+            .map(|status| status.expect("each batch item has a recorded status"))
+            .collect()
     }
 
-    fn batch_put_scoped_routed_accept_existing_statuses_inner(
+    pub(super) fn batch_put_scoped_routed_statuses_inner(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
+        protected_keys: &[ObjectKey],
     ) -> Vec<Result<ObjectRoute>> {
-        match self.batch_put_scoped_routed_accept_existing(requests, policy) {
+        match self.batch_put_scoped_routed_unique_items(requests, policy, true, protected_keys) {
             Ok(statuses) if statuses.len() == requests.len() => statuses,
             Ok(statuses) => {
                 let error = StoreError::InvalidState(format!(
@@ -546,81 +617,90 @@ impl StoreClient {
                     "splitting routed batch put failure into per-key status batches"
                 );
                 let mid = requests.len() / 2;
-                let mut statuses = self.batch_put_scoped_routed_accept_existing_statuses_inner(
+                let mut statuses = self.batch_put_scoped_routed_statuses_inner(
                     &requests[..mid],
                     policy,
+                    protected_keys,
                 );
-                statuses.extend(self.batch_put_scoped_routed_accept_existing_statuses_inner(
+                statuses.extend(self.batch_put_scoped_routed_statuses_inner(
                     &requests[mid..],
                     policy,
+                    protected_keys,
                 ));
                 statuses
             }
         }
     }
 
-    fn batch_put_scoped_routed_with_route_conflicts(
+    fn batch_put_scoped_routed_items(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
-    ) -> Result<Vec<ObjectRoute>> {
-        self.batch_put_scoped_routed_with_route_conflicts_statuses(requests, policy, conflict_policy)?
-            .into_iter()
-            .collect()
+    ) -> Result<Vec<Result<ObjectRoute>>> {
+        let protected_keys = self.validate_unique_requests(requests)?;
+        self.batch_put_scoped_routed_unique_items(requests, policy, false, &protected_keys)
     }
 
     // Outer errors precede route publication and may safely split the batch.
     // Once publication starts, every request keeps its own terminal result.
-    fn batch_put_scoped_routed_with_route_conflicts_statuses(
+    fn batch_put_scoped_routed_unique_items(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
+        per_item_statuses: bool,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<ObjectRoute>>> {
-        let Some(storage_policy) = policy
-            .map(|policy| &policy.storage_policy)
-            .filter(|policy| policy.with_hard_pin)
-        else {
-            return self.batch_put_scoped_routed_publish_statuses(
-                requests,
-                policy,
-                conflict_policy,
-            );
-        };
-        self.validate_unique_requests(requests)?;
-        let mut keys = Vec::with_capacity(requests.len());
-        for request in requests {
-            let tenant = request.tenant.unwrap_or(self.default_tenant());
-            self.ensure_control_plane_tenant(tenant)?;
-            let object = LogicalObjectId::new(
-                NamespaceScope::with_defaults(Some(tenant), request.domain, request.object_set),
-                request.key,
-            );
-            keys.push(ObjectKey::from_logical_id(&object));
+        if requests.is_empty() {
+            return Ok(Vec::new());
         }
-        let existing = self.route_ops().load_routes(&keys)?;
+        for request in requests {
+            self.ensure_control_plane_tenant(request.tenant.unwrap_or(self.default_tenant()))?;
+        }
+        let storage_policy = policy
+            .map(|policy| &policy.storage_policy)
+            .filter(|policy| policy.with_hard_pin);
+        if storage_policy.is_none() && !self.batch_put_reserve_needs_current_routes(requests)? {
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy, protected_keys);
+        }
+        let keys = requests
+            .iter()
+            .map(|request| self.batch_put_object_key(request))
+            .collect::<Vec<_>>();
+        let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes");
+        let existing_result = self.route_ops().load_routes(&keys);
+        route_load_tracker.finish(&existing_result, 0);
+        let existing = existing_result?;
+        if existing.iter().all(Option::is_none) {
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy, protected_keys);
+        }
         let mut statuses = vec![None; requests.len()];
         let mut missing = Vec::new();
         let mut missing_indices = Vec::new();
         for (index, (request, route)) in requests.iter().zip(existing).enumerate() {
-            match route {
-                Some(route)
-                    if self.existing_snapshot_matches(
-                        &route,
-                        storage_policy,
-                        request.value_len,
-                    ) =>
+            match (route, storage_policy) {
+                (Some(_), None) => {
+                    let conflict = StoreError::Conflict(format!(
+                        "object already exists for key {}",
+                        request.key
+                    ));
+                    // Aggregate quota admission must fail before publishing any new key.
+                    if !per_item_statuses {
+                        return Err(conflict);
+                    }
+                    statuses[index] = Some(Err(conflict));
+                }
+                (Some(route), Some(policy))
+                    if self.existing_snapshot_matches(&route, policy, request.value_len) =>
                 {
                     statuses[index] = Some(Ok(route));
                 }
-                Some(_) => {
+                (Some(_), Some(_)) => {
                     statuses[index] = Some(Err(StoreError::Conflict(format!(
                         "snapshot object policy or size differs for key {}",
                         request.key,
                     ))));
                 }
-                None => {
+                (None, _) => {
                     missing_indices.push(index);
                     missing.push(request.clone());
                 }
@@ -628,14 +708,14 @@ impl StoreClient {
         }
         if !missing.is_empty() {
             let results =
-                self.batch_put_scoped_routed_publish_statuses(&missing, policy, conflict_policy)?;
+                self.batch_put_scoped_routed_publish_statuses(&missing, policy, protected_keys)?;
             for (index, result) in missing_indices.into_iter().zip(results) {
                 statuses[index] = Some(result);
             }
         }
         Ok(statuses
             .into_iter()
-            .map(|status| status.expect("each snapshot request has a result"))
+            .map(|status| status.expect("each batch request has a result"))
             .collect())
     }
 
@@ -643,37 +723,20 @@ impl StoreClient {
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
+        protected_keys: &[ObjectKey],
     ) -> Result<Vec<Result<ObjectRoute>>> {
-        for request in requests {
-            self.ensure_control_plane_tenant(
-                request.tenant.unwrap_or(self.default_tenant()),
-            )?;
-        }
         self.ensure_local_memory()?;
         self.flush_due_reclaims_best_effort();
-        self.validate_unique_requests(requests)?;
         let transport = self.transport()?;
         let planner = self.request_placement_planner();
         let resolved_policy = self.resolve_replication_policy(policy)?;
-        let conflict_policy = if resolved_policy.storage_policy.with_hard_pin {
-            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
-        } else {
-            conflict_policy
-        };
-        let reserve_needs_current_routes = self.batch_put_reserve_needs_current_routes(requests)?;
-        let skip_publish_route_preload = resolved_policy.storage_policy.with_hard_pin
-            || (conflict_policy == BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
-                && !reserve_needs_current_routes);
         let mut write_attempt = 0usize;
 
         let object_refs = requests
             .iter()
             .map(|request| {
-                let mut object = ObjectRef::new(request.key);
-                if let Some(tenant) = request.tenant {
-                    object = object.tenant(tenant);
-                }
+                let mut object = ObjectRef::new(request.key)
+                    .tenant(request.tenant.unwrap_or(self.default_tenant()));
                 if let Some(domain) = request.domain {
                     object = object.domain(domain);
                 }
@@ -690,23 +753,11 @@ impl StoreClient {
         let release_prepared = |entries: &[PreparedObjectWrite<'_>], context: &str| {
             for entry in entries {
                 self.release_reservations_or_enqueue(&entry.reservations, context);
-                let _ =
-                    self.abort_tenant_quota_reservation(entry.quota_reservation.as_ref(), context);
+                let _ = self
+                    .tenant_quota
+                    .abort(entry.quota_reservation.as_ref(), context);
             }
         };
-        let retain_prepared_after_unknown_route_publish =
-            |entries: &[PreparedObjectWrite<'_>], context: &str| {
-                for entry in entries {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
-                        &entry.reservations,
-                        context,
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
-                        entry.quota_reservation.as_ref(),
-                        context,
-                    );
-                }
-            };
         let (routes, prepared) = loop {
             write_attempt = write_attempt.saturating_add(1);
             self.flush_due_reclaims_best_effort();
@@ -731,7 +782,6 @@ impl StoreClient {
                 object_id: LogicalObjectId,
                 qos_tier: Option<&'a str>,
                 scoped_key: ObjectKey,
-                current: Option<ObjectRoute>,
                 value: Option<&'a [u8]>,
                 value_len: usize,
                 checksum: Option<u64>,
@@ -745,10 +795,9 @@ impl StoreClient {
             let release_pending = |entries: &[PendingBatchReservation<'_, '_>], context: &str| {
                 for entry in entries {
                     self.release_reservations_or_enqueue(&entry.reservations, context);
-                    let _ = self.abort_tenant_quota_reservation(
-                        entry.quota_reservation.as_ref(),
-                        context,
-                    );
+                    let _ = self
+                        .tenant_quota
+                        .abort(entry.quota_reservation.as_ref(), context);
                 }
             };
 
@@ -857,29 +906,6 @@ impl StoreClient {
                 });
             }
 
-            let current_routes = if reserve_needs_current_routes {
-                let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes");
-                let object_keys = object_refs
-                    .iter()
-                    .map(|object_ref| {
-                        let object_id = LogicalObjectId::new(
-                            NamespaceScope::with_defaults(
-                                object_ref.tenant,
-                                object_ref.domain,
-                                object_ref.object_set,
-                            ),
-                            object_ref.key,
-                        );
-                        mooncake_store_core::ObjectKey::from_logical_id(&object_id)
-                    })
-                    .collect::<Vec<_>>();
-                let current_routes_result = self.route_ops().load_routes(&object_keys);
-                route_load_tracker.finish(&current_routes_result, 0);
-                current_routes_result.map_err(BatchPutReserveStageError::terminal)?
-            } else {
-                vec![None; requests.len()]
-            };
-
             let suspect_runtimes = self.suspect_runtime_snapshot();
             let log_skipped_suspect_ranked = |key: &str, owner: &ClientRuntimeId| {
                 debug!(
@@ -894,21 +920,8 @@ impl StoreClient {
             // so adjacent comparison detects any duplicate runtime entries in O(N).
             let dedup_ranked_owners = ranked_owners.windows(2).any(|pair| pair[0] == pair[1]);
             let mut pending = Vec::with_capacity(requests.len());
-            for (object_index, ((request, object_ref), current)) in requests
-                .iter()
-                .zip(object_refs.iter())
-                .zip(current_routes)
-                .enumerate()
-            {
+            for (object_index, request) in requests.iter().enumerate() {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
-                if current.as_ref().is_some_and(|route| {
-                    matches!(route.state, RouteState::Active | RouteState::Deleting)
-                })
-                {
-                    return Err(BatchPutReserveStageError::terminal(StoreError::Conflict(
-                        format!("object already exists for key {}", request.key),
-                    )));
-                }
                 // C++ Store always has a master-chosen segment. A masterless
                 // client can race peer announcements, so keep the local
                 // segment as a last resort instead of failing the whole put.
@@ -945,17 +958,9 @@ impl StoreClient {
                 );
                 pending.push(PendingBatchReservation {
                     tenant,
+                    scoped_key: ObjectKey::from_logical_id(&object_id),
                     object_id,
                     qos_tier: request.qos_tier,
-                    scoped_key: mooncake_store_core::ObjectKey::from_logical_id(&LogicalObjectId::new(
-                        NamespaceScope::with_defaults(
-                            object_ref.tenant,
-                            object_ref.domain,
-                            object_ref.object_set,
-                        ),
-                        object_ref.key,
-                    )),
-                    current,
                     value: request.value,
                     value_len: request.value_len,
                     checksum: request.checksum(),
@@ -979,8 +984,9 @@ impl StoreClient {
                     self.reserve_tenant_quota_for_put(
                         &entry.object_id,
                         &entry.scoped_key,
-                        entry.current.as_ref(),
+                        None,
                         entry.value_len,
+                        protected_keys,
                     )
                 };
                 match reserve_result {
@@ -990,7 +996,7 @@ impl StoreClient {
                     }
                     Err(error) => {
                         for reserved_index in reserved_indices {
-                            let _ = self.abort_tenant_quota_reservation(
+                            let _ = self.tenant_quota.abort(
                                 pending[reserved_index].quota_reservation.as_ref(),
                                 "batch_put_quota_reserve_failed",
                             );
@@ -1054,9 +1060,10 @@ impl StoreClient {
                 }
 
                 let round_results = self
-                    .reserve_storage_runtime_segments_batch(&round_requests)
+                    .reserve_storage_runtime_segments_batch_for_create(&round_requests, protected_keys)
                     .map_err(BatchPutReserveStageError::terminal)?;
                 let mut exhausted_candidates = 0usize;
+                let mut terminal_error = None;
                 for (((index, request), candidate), result) in round_indices
                     .into_iter()
                     .zip(round_requests)
@@ -1086,10 +1093,14 @@ impl StoreClient {
                             );
                         }
                         Err(error) => {
-                            release_pending(&pending, "batch_put_reserve_failed");
-                            return Err(BatchPutReserveStageError::terminal(error));
+                            // Account for later successes in the same RPC before releasing.
+                            terminal_error.get_or_insert(error);
                         }
                     }
+                }
+                if let Some(error) = terminal_error {
+                    release_pending(&pending, "batch_put_reserve_failed");
+                    return Err(BatchPutReserveStageError::terminal(error));
                 }
                 if exhausted_candidates == 0 {
                     continue;
@@ -1138,143 +1149,142 @@ impl StoreClient {
             }
             Ok(prepared)
         })();
-        let reserve_metrics_result = reserve_result
-            .as_ref()
-            .map(|prepared| prepared.len())
-            .map_err(|error| error.error.clone());
-        reserve_tracker.finish(&reserve_metrics_result, 0);
-        let prepared = match reserve_result {
-            Ok(prepared) => prepared,
-            Err(reserve_error) => {
-                let error = reserve_error.error;
-                if write_attempt < max_write_attempts
-                    && resolved_policy.required_preferred_segments.is_empty()
-                    && matches!(
-                        error,
-                        StoreError::Transport(_)
-                            | StoreError::NotFound(_)
-                            | StoreError::InvalidState(_)
-                    )
-                {
-                    let retry_delay = Self::batch_put_reserve_retry_delay(
-                        reserve_error.retry_reason,
-                        write_attempt,
-                    );
-                    if !retry_delay.is_zero() {
-                        sleep(retry_delay);
+            let reserve_metrics_result = reserve_result
+                .as_ref()
+                .map(|prepared| prepared.len())
+                .map_err(|error| error.error.clone());
+            reserve_tracker.finish(&reserve_metrics_result, 0);
+            let prepared = match reserve_result {
+                Ok(prepared) => prepared,
+                Err(reserve_error) => {
+                    let error = reserve_error.error;
+                    // When eviction skips the only replica, there may be no room
+                    // to reach the create CAS. Confirm conflicts on this path only.
+                    if matches!(error, StoreError::Allocator(_))
+                        || matches!(
+                            reserve_error.retry_reason,
+                            Some(
+                                BatchPutReserveRetryReason::NotEnoughWritableOwners
+                                    | BatchPutReserveRetryReason::ExhaustedCandidates
+                            )
+                        )
+                    {
+                        let keys = requests
+                            .iter()
+                            .map(|request| self.batch_put_object_key(request))
+                            .collect::<Vec<_>>();
+                        let current = self.route_ops().load_routes(&keys)?;
+                        if let Some(route) = current.into_iter().flatten().next() {
+                            return Err(StoreError::Conflict(format!(
+                                "object already exists for key {}",
+                                route.key.0
+                            )));
+                        }
                     }
-                    let _ = refresh_live_client_cache(
-                        self.metadata.as_ref(),
-                        &self.live_client_cache,
-                        "live_client_snapshot_batch_put_reserve_failure",
-                    );
-                    debug!(
-                        runtime = %self.lease.runtime,
-                        items = requests.len(),
-                        attempt = write_attempt,
-                        max_write_attempts,
-                        error = %error,
-                        "retrying batch put after transient placement reservation failure"
-                    );
-                    continue;
-                }
-                return Err(error);
-            }
-        };
-        let current_routes = if skip_publish_route_preload {
-            vec![None; prepared.len()]
-        } else {
-            let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes")
-                .attribute_u64("mooncake.item_count", prepared.len() as u64);
-            let route_keys = prepared
-                .iter()
-                .map(|entry| entry.scoped_key.clone())
-                .collect::<Vec<_>>();
-            let current_routes_result = self.route_ops().load_routes(&route_keys);
-            route_load_tracker.finish(&current_routes_result, 0);
-            match current_routes_result {
-                Ok(routes) => routes,
-                Err(error) => {
-                    release_prepared(&prepared, "batch_put_failed_before_publish");
+                    if write_attempt < max_write_attempts
+                        && resolved_policy.required_preferred_segments.is_empty()
+                        && matches!(
+                            error,
+                            StoreError::Transport(_)
+                                | StoreError::NotFound(_)
+                                | StoreError::InvalidState(_)
+                        )
+                    {
+                        let retry_delay = Self::batch_put_reserve_retry_delay(
+                            reserve_error.retry_reason,
+                            write_attempt,
+                        );
+                        if !retry_delay.is_zero() {
+                            sleep(retry_delay);
+                        }
+                        let _ = refresh_live_client_cache(
+                            &self.nodes,
+                            &self.live_client_cache,
+                            "live_client_snapshot_batch_put_reserve_failure",
+                        );
+                        debug!(
+                            runtime = %self.lease.runtime,
+                            items = requests.len(),
+                            attempt = write_attempt,
+                            max_write_attempts,
+                            error = %error,
+                            "retrying batch put after transient placement reservation failure"
+                        );
+                        continue;
+                    }
                     return Err(error);
                 }
-            }
-        };
-        let write_bytes = prepared
-            .iter()
-            .map(|entry| entry.value_len)
-            .sum::<usize>() as u64;
-        let total_target_count = prepared
-            .iter()
-            .map(|entry| entry.targets.len())
-            .sum::<usize>();
-        let remote_target_count = prepared
-            .iter()
-            .flat_map(|entry| entry.targets.iter())
-            .filter(|target| target.storage_runtime != self.lease.runtime)
-            .count();
-        let local_target_count = total_target_count.saturating_sub(remote_target_count);
-        let write_tracker = OperationTracker::new("batch_put_stage_write")
-            .attribute_u64("mooncake.item_count", prepared.len() as u64)
-            .attribute_u64("mooncake.replica_count", total_target_count as u64)
-            .attribute_u64("mooncake.local_target_count", local_target_count as u64)
-            .attribute_u64("mooncake.remote_target_count", remote_target_count as u64)
-            .input_bytes(write_bytes);
-        let has_remote_targets = prepared.iter().any(|entry| {
-            entry
-                .targets
+            };
+            let write_bytes = prepared.iter().map(|entry| entry.value_len).sum::<usize>() as u64;
+            let total_target_count = prepared
                 .iter()
-                .any(|target| target.storage_runtime != self.lease.runtime)
-        });
-        let write_result = {
-            let mut refreshed = false;
-            loop {
-                let attempt_result = (|| {
-                    struct RemoteBatchWrite<'a> {
-                        tenant: &'a str,
-                        value: Option<&'a [u8]>,
-                        value_len: usize,
-                        registered_source: Option<*mut c_void>,
-                        requests: Vec<RemoteBatchTarget>,
-                    }
+                .map(|entry| entry.targets.len())
+                .sum::<usize>();
+            let remote_target_count = prepared
+                .iter()
+                .flat_map(|entry| entry.targets.iter())
+                .filter(|target| target.storage_runtime != self.lease.runtime)
+                .count();
+            let local_target_count = total_target_count.saturating_sub(remote_target_count);
+            let write_tracker = OperationTracker::new("batch_put_stage_write")
+                .attribute_u64("mooncake.item_count", prepared.len() as u64)
+                .attribute_u64("mooncake.replica_count", total_target_count as u64)
+                .attribute_u64("mooncake.local_target_count", local_target_count as u64)
+                .attribute_u64("mooncake.remote_target_count", remote_target_count as u64)
+                .input_bytes(write_bytes);
+            let has_remote_targets = prepared.iter().any(|entry| {
+                entry
+                    .targets
+                    .iter()
+                    .any(|target| target.storage_runtime != self.lease.runtime)
+            });
+            let write_result = {
+                let mut refreshed = false;
+                loop {
+                    let attempt_result = (|| {
+                        struct RemoteBatchWrite<'a> {
+                            tenant: &'a str,
+                            value: Option<&'a [u8]>,
+                            value_len: usize,
+                            registered_source: Option<*mut c_void>,
+                            requests: Vec<RemoteBatchTarget>,
+                        }
 
-                    struct RemoteBatchTarget {
-                        owner: ClientRuntimeId,
-                        segment_name: SegmentName,
-                        segment: u64,
-                        offset: u64,
-                        length: u64,
-                        info: SegmentInfo,
-                    }
+                        struct RemoteBatchTarget {
+                            owner: ClientRuntimeId,
+                            segment_name: SegmentName,
+                            segment: u64,
+                            offset: u64,
+                            length: u64,
+                            info: SegmentInfo,
+                        }
 
-                    let mut routes = Vec::with_capacity(prepared.len());
-                    let mut remote_writes = Vec::new();
-                    let mut checked_runtimes = BTreeSet::new();
-                    for (entry, current) in prepared
-                        .iter()
-                        .zip(current_routes.iter().cloned())
-                    {
-                        let mut route_checksum = entry.checksum;
-                        let mut replicas = Vec::with_capacity(entry.targets.len());
-                        let mut remote_requests = Vec::new();
-                        for (priority, (target, reservation)) in entry
-                            .targets
-                            .iter()
-                            .zip(entry.reservations.iter())
-                            .enumerate()
-                        {
-                            let is_local = target.storage_runtime == self.lease.runtime
-                                && self
-                                    .state
-                                    .lock()
-                                    .memory_ref()
-                                    .map(|memory| memory.has_storage_segment(&target.segment_name))
-                                    .unwrap_or(false);
-                            let offset = if is_local {
-                                // NPU device sources cannot be hashed/copied on
-                                // the CPU; stage them into host memory once.
-                                let staged_source: Option<Vec<u8>> =
-                                    if entry.value.is_none() {
+                        let mut routes = Vec::with_capacity(prepared.len());
+                        let mut remote_writes = Vec::new();
+                        let mut checked_runtimes = BTreeSet::new();
+                        for entry in &prepared {
+                            let mut route_checksum = entry.checksum;
+                            let mut replicas = Vec::with_capacity(entry.targets.len());
+                            let mut remote_requests = Vec::new();
+                            for (priority, (target, reservation)) in entry
+                                .targets
+                                .iter()
+                                .zip(entry.reservations.iter())
+                                .enumerate()
+                            {
+                                let is_local = target.storage_runtime == self.lease.runtime
+                                    && self
+                                        .state
+                                        .lock()
+                                        .memory_ref()
+                                        .map(|memory| {
+                                            memory.has_storage_segment(&target.segment_name)
+                                        })
+                                        .unwrap_or(false);
+                                let offset = if is_local {
+                                    // NPU device sources cannot be hashed/copied on
+                                    // the CPU; stage them into host memory once.
+                                    let staged_source: Option<Vec<u8>> = if entry.value.is_none() {
                                         match entry.registered_source {
                                             Some(source)
                                                 if mooncake_store_rs_transport::ascend_pointer_is_device(
@@ -1295,275 +1305,283 @@ impl StoreClient {
                                     } else {
                                         None
                                     };
-                                let value: &[u8] = if let Some(value) = entry.value {
-                                    value
-                                } else if let Some(host) = staged_source.as_deref() {
-                                    host
-                                } else if let Some(source) = entry.registered_source {
-                                    unsafe {
-                                        slice::from_raw_parts(
-                                            source.cast::<u8>(),
-                                            entry.value_len,
-                                        )
-                                    }
-                                } else {
-                                    return Err(StoreError::InvalidState(format!(
+                                    let value: &[u8] = if let Some(value) = entry.value {
+                                        value
+                                    } else if let Some(host) = staged_source.as_deref() {
+                                        host
+                                    } else if let Some(source) = entry.registered_source {
+                                        unsafe {
+                                            slice::from_raw_parts(
+                                                source.cast::<u8>(),
+                                                entry.value_len,
+                                            )
+                                        }
+                                    } else {
+                                        return Err(StoreError::InvalidState(format!(
                                         "tenant={} key={} batch write has no host value or registered source",
                                         entry.tenant,
                                         entry.object_id.logical_key
                                     )));
-                                };
-                                if route_checksum.is_none() {
-                                    route_checksum = Some(payload_checksum(value));
-                                }
-                                let addr = {
-                                    let state = self.state.lock();
-                                    state.memory_ref()?.storage_address(
-                                        &target.segment_name,
-                                        reservation.offset_bytes as usize,
-                                    )?
-                                };
-                                unsafe {
-                                    ptr::copy_nonoverlapping(
-                                        value.as_ptr(),
-                                        addr.cast::<u8>(),
-                                        entry.value_len,
-                                    );
-                                }
-                                addr as u64
-                            } else {
-                                if target.storage_runtime != self.lease.runtime
-                                    && checked_runtimes.insert(target.storage_runtime.clone())
-                                {
-                                    self.ensure_remote_runtime_reachable(
-                                        &target.storage_runtime,
-                                        &target.segment_name.0,
-                                    )?;
-                                }
-                                let (handle, info) = {
-                                    let mut state = self.state.lock();
-                                    state.open_segment_with_info(
-                                        transport,
-                                        Self::transport_open_segment_name(
+                                    };
+                                    if route_checksum.is_none() {
+                                        route_checksum = Some(payload_checksum(value));
+                                    }
+                                    let addr = {
+                                        let state = self.state.lock();
+                                        state.memory_ref()?.storage_address(
                                             &target.segment_name,
-                                            target.transport_endpoint.as_deref(),
-                                        ),
-                                    )?
+                                            reservation.offset_bytes as usize,
+                                        )?
+                                    };
+                                    unsafe {
+                                        ptr::copy_nonoverlapping(
+                                            value.as_ptr(),
+                                            addr.cast::<u8>(),
+                                            entry.value_len,
+                                        );
+                                    }
+                                    addr as u64
+                                } else {
+                                    if target.storage_runtime != self.lease.runtime
+                                        && checked_runtimes.insert(target.storage_runtime.clone())
+                                    {
+                                        self.ensure_remote_runtime_reachable(
+                                            &target.storage_runtime,
+                                            &target.segment_name.0,
+                                        )?;
+                                    }
+                                    let (handle, info) = {
+                                        let mut state = self.state.lock();
+                                        state.open_segment_with_info(
+                                            transport,
+                                            Self::transport_open_segment_name(
+                                                &target.segment_name,
+                                                target.transport_endpoint.as_deref(),
+                                            ),
+                                        )?
+                                    };
+                                    let target_offset = Self::storage_target_offset(
+                                        &target.target_chunks,
+                                        &target.segment_name,
+                                        reservation.offset_bytes,
+                                        entry.value_len as u64,
+                                    )?;
+                                    remote_requests.push(RemoteBatchTarget {
+                                        owner: target.storage_runtime.clone(),
+                                        segment_name: target.segment_name.clone(),
+                                        segment: handle,
+                                        offset: target_offset,
+                                        length: entry.value_len as u64,
+                                        info,
+                                    });
+                                    target_offset
                                 };
-                                let target_offset = Self::storage_target_offset(
-                                    &target.target_chunks,
-                                    &target.segment_name,
-                                    reservation.offset_bytes,
-                                    entry.value_len as u64,
-                                )?;
-                                remote_requests.push(RemoteBatchTarget {
+                                replicas.push(ReplicaRoute {
                                     owner: target.storage_runtime.clone(),
                                     segment_name: target.segment_name.clone(),
-                                    segment: handle,
-                                    offset: target_offset,
+                                    allocation_id: Some(reservation.allocation_id),
+                                    offset: Some(offset),
+                                    segment_offset: reservation.offset_bytes,
                                     length: entry.value_len as u64,
-                                    info,
+                                    checksum: route_checksum,
+                                    tier: ReplicaTier::Dram,
+                                    priority: priority as u16,
                                 });
-                                target_offset
+                            }
+                            if !remote_requests.is_empty() {
+                                remote_writes.push(RemoteBatchWrite {
+                                    tenant: entry.value_tenant(),
+                                    value: entry.value,
+                                    value_len: entry.value_len,
+                                    registered_source: entry.registered_source,
+                                    requests: remote_requests,
+                                });
+                            }
+
+                            let mut route = ObjectRoute {
+                                key: entry.scoped_key.clone(),
+                                namespace: None,
+                                logical_key: None,
+                                canonical_key: None,
+                                sharing_scope: None,
+                                qos_tier: None,
+                                version: RouteVersion(1),
+                                state: RouteState::Active,
+                                compatibility: self.lease.compatibility.clone(),
+                                replicas,
+                                cold_backing: None,
+
+                                nof_backing: None,
+                                storage_policy: (!resolved_policy.storage_policy.is_default())
+                                    .then(|| Box::new(resolved_policy.storage_policy.clone())),
                             };
-                            replicas.push(ReplicaRoute {
-                                owner: target.storage_runtime.clone(),
-                                segment_name: target.segment_name.clone(),
-                                allocation_id: Some(reservation.allocation_id),
-                                offset: Some(offset),
-                                segment_offset: reservation.offset_bytes,
-                                length: entry.value_len as u64,
-                                checksum: route_checksum,
-                                tier: ReplicaTier::Dram,
-                                priority: priority as u16,
+                            mooncake_store_core::apply_route_identity(&mut route, &entry.object_id);
+                            route.qos_tier = Some(
+                                entry
+                                    .qos_tier
+                                    .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
+                                    .to_string(),
+                            );
+                            routes.push(PendingRoutePublish {
+                                key: entry.scoped_key.clone(),
+                                quota_reservation: entry.quota_reservation.clone(),
+                                route,
                             });
                         }
-                        if !remote_requests.is_empty() {
-                            remote_writes.push(RemoteBatchWrite {
-                                tenant: entry.value_tenant(),
-                                value: entry.value,
-                                value_len: entry.value_len,
-                                registered_source: entry.registered_source,
-                                requests: remote_requests,
-                            });
-                        }
-
-                        // A protected route must conflict instead of authorizing an overwrite.
-                        // Reuse the preloaded route and the existing create-only CAS path.
-                        let expected_version = current
-                            .as_ref()
-                            .filter(|route| !route.is_hard_pinned())
-                            .map(|route| route.version);
-                        let next_version = current
-                            .as_ref()
-                            .map(|route| route.version.next())
-                            .unwrap_or(RouteVersion(1));
-                        let mut route = ObjectRoute {
-                            key: entry.scoped_key.clone(),
-                            namespace: None,
-                            logical_key: None,
-                            canonical_key: None,
-                            sharing_scope: None,
-                            qos_tier: None,
-                            version: next_version,
-                            state: RouteState::Active,
-                            compatibility: self.lease.compatibility.clone(),
-                            replicas,
-                            cold_backing: None,
-
-                            nof_backing: None,
-                            storage_policy: (!resolved_policy.storage_policy.is_default())
-                                .then(|| Box::new(resolved_policy.storage_policy.clone())),
-                        };
-                        mooncake_store_core::apply_route_identity(&mut route, &entry.object_id);
-                        route.qos_tier = Some(
-                            entry
-                                .qos_tier
-                                .unwrap_or(mooncake_store_core::DEFAULT_QOS_TIER)
-                                .to_string(),
-                        );
-                        routes.push(PendingRoutePublish {
-                            key: entry.scoped_key.clone(),
-                            expected_version,
-                            previous: current,
-                            quota_reservation: entry.quota_reservation.clone(),
-                            route,
+                        let mut remote_order = (0..remote_writes.len()).collect::<Vec<_>>();
+                        remote_order.sort_by(|left, right| {
+                            remote_writes[*left]
+                                .tenant
+                                .cmp(remote_writes[*right].tenant)
                         });
-                    }
-            let mut remote_order = (0..remote_writes.len()).collect::<Vec<_>>();
-            remote_order.sort_by(|left, right| {
-                remote_writes[*left].tenant.cmp(remote_writes[*right].tenant)
-            });
-            let mut group_start = 0usize;
-            while group_start < remote_order.len() {
-                let tenant = remote_writes[remote_order[group_start]].tenant;
-                let same_tenant_end = remote_order[group_start..]
-                    .iter()
-                    .position(|index| remote_writes[*index].tenant != tenant)
-                    .map(|offset| group_start + offset)
-                    .unwrap_or(remote_order.len());
-                let fairness_item_limit = self.fairness_max_remote_batch_items_per_tenant();
-                let burst_item_limit = self.shaping_max_remote_batch_burst_items();
-                let byte_limit = self.shaping_max_remote_batch_bytes();
-                let mut cursor = group_start;
-                while cursor < same_tenant_end {
-                    let remaining_items = same_tenant_end - cursor;
-                    let item_limit = fairness_item_limit
-                        .unwrap_or(remaining_items)
-                        .min(burst_item_limit.unwrap_or(remaining_items))
-                        .max(1)
-                        .min(remaining_items);
-                    let window = &remote_order[cursor..cursor + item_limit];
-                    let mut planned_bytes = 0u64;
-                    let mut yielded = 0usize;
-                    let mut scratch_items = window.iter().map_while(|&index| {
-                        let write = &remote_writes[index];
-                        let write_remote_bytes = write
-                            .requests
-                            .iter()
-                            .map(|request| request.length)
-                            .sum::<u64>();
-                        if let Some(max_bytes) = byte_limit {
-                            if yielded > 0
-                                && planned_bytes.saturating_add(write_remote_bytes)
-                                    > max_bytes as u64
-                            {
-                                return None;
-                            }
-                        }
-                        yielded += 1;
-                        planned_bytes = planned_bytes.saturating_add(write_remote_bytes);
-                        Some(write.registered_source.is_none().then_some(write.value_len))
-                    });
-                    let (accepted_count, scratch) = {
-                        let state = self.state.lock();
-                        state.memory_ref()?.plan_scratch_batch(&mut scratch_items)?
-                    };
-                    let selected = &window[..accepted_count];
-                    let remote_bytes: u64 = if accepted_count == yielded {
-                        planned_bytes
-                    } else {
-                        selected
-                            .iter()
-                            .map(|&index| {
-                                remote_writes[index]
-                                    .requests
-                                    .iter()
-                                    .map(|request| request.length)
-                                    .sum::<u64>()
-                            })
-                            .sum()
-                    };
-                    let mut transfer_requests = Vec::new();
-                    let mut scratch_position = 0usize;
-                    for index in selected {
-                        let write = &remote_writes[*index];
-                        if let Some(source) = write.registered_source {
-                            for request in &write.requests {
-                                transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                    Opcode::Write,
-                                    request.segment,
-                                    request.offset,
-                                    source,
-                                    request.length,
-                                    &request.info,
-                                    transport.max_registration_bytes(),
-                                )?);
-                            }
-                        } else {
-                            let allocation = scratch
-                                .as_ref()
-                                .expect("scratch reservation should exist for staged writes")
-                                [scratch_position];
-                            let value = write.value.ok_or_else(|| {
+                        let mut group_start = 0usize;
+                        while group_start < remote_order.len() {
+                            let tenant = remote_writes[remote_order[group_start]].tenant;
+                            let same_tenant_end = remote_order[group_start..]
+                                .iter()
+                                .position(|index| remote_writes[*index].tenant != tenant)
+                                .map(|offset| group_start + offset)
+                                .unwrap_or(remote_order.len());
+                            let fairness_item_limit =
+                                self.fairness_max_remote_batch_items_per_tenant();
+                            let burst_item_limit = self.shaping_max_remote_batch_burst_items();
+                            let byte_limit = self.shaping_max_remote_batch_bytes();
+                            let mut cursor = group_start;
+                            while cursor < same_tenant_end {
+                                let remaining_items = same_tenant_end - cursor;
+                                let item_limit = fairness_item_limit
+                                    .unwrap_or(remaining_items)
+                                    .min(burst_item_limit.unwrap_or(remaining_items))
+                                    .max(1)
+                                    .min(remaining_items);
+                                let window = &remote_order[cursor..cursor + item_limit];
+                                let mut planned_bytes = 0u64;
+                                let mut yielded = 0usize;
+                                let mut scratch_items = window.iter().map_while(|&index| {
+                                    let write = &remote_writes[index];
+                                    let write_remote_bytes = write
+                                        .requests
+                                        .iter()
+                                        .map(|request| request.length)
+                                        .sum::<u64>();
+                                    if let Some(max_bytes) = byte_limit {
+                                        if yielded > 0
+                                            && planned_bytes.saturating_add(write_remote_bytes)
+                                                > max_bytes as u64
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                    yielded += 1;
+                                    planned_bytes =
+                                        planned_bytes.saturating_add(write_remote_bytes);
+                                    Some(
+                                        write
+                                            .registered_source
+                                            .is_none()
+                                            .then_some(write.value_len),
+                                    )
+                                });
+                                let (accepted_count, scratch) = {
+                                    let state = self.state.lock();
+                                    state.memory_ref()?.plan_scratch_batch(&mut scratch_items)?
+                                };
+                                let selected = &window[..accepted_count];
+                                let remote_bytes: u64 = if accepted_count == yielded {
+                                    planned_bytes
+                                } else {
+                                    selected
+                                        .iter()
+                                        .map(|&index| {
+                                            remote_writes[index]
+                                                .requests
+                                                .iter()
+                                                .map(|request| request.length)
+                                                .sum::<u64>()
+                                        })
+                                        .sum()
+                                };
+                                let mut transfer_requests = Vec::new();
+                                let mut scratch_position = 0usize;
+                                for index in selected {
+                                    let write = &remote_writes[*index];
+                                    if let Some(source) = write.registered_source {
+                                        for request in &write.requests {
+                                            transfer_requests.extend(
+                                                Self::target_buffer_transfer_requests(
+                                                    Opcode::Write,
+                                                    request.segment,
+                                                    request.offset,
+                                                    source,
+                                                    request.length,
+                                                    &request.info,
+                                                    transport.max_registration_bytes(),
+                                                )?,
+                                            );
+                                        }
+                                    } else {
+                                        let allocation = scratch.as_ref().expect(
+                                            "scratch reservation should exist for staged writes",
+                                        )[scratch_position];
+                                        let value = write.value.ok_or_else(|| {
                                 StoreError::Unsupported(format!(
                                     "tenant={tenant} non-host-readable registered source requires direct registered transfer"
                                 ))
                             })?;
-                            copy_into_region(allocation, value);
-                            for request in &write.requests {
-                                transfer_requests.extend(Self::target_buffer_transfer_requests(
-                                    Opcode::Write,
-                                    request.segment,
-                                    request.offset,
-                                    allocation.addr,
-                                    request.length,
-                                    &request.info,
-                                    transport.max_registration_bytes(),
-                                )?);
-                            }
-                            scratch_position += 1;
-                        }
-                    }
-                    let mut target_parts = selected
-                        .iter()
-                        .flat_map(|index| {
-                            remote_writes[*index].requests.iter().map(|request| {
-                                format!("{}:{}", request.owner, request.segment_name.0)
-                            })
-                        })
-                        .take(8)
-                        .collect::<Vec<_>>();
-                    let target_count = selected
-                        .iter()
-                        .map(|index| remote_writes[*index].requests.len())
-                        .sum::<usize>();
-                    if target_count > target_parts.len() {
-                        target_parts.push(format!("+{} more", target_count - target_parts.len()));
-                    }
-                    let target_summary = target_parts.join(",");
-                    let batch_id = transport.allocate_batch(transfer_requests.len())?;
-                    let request_deadline =
-                        self.request_deadline_for_transfer(remote_bytes, transfer_requests.len());
-                    let hints = self.remote_batch_hints(
-                        tenant,
-                        remote_bytes,
-                        TransferPacingMode::ThroughputOptimized,
-                    );
-                    let submit_result =
-                        transport.submit_with_hints(batch_id, &transfer_requests, &hints);
-                    if let Err(error) = submit_result {
-                        eprintln!(
+                                        copy_into_region(allocation, value);
+                                        for request in &write.requests {
+                                            transfer_requests.extend(
+                                                Self::target_buffer_transfer_requests(
+                                                    Opcode::Write,
+                                                    request.segment,
+                                                    request.offset,
+                                                    allocation.addr,
+                                                    request.length,
+                                                    &request.info,
+                                                    transport.max_registration_bytes(),
+                                                )?,
+                                            );
+                                        }
+                                        scratch_position += 1;
+                                    }
+                                }
+                                let mut target_parts = selected
+                                    .iter()
+                                    .flat_map(|index| {
+                                        remote_writes[*index].requests.iter().map(|request| {
+                                            format!("{}:{}", request.owner, request.segment_name.0)
+                                        })
+                                    })
+                                    .take(8)
+                                    .collect::<Vec<_>>();
+                                let target_count = selected
+                                    .iter()
+                                    .map(|index| remote_writes[*index].requests.len())
+                                    .sum::<usize>();
+                                if target_count > target_parts.len() {
+                                    target_parts.push(format!(
+                                        "+{} more",
+                                        target_count - target_parts.len()
+                                    ));
+                                }
+                                let target_summary = target_parts.join(",");
+                                let batch_id = transport.allocate_batch(transfer_requests.len())?;
+                                let request_deadline = self.request_deadline_for_transfer(
+                                    remote_bytes,
+                                    transfer_requests.len(),
+                                );
+                                let hints = self.remote_batch_hints(
+                                    tenant,
+                                    remote_bytes,
+                                    TransferPacingMode::ThroughputOptimized,
+                                );
+                                let submit_result = transport.submit_with_hints(
+                                    batch_id,
+                                    &transfer_requests,
+                                    &hints,
+                                );
+                                if let Err(error) = submit_result {
+                                    eprintln!(
                             "[mooncake-store] remote batch put submit failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} targets={} error={}",
                             self.lease.runtime,
                             batch_id,
@@ -1574,23 +1592,25 @@ impl StoreClient {
                             target_summary,
                             error
                         );
-                        let _ = transport.free_batch(batch_id);
-                        return Err(error);
-                    }
-                    let request_timeout_ms = request_deadline
-                        .instant()
-                        .saturating_duration_since(Instant::now())
-                        .as_millis();
-                    let wait_result = wait_for_batch_completion_detailed(
-                        transport,
-                        batch_id,
-                        self.transfer_stall_timeout,
-                        request_deadline.instant(),
-                    );
-                    let free_result = transport.free_batch(batch_id);
-                    if let Err(error) = wait_result {
-                        let store_error = StoreError::from(error.clone());
-                        eprintln!(
+                                    let _ = transport.free_batch(batch_id);
+                                    return Err(error);
+                                }
+                                let request_timeout_ms = request_deadline
+                                    .instant()
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis();
+                                let wait_result = self.wait_for_peer_batch(
+                                    transport,
+                                    batch_id,
+                                    selected.iter().flat_map(|&i| {
+                                        remote_writes[i].requests.iter().map(|target| &target.owner)
+                                    }),
+                                    request_deadline,
+                                );
+                                let free_result = transport.free_batch(batch_id);
+                                if let Err(error) = wait_result {
+                                    let store_error = StoreError::from(error.clone());
+                                    eprintln!(
                             "[mooncake-store] remote batch put wait failed runtime={} batch_id={} tenant={} items={} transfers={} bytes={} stall_timeout_ms={} request_timeout_ms={} mark_suspect={} targets={} error={}",
                             self.lease.runtime,
                             batch_id,
@@ -1604,32 +1624,32 @@ impl StoreClient {
                             target_summary,
                             store_error
                         );
-                        return Err(store_error);
-                    }
-                    free_result?;
-                    registry::record_transport_bytes("write", "storage", remote_bytes);
-                    cursor += selected.len();
-                }
-                group_start = same_tenant_end;
-            }
-                    Ok(routes)
-                })();
-                match attempt_result {
-                    Ok(routes) => break Ok(routes),
-                    Err(error) if !refreshed && remote_segment_cache_stale(&error) => {
-                        for entry in &prepared {
-                            self.invalidate_remote_write_segments(&entry.targets);
+                                    return Err(store_error);
+                                }
+                                free_result?;
+                                registry::record_transport_bytes("write", "storage", remote_bytes);
+                                cursor += selected.len();
+                            }
+                            group_start = same_tenant_end;
                         }
-                        refreshed = true;
-                        debug!(
-                            runtime = %self.lease.runtime,
-                            items = prepared.len(),
-                            error = %error,
-                            "retrying batch put after refreshing cached remote segment handles"
-                        );
+                        Ok(routes)
+                    })();
+                    match attempt_result {
+                        Ok(routes) => break Ok(routes),
+                        Err(error) if !refreshed && remote_segment_cache_stale(&error) => {
+                            for entry in &prepared {
+                                self.invalidate_remote_write_segments(&entry.targets);
+                            }
+                            refreshed = true;
+                            debug!(
+                                runtime = %self.lease.runtime,
+                                items = prepared.len(),
+                                error = %error,
+                                "retrying batch put after refreshing cached remote segment handles"
+                            );
+                        }
+                        Err(error) => break Err(error),
                     }
-                    Err(error) => break Err(error),
-                }
                 }
             };
             write_tracker.finish(&write_result, 0);
@@ -1677,27 +1697,26 @@ impl StoreClient {
             };
         };
 
-        let (mut routes, prepared) = (routes, prepared);
-        let cas_requests = routes
+        let mut cas_requests = routes
             .iter()
-            .map(|pending| RouteCasRequest {
+            .map(|pending| RouteUpdate {
                 key: pending.key.clone(),
-                expected: pending.expected_version,
+                expected: None,
                 next: Some(pending.route.clone()),
             })
             .collect::<Vec<_>>();
         let cas_tracker = OperationTracker::new("batch_put_stage_route_cas");
         let publish_started = Instant::now();
-        let cas_results_result = self.route_ops().publish_routes(&cas_requests);
+        let cas_results_result = self
+            .route_ops()
+            .publish_put_batch(self.route_control, &mut cas_requests);
         registry::record_replication_publish(
             match &cas_results_result {
                 Ok(results) if results.iter().any(|result| result.is_err()) => "error",
-                Ok(results) if results.iter().any(|result| {
-                    result
-                        .as_ref()
-                        .ok()
-                        .is_some_and(|cas| !cas.applied)
-                }) =>
+                Ok(results)
+                    if results
+                        .iter()
+                        .any(|result| result.as_ref().ok().is_some_and(|cas| !cas.applied)) =>
                 {
                     "conflict"
                 }
@@ -1708,186 +1727,30 @@ impl StoreClient {
             publish_started.elapsed(),
         );
         cas_tracker.finish(&cas_results_result, 0);
-        let mut cas_results = match cas_results_result {
+        let cas_results = match cas_results_result {
             Ok(results) => results,
             Err(error) => {
-                retain_prepared_after_unknown_route_publish(
-                    &prepared,
-                    "batch_put_route_compare_and_swap_outcome_unknown",
-                );
+                for entry in &prepared {
+                    self.handle_route_publish_error(
+                        &error,
+                        &entry.reservations,
+                        entry.quota_reservation.as_ref(),
+                        "batch_put_route_compare_and_swap_outcome_unknown",
+                    );
+                }
                 return Ok(vec![Err(error); requests.len()]);
             }
         };
-        let mut floor_retry_requests = Vec::new();
-        let mut floor_retry_indices = Vec::new();
-        for (index, result) in cas_results.iter().enumerate() {
-            let pending = &routes[index];
-            if let Ok(cas) = result {
-                if !cas.applied && pending.expected_version.is_none() && cas.current.is_none() {
-                    if cas.delete_version.is_none() && cas.version_floor.is_some() {
-                        registry::record_delete_marker_event("legacy_floor_retry", 1);
-                    }
-                    let retry_version = cas
-                        .delete_version
-                        .or(cas.version_floor)
-                        .map(|version| version.next())
-                        .unwrap_or_else(|| {
-                            let keys = &[routes[index].key.clone()];
-                            let current = vec![None; 1];
-                            next_route_versions(&current, &self.route_ops(), keys)[0]
-                        });
-                    if retry_version > routes[index].route.version {
-                        routes[index].route.version = retry_version;
-                        floor_retry_indices.push(index);
-                        floor_retry_requests.push(RouteCasRequest {
-                            key: routes[index].key.clone(),
-                            expected: None,
-                            next: Some(routes[index].route.clone()),
-                        });
-                    }
-                }
-            }
-        }
-        if !floor_retry_requests.is_empty() {
-            debug!(
-                runtime = %self.lease.runtime,
-                items = floor_retry_requests.len(),
-                "floor retry: using version_floor from CAS response for version correction"
-            );
-            let retry_tracker =
-                OperationTracker::new("batch_put_stage_route_cas_floor_retry");
-            let retry_result = self.route_ops().publish_routes(&floor_retry_requests);
-            retry_tracker.finish(&retry_result, 0);
-            let retry_results = match retry_result {
-                Ok(results) => results,
-                Err(error) => vec![Err(error); floor_retry_indices.len()],
-            };
-            for (index, result) in floor_retry_indices.into_iter().zip(retry_results) {
-                cas_results[index] = result;
-            }
-        }
-        let route_namespace = self.metadata.route_namespace();
-        let readable_filter_active =
-            mooncake_store_route::is_readable_filter_active(&route_namespace);
-        let mut stale_conflict_count = 0usize;
-        let stale_overwrite_indices = cas_results
-            .iter()
-            .enumerate()
-            .filter_map(|(index, result)| match result {
-                Ok(cas) if !cas.applied && routes[index].expected_version.is_none() => {
-                    cas.current.as_ref().and_then(|current| {
-                        stale_conflict_count += 1;
-                        if !current.is_hard_pinned()
-                            && !resolved_policy.storage_policy.with_hard_pin
-                            && !mooncake_store_route::route_has_readable_replicas(
-                            &route_namespace,
-                            current,
-                        ) {
-                            Some((index, current.version))
-                        } else {
-                            None
-                        }
-                    })
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if stale_conflict_count > 0 && stale_overwrite_indices.is_empty() {
-            warn!(
-                runtime = %self.lease.runtime,
-                stale_conflict_count,
-                readable_filter_active,
-                "stale route conflicts detected but all routes appear readable; stale overwrite skipped"
-            );
-        }
-        if !stale_overwrite_indices.is_empty() {
-            let mut retry_requests = Vec::new();
-            let mut retry_indices = Vec::new();
-            for (index, stale_version) in &stale_overwrite_indices {
-                routes[*index].route.version = stale_version.next();
-                routes[*index].expected_version = Some(*stale_version);
-                retry_indices.push(*index);
-                retry_requests.push(RouteCasRequest {
-                    key: routes[*index].key.clone(),
-                    expected: Some(*stale_version),
-                    next: Some(routes[*index].route.clone()),
-                });
-            }
-            let retry_tracker =
-                OperationTracker::new("batch_put_stage_route_cas_stale_overwrite");
-            let retry_result = self.route_ops().publish_routes(&retry_requests);
-            retry_tracker.finish(&retry_result, 0);
-            match retry_result {
-                Ok(results) => {
-                    let mut fallback_indices = Vec::new();
-                    let mut fallback_floors = Vec::new();
-                    for (index, result) in retry_indices.into_iter().zip(results) {
-                        match &result {
-                            Ok(cas) if !cas.applied && cas.current.is_none() => {
-                                routes[index].expected_version = None;
-                                fallback_indices.push(index);
-                                fallback_floors.push(cas.delete_version.or(cas.version_floor));
-                            }
-                            _ => {
-                                cas_results[index] = result;
-                            }
-                        }
-                    }
-                    if !fallback_indices.is_empty() {
-                        let fallback_requests = fallback_indices
-                            .iter()
-                            .zip(fallback_floors)
-                            .map(|(index, floor)| {
-                                let version = floor
-                                    .map(|f| f.next())
-                                    .unwrap_or_else(|| {
-                                        let keys = &[routes[*index].key.clone()];
-                                        let current = vec![None; 1];
-                                        next_route_versions(&current, &self.route_ops(), keys)[0]
-                                    });
-                                routes[*index].route.version = version;
-                                RouteCasRequest {
-                                    key: routes[*index].key.clone(),
-                                    expected: None,
-                                    next: Some(routes[*index].route.clone()),
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        let fallback_tracker = OperationTracker::new(
-                            "batch_put_stage_route_cas_stale_overwrite_fallback",
-                        );
-                        let fallback_result =
-                            self.route_ops().publish_routes(&fallback_requests);
-                        fallback_tracker.finish(&fallback_result, 0);
-                        match fallback_result {
-                            Ok(fallback_results) => {
-                                for (index, result) in
-                                    fallback_indices.into_iter().zip(fallback_results)
-                                {
-                                    cas_results[index] = result;
-                                }
-                            }
-                            Err(error) => {
-                                for index in fallback_indices {
-                                    cas_results[index] = Err(error.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    for (index, _) in stale_overwrite_indices {
-                        cas_results[index] = Err(error.clone());
-                    }
-                }
-            }
-        }
-
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
-        for ((index, pending), cas_result) in
-            routes.into_iter().enumerate().zip(cas_results)
+        for ((index, mut pending), (request, cas_result)) in routes
+            .into_iter()
+            .enumerate()
+            .zip(cas_requests.into_iter().zip(cas_results))
         {
+            pending.route = request
+                .next
+                .expect("batch publication has a proposed route");
             match cas_result {
                 Ok(cas) if cas.applied => {
                     let route = match self.finalize_published_route(
@@ -1904,9 +1767,6 @@ impl StoreClient {
                         }
                     };
                     self.storage_owner.track_route(&route);
-                    if let Some(previous) = pending.previous.as_ref() {
-                        self.schedule_reclaim_after_logical_remove(previous);
-                    }
                     statuses.push(Ok(route.clone()));
                     published.push(route);
                 }
@@ -1915,58 +1775,38 @@ impl StoreClient {
                         &prepared[index].reservations,
                         "batch_put_route_compare_and_swap_conflict",
                     );
-                    let _ = self.abort_tenant_quota_reservation(
+                    let _ = self.tenant_quota.abort(
                         prepared[index].quota_reservation.as_ref(),
                         "batch_put_route_compare_and_swap_conflict",
                     );
                     let mut acceptance_error = None;
-                    let accepted_current = match conflict_policy {
-                        BatchPutRouteConflictPolicy::AcceptExistingActiveRoute => {
-                            if let Some(current) = cas.current.filter(|route| {
-                                route.state == RouteState::Active
-                                    && (!(route.is_hard_pinned()
-                                        || resolved_policy.storage_policy.with_hard_pin)
-                                        || self.existing_snapshot_matches(
-                                            route,
-                                            &resolved_policy.storage_policy,
-                                            prepared[index].value_len,
-                                        ))
-                                    && mooncake_store_route::route_has_readable_replicas(
-                                        &route_namespace,
-                                        route,
-                                    )
-                            }) {
-                                Some(current)
-                            } else {
-                                match self
-                                    .query_routes_by_object_keys_bounded(std::slice::from_ref(
-                                        &pending.key,
-                                    ))
-                                    .and_then(|routes| {
-                                        Self::expect_exactly_one(routes, "route recheck")
-                                    }) {
-                                    Ok(Some(current))
-                                        if current.state == RouteState::Active
-                                            && (!(current.is_hard_pinned()
-                                                || resolved_policy.storage_policy.with_hard_pin)
-                                                || self.existing_snapshot_matches(
-                                                    &current,
-                                                    &resolved_policy.storage_policy,
-                                                    prepared[index].value_len,
-                                                ))
-                                            && mooncake_store_route::route_has_readable_replicas(
-                                                &route_namespace,
-                                                &current,
-                                            ) => Some(current),
-                                    Ok(_) => None,
-                                    Err(error) => {
-                                        acceptance_error.get_or_insert(error);
-                                        None
-                                    }
+                    let accepted_current = if resolved_policy.storage_policy.with_hard_pin {
+                        let candidate = if let Some(current) = cas.current {
+                            Some(current)
+                        } else {
+                            match self
+                                .query_routes_by_object_keys_bounded(std::slice::from_ref(
+                                    &pending.key,
+                                ))
+                                .and_then(|routes| {
+                                    Self::expect_exactly_one(routes, "route recheck")
+                                }) {
+                                Ok(current) => current,
+                                Err(error) => {
+                                    acceptance_error.get_or_insert(error);
+                                    None
                                 }
                             }
-                        }
-                        _ => None,
+                        };
+                        candidate.filter(|current| {
+                            self.existing_snapshot_matches(
+                                current,
+                                &resolved_policy.storage_policy,
+                                prepared[index].value_len,
+                            )
+                        })
+                    } else {
+                        None
                     };
                     match accepted_current {
                         Some(current) => {
@@ -1983,7 +1823,7 @@ impl StoreClient {
                         None => {
                             statuses.push(Err(acceptance_error.unwrap_or_else(|| {
                                 StoreError::Conflict(format!(
-                                    "route update lost race for key {}",
+                                    "object already exists for key {}",
                                     pending.key.0
                                 ))
                             })));
@@ -1991,11 +1831,9 @@ impl StoreClient {
                     }
                 }
                 Err(error) => {
-                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                    self.handle_route_publish_error(
+                        &error,
                         &prepared[index].reservations,
-                        "batch_put_route_compare_and_swap_outcome_unknown",
-                    );
-                    let _ = self.abort_tenant_quota_reservation(
                         prepared[index].quota_reservation.as_ref(),
                         "batch_put_route_compare_and_swap_outcome_unknown",
                     );
@@ -2007,17 +1845,44 @@ impl StoreClient {
         Ok(statuses)
     }
 
-    fn validate_unique_requests(&self, requests: &[BatchPutItem<'_>]) -> Result<()> {
+    pub(super) fn validate_unique_requests(
+        &self,
+        requests: &[BatchPutItem<'_>],
+    ) -> Result<Vec<ObjectKey>> {
         let mut seen = std::collections::BTreeSet::new();
         for request in requests {
-            let tenant = request.tenant.unwrap_or(self.default_tenant());
-            let key = format!("{tenant}::{}", request.key);
+            let key = self.batch_put_object_key(request);
             if !seen.insert(key.clone()) {
                 return Err(StoreError::Conflict(format!(
-                    "batch_put contains duplicate scoped key {key}"
+                    "batch_put contains duplicate scoped key {}",
+                    key.0
                 )));
             }
         }
-        Ok(())
+        Ok(seen.into_iter().collect())
+    }
+
+    fn batch_put_object_key(&self, request: &BatchPutItem<'_>) -> ObjectKey {
+        self.batch_scoped_key(
+            request.tenant,
+            request.domain,
+            request.object_set,
+            request.key,
+        )
+    }
+
+    pub(super) fn batch_scoped_key(
+        &self,
+        tenant: Option<&str>,
+        domain: Option<&str>,
+        object_set: Option<&str>,
+        key: &str,
+    ) -> ObjectKey {
+        let scope = NamespaceScope::with_defaults(
+            tenant.or(Some(self.default_tenant())),
+            domain,
+            object_set,
+        );
+        ObjectKey::from_scope(&scope, key)
     }
 }

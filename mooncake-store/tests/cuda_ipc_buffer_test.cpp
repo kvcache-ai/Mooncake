@@ -1,4 +1,4 @@
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -29,7 +29,9 @@ bool Transfer(int fd, T &value, bool writing) {
 int Import(int fd) {
     // This process was forked before the exporter made any CUDA calls.
     int count = 0;
-    if (cuDeviceGetCount(&count) != CUDA_ERROR_NOT_INITIALIZED) return 1;
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetCount)(&count) !=
+        CUDA_ERROR_NOT_INITIALIZED)
+        return 1;
     mooncake::CudaIpcBufferHandle handle;
     if (!Transfer(fd, handle, false)) return 77;
     auto mapping = mooncake::device::CudaIpcBufferMapping::Open(handle);

@@ -9,6 +9,11 @@
 
 namespace mooncake::test {
 
+ErrorCode MasterServiceTestPeer::PrepareBatchOpLogBackendForTesting(
+    std::shared_ptr<HaKvBackend> backend) {
+    return service_.ha_journal_.Prepare(std::move(backend));
+}
+
 ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {
     // Explicit test injection keeps the zero-view fixture API. A configured
@@ -72,11 +77,11 @@ size_t MasterServiceTestPeer::HttpMetadataCleanupQueueSizeForTesting() const {
 void MasterServiceTestPeer::RunTenantEvictForTesting() {
     // The policy throttles its pass; a test asks for one now.
     service_.tenant_quota_policy_->next_eviction_check_ = {};
-    service_.tenant_quota_policy_->OnMaintenance();
+    service_.RunTenantEviction();
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
-    service_.kv_track_tenant_epochs_ = enabled;
+    service_.kv_event_publisher_.SetEpochTrackingForTesting(enabled);
 }
 
 void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
@@ -85,12 +90,11 @@ void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedPublishedForTesting() const {
-    return service_.kv_cleared_published_.load(std::memory_order_relaxed);
+    return service_.kv_event_publisher_.cleared_published_count();
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedSuppressedForTesting() const {
-    return service_.kv_cleared_suppressed_by_epoch_.load(
-        std::memory_order_relaxed);
+    return service_.kv_event_publisher_.cleared_suppressed_count();
 }
 
 void MasterServiceTestPeer::SetNoFProbeFnForTesting(

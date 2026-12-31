@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-*'
+      - 'v*-rc*'
+      - 'v*-alpha*'
+      - 'v*-beta*'
+      - 'v*-pre*'
   workflow_dispatch:
     inputs:
       tag:
@@ -11,7 +16,7 @@ on:
         # variant in scripts/build_wheel.sh, i.e. this PR onward) can be built.
         # Tags predating ROCm support are rejected by the guard below, since
         # they would produce a mislabeled default-named wheel.
-        description: 'Release tag to (re)build the ROCm wheel for (must contain HIP_BUILD support)'
+        description: 'Release or pre-release tag to (re)build ROCm wheels for (must contain HIP_BUILD support)'
         required: true
         type: string
 
@@ -21,7 +26,6 @@ concurrency:
 
 jobs:
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
     runs-on: ubuntu-22.04
     # ROCm 7.2 dev image: matches the upstream vllm/vllm-openai-rocm and sglang
     # ROCm images. hipcc/HIP/hsa-runtime are present; no GPU needed to compile.
@@ -31,6 +35,7 @@ jobs:
       contents: write
 
     strategy:
+      fail-fast: false
       max-parallel: 2
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
@@ -79,8 +84,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "${RELEASE_TAG}" != v* || "${RELEASE_TAG}" == *-* ]]; then
-            echo "::error::Backfill tag must be a stable release tag starting with v"
+          if [[ "${RELEASE_TAG}" != v* || ( "${RELEASE_TAG}" == *-* && ! "${RELEASE_TAG}" =~ ^v.+-(rc|alpha|beta|pre) ) ]]; then
+            echo "::error::Tag must be a stable release tag (vX.Y.Z) or pre-release tag (vX.Y.Z-rcN/alphaN/betaN/preN)"
             exit 1
           fi
           git check-ref-format "refs/tags/${RELEASE_TAG}"
@@ -130,6 +135,19 @@ jobs:
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
           echo "PYTHON_BIN=${PYTHON_BIN}" >> "$GITHUB_ENV"
+
+      - name: Patch wheel version for pre-release
+        if: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          "${PYTHON_BIN}" -c "import packaging" 2>/dev/null || "${PYTHON_BIN}" -m pip install --quiet packaging
+          VERSION="$("${PYTHON_BIN}" scripts/ci/testpypi_wheel_gate.py normalize-version --tag "${RELEASE_TAG}")"
+          sed -i "s/^version = \"[^\"]*\"$/version = \"${VERSION}\"/" mooncake-wheel/pyproject.toml
+          grep -Fxq "version = \"${VERSION}\"" mooncake-wheel/pyproject.toml
+          echo "Patched mooncake-wheel/pyproject.toml version to: ${VERSION}"
 
       - name: Install dependencies
         shell: bash
@@ -235,7 +253,7 @@ jobs:
   # and could never reach the release upload. Split jobs let a transient GitHub
   # Release failure be retried on its own without republishing PyPI files.
   publish-pypi:
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     needs: build
     runs-on: ubuntu-22.04
     environment: pypi
@@ -271,7 +289,7 @@ jobs:
   publish-github-release:
     # Runs only after PyPI succeeds; can be re-run on its own if the GitHub
     # Release upload fails transiently, without touching the immutable PyPI files.
-    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-') }}
+    if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
     needs: publish-pypi
     runs-on: ubuntu-22.04
 
@@ -296,3 +314,25 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: mooncake-wheel/dist-release/*.whl
+
+  publish-prerelease:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          needs.build.result != 'skipped' &&
+          startsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, 'v') &&
+          (contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-rc') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-alpha') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-beta') ||
+           contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-pre')) }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_publish-prerelease-hardware.yaml
+    with:
+      tag-name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      label: ROCm
+      artifact-pattern: mooncake-wheel-rocm-*
+      expected-count: 5
+      build-result: ${{ needs.build.result }}
+      publish-testpypi: true
+    secrets: inherit

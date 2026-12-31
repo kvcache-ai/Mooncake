@@ -1,28 +1,28 @@
+use super::*;
+
 // ExtentStore-backed PersistentStorageBackend implementation.
-// Included via `include!()` at module level in extent_store_engine.rs.
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) struct ExtentStoreStorageBackend {
-    engine: ExtentStoreEngine,
-    manifest_log: ExtentStoreManifestLog,
+pub(in crate::client) struct ExtentStoreStorageBackend {
+    pub(super) engine: ExtentStoreEngine,
+    pub(super) manifest_log: ExtentStoreManifestLog,
     pinned_access_tracker: Mutex<ExtentStorePinnedAccessTracker>,
     pinned_buffer_pool: std::sync::Arc<ExtentStoreBufferPool>,
 }
 
 #[derive(Default)]
-struct ExtentStorePinnedAccessTracker {
-    last_batch: BTreeSet<String>,
+pub(super) struct ExtentStorePinnedAccessTracker {
+    pub(super) last_batch: BTreeSet<String>,
 }
 
 impl ExtentStoreStorageBackend {
-    pub(super) fn new(root: impl Into<std::path::PathBuf>) -> Result<Self> {
+    pub(in crate::client) fn new(root: impl Into<std::path::PathBuf>) -> Result<Self> {
         Self::new_with_segment_size(root, DEFAULT_EXTENT_STORE_SEGMENT_SIZE)
     }
 
     fn from_engine(engine: ExtentStoreEngine) -> Result<Self> {
-        let pinned_buffer_pool = std::sync::Arc::new(ExtentStoreBufferPool::new(
-            engine.io_counters.clone(),
-        ));
+        let pinned_buffer_pool =
+            std::sync::Arc::new(ExtentStoreBufferPool::new(engine.io_counters.clone()));
         let manifest_log = ExtentStoreManifestLog::open(&engine.root)?;
         Ok(Self {
             engine,
@@ -32,7 +32,7 @@ impl ExtentStoreStorageBackend {
         })
     }
 
-    fn new_with_segment_size(
+    pub(super) fn new_with_segment_size(
         root: impl Into<std::path::PathBuf>,
         segment_size: u64,
     ) -> Result<Self> {
@@ -41,10 +41,18 @@ impl ExtentStoreStorageBackend {
             segment_size,
         )?)
     }
+
+    #[cfg(test)]
+    pub(in crate::client) fn new_with_segment_size_for_test(
+        root: impl Into<std::path::PathBuf>,
+        segment_size: u64,
+    ) -> Result<Self> {
+        Self::new_with_segment_size(root, segment_size)
+    }
 }
 
 impl ExtentStoreStorageBackend {
-    fn write_manifest(&self, manifest: &ColdObjectManifest) -> Result<()> {
+    pub(super) fn write_manifest(&self, manifest: &ColdObjectManifest) -> Result<()> {
         self.manifest_log.append(manifest, false)
     }
 
@@ -52,7 +60,7 @@ impl ExtentStoreStorageBackend {
         self.manifest_log.append_all(manifests, false)
     }
 
-    fn remove_manifest(&self, object_locator: &str) -> Result<bool> {
+    pub(super) fn remove_manifest(&self, object_locator: &str) -> Result<bool> {
         self.manifest_log.mark_deleted(object_locator)?;
         Ok(true)
     }
@@ -62,12 +70,14 @@ impl ExtentStoreStorageBackend {
     /// tombstone may be missing, and promoting from that state would bring a
     /// deleted object back. Payloads stay on disk until the orphan sweep in the
     /// GC design decides their fate.
-    pub(super) fn scan_recovered_objects(
+    pub(in crate::client) fn scan_recovered_objects(
         &self,
         device: &ResolvedColdTierTarget,
     ) -> Result<(Vec<RecoveredColdObject>, bool)> {
         let mut recovered = Vec::new();
-        let scan = self.manifest_log.scan_with_integrity(&device.cold_tier_id)?;
+        let scan = self
+            .manifest_log
+            .scan_with_integrity(&device.cold_tier_id)?;
         let mut clean = scan.integrity == ManifestScanIntegrity::Clean;
         for manifest in scan.manifests {
             self.push_recovered_manifest(
@@ -89,9 +99,20 @@ impl ExtentStoreStorageBackend {
         if !ExtentStoreEngine::is_extent_store_locator(&manifest.object_locator) {
             return Ok(());
         }
-        match self.engine.contains(&manifest.object_locator, manifest.length) {
+        match self
+            .engine
+            .contains(&manifest.object_locator, manifest.length)
+        {
             Ok(true) => {}
-            Ok(false) | Err(StoreError::NotFound(_)) => return Ok(()),
+            Ok(false) | Err(StoreError::NotFound(_)) => {
+                if self
+                    .engine
+                    .payload_freed(&manifest.object_locator, manifest.length)?
+                {
+                    self.remove_manifest(&manifest.object_locator)?;
+                }
+                return Ok(());
+            }
             Err(error) => return Err(error),
         }
         recovered.push(RecoveredColdObject {
@@ -166,10 +187,8 @@ impl ExtentStoreStorageBackend {
             {
                 continue;
             }
-            let expected_file_name = format!(
-                "{}.bin",
-                encode_backend_component(&manifest.object_locator)
-            );
+            let expected_file_name =
+                format!("{}.bin", encode_backend_component(&manifest.object_locator));
             if path.file_name().and_then(|name| name.to_str()) != Some(expected_file_name.as_str())
             {
                 tracing::warn!(
@@ -184,7 +203,7 @@ impl ExtentStoreStorageBackend {
         Ok(clean)
     }
 
-    pub(super) fn contains_materialized(
+    pub(in crate::client) fn contains_materialized(
         &self,
         cold_backing: &mooncake_store_core::ColdBackingRoute,
     ) -> Result<bool> {
@@ -193,6 +212,50 @@ impl ExtentStoreStorageBackend {
         }
         self.engine
             .contains(&cold_backing.object_locator, cold_backing.length)
+    }
+
+    /// Appends a manifest record for each materialized route whose payload is
+    /// still on this device and whose locator is absent from the manifest.
+    ///
+    /// A tombstone counts as present. Appending a live record after it would
+    /// make the next clean scan promote an object the user already deleted.
+    /// A route whose payload is gone is left unchanged.
+    pub(in crate::client) fn rebuild_missing_manifests(
+        &self,
+        device_id: &str,
+        routes: &[ObjectRoute],
+    ) -> Result<u64> {
+        let recorded = self.manifest_log.recorded_locators()?;
+        let mut missing = Vec::new();
+        for route in routes {
+            let Some(backing) = route.cold_backing.as_ref() else {
+                continue;
+            };
+            if backing.cold_tier_id != device_id
+                || backing.state != mooncake_store_core::ColdBackingState::Materialized
+                || recorded.contains(&backing.object_locator)
+            {
+                continue;
+            }
+            match self.contains_materialized(backing) {
+                Ok(true) => missing.push(manifest_from_live_route(route, backing)),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        route_key = %route.key.0,
+                        object_locator = %backing.object_locator,
+                        %error,
+                        "extent store startup recovery: skipped a route while rebuilding its manifest"
+                    );
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let rebuilt = u64::try_from(missing.len()).unwrap_or(u64::MAX);
+        self.write_manifests(&missing)?;
+        Ok(rebuilt)
     }
 
     fn get_extent_object_pinned_with_owned_fallback(
@@ -216,7 +279,10 @@ impl ExtentStoreStorageBackend {
     ) -> Vec<Result<Option<ColdObjectPayload>>> {
         let mut buffers = Vec::with_capacity(reads.len());
         for read in reads {
-            match self.pinned_buffer_pool.lease(read.cold_backing.length as usize) {
+            match self
+                .pinned_buffer_pool
+                .lease(read.cold_backing.length as usize)
+            {
                 Ok(buffer) => buffers.push(buffer),
                 Err(error) => {
                     return std::iter::repeat_with(|| Err(error.clone()))
@@ -287,6 +353,22 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
             candidate_bytes: stats.dead_bytes.min(max_candidate_bytes),
             reclaimed_bytes: 0,
         })
+    }
+    fn wants_orphan_sweep(&self) -> bool {
+        true
+    }
+
+    fn orphan_sweep(
+        &self,
+        live: &crate::client::extent_store_format::ExtentStoreLiveIndex,
+        max_segments: usize,
+        not_written_after: std::time::SystemTime,
+    ) -> Result<Option<crate::client::extent_store_engine::ExtentStoreOrphanSweepStats>> {
+        Ok(Some(self.engine.orphan_sweep(
+            live,
+            max_segments,
+            not_written_after,
+        )))
     }
 
     fn profiling_counters(&self) -> Vec<(&'static str, u64)> {
@@ -473,7 +555,10 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
                 results[index] = self.get_object_pinned(read.cold_backing);
             }
         }
-        for (index, result) in extent_indices.into_iter().zip(self.engine.get_pinned_batch(&extent_reads)) {
+        for (index, result) in extent_indices
+            .into_iter()
+            .zip(self.engine.get_pinned_batch(&extent_reads))
+        {
             results[index] = match result {
                 Err(error) if extent_store_pinned_error_allows_owned_fallback(&error) => self
                     .get_object(reads[index].cold_backing)
@@ -531,7 +616,9 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
             with_disjoint_cold_read_buffers(reads, extent_indices, |extent_reads| {
                 record_stage("backend_build_extent_reads", disjoint_started.elapsed());
                 let engine_started = std::time::Instant::now();
-                let results = self.engine.get_batch_into_profiled(extent_reads, record_stage);
+                let results = self
+                    .engine
+                    .get_batch_into_profiled(extent_reads, record_stage);
                 record_stage("engine_get_batch_into", engine_started.elapsed());
                 results
             });
@@ -545,9 +632,8 @@ impl PersistentStorageBackend for ExtentStoreStorageBackend {
 
     fn delete_object(&self, cold_backing: &mooncake_store_core::ColdBackingRoute) -> Result<bool> {
         if ExtentStoreEngine::is_extent_store_locator(&cold_backing.object_locator) {
-            let deleted = self.engine.delete(&cold_backing.object_locator)?;
-            let _ = self.remove_manifest(&cold_backing.object_locator);
-            return Ok(deleted);
+            self.remove_manifest(&cold_backing.object_locator)?;
+            return self.engine.delete(&cold_backing.object_locator);
         }
         Ok(false)
     }

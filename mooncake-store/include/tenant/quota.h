@@ -65,6 +65,9 @@ class TenantQuotaAccount {
     // cannot be disabled, even while the write has charged nothing.
     TenantQuotaResult BeginWrite();
     void EndWrite();
+    uint64_t CompletedWrites() const {
+        return writes_finished_.load(std::memory_order_acquire);
+    }
 
     uint64_t ChargedBytes() const;
     uint64_t EffectiveQuotaBytes() const;
@@ -81,8 +84,10 @@ class TenantQuotaAccount {
 
     // Bit 63 closes admission; bits 0..62 contain charged bytes.
     alignas(64) std::atomic<uint64_t> charged_state_{kAdmissionClosed};
-    // Writes between BeginWrite and EndWrite.
-    std::atomic<uint64_t> writes_in_flight_{0};
+    // One increment per start and finish. Separate totals let deletion
+    // detect even a zero-charge write completed during the object lookup.
+    std::atomic<uint64_t> writes_started_{0};
+    std::atomic<uint64_t> writes_finished_{0};
 
     // Keep control-plane writes off the charged-state cache line.
     alignas(64) std::atomic<uint64_t> effective_quota_bytes_{0};
@@ -105,7 +110,9 @@ class TenantQuotaTable {
    public:
     TenantQuotaResult UpsertTenantPolicy(const TenantId& tenant_id,
                                          uint64_t requested_quota_bytes);
-    TenantQuotaResult DisableTenantPolicyIfEmpty(const TenantId& tenant_id);
+    TenantQuotaResult DisableTenantPolicyIfEmpty(
+        const TenantId& tenant_id,
+        std::optional<uint64_t> completed_before_lookup = std::nullopt);
     TenantQuotaResult ApplyTenantPolicies(const TenantQuotaPolicyMap& policies);
     TenantQuotaPolicyMap GetTenantPolicies() const;
 
