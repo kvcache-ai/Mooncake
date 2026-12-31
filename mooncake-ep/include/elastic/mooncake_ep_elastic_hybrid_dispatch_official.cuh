@@ -371,63 +371,57 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
             // local size
             expert_count = rank_expert_count + kNumScaleupRanks;
 
-            // Wait local counters to be ready
-            // NOTES: here we only care the prefix sum by scale-up peers (used
-            // for later epilogue), not all ranks
-            EP_STATIC_ASSERT(
-                kNumNotifyWarps == 0 or kNumScaleupRanks + kNumExpertsPerRank <=
-                                            kNumNotifyWarps * 32,
-                "Insufficient notify threads");
-            comm::timeout_while<kNumTimeoutCycles>(
-                thread_idx < kNumScaleupRanks + kNumExpertsPerRank,
-                [&](const bool& is_last_check) {
-                    const auto status = ptx::ld_volatile<int64_t>(
-                        workspace_layout
-                            .get_scaleup_rank_expert_count_ptr<false>() +
-                        thread_idx);
+            // Local rank and expert counters can outnumber notify threads.
+            const auto local_counts =
+                workspace_layout.get_scaleup_rank_expert_count_ptr<false>();
+            const auto start_clock = clock64();
+            for (int i = thread_idx; i < kNumScaleupRanks + kNumExpertsPerRank;
+                 i += kNumNotifyThreads) {
+                const auto try_consume = [=](const bool& is_last_check) {
+                    const auto status =
+                        ptx::ld_volatile<int64_t>(local_counts + i);
                     if ((status >> 32ull) == kNumScaleupRanks) {
                         // Clean GPU workspace and write into host workspace
                         const auto count =
                             static_cast<int>(status & 0xffffffffll);
                         const auto aligned_count = math::align<int>(
-                            count, thread_idx < kNumScaleupRanks
-                                       ? 1
-                                       : kExpertAlignment);
+                            count, i < kNumScaleupRanks ? 1 : kExpertAlignment);
 
-                        workspace_layout.get_scaleup_rank_expert_count_ptr<
-                            false>()[thread_idx] = 0;
+                        local_counts[i] = 0;
                         if constexpr (kDoCPUSync) {
                             host_workspace_layout
-                                .get_scaleup_rank_expert_count_ptr<
-                                    false>()[thread_idx] =
+                                .get_scaleup_rank_expert_count_ptr<false>()[i] =
                                 math::encode_decode_positive(aligned_count);
                         }
 
                         // Update statistics counters
                         if (cumulative_local_expert_recv_stats != nullptr and
-                            thread_idx >= kNumScaleupRanks)
+                            i >= kNumScaleupRanks)
                             atomicAdd(cumulative_local_expert_recv_stats +
-                                          (thread_idx - kNumScaleupRanks),
+                                          (i - kNumScaleupRanks),
                                       count);
 
                         // Save for later prefix sum calculation
-                        rank_expert_count[thread_idx] = aligned_count;
+                        rank_expert_count[i] = aligned_count;
                         return true;
                     }
 
                     if (is_last_check) {
                         printf(
-                            "DeepEP hybrid notify (scale-up reduction) timeout,"
-                            "scale-out: %d/%d, scale-up: %d/%d, "
-                            "thread: %d, status: %d | %d, expected: %d\n",
+                            "DeepEP hybrid notify (scale-up reduction) "
+                            "timeout, scale-out: %d/%d, scale-up: %d/%d, "
+                            "counter: %d, status: %d | %d, expected: %d\n",
                             scaleout_rank_idx, kNumScaleoutRanks,
-                            scaleup_rank_idx, kNumScaleupRanks, thread_idx,
+                            scaleup_rank_idx, kNumScaleupRanks, i,
                             static_cast<int>(status >> 32),
                             static_cast<int>(status & 0xffffffff),
                             kNumScaleupRanks);
                     }
                     return false;
-                });
+                };
+                comm::timeout_while<kNumTimeoutCycles>(try_consume,
+                                                       start_clock);
+            }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
 
             // Do prefix sum by the warps of the first SM
