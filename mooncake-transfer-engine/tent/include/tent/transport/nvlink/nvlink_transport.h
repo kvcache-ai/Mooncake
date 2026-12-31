@@ -16,6 +16,7 @@
 #define NVLINK_TRANSPORT_H_
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -37,28 +38,39 @@
 namespace mooncake {
 namespace tent {
 
+// One completion per device per submit. The runtime's per-batch progress
+// lock serializes polling, stream waits and updates to the cached result.
+struct NVLinkCompletion {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t event = nullptr;
+    TransferStatusEnum result = PENDING;
+    bool needs_drain = false;
+
+    NVLinkCompletion() = default;
+    NVLinkCompletion(const NVLinkCompletion &) = delete;
+    NVLinkCompletion &operator=(const NVLinkCompletion &) = delete;
+    Status prepare(cudaStream_t stream, bool synchronous);
+    ~NVLinkCompletion();
+};
+
 struct NVLinkTask {
     Request request;
-    volatile TransferStatusEnum status_word;
-    volatile size_t transferred_bytes;
     uint64_t target_addr = 0;
-    bool is_cuda_ipc;
-    cudaEvent_t completion_event = nullptr;
+    NVLinkCompletion *completion = nullptr;  // owned by the sub-batch
 };
 
 struct NVLinkSubBatch : public Transport::SubBatch {
     std::vector<NVLinkTask> task_list;
     size_t max_size;
-    CUDAStreamHandle sync_stream;
-    CUDAStreamHandle async_stream;
-    int stream_device_id = -1;
-    // Completion events created in startTransfer (one per submit). Destroyed by
-    // the destructor (RAII); Slab<T>::deallocate() invokes ~NVLinkSubBatch()
-    // before reusing the storage, so this runs on every free.
-    std::vector<cudaEvent_t> completion_events;
-    ~NVLinkSubBatch() {
-        for (auto event : completion_events) cudaEventDestroy(event);
-    }
+    struct DeviceStream {
+        int device = -1;
+        CUDAStreamHandle stream;
+        bool synchronous = false;
+        NVLinkCompletion *tail = nullptr;  // borrowed from completions
+    };
+    std::vector<DeviceStream> streams;
+    // Appending a submission must leave existing task pointers valid.
+    std::deque<NVLinkCompletion> completions;
     virtual size_t size() const { return task_list.size(); }
 };
 
@@ -105,8 +117,6 @@ class NVLinkTransport : public Transport {
     Status freeLocalMemory(void *addr, size_t size) override;
 
    private:
-    void startTransfer(std::vector<NVLinkTask *> &tasks, NVLinkSubBatch *batch);
-
     Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
                                        uint64_t target_id, int src_device,
                                        bool fixed_address = false);
@@ -147,7 +157,7 @@ class NVLinkTransport : public Transport {
     std::mutex relocate_lock_;
     HashMap relocate_map_;
     // Superseded IPC mappings stay open until uninstall() so copies already
-    // queued on async_stream never hit use-after-unmap.
+    // queued on copy streams never hit use-after-unmap.
     std::unordered_map<SegmentID, std::vector<OpenedShmEntry>>
         retired_shm_entries_;
 
@@ -195,7 +205,7 @@ class NVLinkTransport : public Transport {
                            std::unordered_map<uint64_t, OpenedVmmEntry>>;
     VmmMap vmm_mappings_;
     // Superseded VMM mappings stay mapped until uninstall() so copies already
-    // queued on async_stream never hit use-after-unmap.
+    // queued on copy streams never hit use-after-unmap.
     std::vector<std::shared_ptr<CudaSharedMemory>> retired_vmm_entries_;
 
     struct RegisteredSegment {

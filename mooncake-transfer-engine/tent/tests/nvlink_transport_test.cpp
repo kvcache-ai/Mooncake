@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include "cuda_driver.h"
 #include "cuda_memory_test.h"
 
 #include <sys/wait.h>
@@ -596,6 +597,156 @@ TEST(NVLinkTransportTest, SmallCopyIsVisibleWhenCompleted) {
         ASSERT_EQ(buf.host[i], 0x5a) << "byte " << i;
 }
 
+TEST(NVLinkTransportTest, MixedDevicesKeepTaskOrderAndIndependentCompletions) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2)
+        GTEST_SKIP() << "Requires two CUDA devices";
+
+    struct Resources {
+        int original_device = -1;
+        uint8_t* gpu[2]{};
+        uint8_t* host = nullptr;
+        cudaStream_t consumer = nullptr;
+        NVLinkTransport transport;
+        Transport::SubBatchRef batch = nullptr;
+        ~Resources() {
+            if (batch) {
+                EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+            }
+            if (consumer) cudaStreamDestroy(consumer);
+            for (auto* p : gpu)
+                if (p) cudaFree(p);
+            if (host) cudaFreeHost(host);
+            if (original_device >= 0) cudaSetDevice(original_device);
+        }
+    } r;
+    constexpr size_t len = kBufferLength;
+    ASSERT_EQ(cudaGetDevice(&r.original_device), cudaSuccess);
+    CUcontext contexts[2]{};
+    for (int d : {0, 1}) {
+        ASSERT_EQ(cudaSetDevice(d), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&r.gpu[d], 2 * len), cudaSuccess);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&contexts[d]),
+                  CUDA_SUCCESS);
+    }
+    ASSERT_EQ(cudaHostAlloc(&r.host, 4 * len, cudaHostAllocPortable),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&r.consumer, cudaStreamNonBlocking),
+              cudaSuccess);
+    std::memset(r.host, 0, 4 * len);
+    auto meta = std::make_shared<ControlService>("p2p", "", nullptr);
+    std::string name = "nvlink_mixed_test";
+    auto address = [](void* p) { return reinterpret_cast<uint64_t>(p); };
+    auto registered = meta->segmentManager().updateLocal([&](SegmentDesc& seg) {
+        seg.name = name;
+        seg.type = SegmentType::Memory;
+        auto& buffers = std::get<MemorySegmentDesc>(seg.detail).buffers;
+        for (int d : {0, 1}) {
+            auto& buf = buffers.emplace_back();
+            buf.addr = address(r.gpu[d]);
+            buf.length = 2 * len;
+            buf.location = "cuda:" + std::to_string(d);
+        }
+        auto& host = buffers.emplace_back();
+        host.addr = address(r.host);
+        host.length = 4 * len;
+        host.location = "cpu:99";  // NUMA index must not select a device.
+        return Status::OK();
+    });
+    ASSERT_TRUE(registered.ok());
+    ASSERT_TRUE(
+        r.transport.install(name, meta, nullptr, std::make_shared<Config>())
+            .ok());
+    ASSERT_TRUE(r.transport.allocateSubBatch(r.batch, 6).ok());
+    auto& batch = *static_cast<NVLinkSubBatch*>(r.batch);
+
+    // The last group has one small copy. It must stay asynchronous even
+    // with the default single-copy threshold.
+    std::vector<Request> writes;
+    for (int i = 0; i < 3; ++i) {
+        auto* src = r.gpu[i % 2] + (i / 2) * len;
+        ASSERT_EQ(cudaSetDevice(i % 2), cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(src, i + 1, len, cudaStreamPerThread),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+        writes.push_back({Request::WRITE, src, LOCAL_SEGMENT_ID,
+                          address(r.host + i * len), len - i, PRIO_HIGH,
+                          std::nullopt});
+    }
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_TRUE(r.transport.submitTransferTasks(r.batch, writes).ok());
+    ASSERT_EQ(batch.size(), 3u);
+    const auto& tasks = batch.task_list;
+    for (int d : {0, 1}) {
+        const auto* group = tasks[d].completion;
+        ASSERT_NE(group, nullptr);
+        ASSERT_NE(group->event, nullptr);
+        CUcontext owner = nullptr;
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuStreamGetCtx)(group->stream, &owner),
+                  CUDA_SUCCESS);
+        EXPECT_EQ(owner, contexts[d]);
+    }
+    EXPECT_EQ(tasks[0].completion, tasks[2].completion);
+    EXPECT_NE(tasks[0].completion->event, tasks[1].completion->event);
+    EXPECT_NE(tasks[0].completion->stream, tasks[1].completion->stream);
+
+    // Reject a bad suffix without publishing tasks or copying its prefix.
+    auto bad = writes[1];
+    bad.source = nullptr;
+    auto prefix = writes[0];
+    prefix.target_offset = address(r.host + 3 * len);
+    EXPECT_FALSE(r.transport.submitTransferTasks(r.batch, {prefix, bad}).ok());
+    EXPECT_EQ(batch.size(), 3u);
+
+    // Each consumer depends on a different GPU's previous write. The
+    // host source in the second request is routed by its local GPU target.
+    auto read = writes[0];
+    read.opcode = Request::READ;
+    read.source = r.gpu[1] + len;
+    auto upload = writes[1];
+    upload.source = r.host + len;
+    upload.target_offset = address(r.gpu[0]);
+    ASSERT_TRUE(r.transport.submitTransferTasks(r.batch, {read, upload}).ok());
+    ASSERT_EQ(batch.size(), 5u);
+    for (auto [before, after] : {std::pair{1, 3}, std::pair{0, 4}}) {
+        ASSERT_NE(tasks[after].completion, nullptr);
+        ASSERT_NE(tasks[after].completion->event, nullptr);
+        EXPECT_NE(tasks[after].completion->event,
+                  tasks[before].completion->event);
+        EXPECT_EQ(tasks[after].completion->stream,
+                  tasks[before].completion->stream);
+    }
+    ASSERT_TRUE(r.transport.waitSubBatchOnStream(r.batch, r.consumer).ok());
+    ASSERT_EQ(cudaStreamSynchronize(r.consumer), cudaSuccess);
+    int device = -1;
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    EXPECT_EQ(device, 1);
+    const size_t expected[] = {len, len - 1, len - 2, len, len - 1};
+    for (size_t i = 0; i < batch.size(); ++i) {
+        TransferStatus status{};
+        ASSERT_TRUE(r.transport.getTransferStatus(r.batch, i, status).ok());
+        EXPECT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, expected[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < len; ++j)
+            ASSERT_EQ(r.host[i * len + j], j < expected[i] ? i + 1 : 0);
+    }
+    EXPECT_EQ(r.host[3 * len], 0);
+    auto* scratch = r.host + 3 * len;
+    ASSERT_EQ(
+        cudaMemcpy(scratch, read.source, read.length, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(std::memcmp(scratch, r.host, read.length), 0);
+    ASSERT_EQ(
+        cudaMemcpy(scratch, r.gpu[0], upload.length, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(std::memcmp(scratch, r.host + len, upload.length), 0);
+    ASSERT_TRUE(r.transport.freeSubBatch(r.batch).ok());
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    EXPECT_EQ(device, 1);
+}
+
 TEST(NVLinkTransportTest, WaitSubBatchOnStreamHandlesSyncAndAsyncTasks) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 1) {
@@ -614,9 +765,11 @@ TEST(NVLinkTransportTest, WaitSubBatchOnStreamHandlesSyncAndAsyncTasks) {
         cudaStreamCreateWithFlags(&consumer_stream, cudaStreamNonBlocking),
         cudaSuccess);
 
-    // Small synchronous copy: COMPLETED with empty completion_events.
+    // Small synchronous copy: COMPLETED with no completion events.
     NVLinkTask task{};
-    task.status_word = TransferStatusEnum::COMPLETED;
+    auto& completion = nv_batch->completions.emplace_back();
+    completion.result = COMPLETED;
+    task.completion = &completion;
     nv_batch->task_list.push_back(task);
     EXPECT_TRUE(
         transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
@@ -625,23 +778,24 @@ TEST(NVLinkTransportTest, WaitSubBatchOnStreamHandlesSyncAndAsyncTasks) {
                     .IsInvalidArgument());
 
     // Failed or eventless pending task must fail closed in preflight.
-    nv_batch->task_list[0].status_word = TransferStatusEnum::FAILED;
+    completion.result = FAILED;
     EXPECT_FALSE(
         transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
-    nv_batch->task_list[0].status_word = TransferStatusEnum::PENDING;
+    completion.result = PENDING;
     EXPECT_FALSE(
         transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
 
     // Pending task with a recorded completion event succeeds.
     CUDAStreamPool pool;
-    ASSERT_TRUE(pool.acquire(nv_batch->async_stream, 0).ok());
-    nv_batch->stream_device_id = 0;
+    auto& device = nv_batch->streams.emplace_back();
+    device.device = 0;
+    ASSERT_TRUE(pool.acquire(device.stream, 0).ok());
     cudaEvent_t ev = nullptr;
     ASSERT_EQ(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming),
               cudaSuccess);
-    ASSERT_EQ(cudaEventRecord(ev, nv_batch->async_stream.get()), cudaSuccess);
-    nv_batch->completion_events.push_back(ev);
-    nv_batch->task_list[0].completion_event = ev;
+    ASSERT_EQ(cudaEventRecord(ev, device.stream.get()), cudaSuccess);
+    completion.event = ev;
+    completion.stream = device.stream.get();
 
     EXPECT_TRUE(
         transport.validateSubBatchStreamWait(batch, consumer_stream).ok());
@@ -667,8 +821,7 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
     ASSERT_TRUE(transport.allocateSubBatch(batch, 1).ok());
     auto* nv_batch = dynamic_cast<NVLinkSubBatch*>(batch);
     ASSERT_NE(nv_batch, nullptr);
-    nv_batch->stream_device_id = 0;
-    nv_batch->async_stream = std::move(stream);
+    nv_batch->streams.push_back({0, std::move(stream)});
     struct CallbackBarrier {
         std::mutex mutex;
         std::condition_variable cv;
@@ -687,8 +840,8 @@ TEST(NVLinkTransportTest, FreeSubBatchWaitsForPendingCudaWork) {
         state.cv.wait(guard, [&] { return state.release; });
     };
 
-    if (cudaLaunchHostFunc(nv_batch->async_stream.get(), callback, &barrier) !=
-        cudaSuccess) {
+    if (cudaLaunchHostFunc(nv_batch->streams.front().stream.get(), callback,
+                           &barrier) != cudaSuccess) {
         ASSERT_TRUE(transport.freeSubBatch(batch).ok());
         GTEST_SKIP() << "CUDA host callback cannot be enqueued";
     }
