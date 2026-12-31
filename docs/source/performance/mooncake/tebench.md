@@ -40,6 +40,9 @@ cmake --build . -j
 * `--backend=classic` → classic TE implementation
 * `--backend=tent` → TENT implementation
 
+On both the target and the initiator, `--backend=classic` takes precedence
+over the `MC_USE_TENT` and `MC_USE_TEV1` environment variables.
+
 ## 3. Quick Start
 
 ### 3.1 Start Target (First)
