@@ -69,10 +69,12 @@ class PerDeviceStreamPool {
         entry.device_id = device_id;
         cudaError_t err =
             cudaStreamCreateWithFlags(&entry.stream, cudaStreamNonBlocking);
-        if (err != cudaSuccess)
-            LOG(FATAL) << "Failed to create NVLink CUDA stream on device "
-                       << device_id << ": " << cudaGetErrorString(err);
         cudaSetDevice(saved_device);
+        if (err != cudaSuccess) {
+            LOG(ERROR) << "Failed to create NVLink CUDA stream on device "
+                       << device_id << ": " << cudaGetErrorString(err);
+            return {nullptr, -1};
+        }
         cudaDeviceProp prop;
         std::string pci = "unknown";
         if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess) {
@@ -122,10 +124,12 @@ class PerDeviceEventPool {
         cudaEvent_t event = nullptr;
         cudaError_t err =
             cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
-        if (err != cudaSuccess)
-            LOG(FATAL) << "Failed to create NVLink sync event on device "
-                       << device_id << ": " << cudaGetErrorString(err);
         cudaSetDevice(saved_device);
+        if (err != cudaSuccess) {
+            LOG(ERROR) << "Failed to create NVLink sync event on device "
+                       << device_id << ": " << cudaGetErrorString(err);
+            return nullptr;
+        }
         pool_[device_id] = event;
         return event;
     }
@@ -491,9 +495,6 @@ Status IntraNodeNvlinkTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
-
     // Get per-device transfer stream for the source buffer's device.
     CudaStreamEntry stream_entry =
         getStreamForRequest(entries.empty() ? nullptr : entries[0].source);
@@ -503,6 +504,8 @@ Status IntraNodeNvlinkTransport::submitTransfer(
     // (CPU-blocking) to avoid expensive cross-device cudaStreamWaitEvent on
     // non-NVIDIA GPUs.
     cudaEvent_t sync_event = getCallerSyncEvent();
+    if (!sync_event)
+        return Status::Context("Failed to create NVLink sync event");
     cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
     if (sync_err != cudaSuccess) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventRecord failed: "
@@ -518,14 +521,11 @@ Status IntraNodeNvlinkTransport::submitTransfer(
                                std::string(cudaGetErrorString(sync_err)));
     }
 
-    // Phase 1: Prepare slices and collect memcpy parameters
-    std::vector<void *> dsts, srcs;
-    std::vector<size_t> sizes;
-    std::vector<Slice *> slices;
-
-    for (auto &request : entries) {
-        TransferTask &task = batch_desc.task_list[task_id];
-        ++task_id;
+    // Resolve the whole request group before publishing any slice. Otherwise
+    // a later IPC failure leaves earlier slices pending and the batch busy.
+    std::vector<uint64_t> resolved_targets;
+    resolved_targets.reserve(entries.size());
+    for (const auto &request : entries) {
         uint64_t dest_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
             // Open the peer IPC mapping on the source buffer's device so the
@@ -540,8 +540,29 @@ Status IntraNodeNvlinkTransport::submitTransfer(
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
                                                  request.target_id, src_device);
             if (src_device != saved_device) cudaSetDevice(saved_device);
-            if (rc) return Status::Memory("device memory not registered");
+            if (rc) {
+                return Status::Memory(
+                    "failed to relocate NVLink target; check CUDA IPC peer "
+                    "access and buffer registration");
+            }
         }
+        resolved_targets.push_back(dest_addr);
+    }
+
+    // A rejected append must leave the previous tasks and capacity intact.
+    size_t task_id = batch_desc.task_list.size();
+    batch_desc.task_list.resize(task_id + entries.size());
+
+    // Phase 1: Prepare slices and collect memcpy parameters
+    std::vector<void *> dsts, srcs;
+    std::vector<size_t> sizes;
+    std::vector<Slice *> slices;
+
+    for (size_t index = 0; index < entries.size(); ++index) {
+        const auto &request = entries[index];
+        TransferTask &task = batch_desc.task_list[task_id];
+        ++task_id;
+        uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
         slice->source_addr = (char *)request.source;
@@ -627,37 +648,60 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
 
 Status IntraNodeNvlinkTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
+    // MultiTransport has already published these tasks. An empty task polls
+    // as COMPLETED, so settle each rejected task through normal completion.
+    auto reject = [&task_list](Status error) {
+        for (auto *task : task_list) {
+            Slice *slice = getSliceCache().allocate();
+            slice->source_addr = nullptr;
+            slice->local = {};
+            slice->length = 0;
+            slice->opcode = task->request->opcode;
+            slice->target_id = task->request->target_id;
+            slice->task = task;
+            slice->status = Slice::PENDING;
+            slice->ts = 0;
+            task->slice_list.push_back(slice);
+            __sync_fetch_and_add(&task->slice_count, 1);
+            slice->markFailed();
+        }
+        return error;
+    };
+
     // Get per-device transfer stream. See submitTransfer() for rationale.
     CudaStreamEntry stream_entry = getStreamForRequest(
         task_list.empty() ? nullptr : task_list[0]->request->source);
     cudaStream_t stream = stream_entry.stream;
-    if (!stream) return Status::Context("Failed to create NVLink CUDA stream");
+    if (!stream)
+        return reject(Status::Context("Failed to create NVLink CUDA stream"));
     cudaEvent_t sync_event = getCallerSyncEvent();
+    if (!sync_event)
+        return reject(Status::Context("Failed to create NVLink sync event"));
     cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
     if (sync_err != cudaSuccess) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventRecord failed: "
                    << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventRecord failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
+        return reject(
+            Status::Context("cudaEventRecord failed: " +
+                            std::string(cudaGetErrorString(sync_err))));
     }
     sync_err = cudaEventSynchronize(sync_event);
     if (sync_err != cudaSuccess) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventSynchronize failed: "
                    << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventSynchronize failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
+        return reject(
+            Status::Context("cudaEventSynchronize failed: " +
+                            std::string(cudaGetErrorString(sync_err))));
     }
 
-    // Phase 1: Prepare slices and collect memcpy parameters
-    std::vector<void *> dsts, srcs;
-    std::vector<size_t> sizes;
-    std::vector<Slice *> slices;
-
-    for (size_t index = 0; index < task_list.size(); ++index) {
-        assert(task_list[index]);
-        auto &task = *task_list[index];
-        assert(task.request);
-        auto &request = *task.request;
+    // Keep submission atomic on relocation failures: no task may retain a
+    // pending slice when another request cannot be mapped.
+    std::vector<uint64_t> resolved_targets;
+    resolved_targets.reserve(task_list.size());
+    for (auto *task : task_list) {
+        assert(task);
+        assert(task->request);
+        const auto &request = *task->request;
         uint64_t dest_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
             // Open the peer IPC mapping on the source buffer's device so the
@@ -672,8 +716,24 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
                                                  request.target_id, src_device);
             if (src_device != saved_device) cudaSetDevice(saved_device);
-            if (rc) return Status::Memory("device memory not registered");
+            if (rc) {
+                return reject(Status::Memory(
+                    "failed to relocate NVLink target; check CUDA IPC peer "
+                    "access and buffer registration"));
+            }
         }
+        resolved_targets.push_back(dest_addr);
+    }
+
+    // Phase 1: Prepare slices and collect memcpy parameters
+    std::vector<void *> dsts, srcs;
+    std::vector<size_t> sizes;
+    std::vector<Slice *> slices;
+
+    for (size_t index = 0; index < task_list.size(); ++index) {
+        auto &task = *task_list[index];
+        auto &request = *task.request;
+        uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
         slice->source_addr = (char *)request.source;

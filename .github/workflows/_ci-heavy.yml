@@ -292,6 +292,7 @@ jobs:
           -DUSE_REDIS=ON \
           -DUSE_CUDA=ON \
           -DUSE_MNNVL=ON \
+          -DUSE_INTRA_NVLINK=ON \
           -DUSE_EFA=ON \
           -DLIBFABRIC_INCLUDE_DIR="$RUNNER_TEMP/libfabric-headers/include" \
           -DWITH_P2P_STORE=ON \

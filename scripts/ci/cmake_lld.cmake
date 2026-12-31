@@ -2,6 +2,20 @@
 # Passed via -DCMAKE_PROJECT_INCLUDE=... so shared CMake modules stay untouched
 # while CUDA device link steps are left unaffected.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  # /ci uses the default branch's workflow with the PR's CMake files. Supply
+  # the CUDA unit-test default when that workflow predates the explicit flag.
+  if("$ENV{GITHUB_EVENT_NAME}" STREQUAL "issue_comment"
+     AND BUILD_UNIT_TESTS
+     AND USE_CUDA
+     AND NOT USE_TENT
+     AND NOT USE_HIP
+     AND NOT BUILD_SHARED_LIBS
+     AND NOT DEFINED USE_INTRA_NVLINK)
+    set(USE_INTRA_NVLINK
+        ON
+        CACHE BOOL "Build the intra-node NVLink transport")
+  endif()
+
   find_program(_MOONCAKE_CI_LLD NAMES ld.lld lld)
   if(NOT _MOONCAKE_CI_LLD)
     message(
