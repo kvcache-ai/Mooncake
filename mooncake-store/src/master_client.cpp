@@ -125,6 +125,11 @@ struct RpcNameTraits<&MasterRpcContract::BatchPutEnd> {
 };
 
 template <>
+struct RpcNameTraits<&MasterRpcContract::BatchPutEndWithLease> {
+    static constexpr const char* value = "BatchPutEndWithLease";
+};
+
+template <>
 struct RpcNameTraits<&MasterRpcContract::PutRevoke> {
     static constexpr const char* value = "PutRevoke";
 };
@@ -1009,6 +1014,20 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
     auto result = invoke_batch_rpc<&MasterRpcContract::BatchPutEnd, void>(
         object_metas.size(), client_id_, object_metas, replica_type,
         tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>>
+MasterClient::BatchPutEndWithLease(const std::vector<ObjectMeta>& object_metas,
+                                   ReplicaType replica_type) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPutEndWithLease");
+    timer.LogRequest("keys_count=", object_metas.size());
+
+    auto result =
+        invoke_batch_rpc<&MasterRpcContract::BatchPutEndWithLease, int64_t>(
+            object_metas.size(), client_id_, object_metas, replica_type,
+            tenant_id_.value());
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

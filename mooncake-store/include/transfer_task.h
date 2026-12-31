@@ -310,6 +310,7 @@ class TransferEngineOperationState : public OperationState {
     size_t batch_size_;
     size_t next_pending_task_{0};
     std::vector<size_t> failed_task_ids_;
+    bool has_timeout_{false};
     const int64_t start_ts_;
 };
 

@@ -413,6 +413,7 @@ enum class ErrorCode : int32_t {
     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
     /// Store checksum verification failed.
     CHECKSUM_MISMATCH = -801,
+    TRANSFER_TIMEOUT = -802,  ///< Transfer operation timed out while in flight.
 
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.

@@ -6740,7 +6740,8 @@ tl::expected<void, ErrorCode> MasterService::FinishColdWrite(
 
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            const TenantId& tenant_id, ReplicaType replica_type,
-                           std::optional<ReplicaID> cold_reservation)
+                           std::optional<ReplicaID> cold_reservation,
+                           int64_t* out_granted_lease_ms)
     -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -6901,7 +6902,18 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         accessor.EraseFromProcessing();
     }
 
-    FinishWritePublicationLocked(accessor, replica_type);
+    const int64_t requested_lease_ms =
+        object_meta.read_lease_ttl_ms.value_or(0);
+    const int64_t granted_lease_ms =
+        requested_lease_ms > 0
+            ? std::min<int64_t>(requested_lease_ms,
+                                static_cast<int64_t>(default_kv_lease_ttl_))
+            : 0;
+    FinishWritePublicationLocked(accessor, replica_type,
+                                 std::chrono::milliseconds(granted_lease_ms));
+    if (out_granted_lease_ms != nullptr) {
+        *out_granted_lease_ms = granted_lease_ms;
+    }
 
     if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
@@ -6918,8 +6930,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     return {};
 }
 
-void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
-                                                 ReplicaType replica_type) {
+void MasterService::FinishWritePublicationLocked(
+    MetadataAccessorRW& accessor, ReplicaType replica_type,
+    std::chrono::milliseconds read_lease_ttl) {
     auto& metadata = accessor.Get();
     if (replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
@@ -6960,7 +6973,7 @@ void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
 
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
-    metadata.GrantReadLease(std::chrono::milliseconds::zero());
+    metadata.GrantReadLease(read_lease_ttl);
 }
 
 auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
@@ -7284,6 +7297,27 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     for (const auto& object_meta : object_metas) {
         results.emplace_back(
             PutEnd(client_id, object_meta, tenant_id, replica_type));
+    }
+    return results;
+}
+
+std::vector<tl::expected<int64_t, ErrorCode>>
+MasterService::BatchPutEndWithLease(const UUID& client_id,
+                                    const std::vector<ObjectMeta>& object_metas,
+                                    const TenantId& tenant_id,
+                                    ReplicaType replica_type) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<int64_t, ErrorCode>> results;
+    results.reserve(object_metas.size());
+    for (const auto& object_meta : object_metas) {
+        int64_t granted_lease_ms = 0;
+        auto res = PutEnd(client_id, object_meta, tenant_id, replica_type,
+                          std::nullopt, &granted_lease_ms);
+        if (res) {
+            results.emplace_back(granted_lease_ms);
+        } else {
+            results.emplace_back(tl::make_unexpected(res.error()));
+        }
     }
     return results;
 }

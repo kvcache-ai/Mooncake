@@ -54,6 +54,7 @@ Mooncake Store may generate various types of errors during execution. For most A
 |                          | LEASE_EXPIRED (-707)           | Lease expired before data transfer completed                                                              |
 | Transfer                 | TRANSFER_FAIL (-800)           | Transfer operation failed                                                                                 |
 | Checksum                 | CHECKSUM_MISMATCH (-801)       | Retrieved object data does not match its stored checksum                                                  |
+| Transfer                 | TRANSFER_TIMEOUT (-802)        | Transfer operation timed out while in flight                                                              |
 | RPC                      | RPC_FAIL (-900)                | RPC operation failed                                                                                      |
 |                          | RPC_TIMEOUT (-901)             | RPC call timed out (client-side deadline hit)                                                             |
 |                          | RPC_NOT_SUPPORTED (-902)       | RPC method is not registered on the peer (e.g. older server)                                              |

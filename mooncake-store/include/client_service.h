@@ -158,6 +158,35 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    bool is_object_checksum_enabled() const { return object_checksum_enabled_; }
+    // Matches TransferSubmitter::canUseLocalMemcpy (local_hostname_ and
+    // P2PHANDSHAKE GetTransportEndpoint()) plus mounted segment
+    // names/endpoints.
+    bool IsLocalEndpoint(const std::string& endpoint) {
+        if (endpoint.empty()) return false;
+        if (endpoint == local_hostname_ || endpoint == GetTransportEndpoint()) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        for (const auto& [_, seg] : mounted_segments_) {
+            if (endpoint == seg.name || endpoint == seg.te_endpoint) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Point-in-time check (same unmount-lifetime contract as QueryResult).
+    bool IsAddressInMountedSegments(uintptr_t addr, size_t size) const {
+        if (addr == 0 || size == 0) return false;
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        for (const auto& [_, seg] : mounted_segments_) {
+            if (addr >= seg.base && size <= seg.size &&
+                addr - seg.base <= seg.size - size) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -417,6 +446,16 @@ class Client {
         std::vector<std::vector<Slice>>& batched_slices,
         const ReplicateConfig& config, const WriteBufferStager& stager,
         bool group_by_target = false);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutWithReplicas(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target,
+        std::vector<std::vector<Replica::Descriptor>>* out_replicas,
+        std::vector<std::optional<uint64_t>>* out_checksums = nullptr,
+        int64_t requested_lease_ttl_ms = 0,
+        std::vector<int64_t>* out_granted_lease_ms = nullptr);
 
     /**
      * @brief Write slices into a memory replica at an object-byte offset.
@@ -1327,7 +1366,9 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
-    void FinalizeBatchPut(std::vector<PutOperation>& ops);
+    void FinalizeBatchPut(std::vector<PutOperation>& ops,
+                          int64_t requested_lease_ttl_ms = 0,
+                          std::vector<int64_t>* out_granted_lease_ms = nullptr);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
     void FinalizeBatchUpsert(std::vector<PutOperation>& ops);

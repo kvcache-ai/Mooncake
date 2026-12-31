@@ -899,6 +899,42 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     return results;
 }
 
+std::vector<tl::expected<int64_t, ErrorCode>>
+WrappedMasterService::BatchPutEndWithLease(
+    const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+    ReplicaType replica_type, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchPutEndWithLease");
+    const size_t total_keys = object_metas.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+    MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        object_metas.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPutEndWithLease(
+                client_id, object_metas, resolved_tenant_id, replica_type);
+        });
+
+    size_t failure_count = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            failure_count++;
+            LOG(ERROR) << "BatchPutEndWithLease failed for key[" << i << "] '"
+                       << object_metas[i].key
+                       << "': " << toString(results[i].error());
+        }
+    }
+    if (failure_count == total_keys) {
+        MasterMetricManager::instance().inc_batch_put_end_failures(
+            failure_count);
+    } else if (failure_count != 0) {
+        MasterMetricManager::instance().inc_batch_put_end_partial_success(
+            failure_count);
+    }
+    return results;
+}
+
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     ReplicaType replica_type, const std::string& tenant_id) {
@@ -2575,6 +2611,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(PutRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutStart);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutEnd);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchPutEndWithLease);
     MOONCAKE_REGISTER_POOLED_RPC(BatchPutRevoke);
     MOONCAKE_REGISTER_POOLED_RPC(UpsertStart);
     MOONCAKE_REGISTER_POOLED_RPC(UpsertEnd);

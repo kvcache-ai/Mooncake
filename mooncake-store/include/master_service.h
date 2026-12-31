@@ -544,7 +544,8 @@ class MasterService {
      */
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                 const TenantId& tenant_id, ReplicaType replica_type,
-                std::optional<ReplicaID> cold_reservation = std::nullopt)
+                std::optional<ReplicaID> cold_reservation = std::nullopt,
+                int64_t* out_granted_lease_ms = nullptr)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
@@ -576,6 +577,10 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
+        const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+        const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
+
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchPutEndWithLease(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
 
@@ -1628,7 +1633,9 @@ class MasterService {
         -> tl::expected<void, ErrorCode>;
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
-                                      ReplicaType replica_type);
+                                      ReplicaType replica_type,
+                                      std::chrono::milliseconds read_lease_ttl =
+                                          std::chrono::milliseconds::zero());
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,

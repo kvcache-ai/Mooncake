@@ -120,6 +120,11 @@ class MasterRpcContract {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<int64_t, ErrorCode>> BatchPutEndWithLease(
+        const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::string& tenant_id = "default");
+
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL,
@@ -455,6 +460,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutEnd);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PutRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutEnd);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutEndWithLease);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchPutRevoke);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(UpsertStart);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(UpsertEnd);
