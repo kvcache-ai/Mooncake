@@ -30,8 +30,8 @@ impl StorageOwnerState {
                 break;
             }
             match self.evict_one_blocking_with_outcome(None) {
-                Ok(outcome) if outcome.made_progress => {
-                    result.evicted = result.evicted.saturating_add(1);
+                Ok(outcome) if outcome.made_progress() => {
+                    result.evicted = result.evicted.saturating_add(usize::from(outcome.evicted));
                     if outcome.dropped_without_cold {
                         result.dropped_without_cold = result.dropped_without_cold.saturating_add(1);
                     }

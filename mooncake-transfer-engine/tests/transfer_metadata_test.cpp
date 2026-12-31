@@ -2262,6 +2262,76 @@ TEST_F(TransferMetadataRpcOwnershipTest,
     EXPECT_EQ(errno, EBADF);
 }
 
+// startHandshakeDaemon() is a public entry point and must not dereference a
+// null handshake_plugin_. The plugin is only assigned by the conn-string
+// constructor, TransferMetadata(const std::string &); the plugin-only test seam
+// leaves it null, which makes the case reachable here.
+//
+// Plain TEST, not TEST_F: TransferMetadataTest::SetUp() builds a
+// TransferMetadata from MC_METADATA_SERVER and needs a live backend.
+TEST(TransferMetadataHandshakeGuardTest,
+     StartHandshakeDaemonWithoutPluginReturnsError) {
+    google::InitGoogleLogging("TransferMetadataHandshakeGuardTest");
+    FLAGS_logtostderr = 1;
+
+    TestableTransferMetadata metadata(
+        std::make_shared<FakeMetadataStoragePlugin>());
+
+    // A bound, unconnected socket holds the port and is safe to consume.
+    int probe_fd = socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(probe_fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(bind(probe_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)),
+              0);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(
+        getsockname(probe_fd, reinterpret_cast<sockaddr *>(&addr), &addr_len),
+        0);
+    const uint16_t port = ntohs(addr.sin_port);
+    ASSERT_NE(port, 0u);
+
+    // Before the guard this dereferenced null and crashed.
+    EXPECT_EQ(metadata.startHandshakeDaemon(
+                  [](const TransferMetadata::HandShakeDesc &,
+                     TransferMetadata::HandShakeDesc &local) {
+                      local.payload.clear();
+                      return 0;
+                  },
+                  port, probe_fd),
+              ERR_METADATA);
+    EXPECT_EQ(fcntl(probe_fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    google::ShutdownGoogleLogging();
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest,
+       NullPluginClearsStoredSocketOnConsumption) {
+    int fd = createRpcTestSocket(SOCK_STREAM);
+    ASSERT_GE(fd, 0);
+    {
+        TestableTransferMetadata metadata(
+            std::make_shared<FakeMetadataStoragePlugin>());
+        TransferMetadata::RpcMetaDesc desc;
+        desc.ip_or_host_name = "127.0.0.1";
+        desc.rpc_port = 0;
+        desc.sockfd = fd;
+        ASSERT_EQ(metadata.addRpcMetaEntry("owner", desc), 0);
+        ASSERT_EQ(metadata.localRpcMeta().sockfd, fd);
+        EXPECT_EQ(metadata.startHandshakeDaemon({}, 0, fd), ERR_METADATA);
+        EXPECT_EQ(metadata.localRpcMeta().sockfd, -1);
+        EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+        EXPECT_EQ(errno, EBADF);
+        // The destructor must not close another resource that reuses this fd.
+        ASSERT_EQ(reuseRpcTestSocket(fd), fd);
+    }
+    EXPECT_NE(fcntl(fd, F_GETFD), -1);
+    close(fd);
+}
+
 }  // namespace
 
 class TransferMetadataStaleSegmentInvalidationTest : public ::testing::Test {

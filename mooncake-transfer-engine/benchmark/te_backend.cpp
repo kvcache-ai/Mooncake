@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <thread>
 
 #include "te_backend.h"
 #include "batch_submit.h"
@@ -794,6 +795,9 @@ mooncake::Status TEBenchRunner::waitForBatch(BatchID batch_id,
             status.s != TransferStatusEnum::PENDING) {
             return mooncake::Status::OK();
         }
+        // The engine's own synchronous calls yield between polls too: the
+        // worker this waits for may share the core.
+        std::this_thread::yield();
         if (running()) continue;
         if (!stop_seen) {
             stop_seen = true;

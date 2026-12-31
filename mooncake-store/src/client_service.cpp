@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -371,10 +372,9 @@ void CompleteScatterRanges(
     }
     if (!submitter) {
         LOG(ERROR) << submit_fail_msg;
-        for (auto& result : results) {
-            if (result.has_value()) {
-                result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
-            }
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (results[i] && entry_states[i].expected_fragments)
+                results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
         }
         return;
     }
@@ -747,7 +747,19 @@ Client::~Client() {
 
     // Unmount callbacks must finish before the service and sources are drained.
     gather_service_.reset();
-    gather_clients_.clear();
+    decltype(gather_clients_) pools;
+    {
+        std::lock_guard lock(gather_clients_mutex_);
+        pools.swap(gather_clients_);
+    }
+    for (auto& [_, pool] : pools) {
+        std::lock_guard lock(pool->mutex);
+        pool->stopping = true;
+        pool->cv.notify_all();
+    }
+    gather_prewarm_.reset();
+    pools.clear();
+    gather_staging_.reset();
 
     // Make copies to avoid modifying while iterating
     std::vector<Segment> mounted_segments_copy;
@@ -1470,6 +1482,36 @@ void Client::InitTransferSubmitter() {
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
         nof_initiator_, nof_metric);
+    if (store::ForceReadViaWrite() && SupportsGatherRead()) {
+        const bool strict = store::ForceReadViaWriteStrict();
+        LOG(INFO) << "Store read-via-write enabled, strict=" << strict;
+        transfer_submitter_->setWriteReadBatchSubmitter(
+            [this, strict](
+                const std::string& endpoint,
+                const std::vector<TransferSubmitter::WriteReadBatchTarget>&
+                    targets,
+                const TransferSubmitter::WriteReadFallback& fallback)
+                -> std::optional<TransferFuture> {
+                std::vector<store::GatherReadTarget> gather_targets;
+                gather_targets.reserve(targets.size());
+                for (const auto& target : targets) {
+                    gather_targets.push_back(
+                        {reinterpret_cast<uint64_t>(target.destination),
+                         target.length,
+                         {{target.source_offset, target.length}},
+                         uint8_t{1}});
+                }
+                auto operation =
+                    SubmitGatherReadBatch(endpoint, gather_targets);
+                if (!operation)
+                    return strict ? store::MakeFailedReadFuture(
+                                        ErrorCode::TRANSFER_FAIL)
+                                  : std::nullopt;
+                return store::MakeWriteReadBatchFuture(
+                    std::move(*operation),
+                    strict ? TransferSubmitter::WriteReadFallback{} : fallback);
+            });
+    }
 }
 
 void Client::SetDefaultNofInitiatorFactoryForTesting(
@@ -2253,6 +2295,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     size_t total_cache_hits = 0;
 
     auto select_replica = MakeReadReplicaSelector();
+    const bool group_reads = group_by_target || store::ForceReadViaWrite();
     // Submit all transfers in parallel
     for (size_t i = 0; i < object_keys.size(); ++i) {
         const auto& key = object_keys[i];
@@ -2329,7 +2372,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             future = transfer_submitter_->submit(
                 replica, slices_it->second, TransferRequest::READ,
                 TransferIntent::kForegroundGet);
-        } else if (group_by_target && replica.is_memory_replica()) {
+        } else if (group_reads && replica.is_memory_replica()) {
             auto& group =
                 target_groups[replica.get_memory_descriptor()
                                   .buffer_descriptor.transport_endpoint_];
@@ -5037,14 +5080,14 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
 
         // Only CPU memory on classic RDMA owners enables gather.
         // Service setup failure leaves the existing direct path available.
-        if (SupportsGatherRead() && protocol == "rdma" &&
+        if (SupportsGatherRead() && store::IsOwnerPushProtocol(protocol) &&
             !device::GetAcceleratorRegistry()
                  .RuntimeAccelerators()
                  .FindDeviceForPointer(buffer)) {
             try {
                 if (!gather_service_) {
                     auto service = std::make_unique<store::GatherReadService>(
-                        transfer_engine_, store::GatherReadOptions{},
+                        transfer_engine_, store::GetOwnerPushSettings().service,
                         GetSegmentEndpoint());
                     service->start("0.0.0.0");
                     auto gather_endpoint = buildHostNameWithPort(
@@ -6215,9 +6258,25 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
         fragment_count += entry.size();
     }
 
+    const bool push = store::ForceReadViaWrite();
+    const bool strict = push && store::ForceReadViaWriteStrict();
+    struct Fragment {
+        size_t entry;
+        Slice slice;
+        uint64_t base;
+        uint64_t size;
+        uint64_t offset;
+    };
+    struct Batch {
+        std::string endpoint;
+        std::vector<Fragment> fragments;
+        std::optional<store::GatherReadBatchOperation> operation;
+    };
+    std::unordered_map<std::string, std::vector<Fragment>> groups;
+    std::vector<Batch> pending;
+    std::vector<std::pair<size_t, TransferFuture>> local;
     auto select_replica = MakeReadReplicaSelector();
-    // Every fragment of every entry goes into one scatter submit so the
-    // transport sees the whole layer at once instead of one transfer per key.
+    // Coalesce all fragments that need the native scatter path.
     ScatterRangeBuilder builder(fragment_count);
     std::vector<ScatterEntryState> entry_states(replicas.size());
     for (size_t i = 0; i < replicas.size(); ++i) {
@@ -6248,14 +6307,95 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
             }
             const auto& handle =
                 selected_replica->get_memory_descriptor().buffer_descriptor;
-            builder.Add(TransferRequest::READ, handle, slices[i][j],
-                        src_offsets[i][j], &entry_states[i]);
-            transferred += static_cast<int64_t>(slices[i][j].size);
+            const auto& slice = slices[i][j];
+            const auto offset = src_offsets[i][j];
+            if (!slice.size) continue;
+            if (!slice.ptr || offset > handle.size_ ||
+                slice.size > handle.size_ - offset ||
+                handle.buffer_address_ > UINT64_MAX - offset - slice.size ||
+                slice.size > static_cast<uint64_t>(INT64_MAX - transferred)) {
+                entry_states[i].error = ErrorCode::INVALID_PARAMS;
+                break;
+            }
+            transferred += static_cast<int64_t>(slice.size);
+            if (push && CanUseLocalMemcpy(*selected_replica)) {
+                std::vector<Slice> one{slice};
+                auto future = transfer_submitter_->submitRangeRead(
+                    *selected_replica, one, offset, intent);
+                if (!future) {
+                    entry_states[i].error = ErrorCode::TRANSFER_FAIL;
+                    break;
+                }
+                local.emplace_back(i, std::move(*future));
+            } else if (push && store::IsOwnerPushProtocol(handle.protocol_) &&
+                       !handle.transport_endpoint_.empty()) {
+                groups[handle.transport_endpoint_].push_back(
+                    {i, slice, handle.buffer_address_, handle.size_, offset});
+            } else if (strict) {
+                entry_states[i].error = ErrorCode::TRANSFER_FAIL;
+                break;
+            } else {
+                builder.Add(TransferRequest::READ, handle, slice, offset,
+                            &entry_states[i]);
+            }
         }
         results[i] = entry_states[i].error
                          ? tl::expected<int64_t, ErrorCode>(
                                tl::unexpected(*entry_states[i].error))
                          : tl::expected<int64_t, ErrorCode>(transferred);
+    }
+
+    // Submit every owner before waiting for completions. Keep the fragment
+    // mapping so a rejected target can fall back without replaying siblings.
+    for (auto& [endpoint, fragments] : groups) {
+        std::erase_if(fragments,
+                      [&](const auto& f) { return !results[f.entry]; });
+        for (size_t begin = 0; begin < fragments.size();
+             begin += store::kOwnerPushTargetsPerRpc) {
+            size_t end = std::min(fragments.size(),
+                                  begin + store::kOwnerPushTargetsPerRpc);
+            std::vector<store::GatherReadTarget> targets;
+            targets.reserve(end - begin);
+            for (size_t j = begin; j < end; ++j) {
+                const auto& f = fragments[j];
+                targets.push_back({reinterpret_cast<uint64_t>(f.slice.ptr),
+                                   f.slice.size,
+                                   {{f.base + f.offset, f.slice.size}},
+                                   1});
+            }
+            pending.push_back(
+                {endpoint,
+                 {fragments.begin() + begin, fragments.begin() + end},
+                 SubmitGatherReadBatch(endpoint, targets)});
+            if (strict && !pending.back().operation) {
+                for (size_t j = end; j < fragments.size(); ++j)
+                    results[fragments[j].entry] =
+                        tl::unexpected(ErrorCode::TRANSFER_FAIL);
+                break;
+            }
+        }
+    }
+    for (auto& [i, future] : local) {
+        auto code = future.get();
+        if (code != ErrorCode::OK && results[i])
+            results[i] = tl::unexpected(code);
+    }
+    for (auto& batch : pending) {
+        store::GatherReadBatchResult result;
+        if (batch.operation) result = batch.operation->wait();
+        for (size_t j = 0; j < batch.fragments.size(); ++j) {
+            const auto& f = batch.fragments[j];
+            const bool valid = result.drained() && !result.rejected() &&
+                               result.targets.size() == batch.fragments.size();
+            if (valid && result.targets[j].ok()) continue;
+            if (!strict && (result.rejected() ||
+                            (valid && result.targets[j].rejected()))) {
+                builder.Add(TransferRequest::READ, batch.endpoint, f.base,
+                            f.size, f.slice, f.offset, &entry_states[f.entry]);
+            } else if (results[f.entry]) {
+                results[f.entry] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
+            }
+        }
     }
 
     CompleteScatterRanges(transfer_submitter_.get(), builder, results,
@@ -6283,6 +6423,7 @@ Client::BatchTransferReadOffloadRanges(
                    << ", offsets=" << src_offsets.size();
         return results;
     }
+    const bool strict = store::ForceReadViaWriteNoFallback();
 
     size_t fragment_count = 0;
     for (const auto& entry : slices) {
@@ -6297,6 +6438,10 @@ Client::BatchTransferReadOffloadRanges(
                 << "BatchTransferReadOffloadRanges fragment count mismatch, "
                 << "entry=" << i << ", slices=" << slices[i].size()
                 << ", offsets=" << src_offsets[i].size();
+            continue;
+        }
+        if (strict) {
+            results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
             continue;
         }
         int64_t transferred = 0;
@@ -7645,54 +7790,196 @@ bool Client::IsReplicaOnLocalMemory(const Replica::Descriptor& replica) {
     return false;
 }
 
+std::shared_ptr<store::GatherReadClient> Client::GatherReadClientPool::Reserve(
+    const std::string& owner, std::shared_ptr<TransferEngine> engine,
+    MasterClient& master, ThreadPool& workers) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline =
+        Clock::now() + store::GetOwnerPushSettings().wait_timeout;
+    // Drop old sessions outside the pool mutex (close can initiate an RPC).
+    std::vector<std::shared_ptr<store::GatherReadClient>> discarded;
+    std::unique_lock lock(mutex);
+    if (!refreshing && Clock::now() >= refresh_at) {
+        struct RefreshGuard {
+            GatherReadClientPool& pool;
+            std::unique_lock<std::mutex>& lock;
+            ~RefreshGuard() {
+                if (!lock.owns_lock()) lock.lock();
+                pool.refreshing = false;
+                pool.cv.notify_all();
+            }
+        } guard{*this, lock};
+        refreshing = true;
+        lock.unlock();
+        auto discovered = master.ResolveGatherEndpoint(owner);
+        lock.lock();
+        const std::string resolved = discovered ? *discovered : endpoint;
+        if (resolved != endpoint) {
+            ++generation;
+            discarded.swap(clients);
+            endpoint = resolved;
+            prewarming = false;
+            prewarm_retry_at = {};
+        }
+        refresh_at =
+            Clock::now() +
+            std::chrono::seconds(!discovered || endpoint.empty() ? 5 : 30);
+    }
+
+    auto prewarm = [&] {
+        prewarming = true;
+        workers.enqueue([weak = weak_from_this(), engine, owner,
+                         target = endpoint, epoch = generation] {
+            for (;;) {
+                auto pool = weak.lock();
+                if (!pool) return;
+                {
+                    std::lock_guard guard(pool->mutex);
+                    if (pool->stopping || epoch != pool->generation) return;
+                    if (pool->clients.size() >= pool->target_clients) {
+                        pool->prewarming = false;
+                        pool->cv.notify_all();
+                        return;
+                    }
+                }
+                std::shared_ptr<store::GatherReadClient> client;
+                try {
+                    client = std::make_shared<store::GatherReadClient>(
+                        engine, target, store::OwnerPushExecTimeout(), owner);
+                } catch (const std::exception& e) {
+                    std::lock_guard guard(pool->mutex);
+                    if (epoch != pool->generation || pool->stopping) return;
+                    pool->prewarming = false;
+                    pool->refresh_at = pool->prewarm_retry_at =
+                        Clock::now() + std::chrono::seconds(5);
+                    pool->cv.notify_all();
+                    LOG_EVERY_N(WARNING, 100) << "Gather connect failed for "
+                                              << owner << ": " << e.what();
+                    return;
+                }
+                client->setOnRelease([weak] {
+                    if (auto pool = weak.lock()) {
+                        // Pair with reserve + wait under the same mutex.
+                        std::lock_guard guard(pool->mutex);
+                        pool->cv.notify_all();
+                    }
+                });
+                std::lock_guard guard(pool->mutex);
+                if (pool->stopping || epoch != pool->generation) return;
+                pool->clients.push_back(std::move(client));
+                pool->cv.notify_all();
+            }
+        });
+    };
+
+    while (!stopping) {
+        if (!refreshing && endpoint.empty()) return {};
+        std::erase_if(clients, [&](auto& client) {
+            if (!client->retired()) return false;
+            discarded.push_back(client);
+            return true;
+        });
+        if (!endpoint.empty() && !prewarming &&
+            clients.size() < target_clients && Clock::now() >= prewarm_retry_at)
+            prewarm();
+        for (auto& client : clients)
+            if (client->tryReserve()) return client;
+        if ((!refreshing && !prewarming && clients.empty()) ||
+            Clock::now() >= deadline)
+            return {};
+        cv.wait_until(lock, deadline);
+    }
+    return {};
+}
+
 std::optional<store::GatherReadOperation> Client::SubmitGatherRead(
     const std::string& endpoint,
     const std::vector<store::GatherReadRange>& ranges, void* destination,
     size_t capacity) {
-    if (!SupportsGatherRead() || endpoint.empty()) return std::nullopt;
-    std::shared_ptr<GatherPeer> peer_ptr;
+    size_t bytes = 0;
+    for (const auto& range : ranges) {
+        if (range.length > capacity - bytes) return std::nullopt;
+        bytes += range.length;
+    }
+    auto batch = SubmitGatherReadBatch(
+        endpoint, {{reinterpret_cast<uint64_t>(destination), bytes, ranges,
+                    ranges.size() <= 8 ? uint8_t{1} : uint8_t{0}}});
+    if (!batch) return std::nullopt;
+    return store::GatherReadOperation(std::move(*batch));
+}
+
+void Client::GatherOutputs::add(const std::shared_ptr<BufferHandle>& buffer) {
+    const auto address = reinterpret_cast<uintptr_t>(buffer->ptr());
+    addresses.push_back(address);
+    std::lock_guard lock(client.gather_clients_mutex_);
+    client.gather_outputs_.emplace(address, buffer);
+}
+
+Client::GatherOutputs::~GatherOutputs() {
+    if (addresses.empty()) return;
+    std::lock_guard lock(client.gather_clients_mutex_);
+    for (auto address : addresses) client.gather_outputs_.erase(address);
+}
+
+// Called under gather_clients_mutex_. Registration alone does not prevent
+// the caller from reusing a borrowed pointer after a failed fence.
+std::shared_ptr<void> Client::RetainGatherOutputs(
+    const std::vector<store::GatherReadTarget>& targets) const {
+    if (gather_outputs_.empty()) return {};
+    std::vector<std::shared_ptr<BufferHandle>> handles;
+    for (const auto& target : targets) {
+        auto it = gather_outputs_.upper_bound(target.destination);
+        if (it == gather_outputs_.begin()) return {};
+        --it;
+        const auto& handle = it->second;
+        const auto offset = target.destination - it->first;
+        if (offset >= handle->size() ||
+            target.capacity > handle->size() - offset)
+            return {};
+        if (targets.size() == 1) return handle;
+        if (handles.empty() || handles.back() != handle)
+            handles.push_back(handle);
+    }
+    return std::make_shared<decltype(handles)>(std::move(handles));
+}
+
+std::optional<store::GatherReadBatchOperation> Client::SubmitGatherReadBatch(
+    const std::string& endpoint,
+    const std::vector<store::GatherReadTarget>& targets) {
+    if (endpoint.empty() || targets.empty() ||
+        targets.size() > store::kOwnerPushTargetsPerRpc ||
+        !SupportsGatherRead())
+        return std::nullopt;
+    std::shared_ptr<GatherReadClientPool> pool;
+    std::shared_ptr<void> lifetime;
+    std::shared_ptr<store::GatherReadStagingPool> staging;
     {
         std::lock_guard lock(gather_clients_mutex_);
-        auto& slot = gather_clients_[endpoint];
-        if (!slot) slot = std::make_shared<GatherPeer>();
-        peer_ptr = slot;
-    }
-    auto& peer = *peer_ptr;
-    std::lock_guard lock(peer.mutex);
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= peer.refresh_at) {
-        auto discovered = master_client_.ResolveGatherEndpoint(endpoint);
-        const std::string resolved = discovered ? *discovered : "";
-        if (resolved != peer.endpoint) peer.clients.clear();
-        peer.endpoint = resolved;
-        peer.refresh_at = now + std::chrono::seconds(resolved.empty() ? 5 : 30);
-    }
-    if (peer.endpoint.empty()) return std::nullopt;
-    auto& clients = peer.clients;
-    std::erase_if(clients,
-                  [](const auto& client) { return client->retired(); });
-    auto it =
-        std::find_if(clients.begin(), clients.end(),
-                     [](const auto& client) { return client->available(); });
-    if (it == clients.end()) {
-        if (clients.size() >= 64) return std::nullopt;
-        try {
-            clients.push_back(std::make_unique<store::GatherReadClient>(
-                transfer_engine_, peer.endpoint, std::chrono::seconds(60),
-                endpoint));
-        } catch (const std::exception& e) {
-            peer.refresh_at = now + std::chrono::seconds(5);
-            peer.endpoint.clear();
-            clients.clear();
-            LOG(WARNING) << "Store gather connection unavailable: " << e.what();
-            return std::nullopt;
+        lifetime = RetainGatherOutputs(targets);
+        if (!lifetime) {
+            if (!gather_staging_)
+                gather_staging_ =
+                    std::make_shared<store::GatherReadStagingPool>(
+                        transfer_engine_);
+            staging = gather_staging_;
         }
-        it = std::prev(clients.end());
+        if (!gather_prewarm_)
+            gather_prewarm_ = std::make_unique<ThreadPool>(
+                store::GetOwnerPushSettings().prewarm_threads);
+        auto& slot = gather_clients_[endpoint];
+        if (!slot) {
+            slot = std::make_shared<GatherReadClientPool>();
+            slot->target_clients = store::GetOwnerPushSettings().clients;
+        }
+        pool = slot;
     }
-    // The synchronous get_into_ranges caller owns the destination and its
-    // registration until all operations (including recovery fences) finish.
-    return (*it)->submitGatherRead(ranges, destination, capacity,
-                                   transfer_engine_);
+    auto client = pool->Reserve(endpoint, transfer_engine_, master_client_,
+                                *gather_prewarm_);
+    if (!client) return std::nullopt;
+    if (lifetime)
+        return client->submitReservedGatherReadBatch(targets,
+                                                     std::move(lifetime));
+    return client->submitReservedStagedBatch(targets, *staging);
 }
 
 }  // namespace mooncake
