@@ -357,6 +357,45 @@ def test_tp_scatter_and_gather(
     assert key_intervals == expected_intervals
 
 
+def test_partial_head_intervals_follow_layer_then_head_order() -> None:
+    source = _placement("source", ((0, 2), (1,)), 4, total_kv_heads=12)
+    # Participant IDs sort in the opposite order to their head intervals.
+    source = assemble_kv_cache_placement(
+        [replace(part, head_start=9 - part.head_start) for part in source.parts],
+        dp_size=1,
+        pp_size=2,
+        tp_size=4,
+    )
+    target = _placement("target", ((0, 1, 2),), 3, total_kv_heads=12)
+    plan = _plan(source, target, "target-p0-t1")
+
+    # Target [4, 8) intersects [3, 6) and [6, 9) on each source stage.
+    assert [
+        (
+            edge.global_layer_id,
+            edge.source_participant_id,
+            edge.global_head_start,
+            edge.head_count,
+            edge.source_head_offset,
+            edge.target_head_offset,
+            edge.component,
+        )
+        for edge in plan.edges
+    ] == [
+        (layer, f"source-p{stage}-t{rank}", start, 2, src, dst, component)
+        for layer, stage in enumerate((0, 1, 0))
+        for rank, start, src, dst in ((2, 4, 1, 0), (1, 6, 0, 2))
+        for component in (KVCacheComponent.KEY, KVCacheComponent.VALUE)
+    ]
+
+
+def test_gqa_wraps_replica_ordinal_across_different_replica_counts() -> None:
+    source = _placement("source", ((0,),), 4, total_kv_heads=2)
+    target = _placement("target", ((0,),), 6, total_kv_heads=2)
+    plan = _plan(source, target, "target-p0-t5")
+    assert plan.source_participant_ids == (ParticipantId("source-p0-t2"),)
+
+
 def test_huge_head_count_plans_by_intervals():
     source = _placement("source", ((0,),), 1, total_kv_heads=1 << 40)
     target = _placement("target", ((0,),), 2, total_kv_heads=1 << 40)

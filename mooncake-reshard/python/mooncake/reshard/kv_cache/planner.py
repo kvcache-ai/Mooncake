@@ -235,38 +235,36 @@ def _build_transfer_edges(
     if len(source_placement.parts) ** 2 * len(target.layer_ids) > 10_000_000:
         raise ValueError("KV-cache logical planning work limit exceeded")
     descriptor = source_placement.descriptor
+    target_end = target.head_start + target.head_count
+    # Placement validation guarantees disjoint intervals per DP rank and layer,
+    # except for exact replicas with ordinals 0..replica_count-1. Pick the
+    # replica before sorting so every target layer gets one ordered cover.
+    sources = [
+        part
+        for part in source_placement.parts
+        if part.rank.dp == source_dp_rank
+        and part.head_start < target_end
+        and part.head_start + part.head_count > target.head_start
+        and part.replica_ordinal == target.replica_ordinal % part.replica_count
+    ]
+    sources.sort(key=lambda part: part.head_start)
+    by_layer: dict[int, list[KVCachePlacementPart]] = {
+        layer_id: [] for layer_id in target.layer_ids
+    }
+    for part in sources:
+        for layer_id in part.layer_ids:
+            if layer_id in by_layer:
+                by_layer[layer_id].append(part)
+
     edges: list[KVCacheTransferEdge] = []
-    for layer_id in target.layer_ids:
+    for layer_id, owners in by_layer.items():
         head = target.head_start
-        target_end = target.head_start + target.head_count
-        while head < target_end:
-            candidates = sorted(
-                (
-                    part
-                    for part in source_placement.parts
-                    if part.rank.dp == source_dp_rank
-                    and layer_id in part.layer_ids
-                    and part.head_start <= head < part.head_start + part.head_count
-                ),
-                key=lambda part: (part.replica_ordinal, part.participant_id),
-            )
-            if not candidates:
+        for selected in owners:
+            if selected.head_start > head:
                 raise ValueError(
                     f"source placement misses target layer {layer_id} head {head}"
                 )
-            selected = candidates[target.replica_ordinal % len(candidates)]
-            # Ownership is constant between explicit interval boundaries. Never
-            # iterate across a potentially untrusted total_kv_heads value.
-            run_end = min(
-                [target_end]
-                + [
-                    boundary
-                    for part in source_placement.parts
-                    if part.rank.dp == source_dp_rank and layer_id in part.layer_ids
-                    for boundary in (part.head_start, part.head_start + part.head_count)
-                    if boundary > head
-                ]
-            )
+            run_end = min(target_end, selected.head_start + selected.head_count)
             if len(edges) + len(descriptor.components) > 100_000:
                 raise ValueError("KV-cache logical plan edge limit exceeded")
             for component in descriptor.components:
@@ -286,6 +284,10 @@ def _build_transfer_edges(
                     )
                 )
             head = run_end
+        if head != target_end:
+            raise ValueError(
+                f"source placement misses target layer {layer_id} head {head}"
+            )
     return tuple(edges)
 
 
