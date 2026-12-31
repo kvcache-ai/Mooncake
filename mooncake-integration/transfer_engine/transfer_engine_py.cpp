@@ -178,6 +178,12 @@ ScatterTransferSubmission submitScatterWithTicket(
     const std::vector<std::vector<size_t>>& remote_offsets,
     const std::vector<std::vector<size_t>>& lengths,
     TransferEnginePy::TransferOpcode opcode) {
+    if (!engine) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return {ScatterTransferTicket::terminal(
+                    ScatterTransferCompletionStatus::FAILED_DRAINED),
+                0};
+    }
     const size_t range_count = local_base_addresses.size();
     if (local_capacities.size() != range_count ||
         remote_base_addresses.size() != range_count ||
@@ -338,7 +344,9 @@ TransferEnginePy::TransferEnginePy() {
 }
 
 TransferEnginePy::~TransferEnginePy() {
-    for (auto& handle : handle_map_) engine_->closeSegment(handle.second);
+    if (engine_) {
+        for (auto& handle : handle_map_) engine_->closeSegment(handle.second);
+    }
     handle_map_.clear();
     engine_.reset();
     for (auto& buffer : buffer_list_) freeMemory(buffer);
@@ -538,7 +546,13 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
     return 0;
 }
 
-int TransferEnginePy::getRpcPort() { return engine_->getRpcPort(); }
+int TransferEnginePy::getRpcPort() {
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
+    return engine_->getRpcPort();
+}
 
 char* TransferEnginePy::allocateRawBuffer(size_t capacity) {
     if (allocateMemory == nullptr || freeMemory == nullptr) {
@@ -586,6 +600,10 @@ int TransferEnginePy::doBuddyAllocate(int class_id) {
 
 uintptr_t TransferEnginePy::allocateManagedBuffer(size_t length) {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return 0;
+    }
     int class_id = findClassId(length);
     if (class_id < 0) {
         char* buffer = allocateRawBuffer(length);
@@ -602,6 +620,10 @@ uintptr_t TransferEnginePy::allocateManagedBuffer(size_t length) {
 
 int TransferEnginePy::freeManagedBuffer(uintptr_t buffer_addr, size_t length) {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     auto buffer = (char*)buffer_addr;
     int class_id = findClassId(length);
     if (class_id < 0) {
@@ -1014,6 +1036,10 @@ int TransferEnginePy::transferSync(const char* target_hostname,
                                    const std::string& transport_hint,
                                    const std::string& nic_hint) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1110,6 +1136,10 @@ int TransferEnginePy::batchTransferSync(
     TransferOpcode opcode, TransferNotify* notify,
     const std::string& transport_hint, const std::string& nic_hint) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1279,6 +1309,10 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     const std::string& transport_hint, const std::string& nic_hint,
     bool enable_completion_notification) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return 0;
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1452,6 +1486,10 @@ batch_id_t TransferEnginePy::transferSubmitWrite(
     uintptr_t peer_buffer_address, size_t length,
     const std::string& transport_hint, const std::string& nic_hint) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return 0;
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1562,6 +1600,10 @@ int TransferEnginePy::batchRegisterMemory(
     std::vector<uintptr_t> buffer_addresses, std::vector<size_t> capacities,
     const std::string& location) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     auto batch_size = buffer_addresses.size();
     std::vector<BufferEntry> buffers;
     for (size_t i = 0; i < batch_size; i++) {
@@ -1574,6 +1616,10 @@ int TransferEnginePy::batchRegisterMemory(
 int TransferEnginePy::batchUnregisterMemory(
     std::vector<uintptr_t> buffer_addresses) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     auto batch_size = buffer_addresses.size();
     std::vector<void*> buffers;
     for (size_t i = 0; i < batch_size; i++) {
@@ -1591,6 +1637,10 @@ int TransferEnginePy::registerMemory(uintptr_t buffer_addr, size_t capacity,
                                      const std::string& location,
                                      bool remote_accessible) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     char* buffer = reinterpret_cast<char*>(buffer_addr);
     return engine_->registerLocalMemory(buffer, capacity, location,
                                         remote_accessible);
@@ -1598,6 +1648,10 @@ int TransferEnginePy::registerMemory(uintptr_t buffer_addr, size_t capacity,
 
 int TransferEnginePy::unregisterMemory(uintptr_t buffer_addr) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return -1;
+    }
     char* buffer = reinterpret_cast<char*>(buffer_addr);
     return engine_->unregisterLocalMemory(buffer);
 }
@@ -1713,6 +1767,9 @@ void TransferEnginePy::batchTransferOnCuda(
     uintptr_t stream_ptr, const std::string& transport_hint,
     const std::string& nic_hint) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        throw std::runtime_error("Transfer engine is not initialized");
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1850,6 +1907,10 @@ int TransferEnginePy::warmupEfaSegment(const std::string& segment_name) {
 uintptr_t TransferEnginePy::getFirstBufferAddress(
     const std::string& segment_name) {
     py::gil_scoped_release release;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return 0;
+    }
     Transport::SegmentHandle segment_id =
         engine_->openSegment(segment_name.c_str());
     if (segment_id ==
@@ -1901,6 +1962,10 @@ std::string TransferEnginePy::getLocalTopology(const char* device_name) {
 std::vector<TransferEnginePy::TransferNotify> TransferEnginePy::getNotifies() {
     std::vector<TransferMetadata::NotifyDesc> notifies;
     std::vector<TransferNotify> result;
+    if (!engine_) {
+        LOG(ERROR) << "Transfer engine is not initialized";
+        return result;
+    }
 
     int ret = engine_->getNotifies(notifies);
     if (ret != 0) {
