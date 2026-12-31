@@ -35,6 +35,8 @@
 
 namespace mooncake {
 
+class LocationCache;
+
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
 struct SharedKvIORequest;
@@ -66,18 +68,22 @@ class QueryResult {
     const std::optional<std::string> resolved_tenant_id;
     /** @brief Local cache state before fetching these replica descriptors. */
     const HotCachePutToken hot_cache_token;
+    /** @brief True when served from client-side LocationCache. */
+    const bool from_location_cache;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
         std::optional<std::string> resolved_tenant_id_param = std::nullopt,
-        HotCachePutToken hot_cache_token_param = {})
+        HotCachePutToken hot_cache_token_param = {},
+        bool from_location_cache_param = false)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
           resolved_tenant_id(std::move(resolved_tenant_id_param)),
-          hot_cache_token(hot_cache_token_param) {}
+          hot_cache_token(hot_cache_token_param),
+          from_location_cache(from_location_cache_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -158,6 +164,13 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    void SetLocationCacheCapacity(size_t capacity);
+    size_t LocationCacheSize() const;
+    // Best-effort metadata warm-up for upcoming reads.
+    void PrefetchMetadata(const std::vector<std::string>& object_keys);
+    void InvalidateLocationCache(const std::vector<std::string>& object_keys);
+    void PutLocationCacheForTest(const std::string& key, const QueryResult& qr);
+    void ClearLocationCache();
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -271,10 +284,11 @@ class Client {
      * timeouts
      */
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
-        const std::vector<std::string>& object_keys);
+        const std::vector<std::string>& object_keys,
+        bool use_location_cache = false);
     std::vector<tl::expected<QueryResult, ErrorCode>> BatchQuery(
         const std::vector<std::string>& object_keys,
-        const std::string& tenant_id);
+        const std::string& tenant_id, bool use_location_cache = false);
 
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
@@ -1558,6 +1572,7 @@ class Client {
     // Local hot cache and async handler
     std::shared_ptr<LocalHotCache> hot_cache_;
     std::unique_ptr<LocalHotCacheHandler> hot_cache_handler_;
+    const std::unique_ptr<LocationCache> location_cache_;
     bool hot_cache_memory_registered_{false};
 
     // Frequency admission: only cache keys whose CMS count >= threshold

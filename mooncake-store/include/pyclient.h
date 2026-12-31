@@ -433,6 +433,11 @@ class PyClient {
         return snapshot.reset(keys, std::move(query_results));
     }
 
+    virtual int batch_prefetch_metadata(
+        const std::vector<std::string> & /*keys*/) {
+        return 0;
+    }
+
     virtual std::vector<int64_t> batch_get_into(
         const std::vector<std::string> &keys,
         const std::vector<void *> &buffers,
