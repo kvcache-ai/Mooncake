@@ -872,7 +872,7 @@ class DummyClientSessionTest : public ::testing::Test {
     auto LockSession() {
         std::shared_lock lock(real_->dummy_client_mutex_);
         return std::unique_lock(
-            real_->shm_contexts_.begin()->second.sessions.mutex);
+            real_->shm_contexts_.begin()->second.sessions->mutex);
     }
 
     // An exclusive lock ensures the range handler has finished its write.

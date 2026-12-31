@@ -3443,7 +3443,12 @@ Store-managed registered memory. DFS session reads use temporary staging; the
 staging allocation is released after the synchronous read and scatter finish.
 
 After `setup_dummy`, each DummyClient has its own sessions on the shared
-RealClient daemon. Disconnect cleanup revokes that client's unfinished puts.
+RealClient daemon. A client with a zero-size local pool can open a session
+before registering its first buffer. On disconnect, the daemon detaches the
+session and revokes unfinished puts. A failed revoke keeps only the affected
+keys reserved. The daemon retries after 2, 4, 8, 16 and 32 seconds, then
+defers unresolved revokes to shutdown. A reconnect starts a fresh session
+namespace and can use other keys while cleanup is pending.
 Use matching builds of DummyClient and the daemon for the session RPCs.
 
 Range calls copy registered buffers through one private SHM allocation per

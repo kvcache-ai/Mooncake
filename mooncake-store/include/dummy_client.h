@@ -401,8 +401,10 @@ class DummyClient : public PyClient {
     // For shared memory management
     ShmHelper *shm_helper_ = nullptr;
     std::string ipc_socket_path_;
-    void *local_buffer_base_ = nullptr;
-    mutable std::mutex shm_mutex_;
+    // Serialize map/unmap and reconnect without blocking address lookups.
+    std::mutex shm_control_mutex_;
+    mutable std::mutex shm_mutex_;  // guards the registry and pending frees
+    std::atomic<void *> local_buffer_base_{nullptr};
     std::unordered_map<void *, std::shared_ptr<ShmHelper::ShmSegment>>
         registered_shms_;
     std::vector<void *> pending_session_staging_;

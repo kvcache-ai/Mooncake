@@ -1383,8 +1383,14 @@ class RealClient : public PyClient {
         std::vector<Replica::Descriptor> replicas;
         uint64_t object_size{0};
         ReplicaWriteMode write_mode{ReplicaWriteMode::SINGLE_REPLICA};
-        bool memory_finalized{false};
-        bool writable{true};
+        enum class State {
+            kWritable,
+            kUncertainStart,
+            kFinalizing,
+            kRevoking,
+            kMemoryFinalized,
+        };
+        State state{State::kWritable};
         size_t inflight_transfers{0};
         std::optional<ColdWriteRequest> cold_request;
     };
@@ -1399,9 +1405,10 @@ class RealClient : public PyClient {
     };
 
     struct ShmContext {
-        SessionState sessions;
-        // Closed before cleanup; failed revocations retain this context for
-        // retry.
+        // Detach before unmapping. Outstanding revokes retain only the
+        // namespace, never the SHMs or a new connection with the same UUID.
+        std::unique_ptr<SessionState> sessions =
+            std::make_unique<SessionState>();
         bool sessions_closing = false;
         // List of all mapped shared memory for this client
         std::vector<MappedShm> mapped_shms;
@@ -1493,7 +1500,22 @@ class RealClient : public PyClient {
         SessionState &sessions, const std::vector<std::string> &keys);
     std::vector<int> batch_put_session_revoke_impl(
         SessionState &sessions, const std::vector<std::string> &keys);
-    ErrorCode cleanup_dummy_sessions(ShmContext &context);
+    struct ClosingSessions {
+        std::unique_ptr<SessionState> sessions;
+        unsigned attempts = 0;
+        std::chrono::steady_clock::time_point next_attempt{};
+    };
+    // Unmap RPCs can outlive their table entries. Drain them before shutdown.
+    RpcDrainGuard session_cleanup_drain_;
+    std::mutex closing_sessions_mutex_;
+    std::vector<ClosingSessions> closing_sessions_;  // closing_sessions_mutex_
+    ErrorCode cleanup_detached_sessions(ClosingSessions closing);
+    ErrorCode retry_closing_sessions(bool shutdown);
+    tl::expected<void, ErrorCode> unmap_dummy_client(const UUID &client_id,
+                                                     bool ascend, bool expire,
+                                                     bool &expired);
+    void erase_put_session_locked(SessionState &sessions,
+                                  const std::string &key);
     ErrorCode cleanup_session_state(SessionState &sessions);
     ShmContext *start_dummy_context(const UUID &client_id,
                                     std::shared_lock<std::shared_mutex> &lock);
@@ -1590,9 +1612,10 @@ class RealClient : public PyClient {
         UUID client_id_;
     };
     // Call with dummy_client_mutex_ held exclusively.
-    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
+    tl::expected<void, ErrorCode> unmap_shm_locked(
+        const UUID &client_id, std::unique_ptr<SessionState> &retiring);
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
-        const UUID &client_id);
+        const UUID &client_id, std::unique_ptr<SessionState> &retiring);
     bool try_expire_dummy_client(const UUID &client_id);
 
     // Maps nested dummy SHM addresses under a shared dummy_client_mutex_ lock
