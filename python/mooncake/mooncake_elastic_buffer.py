@@ -2557,6 +2557,8 @@ class ElasticBuffer:
                 device=x_data.device,
             )
         )
+        # Native kernels read packed top-k rows without tensor strides.
+        topk_weights = None if topk_weights is None else topk_weights.contiguous()
         event = self.runtime.dispatch(
             x_data.data_ptr(),
             x_data.element_size(),
@@ -2730,6 +2732,7 @@ class ElasticBuffer:
         combined_x = torch.empty(
             (handle.topk_idx.shape[0], x.shape[1]), dtype=x.dtype, device=x.device
         )
+        topk_weights = None if topk_weights is None else topk_weights.contiguous()
         event = self.runtime.combine(
             x.data_ptr(),
             x.shape[0],
