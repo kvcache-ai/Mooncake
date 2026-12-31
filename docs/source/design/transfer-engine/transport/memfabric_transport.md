@@ -202,6 +202,19 @@ timeout is not proof that buffers and batches are safe to reclaim.
 
 4. **Log level**: MemFabric Transport follows TENT's `log_level` configuration; no separate environment variable is needed.
 
+5. **ACL device bootstrap for standalone binaries**: In a MemFabric-only build
+   there is no `ascend_direct` `ContextManager` to initialize ACL. Python hosts
+   normally bind a device through `torch_npu`, but standalone CLI binaries such
+   as `mooncake_client` do not. Before allocating/registering memory or creating
+   a transport, TENT calls `memfabric_bind_acl_device()`: it reuses the current
+   ACL device if one is already bound, otherwise it calls `aclrtSetDevice()` with
+   `MC_MEMFABRIC_DEVICE_ID` if set, else logical device `0` (the first device
+   exposed by `ASCEND_RT_VISIBLE_DEVICES`). `MC_MEMFABRIC_DEVICE_ID` is a logical
+   ACL device id in `[0, visible_device_count)`, not a physical id from the
+   visible list; an invalid value fails instead of silently falling back to `0`.
+   One transport instance/process binds one logical device; multi-NPU setups use
+   separate processes or transport instances per device.
+
 ## Troubleshooting
 
 ### `DeviceNotFound: libmf_smem.so unavailable`
@@ -222,6 +235,23 @@ export LD_LIBRARY_PATH=$SITE_PKG/memfabric_hybrid/lib:$LD_LIBRARY_PATH
 **Solution**: Set the `MF_PROTOCOL` environment variable:
 ```bash
 export MF_PROTOCOL=device_rdma
+```
+
+### `aclrtGetDevice` / `aclrtMallocHost` fails with error 107002
+
+**Cause**: The standalone process has not initialized an ACL context and
+`memfabric_bind_acl_device()` could not bind a device (for example the requested
+logical device does not exist in `ASCEND_RT_VISIBLE_DEVICES`).
+
+**Solution**: Either expose only the target NPU and use the default logical
+device `0`, or keep all devices visible and set the logical device id:
+```bash
+# Only card 3 visible: logical device 0 is card 3
+export ASCEND_RT_VISIBLE_DEVICES=3
+
+# Or all 8 visible: logical id 2 is the third visible card (card 2)
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export MC_MEMFABRIC_DEVICE_ID=2
 ```
 
 ### `mmap failed, errno=12 (Cannot allocate memory)`

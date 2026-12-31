@@ -55,12 +55,13 @@ aclError aclrtGetDeviceCount(uint32_t* count) {
 }
 
 aclError aclrtGetDevice(int* deviceId) {
+    if (g_device_id < 0) return 1;
     *deviceId = g_device_id;
     return ACL_ERROR_NONE;
 }
 
 aclError aclrtSetDevice(int deviceId) {
-    if (deviceId >= g_device_count) return 1;
+    if (deviceId < 0 || deviceId >= g_device_count) return 1;
     g_device_id = deviceId;
     return ACL_ERROR_NONE;
 }
@@ -638,6 +639,8 @@ class MemFabricTransportTest : public ::testing::Test {
    protected:
     void SetUp() override {
         unsetenv("MF_STORE_PROTOCOL");
+        unsetenv("MC_MEMFABRIC_DEVICE_ID");
+        unsetenv("ASCEND_RT_VISIBLE_DEVICES");
         ResetAcl();
         g_state = std::make_shared<MockMemFabricState>();
         state_ = g_state;
@@ -676,6 +679,8 @@ class MemFabricTransportTest : public ::testing::Test {
         g_state.reset();
         unsetenv("MF_PROTOCOL");
         unsetenv("MF_STORE_PROTOCOL");
+        unsetenv("MC_MEMFABRIC_DEVICE_ID");
+        unsetenv("ASCEND_RT_VISIBLE_DEVICES");
     }
 
     Status Initialize(MemFabricTransport& transport) {
@@ -989,6 +994,69 @@ TEST_F(MemFabricTransportTest, ConcurrentRegistrationUsesRegistrationDevice) {
     ASSERT_TRUE(transport_->addMemoryBuffer(desc, MemoryOptions()).ok());
     EXPECT_EQ(g_device_id, 1);
     EXPECT_EQ(state_->register_mem_calls, 1);
+}
+
+TEST_F(MemFabricTransportTest, BindAclDeviceKeepsExistingDevice) {
+    g_device_count = 4;
+    g_device_id = 1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "3", 1);
+    EXPECT_EQ(memfabric_bind_acl_device(), 1);
+    EXPECT_EQ(g_device_id, 1);
+}
+
+TEST_F(MemFabricTransportTest, BindAclDeviceUsesEnvOverrideWhenUnset) {
+    g_device_count = 4;
+    g_device_id = -1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "3", 1);
+    setenv("ASCEND_RT_VISIBLE_DEVICES", "1,2", 1);
+    EXPECT_EQ(memfabric_bind_acl_device(), 3);
+    EXPECT_EQ(g_device_id, 3);
+}
+
+TEST_F(MemFabricTransportTest, BindAclDeviceDefaultsToFirstVisibleDevice) {
+    g_device_count = 2;
+    g_device_id = -1;
+    // ASCEND_RT_VISIBLE_DEVICES lists physical ids; logical ids remain 0..N-1.
+    setenv("ASCEND_RT_VISIBLE_DEVICES", "2,3", 1);
+    EXPECT_EQ(memfabric_bind_acl_device(), 0);
+    EXPECT_EQ(g_device_id, 0);
+}
+
+TEST_F(MemFabricTransportTest, BindAclDeviceRejectsInvalidEnvValue) {
+    g_device_count = 2;
+    g_device_id = -1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "not-a-number", 1);
+    EXPECT_EQ(memfabric_bind_acl_device(), -1);
+    EXPECT_EQ(g_device_id, -1);
+}
+
+TEST_F(MemFabricTransportTest, BindAclDeviceRejectsUnavailableDevice) {
+    g_device_count = 2;
+    g_device_id = -1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "4", 1);
+    EXPECT_EQ(memfabric_bind_acl_device(), -1);
+    EXPECT_EQ(g_device_id, -1);
+}
+
+TEST_F(MemFabricTransportTest, InstallBootstrapsAclDeviceWhenUnset) {
+    g_device_count = 4;
+    g_device_id = -1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "2", 1);
+    ASSERT_TRUE(Install("device_rdma").ok());
+    EXPECT_EQ(state_->init_device, 2);
+    EXPECT_EQ(state_->create_device, 2);
+    EXPECT_EQ(g_device_id, 2);
+}
+
+TEST_F(MemFabricTransportTest, HostAllocationBootstrapsAclDeviceWhenUnset) {
+    g_device_count = 4;
+    g_device_id = -1;
+    setenv("MC_MEMFABRIC_DEVICE_ID", "1", 1);
+    setenv("MF_STORE_PROTOCOL", "device_rdma", 1);
+    void* buffer = memfabric_allocate_memory(64, "ascend");
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_EQ(g_device_id, 1);
+    memfabric_free_memory("ascend", buffer);
 }
 
 TEST_F(MemFabricTransportTest,

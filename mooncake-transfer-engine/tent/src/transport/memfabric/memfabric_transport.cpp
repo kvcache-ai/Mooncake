@@ -384,12 +384,16 @@ Status MemFabricTransport::initializeLocked() {
     if (handle_) return bindDevice();
 
     // Registration runs on the caller's device-bound thread, unlike the
-    // framework's initialization timeout thread. Do not guess a device here.
-    int32_t device_id = -1;
-    if (aclrtGetDevice(&device_id) != ACL_ERROR_NONE || device_id < 0) {
-        LOG(ERROR) << "aclrtGetDevice failed, device may be not set";
+    // framework's initialization timeout thread. Reuse the bound ACL device
+    // or bootstrap one for standalone CLI processes that did not initialize
+    // ACL before loading this transport.
+    int32_t device_id = memfabric_bind_acl_device();
+    if (device_id < 0) {
+        LOG(ERROR) << "Unable to bind an ACL device for MemFabric; set "
+                      "MC_MEMFABRIC_DEVICE_ID to a logical device id "
+                      "(default 0)";
         return Status::InternalError(
-            "aclrtGetDevice failed, device may be not set" LOC_MARK);
+            "Unable to bind an ACL device for MemFabric" LOC_MARK);
     }
     LOG(INFO) << "aclrtGetDevice: device_id=" << device_id;
 
