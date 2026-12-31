@@ -57,11 +57,11 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
 
     // Group configs
     // NOTES: Group refers to the tokens that each warp handles concurrently
-    constexpr int kNumTokensPerGroup = 32 / kNumTopk;
-    const auto token_idx_offset = lane_idx / kNumTopk;
-    const unsigned token_mask = ((1u << kNumTopk) - 1)
-                                << (token_idx_offset * kNumTopk);
     EP_STATIC_ASSERT(kNumTopk <= 32, "Too many top-k");
+    constexpr int kNumTokensPerGroup = 32 / kNumTopk;
+    constexpr unsigned kTokenBits = (1ull << kNumTopk) - 1;
+    const auto token_idx_offset = lane_idx / kNumTopk;
+    const unsigned token_mask = kTokenBits << (token_idx_offset * kNumTopk);
 
     // Shared memory for reduction
     // NOTES: Each warp owns separate shared memory region for separate sum.
