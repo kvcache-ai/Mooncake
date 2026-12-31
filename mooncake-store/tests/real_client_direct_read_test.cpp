@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include "test_server_helpers.h"
+
 namespace mooncake {
 
 class DirectGpuReadTest : public ::testing::Test {
@@ -31,6 +33,11 @@ class DirectGpuReadTest : public ::testing::Test {
         client_.local_buffer_region_ =
             RealClient::WritableBufferRegion{.base = base, .size = size};
         client_.rebuild_writable_buffer_snapshot_locked();
+    }
+
+    static bool HasWritableSnapshot(const RealClient &client) {
+        std::shared_lock lock(client.registered_buffer_mutex_);
+        return client.writable_buffer_snapshot_ != nullptr;
     }
 
     auto GetWritableSnapshot() const {
@@ -151,6 +158,28 @@ TEST_F(DirectGpuReadTest, DummyMappingPinDelaysUnmapUntilReadersFinish) {
     EXPECT_EQ(status, std::future_status::timeout);
     EXPECT_TRUE(unmap.get());
     EXPECT_FALSE(HasDummyContext(client_id));
+}
+
+TEST_F(DirectGpuReadTest, BufferMutationsInvalidateSnapshotUntilNextRead) {
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    std::vector<char> first(64), second(64);
+    auto client = RealClient::create();
+    ASSERT_EQ(client->setup_real("127.0.0.1:0", "P2PHANDSHAKE", 16 << 20,
+                                 8 << 20, "tcp", "", master.master_address()),
+              0);
+    ASSERT_EQ(client->register_buffer(first.data(), first.size()), 0);
+    EXPECT_FALSE(HasWritableSnapshot(*client));
+    ASSERT_EQ(client->register_buffer(second.data(), second.size()), 0);
+    EXPECT_FALSE(HasWritableSnapshot(*client));
+    EXPECT_TRUE(client->resolve_writable_buffer_region(first.data()));
+    EXPECT_TRUE(HasWritableSnapshot(*client));
+    ASSERT_EQ(client->unregister_buffer(first.data()), 0);
+    EXPECT_FALSE(HasWritableSnapshot(*client));
+    EXPECT_FALSE(client->resolve_writable_buffer_region(first.data()));
+    EXPECT_TRUE(client->resolve_writable_buffer_region(second.data()));
+    EXPECT_TRUE(HasWritableSnapshot(*client));
+    ASSERT_EQ(client->unregister_buffer(second.data()), 0);
 }
 
 TEST_F(DirectGpuReadTest,

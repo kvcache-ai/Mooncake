@@ -43,8 +43,60 @@ const STALE_CANDIDATE_RECONCILE_MIN_INTERVAL_MS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct EvictionAttempt {
-    pub(super) made_progress: bool,
+    pub(super) evicted: bool,
     pub(super) dropped_without_cold: bool,
+    // A concurrent release may have made space. Retry allocation before
+    // picking another victim, without counting the stale candidate again.
+    retired_stale: bool,
+}
+
+impl EvictionAttempt {
+    const EVICTED: Self = Self {
+        evicted: true,
+        dropped_without_cold: false,
+        retired_stale: false,
+    };
+
+    const RETIRED_STALE: Self = Self {
+        evicted: false,
+        dropped_without_cold: false,
+        retired_stale: true,
+    };
+
+    pub(super) fn made_progress(self) -> bool {
+        self.evicted || self.retired_stale
+    }
+}
+
+#[derive(Default)]
+struct EvictionBatch {
+    evicted: usize,
+    retired_stale: bool,
+}
+
+impl EvictionBatch {
+    fn made_progress(&self) -> bool {
+        self.evicted != 0 || self.retired_stale
+    }
+
+    fn record(&mut self, attempt: EvictionAttempt) {
+        self.evicted = self.evicted.saturating_add(usize::from(attempt.evicted));
+        self.retired_stale |= attempt.retired_stale;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.evicted = self.evicted.saturating_add(other.evicted);
+        self.retired_stale |= other.retired_stale;
+    }
+
+    // The single-victim path reports at most one eviction per attempt.
+    fn as_attempt(&self) -> EvictionAttempt {
+        EvictionAttempt {
+            evicted: self.evicted != 0,
+            retired_stale: self.retired_stale,
+            ..EvictionAttempt::default()
+        }
+    }
 }
 
 struct StaleCandidateReconcileGuard<'a> {
@@ -940,10 +992,10 @@ impl StorageOwnerState {
                     used_bytes.saturating_sub(low_watermark),
                     BACKGROUND_EVICTION_BATCH_SIZE,
                 )?;
-                if reclaimed == 0 {
+                if !reclaimed.made_progress() {
                     break;
                 }
-                evicted = evicted.saturating_add(reclaimed);
+                evicted = evicted.saturating_add(reclaimed.evicted);
             }
             if evicted != 0 {
                 let (used_bytes, _) = self.allocator.lock().usage_bytes();
@@ -969,9 +1021,15 @@ impl StorageOwnerState {
         result
     }
 
-    fn evict_background_batch(&self, bytes_to_reclaim: u64, batch_size: usize) -> Result<usize> {
+    fn evict_background_batch(
+        &self,
+        bytes_to_reclaim: u64,
+        batch_size: usize,
+    ) -> Result<EvictionBatch> {
+        let mut reclaimed = EvictionBatch::default();
         if batch_size <= 1 {
-            return Ok(usize::from(self.evict_one_blocking(None)?));
+            reclaimed.record(self.evict_one_blocking_with_outcome(None)?);
+            return Ok(reclaimed);
         }
         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
 
@@ -995,7 +1053,8 @@ impl StorageOwnerState {
             }
         }
         if victims.is_empty() {
-            return Ok(usize::from(self.evict_one_blocking(None)?));
+            reclaimed.record(self.evict_one_blocking_with_outcome(None)?);
+            return Ok(reclaimed);
         }
 
         let keys = victims
@@ -1044,24 +1103,18 @@ impl StorageOwnerState {
             }
         }
 
-        let mut reclaimed = 0usize;
         let mut planned_bytes = 0u64;
         let mut prepared = Vec::new();
         for (victim, route) in victims.into_iter().zip(routes) {
             let Some(route) = route else {
-                if self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)? > 0 {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(
+                    self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)?
+                        .as_attempt(),
+                );
                 continue;
             };
             let Some(replica_index) = self.replica_index_for_victim(&route, &victim) else {
-                if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))?
-                    > 0
-                {
-                    reclaimed = reclaimed.saturating_add(1);
-                } else {
-                    self.sync_route(&route);
-                }
+                reclaimed.record(self.reconcile_mismatched_victim(&victim, &route)?);
                 continue;
             };
             let cold_backing_not_on_disk = route.cold_backing.is_none()
@@ -1069,9 +1122,7 @@ impl StorageOwnerState {
                     backing.state == mooncake_store_core::ColdBackingState::PendingOffload
                 });
             if route.state != RouteState::Active || route.is_hard_pinned() {
-                if self.evict_candidate(&victim)? {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(self.evict_candidate_with_outcome(&victim)?);
                 continue;
             }
             if cold_backing_not_on_disk && has_usable_cold_tier_device {
@@ -1082,9 +1133,7 @@ impl StorageOwnerState {
                         .mark_hot_keys(std::slice::from_ref(&route.key));
                     continue;
                 }
-                if self.evict_candidate(&victim)? {
-                    reclaimed = reclaimed.saturating_add(1);
-                }
+                reclaimed.record(self.evict_candidate_with_outcome(&victim)?);
                 continue;
             }
 
@@ -1159,12 +1208,12 @@ impl StorageOwnerState {
         for ((_, token, _), result) in prepared.into_iter().zip(results) {
             match result {
                 Ok(cas) if cas.applied => match self.commit_eviction(&token) {
-                    Ok(true) => {
-                        reclaimed = reclaimed.saturating_add(1);
+                    Ok(outcome) if outcome.evicted => {
+                        reclaimed.record(outcome);
                         evicted_replicas = evicted_replicas.saturating_add(1);
                         evicted_bytes = evicted_bytes.saturating_add(token.identity.length_bytes);
                     }
-                    Ok(false) => {}
+                    Ok(_) => {}
                     Err(error) => {
                         first_error.get_or_insert(error);
                     }
@@ -1241,7 +1290,10 @@ impl StorageOwnerState {
                 return Ok(Some(reservation));
             }
         }
-        if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
+        if self
+            .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+            .made_progress()
+        {
             if let Some(reservation) =
                 self.reserve_local_after_stale_reclaim(length_bytes, preferred_segment)?
             {
@@ -1318,7 +1370,10 @@ impl StorageOwnerState {
         if self.recover_due_pending_publications()? > 0 {
             return Ok(true);
         }
-        if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
+        if self
+            .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+            .made_progress()
+        {
             return Ok(true);
         }
         // The background batch selector has no per-request exclusions.
@@ -1326,7 +1381,9 @@ impl StorageOwnerState {
         if protected_keys.is_empty()
             && preferred_segment.is_none()
             && self.has_usable_cold_tier_device()?
-            && self.evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)? > 0
+            && self
+                .evict_background_batch(u64::MAX, DEFAULT_OFFLOAD_MATERIALIZE_BATCH)?
+                .made_progress()
         {
             return Ok(true);
         }
@@ -1336,7 +1393,7 @@ impl StorageOwnerState {
                 ReadCreditPolicy::AllowOneOverride,
                 protected_keys,
             )?
-            .made_progress
+            .made_progress()
         {
             return Ok(true);
         }
@@ -1344,7 +1401,9 @@ impl StorageOwnerState {
         // eviction is a real capacity-pressure signal. It may bypass the
         // successful-pass interval, but the candidate reconciler still
         // enforces its 100ms singleflight cadence and all safety fences.
-        Ok(self.reconcile_stale_clock_candidates(preferred_segment, true)? > 0)
+        Ok(self
+            .reconcile_stale_clock_batch(preferred_segment, true)?
+            .made_progress())
     }
 
     fn pending_publication_authority_retry_ready(&self, now_ms: u64) -> bool {
@@ -1555,7 +1614,7 @@ impl StorageOwnerState {
     ) -> Result<bool> {
         Ok(self
             .evict_one_blocking_with_outcome(preferred_segment)?
-            .made_progress)
+            .made_progress())
     }
 
     pub(super) fn evict_one_blocking_with_outcome(
@@ -1578,16 +1637,13 @@ impl StorageOwnerState {
         let tracker = OperationTracker::new("storage_owner_evict_one");
         let result = (|| {
             if self.process_pending_deletes(PENDING_DELETE_CONFIRMATION_BATCH)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+                return Ok(EvictionAttempt::EVICTED);
             }
-            if self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+            let pending = self
+                .process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?
+                .as_attempt();
+            if pending.made_progress() {
+                return Ok(pending);
             }
             let budget = self.hot_replicas.candidate_budget();
             for _ in 0..budget.max(1) {
@@ -1602,7 +1658,7 @@ impl StorageOwnerState {
                     break;
                 };
                 let outcome = self.evict_candidate_with_outcome(victim.id())?;
-                if outcome.made_progress {
+                if outcome.made_progress() {
                     return Ok(outcome);
                 }
                 // A protected candidate gets one attempt, including all normal
@@ -1614,23 +1670,30 @@ impl StorageOwnerState {
             // No CLOCK victim made progress. A bounded allocator-candidate pass
             // can recover a historical untracked allocation without listing an
             // owner's full route set.
-            if self.reconcile_stale_clock_candidates(preferred_segment, false)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            Ok(EvictionAttempt::default())
+            Ok(self
+                .reconcile_stale_clock_batch(preferred_segment, false)?
+                .as_attempt())
         })();
         tracker.finish(&result, 0);
         result
     }
 
+    #[cfg(test)]
     pub(super) fn reconcile_stale_clock_candidates(
         &self,
         preferred_segment: Option<&SegmentName>,
         force_scan: bool,
     ) -> Result<usize> {
+        Ok(self
+            .reconcile_stale_clock_batch(preferred_segment, force_scan)?
+            .evicted)
+    }
+
+    fn reconcile_stale_clock_batch(
+        &self,
+        preferred_segment: Option<&SegmentName>,
+        force_scan: bool,
+    ) -> Result<EvictionBatch> {
         let requested_at_ms = now_ms();
         let last_completed = self
             .stale_candidate_reconcile_completed_at_ms
@@ -1640,7 +1703,7 @@ impl StorageOwnerState {
             && requested_at_ms.saturating_sub(last_completed)
                 < self.offload_priority.stale_candidate_reconcile_interval_ms
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
 
         if self
@@ -1653,7 +1716,7 @@ impl StorageOwnerState {
             )
             .is_err()
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         let _scan_guard = StaleCandidateReconcileGuard {
             storage_owner: self,
@@ -1668,7 +1731,7 @@ impl StorageOwnerState {
             && scan_started_at_ms.saturating_sub(last_completed)
                 < self.offload_priority.stale_candidate_reconcile_interval_ms
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         // force_scan bypasses the successful-pass interval, not the minimum
         // cadence. This prevents repeated mismatch signals from becoming a
@@ -1680,7 +1743,7 @@ impl StorageOwnerState {
             && scan_started_at_ms.saturating_sub(last_started)
                 < STALE_CANDIDATE_RECONCILE_MIN_INTERVAL_MS
         {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         self.stale_candidate_reconcile_started_at_ms
             .store(scan_started_at_ms, std::sync::atomic::Ordering::Relaxed);
@@ -1696,7 +1759,7 @@ impl StorageOwnerState {
                 clock.tracked_allocation_spans(),
             )
         };
-        let mut released = 0usize;
+        let mut outcome = EvictionBatch::default();
         if !candidate_keys.is_empty() {
             let current_routes = match self.route_ops.load_routes_bounded(&candidate_keys) {
                 Ok(routes) => routes,
@@ -1707,13 +1770,11 @@ impl StorageOwnerState {
                         error = %error,
                         "stale/orphan reclaim pre-pass skipped after route lookup failure"
                     );
-                    return Ok(0);
+                    return Ok(EvictionBatch::default());
                 }
             };
             for (key, current) in candidate_keys.iter().zip(current_routes) {
-                released = released.saturating_add(
-                    self.reclaim_stale_local_allocations_for_key(key, current.as_ref())?,
-                );
+                outcome.merge(self.reclaim_stale_local_allocations_for_key(key, current.as_ref())?);
             }
         }
         let (pending_before, pending_evictions) = {
@@ -1735,37 +1796,39 @@ impl StorageOwnerState {
         for identity in candidates {
             self.begin_untracked_candidate_confirmation(&identity);
         }
-        released = released
-            .saturating_add(self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)?);
+        outcome.merge(self.process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)?);
         let pending_after = self.pending_evictions.lock().len();
-        if allocator_candidate_count != 0 || released != 0 || pending_before != pending_after {
+        if allocator_candidate_count != 0
+            || outcome.made_progress()
+            || pending_before != pending_after
+        {
             debug!(
                 runtime = %self.runtime,
                 clock_candidate_keys = candidate_keys.len(),
                 allocator_candidates = allocator_candidate_count,
                 pending_before,
                 pending_after,
-                released,
+                released = outcome.evicted,
                 force_scan,
                 "bounded eviction guard reconciliation completed"
             );
         }
         self.stale_candidate_reconcile_completed_at_ms
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-        Ok(released)
+        Ok(outcome)
     }
 
     fn reclaim_stale_local_allocations_for_key(
         &self,
         key: &ObjectKey,
         current: Option<&ObjectRoute>,
-    ) -> Result<usize> {
+    ) -> Result<EvictionBatch> {
         let candidates = {
             let clock = self.hot_replicas.clock.lock();
             clock.entry_ids_for_key(key)
         };
         if candidates.is_empty() {
-            return Ok(0);
+            return Ok(EvictionBatch::default());
         }
         for candidate in candidates {
             if current
@@ -1775,20 +1838,34 @@ impl StorageOwnerState {
             }
             self.begin_historical_candidate_confirmation(&candidate);
         }
-        self.process_pending_evictions(PENDING_EVICTION_CONFIRMATION_BATCH)
+        self.process_pending_eviction_batch(PENDING_EVICTION_CONFIRMATION_BATCH)
+    }
+
+    fn reconcile_mismatched_victim(
+        &self,
+        victim: &ClockEntryId,
+        route: &ObjectRoute,
+    ) -> Result<EvictionAttempt> {
+        let outcome = self
+            .reclaim_stale_local_allocations_for_key(&victim.route_key, Some(route))?
+            .as_attempt();
+        if !outcome.made_progress() {
+            self.sync_route(route);
+        }
+        Ok(outcome)
     }
 
     pub(super) fn evict_candidate(&self, victim: &ClockEntryId) -> Result<bool> {
-        Ok(self.evict_candidate_with_outcome(victim)?.made_progress)
+        Ok(self.evict_candidate_with_outcome(victim)?.made_progress())
     }
 
     fn evict_candidate_with_outcome(&self, victim: &ClockEntryId) -> Result<EvictionAttempt> {
         let Some(route) = self.load_victim_route_bounded(&victim.route_key)? else {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, None)? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
+            let outcome = self
+                .reclaim_stale_local_allocations_for_key(&victim.route_key, None)?
+                .as_attempt();
+            if outcome.made_progress() {
+                return Ok(outcome);
             }
             // A route miss starts exact confirmation, but does not itself prove
             // absence. Keep the CLOCK entry (or its pending token) meanwhile.
@@ -1806,14 +1883,7 @@ impl StorageOwnerState {
             return Ok(EvictionAttempt::default());
         }
         if self.replica_index_for_victim(&route, victim).is_none() {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            self.sync_route(&route);
-            return Ok(EvictionAttempt::default());
+            return self.reconcile_mismatched_victim(victim, &route);
         }
         let has_usable_cold_tier_device = self.has_usable_cold_tier_device()?;
         let cold_backing_not_on_disk = route.cold_backing.is_none()
@@ -1830,20 +1900,14 @@ impl StorageOwnerState {
             route
         };
         let Some(replica_index) = self.replica_index_for_victim(&route, victim) else {
-            if self.reclaim_stale_local_allocations_for_key(&victim.route_key, Some(&route))? > 0 {
-                return Ok(EvictionAttempt {
-                    made_progress: true,
-                    ..EvictionAttempt::default()
-                });
-            }
-            self.sync_route(&route);
-            return Ok(EvictionAttempt::default());
+            return self.reconcile_mismatched_victim(victim, &route);
         };
-        let made_progress =
+        let evicted =
             self.evict_route_replica(victim, &route, replica_index, delete_empty_route)?;
         Ok(EvictionAttempt {
-            made_progress,
-            dropped_without_cold: made_progress && delete_empty_route,
+            evicted,
+            dropped_without_cold: evicted && delete_empty_route,
+            ..EvictionAttempt::default()
         })
     }
 
@@ -1919,7 +1983,7 @@ impl StorageOwnerState {
             None => self.route_ops.delete_route(&route.key, Some(route.version)),
         };
         match cas {
-            Ok(cas) if cas.applied => self.commit_eviction(&token),
+            Ok(cas) if cas.applied => Ok(self.commit_eviction(&token)?.evicted),
             Ok(cas) => {
                 self.abort_eviction(&token, cas.current.as_ref());
                 Ok(false)
@@ -2060,7 +2124,7 @@ impl StorageOwnerState {
         }
         let token = EvictionToken {
             identity: identity.clone(),
-            kind: PendingEvictionKind::RouteCas,
+            kind: PendingEvictionKind::ClockCandidate,
             route_key: Some(victim.route_key.clone()),
             expected_version: RouteVersion(0),
             evicted_replica: Some(ReplicaRoute {
@@ -2217,13 +2281,13 @@ impl StorageOwnerState {
         );
     }
 
-    fn commit_eviction(&self, token: &EvictionToken) -> Result<bool> {
+    fn commit_eviction(&self, token: &EvictionToken) -> Result<EvictionAttempt> {
         if self
             .read_pin_registry
             .is_pinned(&token.identity.segment_name, token.identity.offset_bytes)
         {
             self.defer_pending_eviction(&token.identity, PendingEvictionPhase::ReadyToCommit);
-            return Ok(false);
+            return Ok(EvictionAttempt::default());
         }
         let was_guarded = self
             .pending_evictions
@@ -2243,7 +2307,7 @@ impl StorageOwnerState {
                     if current == token.identity
                         && allocator.release_deferred_until_unpin(&self.runtime, &current) =>
                 {
-                    Ok("already_deferred")
+                    Ok(("already_deferred", EvictionAttempt::default()))
                 }
                 Some(current) if current == token.identity => allocator
                     .release(
@@ -2253,11 +2317,23 @@ impl StorageOwnerState {
                         token.identity.length_bytes,
                         token.identity.allocation_id,
                     )
-                    .map(|()| "released"),
-                Some(_) | None => Ok("identity_replaced"),
+                    .map(|()| ("released", EvictionAttempt::EVICTED)),
+                // The last offload pin can drop while we confirm a candidate.
+                // Retiring that stale token reclaims nothing. An applied route
+                // CAS still counts even if another path freed the span first.
+                Some(_) | None => {
+                    let outcome = match token.kind {
+                        PendingEvictionKind::RouteCas => EvictionAttempt::EVICTED,
+                        PendingEvictionKind::ClockCandidate
+                        | PendingEvictionKind::AllocationCandidate => {
+                            EvictionAttempt::RETIRED_STALE
+                        }
+                    };
+                    Ok(("identity_replaced", outcome))
+                }
             }
         };
-        let release_outcome = match release_result {
+        let (release_outcome, outcome) = match release_result {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.defer_pending_eviction(&token.identity, PendingEvictionPhase::ReadyToCommit);
@@ -2272,7 +2348,7 @@ impl StorageOwnerState {
                     error = %error,
                     "eviction local commit deferred; retaining pending token"
                 );
-                return Ok(false);
+                return Ok(EvictionAttempt::default());
             }
         };
         if let Some(clock_id) = token.clock_id.as_ref() {
@@ -2303,9 +2379,7 @@ impl StorageOwnerState {
             route_deleted = token.kind == PendingEvictionKind::RouteCas && token.next_route.is_none(),
             "dram_eviction_complete"
         );
-        // Cleanup above still runs, but a duplicate of an accepted deferred
-        // release must not be reported as another reclaim.
-        Ok(release_outcome != "already_deferred")
+        Ok(outcome)
     }
 
     pub(super) fn defer_pending_eviction(
@@ -2355,6 +2429,10 @@ impl StorageOwnerState {
     }
 
     pub(super) fn process_pending_evictions(&self, limit: usize) -> Result<usize> {
+        Ok(self.process_pending_eviction_batch(limit)?.evicted)
+    }
+
+    fn process_pending_eviction_batch(&self, limit: usize) -> Result<EvictionBatch> {
         let now = now_ms();
         let work = {
             let mut pending = self.pending_evictions.lock();
@@ -2367,21 +2445,21 @@ impl StorageOwnerState {
                 })
                 .take(limit.max(1))
                 .map(|entry| {
+                    // Keep the claim through local commit. Only a deferred
+                    // commit or confirmation should requeue the token.
                     entry.confirmation_in_progress = true;
                     (entry.token.clone(), entry.phase)
                 })
                 .collect::<Vec<_>>()
         };
-        let mut committed = 0usize;
+        let mut committed = EvictionBatch::default();
         for (token, phase) in work {
             match phase {
                 PendingEvictionPhase::Prepared => {
                     unreachable!("prepared tokens are not worker work")
                 }
                 PendingEvictionPhase::ReadyToCommit => {
-                    if self.commit_eviction(&token)? {
-                        committed = committed.saturating_add(1);
-                    }
+                    committed.record(self.commit_eviction(&token)?);
                 }
                 PendingEvictionPhase::PendingConfirmation => {
                     let Some(route_key) = token.route_key.as_ref() else {
@@ -2429,17 +2507,7 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "exact route confirmation permits local commit"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
-                            if self.commit_eviction(&token)? {
-                                committed = committed.saturating_add(1);
-                            }
+                            committed.record(self.commit_eviction(&token)?);
                         }
                         Err(error) => {
                             self.defer_pending_eviction(
@@ -2493,17 +2561,7 @@ impl StorageOwnerState {
                                 allocation_id = token.identity.allocation_id,
                                 "allocator candidate is absent from every authority; committing release"
                             );
-                            {
-                                let mut pending = self.pending_evictions.lock();
-                                if let Some(entry) = pending.get_mut(&token.identity) {
-                                    entry.phase = PendingEvictionPhase::ReadyToCommit;
-                                    entry.confirmation_in_progress = false;
-                                    entry.next_attempt_at_ms = now_ms();
-                                }
-                            }
-                            if self.commit_eviction(&token)? {
-                                committed = committed.saturating_add(1);
-                            }
+                            committed.record(self.commit_eviction(&token)?);
                         }
                         Ok(references)
                             if matches!(

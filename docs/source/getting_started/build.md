@@ -7,7 +7,7 @@ This document describes how to build Mooncake.
 ### Recommended Version
 - OS: Ubuntu 22.04 LTS+
 - cmake: 3.20.x
-- gcc: 9.4+
+- gcc: 10+
 
 ### Default Build
 
@@ -469,9 +469,8 @@ For the container to use the host's network resources, you need to add the `--de
 sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source \
     --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" .
 sudo docker run --net=host --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/rdma_cm --ulimit memlock=-1 -t -i mooncake:from-source /bin/bash
-# Run transfer engine in container
-cd /Mooncake-main/build/mooncake-transfer-engine/example
-./transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
+# Run transfer engine benchmark in container (installed on PATH via the wheel)
+transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
 ```
 
 Both Docker build commands cache the verified YLT archive and pinned pybind11

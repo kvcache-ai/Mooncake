@@ -17,8 +17,14 @@
 #include <utility>
 #include <vector>
 
+#include "client_service.h"
+#include "gather_read.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
+#ifdef USE_TENT
+#include "tent/transfer_engine.h"
+#include "tent/runtime/transfer_engine_impl.h"
+#endif
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
 #include <cuda_runtime_api.h>
 #endif
@@ -54,6 +60,18 @@ class ScopedEnvVar {
     std::string name_;
     bool had_old_value_ = false;
     std::string old_value_;
+};
+
+class ScopedGatherConfigReset {
+   public:
+    ScopedGatherConfigReset() { store::ResetGatherReadConfigForTest(); }
+    ~ScopedGatherConfigReset() { store::ResetGatherReadConfigForTest(); }
+};
+
+class OffloadRangeGuardTestClient : public Client {
+   public:
+    OffloadRangeGuardTestClient()
+        : Client("127.0.0.1:0", "P2PHANDSHAKE", "tcp") {}
 };
 
 class TransferTaskTest : public ::testing::Test {
@@ -367,6 +385,106 @@ TEST_F(TransferTaskTest, TransferSubmitterScatterWaitForKeepsTransferAlive) {
     ASSERT_TRUE(operation.wait().ok());
     EXPECT_EQ(destination, source);
     EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+// Keep one scatter task pending until Store explicitly cancels it, independent
+// of link speed or the scheduling of a real transport worker.
+class PendingScatterTransport : public tent::Transport {
+   public:
+    PendingScatterTransport() { caps.dram_to_dram = true; }
+
+    tent::Status addMemoryBuffer(tent::BufferDesc& desc,
+                                 const tent::MemoryOptions&) override {
+        desc.transports.push_back(tent::TCP);
+        return tent::Status::OK();
+    }
+    tent::Status removeMemoryBuffer(tent::BufferDesc&) override {
+        return tent::Status::OK();
+    }
+    tent::Status allocateSubBatch(SubBatchRef& batch, size_t) override {
+        batch = &batch_;
+        return tent::Status::OK();
+    }
+    tent::Status freeSubBatch(SubBatchRef& batch) override {
+        batch = nullptr;
+        return tent::Status::OK();
+    }
+    tent::Status submitTransferTasks(
+        SubBatchRef, const std::vector<tent::Request>& requests) override {
+        batch_.count += requests.size();
+        return tent::Status::OK();
+    }
+    tent::Status getTransferStatus(SubBatchRef, int,
+                                   tent::TransferStatus& status) override {
+        status = {canceled ? tent::CANCELED : tent::PENDING, 0};
+        return tent::Status::OK();
+    }
+    bool supportsCancellation() const override { return true; }
+    tent::Status cancelTransferTask(SubBatchRef, int) override {
+        canceled = true;
+        return tent::Status::OK();
+    }
+
+    std::atomic<bool> canceled{false};
+
+   private:
+    struct Batch : SubBatch {
+        size_t size() const override { return count; }
+        size_t count = 0;
+    } batch_;
+};
+
+class TransferEngineImplTestPeer {
+   public:
+    static void installTcp(tent::TransferEngine& engine,
+                           const std::shared_ptr<tent::Transport>& transport) {
+        engine.impl_->swapTransportForTest(tent::TCP, transport);
+    }
+};
+
+TEST_F(TransferTaskTest,
+       TransferSubmitterScatterWaitForEnforcesTransferDeadline) {
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar force_tcp("MC_FORCE_TCP", "1");
+    ScopedEnvVar timeout("MC_TENT_TRANSFER_TIMEOUT_S", "1");
+    ScopedEnvVar config("MC_TENT_CONF", R"({"enable_runtime_queue":false})");
+    char source[64] = {}, destination[64] = {};
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_TRUE(engine.isUsingTent());
+    auto transport = std::make_shared<PendingScatterTransport>();
+    TransferEngineImplTestPeer::installTcp(*engine.getTentEngine(), transport);
+    ASSERT_EQ(engine.registerLocalMemory(source, sizeof(source), "cpu:0"), 0);
+    ASSERT_EQ(
+        engine.registerLocalMemory(destination, sizeof(destination), "cpu:0"),
+        0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(engine, backend, engine.getLocalIpAndPort());
+    const std::vector<size_t> offsets{0}, lengths{sizeof(source)};
+    auto operation = submitter.submitNativeScatter(
+        {{.opcode = TransferRequest::READ,
+          .remote_segment = engine.getLocalIpAndPort(),
+          .remote_base_offset = reinterpret_cast<uintptr_t>(source),
+          .remote_size = sizeof(source),
+          .local_buffer = destination,
+          .local_capacity = sizeof(destination),
+          .local_offsets = offsets,
+          .remote_offsets = offsets,
+          .lengths = lengths}},
+        TransferIntent::kForegroundGet);
+    auto status = operation.waitFor(std::chrono::nanoseconds::zero());
+    ASSERT_TRUE(status.IsClock()) << status.ToString();
+    EXPECT_FALSE(transport->canceled);
+    const auto limit =
+        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (status.IsClock() && std::chrono::steady_clock::now() < limit) {
+        status = operation.waitFor(std::chrono::milliseconds(20));
+    }
+    ASSERT_FALSE(status.IsClock());
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(transport->canceled);
+    EXPECT_EQ(operation.wait().ToString(), status.ToString());
 }
 
 TEST_F(TransferTaskTest, TransferSubmitterScatterContainsCallbackFailure) {
@@ -775,6 +893,197 @@ TEST_F(TransferTaskTest, BatchWriteHonorsLocalMemcpySetting) {
     }
     EXPECT_EQ(destination, source);
     EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, WriteReadHookRoutesOffsetsAndBoundsBatches) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    std::shared_ptr<StorageBackend> backend;
+    for (bool strict : {false, true}) {
+        ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", strict ? "1" : "0");
+        ScopedGatherConfigReset reset;
+        TransferSubmitter submitter(engine, backend,
+                                    engine.getLocalIpAndPort());
+        std::vector<size_t> counts;
+        std::vector<uint64_t> offsets;
+        submitter.setWriteReadBatchSubmitter([&](const auto& endpoint,
+                                                 const auto& targets,
+                                                 const auto& fallback) {
+            EXPECT_EQ(endpoint, "owner");
+            EXPECT_EQ(static_cast<bool>(fallback), !strict);
+            counts.push_back(targets.size());
+            offsets.push_back(targets.front().source_offset);
+            return store::MakeFailedReadFuture(
+                counts.size() == 3 ? ErrorCode::TRANSFER_FAIL : ErrorCode::OK);
+        });
+
+        Replica::Descriptor replica;
+        replica.status = ReplicaStatus::COMPLETE;
+        auto& handle = replica.get_memory_descriptor().buffer_descriptor;
+        handle.transport_endpoint_ = "owner";
+        handle.protocol_ = "rdma";
+        handle.buffer_address_ = 4096;
+        handle.size_ = store::kOwnerPushTargetsPerRpc + 1;
+        std::vector<char> buffer(handle.size_);
+        std::vector<Slice> slices{{buffer.data(), 1},
+                                  {buffer.data() + 1, buffer.size() - 1}};
+        auto single = submitter.submit(replica, slices, TransferRequest::READ);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(single->get(), ErrorCode::OK);
+        slices.resize(1);
+        auto range = submitter.submitRangeRead(replica, slices, 7);
+        ASSERT_TRUE(range);
+        EXPECT_EQ(range->get(), ErrorCode::OK);
+
+        std::vector<std::vector<Slice>> batch(1);
+        for (auto& byte : buffer) batch[0].push_back({&byte, 1});
+        auto future =
+            submitter.submit_batch({replica}, batch, TransferRequest::READ);
+        ASSERT_TRUE(future);
+        EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+        if (!strict) {
+            EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024, 1}));
+            EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096, 5120}));
+            continue;
+        }
+        EXPECT_EQ(counts, (std::vector<size_t>{1, 1, 1024}));
+        EXPECT_EQ(offsets, (std::vector<uint64_t>{4096, 4103, 4096}));
+
+        std::vector<Slice> fragmented{{buffer.data(), 1},
+                                      {buffer.data() + 2, 1}};
+        auto invalid = submitter.submitRangeRead(replica, fragmented, 0);
+        ASSERT_TRUE(invalid);
+        EXPECT_EQ(invalid->get(), ErrorCode::TRANSFER_FAIL);
+        std::vector<Slice> zero{{buffer.data(), 0}};
+        auto empty = submitter.submitRangeRead(replica, zero, 0);
+        ASSERT_TRUE(empty);
+        EXPECT_EQ(empty->get(), ErrorCode::TRANSFER_FAIL);
+        auto other = replica;
+        other.get_memory_descriptor().buffer_descriptor.transport_endpoint_ =
+            "other";
+        auto mixed = batch;
+        mixed.push_back(batch.front());
+        auto multi = submitter.submit_batch({replica, other}, mixed,
+                                            TransferRequest::READ);
+        ASSERT_TRUE(multi);
+        EXPECT_EQ(multi->get(), ErrorCode::TRANSFER_FAIL);
+        handle.protocol_ = "unsupported";
+        auto unsupported =
+            submitter.submit_batch({replica}, batch, TransferRequest::READ);
+        ASSERT_TRUE(unsupported);
+        EXPECT_EQ(unsupported->get(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_EQ(counts.size(), 3);
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, StrictRangeValidationPrecedesRouting) {
+    ScopedEnvVar enabled("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar mode("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset;
+    OffloadRangeGuardTestClient client;
+    Replica::Descriptor memory{}, disk{};
+    disk.descriptor_variant = DiskDescriptor{};
+    char out = 0;
+    auto results = client.BatchTransferReadRanges(
+        {memory, disk}, {{{&out, 1}}, {{&out, 1}}}, {{}, {0}});
+    ASSERT_EQ(results.size(), 2);
+    for (auto& result : results) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+    }
+    auto offload =
+        client.BatchTransferReadOffloadRanges("owner", {1}, {}, {}, {});
+    ASSERT_EQ(offload.size(), 1);
+    ASSERT_FALSE(offload[0]);
+    EXPECT_EQ(offload[0].error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(TransferTaskTest, NoFallbackReadNeverSubmitsReaderInitiatedRead) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedGatherConfigReset reset_config;
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+
+    std::vector<char> destination(512, 0);
+    MemoryDescriptor memory;
+    memory.buffer_descriptor.buffer_address_ =
+        reinterpret_cast<uintptr_t>(destination.data());
+    memory.buffer_descriptor.size_ = destination.size();
+    memory.buffer_descriptor.transport_endpoint_ = "127.0.0.1:30998";
+    memory.buffer_descriptor.protocol_ = "tcp";
+    Replica::Descriptor replica;
+    replica.descriptor_variant = memory;
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::shared_ptr<StorageBackend> storage_backend;
+    {
+        TransferSubmitter submitter(engine, storage_backend,
+                                    engine.getLocalIpAndPort());
+        std::vector<Slice> slices{{destination.data(), destination.size()}};
+
+        auto single = submitter.submit(replica, slices, TransferRequest::READ,
+                                       TransferIntent::kForegroundGet);
+        ASSERT_TRUE(single);
+        EXPECT_EQ(single->get(), ErrorCode::TRANSFER_FAIL);
+
+        std::vector<std::vector<Slice>> batch_slices{slices};
+        auto batch = submitter.submit_batch({replica}, batch_slices,
+                                            TransferRequest::READ,
+                                            TransferIntent::kForegroundGet);
+        ASSERT_TRUE(batch);
+        EXPECT_EQ(batch->get(), ErrorCode::TRANSFER_FAIL);
+    }
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, NoFallbackRejectsOffloadReadObject) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset_config;
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+
+    std::vector<char> destination(64, 0);
+    const std::unordered_map<std::string, std::vector<Slice>> slices{
+        {"offload_key", {{destination.data(), destination.size()}}}};
+    std::shared_ptr<StorageBackend> storage_backend;
+    TransferSubmitter submitter(engine, storage_backend, "127.0.0.1:31001");
+
+    auto future = submitter.submit_batch_get_offload_object(
+        "127.0.0.1:31002", {"offload_key"}, {0x1000}, slices,
+        OffloadBufferAccess::kTransferEngine, TransferIntent::kForegroundGet);
+    ASSERT_TRUE(future);
+    EXPECT_EQ(future->get(), ErrorCode::TRANSFER_FAIL);
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, NoFallbackRejectsOffloadRangeRead) {
+    ScopedEnvVar read_via_write("MC_STORE_READ_VIA_WRITE", "1");
+    ScopedEnvVar no_fallback("MC_STORE_READ_VIA_WRITE_STRICT", "1");
+    ScopedGatherConfigReset reset_config;
+
+    OffloadRangeGuardTestClient client;
+    const std::vector<uint64_t> remote_bases{0x1000, 0x2000};
+    const std::vector<size_t> remote_sizes{64, 64};
+    const std::vector<std::vector<Slice>> slices{
+        {{reinterpret_cast<void*>(0x3000), 64}},
+        {{reinterpret_cast<void*>(0x4000), 64}}};
+    const std::vector<std::vector<uint64_t>> src_offsets{{0}, {0}};
+
+    auto results = client.BatchTransferReadOffloadRanges(
+        "127.0.0.1:31003", remote_bases, remote_sizes, slices, src_offsets);
+    ASSERT_EQ(results.size(), remote_bases.size());
+    for (const auto& result : results) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), ErrorCode::TRANSFER_FAIL);
+    }
 }
 
 TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
