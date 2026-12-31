@@ -3868,6 +3868,11 @@ NB_MODULE(_store, m) {
             "remove_by_regex",
             [](MooncakeStorePyWrapper &self, const std::string &str,
                bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->removeByRegex(str, force);
             },
@@ -4385,6 +4390,12 @@ NB_MODULE(_store, m) {
                    &all_src_offsets,
                const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
                bool require_direct) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return build_ranged_read_error_results(
+                        buffer_ptrs.size(), all_keys, all_dst_offsets,
+                        ErrorCode::INVALID_PARAMS);
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -4673,6 +4684,11 @@ NB_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                bool prefer_alloc_in_same_node = false) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
