@@ -1957,6 +1957,11 @@ void Workers::applyContextEvent(int dev_id, RdmaContext& context,
             break;
         }
         case IBV_EVENT_CQ_ERR:
+            if (context.status() != RdmaContext::DEVICE_ENABLED) {
+                LOG(WARNING) << "Action: ignore CQ error for " << context.name()
+                             << " in state " << context.status();
+                break;
+            }
             context.pause();
             context.resume();
             LOG(WARNING) << "Action: " << context.name() << " restarted";
