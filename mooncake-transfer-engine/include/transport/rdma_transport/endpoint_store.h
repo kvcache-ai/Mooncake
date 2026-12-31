@@ -52,6 +52,12 @@ class EndpointStore {
     virtual int deleteEndpointByPtr(
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) = 0;
+    // Deletes only the active endpoint at peer_nic_path whose pointer matches.
+    // This is O(1) and fences replacement endpoints inserted at the same path.
+    virtual int deleteEndpointAtPathByPtr(const std::string &peer_nic_path,
+                                          const RdmaEndPoint *endpoint_ptr) = 0;
+    virtual std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+    activeEndpoints() = 0;
     virtual void evictEndpoint() = 0;
     // Takes endpoint_map_lock_; caller must not hold it (RWSpinlock is
     // non-reentrant, so recursive acquisition deadlocks).
@@ -89,6 +95,10 @@ class FIFOEndpointStore : public EndpointStore {
     int deleteEndpointByPtr(
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) override;
+    int deleteEndpointAtPathByPtr(const std::string &peer_nic_path,
+                                  const RdmaEndPoint *endpoint_ptr) override;
+    std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+    activeEndpoints() override;
     void evictEndpoint() override;
     void reclaimEndpoint() override;
     size_t getSize() override;
@@ -101,6 +111,8 @@ class FIFOEndpointStore : public EndpointStore {
         return waiting_list_len_.load(std::memory_order_relaxed);
     }
 
+    void testOnlyInsertEndpoint(const std::string &peer_nic_path,
+                                std::shared_ptr<RdmaEndPoint> ep);
     void testOnlyInsertWaiting(std::shared_ptr<RdmaEndPoint> ep) override;
 
    private:
@@ -132,6 +144,10 @@ class SIEVEEndpointStore : public EndpointStore {
     int deleteEndpointByPtr(
         const RdmaEndPoint *endpoint_ptr,
         std::string *deleted_peer_nic_path = nullptr) override;
+    int deleteEndpointAtPathByPtr(const std::string &peer_nic_path,
+                                  const RdmaEndPoint *endpoint_ptr) override;
+    std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+    activeEndpoints() override;
     void evictEndpoint() override;
     void reclaimEndpoint() override;
     size_t getSize() override;

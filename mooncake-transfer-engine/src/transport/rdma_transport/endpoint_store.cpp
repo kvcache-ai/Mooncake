@@ -27,6 +27,13 @@
 #include "transport/rdma_transport/rdma_endpoint.h"
 
 namespace mooncake {
+void FIFOEndpointStore::testOnlyInsertEndpoint(
+    const std::string &path, std::shared_ptr<RdmaEndPoint> ep) {
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    endpoint_map_[path] = std::move(ep);
+    fifo_list_.push_back(path);
+    fifo_map_[path] = std::prev(fifo_list_.end());
+}
 std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::getEndpoint(
     const std::string &peer_nic_path) {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
@@ -119,6 +126,24 @@ int FIFOEndpointStore::deleteEndpointByPtr(const RdmaEndPoint *endpoint_ptr,
         }
     }
     return -1;  // Not found
+}
+
+int FIFOEndpointStore::deleteEndpointAtPathByPtr(
+    const std::string &peer_nic_path, const RdmaEndPoint *endpoint_ptr) {
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    auto iter = endpoint_map_.find(peer_nic_path);
+    if (iter == endpoint_map_.end() || iter->second.get() != endpoint_ptr)
+        return -1;
+    waiting_list_len_++;
+    iter->second->beginDestroy();
+    waiting_list_.insert(iter->second);
+    endpoint_map_.erase(iter);
+    auto fifo_iter = fifo_map_.find(peer_nic_path);
+    if (fifo_iter != fifo_map_.end()) {
+        fifo_list_.erase(fifo_iter->second);
+        fifo_map_.erase(fifo_iter);
+    }
+    return 0;
 }
 
 void FIFOEndpointStore::evictEndpoint() {
@@ -306,6 +331,29 @@ int SIEVEEndpointStore::deleteEndpointByPtr(
     return -1;  // Not found
 }
 
+int SIEVEEndpointStore::deleteEndpointAtPathByPtr(
+    const std::string &peer_nic_path, const RdmaEndPoint *endpoint_ptr) {
+    RWSpinlock::WriteGuard guard(endpoint_map_lock_);
+    auto iter = endpoint_map_.find(peer_nic_path);
+    if (iter == endpoint_map_.end() || iter->second.first.get() != endpoint_ptr)
+        return -1;
+    iter->second.first->beginDestroy();
+    waiting_list_len_++;
+    waiting_list_.insert(iter->second.first);
+    auto fifo_iter = fifo_map_.find(peer_nic_path);
+    if (fifo_iter != fifo_map_.end()) {
+        if (hand_.has_value() && hand_.value() == fifo_iter->second) {
+            fifo_iter->second == fifo_list_.begin()
+                ? hand_ = std::nullopt
+                : hand_ = std::prev(fifo_iter->second);
+        }
+        fifo_list_.erase(fifo_iter->second);
+        fifo_map_.erase(fifo_iter);
+    }
+    endpoint_map_.erase(iter);
+    return 0;
+}
+
 void SIEVEEndpointStore::evictEndpoint() {
     if (fifo_list_.empty()) {
         return;
@@ -410,6 +458,22 @@ size_t SIEVEEndpointStore::getTotalQPNumber() {
     }
 
     return total_qps;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+FIFOEndpointStore::activeEndpoints() {
+    RWSpinlock::ReadGuard guard(endpoint_map_lock_);
+    return {endpoint_map_.begin(), endpoint_map_.end()};
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>>
+SIEVEEndpointStore::activeEndpoints() {
+    RWSpinlock::ReadGuard guard(endpoint_map_lock_);
+    std::vector<std::pair<std::string, std::shared_ptr<RdmaEndPoint>>> result;
+    result.reserve(endpoint_map_.size());
+    for (const auto &[path, endpoint] : endpoint_map_)
+        result.emplace_back(path, endpoint.first);
+    return result;
 }
 
 }  // namespace mooncake
