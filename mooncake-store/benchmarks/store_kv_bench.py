@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import ctypes
+from functools import cached_property
 import importlib
 import json
 import logging
@@ -463,6 +464,24 @@ class PayloadFactory:
             self._default_cache[fill_byte] = payload
         return payload
 
+    @cached_property
+    def _pattern_fill_byte(self) -> Optional[int]:
+        # Only the first (possibly truncated) repeat can introduce new bytes.
+        unused = bytes(range(256)).translate(None, self.pattern[: self.value_size])
+        return unused[0] if unused else None
+
+    @cached_property
+    def _inverted_pattern(self) -> bytes:
+        return self._pattern_payload.translate(bytes(range(255, -1, -1)))
+
+    def prefill_read(self, ptr: int, object_id: int) -> None:
+        # Every untouched byte must differ from its expected value.
+        fill = self._pattern_fill_byte if self.pattern else (~object_id) & 0xFF
+        if fill is None:
+            ctypes.memmove(ptr, self._inverted_pattern, self.value_size)
+        else:
+            ctypes.memset(ptr, fill, self.value_size)
+
     def verify_payload(self, object_id: int, payload: bytes) -> bool:
         return payload == self.build(object_id)
 
@@ -638,7 +657,7 @@ class StoreSession:
                 kv_successes += 1
         else:
             assert self._zcopy is not None
-            lengths = self._get_lengths_zcopy(keys, len(object_ids), clear=verify)
+            lengths = self._get_lengths_zcopy(keys, object_ids, verify=verify)
             for slot, (object_id, length) in enumerate(zip(object_ids, lengths)):
                 if length < 0:
                     if self.store.is_exist(keys[slot]) == 0:
@@ -796,10 +815,13 @@ class StoreSession:
         return list(self.store.get_batch(keys))
 
     def _get_lengths_zcopy(
-        self, keys: List[str], slot_count: int, *, clear: bool
+        self, keys: List[str], object_ids: List[int], *, verify: bool
     ) -> List[int]:
         assert self._zcopy is not None
-        ptrs = self._zcopy.prepare_read_buffers(slot_count, clear=clear)
+        slot_count = len(object_ids)
+        ptrs = self._zcopy.prepare_read_buffers(
+            object_ids, verify_with=self.payload_factory if verify else None
+        )
         sizes = [self.args.value_size] * slot_count
         if slot_count == 1 and self.args.batch_size == 1:
             return [self.store.get_into(keys[0], ptrs[0], sizes[0])]
@@ -908,13 +930,17 @@ class ZcopyBufferView:
             ptrs.append(ptr)
         return ptrs
 
-    def prepare_read_buffers(self, slot_count: int, *, clear: bool) -> List[int]:
+    def prepare_read_buffers(
+        self, object_ids: List[int], *, verify_with: Optional[PayloadFactory]
+    ) -> List[int]:
+        if verify_with is not None and verify_with.value_size != self.pool.value_size:
+            raise ValueError("Verification payload size must match the slot size")
         ptrs: List[int] = []
-        for slot in range(slot_count):
+        for slot, object_id in enumerate(object_ids):
             ptr = self._slot_ptr(slot)
             self._slot_payloads[slot] = None  # The read overwrites the slot.
-            if clear:
-                ctypes.memset(ptr, 0, self.pool.value_size)
+            if verify_with is not None:
+                verify_with.prefill_read(ptr, object_id)
             ptrs.append(ptr)
         return ptrs
 

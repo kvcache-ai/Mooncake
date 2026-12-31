@@ -212,13 +212,84 @@ class ZcopyBufferCopyTest(unittest.TestCase):
     def test_write_after_read_restores_the_payload(self):
         payload = b"a" * 512
         self.view.fill_write_buffers([payload])
-        (ptr,) = self.view.prepare_read_buffers(1, clear=False)
+        (ptr,) = self.view.prepare_read_buffers([0], verify_with=None)
         self.assertEqual(self.view.read_bytes(0, 512), payload)
         ctypes.memset(ptr, 0xFF, 512)  # What a read of another object does.
         self.view.fill_write_buffers([payload])
         self.assertEqual(self.view.read_bytes(0, 512), payload)
-        self.view.prepare_read_buffers(1, clear=True)
+        self.view.prepare_read_buffers(
+            [255], verify_with=bench.PayloadFactory(512, b"")
+        )
         self.assertEqual(self.view.read_bytes(0, 512), bytes(512))
+
+    def test_verified_read_requires_matching_slot_size(self):
+        with self.assertRaisesRegex(ValueError, "slot size"):
+            self.view.prepare_read_buffers(
+                [0], verify_with=bench.PayloadFactory(513, b"")
+            )
+
+    def test_verified_pattern_prefill_uses_an_absent_byte_when_possible(self):
+        for size, pattern in (
+            (512, bytes(range(1, 256))),
+            (512, bytes(range(255))),
+            (255, bytes(range(256))),
+            (513, b"\x00\xff"),
+        ):
+            with self.subTest(size=size, first=pattern[0]):
+                factory = bench.PayloadFactory(size, pattern)
+                buf = ctypes.create_string_buffer(size)
+                with patch.object(
+                    bench.ctypes, "memmove", wraps=ctypes.memmove
+                ) as copy:
+                    factory.prefill_read(ctypes.addressof(buf), 0)
+                    copy.assert_not_called()
+                self.assertEqual(len(set(buf.raw)), 1)
+                self.assertNotIn(buf.raw[0], factory.build(0))
+
+    def test_verified_prefill_differs_at_every_position_for_full_alphabet(self):
+        factory = bench.PayloadFactory(512, bytes(range(256)))
+        self.view.prepare_read_buffers([0], verify_with=factory)
+        actual = self.view.read_bytes(0, 512)
+        self.assertTrue(all(a != b for a, b in zip(actual, factory.build(0))))
+
+    def test_verified_reads_reject_unwritten_bytes(self):
+        session = bench.StoreSession.__new__(bench.StoreSession)
+        session.args = bench.build_parser().parse_args(
+            [
+                "--scenario=verify_write",
+                "--io-api=zcopy",
+                "--value-size=512",
+                "--batch-size=2",
+            ]
+        )
+        session.store = Mock()
+        session._zcopy = self.view
+
+        def read(keys, ptrs, sizes):
+            ctypes.memmove(ptrs[1], session.payload_factory.build(1), sizes[1])
+            return sizes
+
+        session.store.batch_get_into.side_effect = read
+        for pattern in (b"", b"\x00", b"\xff"):
+            with self.subTest(pattern=pattern):
+                session.payload_factory = bench.PayloadFactory(512, pattern)
+                result = session.get_ids([256, 1], verify=True)
+                self.assertFalse(result.request_ok)
+                self.assertEqual(result.kv_successes, 1)
+                self.assertEqual(result.error_counts, {"VERIFY_FAIL": 1})
+
+        session.args.batch_size = 1
+        for pattern in (b"\x00\xff", b"\xff\x00"):
+            with self.subTest(pattern=pattern):
+                session.payload_factory = bench.PayloadFactory(512, pattern)
+
+                def short_write(key, ptr, size):
+                    ctypes.memmove(ptr, session.payload_factory.build(0), size - 1)
+                    return size
+
+                session.store.get_into.side_effect = short_write
+                result = session.get_ids([0], verify=True)
+                self.assertEqual(result.error_counts, {"VERIFY_FAIL": 1})
 
     def test_unverified_reads_do_not_copy_into_python(self):
         args = bench.build_parser().parse_args(

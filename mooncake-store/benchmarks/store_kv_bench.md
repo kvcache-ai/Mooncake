@@ -208,8 +208,11 @@ value-size × batch-size × numjobs × iodepth <= local-buffer-size
 The Python binding must expose `BufferPool` for this mode. The benchmark's own
 copies are part of the timed request, so it avoids them where it can:
 
-- Reads clear the slots and copy the bytes back into Python only when the
-  contents are verified (`--verify`, or the readback of `verify_write`).
+- Verified reads (`--verify` or the readback of `verify_write`) prefill each
+  slot with a byte absent from the expected payload. If the payload uses
+  all 256 byte values, the benchmark caches and copies its bitwise complement
+  instead. This catches unwritten bytes even for all-zero values.
+  Unverified reads skip both steps.
 - Writes copy a payload into a slot only if the slot does not already hold it.
   With `--pattern`, every object has the same payload, so each slot is filled
   once. Without it, payloads differ by object and are copied for each request.
