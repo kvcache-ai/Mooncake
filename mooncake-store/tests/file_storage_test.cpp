@@ -969,14 +969,13 @@ class FileStorageTest : public ::testing::Test {
             EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
         }
 
-        bool Put(const std::string& key) {
+        bool Put(const std::string& key, char value = 's',
+                 const ReplicateConfig& replicate = {}) {
             auto* buffer = allocator.allocate(128);
             if (buffer == nullptr) {
                 return false;
             }
-            std::memset(buffer, 's', 128);
-            ReplicateConfig replicate;
-            replicate.replica_num = 1;
+            std::memset(buffer, value, 128);
             std::vector<Slice> slices{{buffer, 128}};
             const bool put = client->Put(key, slices, replicate).has_value();
             allocator.deallocate(buffer, 128);
@@ -2017,6 +2016,10 @@ class FileStorageTest : public ::testing::Test {
             EXPECT_TRUE(storage.reclaim_dead_keys_.empty());
             EXPECT_GT(storage.next_reclaim_at_, now);
         }
+    }
+
+    static auto Rescan(FileStorage& storage) {
+        return storage.ReRegisterOffloadedObjects();
     }
 
     static bool CallIsPerBucketSoftOffloadError(ErrorCode error) {
@@ -5711,6 +5714,60 @@ class FileStorageStreamTest : public FileStorageTest {
         EXPECT_FALSE(storage->Exists(scoped).value_or(true));
     }
 
+    void ReserveColdWrite(Client& client, ColdWriteRequest& request,
+                          WeightRevisionMetadata& revision) {
+        std::vector<WeightAffinityMappingEntry> layout{
+            {key, data.size(), "tensor"}};
+        auto begin = client.BeginWeightImport({
+            .identity = {"default", "test", "stream", "v1", 1},
+            .payload_group_id = {},
+            .expected_payload_count = 1,
+            .expected_logical_bytes = data.size(),
+            .policy = WeightStoragePolicy{.preferred_residency =
+                                              WeightResidencyState::COLD},
+            .affinity_summary = {.affinity_count = 1,
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
+        ASSERT_TRUE(begin && *begin);
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids = {(*begin)->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"tensor"};
+        auto reserved = master.service()->PutStart(client.getClientId(), key,
+                                                   data.size(), config);
+        ASSERT_TRUE(reserved);
+        ASSERT_EQ(1u, reserved->size());
+        ASSERT_TRUE(reserved->front().is_local_disk_replica());
+        ASSERT_EQ(ReplicaStatus::PROCESSING, reserved->front().status);
+        const auto owner = client.getClientId();
+        ASSERT_EQ(owner,
+                  reserved->front().get_local_disk_descriptor().client_id);
+        request = {owner,
+                   owner,
+                   reserved->front().id,
+                   "default",
+                   key,
+                   data.size(),
+                   std::numeric_limits<int64_t>::max(),
+                   std::nullopt};
+        request.group_id = (*begin)->manifest.payload_group_id;
+        revision = **begin;
+    }
+
+    void InitAfterRestart() {
+        const auto old = TenantId::Default().MakeScopedKey("old");
+        {
+            BucketStorageBackend previous(storage->config_, {});
+            ASSERT_TRUE(previous.Init());
+            ASSERT_TRUE(
+                previous.BatchOffload({{old, {{data.data(), 1}}}}, nullptr));
+        }
+        InitForReclaim(*storage, true);
+    }
+
     testing::InProcMaster master;
     std::optional<SourceLeaseFixture> source;
     std::optional<FileStorage> storage;
@@ -5725,14 +5782,8 @@ TEST_F(FileStorageStreamTest, ConfirmsLostReplyInOnePass) {
 }
 
 TEST_F(FileStorageStreamTest, ConfirmsAfterRestartWithoutReclaiming) {
+    InitAfterRestart();
     const auto old = TenantId::Default().MakeScopedKey("old");
-    {
-        BucketStorageBackend previous(storage->config_, {});
-        ASSERT_TRUE(previous.Init());
-        ASSERT_TRUE(
-            previous.BatchOffload({{old, {{data.data(), 1}}}}, nullptr));
-    }
-    InitForReclaim(*storage, true);
     ASSERT_TRUE(source->client->Remove("old", true));
     Reclaim(*storage);
     Reclaim(*storage);
@@ -5764,23 +5815,54 @@ TEST_F(FileStorageStreamTest, MissingStreamNeedsReclaimToDelete) {
     EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
 }
 
-TEST_F(FileStorageStreamTest, DeferredJournalEntryStaysProtected) {
+TEST_F(FileStorageStreamTest, JournalRecoverySettlesEachKeyIndependently) {
     InitForReclaim(*storage, false);
-    ASSERT_TRUE(source->Put(key));
-    // A journal token without a matching reservation defers just this key,
-    // even though RecoverOffloadedObjects reports success for the batch.
-    ColdWriteRequest request;
-    request.writer = request.owner = source->client->getClientId();
-    request.key = key;
-    request.size = data.size();
-    ASSERT_TRUE(storage->PrepareColdWrite(request));
-    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    const auto owner = source->client->getClientId();
+    for (const std::string key : {"missing-mount", "expired"}) {
+        ASSERT_TRUE(source->Put(key));
+        ColdWriteRequest request{
+            owner, key == "expired" ? UUID{} : owner, 1, "default", key, 1};
+        request.group_id = "expired-group";
+        ASSERT_TRUE(storage->PrepareColdWrite(request));
+        auto result = storage->OffloadStream(
+            TenantId::Default().MakeScopedKey(key), 1,
+            [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+                return {};
+            },
+            [](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+        ASSERT_FALSE(result);
+        ASSERT_EQ(ErrorCode::RPC_TIMEOUT, result.error());
+    }
+    ASSERT_TRUE(source->client->UnmountLocalDiskSegment());
     Reclaim(*storage);
-    ExpectProtected();
-    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    const auto deferred = TenantId::Default().MakeScopedKey("missing-mount");
+    EXPECT_TRUE(storage->Exists(deferred).value_or(false));
+    EXPECT_FALSE(storage->Exists(TenantId::Default().MakeScopedKey("expired"))
+                     .value_or(true));
+
+    ASSERT_TRUE(source->client->MountLocalDiskSegment(true, source->endpoint));
+    Reclaim(*storage);
+    // The remounted master has rejected this reservation. Its settled
+    // bucket can also be evicted after its last mapping is dropped.
+    const auto mapped = backend->GetMappedBuckets({{deferred, 1}});
+    ASSERT_EQ(1u, mapped.size());
+    const auto id = mapped.front().first;
+    backend->UnmapKeys({{id, {deferred}}});
+    ASSERT_EQ(0, backend->GetStoreMetadata()->total_keys);
+    ASSERT_GT(backend->GetStoreMetadata()->total_size, 0);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_EQ(0, backend->GetStoreMetadata()->total_size);
+    EXPECT_FALSE(
+        fs::exists(fs::path(data_path) / (std::to_string(id) + ".meta")));
+    EXPECT_FALSE(
+        fs::exists(fs::path(data_path) / (std::to_string(id) + ".bucket")));
 }
 
-TEST_F(FileStorageStreamTest, RegistersUnsentCompletionForLiveObject) {
+TEST_F(FileStorageStreamTest, UnmapsUnjournaledStreamAfterRePut) {
+    storage->config_.reclaim_interval_seconds = 0;
     InitForReclaim(*storage, false);
     ASSERT_TRUE(source->Put(key));
     std::vector<OffloadTaskItem> tasks;
@@ -5791,11 +5873,46 @@ TEST_F(FileStorageStreamTest, RegistersUnsentCompletionForLiveObject) {
     // OffloadObjects NACKs the failed task, leaving only the memory replica.
     ASSERT_TRUE(
         source->client->NotifyOffloadSuccess(tasks, {{-1, 0, 0, -1, ""}}));
-    ASSERT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+    ASSERT_TRUE(source->client->Remove(key, true));
+    ASSERT_TRUE(source->Put(key, 'n'));
+    const auto bad_record =
+        fs::path(data_path) / "cold_write_journal" / "bad.token";
+    std::ofstream(bad_record) << "incomplete";
     Reclaim(*storage);
-    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 1}));
-    ASSERT_TRUE(Replace());
+    ExpectProtected();
+    ASSERT_TRUE(fs::remove(bad_record));
+
+    Reclaim(*storage);
     EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    // Restart before quota pressure has had a chance to evict anything.
+    const auto config = storage->config_;
+    storage.reset();
+    storage.emplace(config, source->client, source->endpoint);
+    ASSERT_TRUE(storage->Init());
+    EXPECT_FALSE(storage->Exists(scoped).value_or(true));
+    EXPECT_EQ(source->Media(key), (std::pair<size_t, size_t>{1, 0}));
+}
+
+TEST_F(FileStorageStreamTest, OffloadTargetReplacesStaleStreamAfterRestart) {
+    InitAfterRestart();
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto backend =
+        std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage));
+    const auto old = backend->GetMappedBuckets({{scoped, data.size()}});
+    ASSERT_EQ(1u, old.size());
+    ASSERT_TRUE(source->Put(key, 'n'));
+    std::vector<OffloadTaskItem> tasks;
+    ASSERT_TRUE(source->client->OffloadObjectHeartbeat(true, tasks));
+    ASSERT_EQ(1u, tasks.size());
+    ASSERT_TRUE(FileStorageOffloadObjects(*storage, tasks));
+    // The next heartbeat flushes the partial bucket carried by the first.
+    ASSERT_TRUE(FileStorageOffloadObjects(*storage, {}));
+    const auto current = backend->GetMappedBuckets({{scoped, data.size()}});
+    ASSERT_EQ(1u, current.size());
+    EXPECT_NE(old, current);
+    ASSERT_TRUE(backend->EvictAboveDiskWatermark(0, 0));
+    EXPECT_TRUE(backend->GetReclaimCandidates(0, 1).empty());
 }
 
 TEST_F(FileStorageStreamTest, RejectsMismatchedReplicas) {
@@ -5814,36 +5931,16 @@ TEST_F(FileStorageStreamTest, RejectsMismatchedReplicas) {
     check(*other.client, source->endpoint, data.size());
 }
 
-TEST_F(FileStorageStreamTest, KeepsProcessingColdReservationProtected) {
+TEST_F(FileStorageStreamTest, RescanFinishesJournaledProcessingReservation) {
     // A master veto on this managed object would mask a lost local guard.
     std::static_pointer_cast<BucketStorageBackend>(GetBackend(*storage))
         ->SetBucketEvictionHandler(nullptr);
     InitForReclaim(*storage, false);
-    std::vector<WeightAffinityMappingEntry> layout{
-        {key, data.size(), "tensor"}};
-    auto begin = source->client->BeginWeightImport({
-        .identity = {"default", "test", "stream", "v1", 1},
-        .payload_group_id = {},
-        .expected_payload_count = 1,
-        .expected_logical_bytes = data.size(),
-        .policy = WeightStoragePolicy{.preferred_residency =
-                                          WeightResidencyState::COLD},
-        .affinity_summary = {.affinity_count = 1,
-                             .affinity_digest =
-                                 ComputeWeightAffinityMappingSha256(layout)},
-        .payload_layout = layout,
-    });
-    ASSERT_TRUE(begin && *begin);
-    ReplicateConfig config;
-    config.data_type = ObjectDataType::WEIGHT;
-    config.group_ids = {(*begin)->manifest.payload_group_id};
-    config.residency_affinity_ids = std::vector<std::string>{"tensor"};
-    auto reserved = master.service()->PutStart(source->client->getClientId(),
-                                               key, data.size(), config);
-    ASSERT_TRUE(reserved);
-    ASSERT_EQ(1u, reserved->size());
-    ASSERT_TRUE(reserved->front().is_local_disk_replica());
-    ASSERT_EQ(ReplicaStatus::PROCESSING, reserved->front().status);
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*source->client, request, revision));
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
     WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
     // The read-only RPC hides PROCESSING descriptors.
     auto query = source->client->QueryReadOnly(key);
@@ -5851,6 +5948,51 @@ TEST_F(FileStorageStreamTest, KeepsProcessingColdReservationProtected) {
     EXPECT_EQ(ErrorCode::REPLICA_IS_NOT_READY, query.error());
     Reclaim(*storage);
     Reclaim(*storage);
+    ExpectProtected();
+
+    // A metadata rescan can finish the reservation even while queries hide it.
+    ASSERT_TRUE(Rescan(*storage));
+    auto committed = source->client->QueryReadOnly(key);
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(1u, committed->replicas.size());
+    EXPECT_EQ(request.reservation, committed->replicas.front().id);
+    EXPECT_EQ(ReplicaStatus::COMPLETE, committed->replicas.front().status);
+    ASSERT_TRUE(Replace());
+}
+
+TEST_F(FileStorageStreamTest, RetryableReattachKeepsEvictionGuard) {
+    InitForReclaim(*storage, false);
+    SourceLeaseFixture previous(master);
+    ASSERT_TRUE(
+        previous.client->MountLocalDiskSegment(true, previous.endpoint));
+    ASSERT_TRUE(previous.client->ReportSsdCapacity(data.size()));
+    ColdWriteRequest request;
+    WeightRevisionMetadata revision;
+    ASSERT_NO_FATAL_FAILURE(
+        ReserveColdWrite(*previous.client, request, revision));
+    ASSERT_TRUE(previous.client->FinishColdWrite(request));
+    const auto manifest_key = MakeWeightManifestKey(revision.identity);
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::METADATA;
+    config.group_ids = {request.group_id};
+    ASSERT_TRUE(previous.Put(manifest_key, 'm', config));
+    auto ready = previous.client->CommitWeightImport(
+        {.identity = revision.identity,
+         .expected_metadata_generation = revision.metadata_generation,
+         .manifest = {
+             .manifest_key = manifest_key,
+             .manifest_sha256 = std::string(64, 'a'),
+             .payload_group_id = request.group_id,
+             .payload_keys_sha256 = ComputeWeightPayloadKeysSha256({key}),
+             .payload_count = 1,
+             .logical_bytes = data.size()}});
+    ASSERT_TRUE(ready && *ready);
+
+    ASSERT_TRUE(storage->PrepareColdWrite(request));
+    WriteStream([](const auto&, auto&) { return ErrorCode::RPC_TIMEOUT; });
+    auto retry = Rescan(*storage);
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, retry.error());
     ExpectProtected();
 }
 

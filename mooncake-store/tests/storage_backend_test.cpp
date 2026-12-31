@@ -1133,6 +1133,31 @@ TEST_F(StorageBackendTest, BucketStreamRecoveryRestoresEviction) {
     }
 }
 
+TEST_F(StorageBackendTest, UnmapDiscardsOnlyResolvedStaleStreams) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, {});
+    ASSERT_TRUE(backend.Init());
+    auto result = backend.OffloadStream(
+        "stream", 128,
+        [](int, uint64_t, uint64_t) -> tl::expected<void, ErrorCode> {
+            return {};
+        },
+        [&](const auto& keys, auto& metadatas) {
+            backend.UnmapKeys({{metadatas.front().bucket_id, keys}});
+            EXPECT_TRUE(backend.IsExist("stream").value_or(false));
+            return ErrorCode::RPC_TIMEOUT;
+        });
+    ASSERT_FALSE(result);
+    ASSERT_EQ(ErrorCode::RPC_TIMEOUT, result.error());
+    auto mapped = backend.GetMappedBuckets({{"stream", 128}});
+    ASSERT_EQ(1u, mapped.size());
+    backend.UnmapKeys({{mapped.front().first, {"stream"}}});
+    EXPECT_EQ(0, backend.GetStoreMetadata()->total_keys);
+    EXPECT_EQ(0, backend.GetStoreMetadata()->total_size);
+    EXPECT_EQ(0, CountDataFiles(data_path));
+}
+
 TEST_F(StorageBackendTest, BucketNotificationFailureRollsBack) {
     for (auto policy :
          {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {

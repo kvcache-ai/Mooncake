@@ -448,7 +448,7 @@ class FileStorage {
     bool MasterKnowsOurObjects() const;
 
     // Reuse the master query for stream recovery. A null dead_keys disables
-    // removal verdicts. False if any key went unanswered.
+    // removal verdicts. False if the query or journal lookup failed.
     bool FindDeadKeys(
         BucketStorageBackend& backend,
         const std::vector<std::pair<int64_t, std::string>>& bucket_keys,

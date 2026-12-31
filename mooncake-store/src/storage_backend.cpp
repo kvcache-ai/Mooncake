@@ -5247,20 +5247,33 @@ size_t BucketStorageBackend::RemoveDeadBuckets(
 void BucketStorageBackend::UnmapKeys(
     const std::unordered_map<int64_t, std::vector<std::string>>&
         keys_by_bucket) {
+    using Notification = BucketMetadata::Notification;
+    std::vector<int64_t> stale_streams;
     SharedMutexLocker lock(&mutex_);
     for (const auto& [bucket_id, keys] : keys_by_bucket) {
         auto bucket_it = buckets_.find(bucket_id);
-        if (bucket_it == buckets_.end()) {
-            continue;
-        }
-        auto& disk = disks_[bucket_it->second->disk_index];
+        if (bucket_it == buckets_.end()) continue;
+        const auto& bucket = *bucket_it->second;
+        if (bucket.notification_ == Notification::InFlight) continue;
+
+        auto& disk = disks_[bucket.disk_index];
         for (const auto& key : keys) {
-            object_bucket_map_.erase_if(key, [&](const auto& mapped) {
-                if (mapped.bucket_id != bucket_id) return false;
-                disk.total_size -= mapped.data_size + mapped.key_size;
-                return true;
-            });
+            const bool unmapped =
+                object_bucket_map_.erase_if(key, [&](const auto& mapped) {
+                    if (mapped.bucket_id != bucket_id) return false;
+                    disk.total_size -= mapped.data_size + mapped.key_size;
+                    return true;
+                });
+            if (unmapped &&
+                bucket.notification_ == Notification::AwaitingRecovery)
+                stale_streams.push_back(bucket_id);
         }
+    }
+    lock.unlock();
+    // An uncertain stream owns one key. Leaving its files behind would
+    // restore the stale mapping on the next startup scan.
+    for (auto bucket_id : stale_streams) {
+        std::ignore = DeleteBucket(bucket_id);
     }
 }
 
