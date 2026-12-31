@@ -6,6 +6,8 @@
 #include <array>
 #include <limits>
 #include <shared_mutex>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
@@ -250,10 +252,16 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         }
         return results;
     };
+    if (filter ? !state.instance_ranks.contains(*filter)
+               : state.instance_ranks.empty()) {
+        return results;
+    }
     if (!layout->unavailable_reason.empty() || blocks_.empty())
         return zero_results();
-    const auto extra_key_format =
-        DependsOnExtraKeyFormat(state.profile, context, salt)
+    const bool needs_extra_key_format =
+        DependsOnExtraKeyFormat(state.profile, context, salt);
+    auto extra_key_format =
+        needs_extra_key_format
             ? state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged)
             : VllmExtraKeyFormat::kUntagged;
     layout_lock.unlock();
@@ -266,158 +274,359 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
     // SGLang path keeps its existing partial-page semantics.
     const size_t count =
         logical_tokens / static_cast<size_t>(layout->hash_unit_tokens);
-    std::unique_ptr<HashChain> raw_chain;
-    if (layout->hash_domains == std::vector<HashDomain>{HashDomain::kRaw}) {
-        std::string error;
-        auto strategy =
-            CreateHashStrategy(state.profile, &error, HashDomain::kRaw,
-                               std::nullopt, extra_key_format);
-        if (strategy)
-            raw_chain =
-                strategy->CreateChain(hash_context, token_ids, salt, &error);
-        if (!raw_chain || raw_chain->BlockCount() < count) return {};
-        const auto dense = std::find_if(
-            layout->groups.begin(), layout->groups.end(),
-            [](const auto& group) {
-                return group.required && group.match == MatchPolicy::kDense;
-            });
-        if (dense != layout->groups.end()) {
-            const size_t first =
-                dense->block_tokens / layout->hash_unit_tokens - 1;
-            // Dense recovery always needs its first physical block, even if
-            // checkpoint/window groups have later entries. Hash outside the
-            // lock; the complete scan rechecks presence under its shared lock.
-            const auto* hash =
-                first < count ? raw_chain->At(first, &error) : nullptr;
-            std::shared_lock probe_lock(state.mutex);
-            if (first >= count) return zero_results();
-            if (!hash) return {};
-            const size_t slot =
-                static_cast<size_t>(dense - layout->groups.begin());
-            bool any = false;
-            for (const auto& [instance, ranks] : state.instance_ranks) {
-                if (filter && *filter != instance) continue;
-                for (auto rank : ranks) {
-                    const auto reader = readers_.find({instance, rank});
-                    if (reader != readers_.end() &&
-                        Presence(hash->projected, HashDomain::kRaw, slot,
-                                 instance, rank, reader->second) != 0) {
-                        any = true;
-                        break;
+
+    constexpr int kMaxFormatRetries = 3;
+    for (int attempt = 0; attempt < kMaxFormatRetries; ++attempt) {
+        std::unique_ptr<HashChain> raw_chain;
+        if (layout->hash_domains == std::vector<HashDomain>{HashDomain::kRaw}) {
+            std::string error;
+            std::unique_ptr<HashStrategy> fallback_strategy;
+            const HashStrategy* strategy_ptr = SelectRawHashStrategy(
+                state, extra_key_format, &fallback_strategy, &error);
+            if (strategy_ptr)
+                raw_chain = strategy_ptr->CreateChain(hash_context, token_ids,
+                                                      salt, &error);
+            if (!raw_chain || raw_chain->BlockCount() < count) return {};
+            const auto dense = std::find_if(
+                layout->groups.begin(), layout->groups.end(),
+                [](const auto& group) {
+                    return group.required && group.match == MatchPolicy::kDense;
+                });
+            if (dense != layout->groups.end()) {
+                const size_t first =
+                    dense->block_tokens / layout->hash_unit_tokens - 1;
+                // Dense recovery always needs its first physical block, even if
+                // checkpoint/window groups have later entries. Hash outside the
+                // lock; the complete scan rechecks presence under its shared
+                // lock.
+                const auto* hash =
+                    first < count ? raw_chain->At(first, &error) : nullptr;
+                std::shared_lock probe_lock(state.mutex);
+                if (needs_extra_key_format) {
+                    const auto current_format = state.extra_key_format.value_or(
+                        VllmExtraKeyFormat::kUntagged);
+                    if (current_format != extra_key_format) {
+                        extra_key_format = current_format;
+                        continue;
                     }
                 }
-                if (any) break;
-            }
-            if (!any) return zero_results();
-        }
-    }
-    std::map<HashDomain, std::vector<HashBlock>> hashes;
-    for (auto domain : layout->hash_domains) {
-        if (domain == HashDomain::kRaw && raw_chain) {
-            auto& chain = hashes[domain];
-            chain.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                std::string error;
-                const auto* hash = raw_chain->At(i, &error);
+                if (first >= count) return zero_results();
                 if (!hash) return {};
-                chain.push_back(*hash);
-            }
-        } else {
-            std::string error;
-            auto strategy = CreateHashStrategy(state.profile, &error, domain,
-                                               layout->sglang_extra_key);
-            if (strategy)
-                error = strategy->Compute(hash_context, token_ids, salt,
-                                          &hashes[domain]);
-            if (!strategy || !error.empty()) {
-                LOG(ERROR) << "Special-KV query hash failed: " << error;
-                return {};
+                if (!blocks_.contains({HashDomain::kRaw, hash->projected})) {
+                    return zero_results();
+                }
+                const size_t slot =
+                    static_cast<size_t>(dense - layout->groups.begin());
+                bool any = false;
+                for (const auto& [instance, ranks] : state.instance_ranks) {
+                    if (filter && *filter != instance) continue;
+                    for (auto rank : ranks) {
+                        const auto reader = readers_.find({instance, rank});
+                        if (reader != readers_.end() &&
+                            Presence(hash->projected, HashDomain::kRaw, slot,
+                                     instance, rank, reader->second) != 0) {
+                            any = true;
+                            break;
+                        }
+                    }
+                    if (any) break;
+                }
+                if (!any) return zero_results();
             }
         }
-        if (hashes[domain].size() < count) return {};
-    }
-    std::shared_lock lock(state.mutex);
-    for (const auto& [instance, ranks] : state.instance_ranks) {
-        if (filter && *filter != instance) continue;
-        auto& result = results[instance];
-        for (auto rank : ranks) {
-            const auto reader = readers_.find({instance, rank});
-            if (reader == readers_.end()) continue;
-            std::vector<uint8_t> joint(count, 0x0f);
+        std::map<HashDomain, std::vector<HashBlock>> hashes;
+        for (auto domain : layout->hash_domains) {
+            if (domain == HashDomain::kRaw && raw_chain) {
+                auto& chain = hashes[domain];
+                chain.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    std::string error;
+                    const auto* hash = raw_chain->At(i, &error);
+                    if (!hash) return {};
+                    chain.push_back(*hash);
+                }
+            } else {
+                std::string error;
+                auto strategy = CreateHashStrategy(
+                    state.profile, &error, domain, layout->sglang_extra_key,
+                    extra_key_format);
+                if (strategy)
+                    error = strategy->Compute(hash_context, token_ids, salt,
+                                              &hashes[domain]);
+                if (!strategy || !error.empty()) {
+                    LOG(ERROR) << "Special-KV query hash failed: " << error;
+                    return {};
+                }
+            }
+            if (hashes[domain].size() < count) return {};
+        }
+
+        std::shared_lock lock(state.mutex);
+        if (needs_extra_key_format) {
+            const auto current_format =
+                state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
+            if (current_format != extra_key_format) {
+                extra_key_format = current_format;
+                continue;
+            }
+        }
+
+        struct Candidate {
+            const std::string* instance;
+            int64_t rank;
+            CacheHitResult* result;
+        };
+        std::vector<Candidate> candidates;
+        std::unordered_map<std::string_view, std::vector<size_t>>
+            domain_readers;
+        for (const auto& [instance, ranks] : state.instance_ranks) {
+            if (filter && *filter != instance) continue;
+            auto result_it =
+                results.emplace_hint(results.end(), instance, CacheHitResult{});
+            for (auto rank : ranks) {
+                const auto reader = readers_.find({instance, rank});
+                if (reader == readers_.end()) continue;
+                const size_t idx = candidates.size();
+                candidates.push_back({&instance, rank, &result_it->second});
+                for (const auto& dom : reader->second) {
+                    domain_readers[dom].push_back(idx);
+                }
+            }
+        }
+        const size_t candidate_count = candidates.size();
+        if (candidate_count == 0) {
+            return results;
+        }
+
+        constexpr size_t kDirectLookupThreshold = 4;
+        const bool use_lookup_map = candidate_count > kDirectLookupThreshold;
+        std::unordered_map<std::string_view,
+                           std::unordered_map<int64_t, size_t>>
+            engine_lookup;
+        if (use_lookup_map) {
+            engine_lookup.reserve(results.size());
+            for (size_t c = 0; c < candidate_count; ++c) {
+                engine_lookup[*candidates[c].instance].emplace(
+                    candidates[c].rank, c);
+            }
+        }
+        auto find_candidate = [&](const EngineOwner& owner) -> size_t {
+            if (!use_lookup_map) {
+                for (size_t c = 0; c < candidate_count; ++c) {
+                    if (candidates[c].rank == owner.dp_rank &&
+                        *candidates[c].instance == owner.instance_id) {
+                        return c;
+                    }
+                }
+                return candidate_count;
+            }
+            auto inst_it = engine_lookup.find(owner.instance_id);
+            if (inst_it == engine_lookup.end()) return candidate_count;
+            auto rank_it = inst_it->second.find(owner.dp_rank);
+            return rank_it == inst_it->second.end() ? candidate_count
+                                                    : rank_it->second;
+        };
+
+        // Stream block-by-block across all candidates using O(candidate_count)
+        // scratch memory instead of an O(count * candidate_count) matrix.
+        // Order required groups as kDense -> kWindow -> kCheckpoint so dense
+        // exhaustion terminates the block loop immediately and dead rows skip
+        // stateless checkpoint lookups.
+        struct GroupEval {
+            size_t slot = 0;
+            MatchPolicy match = MatchPolicy::kDense;
+            size_t stride = 1;
+            int64_t alignment_tokens = 1;
+            size_t window_blocks = 0;
+            std::vector<uint8_t> dense;
+            std::vector<std::array<size_t, 4>> runs;
+        };
+        std::vector<GroupEval> eval_groups;
+        eval_groups.reserve(layout->groups.size());
+        auto append_groups = [&](MatchPolicy target) {
             for (size_t slot = 0; slot < layout->groups.size(); ++slot) {
                 const auto& group = layout->groups[slot];
-                if (!group.required) continue;
-                const size_t stride = static_cast<size_t>(
-                    group.block_tokens / layout->hash_unit_tokens);
-                uint8_t dense = 0x0f;
-                std::array<size_t, 4> runs{};
-                const size_t window_blocks =
-                    group.trailing_blocks > 0
-                        ? static_cast<size_t>(group.trailing_blocks)
-                    : group.match == MatchPolicy::kWindow
-                        ? static_cast<size_t>(
-                              (group.window_tokens - 1) / group.block_tokens +
-                              ((group.window_tokens - 1) % group.block_tokens !=
-                               0))
-                        : 0;
-                for (size_t i = 0; i < count; ++i) {
-                    const int64_t boundary =
-                        static_cast<int64_t>(i + 1) * layout->hash_unit_tokens;
-                    uint8_t valid = 0;
-                    uint8_t available = 0;
-                    if (group.match == MatchPolicy::kCheckpoint ||
-                        (i + 1) % stride == 0) {
-                        for (const auto& [domain, chain] : hashes) {
-                            available |=
-                                Presence(chain[i].projected, domain, slot,
-                                         instance, rank, reader->second);
+                if (!group.required || group.match != target) continue;
+                GroupEval eval;
+                eval.slot = slot;
+                eval.match = group.match;
+                eval.stride = static_cast<size_t>(group.block_tokens /
+                                                  layout->hash_unit_tokens);
+                eval.alignment_tokens = group.alignment_tokens;
+                if (group.match == MatchPolicy::kDense) {
+                    eval.dense.assign(candidate_count, 0x0f);
+                } else if (group.match == MatchPolicy::kWindow) {
+                    eval.window_blocks =
+                        group.trailing_blocks > 0
+                            ? static_cast<size_t>(group.trailing_blocks)
+                            : static_cast<size_t>((group.window_tokens - 1) /
+                                                      group.block_tokens +
+                                                  ((group.window_tokens - 1) %
+                                                       group.block_tokens !=
+                                                   0));
+                    eval.runs.resize(candidate_count);
+                }
+                eval_groups.push_back(std::move(eval));
+            }
+        };
+        append_groups(MatchPolicy::kDense);
+        append_groups(MatchPolicy::kWindow);
+        append_groups(MatchPolicy::kCheckpoint);
+
+        std::vector<uint8_t> joint_row(candidate_count);
+        std::vector<uint8_t> available(candidate_count);
+        std::vector<std::array<int64_t, 4>> longest(candidate_count);
+
+        auto fill_available = [&](size_t i, size_t slot) {
+            std::fill(available.begin(), available.end(), uint8_t{0});
+            for (const auto& [domain, chain] : hashes) {
+                const auto block = blocks_.find({domain, chain[i].projected});
+                if (block == blocks_.end()) continue;
+                for (const auto& [key, replica] : block->second.groups[slot]) {
+                    if (replica.present_parts != replica.parts.size()) continue;
+                    const uint8_t tier_mask = static_cast<uint8_t>(
+                        (0x0fU << static_cast<unsigned>(key.tier)) & 0x0fU);
+                    if (const auto* owner =
+                            std::get_if<EngineOwner>(&key.owner)) {
+                        const size_t c = find_candidate(*owner);
+                        if (c != candidate_count) {
+                            available[c] |= tier_mask;
+                        }
+                    } else if (auto readers_it =
+                                   domain_readers.find(key.storage_domain);
+                               readers_it != domain_readers.end()) {
+                        for (size_t c : readers_it->second) {
+                            available[c] |= tier_mask;
                         }
                     }
-                    if (group.match == MatchPolicy::kCheckpoint) {
-                        if (boundary % group.alignment_tokens == 0)
-                            valid = available;
-                    } else if ((i + 1) % stride == 0) {
-                        if (group.match == MatchPolicy::kDense) {
-                            dense &= available;
-                            valid = dense;
-                        } else {
-                            const size_t required =
-                                std::min(std::max<size_t>(1, window_blocks),
-                                         (i + 1) / stride);
-                            for (size_t level = 0; level < runs.size();
-                                 ++level) {
-                                runs[level] = (available & (1U << level))
-                                                  ? runs[level] + 1
-                                                  : 0;
-                                if (runs[level] >= required)
-                                    valid |= static_cast<uint8_t>(1U << level);
+                }
+            }
+        };
+
+        for (size_t i = 0; i < count; ++i) {
+            const int64_t boundary =
+                static_cast<int64_t>(i + 1) * layout->hash_unit_tokens;
+            const bool layout_aligned =
+                (boundary % layout->alignment_tokens == 0);
+            std::fill(joint_row.begin(), joint_row.end(), uint8_t{0x0f});
+            bool row_alive = true;
+            bool dense_exhausted = false;
+
+            for (auto& g : eval_groups) {
+                const bool aligned = (boundary % g.alignment_tokens == 0);
+                if (g.match == MatchPolicy::kDense) {
+                    if ((i + 1) % g.stride != 0) {
+                        if (row_alive) {
+                            std::fill(joint_row.begin(), joint_row.end(),
+                                      uint8_t{0});
+                            row_alive = false;
+                        }
+                        continue;
+                    }
+                    fill_available(i, g.slot);
+                    bool any_dense = false;
+                    bool any_row = false;
+                    for (size_t c = 0; c < candidate_count; ++c) {
+                        g.dense[c] &= available[c];
+                        any_dense |= (g.dense[c] != 0);
+                        const uint8_t next =
+                            aligned ? static_cast<uint8_t>(joint_row[c] &
+                                                           g.dense[c])
+                                    : uint8_t{0};
+                        joint_row[c] = next;
+                        any_row |= (next != 0);
+                    }
+                    row_alive = any_row;
+                    if (!any_dense) {
+                        dense_exhausted = true;
+                        break;
+                    }
+                } else if (g.match == MatchPolicy::kWindow) {
+                    if ((i + 1) % g.stride != 0) {
+                        if (row_alive) {
+                            std::fill(joint_row.begin(), joint_row.end(),
+                                      uint8_t{0});
+                            row_alive = false;
+                        }
+                        continue;
+                    }
+                    fill_available(i, g.slot);
+                    const size_t required =
+                        std::min(std::max<size_t>(1, g.window_blocks),
+                                 (i + 1) / g.stride);
+                    bool any_row = false;
+                    for (size_t c = 0; c < candidate_count; ++c) {
+                        uint8_t valid = 0;
+                        auto& run = g.runs[c];
+                        const uint8_t avail = available[c];
+                        for (size_t level = 0; level < run.size(); ++level) {
+                            run[level] =
+                                (avail & (1U << level)) ? run[level] + 1 : 0;
+                            if (run[level] >= required) {
+                                valid |= static_cast<uint8_t>(1U << level);
                             }
                         }
-                        if (boundary % group.alignment_tokens != 0) valid = 0;
+                        const uint8_t next =
+                            aligned ? static_cast<uint8_t>(joint_row[c] & valid)
+                                    : uint8_t{0};
+                        joint_row[c] = next;
+                        any_row |= (next != 0);
                     }
-                    joint[i] &= valid;
+                    row_alive = any_row;
+                } else {  // MatchPolicy::kCheckpoint
+                    if (!layout_aligned || !aligned || !row_alive) {
+                        if (row_alive) {
+                            std::fill(joint_row.begin(), joint_row.end(),
+                                      uint8_t{0});
+                            row_alive = false;
+                        }
+                        continue;
+                    }
+                    fill_available(i, g.slot);
+                    bool any_row = false;
+                    for (size_t c = 0; c < candidate_count; ++c) {
+                        const uint8_t next =
+                            static_cast<uint8_t>(joint_row[c] & available[c]);
+                        joint_row[c] = next;
+                        any_row |= (next != 0);
+                    }
+                    row_alive = any_row;
                 }
             }
-            std::array<int64_t, 4> longest{};
-            for (size_t i = 0; i < count; ++i) {
-                const int64_t boundary =
-                    static_cast<int64_t>(i + 1) * layout->hash_unit_tokens;
-                if (boundary % layout->alignment_tokens != 0) continue;
-                for (size_t tier = 0; tier < longest.size(); ++tier) {
-                    if (joint[i] & (1U << tier)) longest[tier] = boundary;
-                }
+            if (dense_exhausted) {
+                break;
             }
-            RankCacheHitResult matched{longest[0], longest[1], longest[2],
-                                       longest[3]};
-            result.rank_matches.emplace(rank, matched);
-            result.dp.emplace(rank, matched.device);
+            if (!row_alive || !layout_aligned) {
+                continue;
+            }
+            for (size_t c = 0; c < candidate_count; ++c) {
+                const uint8_t mask = joint_row[c];
+                if (mask == 0) continue;
+                auto& best = longest[c];
+                if (mask & 0x01U) best[0] = boundary;
+                if (mask & 0x02U) best[1] = boundary;
+                if (mask & 0x04U) best[2] = boundary;
+                if (mask & 0x08U) best[3] = boundary;
+            }
+        }
+
+        for (size_t c = 0; c < candidate_count; ++c) {
+            const auto& best = longest[c];
+            RankCacheHitResult matched{best[0], best[1], best[2], best[3]};
+            auto& result = *candidates[c].result;
+            result.rank_matches.emplace(candidates[c].rank, matched);
+            result.dp.emplace(candidates[c].rank, matched.device);
             result.device = std::max(result.device, matched.device);
             result.cpu_local = std::max(result.cpu_local, matched.cpu_local);
             result.cpu_share = std::max(result.cpu_share, matched.cpu_share);
             result.disk = std::max(result.disk, matched.disk);
+            result.longest_match_tokens = result.disk;
         }
-        result.longest_match_tokens = result.disk;
+        return results;
     }
+    LOG_EVERY_N(WARNING, 100)
+        << "Hybrid query exhausted extra_key_format retries for model="
+        << context.model_name;
     return results;
 }
 

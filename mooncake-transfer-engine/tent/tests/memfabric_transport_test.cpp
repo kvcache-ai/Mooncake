@@ -437,6 +437,7 @@ struct MockMemFabricState {
     uint16_t rpc_port = 12345;
     std::string create_url;
     std::string create_nic;
+    smem_bm_data_op_type create_op = SMEMB_DATA_OP_BUTT;
     bool create_fail = false;
     bool copy_data = false;
 };
@@ -479,6 +480,7 @@ smem_trans_t mockSmemTransCreate(const smem_trans_config_t* config, uint32_t) {
     g_state->create_device = config->deviceId;
     g_state->create_url = config->url;
     g_state->create_nic = config->nic;
+    g_state->create_op = config->dataOpType;
     if (g_state->create_fail) return nullptr;
     return reinterpret_cast<smem_trans_t>(0x2000);
 }
@@ -1250,6 +1252,36 @@ TEST_F(MemFabricTransportTest, HostRdmaPassesConfiguredNicUrl) {
     ASSERT_TRUE(Initialize(*transport_).ok());
 
     EXPECT_EQ(state_->create_nic, "tcp://198.51.100.20:18888");
+}
+
+TEST_F(MemFabricTransportTest, HostUrmaIgnoresConfiguredNicUrl) {
+    ASSERT_EQ(setenv("MF_PROTOCOL", "host_urma", 1), 0);
+    auto conf = std::make_shared<Config>();
+    conf->set("transports/memfabric/nic_url", "tcp://198.51.100.20:18888");
+    ASSERT_TRUE(transport_->install(name_, metadata_, nullptr, conf).ok());
+    ASSERT_TRUE(Initialize(*transport_).ok());
+    EXPECT_EQ(state_->create_op, SMEMB_DATA_OP_HOST_URMA);
+    EXPECT_TRUE(state_->create_nic.empty());
+}
+
+TEST_F(MemFabricTransportTest, HostUrmaStoreRegistersLocalHostBuffer) {
+    ASSERT_EQ(setenv("MF_STORE_PROTOCOL", "host_urma", 1), 0);
+    ASSERT_TRUE(Install("host_rdma", true).ok());
+    EXPECT_EQ(state_->create_op, SMEMB_DATA_OP_HOST_URMA);
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    BufferDesc host{};
+    host.addr = 0x201000;
+    host.length = 4096;
+    host.location = "cpu:0";
+    host.permission = options.perm;
+    state_->fail_register_call = 1;
+    EXPECT_FALSE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_TRUE(host.transports.empty());
+    ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_EQ(state_->register_mem_calls, 2);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+    EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
 
 TEST_F(MemFabricTransportTest, InstallRejectsInvalidRpcAddress) {

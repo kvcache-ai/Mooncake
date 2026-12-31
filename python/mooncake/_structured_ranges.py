@@ -198,6 +198,8 @@ def prepare_ranges(
     selected: Sequence[str],
     ranges: Sequence[StructuredMemberRange],
     destinations: Mapping[str, Any],
+    *,
+    seen_intervals: list[tuple[int, int]] | None = None,
 ) -> dict[str, PreparedStructuredMemberRanges]:
     if not ranges:
         raise ValueError("structured ranged materialization requires ranges")
@@ -251,9 +253,11 @@ def prepare_ranges(
                 raise ValueError(
                     "structured range exceeds source or destination bounds"
                 )
-            absolute_intervals.append(
-                (destination.ptr + target, destination.ptr + target + length)
-            )
+            interval = (destination.ptr + target, destination.ptr + target + length)
+            if seen_intervals is not None:
+                seen_intervals.append(interval)
+            else:
+                absolute_intervals.append(interval)
             required_bytes = max(required_bytes, target + length)
             member_alignment = math.lcm(member_alignment, alignment)
             index = max(0, bisect_right(offsets, source) - 1)
@@ -299,7 +303,8 @@ def prepare_ranges(
             required_bytes,
             member_alignment,
         )
-    _nonoverlap(absolute_intervals)
+    if seen_intervals is None:
+        _nonoverlap(absolute_intervals)
     return plans
 
 

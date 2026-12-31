@@ -172,6 +172,10 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     // These response baselines intentionally advance with that wire layout;
     // clients and servers must upgrade together. Request layouts are unchanged.
     ExpectPayloadCodes<&Rpc::BeginWeightImport>(3409547828u, 3165575744u);
+    ExpectPayloadCodes<&Rpc::BeginWeightUpsert>(1591428316u, 3165575744u);
+    ExpectPayloadCodes<&Rpc::CommitWeightUpsert>(1040050018u, 4286902604u);
+    ExpectPayloadCodes<&Rpc::AbortWeightUpsert>(1040050018u, 4286902604u);
+    ExpectPayloadCodes<&Rpc::GetWeightLineage>(3708046448u, 4286902604u);
     ExpectPayloadCodes<&Rpc::CommitWeightImport>(629321034u, 3165575744u);
     ExpectPayloadCodes<&Rpc::AbortWeightImport>(3095866534u, 3165575744u);
     ExpectPayloadCodes<&Rpc::GetWeightRevision>(2350024402u, 2205024054u);
@@ -209,6 +213,7 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::MoveRevoke>(1780548084u, 2938661068u);
 
     ExpectPayloadCodes<&Rpc::BatchRevokeSharedKv>(1680366360u, 972837582u);
+    ExpectPayloadCodes<&Rpc::BatchFinishLocalDiskPut>(1215238516u, 972837582u);
     ExpectPayloadCodes<&Rpc::InvalidateSharedKv>(275105056u, 2938661068u);
     ExpectPayloadCodes<&Rpc::EvictDiskReplica>(4101975658u, 2938661068u);
     ExpectPayloadCodes<&Rpc::EvictDiskReplicaIfCurrent>(2713804912u,

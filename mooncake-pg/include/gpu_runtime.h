@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 
 #include "device_comm/device_collective/device_collective_feature.h"
 #include "error_types.h"

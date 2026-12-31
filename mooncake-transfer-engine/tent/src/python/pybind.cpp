@@ -472,6 +472,16 @@ PYBIND11_MODULE(tent, m) {
         .def(py::init<const std::string>(), py::arg("config_path"))
 
         .def("available", &TransferEngine::available)
+        .def(
+            "get_config_report",
+            [](const TransferEngine& self) {
+                std::string report;
+                ThrowStatus(self.getConfigReportJson(report),
+                            "get_config_report");
+                return py::module_::import("json").attr("loads")(report);
+            },
+            "Return an independent copy of this engine's startup configuration "
+            "report.")
 
         .def("get_segment_name", &TransferEngine::getSegmentName)
         .def("get_rpc_server_address", &TransferEngine::getRpcServerAddress)

@@ -41,10 +41,10 @@ Mooncake Transfer Engine supports multiple communication protocols for data tran
 ```python
 # Python API
 engine.initialize(
-    hostname="localhost",
-    metadata_server="P2PHANDSHAKE",
-    protocol="tcp",  # No device_name needed
-    device_name=""
+    "localhost",
+    "P2PHANDSHAKE",
+    "tcp",  # No device_name needed
+    ""
 )
 ```
 
@@ -92,20 +92,20 @@ export MOONCAKE_PROTOCOL="tcp"
 
 **Configuration:**
 ```python
-# Python API - With specific device
+# Python API - With specific device (positional arguments)
 engine.initialize(
-    hostname="node1",
-    metadata_server="etcd://10.0.0.1:2379",
-    protocol="rdma",
-    device_name="mlx5_0"  # Specify your RDMA device
+    "node1",
+    "etcd://10.0.0.1:2379",
+    "rdma",
+    "mlx5_0"  # Specify your RDMA device
 )
 
-# Python API - With auto-discovery
+# Python API - With auto-discovery (empty device_name; "auto-discovery" is for Mooncake Store's rdma_devices)
 engine.initialize(
-    hostname="node1",
-    metadata_server="P2PHANDSHAKE",
-    protocol="rdma",
-    device_name="auto-discovery"  # Automatically detect optimal device
+    "node1",
+    "P2PHANDSHAKE",
+    "rdma",
+    ""  # Automatically detect optimal devices
 )
 ```
 
@@ -154,10 +154,10 @@ ibv_devices  # List InfiniBand/RDMA devices
 ```python
 # Python API
 engine.initialize(
-    hostname="localhost",
-    metadata_server="P2PHANDSHAKE",
-    protocol="efa",
-    device_name=""
+    "localhost",
+    "P2PHANDSHAKE",
+    "efa",
+    ""
 )
 ```
 
@@ -562,15 +562,22 @@ planned as a follow-up.
   (see `tpu_pjrt_abi.h`). The adapter is resolved at runtime via `dlopen`; its
   path defaults to `libmooncake_tpu_pjrt.so` and can be overridden with the
   `MC_TPU_PJRT_LIB` environment variable. No PJRT/TPU SDK is required at build
-  time.
+  time. When the adapter and buffer provider (`tpu_buffer_provider.h`) expose
+  the optional `dma_map`/`dma_unmap` callbacks, TENT also DMA-maps its own host
+  staging pools (never user host memory); adapters or providers without them
+  still work, with slower HBM ↔ host copies.
 - An RDMA (or TCP) transport enabled for the host ↔ host hop.
 
 **Design notes:**
 - TPU memory is reported as a distinct memory type (`tpu:N` locations); the
   staging policy routes the local HBM ↔ host copy to the TPU device-copy
   transport and the cross-node hop to RDMA/TCP.
-- DMA-mapped (pinned) staging buffers for true async device DMA are a planned
-  performance follow-up.
+- `TpuTransport` runs local HBM ↔ host copies on a background thread pool
+  configured by `transports/tpu/max_concurrent_tasks` (default `4`, valid range
+  `> 0`; non-positive values fail installation with `InvalidArgument`).
+- TENT DMA-maps its own host staging pools while they are registered and unmaps
+  them on unregister or `TransferEngine` teardown; destroy the `TransferEngine`
+  before explicitly shutting down the TPU/PJRT runtime.
 
 (intel-xpu-transport)=
 ### Intel XPU Transport (xpu)
@@ -689,10 +696,10 @@ cmake --build build -j
 **Configuration:**
 ```python
 engine.initialize(
-    hostname="node1",
-    metadata_server="P2PHANDSHAKE",
-    protocol="flagcx",
-    device_name=""
+    "node1",
+    "P2PHANDSHAKE",
+    "flagcx",
+    ""
 )
 ```
 
@@ -822,14 +829,13 @@ If a protocol fails to initialize:
 :maxdepth: 1
 :hidden:
 
-../design/transfer-engine/transport/efa_transport
-../design/transfer-engine/transport/ascend_direct_transport
-../design/transfer-engine/transport/ascend_transport
-../design/transfer-engine/transport/heterogeneous_ascend
-../design/transfer-engine/transport/kunpeng_ub_transport
-../design/transfer-engine/transport/sunrise_link_transport
-../design/transfer-engine/transport/flagcx_transport
-../design/transfer-engine/transport/mpcomm_transport
-../design/transfer-engine/transport/memfabric_transport
-../design/transfer-engine/transport/mnnvl_transport
+AWS EFA <../design/transfer-engine/transport/efa_transport>
+Ascend Direct <../design/transfer-engine/transport/ascend_direct_transport>
+Heterogeneous Ascend <../design/transfer-engine/transport/heterogeneous_ascend>
+Kunpeng UB <../design/transfer-engine/transport/kunpeng_ub_transport>
+Sunrise Link <../design/transfer-engine/transport/sunrise_link_transport>
+FlagCX <../design/transfer-engine/transport/flagcx_transport>
+MPComm <../design/transfer-engine/transport/mpcomm_transport>
+MemFabric <../design/transfer-engine/transport/memfabric_transport>
+MNNVL <../design/transfer-engine/transport/mnnvl_transport>
 :::
