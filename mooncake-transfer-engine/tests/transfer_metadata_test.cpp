@@ -218,20 +218,6 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
 }
 
 // add, get and remove RPCMetaEntryMeta
-TEST_F(TransferMetadataTest, RpcMetaEntryTest) {
-    auto hostname_port = parseHostNameWithPort(local_server_name);
-    TransferMetadata::RpcMetaDesc desc;
-    desc.ip_or_host_name = hostname_port.first.c_str();
-    desc.rpc_port = hostname_port.second;
-    int re = metadata_client->addRpcMetaEntry("test_server", desc);
-    ASSERT_EQ(re, 0);
-    TransferMetadata::RpcMetaDesc desc1;
-    re = metadata_client->getRpcMetaEntry("test_server", desc1);
-    ASSERT_EQ(desc.ip_or_host_name, desc1.ip_or_host_name);
-    ASSERT_EQ(desc.rpc_port, desc1.rpc_port);
-    re = metadata_client->removeRpcMetaEntry("test_server");
-    ASSERT_EQ(re, 0);
-}
 
 namespace {
 
@@ -2262,6 +2248,27 @@ TEST_F(TransferMetadataRpcOwnershipTest,
     EXPECT_EQ(errno, EBADF);
 }
 
+TEST(TransferMetadataP2PTest, LocalEndpointsUseTheirHostPort) {
+    TransferMetadata metadata(P2PHANDSHAKE);
+    const std::string peer_name = "127.0.0.2:12345";
+    auto [ip, port] = parseHostNameWithPort(peer_name);
+    EXPECT_EQ(ip, "127.0.0.2");
+    EXPECT_NE(port, 0);
+    TransferMetadata::RpcMetaDesc desc;
+    desc.ip_or_host_name = ip;
+    desc.rpc_port = port;
+    // In P2P mode the RPC methods serve local endpoints, not arbitrary names.
+    ASSERT_EQ(metadata.addRpcMetaEntry(peer_name, desc), 0);
+    TransferMetadata::RpcMetaDesc actual;
+    ASSERT_EQ(metadata.getRpcMetaEntry(peer_name, actual), 0);
+    EXPECT_EQ(actual.ip_or_host_name, desc.ip_or_host_name);
+    EXPECT_EQ(actual.rpc_port, desc.rpc_port);
+    EXPECT_EQ(metadata.removeRpcMetaEntry(peer_name), 0);
+    ASSERT_EQ(metadata.getRpcMetaEntry(peer_name, actual), 0);
+    EXPECT_EQ(actual.ip_or_host_name, desc.ip_or_host_name);
+    EXPECT_EQ(actual.rpc_port, desc.rpc_port);
+}
+
 }  // namespace
 
 class TransferMetadataStaleSegmentInvalidationTest : public ::testing::Test {
@@ -2554,6 +2561,21 @@ class ScopedEnvVar {
     std::optional<std::string> original_;
 };
 
+TEST(TransferMetadataStorageContractTest, RpcMetaEntryTest) {
+    const std::string local_server_name = "127.0.0.2:12345";
+    auto hostname_port = parseHostNameWithPort(local_server_name);
+    TransferMetadata::RpcMetaDesc desc;
+    desc.ip_or_host_name = hostname_port.first.c_str();
+    desc.rpc_port = hostname_port.second;
+    int re = store_client.addRpcMetaEntry("test_server", desc);
+    ASSERT_EQ(re, 0);
+    TransferMetadata::RpcMetaDesc desc1;
+    re = store_client.getRpcMetaEntry("test_server", desc1);
+    ASSERT_EQ(desc.ip_or_host_name, desc1.ip_or_host_name);
+    ASSERT_EQ(desc.rpc_port, desc1.rpc_port);
+    re = store_client.removeRpcMetaEntry("test_server");
+    ASSERT_EQ(re, 0);
+}
 }  // namespace
 
 TEST(BarexMetadataDefaultsTest, BarexPortsAreZeroInitialized) {
