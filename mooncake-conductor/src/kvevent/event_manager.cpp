@@ -277,6 +277,29 @@ bool ParseOptionalCacheGroup(const msgpack::object_map& body,
     return true;
 }
 
+bool ParseOptionalDpRank(const msgpack::object_map& body,
+                         coro_http_response& resp, int* dp_rank) {
+    const msgpack::object* dp_rank_value = MapFind(body, "dp_rank");
+    int64_t parsed_rank = 0;
+    if (dp_rank_value != nullptr) {
+        if (!MsgpackInt64(*dp_rank_value, &parsed_rank)) {
+            HttpValidationError(resp, "invalid_type",
+                                "dp_rank must be an integer", "dp_rank");
+            return false;
+        }
+        if (parsed_rank < 0 ||
+            parsed_rank >
+                static_cast<int64_t>(std::numeric_limits<int>::max())) {
+            HttpValidationError(resp, "out_of_range",
+                                "dp_rank must be a non-negative int",
+                                "dp_rank");
+            return false;
+        }
+    }
+    *dp_rank = static_cast<int>(parsed_rank);
+    return true;
+}
+
 bool ParseHashProfileConfig(const msgpack::object_map& body,
                             common::PublisherKind publisher_kind,
                             coro_http_response& resp,
@@ -603,23 +626,9 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
         service->tenant_id = "default";
     }
 
-    const msgpack::object* dp_rank_value = MapFind(body, "dp_rank");
-    int64_t dp_rank = 0;
-    if (dp_rank_value != nullptr) {
-        if (!MsgpackInt64(*dp_rank_value, &dp_rank)) {
-            HttpValidationError(resp, "invalid_type",
-                                "dp_rank must be an integer", "dp_rank");
-            return false;
-        }
-        if (dp_rank < 0 ||
-            dp_rank > static_cast<int64_t>(std::numeric_limits<int>::max())) {
-            HttpValidationError(resp, "out_of_range",
-                                "dp_rank must be a non-negative int",
-                                "dp_rank");
-            return false;
-        }
+    if (!ParseOptionalDpRank(body, resp, &service->dp_rank)) {
+        return false;
     }
-    service->dp_rank = static_cast<int>(dp_rank);
 
     if (const std::string error = ValidateServiceConfig(*service);
         !error.empty()) {
@@ -1306,31 +1315,16 @@ void EventManager::RegisterHttpHandlers() {
             }
             std::string target_tenant;
             std::string instance_id;
+            int dp_rank = 0;
             if (!RequiredString(body, "instance_id", resp, &instance_id) ||
                 !OptionalStringStrict(body, "tenant_id", "default", resp,
-                                      &target_tenant)) {
+                                      &target_tenant) ||
+                !ParseOptionalDpRank(body, resp, &dp_rank)) {
                 return;
             }
             if (target_tenant.empty()) {
                 target_tenant = "default";
             }
-            const msgpack::object* dp_rank_value = MapFind(body, "dp_rank");
-            if (dp_rank_value == nullptr) {
-                HttpValidationError(resp, "missing", "dp_rank is required",
-                                    "dp_rank");
-                return;
-            }
-            int64_t parsed_rank = 0;
-            if (!MsgpackInt64(*dp_rank_value, &parsed_rank) ||
-                parsed_rank < 0 ||
-                parsed_rank >
-                    static_cast<int64_t>(std::numeric_limits<int>::max())) {
-                HttpValidationError(resp, "invalid_value",
-                                    "dp_rank must be a non-negative int",
-                                    "dp_rank");
-                return;
-            }
-            const int dp_rank = static_cast<int>(parsed_rank);
             const std::string target_key =
                 MakeServiceKey(instance_id, target_tenant, dp_rank);
 

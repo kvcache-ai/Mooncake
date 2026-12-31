@@ -197,8 +197,8 @@ the index.
 }
 ```
 
-`instance_id` and `dp_rank` are required; `tenant_id` defaults to `default`. No
-other fields are accepted.
+`instance_id` is required; `tenant_id` defaults to `default` and `dp_rank`
+defaults to `0`. No other fields are accepted.
 
 Response:
 

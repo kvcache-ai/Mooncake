@@ -814,6 +814,28 @@ TEST(ClientServerE2ETest, RegisterDefaultsMatchAcrossHttpAndRpc) {
     ASSERT_TRUE(repeat_reg.has_value());
     EXPECT_FALSE(repeat_reg->is_new);
 
+    // Unregistering over HTTP with dp_rank (and tenant_id) omitted defaults
+    // to tenant "default" and dp_rank 0, matching the registration defaults.
+    msgpack::sbuffer unreg_buf;
+    msgpack::packer<msgpack::sbuffer> unreg_packer(&unreg_buf);
+    unreg_packer.pack_map(1);
+    unreg_packer.pack("instance_id");
+    unreg_packer.pack("inst-http-default");
+    const HttpResponse http_unreg =
+        HttpPost(http, http_port, "/unregister",
+                 std::string(unreg_buf.data(), unreg_buf.size()));
+    ASSERT_EQ(http_unreg.status, 200);
+    const Json::Value unreg_json = DecodeMsgpackBody(http_unreg.body);
+    EXPECT_EQ(unreg_json["status"].asString(), "unregistered successfully");
+    ASSERT_EQ(unreg_json["removed_instances"].size(), 1u);
+    EXPECT_EQ(unreg_json["removed_instances"][0].asString(),
+              "inst-http-default|default|0");
+
+    services = client.ListServices();
+    ASSERT_TRUE(services.has_value());
+    ASSERT_EQ(services->size(), 1u);
+    EXPECT_EQ((*services)[0].instance_id, "inst-rpc-default");
+
     client.Close();
     manager.Stop();
 }

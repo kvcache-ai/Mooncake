@@ -1540,6 +1540,88 @@ TEST_F(RegistrationHttpTest, PartialUnregisterKeepsInstanceUntilLastRank) {
     EXPECT_TRUE(QueryEmpty(rank_zero)["instances"].empty());
 }
 
+TEST_F(RegistrationHttpTest,
+       UnregisterDefaultsDpRankAndValidatesInvalidValues) {
+    auto rank_zero = VllmService("instance-default-unreg", "default", 0);
+    auto rank_one = VllmService("instance-default-unreg", "default", 1);
+    auto custom_tenant = VllmService("instance-default-unreg", "tenant-a", 0);
+    ASSERT_EQ(Register(rank_zero).status, 200);
+    ASSERT_EQ(Register(rank_one).status, 200);
+    ASSERT_EQ(Register(custom_tenant).status, 200);
+
+    // Omitting dp_rank (and tenant_id) defaults to rank 0 and tenant "default".
+    Json::Value minimal(Json::objectValue);
+    minimal["instance_id"] = "instance-default-unreg";
+    const HttpResponse default_resp =
+        HttpPostMsgpack(port_, "/unregister", MsgpackDocument(minimal));
+    ASSERT_EQ(default_resp.status, 200);
+    const Json::Value default_json = ParseMsgpackResponse(default_resp);
+    EXPECT_EQ(default_json["status"].asString(), "unregistered successfully");
+    ASSERT_EQ(default_json["removed_instances"].size(), 1u);
+    EXPECT_EQ(default_json["removed_instances"][0].asString(),
+              "instance-default-unreg|default|0");
+
+    // Rank 1 and custom-tenant rank 0 remain intact; repeating minimal
+    // unregister now returns 404 for default|0.
+    EXPECT_EQ(
+        HttpPostMsgpack(port_, "/unregister", MsgpackDocument(minimal)).status,
+        404);
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 2u);
+
+    // Omitting dp_rank with an explicit tenant_id unregisters tenant-a|0.
+    Json::Value tenant_only(Json::objectValue);
+    tenant_only["instance_id"] = "instance-default-unreg";
+    tenant_only["tenant_id"] = "tenant-a";
+    const HttpResponse tenant_resp =
+        HttpPostMsgpack(port_, "/unregister", MsgpackDocument(tenant_only));
+    ASSERT_EQ(tenant_resp.status, 200);
+    const Json::Value tenant_json = ParseMsgpackResponse(tenant_resp);
+    ASSERT_EQ(tenant_json["removed_instances"].size(), 1u);
+    EXPECT_EQ(tenant_json["removed_instances"][0].asString(),
+              "instance-default-unreg|tenant-a|0");
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 1u);
+
+    // Malformed dp_rank values are rejected with /register-consistent reasons
+    // and leave the remaining rank untouched.
+    struct InvalidCase {
+        const char* name;
+        Json::Value dp_rank;
+        const char* reason;
+    };
+    const std::vector<InvalidCase> invalid_cases = {
+        {"string dp_rank", Json::Value("0"), "invalid_type"},
+        {"null dp_rank", Json::Value(Json::nullValue), "invalid_type"},
+        {"bool dp_rank", Json::Value(true), "invalid_type"},
+        {"negative dp_rank", Json::Value(-1), "out_of_range"},
+        {"overflow dp_rank",
+         Json::Value::Int64(
+             static_cast<int64_t>(std::numeric_limits<int>::max()) + 1),
+         "out_of_range"},
+    };
+    for (const auto& test_case : invalid_cases) {
+        SCOPED_TRACE(test_case.name);
+        Json::Value body(Json::objectValue);
+        body["instance_id"] = "instance-default-unreg";
+        body["dp_rank"] = test_case.dp_rank;
+        const HttpResponse response =
+            HttpPostMsgpack(port_, "/unregister", MsgpackDocument(body));
+        EXPECT_EQ(response.status, 400);
+        const Json::Value error = ParseMsgpackResponse(response);
+        EXPECT_EQ(error["reason"].asString(), test_case.reason);
+        EXPECT_EQ(error["field"].asString(), "dp_rank");
+        EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 1u);
+    }
+
+    // Explicit non-zero dp_rank unregisters the remaining service.
+    const HttpResponse explicit_resp = Unregister("instance-default-unreg", 1);
+    ASSERT_EQ(explicit_resp.status, 200);
+    const Json::Value explicit_json = ParseMsgpackResponse(explicit_resp);
+    ASSERT_EQ(explicit_json["removed_instances"].size(), 1u);
+    EXPECT_EQ(explicit_json["removed_instances"][0].asString(),
+              "instance-default-unreg|default|1");
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 0u);
+}
+
 TEST_F(RegistrationHttpTest, RejectsProfileConflictAndMalformedGroup) {
     auto service = VllmService();
     ASSERT_EQ(Register(service).status, 200);
