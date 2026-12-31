@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "conductor/prefixindex/types.h"
 #include "conductor/zmq/event_type.h"
@@ -33,5 +35,31 @@ std::string ParseSglangObjectKey(const std::string& object_key,
 // Mooncake publisher has been configured to forward only the raw key.
 std::string ParseVllmObjectKey(const std::string& object_key,
                                ParsedSglangObjectKey* result);
+
+enum class MemcacheKeyParseStatus {
+    kOk,
+    kIgnored,
+    kError,
+};
+
+struct MemcacheKeyParseResult {
+    MemcacheKeyParseStatus status = MemcacheKeyParseStatus::kError;
+    ParsedSglangObjectKey parsed;
+    std::string error;
+};
+
+// Parse a MemCache object key across vllm-ascend whole-block PoolKey,
+// layerwise LayerPoolKey, MemCache layerwise GVA (with optional @layout:,
+// @pcp_size:/@pcp_rank:, and @dcp_size:/@dcp_rank: suffixes), and legacy
+// @pcp<N>@dcp<N> formats. Request-private @partial@ snapshot keys return
+// kIgnored.
+MemcacheKeyParseResult ParseMemcacheObjectKey(std::string_view object_key);
+
+// Validates optional seq_hashes against a parsed MemCache object key prefix.
+// Empty seq_hashes is permitted because MemCache may omit hashes for keys
+// carrying CP/layout suffixes.
+std::string ValidateMemcacheSeqHash(const std::vector<uint64_t>& seq_hashes,
+                                    size_t key_index, size_t key_count,
+                                    prefixindex::ProjectedPrefix prefix);
 
 }  // namespace mooncake::conductor::kvevent

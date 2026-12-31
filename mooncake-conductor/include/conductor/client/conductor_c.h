@@ -39,7 +39,8 @@ enum mooncake_conductor_health {
 enum mooncake_conductor_publisher_kind {
     MOONCAKE_CONDUCTOR_PUBLISHER_VLLM = 0,     /* "vLLM" (default) */
     MOONCAKE_CONDUCTOR_PUBLISHER_MOONCAKE = 1, /* "Mooncake" */
-    MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG = 2    /* "SGLang" */
+    MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG = 2,   /* "SGLang" */
+    MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE = 3  /* "MemCache" */
 };
 
 /*

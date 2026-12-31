@@ -69,6 +69,11 @@ using mooncake::conductor::prefixindex::SharedMutation;
 using mooncake::conductor::prefixindex::SharedObjectOwner;
 using mooncake::conductor::prefixindex::StorageTier;
 using mooncake::conductor::zmq::DecodedBatch;
+using mooncake::conductor::zmq::MemcacheClearedEvent;
+using mooncake::conductor::zmq::MemcacheEvent;
+using mooncake::conductor::zmq::MemcacheEventBatch;
+using mooncake::conductor::zmq::MemcacheRemovedEvent;
+using mooncake::conductor::zmq::MemcacheStoredEvent;
 using mooncake::conductor::zmq::MessageMetadata;
 using mooncake::conductor::zmq::MooncakeClearedEvent;
 using mooncake::conductor::zmq::MooncakeEvent;
@@ -146,6 +151,16 @@ ServiceConfig MooncakeService(const ServiceConfig& engine) {
     service.replay_endpoint = "tcp://127.0.0.1:60998";
     service.publisher_kind = PublisherKind::kMooncake;
     service.instance_id = "shared-pool";
+    service.dp_rank = 0;
+    return service;
+}
+
+ServiceConfig MemcacheService(const ServiceConfig& engine) {
+    ServiceConfig service = engine;
+    service.endpoint = "tcp://127.0.0.1:61099";
+    service.replay_endpoint.clear();
+    service.publisher_kind = PublisherKind::kMemcache;
+    service.instance_id = "memcache-pool";
     service.dp_rank = 0;
     return service;
 }
@@ -1329,6 +1344,38 @@ TEST_F(RegistrationHttpTest, ContextProfileConflictIsAtomic) {
     EXPECT_EQ(view.contexts[0].instance_ranks.size(), 1u);
     EXPECT_TRUE(view.contexts[0].instance_ranks.contains("instance-1"));
     EXPECT_FALSE(view.contexts[0].instance_ranks.contains("instance-2"));
+}
+
+TEST_F(RegistrationHttpTest, RegistersMemcacheAndRejectsIncompatibleStrategy) {
+    auto valid = ServiceJson(MemcacheService(VllmService("mc-http")));
+    ASSERT_EQ(
+        HttpPostMsgpack(port_, "/register", MsgpackDocument(valid)).status,
+        200);
+
+    const Json::Value services =
+        ParseMsgpackResponse(HttpGet(port_, "/services"));
+    ASSERT_EQ(services["count"].asInt(), 1);
+    EXPECT_EQ(services["services"][0]["Type"].asString(), "MemCache");
+    EXPECT_EQ(services["services"][0]["InstanceID"].asString(),
+              "memcache-pool");
+    EXPECT_EQ(services["services"][0]["HashProfile"]["strategy"].asString(),
+              "vllm_v1");
+
+    for (const char* strategy : {"sglang", "sglang_bigram"}) {
+        Json::Value invalid = valid;
+        invalid["endpoint"] = std::string("tcp://127.0.0.1:2951") +
+                              (std::string(strategy) == "sglang" ? "8" : "9");
+        invalid["instance_id"] = std::string("mc-bad-") + strategy;
+        invalid["hash_profile"]["strategy"] = strategy;
+        invalid["hash_profile"]["algorithm"] = "sha256_raw";
+        invalid["hash_profile"]["index_projection"] = "first64_be";
+        const HttpResponse response =
+            HttpPostMsgpack(port_, "/register", MsgpackDocument(invalid));
+        EXPECT_EQ(response.status, 400);
+        EXPECT_EQ(ParseMsgpackResponse(response)["reason"].asString(),
+                  "invalid_registration");
+    }
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(*manager_), 1u);
 }
 
 TEST_F(RegistrationHttpTest, PartialUnregisterKeepsInstanceUntilLastRank) {
@@ -2908,6 +2955,326 @@ TEST(KVEventHandlerTest, MooncakeDiskOnlyHitUsesDiskBoundary) {
     EXPECT_FALSE(presence.disk_owners.empty());
 }
 
+std::string DispatchMemcache(KVEventHandler& handler,
+                             const ServiceConfig& service,
+                             std::vector<MemcacheEvent> events,
+                             std::string topic = "kv@test-model") {
+    MemcacheEventBatch batch;
+    for (auto& event : events) {
+        batch.events.push_back({.event = std::move(event), .error = ""});
+    }
+    return handler.HandleBatch(DecodedBatch(std::move(batch)),
+                               MetadataFor(service, std::move(topic)));
+}
+
+MemcacheStoredEvent MemcacheStored(const ServiceConfig& engine,
+                                   std::string object_key,
+                                   std::vector<uint64_t> seq_hashes,
+                                   std::string medium = "cpu",
+                                   std::string backend = "10.0.0.1") {
+    MemcacheStoredEvent event;
+    event.fields = {.event_id = 1,
+                    .timestamp_milliseconds = 1700000000001LL,
+                    .model_name = engine.model_name,
+                    .block_size = engine.block_size,
+                    .additional_salt = std::nullopt,
+                    .lora_name = engine.lora_name.empty()
+                                     ? std::optional<std::string>{}
+                                     : engine.lora_name,
+                    .tenant_id = engine.tenant_id,
+                    .backend_id = std::move(backend),
+                    .medium = std::move(medium),
+                    .data_parallel_rank = std::nullopt};
+    event.object.object_keys = {std::move(object_key)};
+    event.object.seq_hashes = std::move(seq_hashes);
+    return event;
+}
+
+MemcacheRemovedEvent MemcacheRemoved(const MemcacheStoredEvent& stored) {
+    return {.fields = stored.fields, .object = stored.object};
+}
+
+MemcacheClearedEvent MemcacheCleared(
+    const ServiceConfig& engine, std::string backend = "10.0.0.1",
+    std::optional<std::string> medium = std::nullopt) {
+    return {.fields = {.event_id = 10,
+                       .timestamp_milliseconds = 1700000000100LL,
+                       .model_name = engine.model_name,
+                       .block_size = engine.block_size,
+                       .additional_salt = std::nullopt,
+                       .lora_name = std::nullopt,
+                       .tenant_id = engine.tenant_id,
+                       .backend_id = std::move(backend),
+                       .medium = std::move(medium),
+                       .data_parallel_rank = std::nullopt}};
+}
+
+TEST(KVEventHandlerTest, MemcacheCrossNodeMultiReplicaAndSameNodeRefcount) {
+    EventManager manager({}, 0);
+    const auto engine = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
+    const auto tokens = Sequence(1, 12);
+    const auto prefixes =
+        ProjectedFor(ContextFor(engine), TestProfile(), tokens);
+    ASSERT_EQ(prefixes.size(), 3u);
+
+    const auto pool = MemcacheService(engine);
+    KVEventHandler handler(&manager, pool);
+
+    // Block 0: whole-block PoolKey (@dcp:0), stored on two distinct nodes.
+    const std::string key0 =
+        "test-model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@"
+        "cache_family:default@" +
+        ConnectorHashFor(prefixes[0].value);
+    // Block 1: LayerPoolKey (@layer_id:3), stored twice on the same node.
+    const std::string key1 =
+        "test-model@dcp:0@head_or_tp_rank:0@group:0@cache_role:kv@"
+        "cache_family:default@layer_id:3@" +
+        ConnectorHashFor(prefixes[1].value);
+    // Block 2: MemCache GVA + CP suffix with empty seq_hashes.
+    const std::string key2 =
+        "test-model@0@pp1@" + ConnectorHashFor(prefixes[2].value) +
+        "@0@layout:memcache-cp-v2:" + std::string(64, 'a') +
+        "@pcp_size:2@pcp_rank:0@dcp_size:2@dcp_rank:1";
+
+    const auto b0_n1 =
+        MemcacheStored(engine, key0, {prefixes[0].value}, "cpu", "10.0.0.1");
+    const auto b0_n2 =
+        MemcacheStored(engine, key0, {prefixes[0].value}, "cpu", "10.0.0.2");
+    const auto b1_n1 =
+        MemcacheStored(engine, key1, {prefixes[1].value}, "cpu", "10.0.0.1");
+    const auto b2_n1 = MemcacheStored(engine, key2, {}, "cpu", "10.0.0.1");
+
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool, {b0_n1, b0_n2, b1_n1, b1_n1, b2_n1})
+            .empty());
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 3u);
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              12);
+
+    // Owner backend_id is unified to the MemCache pool identity (instance_id),
+    // not individual storage node IPs.
+    const auto presence = PrefixCacheTableTestPeer::Presence(
+        *manager.GetIndexer(), ContextFor(engine), prefixes[0]);
+    ASSERT_TRUE(presence.has_value());
+    ASSERT_EQ(presence->cpu_share_owners.size(), 1u);
+    EXPECT_EQ(presence->cpu_share_owners.begin()->backend_id, pool.instance_id);
+
+    // Removing node 1's replica of block 0 preserves block 0 via node 2;
+    // unmatched extra removals on node 1 or node 3 do not evict node 2.
+    auto b0_n3 = b0_n1;
+    b0_n3.fields.backend_id = "10.0.0.3";
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool,
+                         {MemcacheRemoved(b0_n1), MemcacheRemoved(b0_n1),
+                          MemcacheRemoved(b0_n3)})
+            .empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              12);
+
+    // Same-node refcount on block 1: first remove leaves count 1 (still hits).
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool, {MemcacheRemoved(b1_n1)}).empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              12);
+
+    // Second remove drops block 1 to 0 -> prefix breaks after block 0 (4).
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool,
+                         {MemcacheRemoved(b1_n1), MemcacheRemoved(b1_n1)})
+            .empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              4);
+
+    // Removing node 2's surviving replica of block 0 retracts block 0 too.
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool, {MemcacheRemoved(b0_n2)}).empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              0);
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 1u);
+}
+
+TEST(KVEventHandlerTest, MemcacheClearedHonorsMediumScopeAndUnscopedNode) {
+    EventManager manager({}, 0);
+    const auto engine = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
+    const auto tokens = Sequence(1, 8);
+    const auto prefixes =
+        ProjectedFor(ContextFor(engine), TestProfile(), tokens);
+    ASSERT_EQ(prefixes.size(), 2u);
+
+    const auto pool = MemcacheService(engine);
+    KVEventHandler handler(&manager, pool);
+
+    const std::string key0 =
+        "test-model@" + ConnectorHashFor(prefixes[0].value) + "@0";
+    const std::string key1 =
+        "test-model@" + ConnectorHashFor(prefixes[1].value) + "@0";
+
+    // 10.0.0.1 holds key0 on cpu and key1 on disk; 10.0.0.2 holds key0 on cpu
+    // and key1 on cpu.
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool,
+                         {MemcacheStored(engine, key0, {prefixes[0].value},
+                                         "cpu", "10.0.0.1"),
+                          MemcacheStored(engine, key1, {prefixes[1].value},
+                                         "disk", "10.0.0.1"),
+                          MemcacheStored(engine, key0, {prefixes[0].value},
+                                         "cpu", "10.0.0.2"),
+                          MemcacheStored(engine, key1, {prefixes[1].value},
+                                         "cpu", "10.0.0.2")})
+            .empty());
+
+    // Scoped CLEARED(10.0.0.1, disk): removes 10.0.0.1's disk hold on key1,
+    // preserving cpu holds on both 10.0.0.1 and 10.0.0.2.
+    ASSERT_TRUE(DispatchMemcache(handler, pool,
+                                 {MemcacheCleared(engine, "10.0.0.1", "disk")})
+                    .empty());
+    auto hit =
+        manager.GetIndexer()->Query(ContextFor(engine), tokens).at("engine");
+    EXPECT_EQ(hit.cpu_share, 8);
+    EXPECT_EQ(hit.disk, 8);
+    const auto p1 = PrefixCacheTableTestPeer::Presence(
+        *manager.GetIndexer(), ContextFor(engine), prefixes[1]);
+    ASSERT_TRUE(p1.has_value());
+    EXPECT_TRUE(p1->disk_owners.empty());
+    EXPECT_FALSE(p1->cpu_share_owners.empty());
+
+    // Unscoped CLEARED(10.0.0.1, nil): removes 10.0.0.1's remaining cpu hold on
+    // key0, but 10.0.0.2 still holds key0 and key1 on cpu.
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool,
+                         {MemcacheCleared(engine, "10.0.0.1", std::nullopt)})
+            .empty());
+    hit = manager.GetIndexer()->Query(ContextFor(engine), tokens).at("engine");
+    EXPECT_EQ(hit.cpu_share, 8);
+
+    // Unscoped CLEARED(10.0.0.2, nil): retracts remaining holds.
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool,
+                         {MemcacheCleared(engine, "10.0.0.2", std::nullopt)})
+            .empty());
+    hit = manager.GetIndexer()->Query(ContextFor(engine), tokens).at("engine");
+    EXPECT_EQ(hit.cpu_share, 0);
+    EXPECT_EQ(hit.disk, 0);
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 0u);
+}
+
+TEST(KVEventHandlerTest,
+     MemcacheIgnoresXpuPartialHandlesEmptyBackendAndOnSourceReset) {
+    EventManager manager({}, 0);
+    const auto engine = VllmService("engine", "default", 0, 4);
+    ASSERT_TRUE(
+        manager.GetIndexer()->Register(RegistrationFor(engine)).error.empty());
+    const auto tokens = Sequence(1, 4);
+    const auto prefix =
+        ProjectedFor(ContextFor(engine), TestProfile(), tokens).front();
+    const auto pool = MemcacheService(engine);
+    KVEventHandler handler(&manager, pool);
+
+    const std::string key =
+        "test-model@" + ConnectorHashFor(prefix.value) + "@0";
+
+    // xpu (any case) and @partial@ keys produce zero mutations and zero
+    // warnings.
+    {
+        WarningSink warnings;
+        const auto xpu_store =
+            MemcacheStored(engine, key, {prefix.value}, "xpu", "10.0.0.1");
+        const auto xpu_upper =
+            MemcacheStored(engine, key, {prefix.value}, "XPU", "10.0.0.1");
+        const auto partial_store = MemcacheStored(
+            engine, "test-model@partial@req1@0@4@128@0", {}, "cpu", "10.0.0.1");
+        ASSERT_TRUE(
+            DispatchMemcache(handler, pool,
+                             {xpu_store, xpu_upper, MemcacheRemoved(xpu_store),
+                              MemcacheCleared(engine, "10.0.0.1", "xpu"),
+                              partial_store, MemcacheRemoved(partial_store)})
+                .empty());
+        EXPECT_FALSE(warnings.Contains("Rejected"));
+        EXPECT_FALSE(warnings.Contains("Ignoring MemCache unsupported-medium"));
+    }
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 0u);
+    auto hit =
+        manager.GetIndexer()->Query(ContextFor(engine), tokens).at("engine");
+    EXPECT_EQ(hit.device, 0);
+    EXPECT_EQ(hit.cpu_local, 0);
+    EXPECT_EQ(hit.cpu_share, 0);
+    EXPECT_EQ(hit.disk, 0);
+
+    // Empty backend_id maps to a deterministic fallback bucket and supports
+    // store + remove cleanly.
+    const auto empty_backend_store =
+        MemcacheStored(engine, key, {prefix.value}, "cpu", "");
+    ASSERT_TRUE(DispatchMemcache(handler, pool, {empty_backend_store}).empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              4);
+    ASSERT_TRUE(
+        DispatchMemcache(handler, pool, {MemcacheRemoved(empty_backend_store)})
+            .empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              0);
+
+    // Re-store, then trigger OnSourceReset: retracts indexed state while
+    // keeping handler available for subsequent batches.
+    ASSERT_TRUE(DispatchMemcache(handler, pool, {empty_backend_store}).empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              4);
+    handler.OnSourceReset("memcache-pool|default|0", MetadataFor(pool),
+                          "failover reset");
+    EXPECT_TRUE(KVEventHandlerTestPeer::IsAvailable(handler));
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 0u);
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              0);
+
+    // Subsequent batches after reset ingest normally.
+    ASSERT_TRUE(DispatchMemcache(handler, pool, {empty_backend_store}).empty());
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              4);
+
+    // InvalidateEndpoint retracts all state and marks handler unavailable.
+    ASSERT_TRUE(handler.InvalidateEndpoint().empty());
+    EXPECT_FALSE(KVEventHandlerTestPeer::IsAvailable(handler));
+    EXPECT_EQ(KVEventHandlerTestPeer::BindingCount(handler), 0u);
+    EXPECT_EQ(manager.GetIndexer()
+                  ->Query(ContextFor(engine), tokens)
+                  .at("engine")
+                  .cpu_share,
+              0);
+}
+
 TEST(RegistrationLifecycle, MooncakeUnregisterCleansEndpointBindings) {
     EventManager manager({}, 0);
     const auto engine_a = VllmService("engine-a", "default", 0, 4);
@@ -3439,6 +3806,96 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
         EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kSglang);
         EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
     }
+}
+
+TEST(ParseConfig, ParsesMemcacheAndRejectsIncompatibleStrategy) {
+    ConfigEnvGuard guard;
+    const auto json_path = ::testing::TempDir() + "conductor_cfg_memcache.json";
+    {
+        std::ofstream out(json_path);
+        out << R"({
+          "kvevent_instance": {
+            "memcache-valid": {
+              "endpoint": "tcp://127.0.0.1:7558",
+              "type": "MemCache",
+              "engine_http_base_url": "http://127.0.0.1:8000",
+              "modelname": "qwen2.5",
+              "block_size": 16,
+              "dp_rank": 0,
+              "hash_profile": {
+                "strategy": "vllm_v1",
+                "algorithm": "sha256_cbor",
+                "python_hash_seed": "0",
+                "index_projection": "low64_be"
+              }
+            },
+            "memcache-bad-sglang": {
+              "endpoint": "tcp://127.0.0.1:7560",
+              "type": "MemCache",
+              "modelname": "qwen2.5",
+              "block_size": 16,
+              "dp_rank": 0,
+              "hash_profile": {
+                "strategy": "sglang",
+                "algorithm": "sha256_raw",
+                "index_projection": "first64_be"
+              }
+            }
+          }
+        })";
+    }
+    guard.SetPath(json_path);
+    int json_port = 0;
+    int json_rpc_port = 0;
+    const auto json_services =
+        mooncake::conductor::kvevent::ParseConfig(&json_port, &json_rpc_port);
+    std::remove(json_path.c_str());
+    ASSERT_EQ(json_services.size(), 1u);
+
+    const auto yaml_path = ::testing::TempDir() + "conductor_cfg_memcache.yaml";
+    {
+        std::ofstream out(yaml_path);
+        out << R"(kvevent_instance:
+  memcache-valid:
+    endpoint: "tcp://127.0.0.1:7558"
+    type: MemCache
+    engine_http_base_url: "http://127.0.0.1:8000"
+    modelname: qwen2.5
+    block_size: 16
+    dp_rank: 0
+    hash_profile:
+      strategy: vllm_v1
+      algorithm: sha256_cbor
+      python_hash_seed: "0"
+      index_projection: low64_be
+  memcache-bad-sglang:
+    endpoint: "tcp://127.0.0.1:7560"
+    type: MemCache
+    modelname: qwen2.5
+    block_size: 16
+    dp_rank: 0
+    hash_profile:
+      strategy: sglang
+      algorithm: sha256_raw
+      index_projection: first64_be
+)";
+    }
+    guard.SetPath(yaml_path);
+    int yaml_port = 0;
+    int yaml_rpc_port = 0;
+    const auto yaml_services =
+        mooncake::conductor::kvevent::ParseConfig(&yaml_port, &yaml_rpc_port);
+    std::remove(yaml_path.c_str());
+    ASSERT_EQ(yaml_services.size(), 1u);
+
+    EXPECT_EQ(yaml_services[0].service, json_services[0].service);
+    EXPECT_FALSE(json_services[0].engine_http_base_url.has_value());
+    EXPECT_FALSE(yaml_services[0].engine_http_base_url.has_value());
+    EXPECT_EQ(json_services[0].service.publisher_kind,
+              PublisherKind::kMemcache);
+    EXPECT_EQ(json_services[0].service.instance_id, "memcache-valid");
+    EXPECT_EQ(json_services[0].service.dp_rank, 0);
+    EXPECT_EQ(json_services[0].service.hash_profile, TestProfile());
 }
 
 TEST(ParseConfig, ExampleConfiguresEnginesAndMooncakeStore) {

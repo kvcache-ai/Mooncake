@@ -35,6 +35,14 @@ class EventHandler {
     virtual void OnSourceStale(const std::string& cache_pool_key,
                                const MessageMetadata& metadata,
                                const std::string& reason) = 0;
+
+    // Called when a live-only publisher (such as MemCache) resets or regresses
+    // its sequence number after a restart or HA failover. Implementations
+    // should retract previously indexed entries for this source while staying
+    // available to process the new sequence stream.
+    virtual void OnSourceReset(const std::string& cache_pool_key,
+                               const MessageMetadata& metadata,
+                               const std::string& reason) {}
 };
 
 struct ZMQClientConfig {

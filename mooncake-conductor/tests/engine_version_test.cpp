@@ -121,14 +121,16 @@ TEST(EngineVersion, ProbeTimeoutDoesNotPreventSubscriptions) {
         Engine("slow", PublisherKind::kVllm, 5551, origin),
         Engine("legacy", PublisherKind::kSglang, 5552, std::nullopt),
         Engine("store", PublisherKind::kMooncake, 5553, origin),
+        Engine("memcache-store", PublisherKind::kMemcache, 5554, origin),
     };
     const auto snapshot = ProbeEngineVersions(configs, 1000ms);
     release_response.set_value();
     EXPECT_TRUE(request_received.load());
     EXPECT_EQ(snapshot.size(), 1u);
 
-    EventManager manager(
-        {configs[0].service, configs[1].service, configs[2].service}, 0, 0);
+    EventManager manager({configs[0].service, configs[1].service,
+                          configs[2].service, configs[3].service},
+                         0, 0);
     manager.Start(snapshot);
     EXPECT_EQ(manager.GetService().ListServices().size(), configs.size());
     const auto slow = manager.GetEngineVersion("slow", "default", 0);
@@ -140,6 +142,8 @@ TEST(EngineVersion, ProbeTimeoutDoesNotPreventSubscriptions) {
     EXPECT_EQ(legacy->source, EngineVersionSource::kNotConfigured);
     EXPECT_EQ(legacy->effective_version, "0.5.21");
     EXPECT_FALSE(manager.GetEngineVersion("store", "default", 0));
+    EXPECT_FALSE(manager.GetEngineVersion("memcache-store", "default", 0));
+    EXPECT_FALSE(DefaultEngineVersion(PublisherKind::kMemcache).has_value());
 }
 
 // The detected vLLM version picks the context's cache_salt encoding; an

@@ -128,15 +128,17 @@ pub enum PublisherKind {
     Vllm,
     Mooncake,
     Sglang,
+    Memcache,
 }
 
 impl PublisherKind {
-    /// The `/services` wire name (`"vLLM"`, `"Mooncake"`, `"SGLang"`).
+    /// The `/services` wire name (`"vLLM"`, `"Mooncake"`, `"SGLang"`, `"MemCache"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Vllm => "vLLM",
             Self::Mooncake => "Mooncake",
             Self::Sglang => "SGLang",
+            Self::Memcache => "MemCache",
         }
     }
 
@@ -146,6 +148,7 @@ impl PublisherKind {
             Self::Vllm => 0,
             Self::Mooncake => 1,
             Self::Sglang => 2,
+            Self::Memcache => 3,
         }
     }
 
@@ -154,6 +157,7 @@ impl PublisherKind {
             0 => Some(Self::Vllm),
             1 => Some(Self::Mooncake),
             2 => Some(Self::Sglang),
+            3 => Some(Self::Memcache),
             _ => None,
         }
     }
@@ -289,12 +293,17 @@ mod tests {
                 PublisherKind::Sglang,
                 i64::from(ffi::MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG),
             ),
+            (
+                PublisherKind::Memcache,
+                i64::from(ffi::MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE),
+            ),
         ] {
             assert_eq!(i64::from(kind.to_raw()), c_value);
             assert_eq!(PublisherKind::from_raw(kind.to_raw()), Some(kind));
         }
         assert_eq!(PublisherKind::from_raw(42), None);
         assert_eq!(PublisherKind::Sglang.as_str(), "SGLang");
+        assert_eq!(PublisherKind::Memcache.as_str(), "MemCache");
     }
 
     #[test]

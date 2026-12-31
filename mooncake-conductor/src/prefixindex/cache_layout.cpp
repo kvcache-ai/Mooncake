@@ -105,6 +105,10 @@ SourceLayout ResolveModelLayout(const common::ServiceConfig& service) {
             result.hash_domain =
                 sglang ? HashDomain::kSglangStorage : HashDomain::kRaw;
             break;
+        case common::PublisherKind::kMemcache:
+            result.source = LayoutSource::kMooncake;
+            result.hash_domain = HashDomain::kRaw;
+            break;
     }
     return result;
 }

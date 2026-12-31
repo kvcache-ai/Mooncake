@@ -604,7 +604,8 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
     const auto publisher_kind = common::ParsePublisherKind(publisher_type);
     if (!publisher_kind.has_value()) {
         HttpValidationError(resp, "invalid_value",
-                            "type must be vLLM, Mooncake, or SGLang", "type");
+                            "type must be vLLM, Mooncake, SGLang, or MemCache",
+                            "type");
         return false;
     }
     service->publisher_kind = *publisher_kind;
@@ -920,9 +921,10 @@ void EventManager::PropagateDeployment(
         std::shared_lock lock(mu_);
         if (stopped_) return;
         for (const auto& [key, service] : active_configs_) {
-            // Mooncake publishers are not registered as readers. Their event
-            // handlers load the active layout through the Store refresh path.
-            if (service.publisher_kind == common::PublisherKind::kMooncake)
+            // Shared-store publishers are not registered as readers. Their
+            // event handlers load the active layout through the Store refresh
+            // path.
+            if (common::IsSharedStorePublisher(service.publisher_kind))
                 continue;
             if (ContextFromService(service) == context) {
                 selected.push_back(handlers_.at(key));
@@ -944,7 +946,7 @@ void EventManager::RefreshMooncakeDeployments(
         std::shared_lock lock(mu_);
         if (stopped_) return;
         for (const auto& [key, service] : active_configs_) {
-            if (service.publisher_kind == common::PublisherKind::kMooncake &&
+            if (common::IsSharedStorePublisher(service.publisher_kind) &&
                 ContextFromService(service) == context)
                 selected.push_back(handlers_.at(key));
         }
@@ -996,18 +998,25 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     const std::string replay_endpoint = svc.replay_endpoint;
 
     auto layout = prefixindex::ResolveModelLayout(svc);
-    if (layout.layout &&
-        svc.publisher_kind == common::PublisherKind::kMooncake) {
+    if (layout.layout && common::IsSharedStorePublisher(svc.publisher_kind)) {
         // The declaration identifies the engine's Store domain, whereas a
         // raw object event does not identify its master RPC address. Until
         // that association is explicit, never attach a second, potentially
-        // unrelated Store publisher to this hybrid deployment.
+        // unrelated shared-store publisher to this hybrid deployment.
         for (const auto& [key, active] : active_configs_) {
-            if (active.publisher_kind == common::PublisherKind::kMooncake &&
-                ContextFromService(active) == ContextFromService(svc))
+            if (common::IsSharedStorePublisher(active.publisher_kind) &&
+                ContextFromService(active) == ContextFromService(svc)) {
+                if (active.publisher_kind == svc.publisher_kind) {
+                    return {false,
+                            "hybrid deployment requires one unambiguous " +
+                                std::string(common::PublisherKindName(
+                                    svc.publisher_kind)) +
+                                " publisher per context"};
+                }
                 return {false,
-                        "hybrid deployment requires one unambiguous Mooncake "
-                        "publisher per context"};
+                        "hybrid deployment requires one unambiguous "
+                        "shared-store publisher per context"};
+            }
         }
     }
     if (layout.layout && !layout.layout->unavailable_reason.empty()) {

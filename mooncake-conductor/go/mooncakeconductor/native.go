@@ -96,6 +96,8 @@ func publisherKind(value PublisherType) (C.int, error) {
 		return C.MOONCAKE_CONDUCTOR_PUBLISHER_SGLANG, nil
 	case PublisherMooncake:
 		return C.MOONCAKE_CONDUCTOR_PUBLISHER_MOONCAKE, nil
+	case PublisherMemCache:
+		return C.MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE, nil
 	default:
 		return 0, &Error{Op: "register", Code: InvalidParams}
 	}
@@ -109,6 +111,8 @@ func publisherType(kind C.int) PublisherType {
 		return PublisherSGLang
 	case C.MOONCAKE_CONDUCTOR_PUBLISHER_MOONCAKE:
 		return PublisherMooncake
+	case C.MOONCAKE_CONDUCTOR_PUBLISHER_MEMCACHE:
+		return PublisherMemCache
 	default:
 		return ""
 	}

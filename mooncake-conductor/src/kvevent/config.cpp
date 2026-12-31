@@ -348,8 +348,15 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
                            << " error=" << profile_error;
                 continue;
             }
+            if (svc.publisher_kind == common::PublisherKind::kMemcache &&
+                svc.hash_profile.strategy != "vllm_v1") {
+                LOG(ERROR) << "Incompatible hash_profile strategy for MemCache "
+                              "stream_key="
+                           << name << " strategy=" << svc.hash_profile.strategy;
+                continue;
+            }
             std::optional<std::string> engine_http_base_url;
-            if (svc.publisher_kind != common::PublisherKind::kMooncake &&
+            if (!common::IsSharedStorePublisher(svc.publisher_kind) &&
                 raw.isMember("engine_http_base_url")) {
                 engine_http_base_url = JsonString(raw, "engine_http_base_url");
             }

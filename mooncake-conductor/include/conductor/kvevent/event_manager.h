@@ -60,6 +60,13 @@ class KVEventHandler : public zmq::EventHandler {
                        const zmq::MessageMetadata& metadata,
                        const std::string& reason) override;
 
+    // Retracts prior entries contributed by a MemCache source upon publisher
+    // sequence reset/regression while keeping the handler available for new
+    // batches.
+    void OnSourceReset(const std::string& cache_pool_key,
+                       const zmq::MessageMetadata& metadata,
+                       const std::string& reason) override;
+
     void MarkUnavailable();
 
     // Waits for callbacks admitted before MarkUnavailable() to finish. Must be
@@ -99,9 +106,37 @@ class KVEventHandler : public zmq::EventHandler {
         std::set<std::string> physical_components;
     };
 
+    struct MemcacheReplicaKey {
+        std::string tenant_id;
+        std::string object_key;
+        prefixindex::StorageTier tier = prefixindex::StorageTier::kCpuShare;
+
+        auto operator<=>(const MemcacheReplicaKey&) const = default;
+    };
+
+    struct MemcacheGroupedBinding {
+        size_t group = 0;
+        size_t part = 0;
+        std::string storage_domain;
+        std::string replica;
+        prefixindex::HashDomain hash_domain = prefixindex::HashDomain::kRaw;
+    };
+
+    struct MemcacheReplicaBinding {
+        prefixindex::ContextKey context;
+        prefixindex::ProjectedPrefix prefix;
+        std::string full_hash;
+        prefixindex::SharedObjectOwner owner;
+        std::optional<MemcacheGroupedBinding> grouped;
+        // Normalized wire backend_id -> active replica count (>= 1).
+        std::map<std::string, uint64_t> node_refcounts;
+    };
+
     std::string HandleVllmBatch(const zmq::VllmEventBatch& batch,
                                 const zmq::MessageMetadata& metadata);
     std::string HandleMooncakeBatch(const zmq::MooncakeEventBatch& batch,
+                                    const zmq::MessageMetadata& metadata);
+    std::string HandleMemcacheBatch(const zmq::MemcacheEventBatch& batch,
                                     const zmq::MessageMetadata& metadata);
     std::string HandleSglangBatch(const zmq::SglangEventBatch& batch,
                                   const zmq::MessageMetadata& metadata);
@@ -122,6 +157,12 @@ class KVEventHandler : public zmq::EventHandler {
         const zmq::MessageMetadata& metadata);
     std::string HandleMooncakeCleared(const zmq::MooncakeClearedEvent& event,
                                       const zmq::MessageMetadata& metadata);
+    std::string HandleMemcacheStored(const zmq::MemcacheStoredEvent& event,
+                                     const zmq::MessageMetadata& metadata);
+    std::string HandleMemcacheRemoved(const zmq::MemcacheRemovedEvent& event,
+                                      const zmq::MessageMetadata& metadata);
+    std::string HandleMemcacheCleared(const zmq::MemcacheClearedEvent& event,
+                                      const zmq::MessageMetadata& metadata);
     std::string HandleSglangStored(const zmq::SglangStoredEvent& event,
                                    const zmq::MessageMetadata& metadata);
     std::string HandleSglangRemoved(const zmq::SglangRemovedEvent& event,
@@ -130,6 +171,10 @@ class KVEventHandler : public zmq::EventHandler {
     std::string ClearMooncakeBindings(
         const std::optional<std::string>& backend_id,
         const std::optional<std::string>& tenant_id);
+    std::string ClearMemcacheBindings(
+        const std::optional<std::string>& node_id,
+        const std::optional<std::string>& tenant_id,
+        std::optional<prefixindex::StorageTier> tier);
 
     std::string HandleGroupedVllmStored(const zmq::VllmStoredEvent& event);
     std::string HandleGroupedVllmRemoved(const zmq::VllmRemovedEvent& event);
@@ -140,6 +185,10 @@ class KVEventHandler : public zmq::EventHandler {
         const zmq::MooncakeStoredEvent& event);
     std::string HandleGroupedMooncakeRemoved(
         const zmq::MooncakeRemovedEvent& event);
+    std::string HandleGroupedMemcacheStored(
+        const zmq::MemcacheStoredEvent& event);
+    std::string HandleGroupedMemcacheRemoved(
+        const zmq::MemcacheRemovedEvent& event);
 
     bool BeginDispatch();
     void EndDispatch();
@@ -177,6 +226,7 @@ class KVEventHandler : public zmq::EventHandler {
     size_t in_flight_ = 0;
     std::mutex bindings_mu_;
     std::map<PoolObjectKey, PoolObjectBinding> pool_bindings_;
+    std::map<MemcacheReplicaKey, MemcacheReplicaBinding> memcache_bindings_;
 };
 
 std::string MakeServiceKey(const std::string& instance_id,

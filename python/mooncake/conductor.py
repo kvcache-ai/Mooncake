@@ -144,7 +144,8 @@ class ConductorClient:
         instance_id, endpoint, model_name, block_size, hash_profile.
         tenant_id defaults to "default" when omitted or empty.
         hash_profile accepts four fields: strategy, algorithm,
-        python_hash_seed, index_projection. Unknown keys or wrong types raise
+        python_hash_seed, index_projection. publisher_type may be "vLLM",
+        "Mooncake", "SGLang", or "MemCache". Unknown keys or wrong types raise
         ValueError.
 
         Returns OK (0) or a negative error code.

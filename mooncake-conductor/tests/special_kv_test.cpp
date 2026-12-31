@@ -1447,5 +1447,251 @@ TEST(SpecialKV, ConcurrentTaggedRegistrationNeverProducesCrossFormatSaltedHit) {
     }
 }
 
+Json::Value MemcacheLayerwiseDeployment(
+    const std::string& physical_model = "GLM-5.3-Flash") {
+    Json::Value root;
+    root["format"] = "ascend-store-v1";
+    root["object_key_format"] = "memcache-layerwise-v1";
+    root["model_name"] = physical_model;
+    root["hash_unit_tokens"] = 16;
+    root["alignment_tokens"] = 64;
+    root["storage_domain"] = "memcache://pool:1";
+    root["transient_alignment_tokens"] = 4;
+    root["groups"] = Json::arrayValue;
+
+    const std::string layout_ns = "memcache-cp-v2:" + std::string(64, 'b');
+
+    Json::Value g0;
+    g0["group_idx"] = 0;
+    g0["kind"] = "mla_attention";
+    g0["block_tokens"] = 16;
+    g0["key_prefixes"].append(physical_model + "@0@");
+    g0["key_suffixes"].append("@0");
+    root["groups"].append(g0);
+
+    Json::Value g1;
+    g1["group_idx"] = 1;
+    g1["kind"] = "mamba";
+    g1["block_tokens"] = 64;
+    g1["mamba_cache_mode"] = "align";
+    g1["key_prefixes"].append(physical_model + "@1@pp0@");
+    g1["key_suffixes"].append("@0@layout:" + layout_ns +
+                              "@pcp_size:2@pcp_rank:0@dcp_size:2@dcp_rank:0");
+    g1["key_prefixes"].append(physical_model + "@1@pp0@");
+    g1["key_suffixes"].append("@1@layout:" + layout_ns +
+                              "@pcp_size:2@pcp_rank:0@dcp_size:2@dcp_rank:1");
+    root["groups"].append(g1);
+    return root;
+}
+
+TEST(SpecialKVDeployment, MemcacheLayerwiseV1DeclarationValidation) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "GLM-5.3-Flash";
+    const auto valid = MemcacheLayerwiseDeployment("GLM-5.3-Flash-w8a8");
+    SourceLayout binding;
+    ASSERT_EQ(ResolveVllmDeployment(service, valid.toStyledString(), &binding),
+              "");
+    EXPECT_EQ(binding.layout->groups.size(), 2u);
+    EXPECT_EQ(binding.objects.size(), 3u);
+    EXPECT_EQ(binding.physical_model_name, "GLM-5.3-Flash-w8a8");
+
+    // Empty physical model name rejected for layerwise format.
+    auto invalid = valid;
+    invalid["model_name"] = "";
+    EXPECT_FALSE(
+        ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
+            .empty());
+
+    // Wrong group id in prefix rejected.
+    invalid = valid;
+    invalid["groups"][0]["key_prefixes"][0] = "GLM-5.3-Flash-w8a8@1@";
+    EXPECT_FALSE(
+        ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
+            .empty());
+
+    // Malformed suffixes rejected.
+    for (const char* bad_suffix :
+         {"0", "@", "@rank", "@0@dcp_size:0@dcp_rank:0", "@0@pcp_size:2",
+          "@0@layout:", "@0@bogus"}) {
+        SCOPED_TRACE(bad_suffix);
+        invalid = valid;
+        invalid["groups"][0]["key_suffixes"][0] = bad_suffix;
+        EXPECT_FALSE(
+            ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
+                .empty());
+    }
+
+    // Duplicate (prefix, suffix) rejected.
+    invalid = valid;
+    invalid["groups"][1]["key_suffixes"][1] =
+        invalid["groups"][1]["key_suffixes"][0];
+    EXPECT_FALSE(
+        ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
+            .empty());
+}
+
+TEST(SpecialKVDeployment,
+     MemcacheHybridBufferDrainCrossNodeAssemblyScopedClearAndXpuIgnore) {
+    for (const bool layerwise : {false, true}) {
+        SCOPED_TRACE(layerwise ? "memcache-layerwise-v1" : "whole-block");
+        auto engine_svc = Service(PublisherKind::kVllm);
+        engine_svc.model_name = "GLM-5.3-Flash";
+        const ContextKey context{"default", engine_svc.model_name, "", 16};
+        EventManager manager({}, 0);
+        const auto placeholder = ResolveModelLayout(engine_svc);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register({.context = context,
+                                    .profile = engine_svc.hash_profile,
+                                    .instance_id = engine_svc.instance_id,
+                                    .effective_block_size = 16,
+                                    .layout = placeholder.layout})
+                        .error.empty());
+        KVEventHandler engine(&manager, engine_svc, placeholder);
+
+        auto memcache_svc = engine_svc;
+        memcache_svc.publisher_kind = PublisherKind::kMemcache;
+        memcache_svc.endpoint = "tcp://127.0.0.1:49102";
+        memcache_svc.instance_id = "memcache-pool";
+        const auto mc_key =
+            kvevent::MakeServiceKey("memcache-pool", "default", 0);
+        const auto mc_layout = ResolveModelLayout(memcache_svc);
+        ASSERT_NE(mc_layout.layout, nullptr);
+        EXPECT_EQ(mc_layout.source, LayoutSource::kMooncake);
+        EXPECT_EQ(mc_layout.hash_domain, HashDomain::kRaw);
+        kvevent::EventManagerTestPeer::FakeActiveService(
+            manager, mc_key, memcache_svc, mc_layout);
+        const auto mc_handler =
+            kvevent::EventManagerTestPeer::HandlerFor(manager, mc_key);
+        ASSERT_NE(mc_handler, nullptr);
+
+        std::string error;
+        auto strategy = CreateHashStrategy(engine_svc.hash_profile, &error);
+        ASSERT_NE(strategy, nullptr) << error;
+        std::vector<HashBlock> hashes;
+        ASSERT_EQ(strategy->Compute(context, Tokens(), std::nullopt, &hashes),
+                  "");
+
+        const std::string physical = "GLM-5.3-Flash-w8a8";
+        Json::Value declaration = layerwise
+                                      ? MemcacheLayerwiseDeployment(physical)
+                                      : AscendDeployment(false, physical);
+
+        auto make_key = [&](int group, int part, size_t idx) {
+            return declaration["groups"][group]["key_prefixes"][part]
+                       .asString() +
+                   DigestToHex(hashes.at(idx).digest) +
+                   (layerwise
+                        ? declaration["groups"][group]["key_suffixes"][part]
+                              .asString()
+                        : "");
+        };
+        auto send_mc = [&](zmq::MemcacheEvent ev) {
+            zmq::MemcacheEventBatch batch;
+            batch.events.push_back({.event = std::move(ev)});
+            EXPECT_EQ(mc_handler->HandleBatch(batch, Metadata(memcache_svc)),
+                      "");
+        };
+        auto make_stored = [&](std::string key, std::string backend,
+                               std::string medium = "cpu") {
+            zmq::MemcacheStoredEvent ev;
+            ev.fields.backend_id = std::move(backend);
+            ev.fields.tenant_id = "default";
+            ev.fields.medium = std::move(medium);
+            ev.fields.model_name = physical;
+            ev.fields.block_size = 16;
+            ev.object.object_keys = {std::move(key)};
+            return ev;
+        };
+        auto make_removed = [&](std::string key, std::string backend,
+                                std::string medium = "cpu") {
+            zmq::MemcacheRemovedEvent ev;
+            ev.fields.backend_id = std::move(backend);
+            ev.fields.tenant_id = "default";
+            ev.fields.medium = std::move(medium);
+            ev.fields.model_name = physical;
+            ev.fields.block_size = 16;
+            ev.object.object_keys = {std::move(key)};
+            return ev;
+        };
+        auto make_cleared = [&](std::string backend,
+                                std::optional<std::string> medium) {
+            zmq::MemcacheClearedEvent ev;
+            ev.fields.backend_id = std::move(backend);
+            ev.fields.tenant_id = "default";
+            ev.fields.medium = std::move(medium);
+            return ev;
+        };
+        auto hit = [&] {
+            return manager.GetIndexer()
+                ->Query(context, Tokens())
+                .at(engine_svc.instance_id)
+                .cpu_share;
+        };
+
+        // 1. Pre-activation: MemCache stores group 0 (all blocks) and group 1
+        //    part 0 on node 10.0.0.1 BEFORE the engine declares
+        //    kv_cache_layout.
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            send_mc(make_stored(make_key(0, 0, i), "10.0.0.1"));
+        }
+        send_mc(make_stored(make_key(1, 0, 7), "10.0.0.1"));
+        EXPECT_EQ(hit(), 0);
+
+        // 2. Engine delivers kv_cache_layout -> wakes MemCache handler and
+        //    drains buffered events. Still missing group 1 part 1 -> hit 0.
+        zmq::VllmStoredEvent announcement;
+        announcement.block_size = 16;
+        announcement.medium = "cpu";
+        announcement.kv_cache_layout = declaration.toStyledString();
+        zmq::VllmEventBatch vllm_batch;
+        vllm_batch.events.push_back({.event = zmq::VllmEvent(announcement)});
+        ASSERT_EQ(engine.HandleBatch(vllm_batch, Metadata(engine_svc)), "");
+        EXPECT_EQ(hit(), 0);
+
+        // 3. MemCache stores group 1 part 1 on a DIFFERENT storage node
+        //    (10.0.0.2). Unified pool owner assembles parts from 10.0.0.1 and
+        //    10.0.0.2 under one HybridIndex ReplicaKey -> hit 128!
+        send_mc(make_stored(make_key(1, 1, 7), "10.0.0.2"));
+        EXPECT_EQ(hit(), 128);
+
+        // 4. xpu events in hybrid mode are silently ignored.
+        send_mc(make_stored(make_key(1, 0, 7), "10.0.0.1", "xpu"));
+        send_mc(make_removed(make_key(1, 0, 7), "10.0.0.1", "XPU"));
+        send_mc(make_cleared("10.0.0.1", "xpu"));
+        EXPECT_EQ(hit(), 128);
+
+        // 5. Cross-node replica of part 0 on 10.0.0.2 survives removal on
+        //    10.0.0.1.
+        send_mc(make_stored(make_key(1, 0, 7), "10.0.0.2"));
+        send_mc(make_removed(make_key(1, 0, 7), "10.0.0.1"));
+        EXPECT_EQ(hit(), 128);
+
+        // 6. Medium-scoped CLEARED(10.0.0.1, disk) leaves cpu hits intact;
+        //    CLEARED(10.0.0.1, cpu) retracts group 0 (only on 10.0.0.1) while
+        //    preserving group 1 parts on 10.0.0.2.
+        send_mc(make_stored(make_key(1, 0, 7), "10.0.0.1", "disk"));
+        send_mc(make_cleared("10.0.0.1", "disk"));
+        EXPECT_EQ(hit(), 128);
+        send_mc(make_cleared("10.0.0.1", "cpu"));
+        EXPECT_EQ(hit(), 0);
+        // Re-storing group 0 on 10.0.0.3 immediately re-assembles with group 1
+        // parts that survived on 10.0.0.2.
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            send_mc(make_stored(make_key(0, 0, i), "10.0.0.3"));
+        }
+        EXPECT_EQ(hit(), 128);
+
+        // 7. OnSourceReset retracts all grouped entries and keeps handler live.
+        mc_handler->OnSourceReset(mc_key, Metadata(memcache_svc), "reset");
+        EXPECT_EQ(hit(), 0);
+        for (size_t i = 0; i < hashes.size(); ++i) {
+            send_mc(make_stored(make_key(0, 0, i), "10.0.0.4"));
+        }
+        send_mc(make_stored(make_key(1, 0, 7), "10.0.0.4"));
+        send_mc(make_stored(make_key(1, 1, 7), "10.0.0.5"));
+        EXPECT_EQ(hit(), 128);
+    }
+}
+
 }  // namespace
 }  // namespace mooncake::conductor

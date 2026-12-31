@@ -59,7 +59,12 @@ std::string ValidateServiceConfig(const common::ServiceConfig& service) {
                    RegistrationFromService(service))
             .error;
     }
-    if (service.publisher_kind == common::PublisherKind::kMooncake) {
+    if (common::IsSharedStorePublisher(service.publisher_kind)) {
+        if (service.publisher_kind == common::PublisherKind::kMemcache &&
+            service.hash_profile.strategy != "vllm_v1") {
+            return "hash strategy " + service.hash_profile.strategy +
+                   " is incompatible with publisher MemCache";
+        }
         return prefixindex::ValidateHashProfile(ProfileFromService(service));
     }
     return "unsupported publisher kind";

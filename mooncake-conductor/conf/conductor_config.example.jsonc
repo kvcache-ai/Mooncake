@@ -34,6 +34,22 @@
         "index_projection": "low64_be"
       }
     },
+    // Optional: MemCache MetaService shared store for vLLM-Ascend deployments.
+    // Requires plaintext ZMQ PUB (ock.mmc.zmq.enable_curve = false) and a
+    // vllm_v1 hash_profile matching the serving engine.
+    // "memcache-store": {
+    //   "type": "MemCache",
+    //   "endpoint": "tcp://127.0.0.1:7558",
+    //   "modelname": "qwen2.5",
+    //   "block_size": 16,
+    //   "dp_rank": 0,
+    //   "hash_profile": {
+    //     "strategy": "vllm_v1",
+    //     "algorithm": "sha256_cbor",
+    //     "python_hash_seed": "0",
+    //     "index_projection": "low64_be"
+    //   }
+    // },
     "sglang-prefill": {
       "type": "SGLang",
       "endpoint": "tcp://127.0.0.1:6557",

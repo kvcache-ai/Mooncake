@@ -102,6 +102,66 @@ ValueResult<std::vector<uint64_t>> ParseUint64Array(const object& value) {
     return ParseArray<uint64_t>(value, ParseUint64);
 }
 
+ValueResult<std::vector<std::string>> ParseStringArray(const object& value) {
+    return ParseArray<std::string>(value, ParseString);
+}
+
+int HexNibbleValue(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// MemCache emits seq_hashes either as uint64 integers (hash_as_int=true) or as
+// hex strings (hash_as_int=false, with optional 0x/0X prefix). Project hex
+// strings to their low 64 bits to match vllm_v1 low64_be semantics.
+ValueResult<uint64_t> ParseMemcacheSeqHash(const object& value) {
+    if (value.type == object_type::POSITIVE_INTEGER) {
+        return ValueResult<uint64_t>::Ok(value.via.u64);
+    }
+    if (value.type != object_type::STR) {
+        return ValueResult<uint64_t>::Err(
+            "expected unsigned integer or hex string, got " + TypeName(value));
+    }
+    std::string_view hex(value.via.str.ptr, value.via.str.size);
+    if (hex.starts_with("0x") || hex.starts_with("0X")) {
+        hex.remove_prefix(2);
+    }
+    if (hex.empty()) {
+        return ValueResult<uint64_t>::Err("empty hex hash string");
+    }
+    for (char ch : hex) {
+        if (HexNibbleValue(ch) < 0) {
+            return ValueResult<uint64_t>::Err(
+                "hex hash string contains non-hex characters");
+        }
+    }
+    const size_t start = hex.size() > 16 ? hex.size() - 16 : 0;
+    uint64_t projected = 0;
+    for (size_t i = start; i < hex.size(); ++i) {
+        projected =
+            (projected << 4) | static_cast<uint64_t>(HexNibbleValue(hex[i]));
+    }
+    return ValueResult<uint64_t>::Ok(projected);
+}
+
+ValueResult<std::optional<uint64_t>> ParseNullableMemcacheSeqHash(
+    const object& value) {
+    if (value.type == object_type::NIL) {
+        return ValueResult<std::optional<uint64_t>>::Ok(std::nullopt);
+    }
+    auto parsed = ParseMemcacheSeqHash(value);
+    if (!parsed.value.has_value()) {
+        return ValueResult<std::optional<uint64_t>>::Err(parsed.error);
+    }
+    return ValueResult<std::optional<uint64_t>>::Ok(*parsed.value);
+}
+
+ValueResult<std::vector<uint64_t>> ParseMemcacheSeqHashes(const object& value) {
+    return ParseArray<uint64_t>(value, ParseMemcacheSeqHash);
+}
+
 const std::set<std::string_view> kVllmFields = {
     "type",
     "block_hashes",
@@ -620,6 +680,150 @@ ValueResult<SglangEvent> ParseSglangEvent(const object& raw) {
     return ValueResult<SglangEvent>::Err("unknown SGLang event type: " + type);
 }
 
+const std::set<std::string_view> kMemcacheFields = {
+    "event_id",        "timestamp",   "event_type",  "model_name", "block_size",
+    "additional_salt", "lora_name",   "tenant_id",   "backend_id", "medium",
+    "dp_rank",         "group_id",    "object_keys", "object_key", "seq_hashes",
+    "base_block_idx",  "parent_hash", "token_ids",
+};
+
+bool ParseMemcacheCommon(const MapReader& reader, MemcacheEventFields* fields,
+                         std::string* error) {
+    if (!ParseRequired(reader, "event_id", ParseUint64, &fields->event_id,
+                       error) ||
+        !ParseRequired(reader, "timestamp", ParseInt64,
+                       &fields->timestamp_milliseconds, error) ||
+        !ParseRequired(reader, "tenant_id", ParseString, &fields->tenant_id,
+                       error) ||
+        !ParseRequired(reader, "backend_id", ParseString, &fields->backend_id,
+                       error) ||
+        !ParseOptional(reader, "model_name", ParseNullableString,
+                       &fields->model_name, error) ||
+        !ParseOptional(reader, "block_size", ParseNullableInt64,
+                       &fields->block_size, error) ||
+        !ParseOptional(reader, "additional_salt", ParseNullableString,
+                       &fields->additional_salt, error) ||
+        !ParseOptional(reader, "lora_name", ParseNullableString,
+                       &fields->lora_name, error) ||
+        !ParseOptional(reader, "medium", ParseNullableString, &fields->medium,
+                       error) ||
+        !ParseOptional(reader, "dp_rank", ParseNullableInt64,
+                       &fields->data_parallel_rank, error)) {
+        return false;
+    }
+    if (fields->timestamp_milliseconds < 0) {
+        *error = "event timestamp must be non-negative";
+        return false;
+    }
+    if (fields->data_parallel_rank.has_value() &&
+        *fields->data_parallel_rank < 0) {
+        *error = "event dp_rank must be non-negative";
+        return false;
+    }
+    if (fields->tenant_id.empty()) {
+        fields->tenant_id = "default";
+    }
+    return true;
+}
+
+bool ParseMemcacheObject(const MapReader& reader, MemcacheObjectFields* obj,
+                         std::string* error) {
+    std::optional<std::vector<std::string>> object_keys;
+    std::optional<std::string> single_object_key;
+    std::optional<std::vector<uint64_t>> seq_hashes;
+    if (!ParseOptional(reader, "group_id", ParseNullableString, &obj->group_id,
+                       error) ||
+        !ParseOptional(reader, "object_keys", ParseStringArray, &object_keys,
+                       error) ||
+        !ParseOptional(reader, "object_key", ParseString, &single_object_key,
+                       error) ||
+        !ParseOptional(reader, "seq_hashes", ParseMemcacheSeqHashes,
+                       &seq_hashes, error) ||
+        !ParseOptional(reader, "base_block_idx", ParseNullableInt64,
+                       &obj->base_block_idx, error)) {
+        return false;
+    }
+    if (object_keys.has_value()) {
+        if (single_object_key.has_value() &&
+            (object_keys->size() != 1 ||
+             object_keys->front() != *single_object_key)) {
+            *error = "object_key conflicts with object_keys";
+            return false;
+        }
+        obj->object_keys = std::move(*object_keys);
+    } else if (single_object_key.has_value()) {
+        obj->object_keys.push_back(std::move(*single_object_key));
+    }
+    if (seq_hashes.has_value()) {
+        obj->seq_hashes = std::move(*seq_hashes);
+    }
+    return true;
+}
+
+ValueResult<MemcacheEvent> ParseMemcacheEvent(const object& raw) {
+    MapReader reader(raw, kMemcacheFields);
+    if (!reader.error().empty()) {
+        return ValueResult<MemcacheEvent>::Err(reader.error());
+    }
+    std::string error;
+    std::string event_type;
+    if (!ParseRequired(reader, "event_type", ParseString, &event_type,
+                       &error)) {
+        return ValueResult<MemcacheEvent>::Err(error);
+    }
+    if (event_type != "stored" && event_type != "removed" &&
+        event_type != "cleared") {
+        return ValueResult<MemcacheEvent>::Err("unknown MemCache event tag: " +
+                                               event_type);
+    }
+
+    MemcacheEventFields fields;
+    if (!ParseMemcacheCommon(reader, &fields, &error)) {
+        return ValueResult<MemcacheEvent>::Err(error);
+    }
+
+    if (event_type == "cleared") {
+        static const std::set<std::string_view> kObjectOnlyFields = {
+            "group_id",       "object_keys", "object_key", "seq_hashes",
+            "base_block_idx", "parent_hash", "token_ids",
+        };
+        for (std::string_view field : kObjectOnlyFields) {
+            if (reader.Get(field) != nullptr) {
+                return ValueResult<MemcacheEvent>::Err(
+                    "cleared event contains recognized object key: " +
+                    std::string(field));
+            }
+        }
+        return ValueResult<MemcacheEvent>::Ok(
+            MemcacheClearedEvent{.fields = std::move(fields)});
+    }
+
+    MemcacheObjectFields object_fields;
+    if (!ParseMemcacheObject(reader, &object_fields, &error)) {
+        return ValueResult<MemcacheEvent>::Err(error);
+    }
+
+    if (event_type == "removed") {
+        if (reader.Get("parent_hash") != nullptr ||
+            reader.Get("token_ids") != nullptr) {
+            return ValueResult<MemcacheEvent>::Err(
+                "removed event contains recognized stored-only key");
+        }
+        return ValueResult<MemcacheEvent>::Ok(MemcacheRemovedEvent{
+            .fields = std::move(fields), .object = std::move(object_fields)});
+    }
+
+    MemcacheStoredEvent event{.fields = std::move(fields),
+                              .object = std::move(object_fields)};
+    if (!ParseOptional(reader, "parent_hash", ParseNullableMemcacheSeqHash,
+                       &event.parent_hash, &error) ||
+        !ParseOptional(reader, "token_ids", ParseNullableInt32Array,
+                       &event.token_ids, &error)) {
+        return ValueResult<MemcacheEvent>::Err(error);
+    }
+    return ValueResult<MemcacheEvent>::Ok(std::move(event));
+}
+
 template <typename Batch>
 BatchDecodeResult<Batch> EnvelopeError(std::string error) {
     return {.ok = false, .batch = {}, .error = std::move(error)};
@@ -809,6 +1013,50 @@ SglangEventBatchResult DecodeSglangEventBatch(const char* data, size_t len) {
     batch.events.reserve(events->via.array.size);
     for (uint32_t index = 0; index < events->via.array.size; ++index) {
         auto parsed = ParseSglangEvent(events->via.array.ptr[index]);
+        if (parsed.value.has_value()) {
+            batch.events.push_back(
+                {.event = std::move(*parsed.value), .error = ""});
+        } else {
+            batch.events.push_back({.event = std::nullopt,
+                                    .error = "event " + std::to_string(index) +
+                                             ": " + parsed.error});
+        }
+    }
+    return {.ok = true, .batch = std::move(batch), .error = ""};
+}
+
+MemcacheEventBatchResult DecodeMemcacheEventBatch(const char* data,
+                                                  size_t len) {
+    auto unpacked = UnpackOne(data, len);
+    if (!unpacked.value.has_value()) {
+        return EnvelopeError<MemcacheEventBatch>(
+            "failed to decode MemCache envelope: " + unpacked.error);
+    }
+    const object& root = unpacked.value->get();
+    if (root.type != object_type::MAP) {
+        return EnvelopeError<MemcacheEventBatch>(
+            "expected map envelope for MemCache batch, got " + TypeName(root));
+    }
+    static const std::set<std::string_view> kEnvelopeFields = {"events"};
+    MapReader envelope_reader(root, kEnvelopeFields);
+    if (!envelope_reader.error().empty()) {
+        return EnvelopeError<MemcacheEventBatch>("invalid MemCache envelope: " +
+                                                 envelope_reader.error());
+    }
+    const object* events = envelope_reader.Get("events");
+    if (events == nullptr) {
+        return EnvelopeError<MemcacheEventBatch>(
+            "MemCache envelope missing required key: events");
+    }
+    if (events->type != object_type::ARRAY) {
+        return EnvelopeError<MemcacheEventBatch>(
+            "MemCache events must be an array, got " + TypeName(*events));
+    }
+
+    MemcacheEventBatch batch;
+    batch.events.reserve(events->via.array.size);
+    for (uint32_t index = 0; index < events->via.array.size; ++index) {
+        auto parsed = ParseMemcacheEvent(events->via.array.ptr[index]);
         if (parsed.value.has_value()) {
             batch.events.push_back(
                 {.event = std::move(*parsed.value), .error = ""});

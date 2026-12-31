@@ -16,6 +16,7 @@ const (
 	PublisherVLLM     PublisherType = "vLLM"
 	PublisherSGLang   PublisherType = "SGLang"
 	PublisherMooncake PublisherType = "Mooncake"
+	PublisherMemCache PublisherType = "MemCache"
 )
 
 type HealthStatus int32
