@@ -9,7 +9,6 @@ from types import ModuleType
 _CPP_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
-        "CUDA_BUFFER_IN_USE",
         "RangedReadSnapshot",
         "KeyProber",
         "ObjectDataType",
@@ -82,7 +81,6 @@ _CPP_INTERNAL_EXPORTS = frozenset(
 _RS_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
-        "CUDA_BUFFER_IN_USE",
         "MooncakeDistributedStore",
         "MooncakeHostMemAllocator",
         "BufferPool",
@@ -123,6 +121,10 @@ else:
     raise ValueError(
         f"MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; got {_BACKEND!r}"
     )
+
+# Older native wheels do not expose this cleanup status.
+if hasattr(_IMPLEMENTATION, "CUDA_BUFFER_IN_USE"):
+    _EXPORTS = _EXPORTS | {"CUDA_BUFFER_IN_USE"}
 
 _WEIGHT_EXPORTS = frozenset(
     {
