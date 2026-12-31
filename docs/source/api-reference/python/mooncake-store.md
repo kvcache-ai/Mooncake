@@ -640,6 +640,10 @@ and owners without the capability use existing paths. TCP gathering is disabled
 because a failed sender cannot fence writes still pending at the receiver. Set `MC_STORE_GATHER_READ=0` on the reader to disable gather selection.
 This switch does not change buffer registration, allowing direct comparisons.
 
+For owner-push GETs, set `MC_STORE_DIRECT_GROUP_SIZE` on the Store before startup
+to batch direct writes (default `1`, range `1`–`128`). Each target must have one
+nonempty source range no larger than the chunk size. Other groups use per-target submission.
+
 Store output buffers registered on supported classic RDMA transports are published
 for remote access because gather uses owner-initiated WRITEs. Callers must keep
 buffers and registrations alive until the synchronous read returns, and must
