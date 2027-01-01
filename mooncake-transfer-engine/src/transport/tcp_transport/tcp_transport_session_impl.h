@@ -17,6 +17,8 @@
 // transport entry points and the lane scheduler independently reviewable
 // without changing linkage or lifetime behavior.
 
+#include "gpu_staging_pool.h"
+
 static size_t getChunkSize() {
     static const size_t val = [] {
         const char* env = std::getenv("MC_TCP_SLICE_SIZE");
@@ -397,6 +399,37 @@ static bool forceLegacyTcpProto() {
     return env && env[0] == '1' && env[1] == '\0';
 }
 
+template <typename Session>
+void awaitStagingCopy(std::shared_ptr<Session> session,
+                      std::function<void()> next) {
+    auto timer =
+        std::make_shared<asio::steady_timer>(session->socket_->get_executor());
+    timer->expires_after(std::chrono::microseconds(100));
+    timer->async_wait(
+        [session, timer, next = std::move(next)](const asio::error_code&) {
+            auto* slot = session->staging_slot_;
+            if (!slot || !session->staging_copy_pending_) return;
+            if (!session->socket_->is_open()) {
+                session->staging_copy_pending_ = false;
+                session->releaseStaging();
+                return;
+            }
+            auto status = GpuStagingPool::copyStatus(slot);
+            if (status == GpuStagingPool::CopyStatus::kPending) {
+                awaitStagingCopy(session, std::move(next));
+                return;
+            }
+            session->staging_copy_pending_ = false;
+            if (status == GpuStagingPool::CopyStatus::kComplete) {
+                next();
+                return;
+            }
+            LOG(ERROR) << "GPU staging copy failed";
+            session->releaseStaging();
+            session->failStagingCopy();
+        });
+}
+
 // Server-side session: handles transfer requests on a persistent connection.
 // The session owns the socket; ending the callback chain without rearming
 // (start()/next handler) drops the last reference and closes the connection.
@@ -405,6 +438,8 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                            ValidateAddrFn validate_addr)
         : socket_(std::move(socket)),
           validate_addr_(std::move(validate_addr)) {}
+
+    ~ServerSession() { releaseStaging(); }
 
     std::shared_ptr<tcpsocket> socket_;
     ValidateAddrFn validate_addr_;
@@ -426,6 +461,21 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
     TcpStagingBuffer staging_buffer_;
 #endif
+    // Pinned staging slot held while a GPU transfer uses the pool fast path.
+    GpuStagingPool::Slot* staging_slot_ = nullptr;
+    bool staging_copy_pending_ = false;
+    bool staging_copy_submitted_ = false;
+
+    void releaseStaging() {
+        if (staging_copy_pending_) return;
+        if (staging_slot_) {
+            GpuStagingPool::instance()->release(staging_slot_);
+            staging_slot_ = nullptr;
+        }
+        staging_copy_submitted_ = false;
+    }
+
+    void failStagingCopy() {}
 
     void start() {
         total_transferred_bytes_ = 0;
@@ -508,6 +558,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             std::min(getChunkSize(), size - total_transferred_bytes_);
         if (buffer_size == 0) {
             // Transfer complete, wait for next request on this connection
+            releaseStaging();
             start();
             return;
         }
@@ -518,21 +569,45 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
-            cudaSetDevice(cuda_device_);
+            if (staging_slot_) {
+                // Whole request already staged into the pinned slot; stream
+                // the remaining bytes straight from it.
+                dram_buffer = staging_slot_->buffer + total_transferred_bytes_;
+            } else {
+                if (total_transferred_bytes_ == 0) {
+                    // Fast path: stage the whole request into a pinned slot
+                    // with one async copy, then send from it. Any failure
+                    // falls through to the legacy per-chunk staging below.
+                    auto* pool = GpuStagingPool::instance();
+                    if (auto* slot = pool->acquire(static_cast<size_t>(size),
+                                                   cuda_device_)) {
+                        if (pool->stageDeviceToHostAsync(
+                                slot, addr, static_cast<size_t>(size))) {
+                            staging_slot_ = slot;
+                            staging_copy_submitted_ = true;
+                            staging_copy_pending_ = true;
+                            awaitStagingCopy(self, [this] { writeBody(); });
+                            return;
+                        }
+                        pool->release(slot);
+                    }
+                }
+                dram_buffer = staging_buffer_.ensure(buffer_size);
+                cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
-            cudaError_t cuda_status = copyTcpCudaMemory(
-                dram_buffer, addr + total_transferred_bytes_, buffer_size);
+                cudaError_t cuda_status = copyTcpCudaMemory(
+                    dram_buffer, addr + total_transferred_bytes_, buffer_size);
 #else
-            cudaError_t cuda_status =
-                cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
-                           buffer_size, cudaMemcpyDefault);
+                cudaError_t cuda_status =
+                    cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
+                               buffer_size, cudaMemcpyDefault);
 #endif
-            if (cuda_status != cudaSuccess) {
-                LOG(ERROR) << "ServerSession::writeBody failed to copy from "
-                              "CUDA memory. "
-                           << "Error: " << cudaGetErrorString(cuda_status);
-                return;  // Connection will be closed
+                if (cuda_status != cudaSuccess) {
+                    LOG(ERROR) << "ServerSession::writeBody failed to copy "
+                                  "from CUDA memory. "
+                               << "Error: " << cudaGetErrorString(cuda_status);
+                    return;  // Connection will be closed
+                }
             }
         }
 #endif
@@ -580,6 +655,24 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             // acknowledge before accepting the next request — this is what
             // makes the initiator's COMPLETED mean "applied at the
             // destination" rather than "left my socket buffer".
+            if (staging_slot_) {
+                auto* pool = GpuStagingPool::instance();
+                if (!staging_copy_submitted_) {
+                    if (!pool->stageHostToDeviceAsync(
+                            staging_slot_, addr, static_cast<size_t>(size))) {
+                        pool->release(staging_slot_);
+                        staging_slot_ = nullptr;
+                        return;
+                    }
+                    staging_copy_submitted_ = true;
+                    staging_copy_pending_ = true;
+                    awaitStagingCopy(self, [this] { readBody(); });
+                    return;
+                }
+                pool->release(staging_slot_);
+                staging_slot_ = nullptr;
+                staging_copy_submitted_ = false;
+            }
             if (v2_) {
                 sendStatus(kStatusOk, [this] { start(); });
             } else {
@@ -589,12 +682,25 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
+        bool staged = false;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            if (!staging_slot_ && total_transferred_bytes_ == 0) {
+                // Fast path: receive the whole request into a pinned slot,
+                // flushed to device memory at completion. nullptr (pool
+                // disabled/oversized/exhausted) keeps the legacy path.
+                staging_slot_ = GpuStagingPool::instance()->acquire(
+                    static_cast<size_t>(size), cuda_device_);
+            }
+            if (staging_slot_) {
+                dram_buffer = staging_slot_->buffer + total_transferred_bytes_;
+                staged = true;
+            } else {
+                dram_buffer = staging_buffer_.ensure(buffer_size);
+            }
         }
 #endif
 
@@ -605,8 +711,8 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
 
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, self](const asio::error_code& ec,
-                                            std::size_t transferred_bytes) {
+            [this, addr, dram_buffer, staged, self](
+                const asio::error_code& ec, std::size_t transferred_bytes) {
                 if (ec) {
                     // If client closed connection (EOF), this is normal - don't
                     // log
@@ -625,7 +731,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
-                if (cuda_device_ >= 0) {
+                if (cuda_device_ >= 0 && !staged) {
                     cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
@@ -743,6 +849,23 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     bool progress_timeout_committed_ = false;
     bool terminal_reported_ = false;
     OnTerminal on_terminal_;
+    // Pinned staging slot held while a GPU transfer uses the pool fast path.
+    GpuStagingPool::Slot* staging_slot_ = nullptr;
+    bool staging_copy_pending_ = false;
+    bool staging_copy_submitted_ = false;
+
+    ~ClientSession() { releaseStaging(); }
+
+    void releaseStaging() {
+        if (staging_copy_pending_) return;
+        if (staging_slot_) {
+            GpuStagingPool::instance()->release(staging_slot_);
+            staging_slot_ = nullptr;
+        }
+        staging_copy_submitted_ = false;
+    }
+
+    void failStagingCopy() { finalize(TransferStatusEnum::FAILED, false); }
 
     void initiate(void* buffer, uint64_t dest_addr, size_t size,
                   TransferRequest::OpCode opcode) {
@@ -765,6 +888,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     void cancel() noexcept {
         cancelStatusDeadline();
         cancelProgressDeadline();
+        releaseStaging();
         if (!socket_) return;
         asio::error_code cancel_ec;
         socket_->cancel(cancel_ec);
@@ -1066,17 +1190,52 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         size_t buffer_size =
             std::min(getChunkSize(), size - total_transferred_bytes_);
         if (buffer_size == 0) {
+            // Whole payload received. With staged GPU data, flush it into
+            // device memory before reporting completion so that COMPLETED
+            // still means "applied at the destination".
+            if (staging_slot_) {
+                auto* pool = GpuStagingPool::instance();
+                if (!staging_copy_submitted_) {
+                    if (!pool->stageHostToDeviceAsync(
+                            staging_slot_, addr, static_cast<size_t>(size))) {
+                        pool->release(staging_slot_);
+                        staging_slot_ = nullptr;
+                        finalize(TransferStatusEnum::FAILED, false);
+                        return;
+                    }
+                    staging_copy_submitted_ = true;
+                    staging_copy_pending_ = true;
+                    awaitStagingCopy(self, [this] { readBody(); });
+                    return;
+                }
+                pool->release(staging_slot_);
+                staging_slot_ = nullptr;
+                staging_copy_submitted_ = false;
+            }
             finalize(TransferStatusEnum::COMPLETED, true);
             return;
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
+        bool staged = false;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
+            if (!staging_slot_ && total_transferred_bytes_ == 0) {
+                // Fast path: receive the whole request into a pinned slot,
+                // flushed to device memory at completion. nullptr (pool
+                // disabled/oversized/exhausted) keeps the legacy path.
+                staging_slot_ = GpuStagingPool::instance()->acquire(
+                    static_cast<size_t>(size), cuda_device_);
+            }
+            if (staging_slot_) {
+                dram_buffer = staging_slot_->buffer + total_transferred_bytes_;
+                staged = true;
+            } else {
+                dram_buffer = staging_buffer_.ensure(buffer_size);
+            }
         }
 #endif
 
@@ -1087,8 +1246,8 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, self](const asio::error_code& ec,
-                                            std::size_t transferred_bytes) {
+            [this, addr, dram_buffer, staged, self](
+                const asio::error_code& ec, std::size_t transferred_bytes) {
                 if (ec) {
                     LOG(ERROR)
                         << "ClientSession::readBody failed. "
@@ -1117,7 +1276,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
-                if (cuda_device_ >= 0) {
+                if (cuda_device_ >= 0 && !staged) {
                     cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
@@ -1164,6 +1323,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         size_t buffer_size =
             std::min(getChunkSize(), size - total_transferred_bytes_);
         if (buffer_size == 0) {
+            releaseStaging();
             if (v2_) {
                 if (write_abort_requested_) {
                     finalize(TransferStatusEnum::FAILED, false);
@@ -1195,22 +1355,46 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
-            dram_buffer = staging_buffer_.ensure(buffer_size);
-            cudaSetDevice(cuda_device_);
+            if (staging_slot_) {
+                // Whole request already staged into the pinned slot; stream
+                // the remaining bytes straight from it.
+                dram_buffer = staging_slot_->buffer + total_transferred_bytes_;
+            } else {
+                if (total_transferred_bytes_ == 0) {
+                    // Fast path: stage the whole request into a pinned slot
+                    // with one async copy, then send from it. Any failure
+                    // falls through to the legacy per-chunk staging below.
+                    auto* pool = GpuStagingPool::instance();
+                    if (auto* slot = pool->acquire(static_cast<size_t>(size),
+                                                   cuda_device_)) {
+                        if (pool->stageDeviceToHostAsync(
+                                slot, addr, static_cast<size_t>(size))) {
+                            staging_slot_ = slot;
+                            staging_copy_submitted_ = true;
+                            staging_copy_pending_ = true;
+                            awaitStagingCopy(self, [this] { writeBody(); });
+                            return;
+                        }
+                        pool->release(slot);
+                    }
+                }
+                dram_buffer = staging_buffer_.ensure(buffer_size);
+                cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
-            cudaError_t cuda_status = copyTcpCudaMemory(
-                dram_buffer, addr + total_transferred_bytes_, buffer_size);
+                cudaError_t cuda_status = copyTcpCudaMemory(
+                    dram_buffer, addr + total_transferred_bytes_, buffer_size);
 #else
-            cudaError_t cuda_status =
-                cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
-                           buffer_size, cudaMemcpyDefault);
+                cudaError_t cuda_status =
+                    cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
+                               buffer_size, cudaMemcpyDefault);
 #endif
-            if (cuda_status != cudaSuccess) {
-                LOG(ERROR) << "ClientSession::writeBody failed to copy from "
-                              "CUDA memory. "
-                           << "Error: " << cudaGetErrorString(cuda_status);
-                abortWrite();
-                return;
+                if (cuda_status != cudaSuccess) {
+                    LOG(ERROR) << "ClientSession::writeBody failed to copy "
+                                  "from CUDA memory. "
+                               << "Error: " << cudaGetErrorString(cuda_status);
+                    abortWrite();
+                    return;
+                }
             }
         }
 #endif
