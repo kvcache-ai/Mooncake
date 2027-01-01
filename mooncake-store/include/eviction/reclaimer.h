@@ -20,8 +20,12 @@ namespace eviction {
 class Reclaimer {
    public:
     // Opt in only when Apply/TearDown are independent across keys and do not
-    // depend on the run-wide so_far report (offload caps/OpLog stay serial).
+    // depend on the run-wide so_far report (OpLog stays serial).
     virtual bool SupportsParallel() const { return false; }
+
+    // Invoked once at the beginning of each Evictor run under Evictor's run
+    // mutex so reclaimers with run-scoped atomic state can reset it.
+    virtual void OnRunBegin() {}
 
     // Takes `plan`'s replicas off the object `hold` holds, under that write
     // lock, which it neither lets go nor uses to reach the route. `so_far` is

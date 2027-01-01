@@ -4,33 +4,22 @@
 // before its memory goes. Layered over the reclaimer that does the releasing:
 //
 // - An object that already has a completed local-disk replica loses nothing,
-//   so its memory goes through the inner reclaimer as it is. One being
-//   removed does not count: once its removal is durable it is gone.
+//   so its memory goes through the inner reclaimer as it is.
 // - An object with an offload already in flight keeps its data through the
 //   replica that offload pinned, which no plan names while pinned, so its
-//   memory goes through the inner reclaimer too. Another offload would pin a
-//   replica nothing unpins: an object tracks one offload at a time.
+//   memory goes through the inner reclaimer too.
 // - Otherwise one memory replica the plan names is pinned and queued for
-//   offload, and the rest are released now: the data survives through the
-//   pinned one, which a later run frees once the copy lands.
-// - When no offload can be queued, the object waits for a later run, unless
-//   force_evict lets it go without one. With force_evict, a run that has
-//   queued `cap` offloads lets the rest go without one too.
-// - Async (--offload_on_evict_async): no per-run cap, since each owner's
-//   room in the queue bounds the offloads in flight, and force_evict lets an
-//   object go without its offload only while the caller says memory is under
-//   pressure (SetPressure), never on a plain watermark run. An object kept
-//   because its destination is full keeps its rank; one kept for another
-//   reason is not tried again for kRetryBackoff (ObjectState::
-//   offload_retry_after), unless the round may drop it. Once every
-//   destination is full the run ends (Effect::exhausted), except under
-//   pressure, when objects already on disk can still go.
+//   offload through OffloadQueue (which owns the task and its ReplicaPin),
+//   and the rest are released now.
+// - Supports parallel execution whenever `inner_` does, using lock-free
+//   post-push cap tracking (for forced sync runs) and per-run stop-queueing
+//   when all destinations are full so already-on-disk keys are never starved.
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -42,9 +31,11 @@
 namespace mooncake {
 namespace eviction {
 
-// Where offloads are queued.
+// Where offloads are queued and tracked (implemented by OffloadManager).
 class OffloadQueue {
    public:
+    using Clock = std::chrono::system_clock;
+
     struct Pushed {
         enum class Result : uint8_t {
             kQueued,
@@ -60,16 +51,33 @@ class OffloadQueue {
         [[nodiscard]] bool queued() const { return result == Result::kQueued; }
     };
 
-    // Queues `source`, a memory replica of the object `key` names, for a copy
-    // to its host's local disk. When it was queued, the destinations are
-    // appended to `mirror_clients`.
+    virtual ~OffloadQueue() = default;
+
+    // Whether an active offload already pins a replica of `(tenant_id, key)`.
+    [[nodiscard]] virtual bool HasActiveOffload(const TenantId& tenant_id,
+                                                std::string_view key) const = 0;
+    // Async: whether eviction may try to queue `(tenant_id, key)` at `now`.
+    [[nodiscard]] virtual bool IsRetryDue(const TenantId& tenant_id,
+                                          std::string_view key,
+                                          Clock::time_point now) const {
+        (void)tenant_id;
+        (void)key;
+        (void)now;
+        return true;
+    }
+    // Async: holds the next offload attempt for `(tenant_id, key)` until at
+    // least `until`.
+    virtual void DelayRetry(const TenantId& tenant_id, std::string_view key,
+                            Clock::time_point until) {
+        (void)tenant_id;
+        (void)key;
+        (void)until;
+    }
+    // Pins `source` and queues a copy to its host's local disk.
     virtual Pushed Push(const TenantId& tenant_id, const std::string& key,
-                        Replica& source, std::vector<UUID>* mirror_clients) = 0;
+                        Replica& source, Clock::time_point now) = 0;
     // Whether every destination is full, so no push can succeed now.
     [[nodiscard]] virtual bool AllFull() const { return false; }
-
-   protected:
-    ~OffloadQueue() = default;
 };
 
 class OffloadingReclaimer final : public Reclaimer {
@@ -79,7 +87,8 @@ class OffloadingReclaimer final : public Reclaimer {
     static constexpr Clock::duration kRetryBackoff = std::chrono::seconds(1);
 
     struct Options {
-        // How many offloads one run may queue; enforced with force_evict.
+        // How many offloads one forced sync run may queue before dropping the
+        // rest.
         long cap = 0;
         // Let an object go without its offload rather than keep it.
         bool force_evict = false;
@@ -91,6 +100,12 @@ class OffloadingReclaimer final : public Reclaimer {
     // `inner` and `queue` outlive the reclaimer.
     OffloadingReclaimer(Reclaimer& inner, OffloadQueue& queue, Options options)
         : inner_(inner), queue_(queue), options_(options) {}
+
+    bool SupportsParallel() const override { return inner_.SupportsParallel(); }
+    void OnRunBegin() override {
+        run_queued_.store(0, std::memory_order_relaxed);
+        stop_queueing_.store(false, std::memory_order_relaxed);
+    }
 
     tl::expected<Effect, ErrorCode> Apply(metadata::Namespace& ns,
                                           const route::WriteGuard& hold,
@@ -115,8 +130,6 @@ class OffloadingReclaimer final : public Reclaimer {
         queueing_.store(queueing, std::memory_order_relaxed);
     }
 
-    // Sets pressure and queueing for one run and puts the defaults back
-    // when it ends.
     class RunScope {
        public:
         RunScope(OffloadingReclaimer& reclaimer, bool pressure, bool queueing)
@@ -146,6 +159,13 @@ class OffloadingReclaimer final : public Reclaimer {
     const Options options_;
     std::atomic<bool> pressure_{false};
     std::atomic<bool> queueing_{true};
+    // Confirmed offloads queued in the current forced sync run (incremented
+    // only after queue_.Push succeeds, avoiding speculative false drops).
+    std::atomic<long> run_queued_{0};
+    // Sync non-forced: set once AllFull() is observed in the current run so
+    // remaining memory-only keys skip Push without aborting the walk over
+    // already-on-disk keys.
+    std::atomic<bool> stop_queueing_{false};
 };
 
 }  // namespace eviction

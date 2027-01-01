@@ -70,18 +70,17 @@ TEST(NamespaceTest, AKeyStaysListedWhileAnyWorkRemains) {
         auto guard = ns.objects.Write("k1");
         ASSERT_TRUE(guard.has_value());
         guard->state().is_processing = true;
-        guard->state().EmplaceOffloadingTask(
-            {1, std::chrono::system_clock::now(), {}});
+        guard->state().EmplacePromotionTask({});
     }
 
-    // The write finished but the offload has not, so the key stays listed.
+    // The write finished but the promotion has not, so the key stays listed.
     SetProcessing(ns, "k1", false);
     EXPECT_EQ(SortedInFlightKeys(ns), (std::vector<std::string>{"k1"}));
 
     {
         auto guard = ns.objects.Write("k1");
         ASSERT_TRUE(guard.has_value());
-        guard->state().ClearOffloadingTask();
+        guard->state().ClearPromotionTask();
     }
     EXPECT_TRUE(ns.InFlightKeys().empty());
 }

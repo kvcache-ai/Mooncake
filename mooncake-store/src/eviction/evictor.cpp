@@ -423,10 +423,8 @@ ThreadPool* Evictor::EnsureWorkerPool(uint32_t worker_count,
 }
 
 Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
-    std::unique_lock run_lock(run_mutex_, std::defer_lock);
-    if (parallel_safe_ && worker_threads_ != 1) {
-        run_lock.lock();
-    }
+    std::unique_lock run_lock(run_mutex_);
+    reclaimer_.OnRunBegin();
 
     const std::vector<metadata::Namespace*> namespaces =
         CollectNamespaces(scope);
