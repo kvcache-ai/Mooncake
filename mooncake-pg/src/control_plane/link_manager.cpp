@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-#if !defined(USE_MUSA) && !defined(USE_XPU)
+#if !defined(USE_MUSA) && !defined(USE_HIP) && !defined(USE_XPU)
 #include <cuda.h>
 #include <cuda_runtime.h>
 #endif
@@ -15,7 +15,7 @@
 
 namespace mooncake {
 
-#if !defined(USE_MUSA) && !defined(USE_XPU)
+#if !defined(USE_MUSA) && !defined(USE_HIP) && !defined(USE_XPU)
 static bool checkSupportFabricMem() {
     const char* nvlink_ipc = getenv("MC_USE_NVLINK_IPC");
     bool fabric_enabled = nvlink_ipc && strcmp(nvlink_ipc, "0") == 0;

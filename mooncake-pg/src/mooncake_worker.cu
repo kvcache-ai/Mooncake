@@ -9,6 +9,10 @@
 #ifdef __MUSA__
 #include <musa_bf16.h>
 #include <musa_fp16.h>
+#elif defined(__HIPCC__)
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#define __nv_bfloat16 __hip_bfloat16
 #else
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

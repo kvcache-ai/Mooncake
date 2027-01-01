@@ -50,5 +50,15 @@ class VerifyMultiProtocolSupportTest(unittest.TestCase):
             VERIFY.verify_multi_protocol_support(SimpleNamespace(), self.engine_path)
 
 
+class VerifyPgPayloadTest(unittest.TestCase):
+    def test_rejects_wheel_without_a_jit_file_of_pg_py(self):
+        package_dir = ROOT / "mooncake-wheel/mooncake"
+        files = {*VERIFY.PG_FILES, *VERIFY.pg_jit_files(package_dir / "pg.py")}
+        for name in ("work_handles.cpp", "mooncake_pg.h"):
+            name = f"mooncake/_pg_jit/{name}"
+            with self.assertRaisesRegex(RuntimeError, name):
+                VERIFY.verify_pg_payload(dict.fromkeys(files - {name}), package_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

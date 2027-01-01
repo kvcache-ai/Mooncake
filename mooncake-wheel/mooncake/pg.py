@@ -44,6 +44,10 @@ def _using_maca() -> bool:
     return bool(getattr(getattr(torch, "version", None), "maca", None))
 
 
+def _using_hip() -> bool:
+    return bool(getattr(getattr(torch, "version", None), "hip", None))
+
+
 def _using_xpu() -> bool:
     return bool(getattr(getattr(torch, "version", None), "xpu", None))
 
@@ -232,6 +236,8 @@ def _cache_directory(source_dir: Path, core_path: Path, is_musa: bool) -> Path:
         backend = f"musa:{os.environ.get('MTGPU_TARGET', 'mp_31')}"
     elif _using_maca():
         backend = "maca"
+    elif _using_hip():
+        backend = f"hip:{torch.version.hip}"
     elif _using_xpu():
         backend = "xpu"
     else:
@@ -244,6 +250,7 @@ def _build_adapter(source_dir: Path, core_path: Path, build_dir: Path):
     verbose = os.environ.get("MOONCAKE_PG_JIT_VERBOSE", "0") == "1"
     is_musa = _using_musa()
     is_maca = _using_maca()
+    is_hip = _using_hip()
     is_xpu = _using_xpu()
     extra_cflags = [
         "-std=c++20",
@@ -351,13 +358,23 @@ def _build_adapter(source_dir: Path, core_path: Path, build_dir: Path):
         source_paths = [_source_path(source_dir, name) for name in _SOURCE_NAMES]
     else:
         # Retain the CUDA link contract validated by the fresh-wheel smoke.
-        if not is_maca:
+        if is_hip:
+            extra_ldflags += ["-lc10_hip", "-ltorch_hip"]
+        elif not is_maca:
             extra_ldflags += ["-lc10_cuda", "-ltorch_cuda"]
         extra_cuda_cflags = None
         if is_maca:
             extra_cflags += ["-DUSE_MACA", "-DMOONCAKE_EP_USE_MACA=1"]
         adapter_source_dir = source_dir
-        source_paths = [_source_path(source_dir, name) for name in _SOURCE_NAMES]
+        if is_hip:
+            # ROCm Torch hipifies its inputs in place; build from a copy.
+            adapter_source_dir = build_dir / "hip_input"
+            adapter_source_dir.mkdir(exist_ok=True)
+            for name in (*_SOURCE_NAMES, *_HEADER_NAMES):
+                shutil.copy2(_source_path(source_dir, name), adapter_source_dir)
+        source_paths = [
+            _source_path(adapter_source_dir, name) for name in _SOURCE_NAMES
+        ]
 
     extra_include_paths = [
         str(adapter_source_dir),
@@ -432,6 +449,14 @@ def _load_jit_adapter():
                         "Mooncake PG MACA JIT requires the MACA compiler (mxcc). "
                         "Set MACA_HOME or add mxcc to PATH."
                     )
+            elif _using_hip():
+                from torch.utils.cpp_extension import ROCM_HOME
+
+                if not ROCM_HOME:
+                    raise ImportError(
+                        "Mooncake PG HIP JIT requires the ROCm SDK. "
+                        "Set ROCM_PATH or add hipcc to PATH."
+                    )
             elif is_xpu:
                 if _sycl_home() is None:
                     raise ImportError(
@@ -481,9 +506,20 @@ def _load_jit_adapter():
 def _compatibility_report() -> int:
     is_musa = _using_musa()
     is_maca = _using_maca()
+    is_hip = _using_hip()
     is_xpu = _using_xpu()
     ready = True
-    backend = "MUSA" if is_musa else "MACA" if is_maca else "XPU" if is_xpu else "CUDA"
+    backend = (
+        "MUSA"
+        if is_musa
+        else "MACA"
+        if is_maca
+        else "HIP"
+        if is_hip
+        else "XPU"
+        if is_xpu
+        else "CUDA"
+    )
     print("Mooncake PG JIT compatibility report")
     print(f"  torch: {torch.__version__}")
     print(f"  backend: {backend}")
@@ -518,6 +554,11 @@ def _compatibility_report() -> int:
         mxcc = _mxcc_path()
         print(f"  mxcc: {mxcc or 'missing'}")
         toolchain_ready = mxcc is not None
+    elif is_hip:
+        from torch.utils.cpp_extension import ROCM_HOME
+
+        print(f"  ROCM_HOME: {ROCM_HOME or 'missing'}")
+        toolchain_ready = bool(ROCM_HOME)
     elif is_xpu:
         sycl_home = _sycl_home()
         print(f"  SYCL headers: {sycl_home or 'missing'}")
