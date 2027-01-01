@@ -3833,6 +3833,7 @@ struct FakeMrVerbs {
     int dereg_calls = 0;
     bool fail_reg_mr = false;
     bool fail_dmabuf_reg = false;
+    bool fail_dereg = false;
     uint64_t last_offset = 0;
     size_t last_length = 0;
     uint64_t last_iova = 0;
@@ -3872,6 +3873,10 @@ ibv_mr* fakeRegDmabufMr(ibv_pd*, uint64_t offset, size_t length, uint64_t iova,
 
 int fakeDeregMr(ibv_mr*) {
     ++fake_mr.dereg_calls;
+    if (fake_mr.fail_dereg) {
+        errno = EIO;
+        return 1;
+    }
     return 0;
 }
 
@@ -4191,6 +4196,21 @@ TEST_F(RdmaContextDmabufTest,
     EXPECT_EQ(cudaSuccess, cudaFree(dev_ptr));
 }
 #endif
+
+TEST_F(RdmaContextDmabufTest, FailedDeregisterKeepsTrackingForRetry) {
+    auto mr = context_->registerMemReg(host_buffer_.data(), 4096,
+                                       IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(mr, nullptr);
+    ASSERT_EQ(RdmaContextTestPeer::mrCount(*context_), 1u);
+
+    fake_mr.fail_dereg = true;
+    EXPECT_EQ(context_->unregisterMemReg(mr), -1);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*context_), 1u);
+
+    fake_mr.fail_dereg = false;
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*context_), 0u);
+}
 
 TEST(RdmaContextDmabufSymbolTest, LoaderExposesOptionalDmabufVerb) {
     // ibv_reg_dmabuf_mr is optional: the loader must come up either way, and
@@ -8379,6 +8399,7 @@ struct FakeMrVerbs {
     std::atomic<int> reg_calls[kNics]{};
     std::atomic<int> dmabuf_reg_calls[kNics]{};
     std::atomic<int> dereg_calls[kNics]{};
+    std::atomic<bool> fail_dereg[kNics]{};
     int dmabuf_fd[kNics][kSlots]{};
     // Registrations the fake refuses: NIC index, and either any address
     // (nullptr) or one specific buffer.
@@ -8441,7 +8462,12 @@ ibv_mr* fakeRegDmabufMr(ibv_pd* pd, uint64_t offset, size_t length,
 }
 
 int fakeDeregMr(ibv_mr* mr) {
-    fake_mr.dereg_calls[fake_mr.nicOf(mr)]++;
+    const int nic = fake_mr.nicOf(mr);
+    fake_mr.dereg_calls[nic]++;
+    if (fake_mr.fail_dereg[nic].load()) {
+        errno = EIO;
+        return 1;
+    }
     return 0;
 }
 
@@ -8528,6 +8554,26 @@ TEST_F(RdmaBufferRegistrationTest, EveryNicRegistersAndKeysAreNicIndexed) {
     EXPECT_EQ(fake_mr.dereg_calls[1].load(), 1);
     EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
     EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 0u);
+}
+
+TEST_F(RdmaBufferRegistrationTest, RemoveBufferRetainsFailedContextForRetry) {
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    ASSERT_TRUE(manager_.addBuffer(desc, options_).ok());
+
+    fake_mr.fail_dereg[1].store(true);
+    auto status = manager_.removeBuffer(desc);
+    fake_mr.fail_dereg[1].store(false);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 1u);
+    EXPECT_EQ(fake_mr.dereg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dereg_calls[1].load(), 1);
+
+    ASSERT_TRUE(manager_.removeBuffer(desc).ok());
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[0]), 0u);
+    EXPECT_EQ(RdmaContextTestPeer::mrCount(*contexts_[1]), 0u);
+    EXPECT_EQ(fake_mr.dereg_calls[0].load(), 1);
+    EXPECT_EQ(fake_mr.dereg_calls[1].load(), 2);
 }
 
 // Single-buffer registration runs NICs in parallel; a batch registers each

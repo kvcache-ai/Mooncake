@@ -773,11 +773,17 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     void* region_addr = entry->addr;
     size_t region_length = entry->length;
     mr_set_mutex_.lock();
-    mr_set_.erase(entry);
+    const bool was_tracked = mr_set_.erase(entry) != 0;
     const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
     mr_set_mutex_.unlock();
 
     if (verbs_.ibv_dereg_mr(entry)) {
+        // A failed deregistration leaves the MR live. Keep it tracked so
+        // cleanupResources() or a retry can still release it.
+        mr_set_mutex_.lock();
+        if (was_tracked) mr_set_.insert(entry);
+        if (is_dmabuf) dmabuf_mr_set_.insert(entry);
+        mr_set_mutex_.unlock();
         const void* end = static_cast<const char*>(region_addr) + region_length;
         LOG(ERROR) << "Failed to unregister memory from " << region_addr
                    << " to " << end << " in RDMA device " << device_name_;

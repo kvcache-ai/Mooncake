@@ -278,11 +278,26 @@ Status LocalBufferManager::removeBuffer(BufferDesc& desc) {
     desc.rkey.clear();
     auto iter = buffer_list_.find(range);
     if (iter == buffer_list_.end()) return Status::OK();
-    for (auto& elem : iter->second.mem_reg_map) {
-        elem.first->unregisterMemReg(elem.second);
+    Status first_error = Status::OK();
+    auto& mem_reg_map = iter->second.mem_reg_map;
+    // Forget successful contexts immediately and keep failed ones registered
+    // so a caller that retries does not double-deregister a released MR.
+    for (auto it = mem_reg_map.begin(); it != mem_reg_map.end();) {
+        if (it->first->unregisterMemReg(it->second) == 0) {
+            it = mem_reg_map.erase(it);
+            continue;
+        }
+        LOG(ERROR) << "Failed to unregister memory buffer from RDMA context "
+                   << it->first->name();
+        if (first_error.ok()) {
+            first_error = Status::RdmaError(
+                "Failed to unregister memory buffer from RDMA context " +
+                it->first->name() + LOC_MARK);
+        }
+        ++it;
     }
-    buffer_list_.erase(iter);
-    return Status::OK();
+    if (mem_reg_map.empty()) buffer_list_.erase(iter);
+    return first_error;
 }
 
 Status LocalBufferManager::addDevice(RdmaContext* context) {
