@@ -279,7 +279,7 @@ const TentConfigKeys& TentConfigKeys::all() {
 
 bool TransportConfig::defaultEnabled(TransportType type) {
     return type != SHM && type != HP_TCP && type != UB && type != GDS &&
-           type != HYLINK && type != MEMFABRIC;
+           type != HYLINK && type != MEMFABRIC && type != BAREX;
 }
 
 TransportConfig TransportConfig::fromConfig(const Config& config, bool hp_tcp,

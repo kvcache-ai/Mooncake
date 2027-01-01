@@ -128,6 +128,7 @@ typedef struct tent_notifi_info tent_notifi_info;
 #define TRANSPORT_FABRIC (16)
 #define TRANSPORT_MLU (17)
 #define TRANSPORT_MEMFABRIC (18)
+#define TRANSPORT_BAREX (19)
 
 /* Zero-initialize before use: fields are appended over releases, so an
  * uninitialized tail would be read as an enabled option. The struct carries no
