@@ -43,6 +43,7 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_USE_URING);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_WRITE_WORKERS);
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_READ_IO_THREADS);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_USE_URING);
 };
 
@@ -390,12 +391,18 @@ struct GatherReadEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_READ_VIA_WRITE_STRICT);
     MC_DEFINE_ENV_VAR(bool, MC_STORE_GATHER_READ);
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_RANGES_BATCH);
+    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_OWNER_PUSH_CHUNK);
+    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_OWNER_PUSH_DEPTH);
+    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_OWNER_PUSH_CLIENTS);
+    MC_DEFINE_ENV_VAR(int64_t, MC_STORE_OWNER_PUSH_PREWARM_THREADS);
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_PROTOCOL);
     // Keep the timeout values as strings so invalid or overflowing values can
     // be warned about before they reach steady_clock arithmetic.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_FENCE_MS);
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_EXEC_MS);
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_QUEUE_MS);
+    MC_DEFINE_ENV_VAR(std::string, MC_STORE_OWNER_PUSH_WAIT_MS);
 };
 
 #undef MC_DEFINE_ENV_VAR

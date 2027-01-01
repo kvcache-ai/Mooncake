@@ -13,8 +13,8 @@ To support validation and quick prototyping, we provide a **benchmark program** 
 
 ## Usage
 
-The benchmark requires **two processes**:  
-- **Target** (must start first)  
+The benchmark requires **two processes**:
+- **Target** (must start first)
 - **Initiator** (must start after target)
 
 ### Example
@@ -24,7 +24,7 @@ The benchmark requires **two processes**:
 ./transfer_engine_bench --mode=target --auto_discovery --metadata_server=P2PHANDSHAKE
 ````
 
-* Initiator (`segment_id` is `target_ip:RPC_port`; RPC port is printed by target, range 15000–20000):
+* Initiator (`segment_id` is `target_ip:RPC_port`; RPC port is printed by target, range 15000–17000):
 ```
 Transfer Engine RPC using XXX, listening on YYY:ZZZ
                                                 ~~~
@@ -42,7 +42,7 @@ By default, all NICs are used. To test a single NIC, replace `--auto_discovery` 
 
 ## Workflow
 
-1. **Target** allocates 1GB DRAM per NUMA node (configurable via `--buffer_size`) and registers buffers. Then it waits indefinitely.
+1. **Target** allocates buffers (configurable via `--buffer_size`) and registers them, then waits indefinitely. On CPU-only builds (or with `--use_vram=false`), it allocates 1 GiB DRAM per NUMA node; on GPU-enabled builds (`USE_CUDA`, `USE_HIP`, `USE_MUSA`, etc.), `--use_vram` defaults to `true` and allocates 1 GiB VRAM on GPU 0.
 2. **Initiator** allocates and registers buffers similarly. Data transfers are performed via `submitTransfer`.
 3. **Threads**: The initiator spawns multiple threads (default 12, configurable with `--threads`). Each thread:
 

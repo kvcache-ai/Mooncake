@@ -1,3 +1,5 @@
+use super::{env_value, OpaquePhysicalKey, Result, StoreError};
+
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::Mutex;
 
@@ -5,36 +7,21 @@ use libc::size_t;
 use mooncake_store_core::error::QuotaKind;
 
 pub(super) const SDK_DEFAULT_MAX_VALUE_SIZE: u64 = 4 * 1024 * 1024;
-const SDK_MAX_VALUE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+pub(super) const SDK_MAX_VALUE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Default raw key size passed to the SDK.
-const DEFAULT_MAX_KEY_SIZE: usize = 256;
+pub(super) const DEFAULT_MAX_KEY_SIZE: usize = 256;
 /// The SDK rejects a larger inclusive raw key.
-const MAX_KEY_SIZE_LIMIT: usize = 1024;
+pub(super) const MAX_KEY_SIZE_LIMIT: usize = 1024;
 const KVCS_NAMESPACE_MAX_BYTES: usize = 127;
 
-#[allow(dead_code, non_camel_case_types)]
-mod sdk_ffi {
-    include!(env!("KVCS_SDK_RUST_FFI"));
-}
-
-use sdk_ffi::{
+pub(super) use mooncake_store_kvcs_sys::{
     kvcs_client_t as KvcsClient, kvcs_ll_batch_delete, kvcs_ll_batch_get_into,
-    kvcs_ll_batch_opts_t as KvcsLlBatchOptions, kvcs_ll_batch_put,
+    kvcs_ll_batch_opts_t as KvcsLlBatchOptions, kvcs_ll_batch_put, kvcs_ll_client_destroy,
     kvcs_ll_config_t as KvcsLlConfig, kvcs_ll_create, kvcs_ll_get_item_t as KvcsLlGetItem,
     kvcs_ll_mp_stat, kvcs_ll_put_item_t as KvcsLlPutItem,
     kvcs_mountpoint_stat_t as KvcsMountpointStat, kvcs_put_result_t as KvcsPutResult,
     kvcs_status_t::KVCS_BUFFER_TOO_SMALL, KVCS_MOUNTPOINT_MAX,
 };
-
-impl Default for sdk_ffi::kvcs_ll_config_t {
-    fn default() -> Self {
-        unsafe { std::mem::zeroed() }
-    }
-}
-
-unsafe extern "C" {
-    fn kvcs_ll_client_destroy(client: *mut KvcsClient);
-}
 
 struct ClientHandle {
     client: *mut KvcsClient,
@@ -52,10 +39,10 @@ impl Drop for ClientHandle {
 }
 
 #[derive(Default)]
-struct ClientSlot(Mutex<Option<ClientHandle>>);
+pub(super) struct ClientSlot(Mutex<Option<ClientHandle>>);
 
 impl ClientSlot {
-    fn get_or_create(
+    pub(super) fn get_or_create(
         &self,
         mode: &str,
         create: impl FnOnce() -> *mut KvcsClient,
@@ -79,7 +66,7 @@ impl ClientSlot {
     }
 }
 
-fn env_u32(name: &str, default: u32) -> Result<u32> {
+pub(super) fn env_u32(name: &str, default: u32) -> Result<u32> {
     match env_value(name)? {
         Some(value) => value.parse().map_err(|_| {
             StoreError::InvalidState(format!("{name} must be a non-negative integer"))
@@ -88,7 +75,7 @@ fn env_u32(name: &str, default: u32) -> Result<u32> {
     }
 }
 
-fn checked_batch_len(len: usize) -> Result<c_int> {
+pub(super) fn checked_batch_len(len: usize) -> Result<c_int> {
     c_int::try_from(len).map_err(|_| {
         StoreError::InvalidState(format!("KVCS batch size {len} exceeds the C ABI limit"))
     })
@@ -97,7 +84,7 @@ fn checked_batch_len(len: usize) -> Result<c_int> {
 /// The SDK takes an absolute `CLOCK_MONOTONIC`
 /// timestamp and reads `0` as "no deadline", so a zero timeout disables the deadline instead
 /// of expiring the call immediately.
-fn operation_deadline_ns(timeout_ms: u64) -> i64 {
+pub(super) fn operation_deadline_ns(timeout_ms: u64) -> i64 {
     if timeout_ms == 0 {
         return 0;
     }
@@ -114,7 +101,7 @@ fn operation_deadline_ns(timeout_ms: u64) -> i64 {
     i64::try_from(elapsed_ns + timeout_ns).unwrap_or(i64::MAX)
 }
 
-fn input_segments<'a>(
+pub(super) fn input_segments<'a>(
     values: impl IntoIterator<Item = &'a [u8]>,
 ) -> (Vec<*const c_void>, Vec<size_t>) {
     values
@@ -130,7 +117,7 @@ fn input_segments<'a>(
         .unzip()
 }
 
-fn put_results(len: usize) -> Vec<KvcsPutResult> {
+pub(super) fn put_results(len: usize) -> Vec<KvcsPutResult> {
     (0..len)
         .map(|_| KvcsPutResult {
             location: [0; 256],
@@ -139,7 +126,7 @@ fn put_results(len: usize) -> Vec<KvcsPutResult> {
         .collect()
 }
 
-fn map_call_status(status: c_int, operation: &str) -> StoreError {
+pub(super) fn map_call_status(status: c_int, operation: &str) -> StoreError {
     if status >= 0 {
         return StoreError::Transport(format!(
             "KVCS {operation} returned unexpected call status {status}"
@@ -166,7 +153,7 @@ fn map_call_status(status: c_int, operation: &str) -> StoreError {
     }
 }
 
-fn map_item_status(status: c_int, operation: &str, write: bool) -> StoreError {
+pub(super) fn map_item_status(status: c_int, operation: &str, write: bool) -> StoreError {
     if status >= 0 {
         return StoreError::Transport(format!(
             "KVCS {operation} returned unexpected item status {status}"
@@ -202,7 +189,7 @@ fn map_item_status(status: c_int, operation: &str, write: bool) -> StoreError {
 
 type PreparedBatch<U, V> = (Vec<Option<Result<V>>>, Vec<(usize, U)>);
 
-fn prepare_positional<'a, T, U, V>(
+pub(super) fn prepare_positional<'a, T, U, V>(
     requests: &'a [T],
     validate: impl Fn(&'a T) -> Result<U>,
 ) -> PreparedBatch<U, V> {
@@ -229,7 +216,7 @@ fn fill_missing<T>(results: &mut [Option<Result<T>>], error: &StoreError) {
     }
 }
 
-fn fail_positional_results<T>(
+pub(super) fn fail_positional_results<T>(
     mut results: Vec<Option<Result<T>>>,
     error: StoreError,
 ) -> Vec<Result<T>> {
@@ -237,7 +224,7 @@ fn fail_positional_results<T>(
     finish_positional_results(results)
 }
 
-fn finish_unit_statuses<U>(
+pub(super) fn finish_unit_statuses<U>(
     mut results: Vec<Option<Result<()>>>,
     valid: &[(usize, U)],
     statuses: impl IntoIterator<Item = c_int>,
@@ -264,7 +251,7 @@ fn validate_string(value: &str, limit: usize, label: &str) -> Result<CString> {
     CString::new(value).map_err(|_| StoreError::InvalidState(format!("KVCS {label} contains NUL")))
 }
 
-fn encode_physical_key(key: &OpaquePhysicalKey, key_limit: usize) -> Result<CString> {
+pub(super) fn encode_physical_key(key: &OpaquePhysicalKey, key_limit: usize) -> Result<CString> {
     let encoded = key.to_hex();
     validate_string(&encoded, key_limit, "encoded low-level key")
 }
@@ -278,7 +265,7 @@ fn char_array_str(value: &[c_char]) -> std::result::Result<&str, std::str::Utf8E
     std::str::from_utf8(bytes)
 }
 
-fn finish_positional_results<T>(results: Vec<Option<Result<T>>>) -> Vec<Result<T>> {
+pub(super) fn finish_positional_results<T>(results: Vec<Option<Result<T>>>) -> Vec<Result<T>> {
     results
         .into_iter()
         .map(|result| {

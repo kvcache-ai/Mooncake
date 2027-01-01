@@ -92,6 +92,9 @@ class RdmaTransport : public Transport {
     virtual Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list);
 
+    Status submitTransferRange(SubBatchRef batch,
+                               std::span<const Request> request_list) override;
+
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus& status);
 

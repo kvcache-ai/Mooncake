@@ -31,6 +31,7 @@
 
 #include "tent/transport/rdma/bw_arbitration.h"
 #include "tent/transport/rdma/endpoint_store.h"
+#include "tent/transport/rdma/idle_yield.h"
 #include "tent/transport/rdma/promotion_policy.h"
 #include "tent/transport/rdma/shared_quota.h"
 #include "tent/common/utils/ip.h"
@@ -325,11 +326,16 @@ Workers::Workers(RdmaTransport* transport)
 
 Workers::~Workers() {
     if (running_) stop();
+    stopConnectThreads();
 }
 
 Status Workers::start() {
     const static uint64_t kDefaultMaxTimeoutNs = 10000000000ull;
     if (!running_) {
+        {
+            std::lock_guard<std::mutex> lock(connect_mu_);
+            connect_stop_ = false;
+        }
         accepting_submits_.store(true, std::memory_order_release);
         running_ = true;
         monitor_ = std::thread([this] { monitorThread(); });
@@ -358,6 +364,7 @@ Status Workers::stop() {
         worker.thread.join();
     }
     monitor_.join();
+    stopConnectThreads();
     delete[] worker_context_;
     worker_context_ = nullptr;
     return Status::OK();
@@ -778,7 +785,11 @@ void Workers::flushPostCharge(WorkerContext& worker) {
     charge.bytes = 0;
 }
 
-std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
+std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path,
+                                                   bool& pending,
+                                                   uint64_t fresh_since,
+                                                   uint64_t& retry_at) {
+    retry_at = 0;
     std::string rpc_server_addr, target_seg_name, target_dev_name,
         target_nic_path_name;
     RouteHint hint;
@@ -786,8 +797,8 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
     auto target_id = path.remote_segment_id;
     auto device_id = path.remote_device_id;
 
-    auto status = segment_manager.withCachedSegment(
-        target_id, hint.pin, [&](SegmentDesc* segment) {
+    auto status = segment_manager.withCachedSegmentNoWait(
+        target_id, hint.pin, pending, fresh_since, [&](SegmentDesc* segment) {
             hint.segment = segment;
             if (segment->type != SegmentType::Memory) {
                 return Status::NeedsRefreshCache(
@@ -807,8 +818,12 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
             return Status::OK();
         });
 
+    if (pending) return nullptr;
     if (!status.ok()) {
         LOG(ERROR) << status.ToString();
+        // A failed fetch is held, and only a lookup after the hold starts
+        // another one.
+        retry_at = getCurrentTimeInNano() + SegmentManager::kFailedFetchHoldNs;
         return nullptr;
     }
 
@@ -826,20 +841,92 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
         return nullptr;
     }
     if (endpoint->status() != RdmaEndPoint::EP_READY) {
-        auto status = endpoint->connect(target_seg_name, target_dev_name,
-                                        rpc_server_addr);
+        pending = scheduleConnect(
+            std::to_string(path.local_device_id) + "/" + peer_name, endpoint,
+            target_seg_name, target_dev_name, rpc_server_addr, retry_at);
+        return nullptr;
+    }
+    return endpoint;
+}
+
+bool Workers::scheduleConnect(const std::string& key,
+                              std::shared_ptr<RdmaEndPoint> endpoint,
+                              const std::string& segment_name,
+                              const std::string& device_name,
+                              const std::string& rpc_server_addr,
+                              uint64_t& retry_at) {
+    std::lock_guard<std::mutex> lock(connect_mu_);
+    auto it = connect_states_.find(key);
+    if (it != connect_states_.end()) {
+        if (it->second.inflight) return true;
+        const uint64_t hold_end = it->second.failed_at + kConnectFailureHoldNs;
+        if (getCurrentTimeInNano() < hold_end) {
+            retry_at = hold_end;
+            return false;
+        }
+    }
+    if (connect_stop_) return false;
+    connect_states_[key] = {true, 0};
+    connect_queue_.push_back(
+        {key, std::move(endpoint), segment_name, device_name, rpc_server_addr});
+    // Grow while every thread is busy, so setups stuck on unresponsive peers
+    // do not hold up the others.
+    if (connect_queue_.size() > connect_idle_ &&
+        connect_threads_.size() < kMaxConnectThreads)
+        connect_threads_.emplace_back([this] { connectLoop(); });
+    connect_cv_.notify_one();
+    return true;
+}
+
+void Workers::connectLoop() {
+    std::unique_lock<std::mutex> lock(connect_mu_);
+    while (true) {
+        ++connect_idle_;
+        connect_cv_.wait(
+            lock, [this] { return connect_stop_ || !connect_queue_.empty(); });
+        --connect_idle_;
+        if (connect_stop_) return;
+        ConnectJob job = std::move(connect_queue_.front());
+        connect_queue_.pop_front();
+        lock.unlock();
+        // connect() releases the endpoint lock around the bootstrap RPC and
+        // re-validates afterwards, so a concurrent passive setup is safe.
+        auto status = job.endpoint->connect(job.segment_name, job.device_name,
+                                            job.rpc_server_addr);
         if (!status.ok()) {
             thread_local uint64_t tl_last_output_ts = 0;
             uint64_t current_ts = getCurrentTimeInNano();
             if (current_ts - tl_last_output_ts > 10000000000ull) {
                 tl_last_output_ts = current_ts;
-                LOG(ERROR) << "Unable to connect endpoint " << peer_name << ": "
+                LOG(ERROR) << "Unable to connect endpoint " << job.key << ": "
                            << status.ToString();
             }
-            return nullptr;
         }
+        job.endpoint.reset();
+        lock.lock();
+        // Only a failure is remembered, for the hold.
+        if (status.ok())
+            connect_states_.erase(job.key);
+        else
+            connect_states_[job.key] = {
+                false, static_cast<uint64_t>(getCurrentTimeInNano())};
     }
-    return endpoint;
+}
+
+void Workers::stopConnectThreads() {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(connect_mu_);
+        connect_stop_ = true;
+        connect_queue_.clear();
+        threads.swap(connect_threads_);
+    }
+    connect_cv_.notify_all();
+    // A setup blocked on an unresponsive peer holds its thread until the RPC
+    // times out, as a worker blocked in connect() did before.
+    for (auto& thread : threads) thread.join();
+    std::lock_guard<std::mutex> lock(connect_mu_);
+    connect_states_.clear();
 }
 
 void Workers::disableEndpoint(RdmaSlice* slice) {
@@ -855,7 +942,7 @@ void Workers::disableEndpoint(RdmaSlice* slice) {
     }
 }
 
-void Workers::asyncPostSend() {
+bool Workers::asyncPostSend() {
     auto& worker = worker_context_[tl_wid];
     std::vector<RdmaSliceList> result;
     const size_t slice_budget = transport_->params_->endpoint.max_qp_wr;
@@ -871,12 +958,22 @@ void Workers::asyncPostSend() {
     // drained before the shared queues, so a parked retry can never starve
     // behind producers that keep refilling freed slots (issue #3637).
     auto& overflow = worker.requeue_overflow;
+    // Read the clock only when a parked slice needs it, not on every pass.
+    uint64_t pass_ts = 0;
+    auto now = [&pass_ts] {
+        if (!pass_ts) pass_ts = getCurrentTimeInNano();
+        return pass_ts;
+    };
     for (int prio = PRIO_HIGH; prio < kNumPriorityLevels; ++prio) {
         if (shared_quota && !shared_quota->canSend(prio)) continue;
         for (auto it = overflow.begin();
              it != overflow.end() &&
              (deadline_bw_arbitration_ || new_slices < slice_budget);) {
-            if (it->first == prio) {
+            // A parked slice still waiting for background setup must not
+            // stop this lane from draining its queue.
+            if (it->first == prio &&
+                (!it->second.first->not_before_ts ||
+                 it->second.first->not_before_ts <= now())) {
                 new_slices += it->second.num_slices;
                 result.push_back(it->second);
                 it = overflow.erase(it);
@@ -900,6 +997,7 @@ void Workers::asyncPostSend() {
         if (!result.empty()) break;
     }
 
+    bool found_work = !result.empty();
     bool has_last_path = false;
     PostPath last_path{};
     std::vector<RdmaSlice*>* last_path_vec = nullptr;
@@ -920,8 +1018,29 @@ void Workers::asyncPostSend() {
                 slice = next_slice;
                 continue;
             }
-            prefetchAfter(slice);
-            auto status = generatePostPath(slice);
+            bool pending = false;
+            if (slice->not_before_ts) {
+                if (slice->not_before_ts > now())
+                    pending = true;
+                else
+                    slice->not_before_ts = 0;
+            }
+            Status status;
+            if (!pending) {
+                prefetchAfter(slice);
+                status = generatePostPath(slice, &pending);
+            }
+            if (pending) {
+                // Its peer's descriptor is being fetched in the background.
+                // Put it back instead of waiting here, which would hold up
+                // every other slice on this lane.
+                if (!slice->not_before_ts)
+                    slice->not_before_ts = now() + kPendingRetryNs;
+                cancelSliceProbe(slice);
+                submitFromTick(worker, slice);
+                slice = next_slice;
+                continue;
+            }
             if (!status.ok()) {
                 VLOG(1) << "Failed to generate post path for slice " << slice
                         << ": " << status.ToString();
@@ -988,7 +1107,12 @@ void Workers::asyncPostSend() {
             pruneUnpostableSlices(worker, slices);
             if (slices.empty()) continue;
         }
-        auto endpoint = getEndpoint(path);
+        bool pending = false;
+        uint64_t retry_at = 0;
+        // The front slice stands for all of them: finding the oldest would
+        // read every slice waiting for this path, in every round.
+        auto endpoint =
+            getEndpoint(path, pending, slices.front()->enqueue_ts, retry_at);
         if (!endpoint) {
             std::vector<RdmaSlice*> clone;
             slices.swap(clone);
@@ -996,7 +1120,19 @@ void Workers::asyncPostSend() {
                 if (dropUnpostableSlice(worker, slice)) {
                     continue;
                 }
-                slice->retry_count++;
+                // Waiting for a background descriptor fetch or endpoint
+                // setup is not a failed attempt. A failed one is held, and
+                // no new attempt starts until the hold ends: count it once
+                // and keep the slice out until then, so that each retry the
+                // slice spends is a real attempt, as when the worker
+                // connected inline.
+                uint64_t not_before = 0;
+                if (pending) {
+                    not_before = now() + kPendingRetryNs;
+                } else {
+                    slice->retry_count++;
+                    not_before = retry_at;
+                }
                 releaseSliceQuota(slice, getCurrentTimeInNano());
                 if (slice->retry_count >=
                     transport_->params_->workers.max_retry_count) {
@@ -1017,6 +1153,7 @@ void Workers::asyncPostSend() {
                     // wire on the rail admit() selected: clear any probe/trial
                     // it armed so the rail is not stranded.
                     cancelSliceProbe(slice);
+                    slice->not_before_ts = not_before;
                     submitFromTick(worker, slice);
                 }
             }
@@ -1107,6 +1244,7 @@ void Workers::asyncPostSend() {
         }
 
         if (num_submitted) {
+            found_work = true;
             slices.erase(slices.begin(), slices.begin() + num_submitted);
         }
     }
@@ -1120,6 +1258,7 @@ void Workers::asyncPostSend() {
         }
         if (!any_remaining) worker.has_retried_requests = false;
     }
+    return found_work;
 }
 
 void Workers::promoteTimedOutRequests(WorkerContext& worker) {
@@ -1482,7 +1621,7 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
     }
 }
 
-void Workers::asyncPollCq() {
+bool Workers::asyncPollCq() {
     auto& worker = worker_context_[tl_wid];
     constexpr size_t kPollCount = 256;
     int num_contexts = (int)transport_->context_set_.size();
@@ -1501,6 +1640,7 @@ void Workers::asyncPollCq() {
     const bool use_prefix = transport_->params_->endpoint.signal_interval > 1;
     const bool show_lat = transport_->params_->workers.show_latency_info;
     const int self_lane = laneIndex(worker);
+    bool found_work = false;
 
     for (int index = 0; index < num_contexts; index++) {
         auto& context = transport_->context_set_[index];
@@ -1509,6 +1649,7 @@ void Workers::asyncPollCq() {
         ibv_wc wc[kPollCount];
         int nr_poll = cq->poll(kPollCount, wc);
         if (nr_poll <= 0) continue;
+        found_work = true;
         auto poll_ts = getCurrentTimeInNano();
         // The pass's selector releases, settled per device.
         auto& release_run = worker.release_run;
@@ -1730,6 +1871,7 @@ void Workers::asyncPollCq() {
             release_run.active = false;
         }
     }
+    return found_work;
 }
 
 void Workers::showLatencyInfo() {
@@ -1755,6 +1897,7 @@ void Workers::workerThread(int thread_id) {
 
     uint64_t grace_ts = 0;
     uint64_t last_perf_logging_ts = 0;
+    IdleYield idle_yield;
     while (running_) {
         auto current_ts = getCurrentTimeInNano();
         auto inflight_slices =
@@ -1762,9 +1905,13 @@ void Workers::workerThread(int thread_id) {
         if (inflight_slices ||
             current_ts - grace_ts <
                 transport_->params_->workers.grace_period_ns) {
-            asyncPostSend();
-            asyncPollCq();
+            const bool posted = asyncPostSend();
+            const bool completed = asyncPollCq();
             if (inflight_slices) grace_ts = current_ts;
+            if (posted || completed)
+                idle_yield.onProgress(current_ts);
+            else
+                idle_yield.onIdle(current_ts);
             const static uint64_t ONE_SECOND = 1000000000;
             if (transport_->params_->workers.show_latency_info &&
                 current_ts - last_perf_logging_ts > ONE_SECOND) {
@@ -1829,6 +1976,11 @@ void Workers::applyContextEvent(int dev_id, RdmaContext& context,
             break;
         }
         case IBV_EVENT_CQ_ERR:
+            if (context.status() != RdmaContext::DEVICE_ENABLED) {
+                LOG(WARNING) << "Action: ignore CQ error for " << context.name()
+                             << " in state " << context.status();
+                break;
+            }
             context.pause();
             context.resume();
             LOG(WARNING) << "Action: " << context.name() << " restarted";
@@ -2027,21 +2179,28 @@ void Workers::monitorThread() {
 }
 
 Status Workers::getRouteHint(RouteHint& hint, SegmentID segment_id,
-                             uint64_t addr, uint64_t length) {
+                             uint64_t addr, uint64_t length, bool* pending,
+                             uint64_t fresh_since) {
     auto& segment_manager = transport_->metadata_->segmentManager();
-    CHECK_STATUS(segment_manager.withCachedSegment(
-        segment_id, hint.pin, [&](SegmentDesc* segment) {
-            hint.segment = segment;
-            hint.buffer = segment->findBuffer(addr, length);
-            if (!hint.buffer)
-                return Status::NeedsRefreshCache(
-                    "No matched buffer in given address range" LOC_MARK);
+    auto resolve = [&](SegmentDesc* segment) {
+        hint.segment = segment;
+        hint.buffer = segment->findBuffer(addr, length);
+        if (!hint.buffer)
+            return Status::NeedsRefreshCache(
+                "No matched buffer in given address range" LOC_MARK);
 
-            if (hint.segment->type != SegmentType::Memory)
-                return Status::NeedsRefreshCache(
-                    "Segment type not memory" LOC_MARK);
-            return Status::OK();
-        }));
+        if (hint.segment->type != SegmentType::Memory)
+            return Status::NeedsRefreshCache(
+                "Segment type not memory" LOC_MARK);
+        return Status::OK();
+    };
+    if (pending) {
+        CHECK_STATUS(segment_manager.withCachedSegmentNoWait(
+            segment_id, hint.pin, *pending, fresh_since, resolve));
+    } else {
+        CHECK_STATUS(
+            segment_manager.withCachedSegment(segment_id, hint.pin, resolve));
+    }
 
     hint.topo = &std::get<MemorySegmentDesc>(hint.segment->detail).topology;
     std::string location = hint.buffer->location;
@@ -2428,7 +2587,7 @@ Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,
     return Status::DeviceNotFound("No available path" LOC_MARK);
 }
 
-Status Workers::generatePostPath(RdmaSlice* slice) {
+Status Workers::generatePostPath(RdmaSlice* slice, bool* pending) {
     // Retries acquire a fresh admission. Do not carry an earlier attempt's
     // ownership token across route resolution or fallback selection.
     slice->rail_monitor.reset();
@@ -2461,8 +2620,8 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
         if (memo.valid) memo.clear();
         CHECK_STATUS(
             getRouteHint(fresh_source, LOCAL_SEGMENT_ID, source_addr, length));
-        CHECK_STATUS(
-            getRouteHint(fresh_target, target_id, target_addr, length));
+        CHECK_STATUS(getRouteHint(fresh_target, target_id, target_addr, length,
+                                  pending, slice->enqueue_ts));
         if (memo.active && fresh_source.buffer->regions.empty() &&
             fresh_target.buffer->regions.empty() &&
             soleBuffer(fresh_source.segment, fresh_source.buffer) &&

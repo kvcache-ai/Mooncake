@@ -659,6 +659,31 @@ TEST(TransferEngineConfigOverrideTest,
     EXPECT_EQ(config.get("transports/rdma/bind_address", ""), "10.0.0.2");
 }
 
+TEST(TransferEngineConfigOverrideTest, RpcThreadDefaultFollowsTcpDefault) {
+    EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
+    EnvVarGuard conf("MC_TENT_CONF", nullptr);
+    EnvVarGuard threads("MC_TENT_RPC_THREADS", nullptr);
+    auto rpc_threads = [](std::optional<bool> tcp_enable) {
+        auto config = std::make_shared<Config>();
+        config->set("rpc_server_hostname", kLoopbackHostname);
+        config->set("transports/rdma/enable", false);
+        config->set("metrics/enabled", false);
+        if (tcp_enable) config->set("transports/tcp/enable", *tcp_enable);
+        TransferEngine engine(config);
+        std::string report;
+        if (!engine.available() || !engine.getConfigReportJson(report).ok())
+            return 0;
+        return json::parse(report)
+            .at("settings")
+            .at("mooncake.tent.rpc_server_threads")
+            .at("effective")
+            .get<int>();
+    };
+    EXPECT_GE(rpc_threads(true), 4);
+    EXPECT_EQ(rpc_threads(std::nullopt), rpc_threads(true));
+    EXPECT_EQ(rpc_threads(false), 1);
+}
+
 TEST(TransferEngineConfigOverrideTest, TentDocumentAppliesForcePolicy) {
     EnvVarGuard tcp("MC_FORCE_TCP", nullptr);
     EnvVarGuard conf("MC_TENT_CONF", R"({"transports/force_tcp":true,
@@ -708,6 +733,34 @@ TEST(TransferEngineConfigOverrideTest, LegacyForceTcpEnvOverridesTentConfig) {
     EXPECT_TRUE(config.get("transports/tcp/enable", false));
     EXPECT_FALSE(config.get("transports/rdma/enable", true));
     EXPECT_FALSE(config.get("transports/hp_tcp/enable", true));
+}
+
+TEST(TransferEngineConfigOverrideTest, MnnvlProtocolLeavesEnginePolicyAlone) {
+    EnvVarGuard conf_guard(
+        "MC_TENT_CONF",
+        R"({"transports":{"mnnvl":{"enable":false,"egm":false,"egm_strict":false},"tcp":{"enable":true},"nvlink":{"handle_type":"posix","enable":true}},"max_failover_attempts":9,"enable_runtime_queue":true,"enable_progress_worker":true,"enable_auto_failover_on_poll":true})");
+    auto config = std::make_shared<Config>();
+    config->set("metadata_type", "p2p");
+    config->set("local_segment_name", "mnnvl-protocol-scope");
+    // Fail before opening transports: this is a hardware-free policy test.
+    config->set("rpc_server_hostname", kInvalidHostname);
+    // What a protocol=mnnvl caller sets: transport selection and the EGM
+    // allocation mode. Strictness is per buffer, so nothing here may retune
+    // the engine or disable the transports it also serves.
+    config->set("transports/mnnvl/enable", true);
+    config->set("transports/mnnvl/egm", true);
+    config->set("transports/nvlink/handle_type", "fabric");
+    TransferEngineImpl engine(config);
+    EXPECT_FALSE(engine.available());
+    EXPECT_TRUE(config->get("transports/mnnvl/enable", false));
+    EXPECT_TRUE(config->get("transports/mnnvl/egm", false));
+    EXPECT_EQ(config->get("transports/nvlink/handle_type", ""), "fabric");
+    // Engine-wide settings survive the reload untouched.
+    EXPECT_TRUE(config->get("transports/tcp/enable", false));
+    EXPECT_TRUE(config->get("enable_runtime_queue", false));
+    EXPECT_TRUE(config->get("enable_progress_worker", false));
+    EXPECT_TRUE(config->get("enable_auto_failover_on_poll", false));
+    EXPECT_EQ(config->get("max_failover_attempts", -1), 9);
 }
 
 TEST(TransferEngineConfigOverrideTest,

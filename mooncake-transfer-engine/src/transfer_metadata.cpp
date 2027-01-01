@@ -237,6 +237,7 @@ struct TransferHandshakeUtil {
         Json::Value qpNums(Json::arrayValue);
         for (const auto &qp : desc.qp_num) qpNums.append(qp);
         root["qp_num"] = qpNums;
+        root["qp_generation"] = Json::UInt64(desc.qp_generation);
         if (desc.ready_ack_supported || desc.ready_ack)
             root["ready_ack"] = desc.ready_ack;
         if (!desc.auto_gid_reprobe_from.empty())
@@ -284,6 +285,9 @@ struct TransferHandshakeUtil {
 #endif
         for (const auto &qp : root["qp_num"])
             desc.qp_num.push_back(qp.asUInt());
+        desc.qp_generation = root["qp_generation"].isUInt64()
+                                 ? root["qp_generation"].asUInt64()
+                                 : 0;
         desc.ready_ack_supported = root.isMember("ready_ack");
         if (desc.ready_ack_supported && root["ready_ack"].isBool()) {
             desc.ready_ack = root["ready_ack"].asBool();
@@ -2433,6 +2437,15 @@ int TransferMetadata::getRpcMetaEntryInternal(const std::string &server_name,
 
 int TransferMetadata::startHandshakeDaemon(
     OnReceiveHandShake on_receive_handshake, uint16_t listen_port, int sockfd) {
+    if (!handshake_plugin_) {
+        LOG(ERROR) << "startHandshakeDaemon: metadata handshake plugin is not "
+                      "initialized";
+        if (sockfd >= 0) {
+            if (sockfd == local_rpc_meta_.sockfd) local_rpc_meta_.sockfd = -1;
+            close(sockfd);
+        }
+        return ERR_METADATA;
+    }
     handshake_plugin_->registerOnConnectionCallBack(
         [on_receive_handshake](const Json::Value &peer,
                                Json::Value &local) -> int {

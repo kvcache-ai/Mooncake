@@ -7418,6 +7418,27 @@ static void RunUringLoadAcrossBuckets(const std::string& storage_filepath) {
             << keys[i];
     }
 
+    // Coalesced staged reads take the cross-bucket sliding-window path too.
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(staged_result.has_value()) << staged_result.error();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+
     // Span reads (a window inside each value) take the same path.
     constexpr uint64_t kSpanOffset = 777;
     constexpr size_t kSpanLength = 1000;
@@ -7539,6 +7560,68 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringBoundsOpenFiles) {
                   values[i])
             << keys[i];
     }
+
+    // Coalesced staged reads span the same 48 buckets under the same fd bound.
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kBuckets; ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(staged_result.has_value()) << staged_result.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+
+    // Even below kMaxOpenBucketFiles (32), hitting EMFILE flushes the current
+    // non-empty io_uring group and retries without reporting a disk error.
+    std::vector<std::pair<int, std::string>> reported;
+    storage_backend.SetDiskErrorObserver([&reported](int err, const char* op) {
+        reported.emplace_back(err, op);
+    });
+    const auto cur_open_fds = std::distance(
+        fs::directory_iterator("/proc/self/fd", ec), fs::directory_iterator{});
+    ASSERT_FALSE(ec);
+    limited.rlim_cur = static_cast<rlim_t>(cur_open_fds) + 8;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &limited), 0);
+
+    for (auto& buf : read_buffers) std::memset(buf.get(), 0, kValueSize);
+    for (int i = 0; i < kBuckets; ++i) {
+        load_batch.at(keys[i]).ptr = read_buffers[i].get();
+    }
+    auto tight_load = storage_backend.BatchLoad(load_batch);
+    ASSERT_TRUE(tight_load.has_value()) << tight_load.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = load_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+    for (auto& [k, s] : staged_batch) s.ptr = nullptr;
+    auto tight_staged = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_TRUE(tight_staged.has_value()) << tight_staged.error();
+    for (int i = 0; i < kBuckets; ++i) {
+        const auto& loaded = staged_batch.at(keys[i]);
+        EXPECT_EQ(std::string_view(static_cast<char*>(loaded.ptr), loaded.size),
+                  values[i])
+            << keys[i];
+    }
+    EXPECT_TRUE(reported.empty());
 }
 
 // A failed read reports its errno to the disk-error observer once per batch,
@@ -7592,6 +7675,43 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringReportsDiskErrorOnce) {
     EXPECT_FALSE(storage_backend.BatchLoad(load_batch).has_value());
     munmap(mem, 2 * kValueSize);
     // The observer is told once for the batch, not once per key.
+    ASSERT_EQ(reported.size(), 1u);
+    EXPECT_EQ(reported[0], std::make_pair(EFAULT, std::string("read")));
+
+    // Same invariant on the coalesced staged path across multiple buckets.
+    reported.clear();
+    std::string extra_val(kValueSize, 'v');
+    std::unordered_map<std::string, std::vector<Slice>> extra_batch{
+        {"uring_read_error_key_extra",
+         std::vector<Slice>{Slice{extra_val.data(), extra_val.size()}}}};
+    ASSERT_TRUE(storage_backend
+                    .BatchOffload(extra_batch,
+                                  [](const std::vector<std::string>&,
+                                     std::vector<StorageObjectMetadata>&) {
+                                      return ErrorCode::OK;
+                                  })
+                    .has_value());
+    void* staged_mem = nullptr;
+    size_t staged_len = 0;
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kKeyCount; ++i) {
+        staged_batch.emplace("uring_read_error_key_" + std::to_string(i),
+                             Slice{nullptr, kValueSize});
+    }
+    staged_batch.emplace("uring_read_error_key_extra",
+                         Slice{nullptr, kValueSize});
+    EXPECT_FALSE(
+        storage_backend
+            .BatchLoadWithStaging(
+                staged_batch,
+                [&](size_t bytes) -> void* {
+                    staged_len = bytes;
+                    staged_mem = mmap(nullptr, bytes, PROT_NONE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    return staged_mem == MAP_FAILED ? nullptr : staged_mem;
+                })
+            .has_value());
+    if (staged_mem && staged_mem != MAP_FAILED) munmap(staged_mem, staged_len);
     ASSERT_EQ(reported.size(), 1u);
     EXPECT_EQ(reported[0], std::make_pair(EFAULT, std::string("read")));
 }
@@ -7668,6 +7788,29 @@ TEST_F(StorageBackendTest, BucketBatchLoadUringRejectsMisalignedDestination) {
         }
     }
     EXPECT_TRUE(logged) << "the failed batch was not logged";
+
+    // Same pre-submit rejection on the coalesced staged path.
+    ErrorLogSink staged_sink;
+    google::AddLogSink(&staged_sink);
+    std::vector<char> staged_unaligned(4 * kValueSize + 1);
+    std::unordered_map<std::string, Slice> staged_batch{
+        {"misaligned_destination_key", Slice{nullptr, kValueSize}}};
+    auto staged_res = storage_backend.BatchLoadWithStaging(
+        staged_batch,
+        [&](size_t) -> void* { return staged_unaligned.data() + 1; });
+    google::RemoveLogSink(&staged_sink);
+    ASSERT_FALSE(staged_res.has_value());
+    EXPECT_EQ(staged_res.error(), ErrorCode::FILE_INVALID_BUFFER);
+    EXPECT_TRUE(reported.empty());
+    bool staged_logged = false;
+    for (const auto& line : staged_sink.errors) {
+        if (line.find(
+                "Coalesced Bucket batch_read_multi failed for the batch") !=
+            std::string::npos) {
+            staged_logged = true;
+        }
+    }
+    EXPECT_TRUE(staged_logged) << "the failed staged batch was not logged";
 }
 
 TEST_F(StorageBackendTest, BucketBatchLoadRejectsShortRead) {
@@ -7728,6 +7871,21 @@ TEST_F(StorageBackendTest, BucketBatchLoadRejectsShortRead) {
     auto load_result = storage_backend.BatchLoad(load_batch);
     ASSERT_FALSE(load_result.has_value());
     EXPECT_EQ(load_result.error(), ErrorCode::FILE_READ_FAIL);
+
+    std::unordered_map<std::string, Slice> staged_batch;
+    for (int i = 0; i < kKeyCount; ++i) {
+        staged_batch.emplace(keys[i], Slice{nullptr, kValueSize});
+    }
+    AlignedBuffer staging_buf(nullptr, &std::free);
+    auto staged_result = storage_backend.BatchLoadWithStaging(
+        staged_batch, [&](size_t bytes) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, bytes) != 0) return nullptr;
+            staging_buf.reset(ptr);
+            return ptr;
+        });
+    ASSERT_FALSE(staged_result.has_value());
+    EXPECT_EQ(staged_result.error(), ErrorCode::FILE_READ_FAIL);
 }
 
 // With io_uring, a failed read CQE reaches the disk-error observer with its
@@ -8793,6 +8951,50 @@ int64_t DirectoryBytes(const std::string& dir) {
     return bytes;
 }
 
+void CheckFallbackAfterPartialEviction(const std::string& root,
+                                       int bucket_count, ErrorCode refusal) {
+    FileStorageConfig config;
+    config.storage_filepath = root + "/disk0";
+    auto opts = EvictReadBucketConfig();
+    opts.bucket_size_limit = 16 * 1024;
+    // Leave room for metadata, but a 12 KiB write still needs two victims.
+    opts.max_total_size = bucket_count * kEvictReadValueSize + 4 * 1024;
+    {
+        BucketStorageBackend first(config, opts);
+        ASSERT_TRUE(first.Init());
+        for (int i = 0; i < bucket_count; ++i) {
+            ASSERT_TRUE(OffloadEvictReadKey(first, i, nullptr));
+        }
+    }
+
+    config.storage_filepath += "," + root + "/disk1";
+    BucketStorageBackend backend(config, opts);
+    ASSERT_TRUE(backend.Init());
+    int rounds = 0;
+    backend.SetBucketEvictionHandler([&](const auto& keys, const auto& ends) {
+        std::vector<tl::expected<void, ErrorCode>> results(
+            ends.size(), tl::make_unexpected(refusal));
+        if (++rounds == 1) {
+            EXPECT_EQ(keys, (std::vector<std::string>{EvictReadKey(0),
+                                                      EvictReadKey(1)}));
+            results.at(0) = tl::expected<void, ErrorCode>{};
+        }
+        return results;
+    });
+
+    // Try disk0 once more after evicting 0, then use the empty disk1.
+    auto written = OffloadEvictReadKeys(
+        backend, {bucket_count, bucket_count + 1}, nullptr);
+    EXPECT_EQ(rounds, 2);
+    ASSERT_TRUE(written) << written.error();
+    EXPECT_TRUE(
+        fs::exists(root + "/disk1/" + std::to_string(*written) + ".bucket"));
+    EXPECT_EQ(LoadError(backend, 0), ErrorCode::INVALID_KEY);
+    EXPECT_TRUE(ReadsBack(backend, 1));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count));
+    EXPECT_TRUE(ReadsBack(backend, bucket_count + 1));
+}
+
 }  // namespace
 
 TEST_F(StorageBackendTest, MultiDiskSplitAsciiList) {
@@ -8999,6 +9201,100 @@ TEST_F(StorageBackendTest, MultiDiskRoundRobinDoesNotStarveDisksUnderEviction) {
         EXPECT_LE(global_newest - newest[d], static_cast<int64_t>(kDisks))
             << "disk" << d << " stopped receiving recent writes (starvation)";
     }
+}
+
+TEST_F(StorageBackendTest, MultiDiskWriteReusesSpaceAfterPartialEviction) {
+    for (const int disks : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "disks=" << disks);
+        const auto root = data_path + "/case" + std::to_string(disks);
+        FileStorageConfig config;
+        config.storage_filepath = root + "/disk0";
+        if (disks == 2) config.storage_filepath += "," + root + "/disk1";
+        auto opts = EvictReadBucketConfig();
+        opts.bucket_size_limit = 16 * 1024;
+        BucketStorageBackend backend(config, opts);
+        ASSERT_TRUE(backend.Init());
+
+        // Each 20 KiB quota fits three 6 KiB buckets. Round robin puts
+        // 0,1,2 on disk0 and (when present) 3,4,5 on disk1.
+        for (int i = 0; i < 3; ++i) {
+            for (int d = 0; d < disks; ++d) {
+                ASSERT_TRUE(OffloadEvictReadKey(backend, i + 3 * d, nullptr));
+            }
+        }
+        ASSERT_EQ(CountMetaFiles(root + "/disk0"), 3);
+        if (disks == 2) {
+            ASSERT_EQ(CountMetaFiles(root + "/disk1"), 3);
+        }
+
+        std::vector<std::vector<std::string>> rounds;
+        backend.SetBucketEvictionHandler(
+            [&](const auto& keys, const auto& ends) {
+                rounds.push_back(keys);
+                std::vector<tl::expected<void, ErrorCode>> results(ends.size());
+                // Only the single-key bucket holding 0 has a lease.
+                for (size_t i = 0; i < ends.size(); ++i) {
+                    if (keys.at(ends[i] - 1) == EvictReadKey(0)) {
+                        results[i] =
+                            tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                    }
+                }
+                return results;
+            });
+
+        // The incoming 12 KiB bucket needs two victims. After 1 is removed,
+        // evicting just 2 on disk0 suffices even when disk1 is available.
+        auto written = OffloadEvictReadKeys(backend, {6, 7}, nullptr);
+        ASSERT_TRUE(written);
+        EXPECT_EQ(rounds,
+                  (std::vector<std::vector<std::string>>{
+                      {EvictReadKey(0), EvictReadKey(1)}, {EvictReadKey(2)}}));
+        std::vector<int> evicted;
+        for (int i = 0; i < 3 * disks; ++i) {
+            auto exists = backend.IsExist(EvictReadKey(i));
+            ASSERT_TRUE(exists.has_value());
+            if (!*exists) {
+                evicted.push_back(i);
+            } else {
+                EXPECT_TRUE(ReadsBack(backend, i)) << i;
+            }
+        }
+        EXPECT_EQ(evicted, (std::vector<int>{1, 2}));
+        EXPECT_TRUE(ReadsBack(backend, 6));
+        EXPECT_TRUE(ReadsBack(backend, 7));
+        const auto file = "/" + std::to_string(*written) + ".bucket";
+        EXPECT_TRUE(fs::exists(root + "/disk0" + file))
+            << "New bucket on disk1: " << fs::exists(root + "/disk1" + file);
+        EXPECT_EQ(CountMetaFiles(root), 3 * disks - 2 + 1);
+
+        if (disks == 2) {
+            // The retry must not consume disk1's turn.
+            auto next = OffloadOneKey(backend, "next", 512);
+            ASSERT_TRUE(next);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*next) +
+                                   ".bucket"));
+
+            // Back on disk0, even evicting {6,7} cannot fit 15 KiB next
+            // to the leased bucket. The write must fall back to disk1.
+            auto large = OffloadOneKey(backend, "large", 15 * 1024);
+            ASSERT_TRUE(large);
+            EXPECT_TRUE(fs::exists(root + "/disk1/" + std::to_string(*large) +
+                                   ".bucket"));
+            EXPECT_TRUE(ReadsBack(backend, 0));
+        }
+    }
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterThrottledRetry) {
+    // Staying on disk0 would exhaust both fully throttled passes.
+    CheckFallbackAfterPartialEviction(data_path, 3,
+                                      ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+}
+
+TEST_F(StorageBackendTest, MultiDiskFallsBackAfterLeasedRetry) {
+    // Enough leased candidates to exhaust all 64 passes on disk0.
+    CheckFallbackAfterPartialEviction(data_path, 66,
+                                      ErrorCode::OBJECT_HAS_LEASE);
 }
 
 // Each disk enforces its own quota. A backend that evicted against a single
@@ -9605,6 +9901,82 @@ TEST_F(StorageBackendTest, AlignedDirectWriteFallsBackToPageCache) {
     ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
     ExpectAlignedLayout(storage_backend, objects, data_path);
     ExpectLoadsBack(storage_backend, objects);
+}
+
+// O_DIRECT fails with EFAULT on buffers the kernel cannot pin (Ascend
+// aclrtMallocHost segments). The bucket is copied and written again, and the
+// next bucket copies every value instead of writing from the caller's
+// buffers.
+TEST_F(StorageBackendTest, AlignedDirectWriteCopiesValuesAfterEfault) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectAlignedLayout(storage_backend, objects, data_path);
+    ExpectLoadsBack(storage_backend, objects);
+
+    std::vector<AlignedTestObject> second;
+    second.push_back(MakeAlignedTestObject("ad_after_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    // The key block and the whole aligned value.
+    EXPECT_EQ(storage_backend.GetLastAlignedCopyBytesForTest(), 4096u + 65536u);
+    ExpectLoadsBack(storage_backend, second);
+}
+
+// A bucket whose copy also fails is reported, not retried again.
+TEST_F(StorageBackendTest, AlignedDirectWriteRetriesEfaultOnce) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(2);
+
+    auto offload_result = storage_backend.BatchOffload(
+        BatchOf(MixedAlignedTestObjects()), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+}
+
+// A bucket built after the first EFAULT already holds copies of its values,
+// so an EFAULT on it is returned without another copy and retry.
+TEST_F(StorageBackendTest, AlignedDirectWriteDoesNotRetryCopiedBucket) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+    std::vector<AlignedTestObject> second;
+    second.push_back(
+        MakeAlignedTestObject("ad_copied_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+
+    std::vector<AlignedTestObject> third;
+    third.push_back(MakeAlignedTestObject("ad_after_copied", {{0, 65536}}, 9));
+    offload_result = storage_backend.BatchOffload(BatchOf(third), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectLoadsBack(storage_backend, third);
 }
 
 // A backend with the option off reads aligned direct buckets after a
@@ -10715,6 +11087,163 @@ TEST(BucketMultiDiskTest, RunDiskTasksExecutesMultiDiskTasksConcurrently) {
     tasks.emplace_back(barrier_task);
     backend.RunDiskTasks(std::move(tasks));
     EXPECT_EQ(saw_both.load(), 2);
+}
+
+TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_RejectsMultiPathEmptyAndPaddedPath) {
+    namespace fs = std::filesystem;
+
+    const fs::path d0 = fs::path(data_path) / "oa_disk0";
+    const fs::path d1 = fs::path(data_path) / "oa_disk1";
+    fs::create_directories(d0);
+    fs::create_directories(d1);
+    ASSERT_TRUE(fs::is_directory(d0));
+    ASSERT_TRUE(fs::is_directory(d1));
+
+    const fs::path sentinel = d0 / "sentinel.txt";
+    {
+        std::ofstream out(sentinel);
+        out << "keep";
+    }
+    ASSERT_TRUE(fs::exists(sentinel));
+
+    auto list_entries = [](const fs::path& dir) {
+        std::vector<std::string> names;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            names.push_back(entry.path().filename().string());
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const auto entries_before = list_entries(data_path);
+
+    const std::string whitespace = " \t\n\r\v\f";
+    const fs::path cwd = fs::current_path();
+    std::vector<std::pair<fs::path, bool>> cwd_pad_probes;
+    cwd_pad_probes.reserve(whitespace.size() + 3);
+    for (char ch : whitespace) {
+        const fs::path probe = cwd / std::string(1, ch);
+        cwd_pad_probes.emplace_back(probe, fs::exists(probe));
+    }
+    for (const char* literal : {" \t", "   ", ","}) {
+        const fs::path probe = cwd / literal;
+        cwd_pad_probes.emplace_back(probe, fs::exists(probe));
+    }
+
+    std::vector<std::string> bad_paths = {
+        d0.string() + "," + d1.string(),
+        d0.string() + " , " + d1.string(),
+        d0.string() + "," + d0.string(),
+        d0.string() + ",",
+        "," + d0.string(),
+        d0.string() + ",," + d1.string(),
+        ",",
+        std::string(""),
+        std::string("   "),
+        " \t" + d0.string() + "\r\n",
+    };
+    for (char ch : whitespace) {
+        const std::string pad(1, ch);
+        bad_paths.push_back(pad);
+        bad_paths.push_back(pad + d0.string());
+        bad_paths.push_back(d0.string() + pad);
+        bad_paths.push_back(pad + d0.string() + pad);
+    }
+
+    for (const std::string& bad_path : bad_paths) {
+        SCOPED_TRACE(::testing::PrintToString(bad_path));
+        FileStorageConfig config;
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.storage_filepath = bad_path;
+        // Stale single-entry storage_paths cache must not bypass rejection.
+        config.storage_paths = {d0.string()};
+        config.total_size_limit = 16 * 1024 * 1024;
+        config.total_keys_limit = 1000;
+
+        OffsetAllocatorStorageBackend backend(config);
+        auto res = backend.Init();
+        EXPECT_FALSE(res.has_value());
+        if (!res.has_value()) {
+            EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+        }
+
+        // Retrying Init() after rejection must fail consistently.
+        auto retry_res = backend.Init();
+        EXPECT_FALSE(retry_res.has_value());
+        if (!retry_res.has_value()) {
+            EXPECT_EQ(retry_res.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    // Persistence-enabled Init() must also reject padded paths before
+    // attempting recovery or touching disk.
+    {
+        FileStorageConfig config;
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.storage_filepath = " " + d0.string();
+        config.storage_paths = {d0.string()};
+        config.total_size_limit = 16 * 1024 * 1024;
+        config.total_keys_limit = 1000;
+
+        OffsetAllocatorBackendConfig oa_config;
+        oa_config.persist_mode = OffsetPersistMode::kRelaxed;
+        OffsetAllocatorStorageBackend backend(config, oa_config);
+        auto res = backend.Init();
+        EXPECT_FALSE(res.has_value());
+        if (!res.has_value()) {
+            EXPECT_EQ(res.error(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    // Rejecting invalid paths must not create literal comma/whitespace
+    // directories (in data_path or cwd) or touch existing data.
+    EXPECT_EQ(list_entries(data_path), entries_before);
+    for (const auto& [probe, existed_before] : cwd_pad_probes) {
+        SCOPED_TRACE(::testing::PrintToString(probe.string()));
+        EXPECT_EQ(fs::exists(probe), existed_before);
+    }
+    for (const auto& root : {d0, d1}) {
+        EXPECT_FALSE(fs::exists(root / "kv_cache.data"));
+        EXPECT_FALSE(fs::exists(root / "kv_cache.meta"));
+        EXPECT_FALSE(fs::exists(root / "kv_cache.meta.tmp"));
+    }
+    {
+        std::ifstream in(sentinel);
+        std::string content;
+        in >> content;
+        EXPECT_EQ(content, "keep");
+    }
+
+    // Valid single paths (including trailing slash and interior spaces) still
+    // initialize cleanly even with a stale multi-entry storage_paths cache.
+    const fs::path single_dir = fs::path(data_path) / "oa_single";
+    const fs::path trailing_slash_dir = fs::path(data_path) / "oa_slash";
+    const fs::path interior_space_dir = fs::path(data_path) / "oa single space";
+    fs::create_directories(single_dir);
+    fs::create_directories(trailing_slash_dir);
+    fs::create_directories(interior_space_dir);
+    ASSERT_TRUE(fs::is_directory(single_dir));
+    ASSERT_TRUE(fs::is_directory(trailing_slash_dir));
+    ASSERT_TRUE(fs::is_directory(interior_space_dir));
+
+    for (const auto& [configured_path, expected_dir] :
+         std::vector<std::pair<std::string, fs::path>>{
+             {single_dir.string(), single_dir},
+             {trailing_slash_dir.string() + "/", trailing_slash_dir},
+             {interior_space_dir.string(), interior_space_dir}}) {
+        SCOPED_TRACE(::testing::PrintToString(configured_path));
+        FileStorageConfig valid_config;
+        valid_config.storage_backend_type =
+            StorageBackendType::kOffsetAllocator;
+        valid_config.storage_filepath = configured_path;
+        valid_config.storage_paths = {d0.string(), d1.string()};
+        valid_config.total_size_limit = 16 * 1024 * 1024;
+        valid_config.total_keys_limit = 1000;
+
+        OffsetAllocatorStorageBackend valid_backend(valid_config);
+        ASSERT_TRUE(valid_backend.Init());
+        EXPECT_TRUE(fs::exists(expected_dir / "kv_cache.data"));
+    }
 }
 
 }  // namespace mooncake::test

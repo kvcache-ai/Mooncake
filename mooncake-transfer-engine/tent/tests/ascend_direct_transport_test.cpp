@@ -43,6 +43,7 @@
 #endif
 #include "tent/common/config.h"
 #include "tent/runtime/control_plane.h"
+#include "tent/runtime/transfer_engine_impl.h"
 #include "tent/transport/ascend/ascend_direct_transport.h"
 #include "tent/transport/ascend/hixl_engine.h"
 #include "tent/transport/ascend/local_copy_engine.h"
@@ -61,6 +62,7 @@ bool g_context_bound = true;
 // What aclrtPointerGetAttributes() reports for unknown locations; tests change
 // it to exercise the HIXL host/device classification.
 aclrtMemLocationType g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+int g_pointer_attr_calls = 0;
 int g_stream_creates = 0;
 int g_stream_destroys = 0;
 int g_memcpy_async_calls = 0;
@@ -97,6 +99,7 @@ void ResetAcl() {
     g_context_bound = true;
     g_context = ContextForDevice(0);
     g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_pointer_attr_calls = 0;
     g_stream_creates = 0;
     g_stream_destroys = 0;
     g_memcpy_async_calls = 0;
@@ -152,6 +155,7 @@ aclError aclrtSetCurrentContext(aclrtContext context) {
 aclError aclrtPointerGetAttributes(const void* ptr,
                                    aclrtPtrAttributes* attributes) {
     (void)ptr;
+    ++g_pointer_attr_calls;
     attributes->location.id = 0;
     attributes->location.type = g_pointer_location_type;
     return ACL_ERROR_NONE;
@@ -1791,6 +1795,140 @@ TEST_F(AscendDirectTransportTest, UnknownLocationUsesAclTypeNotHostEnum) {
     add_with_type(ACL_MEM_LOCATION_TYPE_UNREGISTERED, 0x12346000);
     add_with_type(ACL_MEM_LOCATION_TYPE_MANAGED, 0x12347000);
     add_with_type(ACL_MEM_LOCATION_TYPE_HOST_NUMA, 0x12348000);
+}
+
+TEST_F(AscendDirectTransportTest,
+       RegisterLocalMemoryWithExplicitLocationSkipsAclPointerQuery) {
+    auto conf = std::make_shared<Config>();
+    conf->set("metadata_type", "p2p");
+    conf->set("metadata_servers", "");
+    conf->set("rpc_server_hostname", "127.0.0.1");
+    conf->set("rpc_server_port", "0");
+    conf->set("log_level", "warning");
+    for (const char* name :
+         {"tcp", "hp_tcp", "shm", "rdma", "ub", "fabric", "io_uring", "nvlink",
+          "mnnvl", "gds", "memfabric", "xpu", "mlu", "tpu", "mpcomm"}) {
+        conf->set(std::string("transports/") + name + "/enable", false);
+    }
+    conf->set("transports/ascend_direct/enable", true);
+
+    constexpr size_t kBufSize = 4096;
+    std::vector<char> npu_buf(kBufSize, 0);
+    std::vector<char> npu_custom_buf(kBufSize, 0);
+    std::vector<char> bare_npu_buf(kBufSize, 0);
+    std::vector<char> cpu_buf(kBufSize, 0);
+    std::vector<char> wildcard_buf(kBufSize, 0);
+    std::vector<char> segments_buf(kBufSize, 0);
+
+    TransferEngineImpl engine(conf);
+    ASSERT_TRUE(engine.available());
+
+    // Even when aclrtPointerGetAttributes would report HOST, an explicit
+    // "npu:2" location must bypass attribute probing and register as device.
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_pointer_attr_calls = 0;
+    MemoryOptions npu_opts;
+    npu_opts.location = "npu:2";
+    ASSERT_TRUE(
+        engine.registerLocalMemory({npu_buf.data()}, {kBufSize}, npu_opts)
+            .ok());
+    EXPECT_EQ(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 1u);
+    EXPECT_FALSE(state_->register_host.back());
+
+    // Non-numeric npu suffix (e.g. "npu:xxx") is also honored as-is.
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_pointer_attr_calls = 0;
+    MemoryOptions npu_custom_opts;
+    npu_custom_opts.location = "npu:xxx";
+    ASSERT_TRUE(engine
+                    .registerLocalMemory({npu_custom_buf.data()}, {kBufSize},
+                                         npu_custom_opts)
+                    .ok());
+    EXPECT_EQ(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 2u);
+    EXPECT_FALSE(state_->register_host.back());
+
+    // Bare "npu" (used by IPC/VMM callers) bypasses probing and normalizes to
+    // "npu:0".
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_pointer_attr_calls = 0;
+    MemoryOptions bare_npu_opts;
+    bare_npu_opts.location = "npu";
+    ASSERT_TRUE(engine
+                    .registerLocalMemory({bare_npu_buf.data()}, {kBufSize},
+                                         bare_npu_opts)
+                    .ok());
+    EXPECT_EQ(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 3u);
+    EXPECT_FALSE(state_->register_host.back());
+
+    // Conversely, when aclrtPointerGetAttributes would report DEVICE, an
+    // explicit "cpu:1" location must bypass probing and register as host.
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    g_pointer_attr_calls = 0;
+    MemoryOptions cpu_opts;
+    cpu_opts.location = "cpu:1";
+    ASSERT_TRUE(
+        engine.registerLocalMemory({cpu_buf.data()}, {kBufSize}, cpu_opts)
+            .ok());
+    EXPECT_EQ(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 4u);
+    EXPECT_TRUE(state_->register_host.back());
+
+    // Wildcard location must still probe via aclrtPointerGetAttributes.
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    g_pointer_attr_calls = 0;
+    MemoryOptions wildcard_opts;
+    wildcard_opts.location = kWildcardLocation;
+    ASSERT_TRUE(engine
+                    .registerLocalMemory({wildcard_buf.data()}, {kBufSize},
+                                         wildcard_opts)
+                    .ok());
+    EXPECT_GT(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 5u);
+    EXPECT_FALSE(state_->register_host.back());
+
+    // Unrecognized location (e.g. classic TE "segments:4096:0,1") must still
+    // fall back to probing.
+    g_pointer_location_type = ACL_MEM_LOCATION_TYPE_HOST;
+    g_pointer_attr_calls = 0;
+    MemoryOptions segments_opts;
+    segments_opts.location = "segments:4096:0,1";
+    ASSERT_TRUE(engine
+                    .registerLocalMemory({segments_buf.data()}, {kBufSize},
+                                         segments_opts)
+                    .ok());
+    EXPECT_GT(g_pointer_attr_calls, 0);
+    ASSERT_EQ(state_->register_host.size(), 6u);
+    EXPECT_TRUE(state_->register_host.back());
+
+    SegmentInfo info;
+    ASSERT_TRUE(engine.getSegmentInfo(LOCAL_SEGMENT_ID, info).ok());
+    auto find_location = [&](void* ptr) -> std::string {
+        const auto base = reinterpret_cast<uint64_t>(ptr);
+        for (const auto& buffer : info.buffers) {
+            if (buffer.base == base) return buffer.location;
+        }
+        return "";
+    };
+    EXPECT_EQ(find_location(npu_buf.data()), "npu:2");
+    EXPECT_EQ(find_location(npu_custom_buf.data()), "npu:xxx");
+    EXPECT_EQ(find_location(bare_npu_buf.data()), "npu:0");
+    EXPECT_EQ(find_location(cpu_buf.data()), "cpu:1");
+    EXPECT_EQ(find_location(wildcard_buf.data()), "npu:0");
+    EXPECT_EQ(find_location(segments_buf.data()), "cpu:0");
+
+    EXPECT_TRUE(engine.unregisterLocalMemory(npu_buf.data(), kBufSize).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(npu_custom_buf.data(), kBufSize).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(bare_npu_buf.data(), kBufSize).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(cpu_buf.data(), kBufSize).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(wildcard_buf.data(), kBufSize).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(segments_buf.data(), kBufSize).ok());
 }
 
 // addMemoryBuffer() must advertise the shared-memfd handle for host memory so a

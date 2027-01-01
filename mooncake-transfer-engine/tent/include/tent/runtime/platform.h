@@ -80,6 +80,8 @@ class Platform {
     struct RdmaFilters {
         std::vector<std::string> whitelist;
         std::vector<std::string> blacklist;
+
+        bool selects(const std::string &device_name) const;
     };
 
     // Read the loader's shared config at discovery time, even when the
