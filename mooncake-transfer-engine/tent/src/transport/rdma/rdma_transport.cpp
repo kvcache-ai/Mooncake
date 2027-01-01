@@ -43,6 +43,9 @@
 #include "tent/transport/rdma/workers.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/runtime/platform.h"
+#ifdef USE_SUNRISE
+#include "tent/platform/sunrise.h"
+#endif
 #ifdef USE_CUDA
 #include "tent/platform/cuda_utils.h"
 #endif
@@ -370,6 +373,13 @@ static bool isGpuDirectRdmaSupported(std::shared_ptr<Config> conf) {
     // nvidia_peermem is absent) export device buffers as dma-bufs. Buffers
     // that fail export or registration are not offered on RDMA and get staged.
     const auto platform_type = Platform::getLoader().type();
+#ifdef USE_SUNRISE
+    if (platform_type == "sunrise") {
+        auto& loader = IbvLoader::Instance();
+        return SunrisePlatform::supportsDmabuf() && loader.available() &&
+               loader.sym().ibv_reg_dmabuf_mr != nullptr;
+    }
+#endif
     if (platform_type == "xpu" || platform_type == "mlu" ||
         platform_type == "cuda") {
         auto& loader = IbvLoader::Instance();
@@ -848,14 +858,25 @@ Status RdmaTransport::submitTransferRange(
     size_t in_run = 0;
     auto task_storage = RdmaTaskStorage::Get().local();
     auto slice_storage = RdmaSliceStorage::Get().local();
+#ifdef USE_SUNRISE
+    SegmentDescRef local;
+#endif
     for (auto& request : request_list) {
         bool flush_ready = false;
         auto opcode = request.opcode;
         // A write takes at most 32 slices whatever the memory; only a read
         // asks the platform, which on a GPU platform is a driver call.
         size_t max_slice_count = 64;
+#ifdef USE_SUNRISE
+        if (opcode == Request::READ && !local && metadata_ &&
+            SunrisePlatform::isActive())
+            local = metadata_->segmentManager().getLocal();
+        if (opcode == Request::WRITE || SunrisePlatform::sourceMemoryType(
+                                            local.get(), request) == MTYPE_CUDA)
+#else
         if (opcode == Request::WRITE ||
             Platform::getLoader().getMemoryType(request.source) == MTYPE_CUDA)
+#endif
             max_slice_count = 32;
         auto* task = task_storage.allocate();
         rdma_batch->task_list.push_back(task);

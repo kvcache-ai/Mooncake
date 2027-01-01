@@ -43,6 +43,7 @@
 #endif
 
 #ifdef USE_SUNRISE
+#include "tent/platform/sunrise.h"
 #include "tent/transport/sunrise_link/sunrise_link_transport.h"
 #endif
 
@@ -133,8 +134,9 @@ Status TransferEngineImpl::loadTransports(const TransportConfig& config) {
     }
 #endif
 
+// Match Platform::getLoader(): CUDA and HIP take precedence over Tang.
 #ifdef USE_SUNRISE
-    if (config.isEnabled(SUNRISE_LINK)) {
+    if (config.isEnabled(SUNRISE_LINK) && SunrisePlatform::isActive()) {
         transport_list_[SUNRISE_LINK] =
             std::make_shared<SunriseLinkTransport>();
     }

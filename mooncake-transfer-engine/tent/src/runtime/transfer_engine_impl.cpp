@@ -39,6 +39,9 @@
 #include "tent/runtime/transport.h"
 #include "tent/runtime/topology.h"
 #include "tent/runtime/platform.h"
+#ifdef USE_SUNRISE
+#include "tent/platform/sunrise.h"
+#endif
 #include "tent/runtime/slab.h"
 #include "tent/common/utils/ip.h"
 #include "tent/common/utils/random.h"
@@ -1096,7 +1099,21 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     // leave an unspecified caller type as UNSPEC so registerLocalMemory()
     // registers across all enabled transports.
     options.type = transport_owned ? selected_type : caller_type;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+#ifdef USE_SUNRISE
+    // freeLocalMemory takes only a VA. Never publish a second owner for it.
+    if (location_type == "cuda" && SunrisePlatform::isActive() &&
+        std::any_of(
+            allocated_memory_.begin(), allocated_memory_.end(),
+            [&](const auto& allocation) { return allocation.addr == *addr; })) {
+        lock.unlock();
+        CHECK_STATUS(SunrisePlatform::freeDevice(
+            *addr, LocationParser(options.location).index()));
+        *addr = nullptr;
+        return Status::InvalidArgument(
+            "Duplicate Sunrise allocation address in this engine");
+    }
+#endif
     allocated_memory_.push_back(entry);
     return Status::OK();
 }
@@ -1333,7 +1350,14 @@ Status TransferEngineImpl::freeLocalMemory(void* addr) {
                         return Status::InvalidArgument(
                             "EGM metadata removal remains pending" LOC_MARK);
             }
-            auto status = it->transport->freeLocalMemory(addr, it->size);
+            Status status;
+#ifdef USE_SUNRISE
+            const LocationParser owner(it->options.location);
+            if (owner.type() == "cuda" && SunrisePlatform::isActive())
+                status = SunrisePlatform::freeDevice(addr, owner.index());
+            else
+#endif
+                status = it->transport->freeLocalMemory(addr, it->size);
             if (!status.ok()) {
                 LOG(WARNING)
                     << "Failed to free local memory, addr=" << addr
@@ -1557,6 +1581,14 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                 desc.location = options.location;
             }
         }
+#ifdef USE_SUNRISE
+        if (platform.type() == "sunrise" &&
+            getTypeEnum(LocationParser(desc.location).type()) == MTYPE_CUDA) {
+            CHECK_STATUS(SunrisePlatform::resolveRegistration(
+                desc, options.location,
+                *metadata_->segmentManager().getLocal()));
+        }
+#endif
         if (options.internal) desc.internal = options.internal;
         desc.permission = options.perm;
         desc.require_remote_export = options.require_remote_export;
@@ -2374,7 +2406,14 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
             desc, request.target_id);
         if (!status.ok()) return SelectionResult{};
     }
+#ifdef USE_SUNRISE
+    const bool sunrise = SunrisePlatform::isActive();
+    auto local_mtype = SunrisePlatform::sourceMemoryType(
+        sunrise ? metadata_->segmentManager().getLocal().get() : nullptr,
+        request);
+#else
     auto local_mtype = Platform::getLoader().getMemoryType(request.source);
+#endif
 
     TransportType hint = request.transport_hint;
     bool strict_route = false;
@@ -2443,6 +2482,19 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
     bool mlu_ipc = false;
     bool direct = false;
     bool rdma_direct = true;
+#ifdef USE_SUNRISE
+    // Either GPU endpoint may lack an MR even when Sunrise Link is disabled.
+    if (sunrise && request.target_id == LOCAL_SEGMENT_ID &&
+        transport_list_[RDMA]) {
+        auto* target = desc->findBuffer(request.target_offset, request.length);
+        if (!target) return SelectionResult{};
+        const auto target_mtype =
+            getTypeEnum(LocationParser(target->location).type());
+        if (local_mtype == MTYPE_CUDA || target_mtype == MTYPE_CUDA)
+            rdma_direct = deviceDirectRdmaReady(request, target, local_mtype,
+                                                target_mtype);
+    }
+#endif
     const BufferDesc* ipc_entry = nullptr;
     if (desc->type == SegmentType::Memory &&
         request.target_id != LOCAL_SEGMENT_ID) {
@@ -2466,6 +2518,15 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
         direct = !tpu_side &&
                  (((xpu_side || mlu_side) && rdma_direct) ||
                   (cuda_side && !xpu_side && !mlu_side && allow_device_direct));
+#ifdef USE_SUNRISE
+        // Prefer host staging over TCP device copies when IPC is unavailable.
+        if (cuda_side && !rdma_direct && transport_list_[SUNRISE_LINK] &&
+            (hint == UNSPEC || hint == RDMA) &&
+            (!TransportSelector::sunriseIpcPair(local_mtype, remote_mtype) ||
+             desc->machine_id !=
+                 metadata_->segmentManager().getLocal()->machine_id))
+            direct = false;
+#endif
         xpu_ipc = xpu_side && !mlu_side && !tpu_side && allow_local_ipc &&
                   (hint == UNSPEC || hint == XPU) &&
                   xpuIpcCandidate(request, desc.get(), entry);
@@ -2594,6 +2655,11 @@ SelectionResult TransferEngineImpl::planTransport(const Request& request,
                         continue;
                     }
                     // XPU/MLU may access same-host peer buffers over IPC.
+                    if (type == SUNRISE_LINK &&
+                        request.target_id != LOCAL_SEGMENT_ID &&
+                        !TransportSelector::sunriseIpcPair(local_mtype,
+                                                           remote_mtype))
+                        continue;
                     if (type == MLU && request.target_id != LOCAL_SEGMENT_ID &&
                         !mlu_ipc)
                         continue;
@@ -2909,7 +2975,14 @@ struct DirectRouteCache {
             last_source_key == boundary.source_key) {
             out_local_mtype = last_source_mtype;
         } else {
-            out_local_mtype = Platform::getLoader().getMemoryType(req.source);
+#ifdef USE_SUNRISE
+            // The registration key alone distinguishes registered sources.
+            if (boundary.source_key && SunrisePlatform::isActive())
+                out_local_mtype = MTYPE_UNKNOWN;
+            else
+#endif
+                out_local_mtype =
+                    Platform::getLoader().getMemoryType(req.source);
         }
         if ((out_local_mtype == MTYPE_XPU &&
              !boundary.source_key.has_value()) ||
@@ -3388,10 +3461,21 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
         });
 
     if (!status.ok()) return;
-    policy.clear();
-    auto locations = Platform::getLoader().getLocation(request.source, 1);
-    if (locations.empty()) return;
-    auto local = locations[0].location;
+    std::string local;
+#ifdef USE_SUNRISE
+    // Tang devices can share a VA; stage near the registered owner.
+    if (SunrisePlatform::isActive()) {
+        auto segment = metadata_->segmentManager().getLocal();
+        if (auto* source = segment->findBuffer(
+                reinterpret_cast<uint64_t>(request.source), request.length))
+            local = source->location;
+    }
+#endif
+    if (local.empty()) {
+        auto locations = Platform::getLoader().getLocation(request.source, 1);
+        if (locations.empty()) return;
+        local = locations[0].location;
+    }
     auto remote = entry->location;
     auto local_mtype = getTypeEnum(LocationParser(local).type());
     auto remote_mtype = getTypeEnum(LocationParser(remote).type());
@@ -3438,7 +3522,7 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
                 remote, Topology::MEM_CUDA));
         }
     }
-    // TPU, XPU and MLU stage device memory through host DRAM. The local device
+    // TPU, XPU, MLU and Sunrise stage through host DRAM. The local device
     // needs its copy transport; a host-only caller can delegate a peer's TPU
     // or MLU copy to that peer. Each device side needs a resolvable host
     // stage. Fail closed when topology or the local copy transport is
@@ -3447,8 +3531,14 @@ void TransferEngineImpl::findStagingPolicy(const Request& request,
     // route; otherwise, when XpuTransport is present, every device side,
     // including a mixed-vendor peer, must stage rather than exposing device
     // memory to a host-only transport.
+    const bool sunrise_stage =
+        transport_list_[SUNRISE_LINK] && transport_list_[RDMA] &&
+        (local_mtype == MTYPE_CUDA || remote_mtype == MTYPE_CUDA) &&
+        !(allow_device_direct &&
+          deviceDirectRdmaReady(request, entry, local_mtype, remote_mtype));
     const bool wants_host_staging =
-        (local_mtype == MTYPE_TPU || remote_mtype == MTYPE_TPU) ||
+        sunrise_stage || local_mtype == MTYPE_TPU ||
+        remote_mtype == MTYPE_TPU ||
         (transport_list_[XPU] &&
          (local_mtype == MTYPE_XPU || remote_mtype == MTYPE_XPU)) ||
         (local_mtype == MTYPE_MLU || remote_mtype == MTYPE_MLU);

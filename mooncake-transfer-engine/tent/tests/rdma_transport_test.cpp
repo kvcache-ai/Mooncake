@@ -8506,6 +8506,17 @@ class RdmaBufferRegistrationTest : public ::testing::Test {
     alignas(4096) char buffer_b_[4096];
 };
 
+#ifdef USE_SUNRISE
+TEST_F(RdmaBufferRegistrationTest, SunriseDeviceRequiresDmabufOnEveryNic) {
+    if (Platform::getLoader().type() != "sunrise") GTEST_SKIP();
+    auto desc = describe(buffer_a_, sizeof(buffer_a_));
+    desc.location = "cuda:0";
+    // A device descriptor must never fall back to host MR registration.
+    EXPECT_FALSE(manager_.addBuffer(desc, options_).ok());
+    for (auto& calls : fake_mr.reg_calls) EXPECT_EQ(calls.load(), 0);
+}
+#endif
+
 TEST_F(RdmaBufferRegistrationTest, EveryNicRegistersAndKeysAreNicIndexed) {
     auto desc = describe(buffer_a_, sizeof(buffer_a_));
     ASSERT_TRUE(manager_.addBuffer(desc, options_).ok());

@@ -48,19 +48,26 @@ Status SunrisePlatform::allocate(void** pptr, size_t size,
     return Status::OK();
 }
 
+Status SunrisePlatform::freeDevice(void* ptr, int device) {
+    int saved = -1;
+    if (tangGetDevice(&saved) != tangSuccess ||
+        (device != saved && tangSetDevice(device) != tangSuccess))
+        return Status::InternalError(
+            "Unable to select Sunrise allocation device");
+    const auto result = tangFree(ptr);
+    // A successful free must not be retried if restoring the caller fails.
+    if (device != saved && tangSetDevice(saved) != tangSuccess)
+        LOG(ERROR) << "Failed to restore Tang device " << saved;
+    if (result != tangSuccess)
+        return Status::InternalError("Failed to free Sunrise device memory");
+    return Status::OK();
+}
+
 Status SunrisePlatform::free(void* ptr, size_t size) {
     tangPointerAttributes attributes{};
     tangError_t ret = tangPointerGetAttributes(&attributes, ptr);
     if (ret == tangSuccess && attributes.type == tangMemoryTypeDevice) {
-        if (attributes.device >= 0) {
-            int saved_dev = 0;
-            tangGetDevice(&saved_dev);
-            tangSetDevice(attributes.device);
-            tangFree(ptr);
-            tangSetDevice(saved_dev);
-        } else {
-            tangFree(ptr);
-        }
+        return freeDevice(ptr, attributes.device);
     } else {
         numa_free(ptr, size);
     }

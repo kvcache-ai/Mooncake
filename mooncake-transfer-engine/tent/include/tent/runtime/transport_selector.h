@@ -233,11 +233,15 @@ class TransportSelector {
     static std::optional<std::vector<TransportType>> reorderWithHint(
         const std::vector<TransportType>& raw, TransportType hint);
 
+    static bool sunriseIpcPair(MemoryType local, MemoryType remote) {
+        return local == MTYPE_CUDA && remote == MTYPE_CUDA;
+    }
+
     // Coarse reachability for direct peer submissions. Internal staging uses
     // ProxyManager's own threads and can still use local-only transports.
     static bool isPeerReachable(TransportType type, bool same_machine) {
-        return same_machine ||
-               (type != NVLINK && type != SHM && type != TPU && type != XPU);
+        return same_machine || (type != NVLINK && type != SUNRISE_LINK &&
+                                type != SHM && type != TPU && type != XPU);
     }
 
    private:

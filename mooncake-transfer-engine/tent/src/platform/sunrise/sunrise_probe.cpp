@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include "tent/platform/sunrise.h"
+#include "tent/runtime/segment.h"
 
 #include <algorithm>
 #include <cctype>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fstream>
 #include <infiniband/verbs.h>
 #include <limits.h>
@@ -28,6 +30,9 @@
 #include <vector>
 #include "tent/common/utils/prefault.h"
 #include <glog/logging.h>
+#ifdef TENT_TANG_HAS_DMABUF_API
+#include <tang.h>
+#endif
 #include <tang_runtime_api.h>
 
 namespace mooncake {
@@ -255,52 +260,161 @@ Status SunrisePlatform::probe(std::vector<Topology::NicEntry>& nic_list,
     return Status::OK();
 }
 
-MemoryType SunrisePlatform::getMemoryType(void* addr) {
+namespace {
+#ifdef TENT_TANG_HAS_DMABUF_API
+// Load the driver lazily: older Tang installations lack the export symbol.
+auto dmaBufExporter() {
+    static const auto fn = [] {
+        using Export = decltype(&taMemGetHandleForAddressRange);
+        static const std::unique_ptr<void, int (*)(void*)> driver(
+            dlopen("libtang.so.1", RTLD_NOW | RTLD_LOCAL), dlclose);
+        return driver ? reinterpret_cast<Export>(dlsym(
+                            driver.get(), "taMemGetHandleForAddressRange"))
+                      : nullptr;
+    }();
+    return fn;
+}
+#endif
+
+int deviceForPointer(void* addr, bool require_unique = false) {
     tangPointerAttributes attributes{};
-    tangError_t ret = tangPointerGetAttributes(&attributes, addr);
-    if (ret != tangSuccess) {
-        int saved_dev = 0;
-        if (tangGetDevice(&saved_dev) != tangSuccess) saved_dev = -1;
-        int device_count = 0;
-        if (tangGetDeviceCount(&device_count) == tangSuccess &&
-            device_count > 0) {
-            for (int d = 0; d < device_count; ++d) {
-                if (tangSetDevice(d) != tangSuccess) continue;
-                ret = tangPointerGetAttributes(&attributes, addr);
-                if (ret == tangSuccess) break;
+    // A different device's allocation can look like unregistered host memory
+    // even when the attribute query succeeds.
+    auto query = [&] {
+        return tangPointerGetAttributes(&attributes, addr) == tangSuccess &&
+               attributes.type == tangMemoryTypeDevice;
+    };
+    int owner = query() ? attributes.device : -1;
+    if (owner >= 0 && !require_unique) return owner;
+    int saved = -1, count = 0;
+    if (tangGetDevice(&saved) != tangSuccess ||
+        tangGetDeviceCount(&count) != tangSuccess)
+        return -1;
+    for (int d = 0; d < count; ++d) {
+        if (d == saved) continue;
+        if (tangSetDevice(d) != tangSuccess) {
+            if (!require_unique) continue;
+            owner = -1;
+            break;
+        }
+        if (query()) {
+            if (owner >= 0 && owner != attributes.device) {
+                owner = -1;
+                break;
             }
-            if (saved_dev >= 0) tangSetDevice(saved_dev);
+            owner = attributes.device;
+            if (!require_unique) break;
         }
     }
-    if (ret != tangSuccess) return MTYPE_CPU;
-    if (attributes.type == tangMemoryTypeDevice) return MTYPE_CUDA;
-    return MTYPE_CPU;
+    if (tangSetDevice(saved) != tangSuccess) {
+        LOG(ERROR) << "Failed to restore Tang device " << saved;
+        if (require_unique) return -1;
+    }
+    return owner;
+}
+}  // namespace
+
+Status SunrisePlatform::resolveRegistration(BufferDesc& desc,
+                                            const std::string& requested,
+                                            const SegmentDesc& local) {
+    // Different Tang devices can allocate the same VA. TENT keys buffers by VA.
+    const LocationParser owner(requested);
+    int device = owner.index();
+    if ((owner.type() != "cuda" && owner.type() != "npu") || device < 0)
+        device = deviceForPointer(reinterpret_cast<void*>(desc.addr), true);
+    if (device < 0)
+        return Status::InvalidArgument(
+            "Ambiguous Sunrise address; specify cuda:<device>");
+    desc.location = genCudaNodeName(device);
+    if (desc.length > UINT64_MAX - desc.addr)
+        return Status::InvalidArgument("Invalid Sunrise range");
+    // SegmentTracker orders by base, but ranges may be nested.
+    for (const auto& existing : local.getMemory().buffers) {
+        if (existing.addr >= desc.addr + desc.length) break;
+        if ((existing.addr >= desc.addr ||
+             desc.addr - existing.addr < existing.length) &&
+            existing.location != desc.location)
+            return Status::InvalidArgument(
+                "Sunrise range already registered on another device");
+    }
+    return Status::OK();
+}
+
+MemoryType SunrisePlatform::sourceMemoryType(SegmentDesc* local,
+                                             const Request& req) {
+    // Probing a host pointer would switch through every Tang device.
+    if (local) {
+        auto* buf = local->findBuffer(reinterpret_cast<uint64_t>(req.source),
+                                      req.length);
+        if (buf && buf->location.starts_with("cuda:")) return MTYPE_CUDA;
+        if (buf && buf->location.starts_with("cpu:")) return MTYPE_CPU;
+    }
+    return Platform::getLoader().getMemoryType(req.source);
+}
+
+MemoryType SunrisePlatform::getMemoryType(void* addr) {
+    return deviceForPointer(addr) >= 0 ? MTYPE_CUDA : MTYPE_CPU;
+}
+
+bool SunrisePlatform::supportsDmabuf() {
+#ifdef TENT_TANG_HAS_DMABUF_API
+    return dmaBufExporter() != nullptr;
+#else
+    return false;
+#endif
+}
+
+Status SunrisePlatform::exportDmabuf(void* addr, size_t length,
+                                     DmabufExport& out) {
+    return exportDeviceDmabuf(addr, length, -1, out);
+}
+
+Status SunrisePlatform::exportDeviceDmabuf(void* addr, size_t length,
+                                           int device, DmabufExport& out) {
+    out = DmabufExport{};
+    if (!addr || !length ||
+        length > UINTPTR_MAX - reinterpret_cast<uintptr_t>(addr))
+        return Status::InvalidArgument("Invalid Sunrise DMA-BUF range");
+#ifdef TENT_TANG_HAS_DMABUF_API
+    if (auto export_range = dmaBufExporter()) {
+        if (device < 0) device = deviceForPointer(addr, true);
+        if (device < 0)
+            return Status::InvalidArgument("Not Sunrise device memory");
+        int saved = -1;
+        if (tangGetDevice(&saved) != tangSuccess ||
+            (saved != device && tangSetDevice(device) != tangSuccess))
+            return Status::InternalError(
+                "Cannot select Sunrise DMA-BUF device");
+        const auto address = reinterpret_cast<uintptr_t>(addr);
+        DmabufExport handle;
+        DmabufExportGuard guard{handle};
+        handle.close_fd = true;
+        auto result = export_range(&handle.fd, address, length,
+                                   TA_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+        if (saved != device && tangSetDevice(saved) != tangSuccess)
+            return Status::InternalError("Cannot restore Sunrise device");
+        if (result == TANG_ERROR_NOT_SUPPORTED)
+            return Status::NotImplemented("Sunrise DMA-BUF unavailable");
+        if (result != TANG_SUCCESS || handle.fd < 0)
+            return Status::InternalError("Sunrise DMA-BUF export failed: " +
+                                         std::to_string(result));
+        // Tang rounds down to the host page containing the requested address.
+        handle.offset = address % getpagesize();
+        out = handle;
+        handle.fd = -1;
+        return Status::OK();
+    }
+#endif
+    return Status::NotImplemented("Tang DMA-BUF export API unavailable");
 }
 
 const std::vector<RangeLocation> SunrisePlatform::getLocation(
     void* start, size_t len, bool skip_prefault) {
     std::vector<RangeLocation> entries;
 
-    tangPointerAttributes attributes{};
-    tangError_t ret = tangPointerGetAttributes(&attributes, start);
-    if (ret != tangSuccess) {
-        int saved_dev = 0;
-        if (tangGetDevice(&saved_dev) != tangSuccess) saved_dev = -1;
-        int device_count = 0;
-        if (tangGetDeviceCount(&device_count) == tangSuccess &&
-            device_count > 0) {
-            for (int d = 0; d < device_count; ++d) {
-                if (tangSetDevice(d) != tangSuccess) continue;
-                ret = tangPointerGetAttributes(&attributes, start);
-                if (ret == tangSuccess) break;
-            }
-            if (saved_dev >= 0) tangSetDevice(saved_dev);
-        }
-    }
-
-    if (ret == tangSuccess && attributes.type == tangMemoryTypeDevice) {
-        entries.push_back(
-            {(uint64_t)start, len, genCudaNodeName(attributes.device)});
+    const int device = deviceForPointer(start);
+    if (device >= 0) {
+        entries.push_back({(uint64_t)start, len, genCudaNodeName(device)});
         return entries;
     }
 

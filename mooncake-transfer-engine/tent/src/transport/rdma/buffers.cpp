@@ -15,6 +15,10 @@
 #include "tent/transport/rdma/buffers.h"
 #include "tent/transport/rdma/context.h"
 
+#ifdef USE_SUNRISE
+#include "tent/platform/sunrise.h"
+#endif
+
 #ifdef USE_CUDA
 #include "tent/platform/cuda_utils.h"
 #endif
@@ -128,6 +132,21 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
     DmabufExport handle;
     DmabufExportGuard export_guard{handle};
     auto export_shared_dmabuf = [&]() -> Status {
+#ifdef USE_SUNRISE
+        const LocationParser location(desc.location);
+        if (location.type() == "cuda" && SunrisePlatform::isActive()) {
+            // Batch workers do not inherit the registering thread's device.
+            for (auto* context : context_list_) {
+                if (context && !context->supportsDmabuf())
+                    return Status::RdmaError(
+                        "Sunrise requires DMA-BUF on all active NICs");
+            }
+            auto status = SunrisePlatform::exportDeviceDmabuf(
+                (void*)desc.addr, desc.length, location.index(), handle);
+            if (!status.ok()) return Status::RdmaError(status.ToString());
+            return status;
+        }
+#endif
         for (auto* context : context_list_) {
             if (!context || !context->supportsDmabuf()) continue;
             return context->exportDmabuf((void*)desc.addr, desc.length, handle);
@@ -233,6 +252,9 @@ Status LocalBufferManager::addBufferInternal(BufferDesc& desc,
         desc.rkey[id] = keys.second;
     }
     staging.options = options;
+#ifdef USE_SUNRISE
+    if (SunrisePlatform::isActive()) staging.options.location = desc.location;
+#endif
     RWSpinlock::WriteGuard guard(lock_);
     buffer_list_[range] = staging;
     return Status::OK();
@@ -307,8 +329,21 @@ Status LocalBufferManager::addDevice(RdmaContext* context) {
         auto access =
             getAccessFlags(options.perm, context->isRelaxedOrderingEnabled());
         if (buffer.second.mem_reg_map.count(context)) continue;
+        DmabufExport handle;
+        DmabufExportGuard export_guard{handle};
+        const DmabufExport* shared = nullptr;
+#ifdef USE_SUNRISE
+        const LocationParser location(options.location);
+        if (location.type() == "cuda" && SunrisePlatform::isActive()) {
+            if (!context->supportsDmabuf())
+                return Status::RdmaError("Sunrise requires DMA-BUF on new NIC");
+            CHECK_STATUS(SunrisePlatform::exportDeviceDmabuf(
+                range.addr, range.length, location.index(), handle));
+            shared = &handle;
+        }
+#endif
         auto mem_reg =
-            context->registerMemReg(range.addr, range.length, access);
+            context->registerMemReg(range.addr, range.length, access, shared);
         if (!mem_reg)
             return Status::RdmaError(
                 "Device cannot register memory buffer" LOC_MARK);

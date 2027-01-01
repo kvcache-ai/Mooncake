@@ -87,7 +87,8 @@ class SunriseLinkTransport : public Transport {
     bool supportNotification() const override { return true; }
 
    private:
-    Status startTransfer(SunriseLinkTask* task, SunriseLinkSubBatch* batch);
+    Status startTransfer(SunriseLinkTask* task, SunriseLinkSubBatch* batch,
+                         int local_gpu_id, int target_gpu_id);
 
     // SunriseLink initialization
     Status initSunriseLink();
