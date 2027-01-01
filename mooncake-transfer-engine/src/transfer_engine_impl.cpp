@@ -662,6 +662,7 @@ int TransferEngineImpl::freeEngine() {
         }
     }
     rpc_meta_entry_conflict_ = false;
+    initialized_ = false;
     multi_transports_.reset();
     metadata_.reset();
     return 0;

@@ -426,6 +426,12 @@ if(USE_TENT)
            COMMAND standalone_client_test --gtest_filter=MetadataModes/*)
   set_tests_properties(standalone_client_tent_test
                        PROPERTIES ENVIRONMENT "MC_USE_TENT=1;MC_FORCE_TCP=1")
+  add_store_test(store_tent_reuse_test store_tent_reuse_test.cpp)
+  target_compile_definitions(store_tent_reuse_test PRIVATE USE_TENT)
+  target_link_libraries(store_tent_reuse_test PRIVATE tent_interface)
+  set_tests_properties(
+    store_tent_reuse_test PROPERTIES ENVIRONMENT "MC_USE_TENT=0;MC_USE_TEV1=0"
+                                     TIMEOUT 60)
 endif()
 # Store over TENT UB without hardware. Keep UB-only assertions separate from
 # the general Store integration and hugepage regression suites.

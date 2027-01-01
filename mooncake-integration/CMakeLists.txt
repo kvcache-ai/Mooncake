@@ -223,6 +223,17 @@ if(WITH_STORE)
   endif()
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
+  set(_store_tent_shared_runtime FALSE)
+  if(USE_TENT)
+    target_compile_definitions(store PRIVATE USE_TENT)
+    if(TARGET tent_backend)
+      get_target_property(_tent_backend_target tent_backend ALIASED_TARGET)
+      if(_tent_backend_target STREQUAL "tent_shared")
+        set(_store_tent_shared_runtime TRUE)
+        target_compile_definitions(store PRIVATE MOONCAKE_TENT_SHARED_RUNTIME)
+      endif()
+    endif()
+  endif()
   if(COMMAND mooncake_set_heavy_compile_target)
     mooncake_set_heavy_compile_target(store)
   endif()
@@ -258,6 +269,22 @@ if(WITH_STORE)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
                                                     Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
+
+    if(USE_TENT
+       AND TARGET tentpy
+       AND _store_tent_shared_runtime)
+      # Keep the classic control case independent of the caller's environment.
+      # Native TENT reuse is selected by the supplied engine itself.
+      add_test(
+        NAME store_tent_engine_reuse_test
+        COMMAND
+          ${CMAKE_COMMAND} -E env MC_USE_TENT=0 MC_USE_TEV1=0
+          "PYTHONPATH=$<TARGET_FILE_DIR:store>:$<TARGET_FILE_DIR:engine>:$<TARGET_FILE_DIR:tentpy>"
+          "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:mooncake_store>:$<TARGET_FILE_DIR:transfer_engine>:$<TARGET_FILE_DIR:tent_shared>:$<TARGET_FILE_DIR:tent_metrics>:$<TARGET_FILE_DIR:asio_shared>:$<TARGET_FILE_DIR:mooncake_common>:$ENV{LD_LIBRARY_PATH}"
+          ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_store_tent_engine_reuse.py)
+      set_tests_properties(store_tent_engine_reuse_test PROPERTIES TIMEOUT 60)
+    endif()
   endif()
 endif()
 

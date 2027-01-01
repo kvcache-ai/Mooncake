@@ -116,6 +116,9 @@ class TransferEngine {
 
     TransferEngine(bool auto_discover, const std::vector<std::string>& filter);
 
+    static std::shared_ptr<TransferEngine> FromTent(
+        std::shared_ptr<mooncake::tent::TransferEngine> engine);
+
     TransferEngine(TransferEngine&& other) noexcept;
 
     TransferEngine& operator=(TransferEngine&& other) noexcept;
@@ -143,6 +146,7 @@ class TransferEngine {
     int getRpcPort();
 
     bool isUsingTent() const { return use_tent_; }
+    bool available() const;
     // Expose the internal TENT engine so callers (Store, TransferSubmitter)
     // can call tent::TransferEngine native API directly, bypassing the
     // compat-layer type conversion. Returns nullptr when not in TENT mode.
@@ -245,6 +249,8 @@ class TransferEngine {
     int freeSharedMemory(void* addr);
 
     int unregisterLocalMemory(void* addr, bool update_metadata = true);
+
+    int unregisterLocalMemory(void* addr, size_t length, bool update_metadata);
 
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries);
@@ -488,6 +494,10 @@ class TransferEngine {
     bool isBatchSubmitEligible(size_t count) const;
 
    private:
+    struct TentTag {};
+    TransferEngine(TentTag,
+                   std::shared_ptr<mooncake::tent::TransferEngine> engine);
+
     struct TESubBatchAdapter;
     Status runParentBatch(size_t count, const SubBatchRequestBuilder& builder,
                           std::chrono::steady_clock::time_point deadline,
