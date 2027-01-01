@@ -1358,11 +1358,10 @@ device::NcclTransport* TransferEngine::getOrCreateNcclTransport() {
 #endif
 
 bool TransferEngine::isTcpOnly() const {
-    if (use_tent_) {
-        if (!impl_tent_) return false;
-        return impl_tent_->isTcpOnly();
-    }
-    return impl_->isTcpOnly();
+    if (use_tent_)
+        return impl_tent_ && impl_tent_->isTcpOnly();
+    else
+        return impl_->isTcpOnly();
 }
 
 int TransferEngine::syncSegmentCache(const std::string& segment_name) {

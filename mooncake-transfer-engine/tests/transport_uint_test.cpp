@@ -517,60 +517,47 @@ void expectForcedTcpConstraint(const tent::Config& config) {
     EXPECT_FALSE(config.get("transports/rdma/enable", true));
 }
 
-constexpr const char* kTentConfTcpOnly =
-    R"({"transports":{"tcp":{"enable":true},"rdma":{"enable":false},"hp_tcp":{"enable":false},"shm":{"enable":false},"io_uring":{"enable":false},"mpcomm":{"enable":false},"nvlink":{"enable":false},"fabric":{"enable":false},"gds":{"enable":false}},"metrics":{"enabled":false}})";
-
-constexpr const char* kTentConfTcpAndShm =
-    R"({"transports":{"tcp":{"enable":true},"rdma":{"enable":false},"hp_tcp":{"enable":false},"shm":{"enable":true},"io_uring":{"enable":false},"mpcomm":{"enable":false},"nvlink":{"enable":false},"fabric":{"enable":false},"gds":{"enable":false}},"metrics":{"enabled":false}})";
-
-// TCP and HP_TCP cannot be enabled together, so the non-TCP case loads HP_TCP
-// alone.
-constexpr const char* kTentConfHpTcpOnly =
-    R"({"transports":{"tcp":{"enable":false},"rdma":{"enable":false},"hp_tcp":{"enable":true},"shm":{"enable":false},"io_uring":{"enable":false},"mpcomm":{"enable":false},"nvlink":{"enable":false},"fabric":{"enable":false},"gds":{"enable":false}},"metrics":{"enabled":false}})";
-
-TEST(TransferEngineTentCompatibilityTest, IsTcpOnlyRequiresInitializedTcpOnly) {
+// Enables only the given transports and disables every other one.
+void expectTentTcpOnly(std::initializer_list<tent::TransportType> enabled,
+                       bool expected) {
+    tent::Config config;
+    config.set("metrics/enabled", false);
+    for (int i = 1; i < tent::kSupportedTransportTypes; ++i) {
+        auto type = static_cast<tent::TransportType>(i);
+        config.set(
+            tent::TentConfigKeys::all().transportEnable(type).path,
+            std::find(enabled.begin(), enabled.end(), type) != enabled.end());
+    }
     ScopedEnvVar use_tent("MC_USE_TENT", "1");
     ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
     ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
-    ScopedEnvVar conf("MC_TENT_CONF", kTentConfTcpOnly);
+    ScopedEnvVar conf("MC_TENT_CONF", config.dump(-1).c_str());
 
     TransferEngine engine(true);
     ASSERT_TRUE(engine.isUsingTent());
     EXPECT_FALSE(engine.isTcpOnly());
     ASSERT_EQ(engine.init(P2PHANDSHAKE, "tent-tcp-only"), 0);
-    EXPECT_TRUE(
-        TransferEngineImplTestPeer::tentTransportLoaded(engine, tent::TCP));
-    EXPECT_FALSE(
-        TransferEngineImplTestPeer::tentTransportLoaded(engine, tent::HP_TCP));
-    EXPECT_TRUE(engine.isTcpOnly());
+    for (int i = 1; i < tent::kSupportedTransportTypes; ++i) {
+        auto type = static_cast<tent::TransportType>(i);
+        EXPECT_EQ(
+            TransferEngineImplTestPeer::tentTransportLoaded(engine, type),
+            std::find(enabled.begin(), enabled.end(), type) != enabled.end())
+            << tent::transportTypeName(type);
+    }
+    EXPECT_EQ(engine.isTcpOnly(), expected);
+}
+
+TEST(TransferEngineTentCompatibilityTest, IsTcpOnlyRequiresInitializedTcpOnly) {
+    expectTentTcpOnly({tent::TCP}, true);
 }
 
 TEST(TransferEngineTentCompatibilityTest, IsTcpOnlyIgnoresShm) {
-    ScopedEnvVar use_tent("MC_USE_TENT", "1");
-    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
-    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
-    ScopedEnvVar conf("MC_TENT_CONF", kTentConfTcpAndShm);
-
-    TransferEngine engine(true);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "tent-tcp-shm"), 0);
-    EXPECT_TRUE(
-        TransferEngineImplTestPeer::tentTransportLoaded(engine, tent::SHM));
-    EXPECT_TRUE(engine.isTcpOnly());
+    expectTentTcpOnly({tent::TCP, tent::SHM}, true);
 }
 
+// TCP and HP_TCP cannot be enabled together, so this loads HP_TCP alone.
 TEST(TransferEngineTentCompatibilityTest, IsTcpOnlyFalseWhenHpTcpLoaded) {
-    ScopedEnvVar use_tent("MC_USE_TENT", "1");
-    ScopedEnvVar force_tcp("MC_FORCE_TCP", nullptr);
-    ScopedEnvVar hostname("MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1");
-    ScopedEnvVar conf("MC_TENT_CONF", kTentConfHpTcpOnly);
-
-    TransferEngine engine(true);
-    ASSERT_EQ(engine.init(P2PHANDSHAKE, "tent-hptcp-only"), 0);
-    EXPECT_TRUE(
-        TransferEngineImplTestPeer::tentTransportLoaded(engine, tent::HP_TCP));
-    EXPECT_FALSE(
-        TransferEngineImplTestPeer::tentTransportLoaded(engine, tent::TCP));
-    EXPECT_FALSE(engine.isTcpOnly());
+    expectTentTcpOnly({tent::HP_TCP}, false);
 }
 
 TEST(TransferEngineTentCompatibilityTest, CheckSegmentStatusRejectsDeadPeer) {
