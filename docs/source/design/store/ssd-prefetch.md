@@ -65,7 +65,7 @@ classDiagram
 
 On an embedded `RealClient`, `TriggerPrefetch` adds **no synchronous RPC** on
 the caller's thread — it deduplicates via `PrefetchThrottle` and enqueues onto
-a 4-worker pool. (`DummyClient` forwards `ExistOptions.prefetch_to_memory` to
+a worker pool (4 threads by default). (`DummyClient` forwards `ExistOptions.prefetch_to_memory` to
 its standalone `mooncake_client` via additive RPCs.) Metadata classification
 uses read-only admin RPCs (`GetReplicaListForAdmin` /
 `BatchGetReplicaListForAdmin`), so it grants no lease, never triggers
@@ -100,8 +100,15 @@ sequenceDiagram
     end
 ```
 
+The SSD holder splits each delegated request into jobs of at most 128 keys
+after applying the per-tenant throttle. Workers can promote different batches
+from one request concurrently. Set the environment variable
+`MC_SSD_PREFETCH_WORKERS` before client initialization to size the pool
+(1–32, default 4). Invalid values log a warning and use the default.
+More workers can increase concurrent I/O and DRAM allocation pressure.
+
 During client teardown, `SsdPrefetcher::Shutdown()` rejects new jobs, drains
-queued and in-flight work, and joins the 4 workers before releasing client or
+queued and in-flight work, and joins all workers before releasing client or
 segment resources.
 
 ---
