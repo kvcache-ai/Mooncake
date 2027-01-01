@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FastUbTransport · Mooncake 架构与接入指南 v2</title>
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:74px}body{margin:0;background:#f5f7f9;color:#142c43;font:16px/1.75 system-ui,"Noto Sans CJK SC",sans-serif;overflow-wrap:anywhere}main,nav{width:min(1080px,92%);margin:auto}header{background:#10283e;color:white;position:sticky;top:0;z-index:2}nav,.flex{display:flex;align-items:center;justify-content:space-between;gap:14px}nav{height:58px;font-size:14px}nav b{letter-spacing:1px}nav b:before{content:"";display:inline-block;width:15px;height:15px;border-radius:100%;background:#5de0c5;box-shadow:inset -5px -2px #10283e;margin-right:10px;vertical-align:-2px}a{color:#007569;text-underline-offset:4px}nav a{color:#dce9f4;text-decoration:none;margin-left:22px}nav a:hover{color:#63e6ce}h1,h2,h3,p{margin:0}h1{font:750 clamp(32px,5.2vw,60px)/1.18 system-ui;letter-spacing:-.045em;margin:8px 0 14px}h2{font-size:26px;line-height:1.4;margin-bottom:16px}h3{font-size:18px;margin-bottom:6px}p{color:#42586a}b{font-weight:650}.hero{padding:40px 0 32px}.hero p{font-size:18px}.tag,small,.num{font:600 13px/1.6 ui-monospace,monospace;letter-spacing:.06em;color:#00766a}.num{margin-right:14px;font-size:17px}section{margin-bottom:44px}.panel{background:white;border:1px solid #d8e1e7;border-radius:15px;padding:26px}.architecture { margin: 0; --architecture-ink: #173a53; --direct-ink: #005e52; }
+.architecture * { min-width: 0; }
+.architecture h3, .architecture h4, .architecture h5 { margin: 0; line-height: 1.4; }
+.architecture h3 { font-size: 19px; }
+.architecture h4 { font-size: 16px; }
+.architecture h5 { font-size: 14px; }
+.architecture small {
+  display: block;
+  font: 400 12px/1.5 system-ui, sans-serif;
+  letter-spacing: 0;
+  color: #435c70;
+}
+.architecture-boundary {
+  border: 1px solid #7695ac;
+  border-radius: 14px;
+  padding: clamp(10px, 2vw, 20px);
+  background: #e8f0f7;
+  color: var(--architecture-ink);
+}
+.architecture-boundary > h3 { margin-bottom: 12px; }
+.architecture-rows { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+.architecture-callers { margin-bottom: 12px; }
+.architecture-callers > div, .architecture-products > div, .architecture-card {
+  padding: 8px 10px;
+  border: 1px solid #c1d0dd;
+  border-radius: 7px;
+  background: #fff;
+}
+.architecture-callers > div { background: #f0f4f8; text-align: center; }
+.architecture-callers .caller-direct { background: #e4f6f0; border-color: #9acfbf; color: var(--direct-ink); }
+.architecture-products { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.architecture-products > div { text-align: center; font-size: 14px; }
+.architecture-arrow {
+  text-align: center;
+  font-size: 13px;
+  font-weight: 650;
+  color: #385973;
+  margin: 4px 0;
+}
+.architecture-arrow.direct { color: var(--direct-ink); }
+.direct-route { align-self: end; padding: 4px 8px; border-left: 2px solid #8dc5b7; justify-self: center; }
+@media (max-width: 760px) { .direct-route { display: none; } }
+.architecture-engine {
+  border: 1px solid #8eabc0;
+  border-radius: 9px;
+  background: #fcfdff;
+  padding: clamp(8px, 1.3vw, 14px);
+}
+.architecture-engine > h4 { margin-bottom: 10px; }
+.architecture-transports {
+  padding: 10px;
+  border: 1px solid #bfd2e1;
+  border-radius: 8px;
+  background: #edf4fa;
+}
+.architecture-direct {
+  padding: 8px;
+  border: 1px solid;
+  border-radius: 7px;
+  border-color: #83bcae;
+  background: #e7f7f2;
+  color: var(--direct-ink);
+}
+.architecture-transports h5 { margin-bottom: 7px; }
+.architecture-card { text-align: center; font-size: 13px; padding: 5px; }
+.architecture-arrow.compact { margin: 0; font-size: 15px; }
+.architecture-entry { margin-bottom: 8px; align-items: end; }
+.architecture-entry .architecture-card { background: #edf4fa; }
+.architecture-entry .direct { padding: 5px; border-radius: 7px; background: #e7f7f2; margin: 0; }
+.architecture-backends {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 2fr);
+  gap: 7px;
+}
+.architecture-backends > .architecture-card { display: grid; align-content: center; }
+.architecture-backends > .architecture-direct { grid-column: 4; grid-row: 1 / span 2; }
+@media (max-width: 940px) {
+  .architecture-backends { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .architecture-backends > .architecture-direct { grid-column: 1 / -1; grid-row: auto; }
+}
+.architecture-tier {
+  display: grid;
+  grid-template-columns: minmax(0, 5em) minmax(0, 1fr);
+  border: 1px solid #b1d9cf;
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: 13px;
+  margin-top: 6px;
+  background: #fff;
+}
+.architecture-tier > b { padding: 4px; background: #c9ede2; text-align: center; }
+.architecture-tier > span { padding: 4px 6px; color: #244e4c; }
+.architecture figcaption { margin-top: 10px; font-size: 14px; color: #42586a; }
+@media (max-width: 760px) {
+  .architecture-rows { grid-template-columns: 1fr; gap: 8px; }
+  .architecture-callers { margin-bottom: 8px; }
+  .architecture-products { gap: 5px; }
+  .architecture-products > div { font-size: 12px; padding: 6px 3px; }
+}
+@media print { .architecture { break-inside: avoid; } }
+.hint{border-left:3px solid #008776;padding:8px 16px;background:#e7f5f2;margin-top:16px;font-size:15px}code,pre{font: .92em/1.7 ui-monospace,Consolas,monospace}code{color:#006e64}pre{background:#10283e;color:#e4f3fc;border-radius:10px;padding:20px;overflow:auto;margin:14px 0;tab-size:2}pre i{color:#81ddcc;font-style:normal}details{border-top:1px solid #dae3e9;padding-top:12px;margin-top:16px}summary{cursor:pointer;font-weight:600;color:#006e64}details p{margin-top:8px}.seq{display:grid;grid-template-columns:1fr .78fr 1fr;text-align:center;gap:10px;align-items:center;font-size:15px}.seq>*{min-width:0}.seq b{background:#15334d;color:white;padding:8px;border-radius:6px}.seq div{background:#edf3f7;padding:10px;border-radius:6px}.seq .both{grid-column:1/-1}.seq .data{background:#d5f4ed;color:#005c52;font-weight:bold}.seq span{font:600 14px/1.6 monospace;color:#007369}.seq em{display:block;font:24px/1 system-ui}table{width:100%;border-collapse:collapse;margin:16px 0;text-align:left;font-size:15px}td,th{padding:10px;border-bottom:1px solid #dbe4ea}th{background:#edf2f6}ol{padding-left:24px}li{margin:9px 0}li::marker{color:#008474;font-weight:bold}footer{border-top:1px solid #d8e1e7;padding:20px 0 40px;font-size:14px;color:#526578}
+@media(max-width:720px){nav b{display:none}nav div{width:100%;display:flex;justify-content:space-between}nav a{margin:0}.grid{grid-template-columns:1fr}.panel{padding:16px}.seq{grid-template-columns:1fr;gap:6px}.seq span{font-size:13px}.seq em{display:none}.seq b{display:none}.seq>:nth-child(10){order:1}.seq>:nth-child(9){order:2}.seq>:nth-child(8){order:3}.seq>:nth-child(n+11){order:4}.seq div:before{content:attr(data-who);font-weight:bold}.hero p{font-size:16px}td,th{padding:6px;font-size:13px}h2{font-size:22px}.flex{flex-wrap:wrap}pre{font-size:13px}}
+.case { background:#10283e; color:white; padding:24px; border-radius:14px; }
+.case p { color:#dce8f0; }
+.case small { color:#77e5ce; }
+.case h3 { margin-top:5px; }
+.case-metrics { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:16px; }
+.case-metrics > div { background:#203f56; padding:12px 16px; border-radius:8px; }
+.case-metrics span { display:block; font-size:14px; }
+.case-metrics strong { color:#77e5ce; font:700 clamp(25px,4vw,48px)/1.2 system-ui,sans-serif; }
+@media(max-width:480px){.case{padding:16px}.case-metrics{gap:8px}.case-metrics > div{padding:10px 8px}}
+@media print{header{display:none}body{background:white;font-size:13px;print-color-adjust:exact}section,.case,pre,.panel,details{break-inside:avoid}pre{white-space:pre-wrap}details>*{display:block!important}.hero{padding:10px 0}section{margin-bottom:18px}}
+</style>
+<header><nav><b>Mooncake / Transfer Engine</b><div><a href="#impact">效果</a><a href="#layer">架构</a><a href="#build">接入</a><a href="#peer">握手</a><a href="#send">调度</a><a href="#example">示例</a></div></nav></header>
+<main>
+<div class="hero"><div class="tag">MOONCAKE　/　HOST URMA　·　架构与接入指南</div>
+<h1>FastUbTransport</h1>
+<p>应用直接调用独立的 URMA 静态库，在两个节点已注册的 Host 内存之间读写数据。<br>应用决定向谁传、何时传，库负责管理连接、提交请求和处理完成事件。</p></div>
+<section id="impact"><h2><span class="num">01</span>组件效果</h2>
+<p style="margin-bottom:18px">面向 2026 年双十一等大促场景，生成式推荐需要在流量高峰下尽快将跨节点数据送达推理任务。FastUbTransport 通过连接复用、聚合写入和异步调度，减少请求关键路径上的通信等待。</p>
+<div class="grid" style="margin-bottom:20px"><div class="panel"><h3>复用连接，缩短跨节点访问路径</h3><p>节点提前完成内存注册和连接握手。请求到达后，应用可直接读写对端已注册的内存，省去逐次建连的开销。</p></div><div class="panel"><h3>让数据传输与推理计算并行</h3><p>聚合写入可将多个分散的数据片段直接写入远端目标区，减少本地拼接。异步提交后，应用可继续执行独立的推理任务，减少等待。</p></div></div>
+<div class="case">
+  <small>应用场景 · 2026 年双十一大促</small>
+  <h3>生成式推荐的跨节点传输时延</h3>
+  <p>面向大促流量高峰，FastUbTransport 通过连接复用、聚合写入和异步提交，减少数据到达推理任务前的等待。</p>
+  <div class="case-metrics" aria-label="传输实验时延">
+    <div><span>传输实验 P99</span><strong>&lt; 2 ms</strong></div>
+    <div><span>传输实验 P99.99</span><strong>&lt; 5 ms</strong></div>
+  </div>
+</div>
+</section>
+<section id="layer"><h2><span class="num">02</span>Mooncake 软件架构与组件层级</h2>
+<figure class="architecture" aria-label="Mooncake 软件架构及 FastUbTransport 调用关系">
+  <div class="architecture-rows architecture-callers">
+    <div><b>训练与推理框架</b><small>SGLang、vLLM 等</small></div>
+    <div class="caller-direct"><b>需要 Host URMA 的应用</b><small>通过 C++ 直接调用独立库</small></div>
+  </div>
+  <div class="architecture-boundary">
+    <h3>Mooncake</h3>
+    <div class="architecture-rows architecture-connect"><div><div class="architecture-products">
+      <div><b>Mooncake Store</b><small>KV Cache 与模型权重管理</small></div>
+      <div><b>Mooncake P2P</b><small>点对点数据分发</small></div>
+      <div><b>EP / PG Backend</b><small>弹性专家并行与通信</small></div>
+    </div>
+    <div class="architecture-arrow">↓ 经引擎 API 使用批量传输</div></div>
+      <div class="architecture-arrow direct direct-route">↓ Host URMA 应用<br>直接链接独立库</div>
+    </div>
+    <div class="architecture-engine">
+      <h4>Mooncake Transfer Engine</h4>
+      <div class="architecture-rows architecture-entry" aria-label="传输组件调用方式">
+        <div class="architecture-card"><b>引擎 API</b> · C/C++、Python、Go、Rust<br>↓ MultiTransport 分发批量请求至已注册后端</div>
+        <div class="architecture-arrow direct">↓ 应用直接调用 FastUbTransport</div>
+      </div>
+      <div class="architecture-transports">
+        <h5>传输组件</h5>
+        <div class="architecture-backends">
+          <div class="architecture-card">RDMA</div>
+          <div class="architecture-card">TCP</div>
+          <div class="architecture-card">CXL / SHM</div>
+          <div class="architecture-card">NVMe-oF</div>
+          <div class="architecture-card">NVLink</div>
+          <div class="architecture-card">已有 UB</div>
+          <div class="architecture-direct">
+            <h5>FastUbTransport <small>独立 Host URMA 传输库</small></h5>
+            <div class="architecture-tier"><b>接口层</b><span>远端读、远端写、聚合写</span></div>
+            <div class="architecture-tier"><b>管理层</b><span>内存注册、PB 握手、SendLane</span></div>
+            <div class="architecture-tier"><b>执行层</b><span>Jetty 提交、JFC 完成、健康探测</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <figcaption>FastUbTransport 与 RDMA、TCP 等位于同一传输组件层。应用直接链接 FastUbTransport 并交换握手消息，MultiTransport 调度引擎已注册的传输后端。</figcaption>
+</figure>
+</section>
+<section id="build"><h2><span class="num">03</span>如何把库链接到应用？</h2>
+<div class="panel"><h3>在 Mooncake 仓库根目录启用独立目标</h3>
+<p>准备 UMDK SDK（liburma、liburma_ubagg 和配套头文件）、版本匹配的 protoc 与 Protobuf C++ 运行库（≥ 3.15）、oneTBB 和 glog。</p>
+<pre><i># Shell · 仅构建该目标及其依赖</i>
+cmake -S . -B build-fast-ub -DWITH_TE=ON -DUSE_FAST_UB_TRANSPORT=ON \
+  -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DBUILD_UNIT_TESTS=OFF
+cmake --build build-fast-ub --target fast_ub_transport
+
+<i># 同一 CMake 工程的 CMakeLists.txt · my_app 为应用目标</i>
+target_link_libraries(my_app PRIVATE fast_ub_transport)</pre>
+<p>应用包含 <code>transport/fast_ub_transport/fast_ub_transport.h</code>。进程内由本模块独占 URMA 运行时，首次初始化固定配置。默认设备为 <code>bonding_dev_0</code>，EID 索引为 0。</p>
+<details><summary>SDK 安装在非标准路径时</summary><p>用 <code>URMA_SYSTEM_INCLUDE_DIR</code> 指向含 urma_api.h 的目录，<code>URMA_LIBRARY</code> 指向 liburma.so。若 Bonding 单独安装，再指定 <code>FAST_UB_BOND_INCLUDE</code> 和 <code>FAST_UB_UBAGG</code>。</p></details>
+</div></section>
+<section id="peer"><h2><span class="num">04</span>双端如何建连并完成一次写入？</h2>
+<div class="panel">
+<div class="seq"><b>A　发起端</b><b>跨节点通道</b><b>B　响应端</b>
+<div class="both">① 双端分别调用 <code>InitializeFastUbTransport</code>，再用 <code>RegisterFastUbTransportMemory</code> 注册各自的 Host 内存</div>
+<div data-who="A　">② 构造请求<br><code>ConstructHandshakePb</code></div><span>A → B · 请求 PB<em>⟶</em></span><div data-who="B　">③ 解析并生成响应<br><code>ExchangeJfr</code></div>
+<div data-who="A　">⑤ 导入响应，完成出站连接<br><code>FinalizeOutboundConnection</code></div><span>B → A · 响应 PB<em>⟵</em></span><div data-who="B　">④ 返回端点与内存段描述<br><code>UrmaHandshakeRspPb</code></div>
+<div data-who="A　" class="data">⑥ UrmaWritePayload</div><span>A → B · URMA 数据<em>⟶</em></span><div data-who="B　" class="data">B 的已注册目标区域</div>
+<div class="both">⑦ A 等待本地完成事件。若 B 需要知道何时消费数据，由应用约定通知方式。</div>
+</div>
+<div class="hint"><b>握手走应用通道，数据走 URMA。</b> 应用通过已有 RPC 等通道收发 <code>UrmaHandshakeReqPb</code> 和 <code>UrmaHandshakeRspPb</code>，仅向授权对端公开描述符。新增注册区后，重新握手才能向对端公布。每一步都要检查返回状态。</div>
+</div></section>
+<section id="send"><h2><span class="num">05</span>谁调度请求，何时算完成？</h2>
+<div class="panel"><h3>应用选择操作，UrmaManager 管理设备资源</h3>
+<table><thead><tr><th>调用接口</th><th>以 A 为发起端</th><th>完成方式</th></tr></thead><tbody>
+<tr><td><code>UrmaRead</code></td><td>B → A，读入本地缓冲区</td><td>异步等待</td></tr>
+<tr><td><code>UrmaWritePayload</code></td><td>A → B，写一段连续数据</td><td>阻塞或异步</td></tr>
+<tr><td><code>UrmaGatherWrite</code></td><td>A 多个本地片段 → B 一个目标区</td><td>阻塞或异步</td></tr></tbody></table>
+<div class="grid"><div><h3>普通写入</h3><p>管理器按对端连接取得发送通道，向 Jetty 提交工作请求，内部处理通道封口。完成线程从 JFC 取回记录，按请求 ID 通知对应事件。</p></div>
+<div><h3>同一对端连续写入</h3><p>应用可用 <code>AcquireUrmaSendLane</code> 租用通道，连续调用 <code>UrmaWritePayloadWithLane</code> 或 <code>UrmaGatherWriteWithLane</code>。最后一次提交返回后，即使出错也要调用 <code>SealUrmaSendLaneLease</code>。</p></div></div>
+<div class="hint"><b>封口只表示不再提交。</b> 阻塞写在库内等待。异步提交成功后，调用方对每个返回的事件键只等待一次。提交和等待共用同一单调时钟截止时间。</div>
+<details><summary>异常、健康检查与连接释放</summary><p>提交报错可能已有部分请求在执行，等待超时也无法证明 DMA 已停止。保留相关缓冲区，直到确认请求完成或设备已停止访问。可用 <code>WaitFastUbTransportEventWithFailure</code> 获取失败信息。</p><p><code>CheckTransportConnectionStable</code> 检查连接与实例，<code>TriggerLocalUbPortHealthQuery</code> 触发本地端口检查，<code>ProbeUbDataPlane</code> 用专用探测区验证写路径恢复。应用决定何时重建连接或重试。</p><p>先停止向该对端提交并处理在途请求。使用 owner 重载时调用 <code>ReleasePeerConnection</code> 释放引用。注册映射须保留到运行时结束，当前无单段注销接口。</p></details>
+</div></section>
+<section id="example"><h2><span class="num">06</span>示例：从 A 异步写入 4 KiB</h2>
+<div class="panel"><p>假设两端都已注册 64 KiB。A 从本地第 1 KiB 偏移处取 4 KiB，写到 B 指定业务段的 8 KiB 偏移处。A 与 B 事先约定目标范围，避开探测区。</p>
+<pre><i>// C++ 片段 · 在返回 Status 的函数中使用，另需包含 &lt;chrono&gt;</i>
+#include "transport/fast_ub_transport/fast_ub_transport.h"
+namespace ub = mooncake::fast_ub_transport;
+
+<i>// rsp 是 B 的握手响应，dstBase 是双方约定的 B 端已注册段基址。</i>
+ub::Status WriteOnce(const ub::UrmaHandshakeRspPb&amp; rsp,
+                     uint64_t dstBase, uint64_t localBase) {
+    ub::LocalSgeInfo src{localBase, 65536, localBase + 1024, 4096};
+    ub::UrmaRemoteAddrPb dst;
+    dst.mutable_request_address()-&gt;CopyFrom(rsp.hand_shake().address());
+    dst.set_client_id(rsp.hand_shake().client_id());
+    dst.set_seg_va(dstBase);
+    dst.set_seg_data_offset(8192);
+
+    using namespace std::chrono;
+    const auto end = steady_clock::now() + milliseconds(500);
+    ub::RemainingTime left = [end]() -&gt; int64_t {
+        auto ms = duration_cast&lt;milliseconds&gt;(end - steady_clock::now()).count();
+        return ms &gt; 0 ? ms : 0;
+    };
+    std::vector&lt;uint64_t&gt; keys;
+    auto rc = ub::UrmaWritePayload(dst, src, false, left, keys);
+    if (!rc.IsOk()) return rc;
+    <i>// 可在此安排与这两个缓冲区无关的工作。</i>
+    return ub::WaitFastUbTransportEvent(keys, left);
+}</pre>
+<p><code>LocalSgeInfo</code> 前两项描述整个注册段，后两项描述本次数据的起始地址与字节数。远端 <code>seg_data_offset</code> 相对 <code>seg_va</code> 计算。500 ms 只是示例预算。</p>
+<div class="hint">调用前已完成第 04 节握手。调用方持有内存，出错时须确认 DMA 停止后再复用相关范围。注册映射在整个运行时内保持有效。</div>
+</div></section>
+<footer class="flex"><span>接口与架构按源码静态检视 · 传输实验数据由项目方提供</span><span><a href="https://gitcode.com/zhujunliang/yuanrong-datasystem/blob/mooncake/mooncake-transfer-engine/include/transport/fast_ub_transport/fast_ub_transport.h">公开接口 ↗</a>　<a href="https://gitcode.com/zhujunliang/yuanrong-datasystem/blob/mooncake/mooncake-transfer-engine/src/transport/fast_ub_transport/README.md">模块说明 ↗</a></span></footer>
+</main></html>

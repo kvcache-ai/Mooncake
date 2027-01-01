@@ -44,6 +44,9 @@ if(BUILD_UNIT_TESTS)
 endif()
 
 option(WITH_TE "build mooncake transfer engine and sample code" ON)
+if(USE_FAST_UB_TRANSPORT AND NOT WITH_TE)
+  message(FATAL_ERROR "USE_FAST_UB_TRANSPORT=ON requires WITH_TE=ON")
+endif()
 if(WITH_PG AND NOT WITH_TE)
   message(
     FATAL_ERROR
