@@ -1665,12 +1665,40 @@ class Buffer:
             )
             dist.all_gather_into_tensor(all_topk, topk_padded, group=self.group)
 
-            # Prepare outputs per local expert
-            recv_x_list: List[torch.Tensor] = []
-            recv_x_scales_list: List[torch.Tensor] = []
-            recv_count = torch.zeros(
-                (num_local_experts,), dtype=torch.int32, device=x.device
+            del x_padded, topk_padded
+            # The receiving rank can mask a source that still sent valid IDs.
+            # Exclude those rows, then flatten in stable (rank, token) order.
+            for src_rank, size in enumerate(num_tokens_per_rank):
+                if size < max_num_tokens:
+                    all_topk[src_rank, size:].fill_(-1)
+            all_x = all_x.flatten(0, 1)
+
+            # FP8 is per token, independent of the destination. Reuse cast
+            # rows across experts. With a single expert, cast the packed
+            # rows once instead of copying both payloads and scales.
+            shape = (num_local_experts, num_max_dispatch_tokens)
+            cast_packed = (
+                use_fp8 and num_local_experts == 1 and num_max_dispatch_tokens > 0
             )
+            cast_inputs = use_fp8 and not cast_packed
+            packed_recv_x_scales = None
+            differentiable = all_x.requires_grad
+            if cast_inputs:
+                if num_local_experts and max_num_tokens and not differentiable:
+                    fp8, scales = self._fp8_cast(all_x)
+                    all_x = fp8.view(torch.uint8)
+                    del fp8
+                # Match the float32 clamp and inverse scale for a zero FP8 row.
+                packed_recv_x_scales = torch.full(
+                    (*shape, hidden // 128), 1e-4, dtype=torch.float32, device=x.device
+                ).mul_(1.0 / 448.0)
+            packed_recv_x = torch.zeros(
+                (*shape, hidden),
+                dtype=torch.float8_e4m3fn if cast_inputs else x.dtype,
+                device=x.device,
+            )
+            # Byte indexing works on backends without FP8 indexing support.
+            target = packed_recv_x.view(torch.uint8) if cast_inputs else packed_recv_x
             recv_src_info = torch.full(
                 (num_local_experts, num_max_dispatch_tokens),
                 -1,
@@ -1683,120 +1711,41 @@ class Buffer:
 
             for le in range(num_local_experts):
                 expert_id = self.rank * num_local_experts + le
-                # Collect tokens from all ranks that route to this expert
-                tokens_per_rank_tensors: List[torch.Tensor] = []
-                for src_rank in range(num_ranks):
-                    src_num_tokens = num_tokens_per_rank[src_rank]
-                    src_topk = all_topk[
-                        src_rank, :src_num_tokens
-                    ]  # Only consider valid tokens
-                    # Find tokens that route to this expert
-                    pos = (
-                        (src_topk == expert_id)
-                        .any(dim=1)
-                        .nonzero(as_tuple=False)
-                        .view(-1)
-                    )
-                    tokens_per_rank_tensors.append(pos)
-
-                # Build ordered list grouped by src_rank (matching CUDA kernel behavior)
-                begin = 0
-                ordered_src_ranks_list: List[torch.Tensor] = []
-                ordered_token_indices_list: List[torch.Tensor] = []
-                for src_rank, tokens in enumerate(tokens_per_rank_tensors):
-                    count = tokens.numel()
-                    if count > 0:
-                        layout_range[le, src_rank] = (begin << 32) | count
-                        ordered_src_ranks_list.append(torch.full_like(tokens, src_rank))
-                        ordered_token_indices_list.append(tokens)
-                        begin += count
-                    else:
-                        layout_range[le, src_rank] = 0
-
-                if ordered_src_ranks_list:
-                    ordered_src_ranks = torch.cat(ordered_src_ranks_list)
-                    ordered_token_indices = torch.cat(ordered_token_indices_list)
+                # One nonzero and one copy per expert. A repeated top-k
+                # destination within a token contributes just one packed row.
+                present = (all_topk == expert_id).any(dim=2)
+                torch.sum(present, dim=1, dtype=torch.int64, out=layout_range[le])
+                tokens = present.flatten().nonzero(as_tuple=False).view(-1)
+                tokens = tokens[:num_max_dispatch_tokens]
+                count = tokens.numel()
+                if not count:
+                    continue
+                recv_src_info[le, :count] = tokens.remainder(max_num_tokens)
+                if differentiable:
+                    rows = all_x[tokens]
+                    if cast_inputs:
+                        rows, inverse = self._fp8_cast(rows)
+                        packed_recv_x_scales[le, :count] = inverse
+                    packed_recv_x[le, :count] = rows
                 else:
-                    ordered_src_ranks = torch.empty(
-                        0, dtype=topk_idx.dtype, device=x.device
-                    )
-                    ordered_token_indices = torch.empty(
-                        0, dtype=topk_idx.dtype, device=x.device
-                    )
-
-                num_valid = min(ordered_src_ranks.numel(), num_max_dispatch_tokens)
-                recv_count[le] = num_valid
-
-                # Materialize data
-                if num_valid > 0:
-                    gathered = all_x[
-                        ordered_src_ranks[:num_valid], ordered_token_indices[:num_valid]
-                    ]
-                    src_meta = ordered_token_indices[:num_valid].to(dtype=torch.int32)
-                else:
-                    gathered = torch.empty(
-                        (num_valid, hidden), dtype=torch.bfloat16, device=x.device
-                    )
-                    src_meta = torch.empty(
-                        (num_valid,), dtype=torch.int32, device=x.device
-                    )
-
-                # Pad to full size
-                if use_fp8:
-                    pad = num_max_dispatch_tokens - num_valid
-                    if pad > 0:
-                        pad_tensor = torch.zeros(
-                            (pad, hidden), dtype=torch.bfloat16, device=x.device
+                    torch.index_select(all_x, 0, tokens, out=target[le, :count])
+                    if cast_inputs:
+                        torch.index_select(
+                            scales, 0, tokens, out=packed_recv_x_scales[le, :count]
                         )
-                        gathered = torch.cat([gathered, pad_tensor], dim=0)
-                    fp8, scales = self._fp8_cast(gathered)
-                    recv_x_list.append(fp8)
-                    recv_x_scales_list.append(scales)
-                else:
-                    pad = num_max_dispatch_tokens - num_valid
-                    if pad > 0:
-                        pad_tensor = torch.zeros(
-                            (pad, hidden), dtype=torch.bfloat16, device=x.device
-                        )
-                        gathered = torch.cat([gathered, pad_tensor], dim=0)
-                    recv_x_list.append(gathered)
 
-                # src info padded
-                if num_valid > 0:
-                    recv_src_info[le, :num_valid] = src_meta
-
-            if use_fp8:
-                packed_recv_x = (
-                    torch.stack(recv_x_list, dim=0)
-                    if len(recv_x_list) > 0
-                    else torch.empty(
-                        (0, num_max_dispatch_tokens, hidden),
-                        dtype=torch.float8_e4m3fn,
-                        device=x.device,
-                    )
-                )
-                # Calculate scales shape correctly
-                num_scales_per_token = hidden // 128
-                packed_recv_x_scales = (
-                    torch.stack(recv_x_scales_list, dim=0)
-                    if len(recv_x_scales_list) > 0
-                    else torch.empty(
-                        (0, num_max_dispatch_tokens, num_scales_per_token),
-                        dtype=torch.float32,
-                        device=x.device,
-                    )
-                )
-            else:
-                packed_recv_x = (
-                    torch.stack(recv_x_list, dim=0)
-                    if len(recv_x_list) > 0
-                    else torch.empty(
-                        (0, num_max_dispatch_tokens, hidden),
-                        dtype=torch.bfloat16,
-                        device=x.device,
-                    )
-                )
-                packed_recv_x_scales = None
+            # Range entries encode (begin << 32) | count, with zero for
+            # absent sources, including gaps between two active sources.
+            recv_count = layout_range.sum(dim=1, dtype=torch.int32)
+            recv_count.clamp_max_(num_max_dispatch_tokens)
+            offsets = layout_range.cumsum(dim=1).sub_(layout_range)
+            offsets.masked_fill_(layout_range == 0, 0)
+            layout_range.bitwise_or_(offsets.bitwise_left_shift_(32))
+            del all_x, all_topk, target
+            if cast_packed:
+                fp8, scales = self._fp8_cast(packed_recv_x[0])
+                packed_recv_x = fp8.unsqueeze(0)
+                packed_recv_x_scales = scales.unsqueeze(0)
 
             # Allocate zero-copy buffer for next combine
             self._fallback_next_combine_buffer = torch.empty(
