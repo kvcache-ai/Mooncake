@@ -51,6 +51,42 @@ void AppendFlightKeyUint64(std::string& destination, uint64_t value) {
     }
 }
 
+bool ReadFlightKeyUint64(std::string_view src, size_t& pos, uint64_t& out) {
+    if (sizeof(uint64_t) > src.size() - pos) return false;
+    uint64_t v = 0;
+    for (size_t byte = 0; byte < sizeof(uint64_t); ++byte) {
+        v |= static_cast<uint64_t>(static_cast<unsigned char>(src[pos + byte]))
+             << (byte * 8);
+    }
+    pos += sizeof(uint64_t);
+    out = v;
+    return true;
+}
+
+bool FlightKeyIntersects(std::string_view flight_key,
+                         const std::unordered_set<std::string_view>& targets) {
+    if (targets.empty()) return false;
+    // LoadBatchShared appends a 1-byte prefer_pinned suffix.
+    if (flight_key.size() < sizeof(uint64_t) + 1) return true;
+    const std::string_view body = flight_key.substr(0, flight_key.size() - 1);
+    size_t pos = 0;
+    uint64_t count = 0;
+    if (!ReadFlightKeyUint64(body, pos, count)) return true;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t key_len = 0;
+        if (!ReadFlightKeyUint64(body, pos, key_len) ||
+            key_len > body.size() - pos) {
+            return true;
+        }
+        std::string_view key = body.substr(pos, key_len);
+        pos += key_len;
+        if (sizeof(uint64_t) > body.size() - pos) return true;
+        pos += sizeof(uint64_t);  // value size
+        if (targets.find(key) != targets.end()) return true;
+    }
+    return pos != body.size();
+}
+
 std::optional<std::string> BuildColdReadFlightKey(
     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
     if (keys.empty() || keys.size() != sizes.size()) return std::nullopt;
@@ -320,6 +356,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
         buckets && client_) {
         buckets->SetBucketEvictionHandler(
             [this](const auto& keys, const auto& ends) {
+                InvalidateColdReads(keys);
                 return client_->BatchEvictLocalDiskBuckets(keys, ends);
             });
     }
@@ -845,12 +882,60 @@ void FileStorage::PartitionUnbucketedTasks(
 
 // Source replacement must not let a later read join pre-mutation staging.
 struct FileStorage::ColdReadInvalidation {
+    static inline thread_local ColdReadInvalidation* current = nullptr;
+
     FileStorage& storage;
-    explicit ColdReadInvalidation(FileStorage& owner) : storage(owner) {
+    ColdReadInvalidation* prev = nullptr;
+    std::unordered_set<std::string_view> scoped_keys;
+    std::vector<std::string> extra_keys;
+    bool clear_all = false;
+
+    explicit ColdReadInvalidation(FileStorage& owner)
+        : storage(owner), prev(current), clear_all(true) {
         storage.inflight_cold_reads_.Clear();
+        current = this;
     }
-    ~ColdReadInvalidation() { storage.inflight_cold_reads_.Clear(); }
+    ColdReadInvalidation(FileStorage& owner,
+                         std::unordered_set<std::string_view> keys)
+        : storage(owner), prev(current), scoped_keys(std::move(keys)) {
+        storage.InvalidateColdReads(scoped_keys);
+        current = this;
+    }
+    ColdReadInvalidation(const ColdReadInvalidation&) = delete;
+    ColdReadInvalidation& operator=(const ColdReadInvalidation&) = delete;
+    ~ColdReadInvalidation() {
+        current = prev;
+        if (clear_all) {
+            storage.inflight_cold_reads_.Clear();
+        } else {
+            storage.InvalidateColdReads(scoped_keys);
+            if (!extra_keys.empty()) {
+                storage.InvalidateColdReads(extra_keys);
+            }
+        }
+    }
 };
+
+void FileStorage::InvalidateColdReads(
+    const std::unordered_set<std::string_view>& keys) {
+    if (keys.empty()) return;
+    inflight_cold_reads_.InvalidateIf([&keys](const std::string& fk) {
+        return FlightKeyIntersects(fk, keys);
+    });
+}
+
+void FileStorage::InvalidateColdReads(const std::vector<std::string>& keys) {
+    if (keys.empty()) return;
+    if (auto* active = ColdReadInvalidation::current;
+        active && &active->storage == this && !active->clear_all) {
+        active->extra_keys.insert(active->extra_keys.end(), keys.begin(),
+                                  keys.end());
+    }
+    std::unordered_set<std::string_view> key_set;
+    key_set.reserve(keys.size());
+    for (const auto& k : keys) key_set.emplace(k);
+    InvalidateColdReads(key_set);
+}
 
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatchShared(const std::vector<std::string>& keys,
@@ -1338,7 +1423,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             };
             auto offload_res = [&] {
                 std::shared_lock disk_write_lock(disk_write_mutex_);
-                ColdReadInvalidation invalidate(*this);
+                std::unordered_set<std::string_view> offload_keys;
+                offload_keys.reserve(host_batch_object.size());
+                for (const auto& [k, _] : host_batch_object) {
+                    offload_keys.emplace(k);
+                }
+                ColdReadInvalidation invalidate(*this, std::move(offload_keys));
                 return storage_backend_->BatchOffload(
                     host_batch_object, bucket_complete_handler,
                     [this](const std::vector<std::string>& evicted_keys) {
@@ -1471,6 +1561,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
 tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
     const std::vector<std::string>& evicted_keys) {
     if (evicted_keys.empty()) return {};
+    InvalidateColdReads(evicted_keys);
 
     std::optional<ErrorCode> first_error;
     std::unordered_map<TenantId, std::vector<std::string>, TenantIdHash>
@@ -1523,7 +1614,10 @@ tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {
     }
 
     auto eviction_result = [&] {
-        ColdReadInvalidation invalidate(*this);
+        // Evicted victim keys are pre-invalidated in the eviction handler and
+        // recorded on this guard for post-eviction invalidation on scope exit;
+        // below-watermark ticks invalidate nothing.
+        ColdReadInvalidation invalidate(*this, {});
         return storage_backend_->EvictAboveDiskWatermark(
             config_.disk_eviction_high_watermark_ratio,
             config_.disk_eviction_low_watermark_ratio,
@@ -1619,8 +1713,13 @@ void FileStorage::DropStaleCopiesOfOffloadTargets(
     const auto mapped = backend.GetMappedBuckets(storage_object_sizes);
     std::unordered_map<int64_t, std::vector<std::string>> stale;
     if (!mapped.empty() &&
-        FindDeadKeys(mapped, /*offload_targets=*/true, stale)) {
-        ColdReadInvalidation invalidate(*this);
+        FindDeadKeys(mapped, /*offload_targets=*/true, stale) &&
+        !stale.empty()) {
+        std::unordered_set<std::string_view> stale_keys;
+        for (const auto& [_, ks] : stale) {
+            for (const auto& k : ks) stale_keys.emplace(k);
+        }
+        ColdReadInvalidation invalidate(*this, std::move(stale_keys));
         backend.UnmapKeys(stale);
     }
 }
@@ -1686,7 +1785,11 @@ void FileStorage::ReclaimRemovedObjects() {
         }
     }
     if (!verdicts.empty()) {
-        ColdReadInvalidation invalidate(*this);
+        std::unordered_set<std::string_view> dead_keys;
+        for (const auto& [_, ks] : verdicts) {
+            for (const auto& k : ks) dead_keys.emplace(k);
+        }
+        ColdReadInvalidation invalidate(*this, std::move(dead_keys));
         bucket_backend->RemoveDeadBuckets(verdicts);
     }
 }
@@ -2033,6 +2136,7 @@ tl::expected<int64_t, ErrorCode> FileStorage::OffloadStream(
                             std::vector<StorageObjectMetadata>&)>
         complete) {
     std::unique_lock lock(disk_write_mutex_);
+    ColdReadInvalidation invalidate(*this, {std::string_view(key)});
     return storage_backend_->OffloadStream(
         key, size, writer, std::move(complete),
         [this](const std::vector<std::string>& keys) {
