@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -137,8 +138,10 @@ uint16_t reserveUnusedTcpPort() {
 
 class TestHttpMetadataServer {
    public:
-    explicit TestHttpMetadataServer(uint16_t port)
+    explicit TestHttpMetadataServer(uint16_t port,
+                                    const std::string& required_token = {})
         : port_(port),
+          required_token_(required_token),
           server_(std::make_unique<coro_http::coro_http_server>(1, port)) {
         // Copied onto each connection at accept time.
         server_->set_max_http_body_size(kMaxHttpBodyBytes);
@@ -190,6 +193,23 @@ class TestHttpMetadataServer {
     }
 
    private:
+    bool isAuthorized(coro_http::coro_http_request& req) const {
+        if (required_token_.empty()) {
+            return true;
+        }
+        std::string header(req.get_header_value("Authorization"));
+        auto space = header.find(' ');
+        if (space == std::string::npos) {
+            return false;
+        }
+        std::string scheme = header.substr(0, space);
+        for (char& c : scheme) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return scheme == "bearer" &&
+               header.substr(space + 1) == required_token_;
+    }
+
     void initServer() {
         using namespace coro_http;
 
@@ -201,6 +221,11 @@ class TestHttpMetadataServer {
         server_->set_http_handler<GET>(
             "/metadata",
             [this](coro_http_request& req, coro_http_response& resp) {
+                if (!isAuthorized(req)) {
+                    resp.set_status_and_content(status_type::unauthorized,
+                                                "unauthorized");
+                    return;
+                }
                 auto key = req.get_decode_query_value("key");
                 if (key.empty()) {
                     resp.set_status_and_content(status_type::bad_request,
@@ -223,6 +248,11 @@ class TestHttpMetadataServer {
         server_->set_http_handler<PUT>(
             "/metadata",
             [this](coro_http_request& req, coro_http_response& resp) {
+                if (!isAuthorized(req)) {
+                    resp.set_status_and_content(status_type::unauthorized,
+                                                "unauthorized");
+                    return;
+                }
                 auto key = req.get_decode_query_value("key");
                 if (key.empty()) {
                     resp.set_status_and_content(status_type::bad_request,
@@ -240,6 +270,11 @@ class TestHttpMetadataServer {
         server_->set_http_handler<coro_http::http_method::DEL>(
             "/metadata",
             [this](coro_http_request& req, coro_http_response& resp) {
+                if (!isAuthorized(req)) {
+                    resp.set_status_and_content(status_type::unauthorized,
+                                                "unauthorized");
+                    return;
+                }
                 auto key = req.get_decode_query_value("key");
                 if (key.empty()) {
                     resp.set_status_and_content(status_type::bad_request,
@@ -273,6 +308,7 @@ class TestHttpMetadataServer {
 
    private:
     uint16_t port_;
+    std::string required_token_;
     bool started_ = false;
     bool running_ = false;
     std::unique_ptr<coro_http::coro_http_server> server_;
@@ -295,6 +331,43 @@ TEST(HttpMetaStoreTest, BufferedPutDoesNotRequest100Continue) {
         ASSERT_TRUE(store.get("buffered-put", actual).ok());
         EXPECT_EQ(actual, value);
         EXPECT_TRUE(store.remove("buffered-put").ok());
+    }
+}
+
+TEST(HttpMetaStoreTest, SendsBearerTokenFromEnvironment) {
+    const auto port = reserveUnusedTcpPort();
+    TestHttpMetadataServer server(port, "shared-secret");
+    ASSERT_TRUE(server.start());
+    EnvVarGuard token_guard("MC_METADATA_HTTP_TOKEN", "shared-secret");
+    HttpMetaStore store;
+    ASSERT_TRUE(store.connect(buildHttpMetadataEndpoint(port)).ok());
+    ASSERT_TRUE(store.set("auth-key", "value").ok());
+    std::string actual;
+    ASSERT_TRUE(store.get("auth-key", actual).ok());
+    EXPECT_EQ(actual, "value");
+    ASSERT_TRUE(store.remove("auth-key").ok());
+    EXPECT_FALSE(server.getStoredValue("auth-key").has_value());
+}
+
+TEST(HttpMetaStoreTest, RejectsMissingOrWrongBearerToken) {
+    const auto port = reserveUnusedTcpPort();
+    TestHttpMetadataServer server(port, "shared-secret");
+    ASSERT_TRUE(server.start());
+    for (const char* token :
+         {static_cast<const char*>(nullptr), "wrong-token"}) {
+        EnvVarGuard token_guard("MC_METADATA_HTTP_TOKEN", token);
+        HttpMetaStore store;
+        ASSERT_TRUE(store.connect(buildHttpMetadataEndpoint(port)).ok());
+        std::string actual;
+        auto expect_unauthorized = [](const Status& status) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(std::string(status.message()).find("401"),
+                      std::string::npos);
+        };
+        expect_unauthorized(store.set("auth-key", "value"));
+        expect_unauthorized(store.get("auth-key", actual));
+        expect_unauthorized(store.remove("auth-key"));
+        EXPECT_FALSE(server.getStoredValue("auth-key").has_value());
     }
 }
 #endif

@@ -60,6 +60,7 @@ class HttpMetaStore : public MetaStore {
     // shared; this lock only serializes ops defensively.
     std::mutex client_mutex_;
     std::string endpoint_;
+    std::string auth_token_;
 };
 }  // namespace tent
 }  // namespace mooncake
