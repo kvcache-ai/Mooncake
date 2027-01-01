@@ -5,6 +5,10 @@
 
 #include "cuda_alike.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <optional>
+#include <thread>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -64,37 +68,46 @@ class IntraNodeNvlinkTransport : public Transport {
         const std::vector<void*>& addr_list) override;
 
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id, int src_device = -1);
+                                    uint64_t target_id, int src_device = -1,
+                                    Slice* slice = nullptr);
 
     const char* getName() const override { return "nvlink_intraNode"; }
 
    private:
-    std::atomic_bool running_;
-
     struct OpenedShmEntry {
         void* shm_addr;
-        uint64_t length;
-        int device_id{-1};
+        int device_id;
+        std::atomic<uint64_t> pins{0};
+        std::atomic<uint64_t> last_used_ns{0};
     };
 
+    // The cache and retired list own the entries. A slice pins an entry
+    // under remap_lock_ before taking its address out of the cache.
     struct PeerMapping {
         std::string shm_name;
         uint64_t length{0};
-        std::unordered_map<int, OpenedShmEntry> by_device;
+        std::unordered_map<int, std::unique_ptr<OpenedShmEntry>> by_device;
     };
-
     struct RetiredShmEntry {
         uint64_t target_id;
-        void* shm_addr;
-        int device_id{-1};
+        std::unique_ptr<OpenedShmEntry> mapping;
     };
-
-    std::unordered_map<std::pair<uint64_t, uint64_t>, PeerMapping, PairHash>
-        remap_entries_;
-    // Keep replaced mappings alive until a quiescent reset or destruction.
-    std::vector<RetiredShmEntry> retired_remap_entries_;
+    using RemapKey = std::pair<uint64_t, uint64_t>;
+    std::unordered_map<RemapKey, PeerMapping, PairHash> remap_entries_;
     RWSpinlock remap_lock_;
-    // bool use_fabric_mem_;
+    // Serialize cache misses, retirement and close. Cache hits need only
+    // remap_lock_, which is never held across a CUDA call.
+    std::mutex import_mutex_;
+    std::vector<RetiredShmEntry> retired_remap_entries_;
+
+    Status submitCopies(const std::vector<TransferTask*>& tasks,
+                        const TransferRequest* entries);
+    static void releaseMapping(Slice* slice);
+    bool reclaimMappings(uint64_t idle_ns, std::optional<uint64_t> peer_id);
+    std::mutex reclaim_mutex_;
+    std::condition_variable reclaim_cv_;
+    bool stopping_{false};
+    std::thread reclaim_thread_;
 
     std::mutex register_mutex_;
     std::unordered_set<uint64_t> registered_base_addrs_;
