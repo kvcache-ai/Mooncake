@@ -39,6 +39,60 @@ enum class WeightMigrationMode : uint8_t {
     AUTO = 2,
 };
 
+inline std::optional<WeightResidencyState> ParseWeightResidencyTarget(
+    std::string_view value) {
+    if (value == "hot") {
+        return WeightResidencyState::HOT;
+    }
+    if (value == "cold") {
+        return WeightResidencyState::COLD;
+    }
+    if (value == "mixed") {
+        return WeightResidencyState::MIXED;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<WeightMigrationMode> ParseWeightMigrationMode(
+    std::string_view value) {
+    if (value == "pinned") {
+        return WeightMigrationMode::PINNED;
+    }
+    if (value == "manual") {
+        return WeightMigrationMode::MANUAL;
+    }
+    if (value == "auto") {
+        return WeightMigrationMode::AUTO;
+    }
+    return std::nullopt;
+}
+
+inline std::string_view WeightResidencyTargetName(
+    WeightResidencyState residency) {
+    switch (residency) {
+        case WeightResidencyState::HOT:
+            return "hot";
+        case WeightResidencyState::COLD:
+            return "cold";
+        case WeightResidencyState::MIXED:
+            return "mixed";
+        default:
+            return "unknown";
+    }
+}
+
+inline std::string_view WeightMigrationModeName(WeightMigrationMode mode) {
+    switch (mode) {
+        case WeightMigrationMode::PINNED:
+            return "pinned";
+        case WeightMigrationMode::MANUAL:
+            return "manual";
+        case WeightMigrationMode::AUTO:
+            return "auto";
+    }
+    return "unknown";
+}
+
 enum class WeightOperationKind : uint8_t {
     MIGRATING = 0,
     REPAIRING = 1,
@@ -151,7 +205,7 @@ YLT_REFL(WeightManifestReference, manifest_key, manifest_sha256,
 struct WeightStoragePolicy {
     WeightResidencyState preferred_residency{WeightResidencyState::MIXED};
     double mixed_hot_ratio{0.5};
-    WeightMigrationMode migration_mode{WeightMigrationMode::MANUAL};
+    WeightMigrationMode migration_mode{WeightMigrationMode::AUTO};
 
     friend bool operator==(const WeightStoragePolicy&,
                            const WeightStoragePolicy&) = default;
@@ -720,12 +774,9 @@ inline WeightValidationResult ValidateWeightStoragePolicy(
         policy.mixed_hot_ratio <= 0.0 || policy.mixed_hot_ratio >= 1.0) {
         return WeightValidationResult::Failure("invalid mixed_hot_ratio");
     }
-    if (policy.migration_mode == WeightMigrationMode::AUTO) {
-        return WeightValidationResult::Failure(
-            "AUTO migration is not supported yet");
-    }
     if (policy.migration_mode != WeightMigrationMode::PINNED &&
-        policy.migration_mode != WeightMigrationMode::MANUAL) {
+        policy.migration_mode != WeightMigrationMode::MANUAL &&
+        policy.migration_mode != WeightMigrationMode::AUTO) {
         return WeightValidationResult::Failure("invalid migration_mode");
     }
     return WeightValidationResult::Success();

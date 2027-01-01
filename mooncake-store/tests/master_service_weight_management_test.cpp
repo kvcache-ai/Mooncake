@@ -29,6 +29,26 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
         return "weights/production/llama-70b/step-100/7/manifest";
     }
 
+    static BeginWeightImportRequest BeginRequest(
+        std::optional<WeightStoragePolicy> policy) {
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"payload-a", 1024, "payload-a"}, {"payload-b", 1024, "payload-b"}};
+        return BeginWeightImportRequest{
+            .identity = Identity(),
+            .payload_group_id = {},
+            .expected_payload_count = 2,
+            .expected_logical_bytes = 2048,
+            .policy = policy,
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest =
+                        ComputeWeightAffinityMappingSha256(layout),
+                },
+            .payload_layout = layout,
+        };
+    }
+
     WeightRevisionMetadata Begin(MasterService& service,
                                  const std::vector<std::string>& payload_keys,
                                  uint64_t logical_bytes) {
@@ -757,6 +777,100 @@ TEST_F(MasterServiceWeightManagementTest,
         service.GetWeightRevision(GetWeightRevisionRequest{.identity = target});
     ASSERT_TRUE(after.has_value());
     EXPECT_EQ(WeightAvailabilityState::IMPORTING, after->metadata.availability);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       AutoPolicyUpdatePublishesMigrationAtomically) {
+    MasterService service;
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
+    const UUID client_id = generate_uuid();
+    auto importing = Begin(service, {"payload-a"}, 1024);
+    PutObject(service, client_id, "payload-a",
+              importing.manifest.payload_group_id, ObjectDataType::WEIGHT,
+              1024);
+    PutObject(service, client_id, ManifestKey(),
+              importing.manifest.payload_group_id, ObjectDataType::METADATA,
+              128);
+    auto ready = service.CommitWeightImport(
+        CommitRequest(importing, {"payload-a"}, 1024));
+    ASSERT_TRUE(ready.has_value());
+    const UpdateWeightPolicyRequest request{
+        .identity = ready->identity,
+        .expected_metadata_generation = ready->metadata_generation,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::COLD,
+                .mixed_hot_ratio = 0.5,
+                .migration_mode = WeightMigrationMode::AUTO,
+            },
+    };
+
+    auto updated = service.UpdateWeightPolicy(request);
+
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_EQ(WeightResidencyState::HOT, updated->residency);
+    ASSERT_TRUE(updated->operation_id.has_value());
+    auto operation = service.QueryWeightOperation(QueryWeightOperationRequest{
+        .operation_id = *updated->operation_id,
+    });
+    ASSERT_TRUE(operation.has_value());
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+    EXPECT_EQ(updated->metadata_generation,
+              operation->fenced_metadata_generation);
+
+    auto retried = service.UpdateWeightPolicy(request);
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(*updated, *retried);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       UsesConfiguredDefaultPolicyWhenRequestOmitsPolicy) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_weight_storage_policy(WeightStoragePolicy{
+                          .preferred_residency = WeightResidencyState::COLD,
+                          .mixed_hot_ratio = 0.25,
+                          .migration_mode = WeightMigrationMode::MANUAL,
+                      })
+                      .build();
+    MasterService service(config);
+
+    auto importing = service.BeginWeightImport(BeginRequest(std::nullopt));
+
+    ASSERT_TRUE(importing.has_value());
+    EXPECT_EQ(WeightResidencyState::COLD,
+              importing->policy.preferred_residency);
+    EXPECT_DOUBLE_EQ(0.25, importing->policy.mixed_hot_ratio);
+    EXPECT_EQ(WeightMigrationMode::MANUAL, importing->policy.migration_mode);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       RequestPolicyOverridesConfiguredDefault) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_weight_storage_policy(WeightStoragePolicy{
+                          .preferred_residency = WeightResidencyState::COLD,
+                          .mixed_hot_ratio = 0.25,
+                          .migration_mode = WeightMigrationMode::AUTO,
+                      })
+                      .build();
+    MasterService service(config);
+    const WeightStoragePolicy request_policy{
+        .preferred_residency = WeightResidencyState::HOT,
+        .mixed_hot_ratio = 0.75,
+        .migration_mode = WeightMigrationMode::PINNED,
+    };
+
+    auto importing = service.BeginWeightImport(BeginRequest(request_policy));
+
+    ASSERT_TRUE(importing.has_value());
+    EXPECT_EQ(request_policy, importing->policy);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       RejectsInvalidConfiguredDefaultPolicy) {
+    MasterServiceConfig config;
+    config.default_weight_storage_policy.mixed_hot_ratio = 1.0;
+
+    EXPECT_THROW(MasterService service(config), std::invalid_argument);
 }
 
 }  // namespace

@@ -30,9 +30,10 @@ class WeightStoreManager {
 
    public:
     explicit WeightStoreManager(WeightStoreBackend& backend,
-                                uint64_t migration_max_members_per_round = 64,
-                                uint64_t migration_max_bytes_per_round = 1ULL
-                                                                         << 30);
+                                WeightStoragePolicy policy,
+                                uint64_t migration_cooldown_ms,
+                                uint64_t migration_max_members_per_round,
+                                uint64_t migration_max_bytes_per_round);
 
     // A successful guard excludes append-to-publication mutations while the
     // caller captures the OpLog boundary and weight state together.
@@ -160,6 +161,9 @@ class WeightStoreManager {
         const ReconcileWeightRevisionRequest& request,
         size_t* member_budget = nullptr);
     WeightMetadataStore::Result<WeightResidencyOperation>
+    StartWeightResidencyOperationLocked(
+        const StartWeightResidencyOperationRequest& request, uint64_t now_ms);
+    WeightMetadataStore::Result<WeightResidencyOperation>
     PersistAndPublishWeightOperationMutation(
         const WeightOperationMutation& mutation);
     WeightMetadataStore::Result<WeightRevisionLease>
@@ -173,6 +177,8 @@ class WeightStoreManager {
                                  const WeightRevisionMetadata& importing) const;
 
     WeightStoreBackend& backend_;
+    const WeightStoragePolicy default_weight_storage_policy_;
+    const uint64_t weight_migration_cooldown_ms_;
     const uint64_t weight_migration_max_members_per_round_;
     const uint64_t weight_migration_max_bytes_per_round_;
     std::shared_ptr<ImportActivity> FindImportActivity(
@@ -190,6 +196,7 @@ class WeightStoreManager {
     std::array<std::mutex, 4096> group_locks_;
     std::array<std::mutex, 4096> lineage_locks_;
     size_t weight_reconciliation_offset_{0};
+    size_t pressure_reconciliation_offset_{0};
     bool expire_leases_on_unit_budget_{true};
     std::mutex reconciliation_mutex_;
     size_t lineage_reconciliation_offset_{0};

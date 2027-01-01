@@ -118,11 +118,17 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
         return *ready;
     }
 
-    WeightRevisionMetadata PublishReady(MasterService& service,
-                                        const UUID& client_id) {
+    WeightRevisionMetadata PublishReady(
+        MasterService& service, const UUID& client_id,
+        WeightStoragePolicy policy = {
+            .preferred_residency = WeightResidencyState::HOT,
+            .mixed_hot_ratio = 0.5,
+            .migration_mode = WeightMigrationMode::MANUAL,
+        }) {
         return PublishReadyWithPayloads(
             service, client_id,
-            {{.key = "payload-a", .size = 1024, .affinity_id = "affinity-a"}});
+            {{.key = "payload-a", .size = 1024, .affinity_id = "affinity-a"}},
+            policy);
     }
 
     static void AddLocalDiskReplica(MasterService& service,
@@ -2620,6 +2626,188 @@ TEST_F(WeightGroupLifecycleTest, UpsertImportsReceiveInactivityTracking) {
             }
         }
     }
+}
+
+TEST_F(WeightGroupLifecycleTest,
+       SameAutoPolicyDuringDifferentTargetMigrationIsBusy) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    const auto ready = PublishReady(
+        service, context.client_id,
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .mixed_hot_ratio = 0.5,
+                            .migration_mode = WeightMigrationMode::AUTO});
+    ASSERT_EQ(ready.policy.migration_mode, WeightMigrationMode::AUTO);
+    const auto operation = service.StartWeightResidencyOperation({
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .target_residency = WeightResidencyState::COLD,
+    });
+    ASSERT_TRUE(operation);
+    for (const auto generation :
+         {ready.metadata_generation, operation->fenced_metadata_generation}) {
+        const auto retry = service.UpdateWeightPolicy({
+            .identity = ready.identity,
+            .expected_metadata_generation = generation,
+            .policy = ready.policy,
+        });
+        ASSERT_FALSE(retry.has_value());
+        EXPECT_EQ(retry.error(), WeightManagementError::BUSY);
+    }
+    const auto unchanged =
+        service.QueryWeightOperation({.operation_id = operation->operation_id});
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(*unchanged, *operation);
+}
+
+TEST_F(WeightGroupLifecycleTest, SameAutoPolicyRetriesItsOwnConvergence) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    const auto ready = PublishReady(service, context.client_id);
+    auto policy = ready.policy;
+    policy.preferred_residency = WeightResidencyState::COLD;
+    policy.migration_mode = WeightMigrationMode::AUTO;
+    const auto updated = service.UpdateWeightPolicy({
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy = policy,
+    });
+    ASSERT_TRUE(updated);
+    ASSERT_TRUE(updated->operation_id.has_value());
+    for (const auto generation :
+         {ready.metadata_generation, updated->metadata_generation}) {
+        const auto retry = service.UpdateWeightPolicy({
+            .identity = ready.identity,
+            .expected_metadata_generation = generation,
+            .policy = policy,
+        });
+        ASSERT_TRUE(retry);
+        EXPECT_EQ(*retry, *updated);
+    }
+}
+
+TEST_F(WeightGroupLifecycleTest, AutoAccessKeepsClosestMixedPlacement) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
+    config.weight_migration_cooldown_ms = 0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+    const auto ready = PublishReadyWithPayloads(
+        service, context.client_id,
+        {{"payload-a", 1024, "a"}, {"payload-b", 3072, "b"}});
+    AddLocalDiskReplica(service, context.client_id, "payload-b", 3072,
+                        "test_segment");
+    const auto updated = service.UpdateWeightPolicy({
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::MIXED,
+                   .mixed_hot_ratio = 0.5,
+                   .migration_mode = WeightMigrationMode::AUTO},
+    });
+    ASSERT_TRUE(updated && updated->operation_id);
+    const auto mixed =
+        service.ReconcileWeightRevision({.identity = ready.identity});
+    ASSERT_TRUE(mixed);
+    ASSERT_EQ(WeightResidencyState::MIXED, mixed->residency);
+    ASSERT_EQ(0.25, mixed->observed_hot_ratio);
+    ASSERT_FALSE(mixed->operation_id);
+
+    const auto lease = service.AcquireWeightRevisionLease({
+        .identity = ready.identity,
+        .expected_metadata_generation = mixed->metadata_generation,
+        .holder = "reader",
+        .ttl_ms = 60'000,
+    });
+    ASSERT_TRUE(lease);
+    EXPECT_EQ(mixed->metadata_generation, lease->fenced_metadata_generation);
+    const auto view = service.GetWeightRevision({.identity = ready.identity});
+    ASSERT_TRUE(view);
+    EXPECT_FALSE(view->metadata.operation_id);
+}
+
+TEST_F(WeightGroupLifecycleTest,
+       AutoAccessPersistsPromotionBeforeAcquiringLease) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
+    config.weight_migration_cooldown_ms = 0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+    auto ready =
+        PublishReady(service, context.client_id,
+                     WeightStoragePolicy{
+                         .preferred_residency = WeightResidencyState::HOT,
+                         .mixed_hot_ratio = 0.5,
+                         .migration_mode = WeightMigrationMode::AUTO,
+                     });
+    AddLocalDiskReplica(service, context.client_id, "payload-a", 1024,
+                        "test_segment");
+    ASSERT_TRUE(service.StartWeightResidencyOperation(
+        StartWeightResidencyOperationRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .target_residency = WeightResidencyState::COLD,
+            .mixed_hot_ratio = std::nullopt,
+        }));
+    auto cold = service.ReconcileWeightRevision(
+        ReconcileWeightRevisionRequest{.identity = ready.identity});
+    ASSERT_TRUE(cold.has_value());
+    ASSERT_EQ(WeightResidencyState::COLD, cold->residency);
+
+    auto stale_lease =
+        service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
+            .identity = cold->identity,
+            .expected_metadata_generation = cold->metadata_generation - 1,
+            .holder = "stale-reader",
+            .ttl_ms = 60'000,
+        });
+    ASSERT_FALSE(stale_lease.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_lease.error());
+    auto unchanged = service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = cold->identity});
+    ASSERT_TRUE(unchanged.has_value());
+    EXPECT_FALSE(unchanged->metadata.operation_id.has_value());
+
+    auto invalid = service.AcquireWeightRevisionLease({
+        .identity = cold->identity,
+        .expected_metadata_generation = cold->metadata_generation,
+        .holder = "reader",
+        .ttl_ms = 0,
+    });
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(WeightManagementError::INVALID_ARGUMENT, invalid.error());
+    unchanged = service.GetWeightRevision({.identity = cold->identity});
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(cold->metadata_generation,
+              unchanged->metadata.metadata_generation);
+    EXPECT_FALSE(unchanged->metadata.operation_id.has_value());
+
+    auto lease =
+        service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
+            .identity = cold->identity,
+            .expected_metadata_generation = cold->metadata_generation,
+            .holder = "reader",
+            .ttl_ms = 60'000,
+        });
+
+    ASSERT_TRUE(lease.has_value());
+    EXPECT_EQ(cold->metadata_generation + 1, lease->fenced_metadata_generation);
+    auto view = service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = cold->identity});
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(1, view->active_lease_count);
+    EXPECT_EQ(WeightResidencyState::COLD, view->metadata.residency);
+    ASSERT_TRUE(view->metadata.operation_id.has_value());
+    auto operation = service.QueryWeightOperation(QueryWeightOperationRequest{
+        .operation_id = *view->metadata.operation_id,
+    });
+    ASSERT_TRUE(operation.has_value());
+    EXPECT_EQ(WeightResidencyState::HOT, operation->target_residency);
 }
 
 }  // namespace
