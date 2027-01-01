@@ -220,8 +220,7 @@ class MasterServiceTest : public ::testing::Test {
                 service,
                 MasterServiceTestPeer::ObjectIdentity{normalized_tenant, key});
             ASSERT_TRUE(hold.has_value());
-            SpinLocker locker(&hold->metadata().lock);
-            hold->metadata().soft_pin_timeout = deadline;
+            hold->metadata().SetSoftPinTimeoutForTest(deadline);
         }
         MasterServiceTestPeer::SoftPinDeadlineIndex(service).Upsert(
             normalized_tenant.MakeScopedKey(key), deadline);

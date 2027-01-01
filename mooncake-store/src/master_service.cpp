@@ -328,8 +328,8 @@ struct MasterService::MemoryEviction {
             const eviction::Candidate& candidate) const override {
             // A managed weight leaves memory only through its manager.
             const ObjectMetadata& metadata = candidate.metadata();
-            if (metadata.IsGrouped() &&
-                service_.weight_manager_.IsManagedGroup(metadata.group_id)) {
+            if (metadata.IsGrouped() && service_.weight_manager_.IsManagedGroup(
+                                            std::string(metadata.group_id()))) {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
@@ -1264,7 +1264,8 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
                    std::chrono::system_clock::time_point now, bool fallback) {
                 const ObjectMetadata& metadata = object.metadata();
                 if (metadata.IsGrouped() &&
-                    weight_manager_.IsManagedGroup(metadata.group_id)) {
+                    weight_manager_.IsManagedGroup(
+                        std::string(metadata.group_id()))) {
                     return DfsEvictionDecision::kReject;
                 }
                 if (IsSoftPinActive(object, now) &&
@@ -2199,12 +2200,12 @@ bool MasterService::QueueManagedWeightMemberOffload(
         return false;
     }
     auto& metadata = accessor.Get();
-    if (metadata.group_id != revision.manifest.payload_group_id ||
+    if (metadata.group_id() != revision.manifest.payload_group_id ||
         metadata.data_type != ObjectDataType::WEIGHT ||
         metadata.HasReplica([this](const Replica& replica) {
             return !replica.is_memory_replica() && IsReplicaReadable(replica);
         })) {
-        return metadata.group_id == revision.manifest.payload_group_id &&
+        return metadata.group_id() == revision.manifest.payload_group_id &&
                metadata.data_type == ObjectDataType::WEIGHT;
     }
     if (auto* offloading_task = accessor.GetState().offloading_task()) {
@@ -2303,7 +2304,7 @@ void MasterService::EvictManagedWeightMembersToCold(
             continue;
         }
         ObjectMetadata& metadata = hold->metadata();
-        if (metadata.group_id != revision.manifest.payload_group_id ||
+        if (metadata.group_id() != revision.manifest.payload_group_id ||
             metadata.data_type != ObjectDataType::WEIGHT) {
             continue;
         }
@@ -2920,14 +2921,14 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
             continue;
         }
         auto& metadata = accessor.Get();
-        if (metadata.shared_kv_allocation_id != 0 ||
+        if (metadata.shared_kv_allocation_id() != 0 ||
             metadata.HasReplica([](const Replica& replica) {
                 return replica.is_shared_kv_replica();
             })) {
             results.emplace_back(tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
             continue;
         }
-        if (accessor.InProcessing() || metadata.pending_soft_pin_action ||
+        if (accessor.InProcessing() || metadata.HasPendingSoftPinAction() ||
             !metadata.HasReplica(&Replica::fn_is_completed)) {
             results.emplace_back(
                 tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY));
@@ -4223,8 +4224,8 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             standby_meta.residency_affinity_id.value_or(""),
             standby_meta.kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED));
         auto& metadata = accessor.Get();
-        metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
-        metadata.session_id = standby_meta.session_id.value_or("");
+        metadata.SetObjectChecksum(standby_meta.object_checksum);
+        metadata.SetSessionId(standby_meta.session_id.value_or(""));
         KvEventPublisher::SeedRestoredObject(metadata, accessor.GetState());
         route::ObjectRef ref{object.user_key, generation};
         // Record each live memory replica on its orphaned segment while the
@@ -5373,7 +5374,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 
     return GetReplicaListResponse(std::move(replica_list),
                                   default_kv_lease_ttl_,
-                                  metadata.GetPart(0).checksum());
+                                  metadata.object_checksum());
 }
 
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
@@ -5416,7 +5417,7 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 
     return GetReplicaListResponse(std::move(replica_list),
                                   default_kv_lease_ttl_,
-                                  metadata.GetPart(0).checksum());
+                                  metadata.object_checksum());
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
@@ -5805,7 +5806,7 @@ auto MasterService::InsertMetadata(
                      config.with_hard_pin, config.data_type, group_id,
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
-    metadata.shared_kv_allocation_id = shared_allocation_id;
+    metadata.SetSharedKvAllocationId(shared_allocation_id);
     accessor.SetEvictionAgeMs(PrefixEvictionAgeMs(config));
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
@@ -6581,13 +6582,14 @@ tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
     auto& metadata = accessor.Get();
     if (metadata.client_id != request.writer ||
         metadata.TotalLength() != request.size ||
-        (!request.group_id.empty() && metadata.group_id != request.group_id) ||
+        (!request.group_id.empty() &&
+         metadata.group_id() != request.group_id) ||
         !metadata.HasReplica([&](const Replica& replica) {
             return replica.id() == request.reservation &&
                    (replica.is_completed() ||
                     (replica.is_processing() &&
                      weight_manager_.AllowsGroupMemberMutation(
-                         metadata.group_id) &&
+                         std::string(metadata.group_id())) &&
                      request.deadline_ms >
                          std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now()
@@ -6598,7 +6600,7 @@ tl::expected<std::string, ErrorCode> MasterService::ValidateColdWrite(
                    !replica.has_invalid_local_disk_handle();
         }))
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
-    return metadata.group_id;
+    return std::string(metadata.group_id());
 }
 
 tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
@@ -6653,10 +6655,10 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
                                     MakeObjectIdentity(request.key, tenant));
         if (accessor.Exists()) {
             const auto& metadata = accessor.Get();
-            if (metadata.group_id != request.group_id ||
+            if (metadata.group_id() != request.group_id ||
                 metadata.TotalLength() != token.size ||
                 metadata.client_id != token.writer ||
-                metadata.GetPart(0).checksum() != token.checksum)
+                metadata.object_checksum() != token.checksum)
                 return tl::make_unexpected(ErrorCode::INVALID_WRITE);
             for (const auto& replica : metadata.GetAllReplicas()) {
                 const auto other = replica.get_local_disk_client_id();
@@ -6691,10 +6693,10 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
                          token.size, std::vector<Replica>{}, std::nullopt,
                          false, ObjectDataType::WEIGHT, request.group_id,
                          token.affinity_id);
-        accessor.Get().MutablePart(0).SetChecksum(token.checksum);
+        accessor.Get().SetObjectChecksum(token.checksum);
     }
     auto& metadata = accessor.Get();
-    if (metadata.group_id != request.group_id ||
+    if (metadata.group_id() != request.group_id ||
         metadata.TotalLength() != token.size ||
         metadata.client_id != token.writer)
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
@@ -6764,7 +6766,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     // Fence delayed completions before changing any replica or checksum.
     if (IsForegroundWrite(replica_type) &&
-        metadata.shared_kv_allocation_id !=
+        metadata.shared_kv_allocation_id() !=
             object_meta.shared_kv_allocation_id) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
@@ -6833,8 +6835,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     // Do not take the group lock while holding the object shard. The guard
     // arbitrates timeout admission without holding a lock across durability.
-    auto import_write = weight_manager_.TrackImportWrite(object_id.tenant_id,
-                                                         metadata.group_id);
+    auto import_write = weight_manager_.TrackImportWrite(
+        object_id.tenant_id, std::string(metadata.group_id()));
     if (!import_write) {
         return tl::make_unexpected(import_write.error());
     }
@@ -6892,7 +6894,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         replica_type == ReplicaType::ALL ||
         replica_type == ReplicaType::MEMORY ||
         replica_type == ReplicaType::NOF_SSD) {
-        metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
+        metadata.SetObjectChecksum(object_meta.object_checksum);
     }
 
     // If the object is completed, remove it from the processing set.
@@ -6936,7 +6938,8 @@ void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
         std::vector<UUID> mirror_clients;
         const bool managed_weight =
             metadata.data_type == ObjectDataType::WEIGHT &&
-            weight_manager_.IsManagedGroup(metadata.group_id);
+            metadata.IsGrouped() &&
+            weight_manager_.IsManagedGroup(std::string(metadata.group_id()));
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
@@ -7151,7 +7154,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     // Reject stale revocations whose allocation ID does not match
     // the current write.
     if (IsForegroundWrite(replica_type) &&
-        metadata.shared_kv_allocation_id != expected_shared_allocation_id) {
+        metadata.shared_kv_allocation_id() != expected_shared_allocation_id) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
     if (cold_reservation && !metadata.HasReplica([&](const Replica& replica) {
@@ -7399,20 +7402,21 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // Group membership is immutable while an object exists, including
             // when stale replicas need cleanup.
             if (accessor.IsPublished() && config.group_ids.has_value() &&
-                accessor.Get().group_id != group_id) {
+                accessor.Get().group_id() != group_id) {
                 LOG(ERROR) << "key=" << key
                            << ", error=group_membership_is_immutable";
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
 
             if (accessor.IsPublished() && config.residency_affinity_ids &&
-                accessor.Get().residency_affinity_id != residency_affinity_id) {
+                accessor.Get().residency_affinity_id() !=
+                    residency_affinity_id) {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
 
             // Reject existing shared objects even if this request omits them.
             if (accessor.IsPublished() &&
-                (accessor.Get().shared_kv_allocation_id != 0 ||
+                (accessor.Get().shared_kv_allocation_id() != 0 ||
                  accessor.Get().HasReplica([](const Replica& replica) {
                      return replica.is_shared_kv_replica();
                  }))) {
@@ -7422,7 +7426,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // Managed writes must acquire the group lock before the shard
             // lock. Require an explicit group before any stale cleanup.
             if (accessor.IsPublished() && !weight_group_operation_lock &&
-                weight_manager_.IsManagedGroup(accessor.Get().group_id)) {
+                accessor.Get().IsGrouped() &&
+                weight_manager_.IsManagedGroup(
+                    std::string(accessor.Get().group_id()))) {
                 return tl::make_unexpected(
                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             }
@@ -7538,15 +7544,16 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     DiscardProcessingReplicasLocked(
                         accessor, now + put_start_release_timeout_sec_);
                     metadata.ClearPendingSoftPinAction();
-                    metadata.pending_session_tag.reset();
+                    metadata.ClearPendingSessionTag();
                     accessor.EraseFromProcessing();
 
                     // If no COMPLETE replicas survive the preemption, this key
                     // effectively does not exist — fall through to Case A.
                     if (!metadata.HasReplica(&Replica::fn_is_completed)) {
-                        allocation_session_id = metadata.session_id;
+                        allocation_session_id =
+                            std::string(metadata.session_id());
                         allocation_residency_affinity_id =
-                            metadata.residency_affinity_id;
+                            std::string(metadata.residency_affinity_id());
                         allocation_committed_soft_pin_timeout =
                             metadata.GetCommittedSoftPinTimeout();
                         if (allocation_committed_soft_pin_timeout &&
@@ -7569,7 +7576,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     allocation_residency_affinity_id, now, soft_pin_request,
                     allocation_committed_soft_pin_timeout);
                 if (result) {
-                    accessor.Get().session_id = allocation_session_id;
+                    accessor.Get().SetSessionId(allocation_session_id);
                 }
                 return result;
             } else {
@@ -7710,10 +7717,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     allocation_committed_soft_pin_timeout.reset();
                 }
 
-                allocation_group_id = metadata.group_id;
-                allocation_session_id = metadata.session_id;
+                allocation_group_id = std::string(metadata.group_id());
+                allocation_session_id = std::string(metadata.session_id());
                 allocation_residency_affinity_id =
-                    metadata.residency_affinity_id;
+                    std::string(metadata.residency_affinity_id());
                 // Pre-allocate before erasing so alloc failure preserves leased
                 // memory or local-disk objects instead of dropping the key.
                 std::optional<std::vector<Replica>> replacement_replicas;
@@ -7779,7 +7786,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   soft_pin_request,
                                   allocation_committed_soft_pin_timeout);
                 if (allocate_result && accessor.IsPublished()) {
-                    accessor.Get().session_id = allocation_session_id;
+                    accessor.Get().SetSessionId(allocation_session_id);
                 }
                 return allocate_result;
             }
@@ -7911,7 +7918,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
     }
 
     auto& metadata = accessor.Get();
-    if (weight_manager_.IsManagedGroup(metadata.group_id)) {
+    if (metadata.IsGrouped() &&
+        weight_manager_.IsManagedGroup(std::string(metadata.group_id()))) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
@@ -8986,8 +8994,8 @@ auto MasterService::RemoveObject(const std::string& key,
     }
 
     auto& metadata = accessor.Get();
-    if (!allow_managed_weight &&
-        weight_manager_.IsManagedGroup(metadata.group_id)) {
+    if (!allow_managed_weight && metadata.IsGrouped() &&
+        weight_manager_.IsManagedGroup(std::string(metadata.group_id()))) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     auto removable = CheckRemovable(metadata, accessor.GetState(), force,
@@ -9067,7 +9075,8 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
     const auto removable = [&](const std::string& key,
                                const ObjectMetadata& metadata,
                                const route::ObjectState& state) {
-        if (weight_manager_.IsManagedGroup(metadata.group_id)) {
+        if (metadata.IsGrouped() &&
+            weight_manager_.IsManagedGroup(std::string(metadata.group_id()))) {
             return false;
         }
         auto checked = CheckRemovable(metadata, state, force, now);
@@ -9285,7 +9294,9 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
             continue;
         }
 
-        if (weight_manager_.IsManagedGroup(accessor.Get().group_id)) {
+        if (accessor.Get().IsGrouped() &&
+            weight_manager_.IsManagedGroup(
+                std::string(accessor.Get().group_id()))) {
             results[original_idx] =
                 tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             continue;
@@ -9765,10 +9776,11 @@ auto MasterService::NotifyOffloadSuccess(
                     // Async: eviction's own copy (managed weights leave
                     // memory only through their manager), and when it was
                     // queued.
-                    const bool evict_copy = offloading_task->token != 0 &&
-                                            !(obj_metadata.IsGrouped() &&
-                                              weight_manager_.IsManagedGroup(
-                                                  obj_metadata.group_id));
+                    const bool evict_copy =
+                        offloading_task->token != 0 &&
+                        !(obj_metadata.IsGrouped() &&
+                          weight_manager_.IsManagedGroup(
+                              std::string(obj_metadata.group_id())));
                     const auto queued_at = offloading_task->start_time;
                     // A tracked copy still going to another store keeps the
                     // task, and with it the source.
@@ -11560,7 +11572,9 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     };
     auto may_evict = [&](const metadata::ObjectView& object) {
         const auto& metadata = object.metadata();
-        return !weight_manager_.IsManagedGroup(metadata.group_id) &&
+        return !(metadata.IsGrouped() &&
+                 weight_manager_.IsManagedGroup(
+                     std::string(metadata.group_id()))) &&
                !metadata.IsHardPinned() && metadata.IsLeaseExpired(now) &&
                !IsSoftPinActive(object, now) &&
                metadata.HasReplica(is_evictable_nof_replica);
@@ -13266,12 +13280,13 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.client_id = metadata.client_id;
     payload.size = metadata.TotalLength();
     payload.replicas = replicas;
-    payload.group_id = metadata.group_id;
-    payload.session_id = metadata.session_id;
+    payload.group_id = std::string(metadata.group_id());
+    payload.session_id = std::string(metadata.session_id());
     payload.data_type = metadata.data_type;
     payload.hard_pinned = metadata.IsHardPinned();
-    payload.object_checksum = metadata.GetPart(0).checksum();
-    payload.residency_affinity_id = metadata.residency_affinity_id;
+    payload.object_checksum = metadata.object_checksum();
+    payload.residency_affinity_id =
+        std::string(metadata.residency_affinity_id());
     payload.kv_cache_kind = metadata.kv_cache_kind;
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());

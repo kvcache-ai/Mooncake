@@ -651,8 +651,9 @@ void KvEventPublisher::OnBeforeTearDown(const TenantId& tenant_id,
     if (announced == 0 || !publishing_.load(std::memory_order_acquire)) {
         return;
     }
-    PublishTransition(guard.key(), tenant_id.value(), guard.metadata().group_id,
-                      std::string_view{}, announced, 0);
+    PublishTransition(guard.key(), tenant_id.value(),
+                      guard.metadata().group_id(), std::string_view{},
+                      announced, 0);
 }
 
 void KvEventPublisher::OnWriteRelease(const TenantId& tenant_id,
@@ -688,8 +689,8 @@ void KvEventPublisher::OnWriteRelease(const TenantId& tenant_id,
         BumpTenantEpoch(tenant_id.value());
     }
     if (publishing_.load(std::memory_order_acquire)) {
-        PublishTransition(guard.key(), tenant_id.value(), metadata.group_id,
-                          metadata.session_id, removed, stored);
+        PublishTransition(guard.key(), tenant_id.value(), metadata.group_id(),
+                          metadata.session_id(), removed, stored);
     }
 }
 
