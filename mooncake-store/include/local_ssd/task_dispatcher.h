@@ -4,6 +4,7 @@
 #include <boost/functional/hash.hpp>
 #include <chrono>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -90,6 +91,25 @@ class LocalSsdTaskDispatcher {
         size_t dropped = 0;
     };
 
+    // Aggregate pending offload queue backlog across all registered clients.
+    struct OffloadQueueBacklog {
+        size_t queued_objects = 0;
+        uint64_t queued_bytes = 0;
+        std::optional<std::chrono::steady_clock::time_point> oldest_enqueued_at;
+
+        uint64_t OldestPendingAgeMs(
+            std::chrono::steady_clock::time_point now =
+                std::chrono::steady_clock::now()) const {
+            if (!oldest_enqueued_at.has_value() || now <= *oldest_enqueued_at) {
+                return 0;
+            }
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - *oldest_enqueued_at)
+                    .count());
+        }
+    };
+
     // With ordered_offloads, each client receives offloads in enqueue order.
     explicit LocalSsdTaskDispatcher(bool ordered_offloads = false);
 
@@ -140,6 +160,9 @@ class LocalSsdTaskDispatcher {
     // Every registered client's counted offloads, in all or of `tenant_id`.
     std::vector<ClientOffloadState> GetOffloadStates(
         const TenantId* tenant_id = nullptr) const;
+    // Aggregate pending offload queue backlog across all registered clients
+    // without scanning individual pending entries.
+    OffloadQueueBacklog GetOffloadQueueBacklog() const;
 
     ErrorCode EnqueuePromotion(const UUID& client_id, PromotionTaskItem task);
     tl::expected<std::vector<PromotionTaskItem>, ErrorCode> TakePromotions(
@@ -177,6 +200,7 @@ class LocalSsdTaskDispatcher {
 
        private:
         using SteadyClock = std::chrono::steady_clock;
+        using EnqueueOrderList = std::list<SteadyClock::time_point>;
 
         struct PendingOffload {
             OffloadTaskItem task;
@@ -184,6 +208,7 @@ class LocalSsdTaskDispatcher {
             bool counted = false;
             std::chrono::system_clock::time_point expires_at{};
             uint64_t seq = 0;
+            EnqueueOrderList::iterator enqueue_order_it;
         };
         // Tracked only.
         struct InFlightOffload {
@@ -208,8 +233,10 @@ class LocalSsdTaskDispatcher {
             }
         };
 
-        // Whether an offload of `index` may be queued here now.
+        // Whether an offload of `index` with `task_bytes` may be queued here
+        // now.
         ErrorCode CheckOffloadLocked(const std::string& index,
+                                     uint64_t task_bytes,
                                      const OffloadEnqueueOptions& options,
                                      SteadyClock::time_point now) const
             REQUIRES(mutex_);
@@ -228,6 +255,10 @@ class LocalSsdTaskDispatcher {
         mutable Mutex mutex_;
         bool enable_offloading_ GUARDED_BY(mutex_);
         PendingMap pending_offloads_ GUARDED_BY(mutex_);
+        uint64_t pending_bytes_ GUARDED_BY(mutex_){0};
+        // Enqueue timestamps in insertion order so front() gives the oldest
+        // pending task in O(1) and arbitrary removal via iterator is O(1).
+        EnqueueOrderList pending_enqueue_times_ GUARDED_BY(mutex_);
         InFlightMap inflight_offloads_ GUARDED_BY(mutex_);
         Counts counted_ GUARDED_BY(mutex_);
         std::unordered_map<std::string, Counts> counted_by_tenant_

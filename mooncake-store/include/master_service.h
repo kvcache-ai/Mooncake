@@ -187,6 +187,8 @@ class MasterService {
     }
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
+    [[nodiscard]] LocalSsdTaskDispatcher::OffloadQueueBacklog
+    GetOffloadQueueBacklog() const;
     tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
     DeleteTenantQuotaPolicy(const TenantId& tenant_id);
     // Multi-tenancy enables named tenants and their quota policies.

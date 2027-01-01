@@ -499,6 +499,17 @@ MasterMetricManager::MasterMetricManager()
       offload_enqueue_rejected_total_(
           "master_offload_enqueue_rejected_total",
           "SSD offload tasks rejected at enqueue (queue full)", {"client_id"}),
+      offload_queue_queued_objects_(
+          "master_offload_queue_queued_objects",
+          "Pending SSD offload tasks awaiting heartbeat dispatch"),
+      offload_queue_queued_bytes_(
+          "master_offload_queue_queued_bytes",
+          "Total bytes of pending SSD offload tasks awaiting heartbeat "
+          "dispatch"),
+      offload_queue_oldest_pending_age_ms_(
+          "master_offload_queue_oldest_pending_age_ms",
+          "Age in milliseconds of the oldest pending SSD offload task "
+          "awaiting heartbeat dispatch"),
       offload_evict_pending_bytes_(
           "master_offload_evict_pending_bytes",
           "Memory queued for SSD offload by eviction whose copy has not "
@@ -682,6 +693,9 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     weight_pending_operations_.update(0);
     weight_oldest_operation_age_ms_.update(0);
     weight_reconciliation_failures_.inc(0);
+    offload_queue_queued_objects_.update(0);
+    offload_queue_queued_bytes_.update(0);
+    offload_queue_oldest_pending_age_ms_.update(0);
 
     // Update Counters (use inc(0) to mark as changed)
     promotion_admitted_.inc(0);
@@ -1621,6 +1635,27 @@ void MasterMetricManager::inc_offload_cancelled(const std::string& client_id,
 void MasterMetricManager::inc_offload_enqueue_rejected(
     const std::string& client_id, int64_t val) {
     offload_enqueue_rejected_total_.inc({client_id}, val);
+}
+
+void MasterMetricManager::set_offload_queue_backlog(
+    int64_t queued_objects, int64_t queued_bytes,
+    int64_t oldest_pending_age_ms) {
+    offload_queue_queued_objects_.update(std::max<int64_t>(0, queued_objects));
+    offload_queue_queued_bytes_.update(std::max<int64_t>(0, queued_bytes));
+    offload_queue_oldest_pending_age_ms_.update(
+        std::max<int64_t>(0, oldest_pending_age_ms));
+}
+
+int64_t MasterMetricManager::get_offload_queue_queued_objects() {
+    return offload_queue_queued_objects_.value();
+}
+
+int64_t MasterMetricManager::get_offload_queue_queued_bytes() {
+    return offload_queue_queued_bytes_.value();
+}
+
+int64_t MasterMetricManager::get_offload_queue_oldest_pending_age_ms() {
+    return offload_queue_oldest_pending_age_ms_.value();
 }
 
 void MasterMetricManager::set_offload_evict_pending(int64_t bytes,
@@ -2611,6 +2646,9 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(offload_failed_total_);
     serialize_metric(offload_cancelled_total_);
     serialize_metric(offload_enqueue_rejected_total_);
+    serialize_metric(offload_queue_queued_objects_);
+    serialize_metric(offload_queue_queued_bytes_);
+    serialize_metric(offload_queue_oldest_pending_age_ms_);
     serialize_metric(offload_evict_pending_bytes_);
     serialize_metric(offload_evict_pending_objects_);
     serialize_metric(offload_evict_stalled_bytes_);
@@ -3290,6 +3328,15 @@ std::string MasterMetricManager::get_summary_string(
        << "rejected(freq/wm/cap)=" << promotion_rejected_frequency_.value()
        << "/" << promotion_rejected_watermark_.value() << "/"
        << promotion_rejected_cap_.value();
+
+    // Pending SSD offload queue backlog gauges (refreshed by MasterAdminServer
+    // before building the summary).
+    ss << " | OffloadQueue: "
+       << "queued_objects=" << offload_queue_queued_objects_.value() << ", "
+       << "queued_bytes="
+       << byte_size_to_string(offload_queue_queued_bytes_.value()) << ", "
+       << "oldest_pending_age_ms="
+       << offload_queue_oldest_pending_age_ms_.value();
 
     return ss.str();
 }

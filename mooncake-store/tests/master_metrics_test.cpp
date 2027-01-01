@@ -63,6 +63,20 @@ TEST_F(MasterMetricsTest, InitialStatusTest) {
     // Key/Value Metrics
     ASSERT_EQ(metrics.get_key_count(), 0);
 
+    // Offload Queue Backlog Metrics
+    ASSERT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    ASSERT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    ASSERT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+    EXPECT_NE(metrics.serialize_metrics().find(
+                  "master_offload_queue_queued_objects 0\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.serialize_metrics().find(
+                  "master_offload_queue_queued_bytes 0\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.serialize_metrics().find(
+                  "master_offload_queue_oldest_pending_age_ms 0\n"),
+              std::string::npos);
+
     // Operation Statistics
     ASSERT_EQ(metrics.get_put_start_requests(), 0);
     ASSERT_EQ(metrics.get_put_start_object_already_exists(), 0);
@@ -1225,6 +1239,215 @@ TEST_F(MasterMetricsTest, OffloadCountersIncrementByClient) {
               std::string::npos);
     EXPECT_NE(out.find("master_offload_enqueue_rejected_total{client_id="
                        "\"offload-metric-test-b\"} 3"),
+              std::string::npos);
+}
+
+TEST_F(MasterMetricsTest, OffloadQueueBacklogMetricsLifecycle) {
+    WrappedMasterServiceConfig service_config;
+    service_config.default_kv_lease_ttl = 10;
+    service_config.enable_offload = true;
+    service_config.offload_on_evict = false;
+    service_config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(service_config);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "offload_backlog_segment";
+    segment.base = 0x300000000;
+    segment.size = 16 * 1024 * 1024;
+    UUID client_id = generate_uuid();
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ASSERT_TRUE(service
+                    ->MountLocalDiskSegment(client_id,
+                                            /*enable_offloading=*/true,
+                                            "tcp://127.0.0.1:19999")
+                    .has_value());
+
+    const int http_port = getFreeTcpPort();
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
+                                   /*enable_metric_reporting=*/false);
+    ASSERT_TRUE(admin_server.Start());
+    admin_server.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin_server.SetServiceDelegate(service);
+    admin_server.SetServiceAvailable(true);
+
+    auto& metrics = MasterMetricManager::instance();
+    ReplicateConfig config;
+    config.replica_num = 1;
+
+    // 1. Enqueue two objects via write-through PutEnd.
+    constexpr uint64_t kSize1 = 2048;
+    constexpr uint64_t kSize2 = 4096;
+    ASSERT_TRUE(
+        service->PutStart(client_id, "backlog_k1", kSize1, config).has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, ObjectMeta{"backlog_k1", std::nullopt},
+                             ReplicaType::MEMORY)
+                    .has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_TRUE(
+        service->PutStart(client_id, "backlog_k2", kSize2, config).has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, ObjectMeta{"backlog_k2", std::nullopt},
+                             ReplicaType::MEMORY)
+                    .has_value());
+
+    auto resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_objects 2\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_bytes 6144\n"),
+              std::string::npos);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 2);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize1 + kSize2));
+    EXPECT_GE(metrics.get_offload_queue_oldest_pending_age_ms(), 10);
+
+    auto summary_resp = FetchUrl(http_port, "/metrics/summary");
+    ASSERT_EQ(summary_resp.http_status, 200);
+    EXPECT_NE(summary_resp.body.find(
+                  "OffloadQueue: queued_objects=2, queued_bytes=6.00 KB"),
+              std::string::npos);
+
+    // 2. Cancel the first queued offload by removing its key.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_TRUE(service->Remove("backlog_k1", "default").has_value());
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_objects 1\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_bytes 4096\n"),
+              std::string::npos);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 1);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize2));
+
+    // 3. Heartbeat drain moves pending tasks out and returns gauges to zero.
+    auto drained =
+        service->OffloadObjectHeartbeat(client_id, /*enable_offloading=*/true);
+    ASSERT_TRUE(drained.has_value());
+    ASSERT_EQ(drained->size(), 1u);
+    EXPECT_EQ((*drained)[0].key, "backlog_k2");
+
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_objects 0\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_bytes 0\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_oldest_pending_age_ms 0\n"),
+              std::string::npos);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+
+    // 4. Repeated completion reports stay idempotent and never underflow.
+    OffloadTaskItem completed_task{.tenant_id = "default",
+                                   .key = "backlog_k2",
+                                   .size = static_cast<int64_t>(kSize2),
+                                   .token = std::nullopt,
+                                   .managed_weight = false};
+    StorageObjectMetadata obj_meta{
+        .bucket_id = 0,
+        .offset = 0,
+        .key_size = 0,
+        .data_size = static_cast<int64_t>(kSize2),
+        .transport_endpoint = "tcp://127.0.0.1:19999"};
+    ASSERT_TRUE(
+        service->NotifyOffloadSuccess(client_id, {completed_task}, {obj_meta})
+            .has_value());
+    ASSERT_TRUE(
+        service->NotifyOffloadSuccess(client_id, {completed_task}, {obj_meta})
+            .has_value());
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+
+    // 5. Losing service availability clears projected backlog gauges, and
+    // client unmount clears pending entries cleanly to zero.
+    constexpr uint64_t kSize3 = 1024;
+    ASSERT_TRUE(
+        service->PutStart(client_id, "backlog_k3", kSize3, config).has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, ObjectMeta{"backlog_k3", std::nullopt},
+                             ReplicaType::MEMORY)
+                    .has_value());
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 1);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize3));
+
+    admin_server.SetServiceAvailable(false);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+
+    admin_server.SetServiceAvailable(true);
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 1);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize3));
+
+    // Clearing the service delegate also resets projected backlog gauges.
+    admin_server.SetServiceDelegate(nullptr);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+    admin_server.SetServiceDelegate(service);
+    admin_server.SetServiceAvailable(true);
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 1);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize3));
+
+    ASSERT_TRUE(service->UnmountLocalDiskSegment(client_id).has_value());
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_objects 0\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_queued_bytes 0\n"),
+              std::string::npos);
+    EXPECT_NE(resp.body.find("master_offload_queue_oldest_pending_age_ms 0\n"),
+              std::string::npos);
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+
+    // Stopping MasterAdminServer while a nonzero backlog is projected must
+    // clear singleton gauges so subsequent direct serializations do not leak
+    // stale backlog from a destroyed service.
+    ASSERT_TRUE(service
+                    ->MountLocalDiskSegment(client_id,
+                                            /*enable_offloading=*/true,
+                                            "tcp://127.0.0.1:19999")
+                    .has_value());
+    ASSERT_TRUE(
+        service->PutStart(client_id, "backlog_k4", kSize3, config).has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, ObjectMeta{"backlog_k4", std::nullopt},
+                             ReplicaType::MEMORY)
+                    .has_value());
+    resp = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(resp.http_status, 200);
+    ASSERT_EQ(metrics.get_offload_queue_queued_objects(), 1);
+    ASSERT_EQ(metrics.get_offload_queue_queued_bytes(),
+              static_cast<int64_t>(kSize3));
+
+    admin_server.Stop();
+    EXPECT_EQ(metrics.get_offload_queue_queued_objects(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_queued_bytes(), 0);
+    EXPECT_EQ(metrics.get_offload_queue_oldest_pending_age_ms(), 0);
+    const std::string after_stop = metrics.serialize_metrics();
+    EXPECT_NE(after_stop.find("master_offload_queue_queued_objects 0\n"),
+              std::string::npos);
+    EXPECT_NE(after_stop.find("master_offload_queue_queued_bytes 0\n"),
+              std::string::npos);
+    EXPECT_NE(after_stop.find("master_offload_queue_oldest_pending_age_ms 0\n"),
               std::string::npos);
 }
 

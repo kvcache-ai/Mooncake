@@ -14,6 +14,17 @@ namespace {
 
 uint64_t TokenOf(const OffloadTaskItem& task) { return task.token.value_or(0); }
 
+uint64_t OffloadTaskBytes(const OffloadTaskItem& task) {
+    return task.size > 0 ? static_cast<uint64_t>(task.size) : 0;
+}
+
+uint64_t SaturatingAdd(uint64_t a, uint64_t b) {
+    if (b > std::numeric_limits<uint64_t>::max() - a) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return a + b;
+}
+
 // Whether `task` is the copy `token` names; 0 names any.
 bool MatchesToken(const OffloadTaskItem& task, uint64_t token) {
     return token == 0 || TokenOf(task) == token;
@@ -46,12 +57,13 @@ LocalSsdTaskDispatcher::ClientTaskQueue::ClientTaskQueue(bool enable_offloading,
       ordered_offloads_(ordered_offloads) {}
 
 ErrorCode LocalSsdTaskDispatcher::ClientTaskQueue::CheckOffloadLocked(
-    const std::string& index, const OffloadEnqueueOptions& options,
-    SteadyClock::time_point now) const {
+    const std::string& index, uint64_t task_bytes,
+    const OffloadEnqueueOptions& options, SteadyClock::time_point now) const {
     if (!enable_offloading_) {
         return ErrorCode::UNABLE_OFFLOADING;
     }
-    if (pending_offloads_.size() >= options.pending_limit) {
+    if (pending_offloads_.size() >= options.pending_limit ||
+        task_bytes > std::numeric_limits<uint64_t>::max() - pending_bytes_) {
         return ErrorCode::KEYS_ULTRA_LIMIT;
     }
     if (options.track && options.max_inflight > 0) {
@@ -80,17 +92,26 @@ void LocalSsdTaskDispatcher::ClientTaskQueue::InsertOffloadLocked(
         }
         CountLocked(task, /*inflight=*/false, /*add=*/true);
     }
-    pending_offloads_.emplace(std::move(index),
-                              PendingOffload{.task = std::move(task),
-                                             .tracked = options.track,
-                                             .counted = counted,
-                                             .expires_at = options.expires_at,
-                                             .seq = ++offload_seq_});
+    const uint64_t bytes = OffloadTaskBytes(task);
+    auto enqueue_order_it =
+        pending_enqueue_times_.emplace(pending_enqueue_times_.end(), now);
+    auto [it, inserted] = pending_offloads_.emplace(
+        std::move(index), PendingOffload{.task = std::move(task),
+                                         .tracked = options.track,
+                                         .counted = counted,
+                                         .expires_at = options.expires_at,
+                                         .seq = ++offload_seq_,
+                                         .enqueue_order_it = enqueue_order_it});
+    if (inserted) {
+        pending_bytes_ += bytes;
+    } else {
+        pending_enqueue_times_.erase(enqueue_order_it);
+    }
 }
 
 void LocalSsdTaskDispatcher::ClientTaskQueue::CountLocked(
     const OffloadTaskItem& task, bool inflight, bool add) {
-    const uint64_t bytes = task.size > 0 ? static_cast<uint64_t>(task.size) : 0;
+    const uint64_t bytes = OffloadTaskBytes(task);
     auto apply = [&](Counts& counts) {
         auto& objects =
             inflight ? counts.inflight_objects : counts.pending_objects;
@@ -114,9 +135,12 @@ void LocalSsdTaskDispatcher::ClientTaskQueue::CountLocked(
 
 void LocalSsdTaskDispatcher::ClientTaskQueue::ErasePendingLocked(
     PendingMap::iterator it) {
+    const uint64_t bytes = OffloadTaskBytes(it->second.task);
     if (it->second.counted) {
         CountLocked(it->second.task, /*inflight=*/false, /*add=*/false);
     }
+    pending_bytes_ = pending_bytes_ >= bytes ? pending_bytes_ - bytes : 0;
+    pending_enqueue_times_.erase(it->second.enqueue_order_it);
     pending_offloads_.erase(it);
 }
 
@@ -178,6 +202,8 @@ LocalSsdTaskDispatcher::ClientTaskQueue::SetOffloadingAndTakePending(
                             .expires_at = entry.expires_at,
                             .detached_source = nullptr});
     }
+    pending_bytes_ = 0;
+    pending_enqueue_times_.clear();
     return tasks;
 }
 
@@ -383,9 +409,11 @@ tl::expected<uint64_t, ErrorCode> LocalSsdTaskDispatcher::EnqueueOffload(
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     const auto now = std::chrono::steady_clock::now();
+    const uint64_t task_bytes = OffloadTaskBytes(task);
     const std::string index = TenantId(task.tenant_id).MakeScopedKey(task.key);
     for (const auto& client : locked->clients) {
-        auto err = client.record->queue.CheckOffloadLocked(index, options, now);
+        auto err = client.record->queue.CheckOffloadLocked(index, task_bytes,
+                                                           options, now);
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
@@ -595,6 +623,30 @@ LocalSsdTaskDispatcher::GetOffloadStates(const TenantId* tenant_id) const {
                                .last_progress = queue.last_progress_});
     }
     return states;
+}
+
+LocalSsdTaskDispatcher::OffloadQueueBacklog
+LocalSsdTaskDispatcher::GetOffloadQueueBacklog() const {
+    OffloadQueueBacklog backlog;
+    auto clients = SnapshotClients();
+    for (const auto& client : clients) {
+        const auto& queue = client.record->queue;
+        MutexLocker lock(&queue.mutex_);
+        if (queue.pending_offloads_.empty()) {
+            continue;
+        }
+        backlog.queued_objects += queue.pending_offloads_.size();
+        backlog.queued_bytes =
+            SaturatingAdd(backlog.queued_bytes, queue.pending_bytes_);
+        if (!queue.pending_enqueue_times_.empty()) {
+            const auto front = queue.pending_enqueue_times_.front();
+            if (!backlog.oldest_enqueued_at.has_value() ||
+                front < *backlog.oldest_enqueued_at) {
+                backlog.oldest_enqueued_at = front;
+            }
+        }
+    }
+    return backlog;
 }
 
 ErrorCode LocalSsdTaskDispatcher::EnqueuePromotion(const UUID& client_id,

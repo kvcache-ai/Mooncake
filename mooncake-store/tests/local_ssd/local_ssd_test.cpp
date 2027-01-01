@@ -1039,6 +1039,237 @@ TEST(LocalSsdTaskDispatcherTest, ConcurrentLifecycleKeepsCountsConsistent) {
         EXPECT_EQ(state.bytes(), 0u);
         EXPECT_EQ(state.detached_sources, 0u);
     }
+    const auto backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 0u);
+    EXPECT_EQ(backlog.queued_bytes, 0u);
+    EXPECT_FALSE(backlog.oldest_enqueued_at.has_value());
+    EXPECT_EQ(backlog.OldestPendingAgeMs(), 0u);
+}
+
+TEST(LocalSsdTaskDispatcherTest, OffloadQueueBacklogTracksEnqueueDrainAndAge) {
+    LocalSsdTaskDispatcher dispatcher;
+    auto empty = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(empty.queued_objects, 0u);
+    EXPECT_EQ(empty.queued_bytes, 0u);
+    EXPECT_FALSE(empty.oldest_enqueued_at.has_value());
+    EXPECT_EQ(empty.OldestPendingAgeMs(), 0u);
+
+    UUID a{110, 1};
+    UUID b{110, 2};
+    ASSERT_TRUE(dispatcher.RegisterClient(a, true) == ErrorCode::OK);
+    ASSERT_TRUE(dispatcher.RegisterClient(b, true) == ErrorCode::OK);
+
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "k1", 4096), Untracked())
+                    .has_value());
+    const auto after_k1 = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_k1.queued_objects, 1u);
+    EXPECT_EQ(after_k1.queued_bytes, 4096u);
+    ASSERT_TRUE(after_k1.oldest_enqueued_at.has_value());
+    EXPECT_EQ(after_k1.OldestPendingAgeMs(*after_k1.oldest_enqueued_at +
+                                          std::chrono::milliseconds(250)),
+              250u);
+    EXPECT_EQ(after_k1.OldestPendingAgeMs(*after_k1.oldest_enqueued_at -
+                                          std::chrono::milliseconds(10)),
+              0u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(
+        Enqueue(dispatcher, {a, b}, Offload("t", "k2", 8192), Counted(10))
+            .has_value());
+    const auto after_k2 = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_k2.queued_objects, 3u);
+    EXPECT_EQ(after_k2.queued_bytes, 4096u + 2 * 8192u);
+    ASSERT_TRUE(after_k2.oldest_enqueued_at.has_value());
+    EXPECT_EQ(*after_k2.oldest_enqueued_at, *after_k1.oldest_enqueued_at);
+
+    // Enqueue that would overflow per-client uint64_t pending_bytes_ is
+    // rejected cleanly so per-client byte accounting stays exact.
+    {
+        LocalSsdTaskDispatcher overflow_dispatcher;
+        UUID c{110, 99};
+        ASSERT_TRUE(overflow_dispatcher.RegisterClient(c, true) ==
+                    ErrorCode::OK);
+        const int64_t kHuge = std::numeric_limits<int64_t>::max();
+        ASSERT_TRUE(Enqueue(overflow_dispatcher, {c}, Offload("t", "h1", kHuge),
+                            Untracked())
+                        .has_value());
+        ASSERT_TRUE(Enqueue(overflow_dispatcher, {c}, Offload("t", "h2", kHuge),
+                            Untracked())
+                        .has_value());
+        EXPECT_TRUE(Enqueue(overflow_dispatcher, {c}, Offload("t", "h3", 2),
+                            Untracked())
+                        .error() == ErrorCode::KEYS_ULTRA_LIMIT);
+        EXPECT_EQ(overflow_dispatcher.GetOffloadQueueBacklog().queued_objects,
+                  2u);
+        EXPECT_EQ(overflow_dispatcher.GetOffloadQueueBacklog().queued_bytes,
+                  static_cast<uint64_t>(kHuge) * 2u);
+        EXPECT_EQ(overflow_dispatcher.RemoveOffloadFromAll(TenantId("t"), "h1"),
+                  1u);
+        EXPECT_EQ(overflow_dispatcher.GetOffloadQueueBacklog().queued_bytes,
+                  static_cast<uint64_t>(kHuge));
+    }
+
+    // Failed all-or-none enqueue (duplicate on client a) must not change
+    // backlog accounting.
+    EXPECT_TRUE(
+        Enqueue(dispatcher, {a, b}, Offload("t", "k1", 9999), Untracked())
+            .error() == ErrorCode::OBJECT_ALREADY_EXISTS);
+    const auto after_rejected = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_rejected.queued_objects, 3u);
+    EXPECT_EQ(after_rejected.queued_bytes, 4096u + 2 * 8192u);
+
+    // Non-positive sizes count as 0 bytes (aligned with CountLocked / #5076).
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "zero", 0), Untracked())
+                    .has_value());
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "neg", -128), Untracked())
+                    .has_value());
+    const auto after_non_pos = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_non_pos.queued_objects, 5u);
+    EXPECT_EQ(after_non_pos.queued_bytes, 4096u + 2 * 8192u);
+
+    // Draining client a leaves only client b's copy of k2 pending, so the
+    // oldest pending timestamp advances past k1.
+    auto drained_a = dispatcher.SetOffloadingAndTakePending(a, true);
+    ASSERT_TRUE(drained_a.has_value());
+    EXPECT_EQ(drained_a->size(), 4u);
+    const auto after_drain_a = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_drain_a.queued_objects, 1u);
+    EXPECT_EQ(after_drain_a.queued_bytes, 8192u);
+    ASSERT_TRUE(after_drain_a.oldest_enqueued_at.has_value());
+    EXPECT_GT(*after_drain_a.oldest_enqueued_at, *after_k1.oldest_enqueued_at);
+
+    // Draining client b with offloading disabled also returns backlog to zero.
+    auto drained_b = dispatcher.SetOffloadingAndTakePending(b, false);
+    ASSERT_TRUE(drained_b.has_value());
+    EXPECT_EQ(drained_b->size(), 1u);
+    const auto after_drain_b = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(after_drain_b.queued_objects, 0u);
+    EXPECT_EQ(after_drain_b.queued_bytes, 0u);
+    EXPECT_FALSE(after_drain_b.oldest_enqueued_at.has_value());
+    EXPECT_EQ(after_drain_b.OldestPendingAgeMs(), 0u);
+}
+
+TEST(LocalSsdTaskDispatcherTest,
+     OffloadQueueBacklogTracksCancellationCompletionExpiryAndUnmount) {
+    LocalSsdTaskDispatcher dispatcher;
+    UUID a{111, 1};
+    UUID b{111, 2};
+    ASSERT_TRUE(dispatcher.RegisterClient(a, true) == ErrorCode::OK);
+    ASSERT_TRUE(dispatcher.RegisterClient(b, true) == ErrorCode::OK);
+
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "k1", 1000), Untracked())
+                    .has_value());
+    const auto t1 = *dispatcher.GetOffloadQueueBacklog().oldest_enqueued_at;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(
+        Enqueue(dispatcher, {a, b}, Offload("t", "k2", 2000), Untracked())
+            .has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "k3", 3000), Untracked())
+                    .has_value());
+
+    // Cancelling the newest entry keeps the oldest timestamp unchanged.
+    EXPECT_EQ(dispatcher.RemoveOffloadFromAll(TenantId("t"), "k3"), 1u);
+    auto backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 3u);
+    EXPECT_EQ(backlog.queued_bytes, 5000u);
+    ASSERT_TRUE(backlog.oldest_enqueued_at.has_value());
+    EXPECT_EQ(*backlog.oldest_enqueued_at, t1);
+
+    // Partial-failure atomic cancel must leave backlog unchanged.
+    EXPECT_FALSE(
+        dispatcher.CancelOffloadsIfAllPending({a, b}, TenantId("t"), "k1"));
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 3u);
+
+    // Cancelling the oldest entry advances oldest_enqueued_at to k2.
+    EXPECT_TRUE(
+        dispatcher.CancelOffloadsIfAllPending({a}, TenantId("t"), "k1"));
+    backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 2u);
+    EXPECT_EQ(backlog.queued_bytes, 4000u);
+    ASSERT_TRUE(backlog.oldest_enqueued_at.has_value());
+    EXPECT_GT(*backlog.oldest_enqueued_at, t1);
+
+    // Cancel remaining mirrors of k2 -> backlog returns to zero.
+    EXPECT_TRUE(
+        dispatcher.CancelOffloadsIfAllPending({a, b}, TenantId("t"), "k2"));
+    backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 0u);
+    EXPECT_EQ(backlog.queued_bytes, 0u);
+    EXPECT_FALSE(backlog.oldest_enqueued_at.has_value());
+
+    // DetachOffloadSource drops a still-pending tracked task cleanly.
+    auto det_token =
+        Enqueue(dispatcher, {a}, Offload("t", "det", 4096), Counted(10));
+    ASSERT_TRUE(det_token.has_value());
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 4096u);
+    std::weak_ptr<int> watch;
+    auto detached = dispatcher.DetachOffloadSource(
+        std::span<const UUID>(&a, 1), TenantId("t"), "det", *det_token,
+        FakeSource(watch), Clock::time_point{});
+    EXPECT_EQ(detached.dropped, 1u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    // Repeated completion reports (early pending and post-drain in-flight) are
+    // idempotent and never underflow backlog accounting.
+    auto early_token =
+        Enqueue(dispatcher, {a}, Offload("t", "early", 512), Counted(10));
+    ASSERT_TRUE(early_token.has_value());
+    EXPECT_TRUE(
+        dispatcher.CompleteOffload(a, TenantId("t"), "early", *early_token));
+    EXPECT_FALSE(
+        dispatcher.CompleteOffload(a, TenantId("t"), "early", *early_token));
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    auto flying_token =
+        Enqueue(dispatcher, {a}, Offload("t", "fly", 1024), Counted(10));
+    ASSERT_TRUE(flying_token.has_value());
+    ASSERT_TRUE(dispatcher.SetOffloadingAndTakePending(a, true).has_value());
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 0u);
+    EXPECT_TRUE(
+        dispatcher.CompleteOffload(a, TenantId("t"), "fly", *flying_token));
+    EXPECT_FALSE(
+        dispatcher.CompleteOffload(a, TenantId("t"), "fly", *flying_token));
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    // Expired pending tracked tasks are reclaimed by ReapExpiredOffloads.
+    auto exp_opts = Counted(10, {}, Clock::now() - std::chrono::seconds(1));
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "exp", 256), exp_opts)
+                    .has_value());
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 1u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 256u);
+    EXPECT_EQ(dispatcher.ReapExpiredOffloads(Clock::now()).size(), 1u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 0u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 0u);
+
+    // Client unmount drops only the unregistered client's pending entries and
+    // updates oldest_enqueued_at to the remaining client's oldest task.
+    ASSERT_TRUE(Enqueue(dispatcher, {a}, Offload("t", "u1", 1111), Untracked())
+                    .has_value());
+    const auto t_u1 = *dispatcher.GetOffloadQueueBacklog().oldest_enqueued_at;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(Enqueue(dispatcher, {b}, Offload("t", "u2", 2222), Untracked())
+                    .has_value());
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_objects, 2u);
+    EXPECT_EQ(dispatcher.GetOffloadQueueBacklog().queued_bytes, 3333u);
+
+    ASSERT_TRUE(dispatcher.UnregisterClient(a).has_value());
+    backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 1u);
+    EXPECT_EQ(backlog.queued_bytes, 2222u);
+    ASSERT_TRUE(backlog.oldest_enqueued_at.has_value());
+    EXPECT_GT(*backlog.oldest_enqueued_at, t_u1);
+
+    ASSERT_TRUE(dispatcher.UnregisterClient(b).has_value());
+    backlog = dispatcher.GetOffloadQueueBacklog();
+    EXPECT_EQ(backlog.queued_objects, 0u);
+    EXPECT_EQ(backlog.queued_bytes, 0u);
+    EXPECT_FALSE(backlog.oldest_enqueued_at.has_value());
+    EXPECT_EQ(backlog.OldestPendingAgeMs(), 0u);
 }
 
 TEST(LocalSsdMountLockTest, MovingOverHeldGuardReleasesPreviousClient) {

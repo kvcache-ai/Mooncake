@@ -1639,6 +1639,11 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     return snapshot;
 }
 
+LocalSsdTaskDispatcher::OffloadQueueBacklog
+MasterService::GetOffloadQueueBacklog() const {
+    return local_ssd_task_dispatcher_.GetOffloadQueueBacklog();
+}
+
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
     // Reject writer backpressure before installing a segment. Otherwise the
