@@ -167,7 +167,17 @@ class ShmTransport : public Transport {
 
     Status relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                        uint64_t target_id,
-                                       MappingPin* pin = nullptr);
+                                       MappingPin* pin = nullptr,
+                                       uint64_t* remote_base = nullptr,
+                                       uint64_t* remote_span = nullptr);
+    struct BatchMap {
+        uint64_t target_id = 0;
+        uint64_t base = 0;
+        uint64_t span = 0;
+        MappingPin pin;
+    };
+    Status translateBatchAddress(const TransferRequest& request, uint64_t& dest,
+                                 std::vector<BatchMap>& maps);
 
     static bool tryResolve(const RelocateMap& relocate_map, uint64_t& dest_addr,
                            uint64_t length, const std::string& shm_name,

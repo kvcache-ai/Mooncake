@@ -71,6 +71,15 @@ class ShmTransportTestPeer {
                                                      target_id);
     }
 
+    using BatchMappings = std::vector<ShmTransport::BatchMap>;
+
+    static Status translate(ShmTransport& transport,
+                            const Transport::TransferRequest& request,
+                            uint64_t& address, BatchMappings& mappings) {
+        address = request.target_offset;
+        return transport.translateBatchAddress(request, address, mappings);
+    }
+
     static Status relocatePinned(
         ShmTransport& transport, uint64_t& address, uint64_t length,
         Transport::SegmentID target_id,
@@ -589,6 +598,69 @@ TEST(ShmTransportTest, RelocateCopySurvivesConcurrentCap) {
     copier.join();
     pin.reset();
     EXPECT_EQ(static_cast<unsigned char*>(files.front()->addr())[0], 0x5a);
+}
+
+TEST(ShmTransportTest, BatchReusesPinAndChecksEveryRange) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile file(page_size);
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    addPeerSegment(*metadata, file.name(), kRemoteAddress, page_size);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    Transport::TransferRequest req{};
+    req.target_id = kPeerSegmentId;
+    req.target_offset = kRemoteAddress;
+    req.length = 1;
+    ShmTransportTestPeer::BatchMappings mappings;
+    uint64_t first, last;
+    ASSERT_TRUE(
+        ShmTransportTestPeer::translate(transport, req, first, mappings).ok());
+    req.target_offset += page_size - 1;
+    ASSERT_TRUE(
+        ShmTransportTestPeer::translate(transport, req, last, mappings).ok());
+    EXPECT_EQ(last, first + page_size - 1);
+    EXPECT_EQ(mappings.size(), 1u);
+    req.length = 2;
+    EXPECT_FALSE(
+        ShmTransportTestPeer::translate(transport, req, last, mappings).ok());
+}
+
+TEST(ShmTransportTest, BatchRevalidatesReplacementAtSameAddress) {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile first(page_size, "first");
+    ScopedShmFile second(page_size, "second");
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    addPeerSegment(*metadata, first.name(), kRemoteAddress, page_size);
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    char value = 'a';
+    Transport::TransferRequest req{};
+    req.opcode = Transport::TransferRequest::WRITE;
+    req.source = &value;
+    req.target_id = kPeerSegmentId;
+    req.target_offset = kRemoteAddress;
+    req.length = 1;
+    auto next = req;
+    ++next.target_offset;
+    for (auto* file : {&first, &second}) {
+        addPeerSegment(*metadata, file->name(), kRemoteAddress, page_size);
+        auto batch = transport.allocateBatchID(2);
+        ASSERT_NE(batch, static_cast<Transport::BatchID>(ERR_MEMORY));
+        ASSERT_TRUE(transport.submitTransfer(batch, {req, next}).ok());
+        for (size_t i = 0; i < 2; ++i) {
+            Transport::TransferStatus status;
+            ASSERT_TRUE(transport.getTransferStatus(batch, i, status).ok());
+            ASSERT_EQ(status.s, Transport::TransferStatusEnum::COMPLETED);
+        }
+        ASSERT_TRUE(transport.freeBatchID(batch).ok());
+        value = 'b';
+    }
+    EXPECT_EQ(std::string(static_cast<char*>(first.addr()), 2), "aa");
+    EXPECT_EQ(std::string(static_cast<char*>(second.addr()), 2), "bb");
 }
 
 TEST(ShmTransportTest, SubmitIsAllOrNothingWhenRelocateFailsMidBatch) {
