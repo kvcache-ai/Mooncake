@@ -990,6 +990,54 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
 }
 
+TEST_F(TransferTaskTest, ConcurrentRemoteTransferWaitsCompleteCleanly) {
+    ScopedEnvVar memcpy_disabled("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar tent_config("MC_TENT_CONF", nullptr);
+    constexpr size_t kThreads = 8;
+    constexpr size_t kSize = 64 * 1024;
+    std::vector<char> remote(kThreads * kSize, 'C');
+    std::vector<char> local(kThreads * kSize, 0);
+    TransferEngine client(false), server(false);
+    ASSERT_EQ(client.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    ASSERT_EQ(server.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0, "tcp"), 0);
+    if (!client.isUsingTent()) {
+        ASSERT_NE(client.installTransport("tcp", nullptr), nullptr);
+        ASSERT_NE(server.installTransport("tcp", nullptr), nullptr);
+    }
+    ASSERT_EQ(client.registerLocalMemory(local.data(), local.size(), "cpu:0"),
+              0);
+    ASSERT_EQ(server.registerLocalMemory(remote.data(), remote.size(), "cpu:0"),
+              0);
+
+    std::shared_ptr<StorageBackend> backend;
+    TransferSubmitter submitter(client, backend, client.getLocalIpAndPort());
+    std::vector<std::thread> threads;
+    std::vector<ErrorCode> results(kThreads, ErrorCode::TRANSFER_FAIL);
+    for (size_t i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+            MemoryDescriptor memory;
+            memory.buffer_descriptor.buffer_address_ =
+                reinterpret_cast<uintptr_t>(remote.data() + i * kSize);
+            memory.buffer_descriptor.size_ = kSize;
+            memory.buffer_descriptor.transport_endpoint_ =
+                server.getLocalIpAndPort();
+            memory.buffer_descriptor.protocol_ = "tcp";
+            Replica::Descriptor replica;
+            replica.descriptor_variant = memory;
+            replica.status = ReplicaStatus::COMPLETE;
+            std::vector<Slice> slices{{local.data() + i * kSize, kSize}};
+            auto future =
+                submitter.submit(replica, slices, TransferRequest::READ);
+            if (future) results[i] = future->get();
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (auto rc : results) EXPECT_EQ(rc, ErrorCode::OK);
+    EXPECT_EQ(local, remote);
+    EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
+    EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
+}
+
 // Test TransferStrategy enum and stream operator
 TEST_F(TransferTaskTest, TransferStrategyEnum) {
     // Test enum values

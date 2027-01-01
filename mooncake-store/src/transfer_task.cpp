@@ -9,10 +9,14 @@
 #include <cerrno>
 #include <cstring>
 #include <cstdlib>
+#include <algorithm>
+#include <chrono>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+#include "config.h"
 #include "config/transfer_submitter_config.h"
 #include "config/nof_debug_config.h"
 #include "config/fileread_worker_pool_config.h"
@@ -1058,11 +1062,30 @@ void TransferEngineOperationState::wait_for_completion() {
         }
         return;
     }
+#else
+    // Classic counter-eligible batches advance finished_task_count and wake
+    // completion_cv when all submitted tasks reach terminal state. Park here
+    // instead of spinning at 100% CPU, then fall through to check_task_status()
+    // so non-EDC per-task completion flags, failed_task_ids_, and metrics are
+    // settled identically.
+    if (!engine_.isUsingTent() && globalConfig().slice_timeout <= 0) {
+        const int64_t remaining_ms =
+            timeout_milliseconds - (getCurrentTimeInMilli() - start_ts_);
+        Transport::toBatchDesc(batch_id_).waitForCompletionCounter(
+            remaining_ms);
+    }
 #endif
     VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
 
+    constexpr uint32_t kYieldIterations = 8;
+    constexpr auto kInitialPollInterval = std::chrono::microseconds(10);
+    constexpr auto kMaxPollInterval = std::chrono::microseconds(500);
+    uint32_t poll_iter = 0;
+    auto poll_interval = kInitialPollInterval;
+
     while (true) {
-        if (getCurrentTimeInMilli() - start_ts_ > timeout_milliseconds) {
+        const int64_t elapsed_ms = getCurrentTimeInMilli() - start_ts_;
+        if (elapsed_ms > timeout_milliseconds) {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
@@ -1079,17 +1102,36 @@ void TransferEngineOperationState::wait_for_completion() {
             return;
         }
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        check_task_status();
-        if (result_.has_value()) {
-            VLOG(1) << "Transfer engine operation completed for batch "
-                    << batch_id_
-                    << " with result: " << static_cast<int>(result_.value());
-            break;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            check_task_status();
+            if (result_.has_value()) {
+                VLOG(1) << "Transfer engine operation completed for batch "
+                        << batch_id_ << " with result: "
+                        << static_cast<int>(result_.value());
+                break;
+            }
         }
-        // Continue polling
+        // Continue polling with bounded backoff so non-event-eligible
+        // transports (e.g. TCP, TENT, slice_timeout > 0) do not starve CPU
+        // under high concurrency.
         VLOG(1) << "Transfer engine operation still pending for batch "
                 << batch_id_;
+        if (poll_iter < kYieldIterations) {
+            ++poll_iter;
+            std::this_thread::yield();
+        } else {
+            const int64_t remaining_ms = timeout_milliseconds - elapsed_ms;
+            if (remaining_ms > 0) {
+                const auto delay =
+                    (remaining_ms < 1000)
+                        ? std::min(poll_interval, std::chrono::microseconds(
+                                                      remaining_ms * 1000))
+                        : poll_interval;
+                std::this_thread::sleep_for(delay);
+            }
+            poll_interval = std::min(poll_interval * 2, kMaxPollInterval);
+        }
     }
 }
 
