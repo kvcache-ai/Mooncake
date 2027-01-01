@@ -175,5 +175,47 @@ TEST(Crc32cTest, IncrementalExtendMatchesOneShot) {
     }
 }
 
+// Exercise exact boundaries around the 3-way SSE4.2 short (768 B) and long
+// (12 KiB) strides, plus multi-KiB incremental slices like OffsetAllocator
+// header + key + value chunks.
+TEST(Crc32cTest, MatchesReferenceAroundThreeWayStrideBoundaries) {
+    constexpr size_t kBufSize = 40 * 1024;
+    const auto bytes = RandomBytes(kBufSize + 8, 5);
+    const auto impls = Implementations();
+
+    std::vector<size_t> lengths;
+    for (size_t base : {size_t{768}, size_t{1536}, size_t{12288},
+                        size_t{12288 + 768}, size_t{24576}}) {
+        for (size_t len = base - 16; len <= base + 16; ++len) {
+            lengths.push_back(len);
+        }
+    }
+    for (size_t offset = 0; offset < 8; ++offset) {
+        for (size_t len : lengths) {
+            const uint8_t* p = bytes.data() + offset;
+            const uint32_t expected = ReferenceValue(p, len);
+            for (const auto& impl : impls) {
+                ASSERT_EQ(ValueOf(impl, p, len), expected)
+                    << impl.name << ": offset " << offset << " len " << len;
+            }
+        }
+    }
+
+    // Multi-KiB incremental streaming across stride boundaries.
+    const uint32_t full_expected = ReferenceValue(bytes.data(), kBufSize);
+    const std::vector<size_t> splits = {20, 37, 13000, 900, 12288, 768, 13947};
+    for (const auto& impl : impls) {
+        SCOPED_TRACE(impl.name);
+        uint32_t state = 0xFFFFFFFFu;
+        size_t pos = 0;
+        for (size_t piece : splits) {
+            state = impl.extend(state, bytes.data() + pos, piece);
+            pos += piece;
+        }
+        ASSERT_EQ(pos, kBufSize);
+        EXPECT_EQ(state ^ 0xFFFFFFFFu, full_expected);
+    }
+}
+
 }  // namespace
 }  // namespace mooncake
