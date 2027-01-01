@@ -95,6 +95,25 @@ class BucketReclaimTest : public ::testing::Test {
     std::unique_ptr<BucketStorageBackend> backend_;
 };
 
+TEST_F(BucketReclaimTest, ReclaimCandidateBatchLimitsUnmappedBuckets) {
+    const std::string value(4096, 'a');
+    const auto first =
+        Offload({{"stale1", value}, {"stale2", value}, {"stale3", value}});
+    const auto second = Offload({{"live", value}});
+    ASSERT_GT(second, first);
+    backend_->UnmapKeys({{first, {"stale1", "stale2", "stale3"}}});
+
+    const auto batch = backend_->GetReclaimCandidates(second, 2);
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch.front().first, first);
+    EXPECT_TRUE(batch.front().second.empty());
+
+    const auto next = backend_->GetReclaimCandidates(first, 2);
+    ASSERT_EQ(next.size(), 1u);
+    EXPECT_EQ(next.front().first, second);
+    EXPECT_EQ(next.front().second, std::vector<std::string>({"live"}));
+}
+
 TEST_F(BucketReclaimTest, PartiallyDeadBucketStays) {
     const std::string v1(4096, 'a'), v2(4096, 'b');
     const int64_t bucket_id = Offload({{"k1", v1}, {"k2", v2}});
