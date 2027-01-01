@@ -6,13 +6,17 @@
 #include "etcd_helper.h"
 #endif
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +27,15 @@
 #include <unistd.h>
 
 namespace mooncake {
+
+class ShardedTenantQuotaTableTestPeer {
+   public:
+    static std::unique_lock<std::mutex> LockSecondShard(
+        ShardedTenantQuotaTable<2>& table) {
+        return std::unique_lock<std::mutex>(table.shards_[1].mutex);
+    }
+};
+
 namespace {
 
 #ifdef STORE_USE_ETCD
@@ -471,6 +484,105 @@ TEST(TenantQuotaTableTest, OverflowChecksDoNotWrapAccounting) {
 
     auto snapshot = Snapshot(table, "tenant-a");
     EXPECT_EQ(snapshot.charged_bytes, max);
+}
+
+TEST(ShardedTenantQuotaTableTest,
+     BulkPolicyUpdatePreservesAdmissionAndDefersIncreases) {
+    ShardedTenantQuotaTable<2> table;
+    std::array<std::vector<TenantId>, 2> tenants;
+    for (int i = 0; i < 100; ++i) {
+        const TenantId id("tenant-" + std::to_string(i));
+        tenants[TenantIdHash{}(id) % tenants.size()].push_back(id);
+    }
+    ASSERT_GE(tenants[0].size(), 5u);
+    ASSERT_FALSE(tenants[1].empty());
+    const auto& reduced = tenants[0][0];
+    const auto& unchanged = tenants[0][1];
+    const auto& increased = tenants[0][2];
+    const auto& removed = tenants[0][3];
+    const auto& added = tenants[0][4];
+    const auto& donor = tenants[1][0];
+
+    // Both policy sets request twice the capacity. The new limits cannot
+    // all take effect on shard 0 until shard 1 gives up its 20 bytes.
+    constexpr uint64_t kCapacity = 100;
+    ASSERT_TRUE(table.ApplyTenantPolicies({{reduced, 80},
+                                           {unchanged, 40},
+                                           {increased, 20},
+                                           {removed, 20},
+                                           {donor, 40}},
+                                          kCapacity));
+    auto* writer = table.GetOrCreateTenantHandle(unchanged);
+    auto* shrinking = table.GetOrCreateTenantHandle(reduced);
+    auto* growing = table.GetOrCreateTenantHandle(increased);
+    auto* retiring = table.GetOrCreateTenantHandle(removed);
+    auto* other_shard = table.GetOrCreateTenantHandle(donor);
+    ASSERT_TRUE(shrinking->TryCharge(30));
+    ASSERT_TRUE(retiring->TryCharge(1));
+
+    const TenantQuotaPolicyMap policies{
+        {reduced, 40}, {unchanged, 40}, {increased, 80}, {added, 40}};
+    // On an assertion failure, release shard 1 before joining either task.
+    std::future<TenantQuotaResult> update;
+    std::future<void> probe;
+    {
+        auto blocked = ShardedTenantQuotaTableTestPeer::LockSecondShard(table);
+        update = std::async(std::launch::async, [&] {
+            return table.ApplyTenantPolicies(policies, kCapacity);
+        });
+        probe = std::async(std::launch::async, [&] {
+            // Registration is visible under shard 0's mutex only after its
+            // first pass. Admission for the new tenant must still be closed.
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!table.IsTenantRegistered(added)) {
+                ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+                std::this_thread::yield();
+            }
+
+            auto begun = writer->BeginWrite();
+            EXPECT_TRUE(begun);
+            auto charged = writer->TryCharge(1);
+            EXPECT_TRUE(charged);
+            if (charged) {
+                EXPECT_TRUE(writer->Release(1));
+            }
+            if (begun) {
+                writer->EndWrite();
+            }
+            EXPECT_EQ(writer->EffectiveQuotaBytes(), 20u);
+            EXPECT_FALSE(shrinking->AdmissionClosed());
+            EXPECT_EQ(shrinking->EffectiveQuotaBytes(), 20u);
+            EXPECT_EQ(shrinking->ChargedBytes(), 30u);
+            EXPECT_TRUE(Snapshot(table, reduced.value()).over_quota);
+            const auto refused = shrinking->TryCharge(1);
+            ASSERT_FALSE(refused);
+            EXPECT_EQ(refused.error().error, TenantQuotaError::kQuotaExceeded);
+            EXPECT_EQ(Snapshot(table, increased.value()).requested_quota_bytes,
+                      80u);
+            EXPECT_FALSE(growing->AdmissionClosed());
+            EXPECT_EQ(growing->EffectiveQuotaBytes(), 10u);
+            EXPECT_TRUE(retiring->AdmissionClosed());
+            EXPECT_FALSE(table.IsTenantRegistered(removed));
+            EXPECT_EQ(retiring->EffectiveQuotaBytes(), 0u);
+            EXPECT_EQ(retiring->ChargedBytes(), 1u);
+            EXPECT_TRUE(
+                table.GetOrCreateTenantHandle(added)->AdmissionClosed());
+            EXPECT_EQ(other_shard->EffectiveQuotaBytes(), 20u);
+        });
+        ASSERT_EQ(probe.wait_for(std::chrono::seconds(10)),
+                  std::future_status::ready);
+        probe.get();
+    }
+    ASSERT_TRUE(update.get());
+    EXPECT_EQ(table.GetTenantPolicies(), policies);
+    EXPECT_EQ(SumEffectiveQuotas(table), kCapacity);
+    EXPECT_FALSE(growing->AdmissionClosed());
+    EXPECT_EQ(growing->EffectiveQuotaBytes(), 40u);
+    EXPECT_TRUE(other_shard->AdmissionClosed());
+    auto* opened = table.GetOrCreateTenantHandle(added);
+    EXPECT_FALSE(opened->AdmissionClosed());
+    EXPECT_EQ(opened->EffectiveQuotaBytes(), 20u);
 }
 
 TEST(ShardedTenantQuotaTableTest, ConcurrentChargeNeverExceedsQuota) {

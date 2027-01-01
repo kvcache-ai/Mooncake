@@ -42,6 +42,8 @@ class ShardedTenantQuotaTable {
                                    uint64_t allocatable_capacity_bytes);
 
    private:
+    friend class ShardedTenantQuotaTableTestPeer;
+
     struct Shard {
         mutable std::mutex mutex;
         TenantQuotaTable table;

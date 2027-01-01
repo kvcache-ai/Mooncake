@@ -141,6 +141,10 @@ class TenantQuotaTable {
     static std::map<TenantId, uint64_t> BuildEffectiveQuotaAssignments(
         const std::vector<TenantQuotaSnapshot>& tenants,
         uint64_t allocatable_capacity_bytes);
+    void StageTenantPolicies(const TenantQuotaPolicyMap& policies,
+                             const std::map<TenantId, uint64_t>& shard_quotas);
+    void PublishQuotaIncreases(
+        const std::map<TenantId, uint64_t>& shard_quotas);
     void ApplyEffectiveQuotas(
         const std::map<TenantId, uint64_t>& effective_quotas);
 
