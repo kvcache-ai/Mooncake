@@ -5276,6 +5276,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
             results.emplace(key, std::move(replica_list));
             metadata.GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
+            metadata.MarkRead();
         }
     }
 
@@ -5340,6 +5341,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     MasterMetricManager::instance().inc_valid_get_nums();
     // Grant the lease while the key still protects the advertised replicas.
     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    metadata.MarkRead();
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -7644,6 +7646,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     !restore_missing_bucket_dfs) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    metadata.ClearRead();
                     if (metadata.data_type == ObjectDataType::KVCACHE ||
                         allocation_config.data_type ==
                             ObjectDataType::KVCACHE) {
@@ -10809,6 +10812,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         // DRAM replica survives until the follow-up get() arrives.
         metadata.GrantReadLease(
             std::chrono::milliseconds(default_kv_lease_ttl_));
+        metadata.MarkRead();
     }
     return {};
 }
@@ -12732,14 +12736,15 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
                     std::make_unique<std::unordered_set<std::string>>();
             }
             candidate.failed_targets->insert(std::move(active_task.target));
-            job.plan->ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(*job.plan, std::move(candidate));
             continue;
         }
         const bool failed =
             (status == TaskStatus::FAILED && !target_allocation_failed) ||
             (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
         if (failed && RecordDrainFailure(job, candidate)) {
-            job.plan->ready.push_back(std::move(candidate));
+            // Give the failure time to clear before the move is retried.
+            DelayDrainCandidate(*job.plan, std::move(candidate), false);
         } else if (job.plan) {
             --job.plan->sources[candidate.source_index].outstanding;
         }
@@ -12778,6 +12783,20 @@ void MasterService::DelayDrainCandidate(DrainPlan& plan,
     candidate.blocked = blocked;
     plan.blocked_units += blocked;
     plan.delayed.push_back(std::move(candidate));
+}
+
+void MasterService::RequeueDrainCandidate(DrainPlan& plan,
+                                          DrainCandidate candidate) {
+    plan.ready.push_back(std::move(candidate));
+    std::push_heap(plan.ready.begin(), plan.ready.end(), LowerDrainPriority);
+}
+
+MasterService::DrainPriority MasterService::GetDrainPriority(
+    const ObjectMetadata& metadata) const {
+    if (metadata.ReadSinceWritten()) {
+        return {true, metadata.EvictionDeadline()};
+    }
+    return {false, metadata.put_start_time};
 }
 
 tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
@@ -12847,9 +12866,20 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
             (plan.delayed.empty() || plan.delayed.front().retry_at > now)) {
             break;
         }
-        auto& queue = plan.ready.empty() ? plan.delayed : plan.ready;
-        auto candidate = std::move(queue.front());
-        queue.pop_front();
+        // Due retries run only once ready is empty, whatever their priority,
+        // so candidates waiting to retry do not take slots from the rest.
+        auto candidate = [&] {
+            if (plan.ready.empty()) {
+                auto due = std::move(plan.delayed.front());
+                plan.delayed.pop_front();
+                return due;
+            }
+            std::pop_heap(plan.ready.begin(), plan.ready.end(),
+                          LowerDrainPriority);
+            auto top = std::move(plan.ready.back());
+            plan.ready.pop_back();
+            return top;
+        }();
         plan.blocked_units -= candidate.blocked;
         candidate.blocked = false;
 
@@ -12883,7 +12913,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         const auto error = task_id.error();
         if (error == ErrorCode::OBJECT_NOT_FOUND) {
             // The key changed after planning. Revalidate it on the ready queue.
-            plan.ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(plan, std::move(candidate));
             continue;
         }
         const bool blocked =
@@ -12911,6 +12941,7 @@ std::vector<bool> MasterService::ScanDrainSources(
         sources_by_name.emplace(job.request.segments[index], index);
     }
     std::vector<bool> has_exhausted(plan.sources.size(), false);
+    const size_t queued_before_walk = plan.ready.size();
 
     std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
     // Include first writes whose namespace has no published objects yet.
@@ -12943,11 +12974,17 @@ std::vector<bool> MasterService::ScanDrainSources(
                         source.exhausted_attempts.erase(failed);
                     }
                 }
-                plan.ready.push_back({tenant_id, object.ref(), index});
+                plan.ready.push_back({tenant_id, object.ref(), index,
+                                      GetDrainPriority(object.metadata())});
                 ++source.outstanding;
             }
         }
     });
+    lock.unlock();
+    if (plan.ready.size() > queued_before_walk) {
+        std::make_heap(plan.ready.begin(), plan.ready.end(),
+                       LowerDrainPriority);
+    }
     return has_exhausted;
 }
 
