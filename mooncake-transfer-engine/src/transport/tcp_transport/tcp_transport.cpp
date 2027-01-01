@@ -722,7 +722,11 @@ int TcpTransport::registerLocalMemory(void* addr, size_t length,
                                       const std::string& location,
                                       bool remote_accessible,
                                       bool update_metadata) {
-    (void)remote_accessible;
+    if (!remote_accessible) {
+        std::lock_guard<std::mutex> lock(local_only_memory_mutex_);
+        local_only_memory_addrs_.insert(reinterpret_cast<uint64_t>(addr));
+        return 0;
+    }
     BufferDesc buffer_desc;
     buffer_desc.name = local_server_name_;
     buffer_desc.addr = (uint64_t)addr;
@@ -730,10 +734,21 @@ int TcpTransport::registerLocalMemory(void* addr, size_t length,
 #ifdef ENABLE_MULTI_PROTOCOL
     buffer_desc.protocol = "tcp";
 #endif
-    return metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
+    int ret = metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
+    if (ret == 0) {
+        std::lock_guard<std::mutex> lock(local_only_memory_mutex_);
+        local_only_memory_addrs_.erase(reinterpret_cast<uint64_t>(addr));
+    }
+    return ret;
 }
 
 int TcpTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
+    {
+        std::lock_guard<std::mutex> lock(local_only_memory_mutex_);
+        if (local_only_memory_addrs_.count(reinterpret_cast<uint64_t>(addr))) {
+            return 0;
+        }
+    }
     // Remove only the descs this transport published. Under multi-protocol
     // the protocol field is authoritative; otherwise ours are the entries
     // without a serialized IPC handle.
@@ -746,6 +761,11 @@ int TcpTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
 #endif
         };
     return metadata_->removeLocalMemoryBuffer(addr, own_desc, update_metadata);
+}
+
+void TcpTransport::clearSkipRegistration(void* addr) {
+    std::lock_guard<std::mutex> lock(local_only_memory_mutex_);
+    local_only_memory_addrs_.erase(reinterpret_cast<uint64_t>(addr));
 }
 
 int TcpTransport::registerLocalMemoryBatch(
