@@ -11,9 +11,13 @@ import pytest
 from mooncake.compression import (
     BatchSlicer,
     BoundedSlotPool,
+    FormatMismatchError,
+    PD_PROTOCOL_VERSION,
     QuarantinedSlotError,
     ReceiveCredits,
     clear_traceback,
+    negotiate_pd_peer,
+    validate_pd_frame_header,
 )
 
 
@@ -137,3 +141,84 @@ def test_interrupted_drain_waits_for_completion():
         with pytest.raises(KeyboardInterrupt):
             _drain(fut)
     assert fut.done()
+
+
+def test_validate_pd_frame_header_rejects_missing_and_malformed_fields() -> None:
+    pool = BoundedSlotPool(2)
+    base = {
+        "version": PD_PROTOCOL_VERSION,
+        "epoch": "e1",
+        "profile": "p1",
+        "slot_id": 0,
+        "lengths": [8, 4],
+    }
+
+    missing_slot = {k: v for k, v in base.items() if k != "slot_id"}
+    with pytest.raises(FormatMismatchError, match="slot_id"):
+        validate_pd_frame_header(
+            missing_slot,
+            expected_epoch="e1",
+            expected_profiles=("p1",),
+            slot_pool=pool,
+            slot_capacities=(16, 16),
+        )
+
+    for bad_slot in (None, "0", "bad", 1.5, False, True, []):
+        with pytest.raises(FormatMismatchError, match="slot_id"):
+            validate_pd_frame_header(
+                {**base, "slot_id": bad_slot},
+                expected_epoch="e1",
+                expected_profiles=("p1",),
+                slot_pool=pool,
+                slot_capacities=(16, 16),
+            )
+
+    for bad_lengths in (None, 8, "12", b"12", ["bad"], [8.5], [True], [None]):
+        with pytest.raises(FormatMismatchError, match="lengths"):
+            validate_pd_frame_header(
+                {**base, "lengths": bad_lengths},
+                expected_epoch="e1",
+                expected_profiles=("p1",),
+                slot_pool=pool,
+                slot_capacities=(16, 16),
+            )
+
+
+def test_negotiate_pd_peer_rejects_non_positive_or_malformed_fields() -> None:
+    base = {
+        "version": PD_PROTOCOL_VERSION,
+        "profile": "p1",
+        "execution": "decode",
+        "page_size": 16,
+        "slots": [{"ptrs": [4096], "capacities": [64]}],
+    }
+
+    for bad_page_size in (None, 0, -16, "16", "bad", 1.5, False, True, []):
+        reg = (
+            {k: v for k, v in base.items() if k != "page_size"}
+            if bad_page_size is None
+            else {**base, "page_size": bad_page_size}
+        )
+        with pytest.raises(FormatMismatchError, match="page_size"):
+            negotiate_pd_peer(("p1",), reg, local_role="encode")
+
+    for bad_alts in (None, 123, "p2", b"p2", {"p2": {}}):
+        with pytest.raises(FormatMismatchError, match="alternatives"):
+            negotiate_pd_peer(
+                ("p1",), {**base, "alternatives": bad_alts}, local_role="encode"
+            )
+
+    for bad_slots in (
+        [{"ptrs": None, "capacities": [64]}],
+        [{"ptrs": "4096", "capacities": [64]}],
+        [{"ptrs": ["bad"], "capacities": [64]}],
+        [{"ptrs": [True], "capacities": [64]}],
+        [{"ptrs": [4096.0], "capacities": [64]}],
+        [{"ptrs": [4096], "capacities": None}],
+        [{"ptrs": [4096], "capacities": "64"}],
+        [{"ptrs": [4096], "capacities": [False]}],
+    ):
+        with pytest.raises(FormatMismatchError):
+            negotiate_pd_peer(
+                ("p1",), {**base, "slots": bad_slots}, local_role="encode"
+            )
