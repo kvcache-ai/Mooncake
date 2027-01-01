@@ -594,6 +594,9 @@ def main():
 
     args.result_dir = Path(args.result_dir).resolve()
     args.result_dir.mkdir(parents=True, exist_ok=True)
+    # A failed measurement can abort the rerun before the gate is invoked.
+    gate_path = args.result_dir / "gate.json"
+    gate_path.unlink(missing_ok=True)
 
     sides = {
         "base": (base_master, base_bench, args.base_port, base_metrics_port),
@@ -617,7 +620,6 @@ def main():
     reports = {side: aggregate(values) for side, values in runs.items()}
     baseline_path = args.result_dir / "baseline.json"
     current_path = args.result_dir / "current.json"
-    gate_path = args.result_dir / "gate.json"
     baseline_path.write_text(
         json.dumps(reports["base"], indent=2) + "\n", encoding="utf-8"
     )
@@ -625,9 +627,6 @@ def main():
         json.dumps(reports["current"], indent=2) + "\n", encoding="utf-8"
     )
 
-    # A gate.json from an earlier attempt would outlive a gate that fails
-    # without printing a report, so the file is removed before the run.
-    gate_path.unlink(missing_ok=True)
     gate = subprocess.run(
         [
             sys.executable,
