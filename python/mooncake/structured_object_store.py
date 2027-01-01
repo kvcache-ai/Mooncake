@@ -6004,11 +6004,22 @@ class _MooncakePayloadTransport:
         get_into_ranges = self._get_into_ranges
         if not callable(get_into_ranges):
             return False
+        chunk_starts = None
+        # With only two chunks a linear scan skips at most one chunk.
+        if len(ranges) > 1 and len(chunks) > 2:
+            # Fragment generation walks forward from the starting chunk.
+            last_start = max(start for start, _, _ in ranges)
+            if last_start >= int(chunks[0]["bytes"]):
+                chunk_starts = _chunk_offsets(chunks, through=last_start)
         fragments = []
         for source_offset, destination_offset, byte_length in ranges:
             fragments.extend(
                 _payload_range_fragments(
-                    chunks, source_offset, byte_length, destination_offset
+                    chunks,
+                    source_offset,
+                    byte_length,
+                    destination_offset,
+                    chunk_starts=chunk_starts,
                 )
             )
         if not fragments:
@@ -6621,10 +6632,19 @@ def _copy_memoryviews_to_lease(buffers: Sequence[memoryview], lease: Any) -> Non
         view.release()
 
 
-def _chunk_offsets(chunks: Sequence[Mapping[str, Any]]) -> list[int]:
+def _chunk_offsets(
+    chunks: Sequence[Mapping[str, Any]], *, through: int | None = None
+) -> list[int]:
     offsets = [0]
-    for chunk in chunks[:-1]:
-        offsets.append(offsets[-1] + int(chunk["bytes"]))
+    if through is None:
+        for chunk in chunks[:-1]:
+            offsets.append(offsets[-1] + int(chunk["bytes"]))
+        return offsets
+    for index in range(len(chunks) - 1):
+        start = offsets[-1] + int(chunks[index]["bytes"])
+        if start > through:
+            break
+        offsets.append(start)
     return offsets
 
 
