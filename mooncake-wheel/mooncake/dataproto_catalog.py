@@ -1034,38 +1034,36 @@ def _concat_field(parts: Sequence[Any]) -> Any:
         return torch.cat(tuple(parts), dim=0)
     merged: list[Any] = []
     for part in parts:
-        merged.extend(
-            _owned_row(item) if isinstance(item, np.ndarray) else item for item in part
-        )
+        merged.extend(_owned_row(item) for item in part)
     return merged
 
 
 def _owned_copy(value: Any) -> Any:
     """Return a copy that does not alias a pool-backed source buffer."""
-    if isinstance(value, np.ndarray):
-        if value.dtype == object:
-            # Reconstructing from a list expands equal-length rows into axes.
-            owned = np.empty(value.shape, dtype=object)
-            for index, row in np.ndenumerate(value):
-                owned[index] = _owned_row(row)
-            return owned
-        return np.array(value, copy=True)
-    if _is_nested_tensor(value):
-        return _concat_nested((value,))
-    if type(value).__module__.split(".")[0] == "torch":
-        return value.detach().clone()
-    if isinstance(value, list):
-        return [
-            _owned_row(item) if isinstance(item, np.ndarray) else item for item in value
-        ]
-    return value
+    return _owned_row(value)
 
 
 def _owned_row(row: Any) -> Any:
     if isinstance(row, np.ndarray):
+        if row.dtype == object:
+            # Reconstructing from a list expands equal-length rows into axes.
+            owned = np.empty(row.shape, dtype=object)
+            for index, item in np.ndenumerate(row):
+                owned[index] = _owned_row(item)
+            return owned
         return np.array(row, copy=True)
+    if _is_nested_tensor(row):
+        return _concat_nested((row,))
     if type(row).__module__.split(".")[0] == "torch" and hasattr(row, "detach"):
         return row.detach().clone()
+    if isinstance(row, dict):
+        return {key: _owned_row(val) for key, val in row.items()}
+    if isinstance(row, list):
+        return [_owned_row(item) for item in row]
+    if isinstance(row, tuple):
+        if hasattr(row, "_fields") and callable(getattr(row, "_make", None)):
+            return row._make(_owned_row(item) for item in row)
+        return tuple(_owned_row(item) for item in row)
     return row
 
 
