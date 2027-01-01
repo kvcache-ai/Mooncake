@@ -1921,8 +1921,15 @@ class Buffer:
                     valid_mask = (tokens >= 0) & (tokens < src_num_tokens)
 
                     if valid_mask.any():
-                        tokens_valid = tokens[valid_mask]
-                        contrib_valid = contrib[valid_mask]
+                        # A single valid route already points at the row we need.
+                        # Otherwise compact once for both the token IDs and expert output.
+                        if tokens.numel() == 1:
+                            tokens_valid, contrib_valid = tokens, contrib
+                        else:
+                            rows = valid_mask.nonzero(as_tuple=True)[0]
+                            tokens_valid = tokens.index_select(0, rows)
+                            contrib_valid = contrib.index_select(0, rows)
+                            del rows
 
                         # Find the per-token weight for this expert on src_rank
                         idx_rows = all_topk_idx[

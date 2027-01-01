@@ -67,6 +67,35 @@ def test_fallback_dispatch_and_combine_handle_inactive_rank_with_more_tokens(
     assert torch.equal(out, combined)
 
 
+def test_fallback_combine_uses_packed_ranges_and_keeps_valid_rows(monkeypatch):
+    buf = _make_buf(rank=0, group_size=1, active_ranks=[1])
+
+    def gather(outputs, value, group=None):
+        outputs[0].copy_(value)
+
+    monkeypatch.setattr(ep_mod.dist, "all_gather", gather)
+    monkeypatch.setattr(ep_mod.dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(ep_mod.dist, "all_reduce", lambda tensor, group=None: None)
+
+    # The first expert has holes, the last has a single valid row,
+    # and the second produced a NaN for a route dropped after dispatch.
+    src = torch.tensor([[-1, 2, -1, 0, 3], [-1, -1, 0, 1, 2], [-1, -1, 1, -1, -1]])
+    ranges = torch.tensor([[(1 << 32) | 4], [(2 << 32) | 3], [(2 << 32) | 1]])
+    values = torch.full((3, 5, 2), float("nan"), dtype=torch.bfloat16)
+    values[0, 1] = 8
+    values[0, 3] = 4
+    values[1, 2] = 12
+    values[1, 3] = 3
+    values[2, 2] = 4
+    ids = torch.tensor([[0, 0, 1], [1, 2, -1], [0, -1, -1]])
+    weights = torch.tensor([[0.25, 0.25, 0.5], [1.0, 0.5, 0.0], [0.75, 0.0, 0.0]])
+
+    combined, _, _ = buf._fallback_combine(
+        values, ids, weights, src, ranges, 5, 3, False, False, None
+    )
+    assert combined.tolist() == [[8, 8], [5, 5], [6, 6]]
+
+
 def test_fallback_combine_ignores_negative_src_info_sentinels(monkeypatch):
     buf = _make_buf(rank=0, group_size=1, active_ranks=[1])
 
