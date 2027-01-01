@@ -215,6 +215,8 @@ result = transfer.get_dataproto(
 
 The destination owner or lease must remain alive for as long as the materialized data may be used.
 
+If a tensor payload cannot be read, for example because it was evicted, `get_dataproto()` raises `RuntimeError`. Do not use the contents of the destination after a failed read.
+
 ## Payload-only tensor destinations
 
 `FieldSchema.direct_alignment` opts a dense `torch_tensor` field into a strict read into a caller-owned contiguous CPU/CUDA tensor. Other fields keep ordinary materialization. The same declaration is available on `StructuredObjectPayload.field_schemas`.
