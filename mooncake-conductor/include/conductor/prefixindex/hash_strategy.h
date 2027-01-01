@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "conductor/prefixindex/types.h"
@@ -60,6 +61,20 @@ class HashStrategy {
         const ContextKey& context, std::span<const int32_t> token_ids,
         std::optional<std::string> cache_salt, std::string* error) const = 0;
 };
+
+// Returns true when strategy is supported for the given publisher kind:
+// vLLM -> "vllm_v1"; SGLang -> "sglang" or "sglang_bigram";
+// Mooncake -> "vllm_v1", "sglang", or "sglang_bigram".
+bool IsStrategyCompatibleWithPublisher(common::PublisherKind publisher_kind,
+                                       std::string_view strategy);
+
+// Applies publisher-aware defaults for empty fields in config, enforces
+// publisher-strategy compatibility, and resolves the resulting profile via
+// ResolveHashProfile. Returns an empty string on success.
+std::string ResolveHashProfileForPublisher(
+    common::PublisherKind publisher_kind,
+    const common::HashProfileConfig& config, HashProfile* out,
+    std::string* error_field = nullptr);
 
 // Resolves a supported source profile and derives its root digest. Returns an
 // empty string on success. When provided, error_field identifies an invalid

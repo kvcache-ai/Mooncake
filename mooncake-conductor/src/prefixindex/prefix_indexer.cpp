@@ -583,6 +583,13 @@ RegistrationResult PrefixCacheTable::ValidateRegistration(
         !error.empty()) {
         return {.error = std::move(error)};
     }
+    if (!IsStrategyCompatibleWithPublisher(registration.publisher_kind,
+                                           registration.profile.strategy)) {
+        return {.error = "hash strategy " + registration.profile.strategy +
+                         " is incompatible with publisher " +
+                         std::string(common::PublisherKindName(
+                             registration.publisher_kind))};
+    }
     if (registration.layout) {
         if (auto error = ValidateCacheLayout(*registration.layout);
             !error.empty()) {

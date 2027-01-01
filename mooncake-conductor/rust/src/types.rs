@@ -178,8 +178,11 @@ pub struct HashProfile {
     pub index_projection: String,
 }
 
-/// A serving instance to register. Required: instance_id, endpoint,
-/// model_name, block_size, hash_profile (as in the Python API).
+/// A serving instance to register. Required: instance_id (for vLLM/SGLang),
+/// endpoint, model_name, block_size, and `hash_profile.strategy` for Mooncake
+/// publishers. Empty `hash_profile` fields resolve to server-side defaults
+/// (vLLM: `vllm_v1`/`sha256`/`low64_be`/`vllm-none-hash`; SGLang:
+/// `sglang`/`sha256_raw`/`first64_be`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub instance_id: String,

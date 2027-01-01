@@ -154,58 +154,53 @@ bool JsonInt64(const Json::Value& value, int64_t* out) {
 }
 
 bool ParseHashProfile(const Json::Value& raw,
+                      common::PublisherKind publisher_kind,
                       common::ResolvedHashProfile* profile,
                       std::string* error) {
-    if (!raw.isMember("hash_profile")) {
-        *error = "hash_profile is required";
-        return false;
-    }
-    const Json::Value& value = raw["hash_profile"];
-    if (!value.isObject()) {
-        *error = "hash_profile must be an object";
-        return false;
-    }
-
-    static const std::set<std::string> kAllowedProfileFields = {
-        "algorithm", "index_projection", "python_hash_seed", "strategy"};
-    for (const std::string& name : value.getMemberNames()) {
-        if (!kAllowedProfileFields.contains(name)) {
-            *error = "unsupported hash_profile field: " + name;
-            return false;
-        }
-    }
-
     common::HashProfileConfig source;
-    const auto require_string = [&](const char* field, std::string* out) {
-        if (!value.isMember(field)) {
-            *error = std::string(field) + " is required";
+    if (raw.isMember("hash_profile")) {
+        const Json::Value& value = raw["hash_profile"];
+        if (!value.isObject()) {
+            *error = "hash_profile must be an object";
             return false;
         }
-        if (!value[field].isString()) {
-            *error = std::string(field) + " must be a string";
-            return false;
-        }
-        *out = value[field].asString();
-        return true;
-    };
-    if (!require_string("strategy", &source.strategy) ||
-        !require_string("algorithm", &source.algorithm) ||
-        !require_string("index_projection", &source.index_projection)) {
-        return false;
-    }
 
-    // SGLang does not use a Python seed; a supplied value must still be text.
-    const bool sglang =
-        source.strategy == "sglang" || source.strategy == "sglang_bigram";
-    if ((!sglang || value.isMember("python_hash_seed")) &&
-        !require_string("python_hash_seed", &source.python_hash_seed)) {
+        static const std::set<std::string> kAllowedProfileFields = {
+            "algorithm", "index_projection", "python_hash_seed", "strategy"};
+        for (const std::string& name : value.getMemberNames()) {
+            if (!kAllowedProfileFields.contains(name)) {
+                *error = "unsupported hash_profile field: " + name;
+                return false;
+            }
+        }
+
+        const auto optional_string = [&](const char* field, std::string* out) {
+            if (!value.isMember(field)) {
+                return true;
+            }
+            if (!value[field].isString()) {
+                *error = std::string(field) + " must be a string";
+                return false;
+            }
+            *out = value[field].asString();
+            return true;
+        };
+        if (!optional_string("strategy", &source.strategy) ||
+            !optional_string("algorithm", &source.algorithm) ||
+            !optional_string("index_projection", &source.index_projection) ||
+            !optional_string("python_hash_seed", &source.python_hash_seed)) {
+            return false;
+        }
+    } else if (publisher_kind == common::PublisherKind::kMooncake) {
+        *error = "hash_profile is required for Mooncake publisher";
         return false;
     }
 
     // Resolve (and therefore derive) the recipe-specific root while parsing
     // the immutable static configuration.  No service is returned until this
     // succeeds, so callers cannot subscribe with an unresolved/forged root.
-    *error = prefixindex::ResolveHashProfile(source, profile);
+    *error = prefixindex::ResolveHashProfileForPublisher(publisher_kind, source,
+                                                         profile);
     return error->empty();
 }
 
@@ -331,11 +326,12 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
                 continue;
             }
             int64_t dp_rank = 0;
-            if (!raw.isMember("dp_rank") ||
-                !JsonInt64(raw["dp_rank"], &dp_rank) || dp_rank < 0 ||
-                dp_rank > std::numeric_limits<int>::max()) {
-                LOG(ERROR) << "Invalid dp_rank instance_id=" << name;
-                continue;
+            if (raw.isMember("dp_rank")) {
+                if (!JsonInt64(raw["dp_rank"], &dp_rank) || dp_rank < 0 ||
+                    dp_rank > std::numeric_limits<int>::max()) {
+                    LOG(ERROR) << "Invalid dp_rank instance_id=" << name;
+                    continue;
+                }
             }
             svc.dp_rank = static_cast<int>(dp_rank);
             if (!ParseCacheGroup(raw, &svc.cache_group)) {
@@ -343,7 +339,8 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
                 continue;
             }
             std::string profile_error;
-            if (!ParseHashProfile(raw, &svc.hash_profile, &profile_error)) {
+            if (!ParseHashProfile(raw, svc.publisher_kind, &svc.hash_profile,
+                                  &profile_error)) {
                 LOG(ERROR) << "Invalid hash_profile stream_key=" << name
                            << " error=" << profile_error;
                 continue;

@@ -10,28 +10,21 @@
       // Required for new vLLM and vLLM-Ascend deployments. Use the engine's HTTP origin; Conductor adds /version.
       "engine_http_base_url": "http://127.0.0.1:8000",
       "modelname": "qwen2.5",
-      "block_size": 16,
-      "dp_rank": 0,
-      "hash_profile": {
-        "strategy": "vllm_v1",
-        "algorithm": "sha256_cbor",
-        "python_hash_seed": "0",
-        "index_projection": "low64_be"
-      }
+      "block_size": 16
+      // Optional: dp_rank defaults to 0.
+      // Optional: hash_profile defaults to strategy="vllm_v1", algorithm="sha256",
+      // python_hash_seed="vllm-none-hash", index_projection="low64_be".
+      // Specify only the fields you override (e.g. algorithm="sha256_cbor" or python_hash_seed="0").
     },
-    // Shared Store for vllm-prefill. Use the same cache context and hash profile.
+    // Shared Store for vllm-prefill. Specify hash_profile.strategy to match the engine; remaining fields default.
     "mooncake-store": {
       "type": "Mooncake",
       // Enable KV events on the master and use its reachable ZMQ PUB address, not its RPC address.
       "endpoint": "tcp://127.0.0.1:7557",
       "modelname": "qwen2.5",
       "block_size": 16,
-      "dp_rank": 0,
       "hash_profile": {
-        "strategy": "vllm_v1",
-        "algorithm": "sha256_cbor",
-        "python_hash_seed": "0",
-        "index_projection": "low64_be"
+        "strategy": "vllm_v1"
       }
     },
     "sglang-prefill": {
@@ -40,13 +33,9 @@
       // Required for new SGLang deployments. Use the engine's HTTP origin; Conductor adds /server_info.
       "engine_http_base_url": "http://127.0.0.1:30000",
       "modelname": "llama3.1",
-      "block_size": 16,
-      "dp_rank": 0,
-      "hash_profile": {
-        "strategy": "sglang",
-        "algorithm": "sha256_raw",
-        "index_projection": "first64_be"
-      }
+      "block_size": 16
+      // Optional: dp_rank defaults to 0; hash_profile defaults to
+      // strategy="sglang", algorithm="sha256_raw", index_projection="first64_be".
     }
   }
 }

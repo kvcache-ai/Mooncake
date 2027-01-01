@@ -216,7 +216,7 @@ and `type` are not accepted.
 | `endpoint` | str | Required | Nonempty ZMQ publisher endpoint, such as `"tcp://127.0.0.1:5557"`. |
 | `model_name` | str | Required | Nonempty model name. |
 | `block_size` | int | Required | Positive tokens per block. |
-| `hash_profile` | dict[str, str] | Required | Hash recipe described below. |
+| `hash_profile` | dict[str, str] | Optional for `vLLM`/`SGLang`; `strategy` required for `Mooncake` | Hash recipe described below. Omitted fields and `""` resolve to defaults. |
 | `replay_endpoint` | str | `""` | Optional ZMQ replay endpoint for missed events. |
 | `publisher_type` | str | `"vLLM"` | One of `"vLLM"`, `"SGLang"`, or `"Mooncake"` (case-sensitive). |
 | `lora_name` | str | `""` | LoRA adapter name; empty selects the base model. |
@@ -224,21 +224,26 @@ and `type` are not accepted.
 | `dp_rank` | int | `0` | Nonnegative data-parallel rank. |
 | `cache_group` | int or None | `None` | Optional cache group; only `0` is currently supported. |
 
-`hash_profile` accepts exactly four keys: `strategy`, `algorithm`,
-`python_hash_seed`, and `index_projection`. Values must be strings. Supported
-combinations are:
+`hash_profile` accepts up to four keys: `strategy`, `algorithm`,
+`python_hash_seed`, and `index_projection`. Values must be strings; omitted keys
+and empty strings (`""`) resolve to strategy defaults. Supported combinations
+and defaults are:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |------------|-------------|--------------------|--------------------|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Publisher's seed as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"`. |
-| `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional; normalized to `"0"`. |
+| `vllm_v1` (default for `vLLM`) | `sha256` (default) or `sha256_cbor` | `low64_be` (default) | Defaults to `"vllm-none-hash"`; accepts decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"`. |
+| `sglang` (default for `SGLang`) or `sglang_bigram` | `sha256_raw` (default) | `first64_be` (default) | Optional; normalized to `"0"`. |
+
+`vLLM` only accepts `strategy="vllm_v1"`, `SGLang` only accepts `"sglang"` or
+`"sglang_bigram"`, and `Mooncake` requires an explicit `strategy` (filling any
+omitted or empty remaining fields from that strategy).
 
 The recipe must match the publisher. Conductor derives `root_digest` on the
 server; do not pass it to `register()`, even though it appears in read responses.
 
-For example, for a vLLM publisher configured with the following hash recipe,
-run this inside the `with` block above, after successful `setup()` and before
-the client is closed:
+For example, with default upstream vLLM hashing (`sha256` and
+`"vllm-none-hash"`), `dp_rank` and `hash_profile` can be omitted (pass only the
+fields you override, such as `{"algorithm": "sha256_cbor", "python_hash_seed": "0"}`):
 
 ```python
 rc = client.register({
@@ -247,13 +252,6 @@ rc = client.register({
     "publisher_type": "vLLM",
     "model_name": "my-model",
     "block_size": 16,
-    "dp_rank": 0,
-    "hash_profile": {
-        "strategy": "vllm_v1",
-        "algorithm": "sha256_cbor",
-        "python_hash_seed": "0",
-        "index_projection": "low64_be",
-    },
 })
 if rc != OK:
     raise RuntimeError(f"Publisher registration failed: {rc}")

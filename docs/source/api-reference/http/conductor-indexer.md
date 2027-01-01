@@ -55,18 +55,32 @@ every instance registered in the same context.
 ### Hash profiles
 
 Conductor recomputes prefix hashes from token IDs rather than trusting an
-opaque hash format. Every registration carries a `hash_profile` describing the
-publisher's hashing:
+opaque hash format. Every registration resolves to a `hash_profile` describing
+the publisher's hashing:
 
 | `strategy` | `algorithm` | `index_projection` | `python_hash_seed` |
 |---|---|---|---|
-| `vllm_v1` | `sha256` or `sha256_cbor` | `low64_be` | Required. The publisher's `PYTHONHASHSEED` as decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"` when `PYTHONHASHSEED` is unset. |
-| `sglang` or `sglang_bigram` | `sha256_raw` | `first64_be` | Optional and ignored. |
+| `vllm_v1` | `sha256` (default) or `sha256_cbor` | `low64_be` (default) | Optional; defaults to `"vllm-none-hash"`. Accepts decimal text in `0..4294967295`, `"random"`, or `"vllm-none-hash"`. |
+| `sglang` or `sglang_bigram` | `sha256_raw` (default) | `first64_be` (default) | Optional and ignored (normalized to `"0"`). |
+
+Omitted `hash_profile` objects, empty objects (`{}`), omitted subfields, and
+empty strings (`""`) are resolved from the publisher type:
+
+- `vLLM`: defaults to `strategy = "vllm_v1"`, `algorithm = "sha256"`,
+  `index_projection = "low64_be"`, and `python_hash_seed = "vllm-none-hash"`.
+  Only `vllm_v1` is valid for `vLLM`.
+- `SGLang`: defaults to `strategy = "sglang"`, `algorithm = "sha256_raw"`, and
+  `index_projection = "first64_be"`. Only `sglang` and `sglang_bigram` are valid
+  for `SGLang`.
+- `Mooncake`: must provide `hash_profile.strategy` (`vllm_v1`, `sglang`, or
+  `sglang_bigram`); omitted or empty remaining subfields default from that
+  strategy.
 
 `vllm_v1` hashes complete blocks only. `sglang` also hashes the final partial
 block. `sglang_bigram` hashes adjacent token pairs, so a query with `n` tokens
 can match at most `n - 1` positions. The server derives `root_digest` from the
-profile; it appears in read responses but is not accepted as input.
+profile; it appears in read responses and registration logs, but is not accepted
+as input.
 
 All services registered for the same `(tenant_id, model_name, lora_name,
 block_size)` context must use the same hash profile.
@@ -149,8 +163,8 @@ Registers a KV event publisher and starts consuming its events.
 | `modelname` | Yes | Model name. This is the HTTP wire name for `model_name`. |
 | `instance_id` | Yes | Router-facing instance identity. |
 | `block_size` | Yes | Positive KV block size in tokens. |
-| `dp_rank` | Yes | Data-parallel rank, `0` or greater. |
-| `hash_profile` | Yes | Map with `strategy`, `algorithm`, `index_projection`, and `python_hash_seed`, as described under Hash profiles above. |
+| `dp_rank` | No | Data-parallel rank, `0` or greater. Defaults to `0`. |
+| `hash_profile` | For `Mooncake` (`strategy` required); optional for `vLLM`/`SGLang` | Map with optional `strategy`, `algorithm`, `index_projection`, and `python_hash_seed`, as described under Hash profiles above. Partial overrides are supported; empty strings (`""`) resolve to defaults. |
 | `replay_endpoint` | No | ZMQ replay endpoint for gap recovery. Used by vLLM and SGLang; ignored for Mooncake. |
 | `lora_name` | No | LoRA adapter name. Defaults to empty (base model). |
 | `tenant_id` | No | Defaults to `default`. |
@@ -183,8 +197,8 @@ the index.
 }
 ```
 
-`instance_id` and `dp_rank` are required; `tenant_id` defaults to `default`. No
-other fields are accepted.
+`instance_id` is required; `tenant_id` defaults to `default` and `dp_rank`
+defaults to `0`. No other fields are accepted.
 
 Response:
 

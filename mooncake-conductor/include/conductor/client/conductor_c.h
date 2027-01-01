@@ -77,7 +77,12 @@ struct mooncake_conductor_query_request {
 typedef struct mooncake_conductor_query_request
     mooncake_conductor_query_request_t;
 
-/* Hash recipe; the server derives root_digest from it at registration. */
+/*
+ * Hash recipe; the server derives root_digest from it at registration.
+ * NULL or "" fields resolve to publisher/strategy defaults on the server
+ * (vLLM: vllm_v1/sha256/low64_be/vllm-none-hash; SGLang:
+ * sglang/sha256_raw/first64_be). Mooncake publishers must set strategy.
+ */
 struct mooncake_conductor_hash_profile_config {
     const char *strategy;
     const char *algorithm;
@@ -89,8 +94,8 @@ typedef struct mooncake_conductor_hash_profile_config
 
 /*
  * Service registration; fields match the Python client's register() dict.
- * Required (validated server-side): instance_id, endpoint, model_name,
- * block_size, hash_profile.
+ * Required (validated server-side): instance_id (for vLLM/SGLang), endpoint,
+ * model_name, block_size, and hash_profile.strategy for Mooncake publishers.
  */
 struct mooncake_conductor_service_config {
     const char *instance_id;

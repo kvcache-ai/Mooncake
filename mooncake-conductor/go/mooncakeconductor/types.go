@@ -26,6 +26,10 @@ const (
 	Unreachable
 )
 
+// HashProfileConfig configures prefix hashing for a registered service.
+// Empty fields resolve to server-side defaults (vLLM: vllm_v1/sha256/low64_be/
+// vllm-none-hash; SGLang: sglang/sha256_raw/first64_be). Mooncake publishers
+// must specify Strategy.
 type HashProfileConfig struct {
 	Strategy        string `json:"strategy"`
 	Algorithm       string `json:"algorithm"`

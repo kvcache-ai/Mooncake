@@ -15,13 +15,16 @@
 namespace {
 
 using mooncake::conductor::common::HashProfileConfig;
+using mooncake::conductor::common::PublisherKind;
 using mooncake::conductor::prefixindex::ContextKey;
 using mooncake::conductor::prefixindex::CreateHashStrategy;
 using mooncake::conductor::prefixindex::DigestToHex;
 using mooncake::conductor::prefixindex::HashBlock;
 using mooncake::conductor::prefixindex::HashDomain;
 using mooncake::conductor::prefixindex::HashProfile;
+using mooncake::conductor::prefixindex::IsStrategyCompatibleWithPublisher;
 using mooncake::conductor::prefixindex::ResolveHashProfile;
+using mooncake::conductor::prefixindex::ResolveHashProfileForPublisher;
 using mooncake::conductor::prefixindex::ValidateHashProfile;
 using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 using mooncake::conductor::test::LoadJsonFixture;
@@ -1154,6 +1157,147 @@ TEST(HashStrategy, LazyHashChainPointersRemainStableAcrossGrowth) {
         EXPECT_EQ(chain->At(64, &error), p64);
         EXPECT_EQ(*p64, b64);
     }
+}
+
+TEST(HashProfilePublisherDefaults, ChecksPublisherStrategyCompatibility) {
+    EXPECT_TRUE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kVllm, "vllm_v1"));
+    EXPECT_FALSE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kVllm, "sglang"));
+    EXPECT_FALSE(IsStrategyCompatibleWithPublisher(PublisherKind::kVllm,
+                                                   "sglang_bigram"));
+
+    EXPECT_TRUE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kSglang, "sglang"));
+    EXPECT_TRUE(IsStrategyCompatibleWithPublisher(PublisherKind::kSglang,
+                                                  "sglang_bigram"));
+    EXPECT_FALSE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kSglang, "vllm_v1"));
+
+    EXPECT_TRUE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kMooncake, "vllm_v1"));
+    EXPECT_TRUE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kMooncake, "sglang"));
+    EXPECT_TRUE(IsStrategyCompatibleWithPublisher(PublisherKind::kMooncake,
+                                                  "sglang_bigram"));
+    EXPECT_FALSE(
+        IsStrategyCompatibleWithPublisher(PublisherKind::kMooncake, "unknown"));
+}
+
+TEST(HashProfilePublisherDefaults, ResolvesVllmDefaultsAndPartialOverrides) {
+    HashProfile expected_default;
+    ASSERT_TRUE(ResolveHashProfile({.strategy = "vllm_v1",
+                                    .algorithm = "sha256",
+                                    .python_hash_seed = "vllm-none-hash",
+                                    .index_projection = "low64_be"},
+                                   &expected_default)
+                    .empty());
+
+    HashProfile resolved;
+    std::string error_field = "stale";
+    EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kVllm, {},
+                                             &resolved, &error_field),
+              "");
+    EXPECT_TRUE(error_field.empty());
+    EXPECT_EQ(resolved, expected_default);
+    EXPECT_TRUE(ValidateHashProfile(resolved).empty());
+
+    // Partial override keeps explicit values and fills omitted/empty ones.
+    HashProfile override_resolved;
+    EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kVllm,
+                                             {.strategy = "",
+                                              .algorithm = "sha256_cbor",
+                                              .python_hash_seed = "0",
+                                              .index_projection = ""},
+                                             &override_resolved, &error_field),
+              "");
+    EXPECT_EQ(override_resolved, ValidProfile());
+}
+
+TEST(HashProfilePublisherDefaults, ResolvesSglangDefaultsAndBigramOverride) {
+    HashProfile resolved;
+    std::string error_field;
+    EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kSglang, {},
+                                             &resolved, &error_field),
+              "");
+    EXPECT_EQ(resolved.strategy, "sglang");
+    EXPECT_EQ(resolved.algorithm, "sha256_raw");
+    EXPECT_EQ(resolved.index_projection, "first64_be");
+    EXPECT_EQ(resolved.python_hash_seed, "0");
+    EXPECT_EQ(resolved.root_digest, std::string(64, '0'));
+
+    HashProfile bigram;
+    EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kSglang,
+                                             {.strategy = "sglang_bigram"},
+                                             &bigram, &error_field),
+              "");
+    EXPECT_EQ(bigram.strategy, "sglang_bigram");
+    EXPECT_EQ(bigram.algorithm, "sha256_raw");
+    EXPECT_EQ(bigram.index_projection, "first64_be");
+    EXPECT_EQ(bigram.python_hash_seed, "0");
+}
+
+TEST(HashProfilePublisherDefaults, MooncakeRequiresStrategyAndFillsSubfields) {
+    HashProfile resolved = ValidProfile();
+    std::string error_field;
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kMooncake, {},
+                                                &resolved, &error_field)
+                     .empty());
+    EXPECT_EQ(error_field, "strategy");
+    EXPECT_EQ(resolved, HashProfile{});
+
+    EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kMooncake,
+                                             {.strategy = "vllm_v1"}, &resolved,
+                                             &error_field),
+              "");
+    EXPECT_EQ(resolved.strategy, "vllm_v1");
+    EXPECT_EQ(resolved.algorithm, "sha256");
+    EXPECT_EQ(resolved.index_projection, "low64_be");
+    EXPECT_EQ(resolved.python_hash_seed, "vllm-none-hash");
+
+    for (const auto* strategy : {"sglang", "sglang_bigram"}) {
+        EXPECT_EQ(ResolveHashProfileForPublisher(PublisherKind::kMooncake,
+                                                 {.strategy = strategy},
+                                                 &resolved, &error_field),
+                  "");
+        EXPECT_EQ(resolved.strategy, strategy);
+        EXPECT_EQ(resolved.algorithm, "sha256_raw");
+        EXPECT_EQ(resolved.index_projection, "first64_be");
+    }
+}
+
+TEST(HashProfilePublisherDefaults, RejectsIncompatibleAndInvalidInputs) {
+    HashProfile resolved = ValidProfile();
+    std::string error_field;
+
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kVllm,
+                                                {.strategy = "sglang"},
+                                                &resolved, &error_field)
+                     .empty());
+    EXPECT_EQ(error_field, "strategy");
+    EXPECT_EQ(resolved, HashProfile{});
+
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kSglang,
+                                                {.strategy = "vllm_v1"},
+                                                &resolved, &error_field)
+                     .empty());
+    EXPECT_EQ(error_field, "strategy");
+
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kVllm,
+                                                {.python_hash_seed = " 0"},
+                                                &resolved, &error_field)
+                     .empty());
+    EXPECT_EQ(error_field, "python_hash_seed");
+
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kVllm,
+                                                {.algorithm = "md5"}, &resolved,
+                                                &error_field)
+                     .empty());
+    EXPECT_EQ(error_field, "algorithm");
+
+    EXPECT_FALSE(ResolveHashProfileForPublisher(PublisherKind::kVllm, {},
+                                                nullptr, &error_field)
+                     .empty());
 }
 
 }  // namespace
