@@ -33,6 +33,8 @@ class UbEndPoint {
 
     UbEndPoint() : inactive_time_(0), active_(true), status_(INITIALIZING) {}
 
+    virtual ~UbEndPoint() = default;
+
     virtual int construct(GlobalConfig& config) = 0;
 
     virtual int deconstruct() = 0;
@@ -57,17 +59,20 @@ class UbEndPoint {
         return setupConnectionsByActive();
     }
 
-    bool active() const { return active_; }
+    bool active() const { return active_.load(std::memory_order_acquire); }
 
     void set_active(bool flag) {
-        RWSpinlock::WriteGuard guard(lock_);
-        active_ = flag;
-        if (!flag) inactive_time_ = getCurrentTimeInNano();
+        if (!flag) {
+            inactive_time_.store(getCurrentTimeInNano(),
+                                 std::memory_order_relaxed);
+        }
+        active_.store(flag, std::memory_order_release);
     }
 
     double inactiveTime() {
-        if (active_) return 0.0;
-        return (getCurrentTimeInNano() - inactive_time_) / 1000000000.0;
+        if (active()) return 0.0;
+        auto inactive_since = inactive_time_.load(std::memory_order_relaxed);
+        return (getCurrentTimeInNano() - inactive_since) / 1000000000.0;
     }
 
     bool connected() const {
@@ -83,10 +88,10 @@ class UbEndPoint {
     virtual void disconnectUnlocked() = 0;
 
    protected:
-    volatile uint64_t inactive_time_{};
-    volatile bool active_{};
+    std::atomic<uint64_t> inactive_time_{};
+    std::atomic<bool> active_{};
     std::atomic<Status> status_;
-    RWSpinlock lock_;
+    mutable RWSpinlock lock_;
     std::string peer_nic_path_;
 };
 }  // namespace mooncake
