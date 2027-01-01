@@ -127,6 +127,58 @@ TEST(MasterServiceReplicationScenarioTest, CopyEnd) {
                   .IsOnMemoryNode("node-2"));
 }
 
+TEST(MasterServiceReplicationScenarioTest,
+     CopyEndPartialTargetInvalidationCommitsSurvivorAndRefundsQuota) {
+    MasterScenario(
+        "copy end with one vanished target commits the surviving target, "
+        "refunds failed target quota, and releases the replication task")
+        .Given(MemoryNode("node-1"))
+        .Given(MemoryNode("node-2"))
+        .Given(MemoryNode("node-3"))
+        .Given(MemoryNode("node-4"))
+        .Given(Tenant("tenant-a").Quota(3_KB))
+        .When(PutStart("mixed_copy_key", 1_KB)
+                  .ForTenant("tenant-a")
+                  .OnNode("node-1"))
+        .When(PutEnd("mixed_copy_key").ForTenant("tenant-a"))
+        .When(CopyStart("mixed_copy_key")
+                  .By("node-1")
+                  .ForTenant("tenant-a")
+                  .From("node-1")
+                  .To({"node-2", "node-3"})
+                  .ExpectAllocatedTargets({"node-2", "node-3"}))
+        .When(UnmountMemoryNode("node-2"))
+        .When(CopyEnd("mixed_copy_key")
+                  .By("node-1")
+                  .ForTenant("tenant-a")
+                  .ExpectError(ErrorCode::REPLICA_IS_GONE))
+        .Then(Object("mixed_copy_key")
+                  .ForTenant("tenant-a")
+                  .IsReadable()
+                  .HasCompleteReplicas(2)
+                  .HasMemoryNodes({"node-1", "node-3"}))
+        .When(PutStart("quota_probe_over", 1_KB + 1)
+                  .ForTenant("tenant-a")
+                  .OnNode("node-4")
+                  .ExpectError(ErrorCode::TENANT_QUOTA_EXCEEDED))
+        .When(CopyStart("mixed_copy_key")
+                  .By("node-1")
+                  .ForTenant("tenant-a")
+                  .From("node-1")
+                  .To({"node-4"})
+                  .ExpectAllocatedTargets({"node-4"}))
+        .When(CopyEnd("mixed_copy_key").By("node-1").ForTenant("tenant-a"))
+        .Then(Object("mixed_copy_key")
+                  .ForTenant("tenant-a")
+                  .IsReadable()
+                  .HasCompleteReplicas(3)
+                  .HasMemoryNodes({"node-1", "node-3", "node-4"}))
+        .When(PutStart("quota_probe_full", 1)
+                  .ForTenant("tenant-a")
+                  .OnNode("node-4")
+                  .ExpectError(ErrorCode::TENANT_QUOTA_EXCEEDED));
+}
+
 TEST(MasterServiceReplicationScenarioTest, CopyRevoke) {
     MasterScenario("copy revoke discards the pending copy")
         .Given(MemoryNode("node-1"))

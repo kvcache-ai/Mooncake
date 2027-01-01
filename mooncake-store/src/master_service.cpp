@@ -8192,6 +8192,163 @@ tl::expected<void, ErrorCode> MasterService::JournalLocalDiskBucketEviction(
     return {};
 }
 
+tl::expected<void, ErrorCode> MasterService::ValidateReplicationTargetSegments(
+    const std::string& key, std::span<const std::string> tgt_segments) {
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    for (const auto& tgt_segment : tgt_segments) {
+        if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
+            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
+                       << ", error=target_segment_not_found";
+            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+        }
+        if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
+            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
+                       << ", error=target_segment_not_allocatable";
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ValidateReplicationStartObject(
+    MetadataAccessorRW& accessor, const std::string& key) {
+    if (!accessor.Exists()) {
+        LOG(ERROR) << "key=" << key << ", object not found";
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    if (accessor.HasReplicationTask()) {
+        LOG(ERROR) << "key=" << key
+                   << " already has an ongoing replication task";
+        return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::ValidateReplicationTask(
+    MetadataAccessorRW& accessor, const std::string& key, const UUID& client_id,
+    ReplicationTask::Type expected_type, const char* operation,
+    const UUID& dynamic_replication_lease_id,
+    uint64_t dynamic_replication_version_epoch) {
+    if (!accessor.Exists()) {
+        LOG(ERROR) << "key=" << key << ", error=object_not_found";
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    if (!accessor.HasReplicationTask()) {
+        LOG(ERROR) << "key=" << key
+                   << ", error=object has no ongoing replication task";
+        return tl::make_unexpected(ErrorCode::OBJECT_NO_REPLICATION_TASK);
+    }
+
+    auto& task = accessor.GetReplicationTask();
+    if (task.client_id != client_id) {
+        LOG(ERROR) << "Illegal client " << client_id << " to " << operation
+                   << " key " << key << ", was started by " << task.client_id;
+        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+    if (task.type != expected_type) {
+        LOG(ERROR) << "Ongoing replication task type is "
+                   << (task.type == ReplicationTask::Type::COPY ? "COPY"
+                                                                : "MOVE")
+                   << " instead of "
+                   << (expected_type == ReplicationTask::Type::COPY ? "COPY"
+                                                                    : "MOVE");
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (expected_type == ReplicationTask::Type::COPY) {
+        if (task.durable_cleanup_pending) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (task.dynamic_replication_lease_id != dynamic_replication_lease_id ||
+            task.dynamic_replication_version_epoch !=
+                dynamic_replication_version_epoch) {
+            LOG(ERROR) << "key=" << key
+                       << ", error=dynamic_replication_token_mismatch";
+            return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+        }
+    }
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::RevokeReplicationTask(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    ReplicationTask::Type expected_type,
+    const UUID& dynamic_replication_lease_id,
+    uint64_t dynamic_replication_version_epoch) {
+    auto retaining_guard =
+        client_sessions_.TryAcquireRetainingSession(client_id);
+    if (!retaining_guard) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentityForRequest(key, tenant_id));
+    const bool is_copy = expected_type == ReplicationTask::Type::COPY;
+    if (auto validated = ValidateReplicationTask(
+            accessor, key, client_id, expected_type,
+            is_copy ? "CopyRevoke" : "MoveRevoke", dynamic_replication_lease_id,
+            dynamic_replication_version_epoch);
+        !validated) {
+        return tl::make_unexpected(validated.error());
+    }
+
+    auto& metadata = accessor.Get();
+    for (const auto& replica_id : accessor.GetReplicationTask().replica_ids) {
+        EraseReplicasWithCacheTotalAccounting(
+            accessor, [&replica_id](const Replica& replica) {
+                return replica.id() == replica_id;
+            });
+    }
+
+    accessor.EraseReplicationTask();
+    if (is_copy) {
+        dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
+                                                accessor.GetState());
+    }
+    if (!metadata.IsValid()) {
+        // Remove the object if it does not have any replicas.
+        accessor.Erase();
+    }
+    return {};
+}
+
+tl::expected<Replica*, ErrorCode> MasterService::ValidateEndSourceOrCleanup(
+    MetadataAccessorRW& accessor, const std::string& key,
+    ReplicationTask::Type expected_type) {
+    auto& metadata = accessor.Get();
+    auto& task = accessor.GetReplicationTask();
+    const auto source_id = task.source_id;
+    auto* source = metadata.GetReplicaByID(source_id);
+    if (source == nullptr || !source->is_completed() ||
+        source->has_invalid_mem_handle()) {
+        const bool is_copy = expected_type == ReplicationTask::Type::COPY;
+        LOG(ERROR) << "key=" << key << ", source_id=" << source_id
+                   << ", status=" << (source == nullptr ? "nullptr" : "invalid")
+                   << ", " << (is_copy ? "copy" : "move")
+                   << " source becomes invalid during data transfer";
+        // Discard target replicas and clear the replication task (releasing
+        // source_pin automatically).
+        EraseReplicasWithCacheTotalAccounting(
+            accessor, [&task](const Replica& replica) {
+                return std::find(task.replica_ids.begin(),
+                                 task.replica_ids.end(),
+                                 replica.id()) != task.replica_ids.end();
+            });
+        accessor.EraseReplicationTask();
+        if (is_copy) {
+            dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
+                                                    accessor.GetState());
+        }
+        if (!metadata.IsValid()) {
+            // Remove the object if it does not have any replicas.
+            accessor.Erase();
+        }
+        return tl::make_unexpected(ErrorCode::REPLICA_IS_GONE);
+    }
+    return source;
+}
+
 tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     const UUID& client_id, const std::string& key, const TenantId& tenant_id,
     const std::string& src_segment,
@@ -8211,31 +8368,16 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (!dynamic_copy) {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_found";
-                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-            }
-            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_allocatable";
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
+        if (auto validated =
+                ValidateReplicationTargetSegments(key, tgt_segments);
+            !validated) {
+            return tl::make_unexpected(validated.error());
         }
     }
     MetadataAccessorRW accessor(this, object_id);
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", object not found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    if (accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << " already has an ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+    if (auto validated = ValidateReplicationStartObject(accessor, key);
+        !validated) {
+        return tl::make_unexpected(validated.error());
     }
 
     auto& metadata = accessor.Get();
@@ -8264,19 +8406,10 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     if (dynamic_copy) {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_found";
-                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-            }
-            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-                LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                           << ", error=target_segment_not_allocatable";
-                return tl::make_unexpected(
-                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-            }
+        if (auto validated =
+                ValidateReplicationTargetSegments(key, tgt_segments);
+            !validated) {
+            return tl::make_unexpected(validated.error());
         }
     }
 
@@ -8390,64 +8523,20 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", error=object_not_found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    if (auto validated = ValidateReplicationTask(
+            accessor, key, client_id, ReplicationTask::Type::COPY, "CopyEnd",
+            dynamic_replication_lease_id, dynamic_replication_version_epoch);
+        !validated) {
+        return tl::make_unexpected(validated.error());
     }
-
-    if (!accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=object has no ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_NO_REPLICATION_TASK);
-    }
-
-    auto& task = accessor.GetReplicationTask();
-    if (task.client_id != client_id) {
-        LOG(ERROR) << "Illegal client " << client_id << " to CopyEnd key "
-                   << key << ", was CopyStart-ed by " << task.client_id;
-        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
-    }
-
-    if (task.type != ReplicationTask::Type::COPY) {
-        LOG(ERROR) << "Ongoing replication task type is MOVE instead of COPY";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (task.durable_cleanup_pending) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    if (task.dynamic_replication_lease_id != dynamic_replication_lease_id ||
-        task.dynamic_replication_version_epoch !=
-            dynamic_replication_version_epoch) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=dynamic_replication_token_mismatch";
-        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    if (auto source = ValidateEndSourceOrCleanup(accessor, key,
+                                                 ReplicationTask::Type::COPY);
+        !source) {
+        return tl::make_unexpected(source.error());
     }
 
     auto& metadata = accessor.Get();
-    auto source_id = task.source_id;
-    auto source = metadata.GetReplicaByID(source_id);
-    if (source == nullptr || !source->is_completed() ||
-        source->has_invalid_mem_handle()) {
-        LOG(ERROR) << "key=" << key << ", source_id=" << source_id
-                   << ", status=" << (source == nullptr ? "nullptr" : "invalid")
-                   << ", copy source becomes invalid during data transfer";
-        // Discard target replicas and clear the replication task (releasing
-        // source_pin automatically).
-        EraseReplicasWithCacheTotalAccounting(
-            accessor, [&task](const Replica& replica) {
-                return std::find(task.replica_ids.begin(),
-                                 task.replica_ids.end(),
-                                 replica.id()) != task.replica_ids.end();
-            });
-        accessor.EraseReplicationTask();
-        dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
-                                                accessor.GetState());
-        if (!metadata.IsValid()) {
-            // Remove the object if it does not have any replicas.
-            accessor.Erase();
-        }
-        return tl::make_unexpected(ErrorCode::REPLICA_IS_GONE);
-    }
+    auto& task = accessor.GetReplicationTask();
 
     // First validate that all target replicas are still healthy. If any
     // replica is invalid we won't be able to mark it complete; this affects
@@ -8539,68 +8628,9 @@ tl::expected<void, ErrorCode> MasterService::CopyRevoke(
     const UUID& client_id, const std::string& key, const TenantId& tenant_id,
     const UUID& dynamic_replication_lease_id,
     uint64_t dynamic_replication_version_epoch) {
-    auto retaining_guard =
-        client_sessions_.TryAcquireRetainingSession(client_id);
-    if (!retaining_guard) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    MetadataAccessorRW accessor(this,
-                                MakeObjectIdentityForRequest(key, tenant_id));
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", error=object_not_found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    if (!accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=object has no ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_NO_REPLICATION_TASK);
-    }
-
-    auto& task = accessor.GetReplicationTask();
-    if (task.client_id != client_id) {
-        LOG(ERROR) << "Illegal client " << client_id << " to CopyRevoke key "
-                   << key << ", was CopyStart-ed by " << task.client_id;
-        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
-    }
-
-    if (task.type != ReplicationTask::Type::COPY) {
-        LOG(ERROR) << "Ongoing replication task type is MOVE instead of COPY";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (task.durable_cleanup_pending) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    if (task.dynamic_replication_lease_id != dynamic_replication_lease_id ||
-        task.dynamic_replication_version_epoch !=
-            dynamic_replication_version_epoch) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=dynamic_replication_token_mismatch";
-        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
-    }
-
-    auto& metadata = accessor.Get();
-    const auto replica_ids = task.replica_ids;
-
-    // Erase all replica_ids
-    for (const auto& replica_id : replica_ids) {
-        EraseReplicasWithCacheTotalAccounting(
-            accessor, [&replica_id](const Replica& replica) {
-                return replica.id() == replica_id;
-            });
-    }
-
-    accessor.EraseReplicationTask();
-    dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
-                                            accessor.GetState());
-
-    if (!metadata.IsValid()) {
-        // Remove the object if it does not have any replicas.
-        accessor.Erase();
-    }
-
-    return {};
+    return RevokeReplicationTask(
+        client_id, key, tenant_id, ReplicationTask::Type::COPY,
+        dynamic_replication_lease_id, dynamic_replication_version_epoch);
 }
 
 tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
@@ -8617,31 +8647,16 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
                    << " cannot be the same as move_src=" << src_segment;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    {
-        auto segment_access = segment_pool_.AcquireReadAccess();
-        if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
-            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                       << ", error=target_segment_not_found";
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        }
-        if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
-            LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
-                       << ", error=target_segment_not_allocatable";
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
+    if (auto validated =
+            ValidateReplicationTargetSegments(key, std::span(&tgt_segment, 1));
+        !validated) {
+        return tl::make_unexpected(validated.error());
     }
 
     MetadataAccessorRW accessor(this, object_id);
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", object not found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    if (accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << " already has an ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+    if (auto validated = ValidateReplicationStartObject(accessor, key);
+        !validated) {
+        return tl::make_unexpected(validated.error());
     }
 
     auto& metadata = accessor.Get();
@@ -8742,52 +8757,20 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     MetadataAccessorRW accessor(this,
                                 MakeObjectIdentityForRequest(key, tenant_id));
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", error=object_not_found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    if (auto validated = ValidateReplicationTask(
+            accessor, key, client_id, ReplicationTask::Type::MOVE, "MoveEnd");
+        !validated) {
+        return tl::make_unexpected(validated.error());
     }
-
-    if (!accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=object has no ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_NO_REPLICATION_TASK);
+    auto source_result =
+        ValidateEndSourceOrCleanup(accessor, key, ReplicationTask::Type::MOVE);
+    if (!source_result) {
+        return tl::make_unexpected(source_result.error());
     }
-
-    auto& task = accessor.GetReplicationTask();
-    if (task.client_id != client_id) {
-        LOG(ERROR) << "Illegal client " << client_id << " to MoveEnd key "
-                   << key << ", was MoveStart-ed by " << task.client_id;
-        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
-    }
-
-    if (task.type != ReplicationTask::Type::MOVE) {
-        LOG(ERROR) << "Ongoing replication task type is COPY instead of MOVE";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
+    auto* source = *source_result;
     auto& metadata = accessor.Get();
-    auto source_id = task.source_id;
-    auto source = metadata.GetReplicaByID(source_id);
-    if (source == nullptr || !source->is_completed() ||
-        source->has_invalid_mem_handle()) {
-        LOG(ERROR) << "key=" << key << ", source_id=" << source_id
-                   << ", status=" << (source == nullptr ? "nullptr" : "invalid")
-                   << ", move source becomes invalid during data transfer";
-        // Discard target replica and clear the replication task (releasing
-        // source_pin automatically).
-        EraseReplicasWithCacheTotalAccounting(
-            accessor, [&task](const Replica& replica) {
-                return std::find(task.replica_ids.begin(),
-                                 task.replica_ids.end(),
-                                 replica.id()) != task.replica_ids.end();
-            });
-        accessor.EraseReplicationTask();
-        if (!metadata.IsValid()) {
-            // Remove the object if it does not have any replicas.
-            accessor.Erase();
-        }
-        return tl::make_unexpected(ErrorCode::REPLICA_IS_GONE);
-    }
+    auto& task = accessor.GetReplicationTask();
+    const auto source_id = task.source_id;
 
     // The Move owns one reference. A task that still needs the source must
     // release its reference while the replica is still in the metadata.
@@ -8905,55 +8888,8 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
 
 tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     const UUID& client_id, const std::string& key, const TenantId& tenant_id) {
-    auto retaining_guard =
-        client_sessions_.TryAcquireRetainingSession(client_id);
-    if (!retaining_guard) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    MetadataAccessorRW accessor(this,
-                                MakeObjectIdentityForRequest(key, tenant_id));
-    if (!accessor.Exists()) {
-        LOG(ERROR) << "key=" << key << ", error=object_not_found";
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-
-    if (!accessor.HasReplicationTask()) {
-        LOG(ERROR) << "key=" << key
-                   << ", error=object has no ongoing replication task";
-        return tl::make_unexpected(ErrorCode::OBJECT_NO_REPLICATION_TASK);
-    }
-
-    auto& task = accessor.GetReplicationTask();
-    if (task.client_id != client_id) {
-        LOG(ERROR) << "Illegal client " << client_id << " to MoveRevoke key "
-                   << key << ", was MoveStart-ed by " << task.client_id;
-        return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
-    }
-
-    if (task.type != ReplicationTask::Type::MOVE) {
-        LOG(ERROR) << "Ongoing replication task type is COPY instead of MOVE";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto& metadata = accessor.Get();
-
-    // Erase all replica_ids (in MOVE operation, there should be at most one)
-    for (const auto& replica_id : task.replica_ids) {
-        EraseReplicasWithCacheTotalAccounting(
-            accessor, [&replica_id](const Replica& replica) {
-                return replica.id() == replica_id;
-            });
-    }
-
-    accessor.EraseReplicationTask();
-
-    if (!metadata.IsValid()) {
-        // Remove the object if it does not have any replicas.
-        accessor.Erase();
-    }
-
-    return {};
+    return RevokeReplicationTask(client_id, key, tenant_id,
+                                 ReplicationTask::Type::MOVE);
 }
 
 // How a single-key remove reports a refusal: a held lease is routine, while
