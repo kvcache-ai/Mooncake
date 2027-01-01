@@ -232,6 +232,9 @@ Status RdmaTransport::convertConfToRdmaParams(const TentConfigBundle& bundle,
     endpoint.endpoint_store_cap =
         conf_->get("transports/rdma/endpoint/endpoint_store_cap",
                    endpoint.endpoint_store_cap);
+    endpoint.endpoint_idle_timeout_secs =
+        conf_->get("transports/rdma/endpoint/endpoint_idle_timeout_secs",
+                   endpoint.endpoint_idle_timeout_secs);
     endpoint.max_sge =
         resolver.get(bootstrap, keys.rdma_max_sge, endpoint.max_sge);
     endpoint.max_qp_wr =

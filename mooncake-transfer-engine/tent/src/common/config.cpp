@@ -746,6 +746,8 @@ Status ConfigHelper::applyEnvironment(Config& config,
     apply("MC_MAX_CQE_PER_CTX", keys.rdma_max_cqe);
     setConfig(config, "MC_MAX_EP_PER_CTX",
               "transports/rdma/endpoint/endpoint_store_cap");
+    setConfig(config, "MC_EP_IDLE_TIMEOUT_SECS",
+              "transports/rdma/endpoint/endpoint_idle_timeout_secs");
     apply("MC_NUM_QP_PER_EP", keys.rdma_qp_mul_factor);
     apply("MC_MAX_SGE", keys.rdma_max_sge);
     apply("MC_MAX_WR", keys.rdma_max_qp_wr);
