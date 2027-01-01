@@ -200,7 +200,9 @@ def prepare_ranges(
     destinations: Mapping[str, Any],
     *,
     seen_intervals: list[tuple[int, int]] | None = None,
+    validate_only: bool = False,
 ) -> dict[str, PreparedStructuredMemberRanges]:
+    """Validate all spans and return no plans if execution will split the batch."""
     if not ranges:
         raise ValueError("structured ranged materialization requires ranges")
     grouped: dict[str, list[StructuredMemberRange]] = {}
@@ -260,6 +262,8 @@ def prepare_ranges(
                 absolute_intervals.append(interval)
             required_bytes = max(required_bytes, target + length)
             member_alignment = math.lcm(member_alignment, alignment)
+            if validate_only:
+                continue
             index = max(0, bisect_right(offsets, source) - 1)
             while index < len(chunk_sizes) and offsets[index] < source + length:
                 begin, end = (
@@ -272,6 +276,8 @@ def prepare_ranges(
                     )
                 index += 1
         _destination(destination, name, member_alignment, required_bytes)
+        if validate_only:
+            continue
         sources, targets, lengths = [], [], []
         for spans_in_chunk in fragments.values():
             merged = []

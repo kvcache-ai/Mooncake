@@ -3758,16 +3758,17 @@ class _StructuredObjectLayer:
         budget. An empty list does not transfer.
         """
 
+        # Count the same spans we will execute, including one-shot iterables.
+        batch = [(spec, tuple(ranges), dest) for spec, ranges, dest in requests]
+        split = sum(len(ranges) for _, ranges, _ in batch) > MAX_MATRIX_RANGES
         resolved = []
         validated = []
-        range_count = 0
         results: list[StructuredObjectResult] = []
         occupied: list[tuple[int, int]] = []
-        for spec, ranges, destinations in requests:
-            ranged = tuple(ranges)
+        for spec, ranged, destinations in batch:
             metadata, buffers, selected = self._range_read_inputs(spec, destinations)
-            # Validate the complete request before any transfer. The range
-            # budget below only limits execution and must not weaken checks.
+            # Validate the entire batch before writing. Split transfers need
+            # their own plans, so skip fragment construction until execution.
             plans = _prepare_member_ranges(
                 metadata,
                 buffers,
@@ -3775,15 +3776,10 @@ class _StructuredObjectLayer:
                 ranged,
                 destinations,
                 seen_intervals=occupied,
+                validate_only=split,
             )
-            # Only keep plans for a single transfer. Larger batches need
-            # chunk-specific plans and must not retain all of them at once.
-            range_count += len(ranged)
-            if range_count <= MAX_MATRIX_RANGES:
+            if not split:
                 validated.append(plans)
-            else:
-                validated.clear()
-                del plans
             resolved.append((metadata, buffers, selected, ranged, destinations))
             results.append(
                 StructuredObjectResult(
