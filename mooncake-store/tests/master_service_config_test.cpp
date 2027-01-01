@@ -267,23 +267,38 @@ TEST(MasterServiceConfigTest, OplogEnablementPropagatesToServingConfig) {
     EXPECT_TRUE(service_config.enable_oplog);
 }
 
-TEST(MasterServiceConfigTest, WeightCapabilityConfirmationPropagates) {
+TEST(MasterServiceConfigTest, WeightOpLogCapabilitiesPropagateIndependently) {
     MasterConfig master_config{};
     EXPECT_FALSE(master_config.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(master_config.weight_lineage_oplog_capability_confirmed);
     EXPECT_FALSE(
         MasterServiceConfig{}.weight_management_oplog_capability_confirmed);
-    master_config.weight_management_oplog_capability_confirmed = true;
-    MasterServiceSupervisorConfig supervisor_config(master_config);
-    WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
-    MasterServiceConfig service_config(wrapped_config);
-    EXPECT_TRUE(supervisor_config.weight_management_oplog_capability_confirmed);
-    EXPECT_TRUE(wrapped_config.weight_management_oplog_capability_confirmed);
-    EXPECT_TRUE(service_config.weight_management_oplog_capability_confirmed);
-    const auto built =
-        MasterServiceConfig::builder()
-            .set_weight_management_oplog_capability_confirmed(true)
-            .build();
-    EXPECT_TRUE(built.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(
+        MasterServiceConfig{}.weight_lineage_oplog_capability_confirmed);
+
+    for (bool management : {false, true}) {
+        for (bool lineage : {false, true}) {
+            master_config.weight_management_oplog_capability_confirmed =
+                management;
+            master_config.weight_lineage_oplog_capability_confirmed = lineage;
+            const auto check = [&](const auto& config) {
+                EXPECT_EQ(management,
+                          config.weight_management_oplog_capability_confirmed);
+                EXPECT_EQ(lineage,
+                          config.weight_lineage_oplog_capability_confirmed);
+            };
+            MasterServiceSupervisorConfig supervisor_config(master_config);
+            WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
+            check(supervisor_config);
+            check(wrapped_config);
+            check(MasterServiceConfig(wrapped_config));
+            check(MasterServiceConfig::builder()
+                      .set_weight_management_oplog_capability_confirmed(
+                          management)
+                      .set_weight_lineage_oplog_capability_confirmed(lineage)
+                      .build());
+        }
+    }
 }
 
 TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {

@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <dlfcn.h>
 #include <gtest/gtest.h>
@@ -58,6 +61,7 @@
 #include "tent/transport/rdma/endpoint_store.h"
 #include "tent/transport/rdma/ibv_loader.h"
 #include "tent/transport/rdma/gdr_reachability.h"
+#include "tent/transport/rdma/idle_yield.h"
 #include "tent/transport/rdma/params.h"
 #include "tent/transport/rdma/quota.h"
 #include "tent/transport/rdma/rdma_transport.h"
@@ -125,6 +129,46 @@ class RdmaTransportTestPeer {
     }
     static bool routeMemoValid(Workers& workers) {
         return workers.worker_context_[0].route_memo.valid;
+    }
+
+    // The worker's form: reports `pending` instead of waiting on the peer.
+    static Status generatePostPathNoWait(Workers& workers, RdmaSlice* slice,
+                                         bool& pending) {
+        const int previous = tl_wid;
+        tl_wid = 0;
+        auto status = workers.generatePostPath(slice, &pending);
+        tl_wid = previous;
+        return status;
+    }
+
+    static std::shared_ptr<RdmaEndPoint> getEndpointNoWait(Workers& workers,
+                                                           SegmentID target_id,
+                                                           bool& pending,
+                                                           uint64_t& retry_at) {
+        Workers::PostPath path{.local_device_id = 0,
+                               .remote_segment_id = target_id,
+                               .remote_device_id = 0};
+        return workers.getEndpoint(path, pending, 0, retry_at);
+    }
+
+    // scheduleConnect() for a key whose last setup is still running or
+    // failed at `failed_at`. Only those cases: they never queue a setup.
+    static bool scheduleConnectAfter(Workers& workers, const std::string& key,
+                                     bool inflight, uint64_t failed_at,
+                                     uint64_t& retry_at) {
+        {
+            std::lock_guard<std::mutex> lock(workers.connect_mu_);
+            workers.connect_states_[key] = {inflight, failed_at};
+        }
+        const bool pending =
+            workers.scheduleConnect(key, nullptr, "", "", "", retry_at);
+        std::lock_guard<std::mutex> lock(workers.connect_mu_);
+        workers.connect_states_.erase(key);
+        return pending;
+    }
+
+    static uint64_t connectFailureHoldNs() {
+        return Workers::kConnectFailureHoldNs;
     }
 
     static void bindTopology(RdmaTransport& transport,
@@ -301,11 +345,12 @@ class RdmaTransportTestPeer {
         workers.notePostedSlice(slice);
     }
 
-    static void pollCompletions(Workers& workers, int worker_id) {
+    static bool pollCompletions(Workers& workers, int worker_id) {
         const int previous_worker_id = tl_wid;
         tl_wid = worker_id;
-        workers.asyncPollCq();
+        const bool found_work = workers.asyncPollCq();
         tl_wid = previous_worker_id;
+        return found_work;
     }
 
     static void handleCompletion(Workers& workers,
@@ -327,11 +372,12 @@ class RdmaTransportTestPeer {
             .push_back(slice);
     }
 
-    static void postSend(Workers& workers, int worker_id) {
+    static bool postSend(Workers& workers, int worker_id) {
         const int previous_worker_id = tl_wid;
         tl_wid = worker_id;
-        workers.asyncPostSend();
+        const bool found_work = workers.asyncPostSend();
         tl_wid = previous_worker_id;
+        return found_work;
     }
 
     static void markPosted(Workers& workers, Workers::WorkerContext& worker,
@@ -1268,6 +1314,208 @@ TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned),
               slice.length);
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// An RDMA worker must not wait on a peer that stopped answering: one frozen
+// target used to hold every slice on the worker for the RPC timeout. Path
+// generation for that peer reports pending at once, a healthy peer still
+// resolves on the same thread, and the frozen one fails once it goes away.
+TEST_F(RdmaSliceMetadataLifetimeTest,
+       UnresponsivePeerDoesNotBlockPathGeneration) {
+    // Completes TCP handshakes in the kernel but never answers, like a
+    // stopped process. Closing it resets the queued connection.
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(
+        ::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listener, 16), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len),
+              0);
+    const std::string silent_name =
+        "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+    SegmentID silent_id = 0;
+    ASSERT_TRUE(
+        metadata_->segmentManager().openRemote(silent_id, silent_name).ok());
+
+    RdmaTask stuck_task;
+    stuck_task.request = request_;
+    stuck_task.request.target_id = silent_id;
+    RdmaSlice stuck;
+    stuck.task = &stuck_task;
+    stuck.source_addr = request_.source;
+    stuck.target_addr = request_.target_offset;
+    stuck.length = request_.length;
+    bool pending = false;
+    auto start = std::chrono::steady_clock::now();
+    auto status = RdmaTransportTestPeer::generatePostPathNoWait(
+        *workers_, &stuck, pending);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(500));
+    EXPECT_TRUE(pending) << status.ToString();
+    EXPECT_EQ(stuck.charged_dev.load(), -1);
+
+    // Polls a slice until its descriptor fetch has finished.
+    auto resolve = [&](RdmaSlice* slice, std::chrono::seconds limit) {
+        auto deadline = std::chrono::steady_clock::now() + limit;
+        Status result;
+        do {
+            result = RdmaTransportTestPeer::generatePostPathNoWait(
+                *workers_, slice, pending);
+            if (!pending) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return result;
+    };
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice healthy;
+    healthy.task = &task;
+    healthy.source_addr = request_.source;
+    healthy.target_addr = request_.target_offset;
+    healthy.length = request_.length;
+    status = resolve(&healthy, std::chrono::seconds(5));
+    ASSERT_FALSE(pending);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &healthy, 0, 0);
+
+    RdmaTransportTestPeer::generatePostPathNoWait(*workers_, &stuck, pending);
+    EXPECT_TRUE(pending);
+
+    ::close(listener);
+    status = resolve(&stuck, std::chrono::seconds(10));
+    EXPECT_FALSE(pending);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(stuck.charged_dev.load(), -1);
+}
+
+// The same inside a posting round, whose slices share one route lookup: a
+// slice whose peer is not cached yet reports pending instead of waiting and
+// drops the shared route, and the next slice of the first peer resolves again.
+TEST_F(RdmaSliceMetadataLifetimeTest, PendingLookupInARoundDropsTheRouteMemo) {
+    // Nothing listens there; only the first, always pending, lookup matters.
+    SegmentID uncached_id = 0;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .openRemote(uncached_id, "127.0.0.1:1")
+                    .ok());
+    RdmaTask task;
+    task.request = request_;
+    Request uncached_request = request_;
+    uncached_request.target_id = uncached_id;
+    RdmaTask other_task;
+    other_task.request = uncached_request;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice uncached;
+    setRouteTestSlice(uncached, other_task, uncached_request, 0, half);
+    RdmaSlice again;
+    setRouteTestSlice(again, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    bool pending = false;
+    RdmaTransportTestPeer::generatePostPathNoWait(*workers_, &uncached,
+                                                  pending);
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(uncached.charged_dev.load(), -1);
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+
+    auto status = RdmaTransportTestPeer::generatePostPathNoWait(
+        *workers_, &again, pending);
+    EXPECT_FALSE(pending);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(again.target_rkey, 201u + again.target_dev_id);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &first, 0, 0);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &again, 0, 0);
+}
+
+// A failed endpoint setup is held, and no new setup starts until the hold
+// ends. The worker must learn when that is, so that it keeps the slices out
+// until then instead of spending their retries on passes that cannot start
+// another attempt (a slice would otherwise fail one setup after it began).
+TEST_F(RdmaSliceMetadataLifetimeTest, HeldEndpointSetupReportsWhenItEnds) {
+    uint64_t retry_at = 0;
+    EXPECT_TRUE(RdmaTransportTestPeer::scheduleConnectAfter(
+        *workers_, "0/peer:mlx5_0", true, 0, retry_at));
+    EXPECT_EQ(retry_at, 0u);
+
+    const uint64_t failed_at = getCurrentTimeInNano();
+    EXPECT_FALSE(RdmaTransportTestPeer::scheduleConnectAfter(
+        *workers_, "0/peer:mlx5_0", false, failed_at, retry_at));
+    EXPECT_EQ(retry_at,
+              failed_at + RdmaTransportTestPeer::connectFailureHoldNs());
+}
+
+// The same for a failed descriptor fetch: while it is held, every lookup gets
+// its error with the time the next fetch can start, and none starts one.
+TEST_F(RdmaSliceMetadataLifetimeTest, HeldDescriptorFetchReportsWhenItEnds) {
+    // Nothing listens on this port once the socket is closed, so the fetch
+    // fails at once.
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(
+        ::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len),
+              0);
+    ::close(listener);
+    const std::string dead_name =
+        "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+    SegmentID dead_id = 0;
+    ASSERT_TRUE(
+        metadata_->segmentManager().openRemote(dead_id, dead_name).ok());
+
+    bool pending = false;
+    uint64_t retry_at = 0;
+    auto endpoint = RdmaTransportTestPeer::getEndpointNoWait(*workers_, dead_id,
+                                                             pending, retry_at);
+    EXPECT_EQ(endpoint, nullptr);
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(retry_at, 0u);
+
+    // Wait for the background fetch to fail.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    uint64_t called_at = 0;
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        called_at = getCurrentTimeInNano();
+        endpoint = RdmaTransportTestPeer::getEndpointNoWait(*workers_, dead_id,
+                                                            pending, retry_at);
+    } while (pending && std::chrono::steady_clock::now() < deadline);
+    ASSERT_FALSE(pending);
+    EXPECT_EQ(endpoint, nullptr);
+    EXPECT_GE(retry_at, called_at + SegmentManager::kFailedFetchHoldNs);
+
+    // Held: the next lookup fails again without starting a fetch.
+    endpoint = RdmaTransportTestPeer::getEndpointNoWait(*workers_, dead_id,
+                                                        pending, retry_at);
+    EXPECT_EQ(endpoint, nullptr);
+    EXPECT_FALSE(pending);
+    EXPECT_NE(retry_at, 0u);
+
+    // Once the reported time has passed, a lookup starts the next fetch.
+    while (getCurrentTimeInNano() < retry_at)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    endpoint = RdmaTransportTestPeer::getEndpointNoWait(*workers_, dead_id,
+                                                        pending, retry_at);
+    EXPECT_EQ(endpoint, nullptr);
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(retry_at, 0u);
+    metadata_->segmentManager().closeRemote(dead_id);
 }
 
 // The switch cannot pin a rail when the peer has no NIC of the same name. That
@@ -4245,6 +4493,17 @@ TEST_F(RdmaAddressRefreshEventTest, AddressEventForAnotherPortIsIgnored) {
     EXPECT_EQ(fake_port.query_gid_calls, 0);
 }
 
+TEST_F(RdmaAddressRefreshEventTest, CqErrDoesNotResumePausedContext) {
+    fire(IBV_EVENT_PORT_ERR);
+    ASSERT_EQ(context_->status(), RdmaContext::DEVICE_PAUSED);
+    ASSERT_FALSE(selector_->isDeviceAvailable(kDev));
+
+    fire(IBV_EVENT_CQ_ERR);
+
+    EXPECT_EQ(context_->status(), RdmaContext::DEVICE_PAUSED);
+    EXPECT_FALSE(selector_->isDeviceAvailable(kDev));
+}
+
 TEST_F(RdmaAddressRefreshEventTest,
        NonPausableContextSkipsAddressAndMetadataRefresh) {
     ibv_gid old_gid{};
@@ -5516,6 +5775,68 @@ TEST_F(RdmaWorkersSharedQpTest,
            "not escalate the cooldown as a failed on-wire probe";
     EXPECT_NE(retry_token, probe_token);
     rail->cancelProbe(kDev, kDev, retry_token);
+}
+
+// A worker gives up its core after a pass that found nothing to do. A slice
+// that is only waiting for the wire is nothing to do.
+TEST_F(RdmaWorkersSharedQpTest, PassReportsWhetherItFoundWork) {
+    RdmaTransportTestPeer::setSliceTimeout(*workers_, UINT64_MAX);
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    auto* posted = postSlice(/*lane=*/0, getCurrentTimeInNano());
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    ibv_wc wc{};
+    wc.wr_id = reinterpret_cast<uint64_t>(posted);
+    wc.status = IBV_WC_SUCCESS;
+    cq_completions.push_back(wc);
+    EXPECT_TRUE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+    EXPECT_EQ(posted->word, COMPLETED);
+    EXPECT_FALSE(RdmaTransportTestPeer::pollCompletions(*workers_, 0));
+
+    // Canceled before it was posted, so the pass drops it.
+    auto* queued = makeSlice();
+    queued->task->cancel_requested = true;
+    queued->counted_lane = 0;
+    auto& lane = RdmaTransportTestPeer::workerContext(*workers_, 0);
+    lane.inflight_slices.fetch_add(1);
+    RdmaSliceList list{queued, 1};
+    lane.queues[PRIO_HIGH].push(list);
+    EXPECT_TRUE(RdmaTransportTestPeer::postSend(*workers_, 0));
+    EXPECT_EQ(queued->word, CANCELED);
+    EXPECT_FALSE(RdmaTransportTestPeer::postSend(*workers_, 0));
+}
+
+TEST(IdleYieldTest, YieldsOnEveryIdlePassWhileTheCoreComesBackSoon) {
+    IdleYield idle_yield;
+    uint64_t now = 1'000'000'000;
+    idle_yield.onProgress(now);
+    for (int pass = 0; pass < 3; ++pass) {
+        EXPECT_TRUE(idle_yield.shouldYield(now));
+        idle_yield.onReturn(now, now + IdleYield::kLongAbsenceNs - 1);
+        now += IdleYield::kLongAbsenceNs;
+    }
+}
+
+TEST(IdleYieldTest, WaitsForAnIdleSpellAfterALongAbsence) {
+    IdleYield idle_yield;
+    const uint64_t back = 1'000'000'000;
+    idle_yield.onReturn(back - IdleYield::kLongAbsenceNs, back);
+    EXPECT_FALSE(idle_yield.shouldYield(back));
+    EXPECT_FALSE(idle_yield.shouldYield(back + IdleYield::kPatienceNs - 1));
+
+    // A completion in between starts the wait again.
+    const uint64_t progress = back + IdleYield::kPatienceNs - 1;
+    idle_yield.onProgress(progress);
+    EXPECT_FALSE(idle_yield.shouldYield(progress + IdleYield::kPatienceNs - 1));
+    EXPECT_TRUE(idle_yield.shouldYield(progress + IdleYield::kPatienceNs));
+
+    // The core came back soon this time: no more waiting.
+    const uint64_t left = progress + IdleYield::kPatienceNs;
+    idle_yield.onReturn(left, left + 1000);
+    EXPECT_TRUE(idle_yield.shouldYield(left + 1000));
 }
 
 TEST_F(RdmaWorkersSharedQpTest,

@@ -90,7 +90,7 @@ the batch/request arrays on the stack.
   `TransferRequest::write`.
 - `BufferEntry { addr, length }` — layout matches `buffer_entry_t`
 - `TransferStatus { status, transferred_bytes }` — layout matches `transfer_status_t`
-- `BatchId(u64)` — `INVALID_BATCH` on allocate failure
+- `BatchId(u64)` — `allocate_batch_id` translates `INVALID_BATCH` into `Err(EngineError::OperationFailed(-1))`
 - `NotifyMsg { name, msg }`
 - `NicLoadStat { device_name, inflight_bytes, ewma_bandwidth_bps }`
 - `MemoryPool` — page-aligned, zeroed host buffer for registration
@@ -113,7 +113,7 @@ unregistered.
 - `register_local_memory` / `register_local_memory_ex` (remote-accessible flag)
 - `unregister_local_memory`
 - `register_memory` / `unregister_memory` — Python aliases using `WILDCARD_LOCATION`
-- `register_local_memory_batch(&[BufferEntry])` — zero-copy
+- `register_local_memory_batch(&[BufferEntry], location: &str)` — zero-copy
 - `unregister_local_memory_batch(&[*mut c_void])`
 
 ### Segments

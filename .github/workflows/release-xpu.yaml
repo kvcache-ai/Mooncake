@@ -138,9 +138,17 @@ jobs:
             | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
             > /etc/apt/sources.list.d/oneAPI.list
-          apt-get update -y
+          # Intel's amd64 index contains repeated blank lines that APT
+          # parses as empty package records. Verify it before normalizing.
+          apt-get -o Acquire::GzipIndexes=false \
+            -o 'APT::Update::Post-Invoke::=set -e
+                for index in /var/lib/apt/lists/apt.repos.intel.com_oneapi_dists_all_main_binary-*_Packages; do
+                  cat -s "$index" > "$index.tmp"
+                  mv "$index.tmp" "$index"
+                done' update
           apt-get install -y --no-install-recommends \
             intel-oneapi-compiler-dpcpp-cpp-2026.1
+          rm /etc/apt/sources.list.d/oneAPI.list
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

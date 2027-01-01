@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generates hash_golden_vectors_sha256.json from the vLLM `sha256` recipe and
-adds the tagged cache-salt vectors to hash_golden_vectors.json (sha256_cbor).
+adds the tagged cache-salt and lookahead vectors to hash_golden_vectors.json
+(sha256_cbor).
 
 The `sha256` vLLM prefix-cache hash is SHA-256 over
 ``pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)``; for the supported
@@ -21,7 +22,13 @@ vLLM 0.31.0rc3 and later hashes the salt as the tagged tuple
 ``(("cache_salt", cache_salt),)``.  Cases with a non-empty salt and no LoRA
 also record ``expected_tagged``; the other cases hash the same either way.
 For the sha256_cbor fixture this script checks the legacy vectors with cbor2
-(``canonical=True``) and rewrites only their ``expected_tagged`` values.
+(``canonical=True``) and rewrites only their ``expected_tagged`` values and
+``lookahead_cases``.
+
+vLLM 0.33.0 and later can hash each block together with the L tokens after it
+(``get_request_block_hasher`` with ``num_hash_lookahead_tokens`` > 0).  Only the
+first ``(len(tokens) - L) // block_size`` blocks are hashed, and the extra keys
+become ``(extra_keys, *next_L_tokens)``.  ``lookahead_cases`` records these.
 
 The checked-in fixture pins the generator environment below.  Regenerate with
 (cbor2 required):
@@ -79,16 +86,18 @@ def has_tagged_vectors(lora_name: str, cache_salt) -> bool:
     return not lora_name and bool(cache_salt)
 
 
-def chain(root: bytes, tokens, block_size, lora_name, cache_salt, dumps, tagged):
+def chain(
+    root: bytes, tokens, block_size, lora_name, cache_salt, dumps, tagged, lookahead=0
+):
     serialized_blocks = []
     parent = root
-    for block_index in range(len(tokens) // block_size):
-        block_tokens = tokens[block_index * block_size : (block_index + 1) * block_size]
-        value = (
-            parent,
-            tuple(block_tokens),
-            extras_for(lora_name, cache_salt, block_index, tagged),
-        )
+    for block_index in range((len(tokens) - lookahead) // block_size):
+        block_end = (block_index + 1) * block_size
+        block_tokens = tokens[block_index * block_size : block_end]
+        extras = extras_for(lora_name, cache_salt, block_index, tagged)
+        if lookahead:
+            extras = (extras, *tokens[block_end : block_end + lookahead])
+        value = (parent, tuple(block_tokens), extras)
         serialized = dumps(value)
         serialized_blocks.append(serialized)
         parent = hashlib.sha256(serialized).digest()
@@ -266,6 +275,83 @@ CASES = [
 ]
 
 
+# Lookahead hashes exist only in vLLM versions that tag the salt.
+LOOKAHEAD_CASES = [
+    {
+        "name": "one_token",
+        "lookahead_tokens": 1,
+        "block_size": 4,
+        "cache_salt": None,
+        "token_ids": list(range(1, 14)),
+    },
+    {
+        # The third block is complete, but the token after it is not known yet.
+        "name": "last_block_lacks_lookahead",
+        "lookahead_tokens": 1,
+        "block_size": 4,
+        "cache_salt": None,
+        "token_ids": list(range(1, 13)),
+    },
+    {
+        "name": "shorter_than_lookahead",
+        "lookahead_tokens": 3,
+        "block_size": 1,
+        "cache_salt": None,
+        "token_ids": [1, 2],
+    },
+    {
+        "name": "two_tokens",
+        "lookahead_tokens": 2,
+        "block_size": 4,
+        "cache_salt": None,
+        "token_ids": [1, 2, 3, 4, 255, 256, 65535, 65536, 151643, 24],
+    },
+    {
+        "name": "three_tokens",
+        "lookahead_tokens": 3,
+        "block_size": 4,
+        "cache_salt": None,
+        "token_ids": list(range(1, 14)),
+    },
+    {
+        "name": "salt_first_block_only",
+        "lookahead_tokens": 1,
+        "block_size": 4,
+        "cache_salt": "tenant-salt",
+        "token_ids": list(range(1, 14)),
+    },
+    {
+        "name": "frame_boundary_token_stream",
+        "lookahead_tokens": 4,
+        "block_size": 22000,
+        "cache_salt": None,
+        "token_ids_repeat": {"value": 256, "count": 22004},
+    },
+]
+
+
+def lookahead_cases(root: bytes, dumps, entry_for) -> list:
+    return [
+        {
+            **case,
+            "expected": [
+                entry_for(block)
+                for block in chain(
+                    root,
+                    expand_tokens(case),
+                    case["block_size"],
+                    "",
+                    case["cache_salt"],
+                    dumps,
+                    tagged=True,
+                    lookahead=case["lookahead_tokens"],
+                )
+            ],
+        }
+        for case in LOOKAHEAD_CASES
+    ]
+
+
 def pickle_dumps(value) -> bytes:
     return pickle.dumps(value, protocol=PROTOCOL)
 
@@ -334,6 +420,7 @@ def update_cbor_fixture() -> None:
                 ]
         cases.append(rebuilt)
     fixture["cases"] = cases
+    fixture["lookahead_cases"] = lookahead_cases(root, cbor_dumps, cbor_entry)
     path.write_text(format_cbor_fixture(fixture), encoding="utf-8", newline="\n")
     print(f"wrote {path}")
 
@@ -420,6 +507,7 @@ def main() -> None:
         },
         "seed_root_vectors": seed_root_vectors,
         "cases": cases,
+        "lookahead_cases": lookahead_cases(root_digest, pickle_dumps, block_entry),
     }
 
     out = Path(__file__).with_name("hash_golden_vectors_sha256.json")

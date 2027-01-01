@@ -368,6 +368,8 @@ MIGRATED_PYTHON_SOURCE_DIR="python/mooncake"
 MIGRATED_PYTHON_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake"
 STORE_FACADE_SOURCE_DIR="python/mooncake/store"
 STORE_FACADE_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/store"
+COMPRESSION_SOURCE_DIR="python/mooncake/compression"
+COMPRESSION_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/compression"
 MIGRATED_PYTHON_INIT_BACKUP=""
 MIGRATED_PYTHON_MODULES=(
     __init__.py
@@ -418,6 +420,7 @@ cleanup_migrated_python_staging() {
         PG_MODULE_BACKUP=""
     fi
     rm -rf "${STORE_FACADE_STAGING_DIR}"
+    rm -rf "${COMPRESSION_STAGING_DIR}"
     rm -rf "${RESHARD_STAGING_DIR}"
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
@@ -435,6 +438,7 @@ for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
        "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
 done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
+cp -R "${COMPRESSION_SOURCE_DIR}" "${COMPRESSION_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
 
