@@ -181,6 +181,10 @@ impl TestTransport {
             })),
         }
     }
+
+    pub fn registered_memory_count(&self) -> usize {
+        self.state.lock().registered_memory.len()
+    }
 }
 
 impl StoreTransport for TestTransport {
