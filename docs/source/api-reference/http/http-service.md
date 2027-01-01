@@ -840,6 +840,17 @@ curl -X POST http://localhost:9003/api/v1/soft_unpin \
   Each successful pin replaces the deadline with the master's current time plus
   this TTL, so a repeated command can extend or shorten protection. The master's
   `max_kv_soft_pin_ttl` limit applies. Zero TTL clears the soft pin.
+- For a positive TTL, an optional `priority` of `normal` (default) or `high`
+  orders soft pins within a namespace when memory eviction must reclaim
+  them. Normal pins go first. The eviction pass uses the priorities it sees
+  during its initial walk. Deferred members of a group share the highest
+  priority among them. A high priority pin can still be evicted. The setting
+  has no effect if `allow_evict_soft_pinned_objects` is false.
+- Each new pin replaces the priority. A caller renewing a high priority pin
+  must send `"priority":"high"` again. The existing Store RPC sets normal
+  priority. When you send a priority, check the `Mooncake-Soft-Pin-Priority`
+  response header for that value as well as the per-key results. An older
+  master may ignore the field.
 - Unpin clears the object's soft pin regardless of which sessions use it. The
   caller owns sharing policy and command ordering. Neither operation changes
   hard pins, read leases, session tags, or object data.

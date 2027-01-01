@@ -66,6 +66,8 @@ enum class SkipReason : uint8_t {
     kNothingToRelease,
     // An in-flight operation holds a replica in the physical bucket.
     kReplicaBusy,
+    // Defer until the ordinary fallback has also been exhausted.
+    kDeferredLast,
 };
 
 class EvictionPolicy {
