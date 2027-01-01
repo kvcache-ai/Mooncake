@@ -402,6 +402,13 @@ struct StorageValueSpan {
     Slice slice;
 };
 
+// An indexed value window that allows the same key to appear multiple times
+// in a single batch (for example, sparse multi-window Session reads).
+struct IndexedStorageValueSpan {
+    std::string key;
+    StorageValueSpan span;
+};
+
 class StorageBackendInterface {
    public:
     explicit StorageBackendInterface(const FileStorageConfig& config)
@@ -453,6 +460,12 @@ class StorageBackendInterface {
     // read does not load the rest of the object.
     virtual tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
+
+    // Reads indexed byte windows across possibly repeated keys. The default
+    // groups unique keys into BatchLoadSpans rounds; BucketStorageBackend
+    // overrides this to pin each bucket once and batch all windows together.
+    virtual tl::expected<void, ErrorCode> BatchLoadIndexedSpans(
+        std::vector<IndexedStorageValueSpan>& spans);
 
     virtual tl::expected<bool, ErrorCode> IsExist(const std::string& key) = 0;
 
@@ -1064,6 +1077,13 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
 
+    tl::expected<void, ErrorCode> BatchLoadIndexedSpans(
+        std::vector<IndexedStorageValueSpan>& spans) override;
+
+    tl::expected<void, ErrorCode> BatchLoadIndexedSpansWithStaging(
+        std::vector<IndexedStorageValueSpan>& spans,
+        const ReserveReadStaging& reserve);
+
     /**
      * @brief Retrieves the list of object keys belonging to a specific bucket.
      * @param bucket_id The unique identifier of the bucket to query.
@@ -1264,6 +1284,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size, const ReserveReadStaging& reserve = {});
+
+    tl::expected<void, ErrorCode> ReadBucketValuesIndexed(
+        std::vector<IndexedStorageValueSpan>& spans, bool require_exact_size,
+        const ReserveReadStaging& reserve = {});
 
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,

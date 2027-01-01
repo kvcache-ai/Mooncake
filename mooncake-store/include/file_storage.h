@@ -307,6 +307,9 @@ class FileStorage {
         uint64_t batch_id;
         std::vector<BufferHandle> handles;
         std::unordered_map<std::string, Slice> slices;
+        // Per-request slices in caller order; supports repeated keys for
+        // multi-window ranged reads without key collisions in `slices`.
+        std::vector<Slice> indexed_slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
         bool from_pinned_arena = false;
@@ -419,6 +422,18 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
+
+    tl::expected<void, ErrorCode> BatchLoadIndexedSpans(
+        std::vector<IndexedStorageValueSpan>& spans,
+        BucketStorageBackend* bucket = nullptr,
+        const BucketStorageBackend::ReserveReadStaging& reserve = {});
+
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode>
+    LoadCoalescedRanges(const std::vector<std::string>& keys,
+                        const std::vector<int64_t>& offsets,
+                        const std::vector<int64_t>& lengths,
+                        const std::vector<int64_t>& object_sizes,
+                        BucketStorageBackend& bucket, bool& gc_triggered);
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadRanges(
         const std::vector<std::string>& keys,
