@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -45,6 +46,41 @@ class UbTransportTestPeer {
 namespace {
 
 using mock_urma::InitFailure;
+
+// An epoll registration identifies both the number and the open file
+// description. A new file using the same number cannot match this entry.
+class EventFdWatch {
+   public:
+    EventFdWatch() = default;
+    EventFdWatch(const EventFdWatch&) = delete;
+    EventFdWatch& operator=(const EventFdWatch&) = delete;
+    ~EventFdWatch() {
+        if (observer_ >= 0) close(observer_);
+    }
+
+    void watch(int fd) {
+        ASSERT_GE(observer_, 0);
+        ASSERT_GE(fd, 0);
+        fd_ = fd;
+        epoll_event event{};
+        event.events = EPOLLIN;
+        ASSERT_EQ(epoll_ctl(observer_, EPOLL_CTL_ADD, fd_, &event), 0);
+    }
+
+    void expectClosed() const {
+        ASSERT_GE(fcntl(observer_, F_GETFD), 0);
+        const int result = epoll_ctl(observer_, EPOLL_CTL_DEL, fd_, nullptr);
+        const int error = errno;
+        ASSERT_EQ(result, -1) << "Context leaked epoll fd " << fd_;
+        // Unused number, different pollable file, or non-pollable file.
+        EXPECT_TRUE(error == EBADF || error == ENOENT || error == EPERM)
+            << "Unexpected epoll_ctl errno: " << error;
+    }
+
+   private:
+    const int observer_ = epoll_create1(EPOLL_CLOEXEC);
+    int fd_ = -1;
+};
 
 // Seed the allocator's free list for arrays of `count` pointers with non-zero
 // bytes so an uninitialized `new urma_jfce_t*[count]` exposes stale pointers
@@ -89,14 +125,14 @@ class UbContextCleanupTest : public ::testing::Test {
         auto config = globalConfig();
         mock_urma::failCreation(stage, fail_call);
 
-        int saved_event_fd = -1;
+        EventFdWatch event_watch;
         int canary_fd = -1;
         {
             UrmaContext ctx(*transport_, "mock_urma_device", 4);
             ASSERT_NE(ctx.doConstruct(config), 0);
             EXPECT_TRUE(mock_urma::failureTriggered());
 
-            saved_event_fd = ctx.eventFd();
+            event_watch.watch(ctx.eventFd());
             // Open an unrelated fd before ~UrmaContext() runs. If construct()
             // closed event_fd_ without invalidating it, the kernel reuses that
             // fd number here and deconstruct() then closes canary_fd.
@@ -106,11 +142,7 @@ class UbContextCleanupTest : public ::testing::Test {
 
         EXPECT_NE(fcntl(canary_fd, F_GETFD), -1)
             << "UrmaContext teardown closed reused fd " << canary_fd;
-        if (saved_event_fd >= 0 && saved_event_fd != canary_fd) {
-            errno = 0;
-            EXPECT_EQ(fcntl(saved_event_fd, F_GETFD), -1);
-            EXPECT_EQ(errno, EBADF);
-        }
+        event_watch.expectClosed();
         close(canary_fd);
         EXPECT_TRUE(mock_urma::contextResourcesReleased());
     }
@@ -176,17 +208,13 @@ TEST_F(UbContextCleanupTest,
 
     auto config = globalConfig();
     mock_urma::failCreation(InitFailure::None, 0);
-    int event_fd = -1;
+    EventFdWatch event_watch;
     {
         UrmaContext ctx(*transport_, "mock_urma_device", 4);
         ASSERT_EQ(ctx.doConstruct(config), 0);
-        event_fd = ctx.eventFd();
-        EXPECT_GE(event_fd, 0);
-        EXPECT_NE(fcntl(event_fd, F_GETFD), -1);
+        event_watch.watch(ctx.eventFd());
     }
-    errno = 0;
-    EXPECT_EQ(fcntl(event_fd, F_GETFD), -1);
-    EXPECT_EQ(errno, EBADF);
+    event_watch.expectClosed();
     EXPECT_EQ(mock_urma::jfceDeleteCalls(),
               static_cast<int>(config.num_jfce_per_ctx));
     EXPECT_TRUE(mock_urma::contextResourcesReleased());
