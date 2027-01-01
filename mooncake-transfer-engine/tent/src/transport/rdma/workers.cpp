@@ -72,6 +72,13 @@ RailMonitor& getOrCreateRail(
     return *ins->second;
 }
 
+// Published RDMA device descriptors (name, LID, GID) of a memory segment.
+// RailMonitor reads the GIDs to tell which peer NICs a local NIC can reach.
+const std::vector<DeviceDesc>* segmentDevices(const SegmentDesc* segment) {
+    if (!segment || segment->type != SegmentType::Memory) return nullptr;
+    return &std::get<MemorySegmentDesc>(segment->detail).devices;
+}
+
 // True when [addr, addr + length) lies inside [begin, end).
 bool rangeWithin(uint64_t addr, uint64_t length, uint64_t begin, uint64_t end) {
     return addr >= begin && addr <= end && length <= end - addr;
@@ -2242,10 +2249,13 @@ uint64_t Workers::allocationDeviceMask(const RouteHint& source,
     }
     std::unique_lock<std::shared_mutex> guard(allocation_rails_mutex_);
     auto& rail = getOrCreateRail(allocation_rails_, machine);
-    // No admission state or per-worker configuration is needed in this cache.
+    // No admission state is needed in this cache, but the rail map itself must
+    // match the one the workers build, so it reads the same configuration and
+    // the same published device GIDs.
     rail.load(std::shared_ptr<const Topology>(source.pin, source.topo),
               std::shared_ptr<const Topology>(target.pin, target.topo),
-              rail_topo_json_);
+              rail_topo_json_, transport_->conf_.get(),
+              segmentDevices(source.segment), segmentDevices(target.segment));
     return rail.localDeviceMask(*target.topo_entry, same_machine);
 }
 
@@ -2297,10 +2307,11 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
     auto& rail = *worker_rail.monitor;
     if (!rail.ready() || source.topo != rail.local() ||
         target.topo != rail.remote())
-        CHECK_STATUS(
-            rail.load(std::shared_ptr<const Topology>(source.pin, source.topo),
-                      std::shared_ptr<const Topology>(target.pin, target.topo),
-                      rail_topo_json_, transport_->conf_.get()));
+        CHECK_STATUS(rail.load(
+            std::shared_ptr<const Topology>(source.pin, source.topo),
+            std::shared_ptr<const Topology>(target.pin, target.topo),
+            rail_topo_json_, transport_->conf_.get(),
+            segmentDevices(source.segment), segmentDevices(target.segment)));
     if (slice->source_dev_id < 0) {
         const uint64_t device_mask =
             slice->task->device_mask &
@@ -2527,7 +2538,8 @@ Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,
         CHECK_STATUS(rail_mon->load(
             std::shared_ptr<const Topology>(source.pin, source.topo),
             std::shared_ptr<const Topology>(target.pin, target.topo),
-            rail_topo_json_, transport_->conf_.get()));
+            rail_topo_json_, transport_->conf_.get(),
+            segmentDevices(source.segment), segmentDevices(target.segment)));
     }
     size_t start =
         static_cast<size_t>(slice->last_fallback_idx + 1) % total_combos;
@@ -2648,7 +2660,9 @@ Status Workers::generatePostPath(RdmaSlice* slice, bool* pending) {
             CHECK_STATUS(rail->load(
                 std::shared_ptr<const Topology>(source.pin, source.topo),
                 std::shared_ptr<const Topology>(target.pin, target.topo),
-                rail_topo_json_, transport_->conf_.get()));
+                rail_topo_json_, transport_->conf_.get(),
+                segmentDevices(source.segment),
+                segmentDevices(target.segment)));
         }
         same_name_pinned = rail->directRemoteDevice(slice->source_dev_id) >= 0;
     }
