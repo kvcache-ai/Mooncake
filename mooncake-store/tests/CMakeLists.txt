@@ -99,7 +99,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(
     ssd_fallback_node PRIVATE mooncake_store transfer_engine asio_shared
                               gflags::gflags)
-  foreach(read_mode single batch)
+  foreach(read_mode single batch into)
     foreach(fault pause crash)
       set(test_name ssd_fallback_${read_mode}_${fault})
       add_test(

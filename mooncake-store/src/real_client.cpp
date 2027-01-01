@@ -7797,12 +7797,45 @@ RealClient::batch_get_into_internal(
     std::vector<ValidKeyInfo> valid_operations;
     std::unordered_map<std::string, ValidLocalDiskKeyInfo>
         valid_local_disk_operations;
-    // Fan-out jobs for duplicate LOCAL_DISK keys, built during the scan
-    // below; the copies run after the SSD reads, from the first
-    // occurrence's verified buffer.
-    std::vector<DuplicateFanOutJob> local_disk_dup_jobs;
+    // A memory primary can finish on SSD. Copy only after verification.
+    std::vector<DuplicateFanOutJob> pending_dup_jobs;
     std::vector<DiskKeyInfo> disk_operations;
     valid_operations.reserve(num_keys);
+
+    auto queue_local_disk = [&](size_t i, const QueryResult &query,
+                                const Replica::Descriptor &replica,
+                                uint64_t total_size) {
+        const auto &key = keys[i];
+        results[i] = static_cast<int64_t>(total_size);
+        if (valid_local_disk_operations.count(key)) {
+            // Duplicate key: the first occurrence stays the transfer
+            // primary; its verified bytes are fanned out to this
+            // duplicate's buffer after the SSD reads below.
+            const auto &primary = valid_local_disk_operations.at(key);
+            pending_dup_jobs.push_back(DuplicateFanOutJob{
+                .dup_result_index = i,
+                .primary_result_index = primary.original_index,
+                .key = key,
+                .dup_bytes = total_size,
+                .primary_bytes = primary.total_size,
+                .copy = [dst = buffers[i],
+                         src = buffers[primary.original_index],
+                         size = total_size, key]() {
+                    return CopyMaybeDevice(
+                        dst, src, size, "duplicate SSD fan-out, key: " + key);
+                }});
+            return;
+        }
+        std::vector<Slice> key_slices;
+        allocateSlices(key_slices, replica, buffers[i]);
+        valid_local_disk_operations.emplace(
+            key, ValidLocalDiskKeyInfo{.key = key,
+                                       .original_index = i,
+                                       .query_result = query,
+                                       .replica = replica,
+                                       .slices = std::move(key_slices),
+                                       .total_size = total_size});
+    };
 
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < num_keys; ++i) {
@@ -7852,38 +7885,7 @@ RealClient::batch_get_into_internal(
         }
 
         if (replica.is_local_disk_replica()) {
-            if (valid_local_disk_operations.count(key)) {
-                // Duplicate key: the first occurrence stays the transfer
-                // primary; its verified bytes are fanned out to this
-                // duplicate's buffer after the SSD reads below.
-                const auto &primary = valid_local_disk_operations.at(key);
-                local_disk_dup_jobs.push_back(DuplicateFanOutJob{
-                    .dup_result_index = i,
-                    .primary_result_index = primary.original_index,
-                    .key = key,
-                    .dup_bytes = total_size,
-                    .primary_bytes = primary.total_size,
-                    .copy = [dst = buffers[i],
-                             src = buffers[primary.original_index],
-                             size = total_size, key]() {
-                        return CopyMaybeDevice(
-                            dst, src, size,
-                            "duplicate SSD fan-out, key: " + key);
-                    }});
-                results[i] = static_cast<int64_t>(total_size);
-                continue;
-            }
-            std::vector<Slice> key_slices;
-            allocateSlices(key_slices, replica, buffers[i]);
-            valid_local_disk_operations.emplace(
-                key, ValidLocalDiskKeyInfo{
-                         .key = key,
-                         .original_index = i,
-                         .query_result = std::move(query_result_values),
-                         .replica = replica,
-                         .slices = std::move(key_slices),
-                         .total_size = total_size});
-            results[i] = static_cast<int64_t>(total_size);
+            queue_local_disk(i, query_result_values, replica, total_size);
             continue;
         }
         if (replica.is_disk_replica() ||
@@ -7945,23 +7947,46 @@ RealClient::batch_get_into_internal(
         const auto batch_get_results =
             client_->BatchGet(batch_keys, batch_query_results, batch_slices);
 
-        // Process transfer results
+        // Only primaries were submitted, so each failed key is refreshed once.
+        std::vector<std::string> fallback_keys;
+        std::vector<size_t> fallback_ops;
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
             const auto &op = valid_operations[dedup.primaries[j]];
 
             if (!batch_get_results[j]) {
                 const auto error = batch_get_results[j].error();
+                results[op.original_index] = tl::unexpected(error);
+                if (error == ErrorCode::TRANSFER_FAIL &&
+                    op.query_result.replicas.front().is_memory_replica()) {
+                    fallback_keys.push_back(op.key);
+                    fallback_ops.push_back(dedup.primaries[j]);
+                    continue;
+                }
                 LOG(ERROR) << "BatchGet failed for key '" << op.key
                            << "': " << toString(error);
-                results[op.original_index] = tl::unexpected(error);
             }
         }
 
-        std::vector<DuplicateFanOutJob> dup_jobs;
+        // A failed transfer may have outlived its lease. Use the refreshed
+        // checksum and lease for the normal LOCAL_DISK read below.
+        if (!fallback_keys.empty()) {
+            const auto refreshed = client_->BatchQuery(fallback_keys);
+            for (size_t j = 0; j < fallback_ops.size(); ++j) {
+                const auto &op = valid_operations[fallback_ops[j]];
+                if (!refreshed[j]) continue;
+                const auto *disk =
+                    SelectLocalDiskFallback(*refreshed[j], op.total_size);
+                if (!disk) continue;
+
+                queue_local_disk(op.original_index, *refreshed[j], *disk,
+                                 op.total_size);
+            }
+        }
+
         for (const auto &[dup_idx, primary_idx] : dedup.duplicates) {
             const auto &dup_op = valid_operations[dup_idx];
             const auto &primary_op = valid_operations[primary_idx];
-            dup_jobs.push_back(DuplicateFanOutJob{
+            pending_dup_jobs.push_back(DuplicateFanOutJob{
                 .dup_result_index = dup_op.original_index,
                 .primary_result_index = primary_op.original_index,
                 .key = dup_op.key,
@@ -7973,7 +7998,6 @@ RealClient::batch_get_into_internal(
                         dst, src, size, "duplicate fan-out, key: " + key);
                 }});
         }
-        FanOutDuplicates(dup_jobs, results);
     }
 
     // ---- File-backed replicas: BatchGet into temp buffers, then scatter ----
@@ -8131,8 +8155,7 @@ RealClient::batch_get_into_internal(
         }
     }
 
-    // Fan verified LOCAL_DISK primary bytes out to duplicate destinations.
-    FanOutDuplicates(local_disk_dup_jobs, results);
+    FanOutDuplicates(pending_dup_jobs, results);
 
     auto end_time = std::chrono::steady_clock::now();
     [[maybe_unused]] auto elapsed_time =

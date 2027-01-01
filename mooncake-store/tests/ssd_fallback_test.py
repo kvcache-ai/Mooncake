@@ -27,7 +27,9 @@ parser.add_argument(
     help="Parent directory for retained run logs",
 )
 parser.add_argument("--fault", choices=("pause", "crash"), default="pause")
-parser.add_argument("--read-mode", choices=("single", "batch"), default="single")
+parser.add_argument(
+    "--read-mode", choices=("single", "batch", "into"), default="single"
+)
 args = parser.parse_args()
 if not __debug__:
     raise RuntimeError("Run this regression test without Python optimization")
@@ -94,8 +96,8 @@ def receive(p, timeout=90):
 
 
 def command(p, label, op, key="", **kwargs):
-    if op == "get" and args.read_mode == "batch":
-        op = "get_batch"
+    if op == "get" and args.read_mode != "single":
+        op = "get_batch" if args.read_mode == "batch" else "get_into"
         keys = ["mixed", "mixed-second", "mixed"] if key == "mixed" else [key, key]
         kwargs.update(
             keys=keys, bytes=[43 if k == "mixed-second" else 42 for k in keys]
@@ -132,7 +134,7 @@ def read_ok(p, label, key):
     assert (
         result.get("found") and result.get("matches") and result.get("length") == 4096
     ), result
-    if args.read_mode == "batch":
+    if args.read_mode != "single":
         expected = ["mixed", "mixed-second", "mixed"] if key == "mixed" else [key, key]
         assert [item["key"] for item in result["items"]] == expected, result
         assert all(
@@ -224,7 +226,7 @@ try:
     reader, _ = node("reader")
     assert command(reader, "put_control", "put", "ssd-control")["rc"] == 0
     hot, _ = node("hot", storage=True)
-    mixed_keys = ["mixed", "mixed-second"] if args.read_mode == "batch" else ["mixed"]
+    mixed_keys = ["mixed", "mixed-second"] if args.read_mode != "single" else ["mixed"]
     for key in mixed_keys:
         assert (
             command(
@@ -270,7 +272,7 @@ try:
     record("hot_crashed" if crash else "hot_stopped", {"pid": hot.pid})
     for key in mixed_keys:
         mixed_routes(query(reader, "master_before_read_" + key, key), routes[key])
-    before_counts = query_counts() if args.read_mode == "batch" else None
+    before_counts = query_counts() if args.read_mode != "single" else None
     result = read_ok(reader, "get_with_hot_stopped", "mixed")
     if before_counts is not None:
         after_counts = query_counts()
