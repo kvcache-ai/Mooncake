@@ -115,6 +115,31 @@ By default, enable either Ascend / Ascend Direct (HIXL) or MemFabric.
 }
 ```
 
+### `host_rdma` NIC URL
+
+With `MF_PROTOCOL=host_rdma`, the optional `transports/memfabric/nic_url` key
+selects the host NIC address that MemFabric uses for RDMA, independently of the
+TENT RPC address. Use it when RDMA traffic runs on a dedicated interface:
+
+```json
+{
+    "transports": {
+        "memfabric": {
+            "enable": true,
+            "nic_url": "tcp://192.0.2.10:18888"
+        }
+    }
+}
+```
+
+| Key | Required | Default | Description |
+|-----|----------|---------|-------------|
+| `transports/memfabric/nic_url` | No | `""` | Host NIC address in `tcp://ip:port` form, at most 63 characters. Read only for `host_rdma`; other protocols ignore it. |
+
+The value is passed to MemFabric unchanged, and MemFabric validates it when it
+creates the transport instance. When the key is omitted or empty, MemFabric picks its
+default NIC address. A longer value makes `install()` return `InvalidArgument`.
+
 ### Basic Configuration
 
 ```bash
