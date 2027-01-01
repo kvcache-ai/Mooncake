@@ -1,7 +1,14 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <set>
 #include <type_traits>
+#include <vector>
 
 #include "conductor/client/conductor_client.h"
 
@@ -99,45 +106,171 @@ void ValidateKeys(const py::dict& config,
     }
 }
 
+bool IsExactBufferFastPathType(PyObject* raw) {
+    if (Py_IS_TYPE(raw, &PyMemoryView_Type)) {
+        return true;
+    }
+    const char* tp_name = Py_TYPE(raw)->tp_name;
+    if (tp_name == nullptr) {
+        return false;
+    }
+    auto matches_exact = [raw](const char* mod_name,
+                               const char* attr_name) -> bool {
+        PyObject* name = PyUnicode_FromString(mod_name);
+        if (!name) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* mod = PyImport_GetModule(name);
+        Py_DECREF(name);
+        if (!mod) {
+            PyErr_Clear();
+            return false;
+        }
+        PyObject* cls = PyObject_GetAttrString(mod, attr_name);
+        Py_DECREF(mod);
+        if (!cls) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool exact = reinterpret_cast<PyObject*>(Py_TYPE(raw)) == cls;
+        Py_DECREF(cls);
+        return exact;
+    };
+    if (std::strcmp(tp_name, "numpy.ndarray") == 0) {
+        return matches_exact("numpy", "ndarray");
+    }
+    if (std::strcmp(tp_name, "array.array") == 0) {
+        return matches_exact("array", "array");
+    }
+    return false;
+}
+
+std::optional<std::vector<int32_t>> TryExtractContiguousBuffer(PyObject* raw) {
+    if (!IsExactBufferFastPathType(raw) || !PyObject_CheckBuffer(raw)) {
+        return std::nullopt;
+    }
+    Py_buffer view{};
+    if (PyObject_GetBuffer(raw, &view, PyBUF_FORMAT | PyBUF_STRIDES) != 0) {
+        PyErr_Clear();
+        return std::nullopt;
+    }
+    struct BufferGuard {
+        Py_buffer* buf;
+        ~BufferGuard() { PyBuffer_Release(buf); }
+    } guard{&view};
+
+    if (view.ndim != 1 || !view.shape || view.shape[0] < 0 || !view.format) {
+        return std::nullopt;
+    }
+    const size_t n = static_cast<size_t>(view.shape[0]);
+    if ((n && !view.buf) ||
+        (n > 1 && view.strides && view.strides[0] != view.itemsize)) {
+        return std::nullopt;
+    }
+
+    const char* fmt = view.format;
+    constexpr char kNativeEndian =
+        std::endian::native == std::endian::little ? '<' : '>';
+    if (*fmt == '@' || *fmt == '=' || *fmt == kNativeEndian) ++fmt;
+    if (!*fmt || fmt[1]) return std::nullopt;
+
+    // Hold the GIL through the copy. Concurrent native mutation is unsupported.
+    if (view.itemsize == 4 && (*fmt == 'i' || *fmt == 'l')) {
+        std::vector<int32_t> out(n);
+        if (n) std::memcpy(out.data(), view.buf, n * sizeof(int32_t));
+        return out;
+    }
+    if (view.itemsize != 8 || (*fmt != 'q' && *fmt != 'l')) {
+        return std::nullopt;
+    }
+    std::vector<int32_t> out(n);
+    const auto* base = static_cast<const char*>(view.buf);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t v;
+        std::memcpy(&v, base + i * sizeof(v), sizeof(v));
+        if (v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            throw py::type_error("token_ids out of int32 range");
+        }
+        out[i] = static_cast<int32_t>(v);
+    }
+    return out;
+}
+
+std::optional<std::vector<int32_t>> TryExtractFastSequence(PyObject* raw) {
+    if (!PyList_CheckExact(raw) && !PyTuple_CheckExact(raw)) {
+        return std::nullopt;
+    }
+    const auto n = static_cast<size_t>(PySequence_Fast_GET_SIZE(raw));
+    PyObject** items = PySequence_Fast_ITEMS(raw);
+    std::vector<int32_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!PyLong_CheckExact(items[i])) return std::nullopt;
+        int overflow = 0;
+        const long v = PyLong_AsLongAndOverflow(items[i], &overflow);
+        if (overflow || v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            return std::nullopt;
+        }
+        out[i] = static_cast<int32_t>(v);
+    }
+    return out;
+}
+
+std::vector<int32_t> ExtractTokenIds(py::handle obj) {
+    if (auto out = TryExtractContiguousBuffer(obj.ptr()))
+        return std::move(*out);
+    if (auto out = TryExtractFastSequence(obj.ptr())) return std::move(*out);
+    try {
+        return py::cast<std::vector<int32_t>>(obj);
+    } catch (const py::cast_error&) {
+        throw py::type_error("query(): incompatible function arguments");
+    }
+}
+
 }  // namespace
 
 class PyConductorClient {
    public:
     int setup(const std::string& addr, int64_t connect_timeout_ms,
               int64_t request_timeout_ms) {
-        initialized_ = false;
+        py::gil_scoped_release release;
         auto result =
             client_.Setup({addr, connect_timeout_ms, request_timeout_ms});
-        initialized_ = result.has_value();
         return result ? 0 : static_cast<int>(result.error());
     }
     int close() {
+        py::gil_scoped_release release;
         client_.Close();
-        initialized_ = false;
         return 0;
     }
     int health_check() {
         // Same codes as store: 0 healthy / 1 uninitialized / 2 unreachable.
-        if (!initialized_) return 1;
-        return client_.HealthCheck() ? 0 : 2;
+        py::gil_scoped_release release;
+        auto result = client_.ListServices();
+        if (result) return 0;
+        return result.error() ==
+                       mooncake::conductor::ErrorCode::CONDUCTOR_UNAVAILABLE
+                   ? 1
+                   : 2;
     }
     py::dict query(const std::string& model_name, const std::string& lora_name,
                    int64_t block_size, const std::string& tenant_id,
-                   const std::vector<int32_t>& token_ids,
-                   const std::string& cache_salt,
+                   py::handle token_ids, const std::string& cache_salt,
                    const std::string& instance_filter) {
-        py::dict out;
         mooncake::conductor::QueryRequest req;
         req.context.tenant_id = tenant_id;
         req.context.model_name = model_name;
         req.context.lora_name = lora_name;
         req.context.block_size = block_size;
-        req.token_ids = token_ids;
+        req.token_ids = ExtractTokenIds(token_ids);
         if (!cache_salt.empty()) req.cache_salt = cache_salt;
         if (!instance_filter.empty()) req.instance_filter = instance_filter;
         py::gil_scoped_release release;
         auto result = client_.Query(req);
         py::gil_scoped_acquire acquire;
+        py::dict out;
         if (!result) {
             out["ret"] = static_cast<int>(result.error());
             out["hits"] = py::dict();
@@ -280,7 +413,6 @@ class PyConductorClient {
 
    private:
     mooncake::conductor::ConductorClient client_;
-    bool initialized_ = false;
 };
 
 PYBIND11_MODULE(_conductor, m) {

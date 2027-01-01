@@ -13,15 +13,18 @@ namespace mooncake::conductor {
 
 struct ConductorClientConfig {
     std::string conductor_addr;  // RPC server address, "host:port"
-    // Negative disables the timeout. Setup rejects 0 and values above
-    // INT64_MAX / 1000000 with INVALID_PARAMS.
+    // Negative disables the corresponding timeout. Setup rejects 0 and values
+    // above INT64_MAX / 1000000 with INVALID_PARAMS. connect_timeout_ms bounds
+    // connection establishment; request_timeout_ms bounds waiting for an active
+    // pool slot and each RPC attempt.
     int64_t connect_timeout_ms = 1000;
     int64_t request_timeout_ms = 3000;
 };
 
-// Thread-safety: v1 serializes all calls on an internal mutex around a single
-// coro_rpc_client. Sufficient for control-plane rates; a pooled variant
-// (mirroring store's MasterClient client_accessor_) is the hot-path upgrade.
+// Thread-safety: safe for concurrent calls across threads; in-flight RPCs
+// borrow from a bounded generation-tagged pool of coro_rpc_client instances
+// (up to 64 active calls, up to 32 idle sockets) while Setup/Close cancel
+// active sockets and drain active calls before completing.
 //
 // The pimpl idiom keeps coro_rpc headers out of this public header; wire types
 // come solely from conductor/client/types.h.

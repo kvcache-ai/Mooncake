@@ -1,5 +1,7 @@
 """Run against an installed wheel to exercise native register validation."""
 
+import array
+
 import pytest
 
 from mooncake import _conductor
@@ -90,3 +92,75 @@ def test_valid_types_reach_uninitialized_client(client):
     )
     assert isinstance(result, int)
     assert result < 0
+
+
+def test_query_token_container_validation(client):
+    class SubArray(array.array):
+        def __iter__(self):
+            return iter([2**31])
+
+        def __getitem__(self, idx):
+            return 2**31
+
+    for token_ids in (
+        [],
+        [1, 2, 3],
+        (1, 2, 3),
+        [-(2**31), 0, 2**31 - 1],
+        range(4),
+        array.array("i", [1, 2, 3]),
+        array.array("q", [-(2**31), 0, 2**31 - 1]),
+        memoryview(array.array("i", [1, 2, 3])),
+        memoryview(bytearray(17))[1:].cast("q"),
+        bytearray(b"\x01\x02\x03\x04"),
+        [True, False],
+    ):
+        assert client.query(model_name="model", block_size=16, token_ids=token_ids) == {
+            "ret": -2000,
+            "hits": {},
+        }
+
+    for bad in (
+        b"\x01\x02\x03\x04",
+        "123",
+        None,
+        42,
+        [1.5],
+        [2**31],
+        [-(2**31) - 1],
+        (2**31,),
+        array.array("q", [2**31]),
+        memoryview(bytearray(b"\xff" + array.array("q", [2**31]).tobytes()))[1:].cast(
+            "q"
+        ),
+        SubArray("i", [1, 2]),
+    ):
+        with pytest.raises(TypeError):
+            client.query(model_name="model", block_size=16, token_ids=bad)
+
+
+def test_query_numpy_token_containers(client):
+    np = pytest.importorskip("numpy")
+    for arr in (
+        np.array([], dtype=np.int32),
+        np.array([1, 2, 3], dtype=np.int32),
+        np.array([-(2**31), 0, 2**31 - 1], dtype=np.int64),
+        np.array([1, 2, 3], dtype=">i4"),
+        np.array([1, 2, 3, 4, 5, 6], dtype=np.int32)[::2],
+        np.array([1, 2, 3], dtype=np.int32)[::-1],
+        np.array([True, False], dtype=np.bool_),
+    ):
+        assert client.query(model_name="model", block_size=16, token_ids=arr) == {
+            "ret": -2000,
+            "hits": {},
+        }
+
+    for bad in (
+        np.array([2**31], dtype=np.int64),
+        np.array([-(2**31) - 1], dtype=np.int64),
+        np.array([1.5, 2.5], dtype=np.float64),
+        np.array([[1, 2], [3, 4]], dtype=np.int32),
+        np.ma.masked_array([1, 2, 3], mask=[False, True, False], dtype=np.int32),
+    ):
+        with pytest.raises(TypeError):
+            client.query(model_name="model", block_size=16, token_ids=bad)
