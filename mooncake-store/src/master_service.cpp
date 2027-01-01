@@ -4767,6 +4767,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     }
 
     NotifyPolicyRestored();
+    snapshots_lost_ = !installed.empty();
 
     auto restored_weight_metadata =
         weight_manager_.RestoreSnapshot(weight_metadata);

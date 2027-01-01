@@ -30,6 +30,8 @@
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
 #include "metadata/object_view.h"
+#include "metadata/prefix_snapshot_index.h"
+#include "metadata/snapshot_eviction_policy.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -59,6 +61,11 @@ class Namespace final : private route::RouteObserver {
     Namespace& operator=(const Namespace&) = delete;
 
     route::ObjectRoute objects;
+
+    // The prefix snapshots committed over those objects. Every change that
+    // `snapshots` returns has to reach `snapshot_policy`.
+    PrefixSnapshotIndex snapshots;
+    SnapshotEvictionPolicy snapshot_policy;
 
     const TenantId& id() const { return id_; }
 

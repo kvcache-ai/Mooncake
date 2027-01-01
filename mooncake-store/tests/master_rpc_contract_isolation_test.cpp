@@ -100,6 +100,8 @@ TEST(MasterRpcContractIsolationTest, RegisteredRpcPayloadsMatchWireBaseline) {
     ExpectPayloadCodes<&Rpc::ProbeKey>(2096701144u, 2431123666u);
     ExpectPayloadCodes<&Rpc::BatchExistKey>(16223586u, 710904924u);
     ExpectPayloadCodes<&Rpc::BatchProbeKey>(3076148548u, 710904924u);
+    ExpectPayloadCodes<&Rpc::CommitPrefixSnapshot>(3387874980u, 2938661068u);
+    ExpectPayloadCodes<&Rpc::MatchPrefixSnapshot>(1728978150u, 2555505064u);
     ExpectPayloadCodes<&Rpc::BatchQueryIp>(2716770822u, 4120181564u);
     ExpectPayloadCodes<&Rpc::BatchReplicaClear>(4204444442u, 3775446506u);
 

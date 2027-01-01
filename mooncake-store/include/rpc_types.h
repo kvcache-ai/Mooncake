@@ -501,4 +501,19 @@ struct VerifyDiskReplicaResponse {
 };
 YLT_REFL(VerifyDiskReplicaResponse, states);
 
+// A point of a prefix that a request can resume from. Ids are the caller's; ids
+// matched together have one size.
+struct PrefixSnapshot {
+    std::string id;
+    std::string parent;  // the snapshot before it, "" for a root
+    // What a resume here and at every later snapshot of the chain loads: the KV
+    // added since the parent.
+    std::vector<std::string> keys;
+    // What a resume loads for this point alone, such as recurrent states or an
+    // attention window. Snapshots may share these, but an object is in `keys`
+    // or in `state_keys` everywhere, not in both.
+    std::vector<std::string> state_keys;
+};
+YLT_REFL(PrefixSnapshot, id, parent, keys, state_keys);
+
 }  // namespace mooncake

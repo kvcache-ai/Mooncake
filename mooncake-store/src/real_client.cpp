@@ -3685,6 +3685,18 @@ int RealClient::probeKey(const std::string &key) {
     }
 }
 
+int RealClient::commitPrefixSnapshot(const PrefixSnapshot &snapshot) {
+    if (!client_) return PyClient::commitPrefixSnapshot(snapshot);
+    return to_py_ret(client_->CommitPrefixSnapshot(snapshot));
+}
+
+int RealClient::matchPrefixSnapshot(const std::string &ids, uint32_t id_size,
+                                    bool lease) {
+    if (!client_) return PyClient::matchPrefixSnapshot(ids, id_size, lease);
+    const auto result = client_->MatchPrefixSnapshot(ids, id_size, lease);
+    return result ? *result : toInt(result.error());
+}
+
 std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
                                            const GrantLeasePolicy &policy) {
     auto internal_results = batchProbeKey_internal(keys, policy);

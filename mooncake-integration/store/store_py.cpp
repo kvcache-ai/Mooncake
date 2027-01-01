@@ -3951,6 +3951,38 @@ NB_MODULE(_store, m) {
             "leases the last all-1 group of candidate_size results; failed "
             "candidates may retain partial leases after a concurrent eviction.")
         .def(
+            "commit_prefix_snapshot",
+            [](MooncakeStorePyWrapper &self, std::string id, std::string parent,
+               std::vector<std::string> keys,
+               std::vector<std::string> state_keys) {
+                if (!self.is_client_initialized()) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                const PrefixSnapshot snapshot{std::move(id), std::move(parent),
+                                              std::move(keys),
+                                              std::move(state_keys)};
+                py::gil_scoped_release release;
+                return self.store_->commitPrefixSnapshot(snapshot);
+            },
+            py::arg("id"), py::arg("parent"), py::arg("keys"),
+            py::arg("state_keys"),
+            "Commit a prefix snapshot after its parent (\"\" for a root). "
+            "Returns 0 or a negative error code.")
+        .def(
+            "match_prefix_snapshot",
+            [](MooncakeStorePyWrapper &self, const std::string &ids,
+               uint32_t id_size, bool lease) {
+                if (!self.is_client_initialized()) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                py::gil_scoped_release release;
+                return self.store_->matchPrefixSnapshot(ids, id_size, lease);
+            },
+            py::arg("ids"), py::arg("id_size"), py::arg("lease") = true,
+            "How many of the candidate ids, packed shallow to deep, end with "
+            "the deepest snapshot to resume from; 0 if there is none. Negative "
+            "only for an error. A lease covers the objects a resume loads.")
+        .def(
             "create_key_prober",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::vector<std::string>> &groups,
