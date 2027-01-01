@@ -9,7 +9,7 @@ import threading
 from typing import Any
 
 from .errors import UnsupportedCapabilityError
-from .formats import DEFLATE_RAW_FORMAT_ID
+from .formats import CPU_INT4_G64_FORMAT_ID, DEFLATE_RAW_FORMAT_ID
 
 ENTRY_POINT_GROUP = "mooncake.compression.providers"
 ProviderFactory = Callable[..., Any]
@@ -55,6 +55,13 @@ class CodecRegistry:
                 aliases=("deflate", "host-deflate"),
                 source="builtin",
                 description="Native PR #6029 raw-DEFLATE (MCKD v1) Store bridge",
+            )
+            self.register(
+                CPU_INT4_G64_FORMAT_ID,
+                lambda **kw: _load_cpu_int4(**kw),
+                aliases=("cpu-int4", "int4-g64"),
+                source="builtin",
+                description="Built-in transform-free SIMD Group64 INT4 host codec",
             )
 
     def register(
@@ -146,6 +153,12 @@ def _load_deflate(**config: Any) -> Any:
     from .host_adapter import HostDeflateProvider
 
     return HostDeflateProvider(**config)
+
+
+def _load_cpu_int4(**config: Any) -> Any:
+    from .providers.cpu_int4 import CpuInt4HostProvider
+
+    return CpuInt4HostProvider(**config)
 
 
 _DEFAULT_REGISTRY = CodecRegistry()
