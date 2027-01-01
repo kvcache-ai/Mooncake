@@ -117,23 +117,58 @@ class TestZeroLocalBufferSize(unittest.TestCase):
     """Test class for zero local buffer size scenarios."""
 
     def test_zero_local_buffer_size(self):
-        """Test that put operations fail when local_buffer_size is set to zero."""
+        """Non-local writes fail when local_buffer_size is zero."""
         test_data = b"test_zero_buffer_value"
-        key = "test_zero_buffer_key"
+        key = f"test_zero_buffer_remote_key_{os.getpid()}"
+        base_host = os.getenv("LOCAL_HOSTNAME", "localhost").split(":")[0]
 
-        # Create a new store instance with zero local buffer size
+        peer_store = MooncakeDistributedStore()
+        self.addCleanup(peer_store.close)
+        peer_cfg = get_config_dict("16MB", "16MB")
+        peer_cfg["local_hostname"] = base_host
+        self.assertEqual(peer_store.setup(peer_cfg), 0)
+
+        # Pure remote client (global_segment_size=0, local_buffer_size=0) must
+        # fail to stage a write into the peer's segment and leave no key behind.
         zero_buffer_store = MooncakeDistributedStore()
-        get_client(zero_buffer_store, local_buffer_size_param=0)
+        self.addCleanup(zero_buffer_store.close)
+        remote_cfg = get_config_dict("0", "0")
+        remote_cfg["local_hostname"] = base_host
+        self.assertEqual(zero_buffer_store.setup(remote_cfg), 0)
 
-        # Attempt to put data - this should fail
         result = zero_buffer_store.put(key, test_data)
         self.assertNotEqual(
-            result, 0, "Put operation should fail with zero local buffer size"
+            result,
+            0,
+            "Remote non-local put should fail with zero local buffer size",
         )
 
-        # Verify that the key doesn't exist
         result = zero_buffer_store.is_exist(key)
         self.assertEqual(result, 0, "Key should not exist after failed put")
+
+    def test_zero_local_buffer_size_local_tcp_write(self):
+        """TCP local-memcpy writes succeed with local_buffer_size=0."""
+        if os.getenv("PROTOCOL", "tcp") != "tcp":
+            self.skipTest("Direct local memcpy without staging is TCP default")
+
+        test_data = b"test_zero_buffer_local_value"
+        key = f"test_zero_buffer_local_key_{os.getpid()}"
+
+        zero_buffer_store = MooncakeDistributedStore()
+        self.addCleanup(zero_buffer_store.close)
+        get_client(zero_buffer_store, local_buffer_size_param=0)
+
+        result = zero_buffer_store.put(key, test_data)
+        self.assertEqual(
+            result,
+            0,
+            "Local TCP put should succeed without a staging buffer",
+        )
+        self.assertEqual(
+            zero_buffer_store.is_exist(key),
+            1,
+            "Key should exist after local TCP put",
+        )
 
 
 class TestDistributedObjectStoreSingleStore(unittest.TestCase):
