@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import stat
@@ -153,6 +154,36 @@ def test_topology_cli_import_keeps_native_backends_lazy(
     assert module.resolve_backend("te") == "te"
     assert "mooncake.engine" not in sys.modules
     assert "tent" not in sys.modules
+
+
+@pytest.mark.parametrize("file_conf", [False, True])
+def test_explicit_topology_file_overrides_tent_matrix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_conf: bool
+) -> None:
+    module = _load_module("transfer_engine_topology_dump.py")
+    matrix = {"cpu:0": [["mlx5_0"], ["mlx5_1"]]}
+    config = json.dumps({"topology": {"priority_matrix": matrix}, "rpc_port": 1234})
+    if file_conf:
+        path = tmp_path / "tent.json"
+        path.write_text(config, encoding="utf-8")
+        config = str(path)
+    monkeypatch.setattr(os, "environ", {**os.environ, "MC_TENT_CONF": config})
+    monkeypatch.setattr(
+        sys, "argv", ["dump", "--backend=tent", "--custom-topo-json=chosen.json"]
+    )
+    observed = {}
+
+    def capture_config(device_name: str) -> str:
+        observed["path"] = os.environ["MC_CUSTOM_TOPO_JSON"]
+        observed["conf"], _ = module._load_tent_conf_object(os.environ["MC_TENT_CONF"])
+        return "{}"
+
+    monkeypatch.setattr(module, "dump_tent_topology", capture_config)
+    assert module.main() == 0
+    assert observed["path"] == "chosen.json"
+    assert "priority_matrix" not in observed["conf"]["topology"]
+    assert observed["conf"]["rpc_port"] == 1234
+    assert os.environ["MC_TENT_CONF"] == config
 
 
 def test_topology_cli_runs_from_the_canonical_source_tree() -> None:
