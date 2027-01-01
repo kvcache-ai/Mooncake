@@ -29,6 +29,11 @@ class SegmentPool::ReadAccess final {
                                         size_t& used, size_t& capacity) const;
     ErrorCode QueryMemorySegmentUsage(std::string_view name, size_t& used,
                                       size_t& capacity) const;
+    // Usage of every mounted memory region with this name, including regions
+    // that no longer take new allocations (DRAINING, GRACEFULLY_UNMOUNTING)
+    // but still hold readable objects. For reporting, not placement.
+    ErrorCode QueryMountedMemoryUsage(std::string_view name, size_t& used,
+                                      size_t& capacity) const;
     bool IsMemorySegmentAllocatable(std::string_view name) const;
     bool ExistsMemorySegmentName(std::string_view name) const;
     bool HasAllocatedMemory(std::string_view name) const;

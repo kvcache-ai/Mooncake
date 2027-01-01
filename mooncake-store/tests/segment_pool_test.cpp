@@ -346,6 +346,80 @@ TEST(SegmentPoolTest, GracefulUnmountRetainsResourceUntilFinalization) {
     EXPECT_EQ(pool.GetMemoryUsage().capacity_bytes, 0U);
 }
 
+TEST(SegmentPoolTest, MountedMemoryUsageCoversNonAllocatableRegions) {
+    SegmentPool pool(Drivers());
+    const UUID client = generate_uuid();
+    auto segment = MakeSegment(0, "reporting");
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.MountSegment(segment, SessionFor(client)),
+                  ErrorCode::OK);
+    }
+    auto allocator = pool.AcquireReadAccess().GetAllocator(segment.id);
+    auto buffer = allocator->allocate(4096);
+    ASSERT_NE(buffer, nullptr);
+    const size_t expected_used = allocator->size();
+    ASSERT_GT(expected_used, 0U);
+
+    auto expect_mounted_usage = [&] {
+        auto access = pool.AcquireReadAccess();
+        size_t used = 0;
+        size_t capacity = 0;
+        ASSERT_EQ(access.QueryMountedMemoryUsage("reporting", used, capacity),
+                  ErrorCode::OK);
+        EXPECT_EQ(used, expected_used);
+        EXPECT_EQ(capacity, kRegionSize);
+    };
+
+    expect_mounted_usage();
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(
+            access.SetSegmentStatusByName("reporting", SegmentStatus::DRAINING),
+            ErrorCode::OK);
+    }
+    {
+        // Placement no longer offers the region...
+        auto access = pool.AcquireReadAccess();
+        size_t used = 0;
+        size_t capacity = 0;
+        EXPECT_EQ(access.QueryMemorySegmentUsage("reporting", used, capacity),
+                  ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    // ...but its objects are still there, and so is their usage.
+    expect_mounted_usage();
+
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(access.SetSegmentStatusByName("reporting", SegmentStatus::OK),
+                  ErrorCode::OK);
+    }
+    auto generation = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.BeginGracefulUnmount(segment.id, client);
+    }();
+    ASSERT_TRUE(generation.has_value());
+    expect_mounted_usage();
+
+    allocator.reset();
+    buffer.reset();
+    auto completion = [&] {
+        auto access = pool.AcquireWriteAccess();
+        return access.PrepareGracefulUnmountCompletion(
+            segment.id, client, *generation, RegionMedia::MEMORY);
+    }();
+    ASSERT_TRUE(completion.has_value());
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(completion->Commit(access), ErrorCode::OK);
+    }
+    auto access = pool.AcquireReadAccess();
+    size_t used = 0;
+    size_t capacity = 0;
+    EXPECT_EQ(access.QueryMountedMemoryUsage("reporting", used, capacity),
+              ErrorCode::SEGMENT_NOT_FOUND);
+}
+
 TEST(SegmentPoolTest, GracefulUnmountCanResumeUntilFinalization) {
     SegmentPool pool(Drivers());
     const UUID client = generate_uuid();
