@@ -32,11 +32,6 @@
 namespace mooncake {
 
 /**
- * @brief Globally unique replica identification.
- */
-using ReplicaID = uint64_t;
-
-/**
  * @brief Stream operator for ReplicaType
  */
 inline std::ostream& operator<<(std::ostream& os,
@@ -55,18 +50,6 @@ inline std::ostream& operator<<(std::ostream& os,
                : "UNKNOWN");
     return os;
 }
-
-/**
- * @brief Status of a replica in the system
- */
-enum class ReplicaStatus {
-    UNDEFINED = 0,  // Uninitialized
-    INITIALIZED,    // Space allocated, waiting for write
-    PROCESSING,     // Write in progress
-    COMPLETE,       // Write complete, replica is available
-    REMOVED,        // Replica has been removed
-    FAILED,         // Failed state (can be used for reassignment)
-};
 
 /**
  * @brief Requested soft-pin transition for a Put or Upsert operation.
@@ -96,24 +79,6 @@ struct ResolvedSoftPinRequest {
 
     bool operator==(const ResolvedSoftPinRequest&) const = default;
 };
-
-/**
- * @brief Stream operator for ReplicaStatus
- */
-inline std::ostream& operator<<(std::ostream& os,
-                                const ReplicaStatus& status) noexcept {
-    static const std::unordered_map<ReplicaStatus, std::string_view>
-        status_strings{{ReplicaStatus::UNDEFINED, "UNDEFINED"},
-                       {ReplicaStatus::INITIALIZED, "INITIALIZED"},
-                       {ReplicaStatus::PROCESSING, "PROCESSING"},
-                       {ReplicaStatus::COMPLETE, "COMPLETE"},
-                       {ReplicaStatus::REMOVED, "REMOVED"},
-                       {ReplicaStatus::FAILED, "FAILED"}};
-
-    os << (status_strings.count(status) ? status_strings.at(status)
-                                        : "UNKNOWN");
-    return os;
-}
 
 /**
  * @brief Configuration for replica management

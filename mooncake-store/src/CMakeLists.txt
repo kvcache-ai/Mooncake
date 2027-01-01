@@ -416,6 +416,68 @@ target_link_libraries(
   PUBLIC Mooncake::boost glog::glog yalantinglibs::yalantinglibs
          cachelib_memory_allocator mooncake_common)
 
+# Disaggregated HA metadata persistence schema & store. Protobuf generated
+# headers and Mooncake::protobuf stay PRIVATE inside mooncake_persistence so
+# no *.pb.h leaks into public Store headers.
+set(MOONCAKE_PERSISTENCE_PROTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../proto")
+set(MOONCAKE_PERSISTENCE_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
+file(MAKE_DIRECTORY "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist")
+
+set(MOONCAKE_PERSISTENCE_PROTO_COMMON
+    "${MOONCAKE_PERSISTENCE_PROTO_ROOT}/persist/common.proto")
+set(MOONCAKE_PERSISTENCE_PROTO_NAMES common object segment)
+set(MOONCAKE_PERSISTENCE_PROTO_SRCS)
+set(MOONCAKE_PERSISTENCE_PROTO_HDRS)
+foreach(_proto_name IN LISTS MOONCAKE_PERSISTENCE_PROTO_NAMES)
+  set(_proto_file
+      "${MOONCAKE_PERSISTENCE_PROTO_ROOT}/persist/${_proto_name}.proto")
+  set(_proto_cc
+      "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist/${_proto_name}.pb.cc")
+  set(_proto_h
+      "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}/persist/${_proto_name}.pb.h")
+  set(_proto_depends "${_proto_file}")
+  if(NOT _proto_name STREQUAL "common")
+    list(APPEND _proto_depends "${MOONCAKE_PERSISTENCE_PROTO_COMMON}")
+  endif()
+  add_custom_command(
+    OUTPUT "${_proto_cc}" "${_proto_h}"
+    COMMAND
+      ${MOONCAKE_PROTOC_EXECUTABLE}
+      --cpp_out=${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}
+      -I${MOONCAKE_PERSISTENCE_PROTO_ROOT} "${_proto_file}"
+    DEPENDS ${_proto_depends}
+    COMMENT "Generating C++ protobuf for persist/${_proto_name}.proto"
+    VERBATIM)
+  list(APPEND MOONCAKE_PERSISTENCE_PROTO_SRCS "${_proto_cc}")
+  list(APPEND MOONCAKE_PERSISTENCE_PROTO_HDRS "${_proto_h}")
+endforeach()
+
+add_library(
+  mooncake_persistence_proto STATIC ${MOONCAKE_PERSISTENCE_PROTO_SRCS}
+                                    ${MOONCAKE_PERSISTENCE_PROTO_HDRS})
+set_target_properties(
+  mooncake_persistence_proto
+  PROPERTIES POSITION_INDEPENDENT_CODE ON
+             CXX_VISIBILITY_PRESET hidden
+             VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(mooncake_persistence_proto
+                           PUBLIC "${MOONCAKE_PERSISTENCE_PROTO_GEN_DIR}")
+target_link_libraries(mooncake_persistence_proto PUBLIC Mooncake::protobuf)
+
+add_library(
+  mooncake_persistence STATIC
+  ha/persistence/record_envelope.cpp ha/persistence/protobuf_metadata_codec.cpp
+  ha/persistence/persistence_kv_driver.cpp
+  ha/persistence/metadata_persistence_store.cpp)
+set_target_properties(mooncake_persistence PROPERTIES POSITION_INDEPENDENT_CODE
+                                                      ON)
+target_include_directories(mooncake_persistence
+                           PUBLIC ${MOONCAKE_STORE_INCLUDE_ROOT})
+target_link_libraries(
+  mooncake_persistence
+  PUBLIC yalantinglibs::yalantinglibs cachelib_memory_allocator
+  PRIVATE glog::glog mooncake_persistence_proto)
+
 if(USE_NOF)
   set(SPDK_INCLUDE_DIR
       "/usr/local/include"
@@ -784,6 +846,7 @@ target_link_libraries(
   mooncake_store_master
   PUBLIC Mooncake::boost
   PRIVATE mooncake_local_ssd
+          mooncake_persistence
           cachelib_memory_allocator
           ${ETCD_WRAPPER_LIB}
           glog::glog
@@ -840,8 +903,13 @@ target_link_libraries(
          transfer_engine
          mooncake_nof_core
          yalantinglibs::yalantinglibs
-  PRIVATE gflags::gflags JsonCpp::JsonCpp yaml-cpp Mooncake::xxhash
-          OpenSSL::Crypto $<$<PLATFORM_ID:Linux>:numa>)
+  PRIVATE mooncake_persistence
+          gflags::gflags
+          JsonCpp::JsonCpp
+          yaml-cpp
+          Mooncake::xxhash
+          OpenSSL::Crypto
+          $<$<PLATFORM_ID:Linux>:numa>)
 if(USE_NOF)
   # SPDK/DPDK stay confined to mooncake_nof_spdk (PRIVATE) instead of
   # propagating to every mooncake_store consumer.

@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package mooncake.store.persist;
+
+message Uuid {
+  uint64 first = 1;
+  uint64 second = 2;
+}
+
+enum DataType {
+  DATA_TYPE_UNKNOWN = 0;
+  DATA_TYPE_KVCACHE = 1;
+  DATA_TYPE_TENSOR = 2;
+  DATA_TYPE_WEIGHT = 3;
+  DATA_TYPE_SAMPLE = 4;
+  DATA_TYPE_ACTIVATION = 5;
+  DATA_TYPE_GRADIENT = 6;
+  DATA_TYPE_OPTIMIZER_STATE = 7;
+  DATA_TYPE_METADATA = 8;
+  DATA_TYPE_GENERAL = 9;
+}
+
+enum KvCacheKind {
+  KV_CACHE_KIND_UNSPECIFIED = 0;
+  KV_CACHE_KIND_FULL = 1;
+  KV_CACHE_KIND_SWA = 2;
+  KV_CACHE_KIND_DSA = 3;
+  KV_CACHE_KIND_INDEXER = 4;
+  KV_CACHE_KIND_MLA = 5;
+  KV_CACHE_KIND_MAMBA = 6;
+  KV_CACHE_KIND_LINEAR = 7;
+}
+
+enum ReplicaStatus {
+  REPLICA_STATUS_UNDEFINED = 0;
+  REPLICA_STATUS_INITIALIZED = 1;
+  REPLICA_STATUS_PROCESSING = 2;
+  REPLICA_STATUS_COMPLETE = 3;
+  REPLICA_STATUS_REMOVED = 4;
+  REPLICA_STATUS_FAILED = 5;
+}
+
+// Table: sys  |  Key: schema
+message SchemaMetaRecord {
+  uint32 schema_version = 1;
+  uint32 min_reader_version = 2;
+  uint32 write_format_version = 3;
+  uint64 updated_epoch = 4;
+  uint64 updated_at_ms = 5;
+  map<string, string> feature_flags = 6;
+}

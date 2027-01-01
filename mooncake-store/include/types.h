@@ -224,6 +224,35 @@ using ObjectKey = std::string;
 using Version = uint64_t;
 using SegmentId = int64_t;
 using TaskID = int64_t;
+using ReplicaID = uint64_t;
+
+enum class ReplicaStatus {
+    UNDEFINED = 0,  // Uninitialized
+    INITIALIZED,    // Space allocated, waiting for write
+    PROCESSING,     // Write in progress
+    COMPLETE,       // Write complete, replica is available
+    REMOVED,        // Replica has been removed
+    FAILED,         // Failed state (can be used for reassignment)
+};
+
+inline std::ostream& operator<<(std::ostream& os,
+                                const ReplicaStatus& status) noexcept {
+    switch (status) {
+        case ReplicaStatus::UNDEFINED:
+            return os << "UNDEFINED";
+        case ReplicaStatus::INITIALIZED:
+            return os << "INITIALIZED";
+        case ReplicaStatus::PROCESSING:
+            return os << "PROCESSING";
+        case ReplicaStatus::COMPLETE:
+            return os << "COMPLETE";
+        case ReplicaStatus::REMOVED:
+            return os << "REMOVED";
+        case ReplicaStatus::FAILED:
+            return os << "FAILED";
+    }
+    return os << "UNKNOWN";
+}
 using BufHandleList = std::vector<std::shared_ptr<AllocatedBuffer>>;
 // using ReplicaList = std::vector<ReplicaInfo>;
 using ReplicaList = std::unordered_map<uint32_t, Replica>;
@@ -441,6 +470,10 @@ enum class ErrorCode : int32_t {
     UNAVAILABLE_IN_CURRENT_MODE =
         -1011,              ///< Request cannot be done in current mode.
     NOT_SUPPORTED = -1012,  ///< Operation is not supported in current mode.
+    STALE_EPOCH = -1013,    ///< Leader epoch was fenced by a newer leader.
+    SCHEMA_INCOMPATIBLE =
+        -1014,  ///< Persisted metadata schema version is incompatible.
+    CORRUPTED_DATA = -1015,  ///< Persisted record envelope or payload invalid.
 
     // FILE errors (Range: -1100 to -1199)
     FILE_NOT_FOUND = -1100,       ///< File not found.

@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package mooncake.store.persist;
+
+import "persist/common.proto";
+
+// Table: obj  |  Key: (tenant_id, key)
+message ObjectRecord {
+  Uuid owner_client = 1;
+  uint64 size = 2;
+  repeated Replica replicas = 3;
+  ObjectMeta meta = 4;
+  uint64 write_epoch = 5;
+  uint64 created_at_ms = 6;
+}
+
+message ObjectMeta {
+  DataType data_type = 1;
+  KvCacheKind kv_cache_kind = 2;
+  bool hard_pinned = 3;
+  optional uint64 checksum = 4;
+  string group_id = 5;
+  string session_id = 6;
+  string residency_affinity_id = 7;
+  map<string, bytes> extensions = 15;
+}
+
+message Replica {
+  message Buffer {
+    uint64 size = 1;
+    uint64 address = 2;
+    string protocol = 3;
+    string endpoint = 4;
+  }
+  message Disk {
+    string path = 1;
+    uint64 size = 2;
+  }
+  message LocalDisk {
+    Uuid client_id = 1;
+    uint64 size = 2;
+    string endpoint = 3;
+  }
+  message Dfs {
+    string path = 1;
+    uint64 offset = 2;
+    uint64 size = 3;
+    uint64 aligned_size = 4;
+    int32 shard_idx = 5;
+  }
+  message SharedKv {
+    uint64 size = 1;
+    uint64 allocation_id = 2;
+  }
+
+  uint64 id = 1;
+  ReplicaStatus status = 2;
+  oneof location {
+    Buffer memory = 3;
+    Buffer nof = 4;
+    Disk disk = 5;
+    LocalDisk local_disk = 6;
+    Dfs dfs = 7;
+    SharedKv shared_kv = 8;
+  }
+}
+
+// Table: seg_alloc  |  Key: (segment_id, offset)
+message SegmentAllocRecord {
+  uint64 size = 1;
+  uint64 replica_id = 2;
+  string tenant_id = 3;
+  string key = 4;
+  bool hard_pinned = 5;
+  bool multi_replica = 6;
+}
