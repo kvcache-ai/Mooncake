@@ -1733,6 +1733,13 @@ TEST(RealClientOffloadSetupRollbackTest,
     EXPECT_TRUE(reader_core.expired());
 }
 
+bool HasRegisteredBuffer(TransferEngine& engine, uint64_t addr) {
+    auto desc = engine.getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    return desc &&
+           std::any_of(desc->buffers.begin(), desc->buffers.end(),
+                       [&](const auto& buffer) { return buffer.addr == addr; });
+}
+
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
     testing::InProcMaster master;
     ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
@@ -1754,22 +1761,42 @@ TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
     const auto addr = reinterpret_cast<uint64_t>(
         FileStorageShutdownTestPeer::Staging(storage));
     ASSERT_TRUE(FileStorageShutdownTestPeer::Register(storage));
-    auto contains = [&] {
-        auto desc = engine->getMetadata()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-        return desc && std::any_of(desc->buffers.begin(), desc->buffers.end(),
-                                   [&](const auto& buffer) {
-                                       return buffer.addr == addr;
-                                   });
-    };
-    ASSERT_TRUE(contains());
+    ASSERT_TRUE(HasRegisteredBuffer(*engine, addr));
     EXPECT_TRUE(storage.Shutdown());
-    EXPECT_FALSE(contains());
+    EXPECT_FALSE(HasRegisteredBuffer(*engine, addr));
     EXPECT_TRUE(storage.Shutdown());
     client.reset();
     created.reset();
     engine.reset();
     master.Stop();
     std::filesystem::remove_all(path);
+}
+
+// The application keeps using the engine after the Store is closed, so a
+// segment that stays registered would let peers write into memory the Store has
+// freed.
+TEST(ClientShutdownTest, UnregistersSegmentFromSharedEngineWhenMasterIsGone) {
+    constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto engine = std::make_shared<TransferEngine>(false);
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(engine->init("P2PHANDSHAKE", endpoint), 0);
+    ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+    std::unique_ptr<void, decltype(&std::free)> segment(
+        allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+    ASSERT_NE(segment, nullptr);
+    const auto addr = reinterpret_cast<uint64_t>(segment.get());
+
+    auto client = Client::Create(endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                                 master.master_address(), engine);
+    ASSERT_TRUE(client);
+    ASSERT_TRUE((*client)->MountSegment(segment.get(), kSegmentSize, "tcp"));
+    ASSERT_TRUE(HasRegisteredBuffer(*engine, addr));
+
+    master.Stop();
+    client.reset();
+    EXPECT_FALSE(HasRegisteredBuffer(*engine, addr));
 }
 
 TEST(RealClientLocalFastpathTest,
