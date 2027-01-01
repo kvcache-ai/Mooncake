@@ -30,6 +30,23 @@ def _timed_handler(operation_name, handler):
     return wrapper
 
 
+async def _parse_json_object(request):
+    try:
+        data = await request.json()
+    except ValueError:
+        error = "Invalid JSON body"
+    else:
+        if isinstance(data, dict):
+            return data, None
+        error = "JSON body must be an object"
+
+    return None, web.Response(
+        status=400,
+        text=json.dumps({"error": error}),
+        content_type="application/json",
+    )
+
+
 def _shm_name_to_path(name):
     if not isinstance(name, str) or not name:
         return None
@@ -284,8 +301,11 @@ class MooncakeStoreService:
     # REST API handlers
     async def handle_reconfigure(self, request):
         try:
-            data = await request.json()
-            mode = data.get("mode", "").lower()
+            data, error = await _parse_json_object(request)
+            if error is not None:
+                return error
+            mode = data.get("mode")
+            mode = mode.lower() if isinstance(mode, str) else ""
 
             if mode == "decode":
                 path = data.get("path")
@@ -695,14 +715,23 @@ class MooncakeStoreService:
 
     async def handle_put(self, request):
         try:
-            data = await request.json()
-            key = data.get("key")
+            data, error = await _parse_json_object(request)
+            if error is not None:
+                return error
+            key = data.get("key", "")
             raw_value = data.get("value")
 
-            if not key or raw_value is None:
+            if key == "" or raw_value is None:
                 return web.Response(
                     status=400,
                     text=json.dumps({"error": "Missing key or value"}),
+                    content_type="application/json",
+                )
+
+            if not isinstance(key, str) or not isinstance(raw_value, str):
+                return web.Response(
+                    status=400,
+                    text=json.dumps({"error": "Key and value must be strings"}),
                     content_type="application/json",
                 )
 

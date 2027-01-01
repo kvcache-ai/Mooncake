@@ -575,6 +575,30 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 500)
         self.assertEqual(self.fake_store.unmount_local_disk_calls, [0])
 
+    async def test_put_and_reconfigure_require_json_objects(self):
+        self.fake_store.put = mock.Mock()
+        for handler in (self.service.handle_put, self.service.handle_reconfigure):
+            for error in (json.JSONDecodeError("bad", "{", 0), ValueError("bad")):
+                with self.subTest(handler=handler.__name__, error=error):
+                    resp = await handler(FakeRequest(None, json_error=error))
+                    self.assertEqual(resp.status, 400)
+                    self.assertEqual(resp.content_type, "application/json")
+                    self.assertEqual(
+                        json.loads(resp.text), {"error": "Invalid JSON body"}
+                    )
+
+            for body in ([], "x", 123, False, None):
+                with self.subTest(handler=handler.__name__, body=body):
+                    resp = await handler(FakeRequest(body))
+                    self.assertEqual(resp.status, 400)
+                    self.assertEqual(resp.content_type, "application/json")
+                    self.assertEqual(
+                        json.loads(resp.text), {"error": "JSON body must be an object"}
+                    )
+        self.fake_store.put.assert_not_called()
+        self.assertEqual(self.fake_store.mount_calls, [])
+        self.assertEqual(self.fake_store.unmount_calls, [])
+
     # ==================== /api/put tests ====================
 
     async def test_handle_put_success(self):
@@ -586,6 +610,26 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         body = json.loads(resp.text)
         self.assertEqual(body["status"], "success")
 
+    async def test_handle_put_empty_value(self):
+        self.fake_store.put = mock.Mock(return_value=0)
+        resp = await self.service.handle_put(FakeRequest({"key": "k", "value": ""}))
+        self.assertEqual(resp.status, 200)
+        self.fake_store.put.assert_called_once_with("k", b"")
+
+    async def test_handle_put_rejects_non_string_fields(self):
+        self.fake_store.put = mock.Mock(return_value=0)
+        for field in ("key", "value"):
+            for invalid in (123, False, [], ["x"], {"a": 1}):
+                with self.subTest(field=field, invalid=invalid):
+                    body = {"key": "k", "value": "v", field: invalid}
+                    resp = await self.service.handle_put(FakeRequest(body))
+                    self.assertEqual(resp.status, 400)
+                    self.assertEqual(
+                        json.loads(resp.text),
+                        {"error": "Key and value must be strings"},
+                    )
+        self.fake_store.put.assert_not_called()
+
     async def test_handle_put_missing_key(self):
         self.fake_store.put = lambda key, value: 0
         resp = await self.service.handle_put(FakeRequest({"value": "test_value"}))
@@ -596,7 +640,8 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
     async def test_handle_put_missing_value(self):
         self.fake_store.put = lambda key, value: 0
         resp = await self.service.handle_put(FakeRequest({"key": "k"}))
-        self.assertEqual(resp.status, 500)
+        self.assertEqual(resp.status, 400)
+        self.assertEqual(json.loads(resp.text), {"error": "Missing key or value"})
 
     async def test_handle_put_store_failure(self):
         self.fake_store.put = lambda key, value: -1
@@ -847,7 +892,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.service.mounted_segment_ids = [sid]
         resp = await self.service.handle_reconfigure(FakeRequest({"mode": "prefill"}))
         self.assertEqual(resp.status, 200)
-        self.assertEqual(self.fake_store.unmount_calls, [[sid]])
+        self.assertEqual(self.fake_store.unmount_calls, [([sid], 0)])
         self.assertEqual(self.service.mounted_segment_ids, [])
         self.assertEqual(self.service.current_mode, "prefill")
 
@@ -866,6 +911,17 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 400)
         body = json.loads(resp.text)
         self.assertIn("Invalid mode", body["error"])
+
+    async def test_reconfigure_rejects_non_string_mode(self):
+        for mode in (123, False, None, [], {}):
+            with self.subTest(mode=mode):
+                resp = await self.service.handle_reconfigure(
+                    FakeRequest({"mode": mode})
+                )
+                self.assertEqual(resp.status, 400)
+                self.assertIn("Invalid mode", json.loads(resp.text)["error"])
+        self.assertEqual(self.fake_store.mount_calls, [])
+        self.assertEqual(self.fake_store.unmount_calls, [])
 
     async def test_reconfigure_empty_mode(self):
         resp = await self.service.handle_reconfigure(FakeRequest({}))
@@ -888,7 +944,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(resp.status, 200)
-        self.assertEqual(self.fake_store.unmount_calls, [[old_id]])
+        self.assertEqual(self.fake_store.unmount_calls, [([old_id], 0)])
         self.assertEqual(self.service.current_mode, "decode")
 
     # ==================== /api/mount edge cases ====================
@@ -985,7 +1041,7 @@ class StoreServiceApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 200)
         self.assertEqual(
             self.fake_store.unmount_calls,
-            [["00000000-0000-0000-0000-000000000001"]],
+            [(["00000000-0000-0000-0000-000000000001"], 0)],
         )
 
     async def test_unmount_shm_empty_list(self):
@@ -1008,6 +1064,8 @@ class StoreServiceShutdownTest(unittest.IsolatedAsyncioTestCase):
             enable_ssd_offload=False,
             ssd_offload_path="",
             tenant_id="",
+            enable_client_http_server=False,
+            client_http_port=9300,
         )
 
     async def test_shutdown_event_stops_startup_retry_sleep(self):
