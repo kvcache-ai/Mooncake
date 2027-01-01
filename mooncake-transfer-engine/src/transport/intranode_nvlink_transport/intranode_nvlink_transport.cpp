@@ -29,6 +29,7 @@
 
 #include "common.h"
 #include "cuda_memcpy_batch_compat.h"
+#include "transport/cuda_copy_completion.h"
 #include "common/serialization.h"
 #include "config.h"
 #include "transport/nvlink_remap.h"
@@ -98,6 +99,9 @@ class PerDeviceStreamPool {
             if (kv.second.stream) cudaStreamDestroy(kv.second.stream);
         }
         cudaSetDevice(saved_device);
+    }
+    cudaStream_t detach(int device) {
+        return pool_.extract(device).mapped().stream;
     }
 
    private:
@@ -427,6 +431,22 @@ IntraNodeNvlinkTransport::~IntraNodeNvlinkTransport() {
 void IntraNodeNvlinkTransport::releaseMapping(Slice *slice) {
     auto *entry = static_cast<OpenedShmEntry *>(slice->local.mapping);
     slice->local.mapping = nullptr;
+#ifdef USE_CUDA
+    // IPC pins replace the slice cleanup callback. On early teardown, drain
+    // and release the submission boundary before dropping the mapping pin.
+    if (slice->status == Slice::POSTED) {
+        if (auto *completion = cuda_completion::take(slice)) {
+            const bool settled = completion->settled(true);
+            cuda_completion::release(completion);
+            if (!settled) {
+                LOG(ERROR) << "Cannot drain NVLink copy for peer "
+                           << slice->target_id << ", retaining IPC mapping";
+                return;
+            }
+            slice->local.cuda_stream = nullptr;
+        }
+    }
+#endif
     // A submit or query error does not prove an accepted copy completed.
     // If even draining fails, keep the mapping pinned rather than unmapping
     // an address that the GPU may still use.
@@ -568,6 +588,12 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
             std::to_string(batch_id));
     }
     auto &task = batch_desc.task_list[task_id];
+#ifdef USE_CUDA
+    for (auto *slice : task.slice_list) {
+        if (slice && slice->status == Slice::POSTED)
+            cuda_completion::poll(slice);
+    }
+#else
     // Poll POSTED slices for async completion via cudaStreamQuery.
     std::unordered_map<cudaStream_t, cudaError_t> stream_status_cache;
     for (auto *slice : task.slice_list) {
@@ -588,6 +614,7 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
             }
         }
     }
+#endif
     uint64_t success_slice_count =
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
@@ -648,6 +675,9 @@ Status IntraNodeNvlinkTransport::submitCopies(
         const auto &request = requestAt(index);
         uint64_t dest_addr = request.target_offset;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         slice->local.mapping = nullptr;
         slice->local.cuda_stream = nullptr;
         slice->status = Slice::PENDING;
@@ -691,6 +721,10 @@ Status IntraNodeNvlinkTransport::submitCopies(
     }
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
+#ifdef USE_CUDA
+    cuda_completion::record(slices, stream, stream_entry.device_id,
+                            tl_device_stream_pool);
+#endif
 
     return Status::OK();
 }

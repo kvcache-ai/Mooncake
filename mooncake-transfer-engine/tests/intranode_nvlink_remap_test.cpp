@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "common/serialization.h"
+#include "transport/cuda_copy_completion.h"
 #include "transport/intranode_nvlink_transport/intranode_nvlink_transport.h"
 
 namespace {
@@ -218,6 +219,26 @@ TEST_F(IntraNodeNvlinkRemapTest, PinSurvivesReplacementUntilSliceCleanup) {
     EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
     EXPECT_EQ(g_close_calls.load(), 2);
     EXPECT_EQ(g_current_device, 0);
+}
+
+TEST_F(IntraNodeNvlinkRemapTest, EarlyCleanupReleasesCompletionAndMappingOnce) {
+    publish(1);
+    uint64_t address = kRemoteBase;
+    Transport::Slice slice{};
+    cuda_completion::init(&slice);
+    ASSERT_EQ(transport_->relocateSharedMemoryAddress(
+                  address, 64, kRemoteSegment, 1, &slice),
+              0);
+    // A sibling already observed completion. Keep its reference for inspection.
+    cuda_completion::Completion completion{nullptr, 1, nullptr, {2}};
+    completion.state.store(cuda_completion::Completion::State::Succeeded);
+    slice.local.cuda_event = &completion;
+    slice.status = Transport::Slice::POSTED;
+    slice.invokeCleanupOnce();
+    slice.invokeCleanupOnce();
+    EXPECT_EQ(completion.refs.load(), 1u);
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(g_close_calls.load(), 1);
 }
 
 TEST_F(IntraNodeNvlinkRemapTest, PartialResetDoesNotDoubleCloseOnRetry) {
