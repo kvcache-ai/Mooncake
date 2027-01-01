@@ -2,8 +2,9 @@
 
 set -e -o pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/ci/services.sh
-source "$(dirname "${BASH_SOURCE[0]}")/services.sh"
+source "$SCRIPT_DIR/services.sh"
 : "${RUNNER_TEMP:=${TMPDIR:-/tmp}}"
 trap 'ci_cleanup_services "$?"' EXIT
 
@@ -40,6 +41,9 @@ export CGO_CFLAGS="-I$GITHUB_WORKSPACE/mooncake-store/include -I$GITHUB_WORKSPAC
 # which lives in its own static archive under local_ssd/. It is built
 # unconditionally and is a required dependency of mooncake_store, so link it
 # inside the group where cyclic references resolve.
+BUILD_DIR="$GITHUB_WORKSPACE/build"
+# shellcheck source=mooncake-store/go/brpc_link_flags.sh
+source "$SCRIPT_DIR/../../mooncake-store/go/brpc_link_flags.sh"
 linker_flags=(
     "-L$GITHUB_WORKSPACE/build/mooncake-store/src"
     "-L$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator"
@@ -52,6 +56,7 @@ linker_flags=(
     -Wl,--start-group
     -lmooncake_store -lmooncake_local_ssd -lcachelib_memory_allocator -ltransfer_engine -lbase
     -lmooncake_common
+    "${brpc_group[@]}"
     -Wl,--end-group
 )
 linker_flags+=(
@@ -66,7 +71,7 @@ if $sanitized; then
     linker_flags+=(-lgcov)
 fi
 linker_flags+=(-lxxhash -lyaml-cpp)
-export CGO_LDFLAGS="${linker_flags[*]}"
+export CGO_LDFLAGS="${linker_flags[*]} $brpc_deps"
 
 # OSS adapter request signing uses OpenSSL HMAC (EVP_sha256). Static archives
 # carry no transitive deps, so the Go link needs libcrypto explicitly when the

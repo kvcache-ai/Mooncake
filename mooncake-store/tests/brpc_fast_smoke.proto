@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package mooncake.smoke;
+
+message Reply {
+  optional int32 error_code = 1;
+  optional int32 numa_node = 5;
+}
+
+message ExtendedReply {
+  optional int32 error_code = 1;
+  uint64 epoch = 2;
+  fixed64 checksum = 3;
+  Reply nested = 4;
+  optional int32 numa_node = 5;
+}
+
+service Echo {
+  rpc RoundTrip(Reply) returns (Reply);
+}
+
+service NewService {
+  rpc NewMethod(Reply) returns (Reply);
+}

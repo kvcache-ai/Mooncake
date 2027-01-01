@@ -1,0 +1,7 @@
+# Keep static dependencies private to the Python module.
+{
+  global:
+    PyInit__store;
+  local:
+    *;
+};

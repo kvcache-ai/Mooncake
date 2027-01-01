@@ -73,6 +73,8 @@ ARG TORCH_WHEEL_DIR
 ARG PYTHON_WHEEL_DIR
 ENV GOMODCACHE=${MOONCAKE_DEPS_DIR}/go-mod-cache \
     BOOST_ARCHIVE=${MOONCAKE_DEPS_DIR}/boost.tar.xz \
+    BRPC_FAST_ARCHIVE=${MOONCAKE_DEPS_DIR}/brpc-fast.tar.gz \
+    BRPC_ARCHIVE=${MOONCAKE_DEPS_DIR}/brpc.tar.gz \
     YLT_ARCHIVE=${MOONCAKE_DEPS_DIR}/yalantinglibs.tar.gz \
     PYBIND11_DIR=${MOONCAKE_DEPS_DIR}/pybind11
 
@@ -132,6 +134,18 @@ COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
 # Prefetch and verify the pinned Boost archive.
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DBOOST_ARCHIVE="$BOOST_ARCHIVE" -P /tmp/Dependencies.cmake
+
+FROM system-deps AS brpc-fast-deps
+ARG GH_MIRROR
+COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
+RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
+    cmake -DGH_MIRROR="${GH_MIRROR}" -DBRPC_FAST_ARCHIVE="$BRPC_FAST_ARCHIVE" -P /tmp/Dependencies.cmake
+
+FROM system-deps AS brpc-deps
+ARG GH_MIRROR
+COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
+RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
+    cmake -DGH_MIRROR="${GH_MIRROR}" -DBRPC_ARCHIVE="$BRPC_ARCHIVE" -P /tmp/Dependencies.cmake
 
 FROM system-deps AS ylt-deps
 ARG GH_MIRROR
@@ -203,6 +217,8 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     --mount=type=bind,from=go-deps,source=${GOMODCACHE},target=${GOMODCACHE} \
     --mount=type=bind,from=boost-deps,source=${BOOST_ARCHIVE},target=${BOOST_ARCHIVE} \
+    --mount=type=bind,from=brpc-fast-deps,source=${BRPC_FAST_ARCHIVE},target=${BRPC_FAST_ARCHIVE} \
+    --mount=type=bind,from=brpc-deps,source=${BRPC_ARCHIVE},target=${BRPC_ARCHIVE} \
     --mount=type=bind,from=ylt-deps,source=${YLT_ARCHIVE},target=${YLT_ARCHIVE} \
     unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY && \
     export PIP_FIND_LINKS="${PYTHON_WHEEL_DIR}/build ${PYTHON_WHEEL_DIR}/runtime ${TORCH_WHEEL_DIR}" && \
@@ -217,6 +233,8 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -DWITH_CONDUCTOR=ON \
         -DSTORE_USE_ETCD=ON \
         -DBOOST_ARCHIVE="$BOOST_ARCHIVE" \
+        -DBRPC_FAST_ARCHIVE="$BRPC_FAST_ARCHIVE" \
+        -DBRPC_ARCHIVE="$BRPC_ARCHIVE" \
         -DYLT_ARCHIVE="$YLT_ARCHIVE" \
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
         -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
