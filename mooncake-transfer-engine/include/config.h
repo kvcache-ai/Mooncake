@@ -289,6 +289,15 @@ struct GlobalConfig {
     bool use_rdma_dc = false;
     size_t rdma_dc_num_dci = 4;  // valid range [1, 64]
     RdmaDcDciSelection rdma_dc_dci_selection = RdmaDcDciSelection::PEER_HASH;
+
+    // Windowed per-path transfer statistics (path_stats.h), WITH_METRICS
+    // builds only. MC_TE_PATH_STATS enables them; MC_TE_PATH_STATS_WINDOW_MS
+    // and MC_TE_PATH_STATS_SLICES set the window, MC_TE_PATH_STATS_MAX the
+    // number of paths with statistics of their own.
+    bool enable_path_stats = false;
+    uint64_t path_stats_window_ms = 10000;  // valid range [1, 3600000]
+    uint32_t path_stats_slices = 10;        // valid range [1, 600]
+    size_t path_stats_max_paths = 1024;     // valid range [0, 1048576]
 };
 
 struct RpcCommunicatorConfig {

@@ -37,6 +37,7 @@ struct BatchCompletion {
     Transport::TransferStatus status{};
 };
 
+class PathStatsRegistry;
 class TransferEngineImpl;
 class TransferEngineImplTestPeer;
 class MultiTransportTestPeer;
@@ -152,17 +153,24 @@ class MultiTransport {
 
     // Stamp a task's submission time and direction for the metrics, before it
     // is posted to its transport.
-    static void recordTaskStart(Transport::TransferTask &task,
-                                const TransferRequest &request);
+    void recordTaskStart(Transport::TransferTask &task,
+                         const TransferRequest &request);
 
     // Record `task` in the metrics once, on the first poll or batch free that
     // observes a terminal `status` (COMPLETED, FAILED, CANCELED or TIMEOUT).
-    static void recordTaskEnd(Transport::TransferTask &task,
-                              const TransferStatus &status);
+    void recordTaskEnd(Transport::TransferTask &task,
+                       const TransferStatus &status);
 
     // Record a finished `task` from the outcome the event-driven completion
     // callback saved, or else from its slice counters.
-    static void recordFinishedTask(Transport::TransferTask &task);
+    void recordFinishedTask(Transport::TransferTask &task);
+
+    // PathStatsRegistry side of recordTaskStart()/recordTaskEnd(); fed
+    // whenever the registry is enabled, independently of the exporter.
+    void recordPathStart(Transport::TransferTask &task,
+                         const TransferRequest &request);
+    void recordPathEnd(Transport::TransferTask &task,
+                       const TransferStatus &status);
 
     // True while the metrics record tasks.
     static bool metricsEnabled();
@@ -205,6 +213,10 @@ class MultiTransport {
 
    private:
     std::shared_ptr<TransferMetadata> metadata_;
+    // The process-wide registry while path statistics are enabled, else
+    // nullptr. Holding it keeps alive the entries that tasks of this
+    // instance point to, whatever order objects are destroyed in at exit.
+    std::shared_ptr<PathStatsRegistry> path_stats_;
     std::string local_server_name_;
     std::optional<bool> rdma_notify_enabled_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;

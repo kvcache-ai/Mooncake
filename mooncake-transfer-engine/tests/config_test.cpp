@@ -1274,5 +1274,70 @@ TEST_F(MaxSegSizeEnvTest, InvalidOrNonPositiveValuesAreIgnored) {
     }
 }
 
+class PathStatsEnvTest : public ::testing::Test {
+   protected:
+    void SetUp() override { unsetAll(); }
+    void TearDown() override { unsetAll(); }
+
+    static constexpr const char* kSizeVariables[] = {
+        "MC_TE_PATH_STATS_WINDOW_MS", "MC_TE_PATH_STATS_SLICES",
+        "MC_TE_PATH_STATS_MAX"};
+
+    static void unsetAll() {
+        ::unsetenv("MC_TE_PATH_STATS");
+        for (const char* name : kSizeVariables) ::unsetenv(name);
+    }
+
+    static void expectDefaults(const GlobalConfig& config) {
+        EXPECT_FALSE(config.enable_path_stats);
+        EXPECT_EQ(config.path_stats_window_ms, 10000u);
+        EXPECT_EQ(config.path_stats_slices, 10u);
+        EXPECT_EQ(config.path_stats_max_paths, 1024u);
+    }
+};
+
+TEST_F(PathStatsEnvTest, DisabledWithDefaultsWhenUnset) {
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    expectDefaults(config);
+}
+
+TEST_F(PathStatsEnvTest, AppliesValuesInRange) {
+    for (const char* enabled : {"1", "true", "TRUE"}) {
+        ASSERT_EQ(::setenv("MC_TE_PATH_STATS", enabled, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_TRUE(config.enable_path_stats) << "value=" << enabled;
+    }
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_WINDOW_MS", "3600000", 1), 0);
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_SLICES", " 600 ", 1), 0);
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_MAX", "0", 1), 0);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.path_stats_window_ms, 3600000u);
+    EXPECT_EQ(config.path_stats_slices, 600u);
+    EXPECT_EQ(config.path_stats_max_paths, 0u);
+}
+
+TEST_F(PathStatsEnvTest, InvalidValuesKeepTheDefaults) {
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS", "yes", 1), 0);
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_WINDOW_MS", "0", 1), 0);
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_SLICES", "601", 1), 0);
+    ASSERT_EQ(::setenv("MC_TE_PATH_STATS_MAX", "1048577", 1), 0);
+    {
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        expectDefaults(config);
+    }
+    for (const char* bad : {"", "-1", "abc", "10s", "1.5", "+-5"}) {
+        SCOPED_TRACE(std::string("value=") + bad);
+        for (const char* name : kSizeVariables)
+            ASSERT_EQ(::setenv(name, bad, 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        expectDefaults(config);
+    }
+}
+
 }  // namespace
 }  // namespace mooncake
