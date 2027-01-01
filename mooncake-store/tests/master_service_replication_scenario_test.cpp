@@ -283,6 +283,25 @@ TEST(MasterServiceReplicationScenarioTest,
         .When(UpsertRevoke("target_gone_key").By("node-1"));
 }
 
+TEST(MasterServiceReplicationScenarioTest,
+     MoveEndWithVanishedExistingTargetReleasesSource) {
+    MasterScenario("move end releases the source when a reused target is gone")
+        .Given(MemoryNode("src"))
+        .Given(MemoryNode("dst"))
+        .When(PutStart("key", 1_KB).Replicas(2).OnNodes({"src", "dst"}))
+        .When(PutEnd("key"))
+        .When(MoveStart("key")
+                  .By("src")
+                  .From("src")
+                  .To("dst")
+                  .ExpectNoTargetAllocation())
+        .When(UnmountMemoryNode("dst"))
+        .When(MoveEnd("key").By("src").ExpectError(ErrorCode::REPLICA_IS_GONE))
+        .Then(Object("key").IsReadable().IsOnMemoryNode("src"))
+        .When(UpsertStart("key", 1_KB).By("src"))
+        .When(UpsertEnd("key").By("src"));
+}
+
 TEST(MasterServiceReplicationScenarioTest, MoveRevoke) {
     MasterScenario("move revoke restores the source replica")
         .Given(MemoryNode("node-1"))
