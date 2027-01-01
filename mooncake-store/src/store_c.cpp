@@ -24,17 +24,26 @@
 #include <utility>
 #include <vector>
 
+#include "common.h"
+#include "dummy_client.h"
+#include "pyclient.h"
 #include "real_client.h"
 #include "replica.h"
+#include "shm_helper.h"
 #include "types.h"
 
 namespace {
 
-// Thin wrapper to keep the shared_ptr alive across the C API boundary.
+// The handle owns whichever client is active. mooncake_store_create() starts
+// with a RealClient, as before; mooncake_store_setup_dummy() replaces it with
+// a DummyClient. Both are PyClient, so the rest of the C API is unchanged.
+// `real` keeps the concrete type because setup_real() has overloads that only
+// PyClient's pure virtual (14 arguments) would hide.
 // RealClient::create() returns shared_ptr and registers a weak_ptr in
 // ResourceTracker, so we must not let the shared_ptr die prematurely.
 struct StoreHandle {
-    std::shared_ptr<mooncake::RealClient> client;
+    std::shared_ptr<mooncake::RealClient> real;
+    std::shared_ptr<mooncake::PyClient> client;
 };
 
 inline const char *c_str_or(const char *s, const char *fallback) {
@@ -75,7 +84,7 @@ StoreHandle *as_handle(mooncake_store_t store) {
     return static_cast<StoreHandle *>(store);
 }
 
-mooncake::RealClient *as_client(mooncake_store_t store) {
+mooncake::PyClient *as_client(mooncake_store_t store) {
     return as_handle(store)->client.get();
 }
 
@@ -220,7 +229,8 @@ mooncake_store_t mooncake_store_create() {
     try {
         auto client = mooncake::RealClient::create();
         if (!client) return nullptr;
-        auto *handle = new (std::nothrow) StoreHandle{std::move(client)};
+        auto *handle =
+            new (std::nothrow) StoreHandle{client, std::move(client)};
         if (!handle) return nullptr;
         return static_cast<mooncake_store_t>(handle);
     } catch (...) {
@@ -247,12 +257,47 @@ int mooncake_store_setup(mooncake_store_t store, const char *local_hostname,
                          const char *device_name,
                          const char *master_server_addr) {
     if (!store) return -1;
+    auto *handle = as_handle(store);
+    // setup_real() on PyClient only declares the full overload; the shorter one
+    // lives on RealClient. dropped once setup_dummy() installed a DummyClient.
+    if (!handle->real) return -1;
     try {
-        return as_client(store)->setup_real(
+        return handle->real->setup_real(
             c_str_or(local_hostname, ""), c_str_or(metadata_server, ""),
             global_segment_size, local_buffer_size, c_str_or(protocol, "tcp"),
             c_str_or(device_name, ""),
             c_str_or(master_server_addr, "127.0.0.1:50051"));
+    } catch (...) {
+        return -1;
+    }
+}
+
+int mooncake_store_setup_dummy(mooncake_store_t store, uint64_t mem_pool_size,
+                               uint64_t local_buffer_size,
+                               const char *server_address,
+                               const char *ipc_socket_path) {
+    if (!store) return -1;
+    auto *handle = as_handle(store);
+    try {
+        auto client = std::make_shared<mooncake::DummyClient>();
+        std::string address = c_str_or(server_address, "127.0.0.1:50052");
+        // Same default as the Python binding and mooncake_client: an explicit
+        // path wins, otherwise the name for this service port.
+        std::string socket_path = c_str_or(ipc_socket_path, "");
+        if (socket_path.empty()) {
+            auto [host, port] = mooncake::parseHostNameWithPort(address);
+            (void)host;
+            socket_path = "@mooncake_client_" + std::to_string(port) + ".sock";
+        }
+        int ret = client->setup_dummy(mem_pool_size, local_buffer_size, address,
+                                      socket_path);
+        if (ret != 0) return ret;
+        // Only commit the new client once setup succeeded; on failure the
+        // local shared_ptr releases the partially initialized client and the
+        // handle keeps its previous mode.
+        handle->client = std::move(client);
+        handle->real.reset();
+        return 0;
     } catch (...) {
         return -1;
     }
@@ -618,6 +663,31 @@ int mooncake_store_unregister_buffer(mooncake_store_t store, void *buffer) {
     if (!store) return -1;
     try {
         return as_client(store)->unregister_buffer(buffer);
+    } catch (...) {
+        return -1;
+    }
+}
+
+uint64_t mooncake_store_alloc(mooncake_store_t store, size_t size) {
+    if (!store || size == 0) return 0;
+    try {
+        // The embedded RealClient has no pool and returns 0.
+        return as_client(store)->alloc_from_mem_pool(size);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int mooncake_store_free(mooncake_store_t store, uint64_t ptr) {
+    if (!store || ptr == 0) return -1;
+    try {
+        // Drop the RealClient side mapping first; buffers that were never
+        // registered make this return non-zero, which is fine. Then release
+        // the local segment; ShmHelper::free matches it by base address.
+        (void)as_client(store)->unregister_buffer(
+            reinterpret_cast<void *>(ptr));
+        return mooncake::ShmHelper::getInstance()->free(
+            reinterpret_cast<void *>(ptr));
     } catch (...) {
         return -1;
     }

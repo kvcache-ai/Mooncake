@@ -20,6 +20,15 @@ class StoreGoIntegrationScriptTest(unittest.TestCase):
                 'exec cat "$CI_CAPTURE/hold"\n'
             )
             binary.chmod(0o755)
+            real_client = root / "build/mooncake-store/src/mooncake_client"
+            real_client.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "%s\\n" "$@" > "$CI_CAPTURE/real-client-args"\n'
+                'printf "%s\\n" "${MC_STORE_CLUSTER_ID:-}" '
+                '> "$CI_CAPTURE/real-client-cluster"\n'
+                'exec cat "$CI_CAPTURE/hold"\n'
+            )
+            real_client.chmod(0o755)
             os.mkfifo(root / "hold")
             (root / "build/CMakeCache.txt").touch()
             (root / "mooncake-store/go").mkdir(parents=True)
@@ -37,6 +46,8 @@ class StoreGoIntegrationScriptTest(unittest.TestCase):
             go.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$MC_METADATA_SERVER" > "$CI_CAPTURE/go-metadata"\n'
+                'printf "%s\\n" "$MC_REAL_CLIENT_ADDR" '
+                '> "$CI_CAPTURE/go-real-client"\n'
             )
             go.chmod(0o755)
 
@@ -65,6 +76,22 @@ class StoreGoIntegrationScriptTest(unittest.TestCase):
             self.assertEqual(
                 (root / "go-metadata").read_text().strip(),
                 "http://127.0.0.1:18080/metadata",
+            )
+            self.assertEqual(
+                (root / "go-real-client").read_text().strip(),
+                "127.0.0.1:50052",
+            )
+            self.assertIn(
+                "--port=50052",
+                (root / "real-client-args").read_text().splitlines(),
+            )
+            self.assertIn(
+                "--master_server_address=127.0.0.1:50051",
+                (root / "real-client-args").read_text().splitlines(),
+            )
+            self.assertEqual(
+                (root / "real-client-cluster").read_text().strip(),
+                "go_test_cluster",
             )
 
 
