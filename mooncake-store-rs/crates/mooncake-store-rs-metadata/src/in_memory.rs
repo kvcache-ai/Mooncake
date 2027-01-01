@@ -367,6 +367,11 @@ impl MetadataBackend for InMemoryMetadataBackend {
         let storage_key = lease.runtime.storage_key();
         let runtime = lease.runtime.clone();
 
+        if lease.state == ClientLifecycleState::Active {
+            state
+                .stable_runtimes
+                .insert(runtime.stable_id.clone(), storage_key.clone());
+        }
         state.clients.insert(storage_key, lease);
         state
             .client_by_stable
@@ -385,15 +390,25 @@ impl MetadataBackend for InMemoryMetadataBackend {
         let mut state = self.state.write();
         let runtime = self.scoped_runtime(runtime);
         let runtime_key = runtime.storage_key();
-        {
-            let Some(lease) = state.clients.get_mut(&runtime_key) else {
-                return Err(StoreError::NotFound(runtime_key));
-            };
-            lease.state = next;
-        }
-        if next != ClientLifecycleState::Active
-            && state.stable_runtimes.get(&runtime.stable_id) == Some(&runtime_key)
-        {
+        let Some(lease) = state.clients.get_mut(&runtime_key) else {
+            return Err(StoreError::NotFound(runtime_key));
+        };
+        lease.state = next;
+        if next == ClientLifecycleState::Active {
+            let should_replace = state
+                .stable_runtimes
+                .get(&runtime.stable_id)
+                .and_then(|current_key| state.clients.get(current_key))
+                .is_none_or(|current| {
+                    current.state != ClientLifecycleState::Active
+                        || current.runtime.epoch <= runtime.epoch
+                });
+            if should_replace {
+                state
+                    .stable_runtimes
+                    .insert(runtime.stable_id.clone(), runtime_key);
+            }
+        } else if state.stable_runtimes.get(&runtime.stable_id) == Some(&runtime_key) {
             state.stable_runtimes.remove(&runtime.stable_id);
         }
         Ok(())
@@ -2546,6 +2561,102 @@ mod tests {
             metadata
                 .get_live_runtime_by_stable_id(&successor.runtime.stable_id)
                 .expect("stable lookup after predecessor state update should succeed"),
+            Some(successor)
+        );
+    }
+
+    #[test]
+    fn allocate_client_lease_updates_stable_runtime_index() {
+        let metadata = InMemoryMetadataBackend::new();
+        let allocated = metadata
+            .allocate_client_lease(&make_lease("client-alloc-stable", 0))
+            .expect("active allocation should succeed");
+
+        let resolved = metadata
+            .get_live_runtime_by_stable_id(&ClientStableId::new("client-alloc-stable"))
+            .expect("stable lookup should succeed")
+            .expect("allocated active lease should populate stable runtime index");
+        assert_eq!(resolved.runtime, allocated);
+        assert_eq!(resolved.state, ClientLifecycleState::Active);
+
+        let mut draining_template = make_lease("client-alloc-stable", 0);
+        draining_template.state = ClientLifecycleState::Draining;
+        let draining = metadata
+            .allocate_client_lease(&draining_template)
+            .expect("draining allocation should succeed");
+        assert_eq!(draining.epoch, ClientEpoch(2));
+        assert_eq!(
+            metadata
+                .get_live_runtime_by_stable_id(&ClientStableId::new("client-alloc-stable"))
+                .expect("stable lookup after draining allocation should succeed"),
+            Some(resolved)
+        );
+    }
+
+    #[test]
+    fn update_client_state_maintains_stable_runtime_index_on_activation() {
+        let metadata = InMemoryMetadataBackend::new();
+        let mut standby = make_lease("client-activate", 1);
+        standby.state = ClientLifecycleState::Standby;
+        metadata
+            .upsert_client_lease(&standby)
+            .expect("standby lease should upsert");
+        assert!(metadata
+            .get_live_runtime_by_stable_id(&standby.runtime.stable_id)
+            .expect("standby lookup should succeed")
+            .is_none());
+
+        metadata
+            .update_client_state(&standby.runtime, ClientLifecycleState::Active)
+            .expect("standby lease should promote to active");
+        let expected_active = ClientLease {
+            state: ClientLifecycleState::Active,
+            ..standby.clone()
+        };
+        assert_eq!(
+            metadata
+                .get_live_runtime_by_stable_id(&standby.runtime.stable_id)
+                .expect("active lookup should succeed"),
+            Some(expected_active.clone())
+        );
+
+        metadata
+            .update_client_state(&standby.runtime, ClientLifecycleState::Draining)
+            .expect("active lease should enter draining");
+        assert!(metadata
+            .get_live_runtime_by_stable_id(&standby.runtime.stable_id)
+            .expect("draining lookup should succeed")
+            .is_none());
+
+        metadata
+            .update_client_state(&standby.runtime, ClientLifecycleState::Active)
+            .expect("draining lease should reactivate");
+        assert_eq!(
+            metadata
+                .get_live_runtime_by_stable_id(&standby.runtime.stable_id)
+                .expect("reactivated lookup should succeed"),
+            Some(expected_active)
+        );
+
+        let predecessor = make_lease("client-precedence", 5);
+        metadata
+            .upsert_client_lease(&predecessor)
+            .expect("predecessor should upsert");
+        metadata
+            .update_client_state(&predecessor.runtime, ClientLifecycleState::Draining)
+            .expect("predecessor should drain");
+        let successor = make_lease("client-precedence", 6);
+        metadata
+            .upsert_client_lease(&successor)
+            .expect("successor should upsert");
+
+        metadata
+            .update_client_state(&predecessor.runtime, ClientLifecycleState::Active)
+            .expect("stale predecessor activation should not fail");
+        assert_eq!(
+            metadata
+                .get_live_runtime_by_stable_id(&successor.runtime.stable_id)
+                .expect("stable lookup should preserve higher active epoch"),
             Some(successor)
         );
     }
