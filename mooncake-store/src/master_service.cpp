@@ -5318,7 +5318,8 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 
     if (replica_list.empty()) {
         if (metadata.AllReplicas([](const Replica& replica) {
-                return replica.status() == ReplicaStatus::REMOVED;
+                return replica.status() == ReplicaStatus::REMOVED ||
+                       replica.has_unmounted_local_disk_mount();
             })) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
@@ -9489,21 +9490,8 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
 
-    // Drop the client's LOCAL_DISK registration first: from here on
-    // OffloadObjectHeartbeat answers SEGMENT_NOT_FOUND, so the master hands
-    // this client no further offload work. Then sweep the replicas it still
-    // owns, so no reader can be given a replica whose owner is about to stop
-    // serving. The sweep walks every namespace, so it must run without
-    // the registry lock or per-client mount lock held -- the same order as
-    // the client offboarding worker.
-    //
-    // The deregistration takes the per-client mount lock exclusively
-    // without blocking unrelated clients or taking master_state_mutex_
-    // exclusively. NotifyOffloadSuccess admits a disk-replica registration
-    // by checking this client's registration under the shared per-client
-    // mount lock spanning the KeySlot metadata write, so that section lands
-    // entirely before this deregistration (the sweep below erases it) or
-    // entirely after (the check refuses it).
+    // Invalidate the mount under the per-client lock. Readers skip its
+    // replicas immediately, even if the same client mounts a new disk.
     std::optional<LocalSsdUnregisterResult> unregistered;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -9523,10 +9511,12 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
         EndOffloads(unregistered->ended_offloads);
     }
 
-    // Explicit unmount removes this owner's disk replicas even while its
-    // session still retains resources; generic stale-session cleanup would
-    // deliberately preserve them.
-    ClearLocalDiskHandlesOwnedBy(client_id);
+    // Direct SSD writes must release pending reservations before return.
+    if (enable_oplog_ || direct_ssd_mode_) {
+        ClearLocalDiskHandlesOwnedBy(client_id);
+    } else {
+        ScheduleReplicaCleanup();
+    }
 
     LOG(INFO) << "client_id=" << client_id
               << ", action=unmount_local_disk_segment_by_request";

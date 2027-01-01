@@ -1116,6 +1116,11 @@ replica is read and pushed by that process, so it has to stay alive for the
 reads the master handed out before the deregistration. Offloading is stopped for
 good when this is called; the store is expected to exit afterwards.
 
+New lookups skip the retired SSD mount before the master acknowledges the
+unmount. By default the master reclaims stale metadata in the background.
+With OpLog or direct SSD writes enabled, the master completes the replica
+sweep before acknowledging the unmount.
+
 Returns success and does nothing when SSD offload is not enabled on this store.
 Safe to call more than once.
 

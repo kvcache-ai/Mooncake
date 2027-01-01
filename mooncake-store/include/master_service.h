@@ -867,15 +867,11 @@ class MasterService {
      * as on expiry; a store that comes back re-adopts its files through the
      * MountLocalDiskSegment/NotifyOffloadSuccess path, which recreates them.
      *
-     * The replica sweep targets exactly this owner (see
-     * ClearLocalDiskHandlesOwnedBy), and the deregistration runs under
-     * master_state_mutex_ (shared) and
-     * local_ssd_mount_lock_.LockExclusive(client_id) so no registration
-     * admitted against the old mount can land after the sweep:
-     * NotifyOffloadSuccess checks the registration and writes the replica
-     * inside one local_ssd_mount_lock_.LockShared(client_id) section, which
-     * therefore falls entirely before the deregistration (registered, then
-     * swept) or entirely after (refused with SEGMENT_NOT_FOUND).
+     * Deregistration invalidates the mount under the exclusive per-client
+     * lock. NotifyOffloadSuccess holds the shared lock across admission and
+     * publication. With OpLog or direct SSD enabled, sweep the owner
+     * before returning. Otherwise the background worker reclaims stale
+     * replicas by mount identity, preserving replicas from a later remount.
      */
     auto UnmountLocalDiskSegment(const UUID& client_id)
         -> tl::expected<void, ErrorCode>;
