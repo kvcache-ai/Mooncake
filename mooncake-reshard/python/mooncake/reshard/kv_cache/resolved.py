@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import heapq
+from dataclasses import dataclass
+from functools import cached_property
 
 from ..contracts import ParticipantId
 from .binding import validate_runtime_binding
@@ -157,11 +159,51 @@ class KVCacheResolvedRuntimeBinding:
         )
         object.__setattr__(self, "ranges", tuple(sorted(ranges, key=_range_key)))
 
-    @property
+    @cached_property
     def digest(self) -> str:
         return _canonical_digest(
-            {"schema": "kv-cache-resolved-binding", **asdict(self)}
+            {"schema": "kv-cache-resolved-binding", **_resolved_binding_to_dict(self)}
         )
+
+
+def _resolved_binding_to_dict(
+    binding: KVCacheResolvedRuntimeBinding,
+) -> dict[str, object]:
+    return {
+        "operation_id": binding.operation_id,
+        "resource_id": binding.resource_id,
+        "placement_id": binding.placement_id,
+        "placement_digest": binding.placement_digest,
+        "instance_id": binding.instance_id,
+        "revision": binding.revision,
+        "participant_id": binding.participant_id,
+        "snapshot_id": binding.snapshot_id,
+        "snapshot_digest": binding.snapshot_digest,
+        "regions": [
+            {
+                "region_id": r.region_id,
+                "endpoint": r.endpoint,
+                "address": r.address,
+                "nbytes": r.nbytes,
+            }
+            for r in binding.regions
+        ],
+        "ranges": [
+            {
+                "global_layer_id": r.global_layer_id,
+                "component": r.component.value,
+                "token_start": r.token_start,
+                "token_count": r.token_count,
+                "head_start": r.head_start,
+                "head_count": r.head_count,
+                "region_id": r.region_id,
+                "offset_bytes": r.offset_bytes,
+                "token_stride_bytes": r.token_stride_bytes,
+                "head_stride_bytes": r.head_stride_bytes,
+            }
+            for r in binding.ranges
+        ],
+    }
 
 
 def _head_bytes(
@@ -338,26 +380,54 @@ def _validated_range_spans(
     if set(groups) != expected_keys:
         raise ValueError("resolved binding misses layer/component coverage")
     work = 0
+    expected_head_end = part.head_start + part.head_count
+    # Work accounting charges actual sweep visits rather than O(P^2) boundary *
+    # items: full-head groups charge len(ordered) (e.g. 2 pages -> 2 instead of
+    # 3*2=6), and 2D groups charge max(1, len(active)) per token boundary.
     for items in groups.values():
+        ordered = sorted(items, key=lambda r: (r.token_start, r.head_start))
+        if all(
+            r.head_start == part.head_start and r.head_count == part.head_count
+            for r in ordered
+        ):
+            work += len(ordered)
+            if work > limits.max_validation_work:
+                raise ValueError("resolved coverage validation work limit exceeded")
+            cursor = token_start
+            for r in ordered:
+                if r.token_start > cursor:
+                    raise ValueError("resolved logical coverage is incomplete")
+                if r.token_start < cursor:
+                    raise ValueError("resolved logical coverage has a gap or overlap")
+                cursor = r.token_end
+            if cursor != token_end:
+                raise ValueError("resolved logical coverage is incomplete")
+            continue
         boundaries = sorted(
             {token_start, token_end}
-            | {t for r in items for t in (r.token_start, r.token_end)}
+            | {t for r in ordered for t in (r.token_start, r.token_end)}
         )
-        work += len(boundaries) * len(items)
-        if work > limits.max_validation_work:
-            raise ValueError("resolved coverage validation work limit exceeded")
+        active: list[tuple[int, int, int, int]] = []
+        idx = 0
+        count = len(ordered)
         for token in boundaries[:-1]:
-            intervals = sorted(
-                (r.head_start, r.head_end)
-                for r in items
-                if r.token_start <= token < r.token_end
-            )
+            while idx < count and ordered[idx].token_start <= token:
+                r = ordered[idx]
+                if r.token_end > token:
+                    heapq.heappush(active, (r.token_end, idx, r.head_start, r.head_end))
+                idx += 1
+            while active and active[0][0] <= token:
+                heapq.heappop(active)
+            work += max(1, len(active))
+            if work > limits.max_validation_work:
+                raise ValueError("resolved coverage validation work limit exceeded")
+            intervals = sorted((entry[2], entry[3]) for entry in active)
             head = part.head_start
             for start, stop in intervals:
                 if start != head:
                     raise ValueError("resolved logical coverage has a gap or overlap")
                 head = stop
-            if head != part.head_start + part.head_count:
+            if head != expected_head_end:
                 raise ValueError("resolved logical coverage is incomplete")
     return spans
 

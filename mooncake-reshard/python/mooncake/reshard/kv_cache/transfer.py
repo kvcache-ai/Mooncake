@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 from .planner import KVCacheLogicalTransferPlan, _build_transfer_edges
 from .resolved import (
+    KVCacheRegisteredRegion,
+    KVCacheResolvedRange,
     KVCacheResolvedRuntimeBinding,
     KVCacheTransferLimits,
     _check_disjoint,
     _validated_spans,
 )
 from .snapshot import _canonical_digest
-from .types import require_manifest_items, require_nonempty_string
+from .types import KVCacheComponent, require_manifest_items, require_nonempty_string
 
 
 @dataclass(frozen=True)
@@ -152,7 +156,7 @@ class KVCacheRuntimeTransferPlan:
             ),
         )
 
-    @property
+    @cached_property
     def expected_writers(self) -> tuple[tuple[str, str], ...]:
         return tuple(
             sorted(
@@ -162,12 +166,16 @@ class KVCacheRuntimeTransferPlan:
             )
         )
 
+    @cached_property
+    def _writer_bytes_by_pair(self) -> dict[tuple[str, str], int]:
+        totals: dict[tuple[str, str], int] = {}
+        for w in self.writes:
+            key = (w.source_participant_id, w.target_participant_id)
+            totals[key] = totals.get(key, 0) + w.nbytes
+        return totals
+
     def writer_bytes(self, writer: str, target: str) -> int:
-        return sum(
-            w.nbytes
-            for w in self.writes
-            if (w.source_participant_id, w.target_participant_id) == (writer, target)
-        )
+        return self._writer_bytes_by_pair.get((writer, target), 0)
 
 
 def _bindings(
@@ -188,8 +196,44 @@ def _lower(
     target_bindings: tuple[KVCacheResolvedRuntimeBinding, ...],
     limits: KVCacheTransferLimits,
 ) -> tuple[KVCacheWrite, ...]:
-    sources = {b.participant_id: b for b in source_bindings}
-    targets = {b.participant_id: b for b in target_bindings}
+    source_regions: dict[str, dict[str, KVCacheRegisteredRegion]] = {}
+    source_groups: dict[
+        str, dict[tuple[int, KVCacheComponent], list[KVCacheResolvedRange]]
+    ] = {}
+    for b in source_bindings:
+        source_regions[b.participant_id] = {r.region_id: r for r in b.regions}
+        groups: dict[tuple[int, KVCacheComponent], list[KVCacheResolvedRange]] = {}
+        for r in b.ranges:
+            groups.setdefault((r.global_layer_id, r.component), []).append(r)
+        source_groups[b.participant_id] = groups
+
+    target_regions: dict[str, dict[str, KVCacheRegisteredRegion]] = {}
+    target_groups: dict[
+        str,
+        dict[
+            tuple[int, KVCacheComponent],
+            tuple[list[KVCacheResolvedRange], list[int]],
+        ],
+    ] = {}
+    for b in target_bindings:
+        target_regions[b.participant_id] = {r.region_id: r for r in b.regions}
+        groups = {}
+        for r in b.ranges:
+            groups.setdefault((r.global_layer_id, r.component), []).append(r)
+        indexed: dict[
+            tuple[int, KVCacheComponent],
+            tuple[list[KVCacheResolvedRange], list[int]],
+        ] = {}
+        for key, ts in groups.items():
+            max_ends: list[int] = []
+            running_max = 0
+            for t in ts:
+                if t.token_end > running_max:
+                    running_max = t.token_end
+                max_ends.append(running_max)
+            indexed[key] = (ts, max_ends)
+        target_groups[b.participant_id] = indexed
+
     writes: list[KVCacheWrite] = []
     total_bytes = 0
     work = 0
@@ -246,36 +290,53 @@ def _lower(
 
     for plan in plans:
         for edge in plan.edges:
-            sb, tb = (
-                sources[edge.source_participant_id],
-                targets[edge.target_participant_id],
-            )
-            sr = {r.region_id: r for r in sb.regions}
-            tr = {r.region_id: r for r in tb.regions}
-            ss = [
-                r
-                for r in sb.ranges
-                if (r.global_layer_id, r.component)
-                == (edge.global_layer_id, edge.component)
-            ]
-            ts = [
-                r
-                for r in tb.ranges
-                if (r.global_layer_id, r.component)
-                == (edge.global_layer_id, edge.component)
-            ]
-            work += len(ss) * len(ts)
-            if work > limits.max_validation_work:
-                raise ValueError("runtime lowering work limit exceeded")
+            sr = source_regions[edge.source_participant_id]
+            tr = target_regions[edge.target_participant_id]
+            group_key = (edge.global_layer_id, edge.component)
+            ss = source_groups[edge.source_participant_id].get(group_key)
+            target_entry = target_groups[edge.target_participant_id].get(group_key)
+            if not ss or target_entry is None:
+                continue
+            ts, ts_max_end = target_entry
+            edge_hs = edge.global_head_start
+            edge_he = edge_hs + edge.head_count
+            ts_len = len(ts)
+            # Work accounting charges 1 per skipped source range or visited
+            # target candidate in the intersecting window plus each emitted
+            # expansion (e.g. 2 aligned contiguous pages on 1 edge -> 2+2=4
+            # instead of 2*2+2=6).
             for s in ss:
-                for t in ts:
-                    lo = max(s.token_start, t.token_start)
-                    hi = min(s.token_end, t.token_end)
-                    hs = max(s.head_start, t.head_start, edge.global_head_start)
-                    he = min(
-                        s.head_end, t.head_end, edge.global_head_start + edge.head_count
+                if s.head_end <= edge_hs or s.head_start >= edge_he:
+                    work += 1
+                    if work > limits.max_validation_work:
+                        raise ValueError("runtime lowering work limit exceeded")
+                    continue
+                s_token_start = s.token_start
+                s_token_end = s.token_end
+                idx = bisect_right(ts_max_end, s_token_start)
+                if idx == ts_len or ts[idx].token_start >= s_token_end:
+                    work += 1
+                    if work > limits.max_validation_work:
+                        raise ValueError("runtime lowering work limit exceeded")
+                    continue
+                for t_idx in range(idx, ts_len):
+                    t = ts[t_idx]
+                    if t.token_start >= s_token_end:
+                        break
+                    work += 1
+                    if work > limits.max_validation_work:
+                        raise ValueError("runtime lowering work limit exceeded")
+                    lo = (
+                        s_token_start
+                        if s_token_start > t.token_start
+                        else t.token_start
                     )
-                    if hi <= lo or he <= hs:
+                    hi = s_token_end if s_token_end < t.token_end else t.token_end
+                    if hi <= lo:
+                        continue
+                    hs = max(s.head_start, t.head_start, edge_hs)
+                    he = min(s.head_end, t.head_end, edge_he)
+                    if he <= hs:
                         continue
                     width = edge.head_dim * edge.itemsize
                     contiguous_heads = (
@@ -295,14 +356,16 @@ def _lower(
                     work += count
                     if work > limits.max_validation_work:
                         raise ValueError("runtime lowering expansion limit exceeded")
+                    s_region = sr[s.region_id]
+                    t_region = tr[t.region_id]
                     for token in range(lo, lo + 1 if contiguous_rows else hi):
                         for head in range(hs, hs + 1 if contiguous_heads else he):
                             append(
                                 edge.source_participant_id,
                                 edge.target_participant_id,
-                                tr[t.region_id].endpoint,
-                                s.address(sr[s.region_id], token, head),
-                                t.address(tr[t.region_id], token, head),
+                                t_region.endpoint,
+                                s.address(s_region, token, head),
+                                t.address(t_region, token, head),
                                 width * (hi - lo) if contiguous_rows else width,
                                 (s.region_id, t.region_id),
                             )

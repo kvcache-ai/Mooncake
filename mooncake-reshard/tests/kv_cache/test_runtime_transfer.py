@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
-from dataclasses import replace
+import pickle
+from dataclasses import asdict, fields, replace
 
 import pytest
 from mooncake.reshard.kv_cache import (
@@ -27,6 +29,7 @@ from mooncake.reshard.kv_cache import (
     resolve_contiguous_runtime_binding,
     validate_resolved_runtime_binding,
 )
+from mooncake.reshard.kv_cache.resolved import DEFAULT_TRANSFER_LIMITS
 from test_kv_cache_reshard import _binding, _placement, _snapshot
 
 
@@ -786,3 +789,283 @@ def test_adjacent_registered_regions_must_not_be_coalesced():
     )
     assert len(plan.writes) == 2
     assert [w.nbytes for w in plan.writes] == [320, 320]
+
+
+def _resolved_binding(op_id, placement, pid, snapshot, regions, ranges):
+    return KVCacheResolvedRuntimeBinding(
+        op_id,
+        placement.resource_id,
+        placement.placement_id,
+        placement.digest,
+        f"instance:{pid}",
+        placement.revision,
+        pid,
+        snapshot.snapshot_id,
+        snapshot.digest,
+        tuple(regions),
+        tuple(ranges),
+    )
+
+
+def _paged_binding(
+    placement, pid, snapshot, *, page_size=16, source=False, reverse=False
+):
+    part, itemsize = placement.part(pid), placement.descriptor.itemsize
+    regions, ranges, buffers = [], [], []
+    num_pages = snapshot.token_count // page_size
+    for layer in part.layer_ids:
+        for comp in placement.descriptor.components:
+            hs = placement.descriptor.head_dim(comp) * itemsize
+            rs = part.head_count * hs
+            pb = page_size * rs
+            buf = ctypes.create_string_buffer(num_pages * pb)
+            raw = bytearray(len(buf)) if source else None
+            if not source:
+                ctypes.memset(ctypes.addressof(buf), 0xA5, len(buf))
+            reg_id = f"{layer}-{comp.value}"
+            regions.append(
+                KVCacheRegisteredRegion(
+                    reg_id, f"{pid}:12345", ctypes.addressof(buf), len(buf)
+                )
+            )
+            buffers.append(buf)
+            t0 = snapshot.token_start
+            for p in range(num_pages):
+                slot = (num_pages - 1 - p) if reverse else p
+                if raw is not None:
+                    v_off = 13 if comp is KVCacheComponent.VALUE else 0
+                    raw[slot * pb : (slot + 1) * pb] = (
+                        bytes([(layer * 7 + p + v_off) & 0xFF]) * pb
+                    )
+                args = (layer, comp, t0 + p * page_size, page_size, part.head_start)
+                ranges.append(
+                    KVCacheResolvedRange(
+                        *args, part.head_count, reg_id, slot * pb, rs, hs
+                    )
+                )
+            if raw is not None:
+                ctypes.memmove(ctypes.addressof(buf), bytes(raw), len(buf))
+    return _resolved_binding(
+        "large-paged-op", placement, pid, snapshot, regions, ranges
+    ), buffers
+
+
+@pytest.mark.parametrize(
+    "token_count,tp_size,num_layers", [(4096, 4, 20), (8192, 1, 20)]
+)
+def test_large_paged_kv_transfer_within_default_limits(
+    token_count, tp_size, num_layers
+):
+    layers = (tuple(range(num_layers)),)
+    source = _placement("source", layers, tp_size, total_kv_heads=4, page_size=16)
+    target = _placement("target", layers, tp_size, total_kv_heads=4, page_size=16)
+    snapshot = _snapshot(token_start=0, token_count=token_count)
+    plans = tuple(
+        plan_kv_cache_transfer_to_local_target(
+            source, target, p.participant_id, snapshot=snapshot
+        )
+        for p in target.parts
+    )
+    sb, tb, keepalive = [], [], []
+    for pl, out, is_src in ((source, sb, True), (target, tb, False)):
+        for p in pl.parts:
+            b, bufs = _paged_binding(
+                pl, p.participant_id, snapshot, source=is_src, reverse=is_src
+            )
+            out.append(b)
+            keepalive.extend(bufs)
+    plan = KVCacheRuntimeTransferPlan(
+        "large-paged-op", plans, tuple(sb), tuple(tb), DEFAULT_TRANSFER_LIMITS
+    )
+    execute_all(plan)
+    for b in plan.target_bindings:
+        regions = {r.region_id: r for r in b.regions}
+        for it in b.ranges:
+            p = (it.token_start - snapshot.token_start) // 16
+            v_off = 13 if it.component is KVCacheComponent.VALUE else 0
+            pb = it.token_count * it.token_stride_bytes
+            got = ctypes.string_at(regions[it.region_id].address + it.offset_bytes, pb)
+            assert got == bytes([(it.global_layer_id * 7 + p + v_off) & 0xFF]) * pb
+
+
+def test_2d_head_split_lowering_serde_and_coverage_errors():
+    source = _placement("source", ((0,),), 2, total_kv_heads=4)
+    target = _placement("target", ((0,),), 1, total_kv_heads=4)
+    snapshot = _snapshot(token_start=5, token_count=12)
+    logical = (
+        plan_kv_cache_transfer_to_local_target(
+            source, target, target.parts[0].participant_id, snapshot=snapshot
+        ),
+    )
+
+    def build_2d(pl, pid, rects, *, is_source):
+        itemsize = pl.descriptor.itemsize
+        regions, ranges, bufs = [], [], []
+        for comp in pl.descriptor.components:
+            dim = pl.descriptor.head_dim(comp)
+            layout, total = [], 0
+            for idx, (t0, t1, h0, h1) in enumerate(rects):
+                pad = 4 if idx % 2 else 0
+                hs_b = dim * itemsize + pad
+                ts_b = (h1 - h0) * hs_b + pad
+                layout.append((total, ts_b, hs_b))
+                total += (t1 - t0) * ts_b + pad
+            buf = ctypes.create_string_buffer(total)
+            ctypes.memset(ctypes.addressof(buf), 0xA5, len(buf))
+            reg = KVCacheRegisteredRegion(
+                f"0-{comp.value}", f"{pid}:12345", ctypes.addressof(buf), len(buf)
+            )
+            regions.append(reg)
+            bufs.append(buf)
+            for (t0, t1, h0, h1), (off, ts_b, hs_b) in zip(rects, layout):
+                r = KVCacheResolvedRange(
+                    0, comp, t0, t1 - t0, h0, h1 - h0, reg.region_id, off, ts_b, hs_b
+                )
+                ranges.append(r)
+                if is_source:
+                    for tok in range(t0, t1):
+                        for hd in range(h0, h1):
+                            addr = r.address(reg, tok, hd) - reg.address
+                            for d in range(dim):
+                                val = content(0, comp, tok, hd, d).to_bytes(
+                                    itemsize, "little"
+                                )
+                                buf[addr + d * itemsize : addr + (d + 1) * itemsize] = (
+                                    val
+                                )
+        return _resolved_binding("op-2d", pl, pid, snapshot, regions, ranges), bufs
+
+    sb, keepalive = [], []
+    for p in source.parts:
+        h0, hc = p.head_start, p.head_count
+        rects = [(11, 17, h0, h0 + 1), (5, 11, h0, h0 + hc), (11, 17, h0 + 1, h0 + hc)]
+        b, bufs = build_2d(source, p.participant_id, rects, is_source=True)
+        sb.append(b)
+        keepalive.extend(bufs)
+    dst_rects = [(5, 9, 0, 2), (5, 17, 2, 4), (9, 17, 0, 1), (9, 17, 1, 2)]
+    tb, bufs = build_2d(
+        target, target.parts[0].participant_id, dst_rects, is_source=False
+    )
+    keepalive.extend(bufs)
+
+    plan = KVCacheRuntimeTransferPlan(
+        "op-2d", logical, tuple(sb), (tb,), KVCacheTransferLimits(max_batch_bytes=48)
+    )
+    execute_all(plan)
+    assert_content(target, plan.target_bindings[0])
+
+    for b in (*plan.source_bindings, *plan.target_bindings):
+        payload = {"schema": "kv-cache-resolved-binding", **asdict(b)}
+        want = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        assert b.digest == want
+        want_json = json.dumps(
+            {
+                "schema": "kv-cache-resolved-binding",
+                "binding": asdict(b),
+                "digest": want,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        assert kv_cache_resolved_binding_to_json(b) == want_json
+
+    buf = ctypes.create_string_buffer(32 * 64)
+    reg = KVCacheRegisteredRegion("r", "t:1", ctypes.addressof(buf), len(buf))
+    full_v = KVCacheResolvedRange(
+        0, KVCacheComponent.VALUE, 5, 12, 0, 4, "r", 20 * 64, 64, 16
+    )
+    base_b = replace(tb, regions=(reg,), ranges=(full_v,))
+
+    def mk(t, tc, h, hc, off, ts):
+        return KVCacheResolvedRange(
+            0, KVCacheComponent.KEY, t, tc, h, hc, "r", off, ts, 16
+        )
+
+    cases = [
+        ((mk(6, 11, 0, 4, 0, 64),), "is incomplete"),
+        ((mk(5, 4, 0, 4, 0, 64), mk(10, 7, 0, 4, 256, 64)), "is incomplete"),
+        ((mk(5, 11, 0, 4, 0, 64),), "is incomplete"),
+        ((mk(5, 7, 0, 4, 0, 64), mk(10, 7, 0, 4, 448, 64)), "has a gap or overlap"),
+        ((mk(5, 12, 0, 2, 0, 32), mk(5, 12, 1, 3, 384, 48)), "has a gap or overlap"),
+        ((mk(5, 12, 0, 2, 0, 32),), "is incomplete"),
+    ]
+    for bad_k, suffix in cases:
+        with pytest.raises(ValueError, match=f"^resolved logical coverage {suffix}$"):
+            validate_resolved_runtime_binding(
+                target,
+                snapshot,
+                replace(base_b, ranges=bad_k + (full_v,)),
+                operation_id="op-2d",
+            )
+
+
+def test_cached_properties_replace_and_pickle(small_operation):
+    plan, _keepalive = small_operation
+    binding = plan.source_bindings[0]
+    assert len(fields(KVCacheResolvedRuntimeBinding)) == 11
+    d1 = binding.digest
+    assert binding.digest == d1
+    unpickled_b = pickle.loads(pickle.dumps(binding))
+    assert unpickled_b == binding and unpickled_b.digest == d1
+    assert replace(binding, operation_id="op-replaced").digest != d1
+
+    writers = plan.expected_writers
+    expected_map = {pair: plan.writer_bytes(*pair) for pair in writers}
+    assert all(v > 0 for v in expected_map.values())
+    assert plan.writer_bytes("absent", "absent") == 0
+    unpickled_p = pickle.loads(pickle.dumps(plan))
+    assert unpickled_p == plan and unpickled_p.expected_writers == writers
+    assert {pair: unpickled_p.writer_bytes(*pair) for pair in writers} == expected_map
+
+
+def test_validation_and_lowering_work_budget_thresholds():
+    source = _placement("source", ((0,),), 1, total_kv_heads=4, page_size=16)
+    target = _placement("target", ((0,),), 1, total_kv_heads=4, page_size=16)
+    snapshot = _snapshot(token_start=0, token_count=32)
+    logical = (
+        plan_kv_cache_transfer_to_local_target(
+            source, target, target.parts[0].participant_id, snapshot=snapshot
+        ),
+    )
+    sb, _sb = _paged_binding(
+        source, source.parts[0].participant_id, snapshot, source=True, reverse=True
+    )
+    tb, _tb = _paged_binding(target, target.parts[0].participant_id, snapshot)
+    val_err = "resolved coverage validation work limit exceeded"
+    low_err = "runtime lowering (work|expansion) limit exceeded"
+
+    def check_val(b, n):
+        lim = KVCacheTransferLimits(max_validation_work=n)
+        validate_resolved_runtime_binding(
+            source, snapshot, b, operation_id="large-paged-op", limits=lim
+        )
+
+    def mk_plan(n):
+        lim = KVCacheTransferLimits(max_validation_work=n)
+        return KVCacheRuntimeTransferPlan("large-paged-op", logical, (sb,), (tb,), lim)
+
+    check_val(sb, 4)  # Full-head validation: 2 components * 2 pages = 4.
+    with pytest.raises(ValueError, match=val_err):
+        check_val(sb, 3)
+
+    assert len(mk_plan(8).writes) == 4  # 2 edges * 2 pages * (1 pair + 1 write) = 8.
+    with pytest.raises(ValueError, match=low_err):
+        mk_plan(7)
+
+    # 2D head-split validation: KEY 2 boundaries * 2 active (4) + VALUE full-head (2) = 6.
+    k_s = next(r for r in sb.ranges if r.component is KVCacheComponent.KEY)
+    v_ranges = tuple(r for r in sb.ranges if r.component is KVCacheComponent.VALUE)
+    hr, hs = k_s.head_stride_bytes * 2, k_s.head_stride_bytes
+    split_k = tuple(
+        KVCacheResolvedRange(
+            0, KVCacheComponent.KEY, t, 16, h, 2, "0-key", i * 16 * hr, hr, hs
+        )
+        for i, (t, h) in enumerate(((0, 0), (0, 2), (16, 0), (16, 2)))
+    )
+    sb_2d = replace(sb, ranges=split_k + v_ranges)
+    check_val(sb_2d, 6)
+    with pytest.raises(ValueError, match=val_err):
+        check_val(sb_2d, 5)
