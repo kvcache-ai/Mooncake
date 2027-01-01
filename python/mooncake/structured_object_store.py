@@ -6506,22 +6506,24 @@ def _normalized_member_slice(
 
 
 def _select_nested_tensor_rows(value: Any, indices: Sequence[int]) -> Any:
+    # A singleton or equal-length subset cannot reveal the original ragged
+    # dimension. The unbound rows omit the batch dimension.
+    ragged_idx = int(getattr(value, "_ragged_idx", 1))
+    axis = ragged_idx - 1
     rows = value.unbind()
     selected = [rows[int(index)] for index in indices]
+    offsets = [0]
+    for row in selected:
+        offsets.append(offsets[-1] + row.size(axis))
     if selected:
-        result = _torch.nested.as_nested_tensor(selected, layout=value.layout)
+        values = _torch.cat(selected, dim=axis)
     else:
-        offsets = _torch.zeros(
-            1,
-            dtype=value.offsets().dtype,
-            device=value.offsets().device,
-        )
-        result = _torch.nested.nested_tensor_from_jagged(
-            value.values()[:0], offsets=offsets
-        )
-    if hasattr(value, "_ragged_idx"):
-        result._ragged_idx = value._ragged_idx
-    return result
+        shape = list(value.values().shape)
+        shape[axis] = 0
+        values = value.values().new_empty(shape)
+    return _nested_tensor_from_parts(
+        values, value.offsets().new_tensor(offsets), None, ragged_idx
+    )
 
 
 def _bytes_view(value: Any, name: str) -> memoryview:
