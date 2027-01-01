@@ -1,7 +1,11 @@
 #include "cuda_alike.h"
 #include <sys/types.h>
 
+#include <cstdio>
 #include <iostream>
+#include <mutex>
+#include <new>
+#include <unordered_map>
 
 // ref: http://github.com/NVIDIA/nccl/blob/v2.28.9-1/src/allocator.cc#L53-L68
 static CUresult cuMemCreateTryFabric(CUmemGenericAllocationHandle *handle,
@@ -77,8 +81,17 @@ void *AllocateFabricMemory(ssize_t size, int device, cudaStream_t stream) {
         std::cerr << "cuDeviceGetAttribute (fabric) failed: " << result << "\n";
         return nullptr;
     }
+    // A device may support FABRIC even when this process has no IMEX access.
+    static std::mutex fabric_mutex;
+    static std::unordered_map<int, bool> fabric_usable;
+    bool probe_fabric = false;
     if (fabric_supported) {
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+        std::lock_guard<std::mutex> lock(fabric_mutex);
+        auto it = fabric_usable.find(device);
+        probe_fabric = it == fabric_usable.end();
+        if (probe_fabric || it->second) {
+            prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+        }
     }
 
     result = MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
@@ -101,6 +114,21 @@ void *AllocateFabricMemory(ssize_t size, int device, cudaStream_t stream) {
     if (result != CUDA_SUCCESS) {
         std::cerr << "cuMemCreateTryFabric failed: " << result;
         return nullptr;
+    }
+    if (probe_fabric) {
+        try {
+            std::lock_guard<std::mutex> lock(fabric_mutex);
+            // A successful FABRIC allocation wins over a concurrent fallback.
+            if (prop.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) {
+                fabric_usable[device] = true;
+            } else {
+                fabric_usable.emplace(device, false);
+            }
+        } catch (const std::bad_alloc &) {
+            // The handle is valid. Map it and let the next request probe again.
+            std::fputs("Insufficient host memory to cache FABRIC support\n",
+                       stderr);
+        }
     }
     result = MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)((CUdeviceptr *)&ptr,
                                                        size, granularity, 0, 0);

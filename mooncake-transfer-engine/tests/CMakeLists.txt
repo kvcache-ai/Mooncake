@@ -461,9 +461,7 @@ if(USE_CUDA AND NOT USE_HIP)
                                                      "WITH_NVIDIA_PEERMEM=0")
 endif()
 
-if(USE_CUDA
-   AND USE_INTRA_NVLINK
-   AND NOT USE_HIP)
+if(USE_CUDA AND NOT USE_HIP)
   add_library(intranode_nvlink_fake_cuda SHARED
               ${WORKSPACE}/intranode_nvlink_fake_cuda.cpp)
   target_include_directories(intranode_nvlink_fake_cuda
@@ -474,6 +472,26 @@ if(USE_CUDA
                SOVERSION 1
                LIBRARY_OUTPUT_DIRECTORY
                "${CMAKE_CURRENT_BINARY_DIR}/intranode_nvlink_fake_cuda")
+
+  add_executable(
+    nvlink_allocator_test ${WORKSPACE}/nvlink_allocator_test.cpp
+                          ${WORKSPACE}/../nvlink-allocator/nvlink_allocator.cpp)
+  target_compile_options(nvlink_allocator_test PRIVATE -UNDEBUG)
+  target_link_libraries(
+    nvlink_allocator_test PRIVATE intranode_nvlink_fake_cuda CUDA::cudart
+                                  ${CMAKE_DL_LIBS})
+  add_test(
+    NAME nvlink_allocator_test
+    COMMAND
+      bash -c
+      "export LD_LIBRARY_PATH=\"$1\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; exec \"$2\""
+      -- $<TARGET_FILE_DIR:intranode_nvlink_fake_cuda>
+      $<TARGET_FILE:nvlink_allocator_test>)
+endif()
+
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
   add_executable(intranode_nvlink_local_registration_test
                  ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
   target_compile_options(intranode_nvlink_local_registration_test
