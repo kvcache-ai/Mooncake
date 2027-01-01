@@ -279,6 +279,11 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::string& tenant_id);
 
+    auto PrefetchStatus(const std::vector<std::string>& keys) {
+        // Preserve the optional promotion flag omitted by QueryResult.
+        return master_client_.BatchGetReplicaListReadOnly(keys, tenant_id());
+    }
+
     /**
      * @brief Read-only variant of BatchQuery(); see QueryReadOnly() for the
      * lease/metrics semantics. Per-key results keep input order.

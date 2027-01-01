@@ -10550,6 +10550,41 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
     }
 }
 
+std::string RealClient::BatchPrefetchStatus(
+    const std::vector<std::string> &keys) {
+    if (!client_) return "BYPASS";
+    bool pending = false;
+    bool bypass = false;
+    constexpr size_t batch_size = 200;
+    for (size_t i = 0; i < keys.size(); i += batch_size) {
+        std::vector<std::string> chunk(
+            keys.begin() + i, keys.begin() + std::min(keys.size(), i + batch_size));
+        auto results = client_->PrefetchStatus(chunk);
+        if (results.size() != chunk.size()) return "BYPASS";
+        for (const auto &result : results) {
+            if (!result) {
+                if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    return "STALE";
+                }
+                bypass = true;
+                continue;
+            }
+            const auto &replicas = result->replicas;
+            if (std::any_of(replicas.begin(), replicas.end(),
+                            [](const auto &r) { return r.is_memory_replica(); })) {
+                continue;
+            }
+            // Jobs queued on a client are invisible until master registration.
+            if (result->promotion_in_progress.value_or(false)) {
+                pending = true;
+            } else {
+                bypass = true;
+            }
+        }
+    }
+    return bypass ? "BYPASS" : (pending ? "PENDING" : "READY");
+}
+
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
     auto query_result = client_->Query(key);

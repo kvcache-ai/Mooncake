@@ -4704,6 +4704,12 @@ NB_MODULE(_store, m) {
                 return self.store_->get_replica_desc(key);
             },
             py::arg("key"))
+        .def("batch_get_prefetch_status",
+             [](MooncakeStorePyWrapper &self, const std::vector<std::string> &keys) {
+                 auto client = std::dynamic_pointer_cast<RealClient>(self.store_);
+                 py::gil_scoped_release release;
+                 return client ? client->BatchPrefetchStatus(keys) : std::string("BYPASS");
+             }, py::arg("keys"))
         .def(
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper &self,

@@ -5467,6 +5467,10 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
         MetadataAccessorRO accessor(this, tenant_id, keys[i]);
         if (accessor.Exists()) {
             results[i] = ReadReplicaListForAdmin(accessor.Get());
+            if (results[i]) {
+                results[i]->promotion_in_progress =
+                    accessor.GetState().promotion_task() != nullptr;
+            }
         }
     }
     return results;
