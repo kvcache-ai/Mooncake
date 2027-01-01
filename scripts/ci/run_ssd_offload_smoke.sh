@@ -80,7 +80,7 @@ ci_stop_service prefetch
 # Exercise the actual standalone client binary, including its production
 # handler registration and the DummyClient -> RealClient options RPCs.
 MC_RUN_CLIENT_PREFETCH_E2E=1 \
-  MOONCAKE_STORE_BACKEND=cpp \
+  MOONCAKE_STORE_BACKEND=centralized \
   MC_USE_TENT=0 \
   python python/tests/ssd/test_mooncake_client_prefetch.py
 

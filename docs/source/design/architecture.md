@@ -67,6 +67,7 @@ The following are a few representative scenarios:
 | --- | --- |
 | `mooncake-transfer-engine/` | Core C++ transfer engine, transports, topology, metadata plugins, TENT, and language bindings |
 | `mooncake-store/` | Store Master, clients, allocators, metadata/HA, storage tiers, and object lifecycle |
+| `mooncake-store-p2p/` | [Store-P2P](store/store-p2p/index.md), a C++ Store backend with Master routing and peer-managed storage |
 | `mooncake-conductor/` | Prefix index, event subscribers, and router-facing HTTP service |
 | `mooncake-pg/` | Process-group control plane, collectives, P2P protocol, and PyTorch backend |
 | `mooncake-ep/` | Expert-parallel dispatch/combine runtime and device kernels |

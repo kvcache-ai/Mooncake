@@ -29,6 +29,11 @@ on:
         type: boolean
         required: false
         default: false
+      store_p2p:
+        description: Include Store-P2P in the CUDA 13 wheel and T-One integration tests
+        type: boolean
+        required: false
+        default: false
       rocm:
         description: Run ROCm wheel build and MI350X external PD integration tests
         type: boolean
@@ -124,7 +129,7 @@ jobs:
     if: >-
       github.repository == 'kvcache-ai/Mooncake' &&
       github.ref == 'refs/heads/main' &&
-      (inputs.cuda_classic || inputs.cuda_tent || inputs.store_rs)
+      (inputs.cuda_classic || inputs.cuda_tent || inputs.store_rs || inputs.store_p2p)
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       checkout_ref: ${{ inputs.checkout_sha }}
@@ -136,14 +141,16 @@ jobs:
       # The T-One wheel also carries the metrics instrumentation.
       tent-metrics: true
       use-store-rs: ${{ inputs.store_rs }}
+      use-store-p2p: ${{ inputs.store_p2p }}
 
+  # A Store target runs both engines unless an explicit CUDA mode narrows it.
   integration-test:
     needs:
       - build-wheel-cu13
     if: >-
       github.repository == 'kvcache-ai/Mooncake' &&
       github.ref == 'refs/heads/main' &&
-      (inputs.cuda_classic || (inputs.store_rs && !inputs.cuda_tent))
+      (inputs.cuda_classic || ((inputs.store_rs || inputs.store_p2p) && !inputs.cuda_tent))
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ inputs.checkout_sha }}
@@ -151,6 +158,7 @@ jobs:
       source_run_id: ${{ github.run_id }}
       artifact_name: mooncake-wheel-cu130-py312
       run-store-rs: ${{ inputs.store_rs }}
+      run-store-p2p: ${{ inputs.store_p2p }}
     secrets: inherit
 
   rocm-integration-test:
@@ -174,7 +182,7 @@ jobs:
     if: >-
       github.repository == 'kvcache-ai/Mooncake' &&
       github.ref == 'refs/heads/main' &&
-      (inputs.cuda_tent || (inputs.store_rs && !inputs.cuda_classic))
+      (inputs.cuda_tent || ((inputs.store_rs || inputs.store_p2p) && !inputs.cuda_classic))
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ inputs.checkout_sha }}
@@ -183,6 +191,7 @@ jobs:
       artifact_name: mooncake-wheel-cu130-py312
       use-tent: true
       run-store-rs: ${{ inputs.store_rs }}
+      run-store-p2p: ${{ inputs.store_p2p }}
     secrets: inherit
 
   e2e-gate:
@@ -210,6 +219,7 @@ jobs:
           RUN_CUDA_CLASSIC: ${{ inputs.cuda_classic }}
           RUN_CUDA_TENT: ${{ inputs.cuda_tent }}
           RUN_STORE_RS: ${{ inputs.store_rs }}
+          RUN_STORE_P2P: ${{ inputs.store_p2p }}
           RUN_ROCM: ${{ inputs.rocm }}
           RUN_ASCEND: ${{ inputs.ascend }}
           RUN_XPU: ${{ inputs.xpu }}
@@ -222,9 +232,10 @@ jobs:
           if [ -n "${PR_NUMBER}" ]; then
             echo "PR: #${PR_NUMBER}"
           fi
-          echo "Selected targets: cuda_classic=${RUN_CUDA_CLASSIC} cuda_tent=${RUN_CUDA_TENT} store_rs=${RUN_STORE_RS} rocm=${RUN_ROCM} ascend=${RUN_ASCEND} xpu=${RUN_XPU} xpu_model=${RUN_XPU_MODEL} hygon=${RUN_HYGON}"
+          echo "Selected targets: cuda_classic=${RUN_CUDA_CLASSIC} cuda_tent=${RUN_CUDA_TENT} store_rs=${RUN_STORE_RS} store_p2p=${RUN_STORE_P2P} rocm=${RUN_ROCM} ascend=${RUN_ASCEND} xpu=${RUN_XPU} xpu_model=${RUN_XPU_MODEL} hygon=${RUN_HYGON}"
           if [ "${RUN_CUDA_CLASSIC}" != "true" ] && [ "${RUN_CUDA_TENT}" != "true" ] && \
-             [ "${RUN_STORE_RS}" != "true" ] && [ "${RUN_ROCM}" != "true" ] && \
+             [ "${RUN_STORE_RS}" != "true" ] && [ "${RUN_STORE_P2P}" != "true" ] && \
+             [ "${RUN_ROCM}" != "true" ] && \
              [ "${RUN_ASCEND}" != "true" ] && [ "${RUN_XPU}" != "true" ] && \
              [ "${RUN_XPU_MODEL}" != "true" ] && [ "${RUN_HYGON}" != "true" ]; then
             echo "::error::No E2E targets were selected."
@@ -234,18 +245,20 @@ jobs:
             --arg cuda_classic "${RUN_CUDA_CLASSIC}" \
             --arg cuda_tent "${RUN_CUDA_TENT}" \
             --arg store_rs "${RUN_STORE_RS}" \
+            --arg store_p2p "${RUN_STORE_P2P}" \
             --arg rocm "${RUN_ROCM}" \
             --arg ascend "${RUN_ASCEND}" \
             --arg xpu "${RUN_XPU}" \
             --arg xpu_model "${RUN_XPU_MODEL}" \
             --arg hygon "${RUN_HYGON}" '
+            def store_selected: ($store_rs == "true" or $store_p2p == "true");
             def expected($job):
               if ($job == "build-wheel-cu13") then
-                (if ($cuda_classic == "true" or $cuda_tent == "true" or $store_rs == "true") then "success" else "skipped" end)
+                (if ($cuda_classic == "true" or $cuda_tent == "true" or store_selected) then "success" else "skipped" end)
               elif ($job == "integration-test") then
-                (if ($cuda_classic == "true" or ($store_rs == "true" and $cuda_tent != "true")) then "success" else "skipped" end)
+                (if ($cuda_classic == "true" or (store_selected and $cuda_tent != "true")) then "success" else "skipped" end)
               elif ($job == "integration-test-tent") then
-                (if ($cuda_tent == "true" or ($store_rs == "true" and $cuda_classic != "true")) then "success" else "skipped" end)
+                (if ($cuda_tent == "true" or (store_selected and $cuda_classic != "true")) then "success" else "skipped" end)
               elif ($job == "build-wheel-rocm" or $job == "rocm-integration-test") then
                 (if $rocm == "true" then "success" else "skipped" end)
               elif ($job == "ascend-test") then

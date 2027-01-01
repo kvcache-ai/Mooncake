@@ -14,8 +14,8 @@ const E2E_CFG = {
   command: '/e2e',
   label: 'E2E CI',
   runLinkLabel: 'E2E run',
-  targets: ['cuda_classic', 'cuda_tent', 'store_rs', 'rocm', 'ascend', 'xpu', 'xpu_model', 'hygon'],
-  defaultTargets: ['cuda_classic', 'cuda_tent', 'rocm', 'ascend', 'xpu'],
+  targets: ['cuda_classic', 'cuda_tent', 'store_rs', 'store_p2p', 'rocm', 'ascend', 'xpu', 'xpu_model', 'hygon'],
+  defaultTargets: ['cuda_classic', 'cuda_tent', 'store_rs', 'store_p2p', 'rocm', 'ascend', 'xpu'],
   aliases: {
     cuda: ['cuda_classic', 'cuda_tent'],
     classic: ['cuda_classic'],
@@ -36,7 +36,7 @@ const CI_CFG = {
   label: 'Heavy CI',
   runLinkLabel: 'CI run',
   statusContext: 'Heavy CI',
-  targets: ['src', 'tent', 'store_rs'],
+  targets: ['src', 'tent', 'store_rs', 'store_p2p'],
   defaultMode: 'paths',
   pathsFile: PATHS_FILE,
   allowSubset: false,
@@ -174,11 +174,12 @@ function makeHarness({
 
 test('parseTargets handles defaults, aliases, opt-in targets, canonical labels, and errors', () => {
   const def = wc.parseTargets('', E2E_CFG.targets, E2E_CFG);
-  assert.equal(def.label, 'cuda,rocm,ascend,xpu');
+  assert.equal(def.label, 'cuda,store-rs,store-p2p,rocm,ascend,xpu');
   assert.deepEqual(def.flags, {
     cuda_classic: true,
     cuda_tent: true,
-    store_rs: false,
+    store_rs: true,
+    store_p2p: true,
     rocm: true,
     ascend: true,
     xpu: true,
@@ -196,6 +197,7 @@ test('parseTargets handles defaults, aliases, opt-in targets, canonical labels, 
   assert.equal(extra.flags.cuda_classic, false);
   assert.equal(extra.flags.cuda_tent, true);
   assert.equal(extra.flags.store_rs, true);
+  assert.equal(extra.flags.store_p2p, false);
   assert.equal(extra.flags.xpu_model, true);
   assert.equal(extra.flags.hygon, true);
 
@@ -359,7 +361,7 @@ test('planDispatch handles scheduled dedup, default targets, is_full_main, and d
   assert.equal(h.warnings.length, 1);
   assert.equal(h.outputs.run, 'true');
   assert.equal(h.outputs.is_full_main, 'true');
-  assert.equal(h.outputs.targets, 'cuda,rocm,ascend,xpu');
+  assert.equal(h.outputs.targets, 'cuda,store-rs,store-p2p,rocm,ascend,xpu');
   assert.equal(h.outputs.concurrency_group, 'e2e-ci-schedule');
   assert.equal(h.outputs.hygon, 'false');
 
@@ -373,10 +375,11 @@ test('planDispatch handles scheduled dedup, default targets, is_full_main, and d
   assert.equal(h.outputs.run, 'true');
   assert.equal(h.outputs.is_full_main, 'true');
   assert.equal(h.outputs.checkout_sha, SHA_A);
-  assert.equal(h.outputs.targets, 'cuda,rocm,ascend,xpu');
-  assert.equal(h.outputs.concurrency_group, `e2e-ci-dispatch-${SHA_A}-cuda,rocm,ascend,xpu`);
+  assert.equal(h.outputs.targets, 'cuda,store-rs,store-p2p,rocm,ascend,xpu');
+  assert.equal(h.outputs.concurrency_group, `e2e-ci-dispatch-${SHA_A}-cuda,store-rs,store-p2p,rocm,ascend,xpu`);
   assert.equal(h.outputs.hygon, 'false');
-  assert.equal(h.outputs.store_rs, 'false');
+  assert.equal(h.outputs.store_rs, 'true');
+  assert.equal(h.outputs.store_p2p, 'true');
   assert.equal(h.outputs.xpu_model, 'false');
 
   // Partial main dispatch does not count as full main.

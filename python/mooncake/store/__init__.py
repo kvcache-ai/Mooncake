@@ -6,7 +6,7 @@ import importlib
 import os
 from types import ModuleType
 
-_CPP_EXPORTS = frozenset(
+_CENTRALIZED_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
         "RangedReadSnapshot",
@@ -70,11 +70,25 @@ _CPP_EXPORTS = frozenset(
     }
 )
 
-_CPP_INTERNAL_EXPORTS = frozenset(
+_CENTRALIZED_INTERNAL_EXPORTS = frozenset(
     {
         "_serialize_tensor",
         "_tensor_metadata_size",
         "_deserialize_tensor",
+    }
+)
+
+_P2P_EXPORTS = frozenset(
+    {
+        "BufferHandle",
+        "MooncakeHostMemAllocator",
+        "MooncakeDistributedStore",
+        "bind_to_numa_node",
+        "P2PClientSelectionStrategy",
+        "P2PReadRouteConfig",
+        "TransferDirectionMode",
+        "P2PWriteRouteConfig",
+        "P2PRouteDescriptor",
     }
 )
 
@@ -94,18 +108,29 @@ _RS_EXPORTS = frozenset(
     }
 )
 
-_BACKEND = os.environ.get("MOONCAKE_STORE_BACKEND", "cpp")
-if _BACKEND == "cpp":
+_BACKEND = os.environ.get("MOONCAKE_STORE_BACKEND", "centralized")
+if _BACKEND == "centralized":
     try:
         _IMPLEMENTATION: ModuleType = importlib.import_module("mooncake._store")
     except ModuleNotFoundError as exc:
         if exc.name != "mooncake._store":
             raise
         raise ImportError(
-            "MOONCAKE_STORE_BACKEND='cpp' requires a Mooncake wheel built with "
+            "MOONCAKE_STORE_BACKEND='centralized' requires a Mooncake wheel built with "
             "WITH_STORE=ON"
         ) from exc
-    _EXPORTS = _CPP_EXPORTS
+    _EXPORTS = _CENTRALIZED_EXPORTS
+elif _BACKEND == "p2p":
+    try:
+        _IMPLEMENTATION = importlib.import_module("mooncake.store.p2p.store")
+    except ModuleNotFoundError as exc:
+        if exc.name != "mooncake._store_p2p":
+            raise
+        raise ImportError(
+            "MOONCAKE_STORE_BACKEND='p2p' requires mooncake._store_p2p "
+            "from a Mooncake wheel built with WITH_STORE_P2P=ON."
+        ) from exc
+    _EXPORTS = _P2P_EXPORTS
 elif _BACKEND == "rs":
     try:
         _IMPLEMENTATION = importlib.import_module("mooncake.store.rs.store")
@@ -119,7 +144,8 @@ elif _BACKEND == "rs":
     _EXPORTS = _RS_EXPORTS
 else:
     raise ValueError(
-        f"MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; got {_BACKEND!r}"
+        "MOONCAKE_STORE_BACKEND must be exactly 'centralized', 'p2p', or 'rs'; "
+        f"got {_BACKEND!r}"
     )
 
 _WEIGHT_EXPORTS = frozenset(
@@ -139,11 +165,15 @@ _WEIGHT_EXPORTS = frozenset(
     }
 )
 
-__all__ = sorted(_EXPORTS | _WEIGHT_EXPORTS)
+__all__ = sorted(_EXPORTS if _BACKEND == "p2p" else _EXPORTS | _WEIGHT_EXPORTS)
 
 
 def __getattr__(name: str):
     if name in _WEIGHT_EXPORTS:
+        if _BACKEND == "p2p":
+            raise AttributeError(
+                f"{name} is unavailable with MOONCAKE_STORE_BACKEND='p2p'"
+            )
         if _BACKEND == "rs" and name in {
             "WeightStore",
             "WeightStoreWriter",
@@ -154,23 +184,24 @@ def __getattr__(name: str):
         else:
             module = importlib.import_module("mooncake.reshard.weight.store")
         return getattr(module, name)
-    if name == "EngramStore" and _BACKEND == "cpp":
+    if name == "EngramStore" and _BACKEND == "centralized":
         from mooncake.engram import EngramStore
 
         return EngramStore
     if name in _EXPORTS:
         return getattr(_IMPLEMENTATION, name)
-    if _BACKEND == "cpp" and name in _CPP_INTERNAL_EXPORTS:
+    if _BACKEND == "centralized" and name in _CENTRALIZED_INTERNAL_EXPORTS:
         return getattr(_IMPLEMENTATION, name)
     if _BACKEND == "rs" and (
-        name in (_CPP_EXPORTS - _RS_EXPORTS) or name in _CPP_INTERNAL_EXPORTS
+        name in (_CENTRALIZED_EXPORTS - _RS_EXPORTS)
+        or name in _CENTRALIZED_INTERNAL_EXPORTS
     ):
         raise AttributeError(
-            f"{name} is a C++ Store API and is unavailable with "
+            f"{name} is a centralized Store API and is unavailable with "
             "MOONCAKE_STORE_BACKEND='rs'"
         )
     raise AttributeError(name)
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _EXPORTS | _WEIGHT_EXPORTS)
+    return sorted(set(globals()) | set(__all__))

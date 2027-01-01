@@ -87,6 +87,7 @@ Look up error codes and diagnose connection, storage, or runtime issues.
   - [TENT](design/tent/overview.md) selects transfer paths dynamically across different interconnects.
 - [Mooncake Store](design/store/mooncake-store.md) pools memory and SSD storage so serving instances can reuse KV cache.
   - [Store-RS](design/store/store-rs/index.md) is the Rust implementation of Mooncake Store.
+  - [Store-P2P](design/store/store-p2p/index.md) is a distributed storage architecture for Mooncake Store. Each storage node independently manages its local storage space and replicas, while the Master handles cluster membership and global routing.
 - [Mooncake PG](design/mooncake-backend-pg.md) provides collective and point-to-point communication for dynamic process groups.
 - [Mooncake EP](design/mooncake-ep.md) dispatches tokens to experts and combines their outputs for mixture-of-experts inference.
 

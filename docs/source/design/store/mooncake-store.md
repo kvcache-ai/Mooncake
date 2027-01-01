@@ -892,6 +892,7 @@ complete. A nonempty name clears completed replicas on that segment.
 :maxdepth: 1
 
 Store-RS <store-rs/index>
+Store-P2P <store-p2p/index>
 metadata-management
 High Availability <high-availability>
 SSD Offload <ssd-offload>

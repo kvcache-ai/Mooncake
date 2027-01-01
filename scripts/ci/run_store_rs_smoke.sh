@@ -79,9 +79,9 @@ RS_EXTENSIONS=("${PACKAGE_DIR}"/_store_rs.*.so)
   exit 1
 }
 if [[ "${CHECK_CPP_FACADE}" == "true" ]]; then
-  CPP_EXTENSIONS=("${PACKAGE_DIR}"/_store.cpython-*.so)
-  [[ "${#CPP_EXTENSIONS[@]}" -eq 1 ]] || {
-    echo "expected one installed C++ Store extension, found ${#CPP_EXTENSIONS[@]}" >&2
+  CENTRALIZED_EXTENSIONS=("${PACKAGE_DIR}"/_store.cpython-*.so)
+  [[ "${#CENTRALIZED_EXTENSIONS[@]}" -eq 1 ]] || {
+    echo "expected one installed centralized Store extension, found ${#CENTRALIZED_EXTENSIONS[@]}" >&2
     exit 1
   }
 fi
@@ -136,12 +136,12 @@ import mooncake.store as store
 import mooncake._store as native
 
 assert Path(mooncake.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-assert store._BACKEND == "cpp"
+assert store._BACKEND == "centralized"
 assert store.MooncakeDistributedStore is native.MooncakeDistributedStore
-print("default facade selects the installed C++ Store extension")
+print("default facade selects the installed centralized Store extension")
 PY
 else
-  echo "==> Skipping C++ Store facade check; this build contains Store-RS only"
+  echo "==> Skipping centralized Store facade check; this build contains Store-RS only"
 fi
 
 MOONCAKE_STORE_BACKEND=rs "${PYTHON_BIN}" -I - <<'PY'

@@ -63,7 +63,7 @@ run_model_tests() {
         --env "ZE_AFFINITY_MASK=$ZE_AFFINITY_MASK" \
         --env ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
         --env ZE_FLAT_DEVICE_HIERARCHY=FLAT \
-        --env MC_USE_TENT=1 --env MOONCAKE_STORE_BACKEND=cpp \
+        --env MC_USE_TENT=1 --env MOONCAKE_STORE_BACKEND=centralized \
         --env PROTOCOL=tcp --env MC_METADATA_SERVER=P2PHANDSHAKE \
         --env LOCAL_HOSTNAME=127.0.0.1 --env MASTER_SERVER=127.0.0.1:50051 \
         --env MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 \
@@ -153,7 +153,7 @@ run() {
         --env "ZE_AFFINITY_MASK=$ZE_AFFINITY_MASK" \
         --env ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
         --env ZE_FLAT_DEVICE_HIERARCHY=FLAT \
-        --env MC_USE_TENT=1 --env MOONCAKE_STORE_BACKEND=cpp \
+        --env MC_USE_TENT=1 --env MOONCAKE_STORE_BACKEND=centralized \
         --env PROTOCOL=tcp --env MC_METADATA_SERVER=P2PHANDSHAKE \
         --env LOCAL_HOSTNAME=127.0.0.1 --env MASTER_SERVER=127.0.0.1:50051 \
         --env MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 \

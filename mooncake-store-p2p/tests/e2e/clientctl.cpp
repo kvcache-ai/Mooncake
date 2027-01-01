@@ -1,0 +1,229 @@
+#include <gflags/gflags.h>
+#include <glog/logging.h>
+
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#include "client_wrapper.h"
+#include "common/types.h"
+#include "common/utils.h"
+#include "e2e_utils.h"
+
+// Command line flags
+USE_ENGINE_FLAGS;
+DEFINE_string(master_server_entry, "localhost:50051", "Master server address");
+DEFINE_string(p2p_local_transfer_mode, "memcpy",
+              "P2P local transfer mode: memcpy or te");
+DEFINE_string(redis_cluster_id, "",
+              "Redis HA cluster ID for redis:// master discovery");
+DEFINE_string(redis_username, "",
+              "Redis ACL username for redis:// master discovery");
+DEFINE_string(redis_password, "",
+              "Redis AUTH password for redis:// master discovery");
+
+namespace mooncake {
+namespace testing {
+
+class ClientCtl {
+   public:
+    void run() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            std::istringstream iss(line);
+            std::string cmd;
+            iss >> cmd;
+
+            if (cmd == "create") {
+                handle_create_(iss);
+            } else if (cmd == "put") {
+                handle_put_(iss);
+            } else if (cmd == "get") {
+                handle_get_(iss);
+            } else if (cmd == "expect_get") {
+                handle_expect_get_(iss);
+            } else if (cmd == "remove") {
+                handle_remove_(iss);
+            } else if (cmd == "sleep") {
+                handle_sleep_(iss);
+            } else if (cmd[0] == '#') {
+                // Ignore comment lines
+                continue;
+            } else if (cmd == "terminate") {
+                std::exit(0);
+            } else {
+                std::cout << "Unknown command: " << cmd << std::endl;
+            }
+        }
+    }
+
+   private:
+    void handle_create_(std::istringstream& iss) {
+        std::string name;
+        std::string port;
+        iss >> name >> port;
+
+        if (name.empty() || port.empty()) {
+            std::cout << "Invalid create command format. Expected: create "
+                         "[name] [port]"
+                      << std::endl;
+            return;
+        }
+
+        std::string hostname = "localhost:" + port;
+
+        auto client_opt = ClientTestWrapper::create_client_wrapper(
+            hostname, FLAGS_engine_meta_url, FLAGS_protocol, FLAGS_device_name,
+            FLAGS_master_server_entry,
+            /*local_buffer_size=*/1024 * 1024 * 128, FLAGS_redis_cluster_id,
+            /*enable_http_server=*/false, FLAGS_p2p_local_transfer_mode,
+            static_cast<uint16_t>(std::stoi(port)), FLAGS_redis_username,
+            FLAGS_redis_password);
+
+        if (!client_opt.has_value()) {
+            std::cout << "Failed to create client: " << name << std::endl;
+            return;
+        }
+
+        clients_[name] = *client_opt;
+        std::cout << "Successfully created client: " << name << std::endl;
+    }
+
+    void handle_put_(std::istringstream& iss) {
+        std::string name, key, value;
+        iss >> name >> key >> value;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end()) {
+            std::cout << "Client not found: " << name << std::endl;
+            return;
+        }
+
+        if (key.empty() || value.empty()) {
+            std::cout << "Empty key or value" << std::endl;
+            return;
+        }
+
+        ErrorCode error_code = it->second->put(key, value);
+
+        if (error_code != ErrorCode::OK) {
+            std::cout << "Failed to put value: " << ToString(error_code)
+                      << std::endl;
+            return;
+        }
+
+        std::cout << "Successfully put value for key: " << key << std::endl;
+    }
+
+    void handle_get_(std::istringstream& iss) {
+        std::string name, key;
+        iss >> name >> key;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end()) {
+            std::cout << "Client not found: " << name << std::endl;
+            return;
+        }
+
+        if (key.empty()) {
+            std::cout << "Empty key" << std::endl;
+            return;
+        }
+
+        std::string value;
+        ErrorCode error_code = it->second->get(key, value);
+        if (error_code != ErrorCode::OK) {
+            std::cout << "Failed to get value: " << ToString(error_code)
+                      << std::endl;
+            return;
+        }
+        std::cout << "Get value: " << value << std::endl;
+    }
+
+    void handle_expect_get_(std::istringstream& iss) {
+        std::string name, key, expected;
+        iss >> name >> key >> expected;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end()) {
+            std::cout << "Failed to expect value: client not found: " << name
+                      << std::endl;
+            return;
+        }
+
+        if (key.empty() || expected.empty()) {
+            std::cout << "Failed to expect value: empty key or value"
+                      << std::endl;
+            return;
+        }
+
+        std::string value;
+        ErrorCode error_code = it->second->get(key, value);
+        if (error_code != ErrorCode::OK) {
+            std::cout << "Failed to expect value: " << ToString(error_code)
+                      << std::endl;
+            return;
+        }
+        if (value != expected) {
+            std::cout << "Failed to expect value: key=" << key
+                      << " expected=" << expected << " actual=" << value
+                      << std::endl;
+            return;
+        }
+        std::cout << "Successfully expected value for key: " << key
+                  << std::endl;
+    }
+
+    void handle_remove_(std::istringstream& iss) {
+        std::string name;
+        iss >> name;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end()) {
+            std::cout << "Client not found: " << name << std::endl;
+            return;
+        }
+
+        clients_.erase(it);
+        std::cout << "Successfully removed client: " << name << std::endl;
+    }
+
+    void handle_sleep_(std::istringstream& iss) {
+        int seconds;
+        iss >> seconds;
+
+        if (seconds <= 0) {
+            std::cout
+                << "Invalid sleep command format. Expected: sleep [seconds]"
+                << std::endl;
+            return;
+        }
+
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        std::cout << "Slept for " << seconds << " seconds" << std::endl;
+    }
+
+    std::unordered_map<std::string, std::shared_ptr<ClientTestWrapper>>
+        clients_;
+};
+
+}  // namespace testing
+}  // namespace mooncake
+
+int main(int argc, char** argv) {
+    // Initialize Google's flags library
+    gflags::ParseCommandLineFlags(&argc, &argv, true);
+
+    // Initialize Google logging
+    google::InitGoogleLogging(argv[0]);
+    FLAGS_logtostderr = 1;
+
+    mooncake::testing::ClientCtl ctl;
+    ctl.run();
+
+    return 0;
+}

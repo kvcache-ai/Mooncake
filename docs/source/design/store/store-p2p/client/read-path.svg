@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1050" viewBox="0 0 1080 1050" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Reading K on A and B</title>
+  <desc id="desc">A uses a local snapshot to read K. On B, the Dummy Client calls get_into. After a local miss, B looks up the route at the Master and contacts A. A holds a snapshot and issues a TE WRITE to transfer four bytes into B's shared buffer.</desc>
+  <defs>
+    <style>text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; }</style>
+    <marker id="c" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#225fb5"/></marker>
+    <marker id="r" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#8155af"/></marker>
+    <marker id="d" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" refX="11" refY="6" orient="auto"><path d="M0 0 12 6 0 12Z" fill="#008076"/></marker>
+  </defs>
+  <rect width="1080" height="1050" fill="#fff"/>
+  <text x="26" y="53" font-size="31" font-weight="700" fill="#102f4c" text-anchor="start">Reading K on A and B</text>
+  <path d="M572 42h47" fill="none" stroke="#225fb5" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text x="631" y="49" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="start">Control</text>
+  <path d="M735 42h47" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text x="794" y="49" font-size="20" font-weight="700" fill="#7043a3" text-anchor="start">Routing</text>
+  <path d="M902 42h47" fill="none" stroke="#008076" stroke-width="4.6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#d)"/>
+  <text x="961" y="49" font-size="20" font-weight="700" fill="#006f64" text-anchor="start">Payload</text>
+  <path d="M24 75H1056" fill="none" stroke="#c7d7e3" stroke-width="1.5"/>
+  <!-- Local hit -->
+  <rect x="24" y="97" width="1032" height="48" rx="9" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="46" y="129" font-size="22" font-weight="700" fill="#fff" text-anchor="start">Local hit · A reads K</text>
+  <text x="1033" y="128" font-size="19" font-weight="400" fill="#d4e8f4" text-anchor="end">The local index contains a replica</text>
+  <rect x="47" y="164" width="242" height="47" rx="9" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="168" y="195" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">A · Application</text>
+  <rect x="418" y="164" width="224" height="47" rx="9" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="530" y="195" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">A · Real Client</text>
+  <rect x="766" y="164" width="264" height="47" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="898" y="195" font-size="21" font-weight="700" fill="#006f64" text-anchor="middle">A · DataManager</text>
+  <path d="M168 212V358" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M530 212V358" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M898 212V358" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M168 260H530" fill="none" stroke="#225fb5" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="349" y="249" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">Read K</text>
+  <path d="M530 260H898" fill="none" stroke="#225fb5" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="714" y="249" font-size="20" font-weight="700" fill="#1d57a7" text-anchor="middle">Look up K locally</text>
+  <rect x="748.5" y="273" width="299" height="39" rx="8" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="898" y="300" font-size="18" font-weight="400" fill="#006f64" text-anchor="middle">Get snapshot, record access</text>
+  <path d="M898 358H168" fill="none" stroke="#008076" stroke-width="4.6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#d)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="533" y="347" font-size="20" font-weight="700" fill="#006f64" text-anchor="middle">Copy moon into the local destination buffer</text>
+  <!-- A shared destination buffer mapped by the requester -->
+  <rect x="24" y="393" width="1032" height="48" rx="9" fill="#102f4c" stroke="#102f4c" stroke-width="1.6"/>
+  <text x="46" y="425" font-size="22" font-weight="700" fill="#fff" text-anchor="start">Remote read (reverse) · B reads from A</text>
+  <text x="1033" y="424" font-size="19" font-weight="400" fill="#d4e8f4" text-anchor="end">A issues a TE WRITE · Data flows from A to B</text>
+  <rect x="25.5" y="461" width="193" height="47" rx="9" fill="#f4f8fc" stroke="#b7cde0" stroke-width="1.6"/>
+  <text x="122" y="492" font-size="19" font-weight="700" fill="#102f4c" text-anchor="middle">B · Dummy Client</text>
+  <rect x="283.5" y="461" width="205" height="47" rx="9" fill="#e8f2ff" stroke="#a7c4e7" stroke-width="1.6"/>
+  <text x="386" y="492" font-size="21" font-weight="700" fill="#102f4c" text-anchor="middle">B · Real Client</text>
+  <rect x="668" y="461" width="192" height="47" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="764" y="492" font-size="21" font-weight="700" fill="#006f64" text-anchor="middle">A · Real Client</text>
+  <rect x="894.5" y="461" width="161" height="47" rx="9" fill="#f3edfb" stroke="#c7b4e5" stroke-width="1.6"/>
+  <text x="975" y="492" font-size="21" font-weight="700" fill="#7043a3" text-anchor="middle">Master</text>
+  <path d="M122 509V1015" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M386 509V714" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M764 509V714" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M975 509V694" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M122 555H386" fill="none" stroke="#225fb5" stroke-width="3" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#c)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="254" y="544" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="middle">get_into(K, addr, size)</text>
+  <rect x="189" y="569" width="394" height="39" rx="8" fill="#fff" stroke="#bacfe0" stroke-width="1.6"/>
+  <text x="386" y="596" font-size="17" font-weight="400" fill="#102f4c" text-anchor="middle">Translate address · Local lookup misses</text>
+  <path d="M386 649H975" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="680.5" y="638" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle">Look up the route for K</text>
+  <path d="M975 694H386" fill="none" stroke="#8155af" stroke-width="3" stroke-dasharray="8 6" stroke-linecap="butt" stroke-linejoin="round" marker-end="url(#r)"/>
+  <text style="paint-order:stroke;stroke:white;stroke-width:6px;stroke-linejoin:round" x="680.5" y="683" font-size="20" font-weight="700" fill="#7043a3" text-anchor="middle">Return A's endpoint, segment ID, and object size</text>
+  <!-- The reply to Dummy lies outside the peer RPC. -->
+  <rect x="221" y="715" width="737" height="259" rx="13" fill="#f5f9fe" stroke="#94b7de" stroke-width="1.6"/>
+  <rect x="222" y="716" width="735" height="44" rx="12" fill="#e2eefb" stroke="#e2eefb" stroke-width="1.6"/>
+  <text x="589.5" y="745" font-size="21" font-weight="700" fill="#1d57a7" text-anchor="middle">One peer RPC · read_remote_data</text>
+  <path d="M386 761V953" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M764 761V953" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M386 802H764" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="575" y="790" font-size="17.5" font-weight="700" fill="#1d57a7" text-anchor="middle">Read K · B's destination buffer descriptor</text>
+  <rect x="587" y="815" width="354" height="40" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="764" y="842" font-size="17" font-weight="700" fill="#006f64" text-anchor="middle">A's DataManager holds a read snapshot</text>
+  <rect x="248" y="868" width="214" height="67" rx="9" fill="#e3f6f1" stroke="#8acbbd" stroke-width="1.6"/>
+  <text x="355" y="895" font-size="20" font-weight="700" fill="#006f64" text-anchor="middle">B's shared buffer</text>
+  <text x="355" y="922" font-size="19" font-weight="400" fill="#006f64" text-anchor="middle">moon (4 bytes)</text>
+  <path d="M764 901H462" fill="none" stroke="#008076" stroke-width="5.5" marker-end="url(#d)"/>
+  <text x="613" y="889" font-size="21" font-weight="700" fill="#006f64" text-anchor="middle">A issues a TE WRITE</text>
+  <path d="M764 954H386" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="610" y="938" font-size="19" font-weight="700" fill="#1d57a7" text-anchor="middle">Read complete · RPC reply</text>
+  <path d="M386 975V1015" fill="none" stroke="#9ab3c9" stroke-width="2" stroke-dasharray="6 6"/>
+  <path d="M386 1015H122" fill="none" stroke="#225fb5" stroke-width="3" marker-end="url(#c)"/>
+  <text x="254" y="1003" font-size="18" font-weight="700" fill="#1d57a7" text-anchor="middle">Local RPC · 4 bytes read</text>
+</svg>

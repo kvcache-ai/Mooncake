@@ -105,7 +105,7 @@ def run(envtest_server, assets):
             TMPDIR=tmp,
             HOME=tmp,
             MC_FORCE_TCP="1",
-            MOONCAKE_STORE_BACKEND="cpp",
+            MOONCAKE_STORE_BACKEND="centralized",
         )
         output = work / "envtest.out"
         log = stack.enter_context(output.open("w"))

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'Targets: all (cuda,store-rs,ascend,xpu; plus rocm when NIGHTLY_ROCM_INTEGRATION=true), or subset of cuda, cuda-classic, cuda-tent, store-rs, rocm, ascend, xpu, xpu-model, hygon'
+        description: 'Targets: all (cuda,store-rs,store-p2p,ascend,xpu; plus rocm when NIGHTLY_ROCM_INTEGRATION=true), or subset of cuda, cuda-classic, cuda-tent, store-rs, store-p2p, rocm, ascend, xpu, xpu-model, hygon'
         required: false
         type: string
         default: 'all'
@@ -60,6 +60,7 @@ jobs:
       cuda_classic: ${{ steps.plan.outputs.cuda_classic }}
       cuda_tent: ${{ steps.plan.outputs.cuda_tent }}
       store_rs: ${{ steps.plan.outputs.store_rs }}
+      store_p2p: ${{ steps.plan.outputs.store_p2p }}
       rocm: ${{ steps.plan.outputs.rocm }}
       ascend: ${{ steps.plan.outputs.ascend }}
       xpu: ${{ steps.plan.outputs.xpu }}
@@ -85,9 +86,9 @@ jobs:
           ENABLE_ROCM_DEFAULT: ${{ vars.NIGHTLY_ROCM_INTEGRATION == 'true' }}
         with:
           script: |
-            const defaultTargets = ['cuda_classic', 'cuda_tent', 'store_rs', 'ascend', 'xpu'];
+            const defaultTargets = ['cuda_classic', 'cuda_tent', 'store_rs', 'store_p2p', 'ascend', 'xpu'];
             if (process.env.ENABLE_ROCM_DEFAULT === 'true') {
-              defaultTargets.splice(3, 0, 'rocm');
+              defaultTargets.splice(4, 0, 'rocm');
             }
             await require('./scripts/ci/workflow_control.js').planDispatch(
               { github, context, core },
@@ -96,6 +97,7 @@ jobs:
                   'cuda_classic',
                   'cuda_tent',
                   'store_rs',
+                  'store_p2p',
                   'rocm',
                   'ascend',
                   'xpu',
@@ -135,6 +137,7 @@ jobs:
       cuda_classic: ${{ needs.prepare.outputs.cuda_classic == 'true' }}
       cuda_tent: ${{ needs.prepare.outputs.cuda_tent == 'true' }}
       store_rs: ${{ needs.prepare.outputs.store_rs == 'true' }}
+      store_p2p: ${{ needs.prepare.outputs.store_p2p == 'true' }}
       rocm: ${{ needs.prepare.outputs.rocm == 'true' }}
       ascend: ${{ needs.prepare.outputs.ascend == 'true' }}
       xpu: ${{ needs.prepare.outputs.xpu == 'true' }}

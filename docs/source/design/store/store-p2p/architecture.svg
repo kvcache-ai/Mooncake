@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="844" viewBox="0 0 1080 844" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Store-P2P architecture</title>
+  <desc id="desc">Inference processes on each node share a Real Client through Dummy Clients. The Master tracks membership and routes. Each Real Client manages local storage through DataManager. The peers coordinate over RPC and transfer data directly through the Transfer Engine.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 700; }
+      .bold { font-weight: 700; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .purple { fill: #7043a3; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .route, .data { fill: none; stroke-linejoin: round; }
+      .control { stroke: #225fb5; stroke-width: 3; marker-end: url(#b); }
+      .route { stroke: #8155af; stroke-width: 3; stroke-dasharray: 8 6; marker-end: url(#p); }
+      .data { stroke: #008076; stroke-width: 5; marker-end: url(#g); }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: white; stroke: #c4d5e5; stroke-width: 1.5; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+    </style>
+    <marker id="b" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="p" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#8155af"/>
+    </marker>
+    <marker id="g" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#008076"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="844" fill="white"/>
+  <text x="24" y="54" class="title">Store-P2P architecture</text>
+  <g class="bold">
+    <path class="control" d="M574 43h47"/>
+    <text x="632" y="50" class="note">Control</text>
+    <path class="route" d="M748 43h47"/>
+    <text x="806" y="50" class="note">Routing</text>
+    <path class="data" d="M920 43h47"/>
+    <text x="979" y="50" class="note">Payload</text>
+  </g>
+  <path d="M24 74H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+
+  <g text-anchor="middle">
+    <g id="workers-a">
+      <rect class="panel" x="24" y="98" width="200" height="154" rx="12"/>
+      <text x="124" y="131" class="bold" style="font-size:19px">A · Inference ranks</text>
+      <rect class="inner" x="36" y="147" width="176" height="40" rx="7"/>
+      <rect class="inner" x="36" y="199" width="176" height="40" rx="7"/>
+      <text x="124" y="174" class="note">Rank 0 · Dummy</text>
+      <text x="124" y="226" class="note">Rank n · Dummy</text>
+    </g>
+    <g id="master">
+      <rect x="242" y="98" width="596" height="154" rx="12" fill="#102f4c"/>
+      <text x="540" y="135" class="head white">Master</text>
+      <text x="540" y="171" class="white" style="font-size:20px">Membership · Segments · Read routes · Write placement</text>
+      <rect x="279" y="191" width="522" height="43" rx="7" fill="#214766"/>
+      <text x="540" y="220" class="white bold">Key → (node, segment) · Object size</text>
+    </g>
+    <g id="workers-b">
+      <rect class="panel" x="856" y="98" width="200" height="154" rx="12"/>
+      <text x="956" y="131" class="bold" style="font-size:19px">B · Inference ranks</text>
+      <rect class="inner" x="868" y="147" width="176" height="40" rx="7"/>
+      <rect class="inner" x="868" y="199" width="176" height="40" rx="7"/>
+      <text x="956" y="174" class="note">Rank 0 · Dummy</text>
+      <text x="956" y="226" class="note">Rank n · Dummy</text>
+    </g>
+  </g>
+
+  <g id="cluster-links">
+    <path class="control" d="M53 299V255"/>
+    <path class="control" d="M53 297V340"/>
+    <text x="95" y="292" text-anchor="middle" class="note blue bold">Local</text>
+    <text x="95" y="317" text-anchor="middle" class="note blue bold">RPC</text>
+    <path class="control" d="M263 342V255"/>
+    <text x="249" y="292" text-anchor="end" class="note blue bold">Register</text>
+    <text x="249" y="317" text-anchor="end" class="note blue bold">Heartbeat</text>
+    <path class="route" d="M391 299V255"/>
+    <path class="route" d="M391 297V340"/>
+    <text x="376" y="292" text-anchor="end" class="note purple bold">Publish</text>
+    <text x="376" y="317" text-anchor="end" class="note purple bold">Look up</text>
+    <path class="route" d="M689 299V255"/>
+    <path class="route" d="M689 297V340"/>
+    <text x="704" y="292" class="note purple bold">Publish</text>
+    <text x="704" y="317" class="note purple bold">Look up</text>
+    <path class="control" d="M817 342V255"/>
+    <text x="831" y="292" class="note blue bold">Register</text>
+    <text x="831" y="317" class="note blue bold">Heartbeat</text>
+    <path class="control" d="M1027 299V255"/>
+    <path class="control" d="M1027 297V340"/>
+    <text x="985" y="292" text-anchor="middle" class="note blue bold">Local</text>
+    <text x="985" y="317" text-anchor="middle" class="note blue bold">RPC</text>
+  </g>
+
+  <g id="node-a" transform="translate(0 0)">
+    <rect class="panel" x="24" y="343" width="392" height="478" rx="13"/>
+    <path d="M24 356Q24 343 37 343H403Q416 343 416 356V401H24Z" fill="#dfeefa"/>
+    <g text-anchor="middle">
+      <text x="220" y="380" class="head">Node A · Real Client</text>
+      <rect class="inner" x="42" y="417" width="356" height="74" rx="8"/>
+      <text x="220" y="447" class="bold">Request handling</text>
+      <text x="220" y="476" class="note" style="font-size:17px">Local I/O · Incoming and outgoing RPCs</text>
+      <path class="control" d="M220 491V527"/>
+      <rect class="inner" x="42" y="530" width="356" height="144" rx="8"/>
+      <text x="220" y="564" class="head">DataManager</text>
+      <text x="220" y="598" class="note" style="font-size:18px">Block indexes · Pools · Tiering policies</text>
+      <rect x="56" y="615" width="158" height="44" rx="6" class="store"/>
+      <text x="135" y="644" class="note green bold">DRAM</text>
+      <rect x="226" y="615" width="158" height="44" rx="6" fill="#fff4e8" stroke="#ecc092"/>
+      <text x="305" y="644" class="note orange bold">SSD (optional)</text>
+      <path class="data" d="M135 693V662"/>
+      <path class="data" d="M135 692V726"/>
+      <text x="231" y="708" class="note green bold">Buffer I/O</text>
+      <rect class="store" x="42" y="729" width="356" height="75" rx="8"/>
+      <text x="220" y="775" class="head green">Transfer Engine</text>
+    </g>
+  </g>
+
+  <g id="node-b" transform="translate(640 0)">
+    <rect class="panel" x="24" y="343" width="392" height="478" rx="13"/>
+    <path d="M24 356Q24 343 37 343H403Q416 343 416 356V401H24Z" fill="#dfeefa"/>
+    <g text-anchor="middle">
+      <text x="220" y="380" class="head">Node B · Real Client</text>
+      <rect class="inner" x="42" y="417" width="356" height="74" rx="8"/>
+      <text x="220" y="447" class="bold">Request handling</text>
+      <text x="220" y="476" class="note" style="font-size:17px">Local I/O · Incoming and outgoing RPCs</text>
+      <path class="control" d="M220 491V527"/>
+      <rect class="inner" x="42" y="530" width="356" height="144" rx="8"/>
+      <text x="220" y="564" class="head">DataManager</text>
+      <text x="220" y="598" class="note" style="font-size:18px">Block indexes · Pools · Tiering policies</text>
+      <rect x="56" y="615" width="158" height="44" rx="6" class="store"/>
+      <text x="135" y="644" class="note green bold">DRAM</text>
+      <rect x="226" y="615" width="158" height="44" rx="6" fill="#fff4e8" stroke="#ecc092"/>
+      <text x="305" y="644" class="note orange bold">SSD (optional)</text>
+      <path class="data" d="M135 693V662"/>
+      <path class="data" d="M135 692V726"/>
+      <text x="231" y="708" class="note green bold">Buffer I/O</text>
+      <rect class="store" x="42" y="729" width="356" height="75" rx="8"/>
+      <text x="220" y="775" class="head green">Transfer Engine</text>
+    </g>
+  </g>
+
+  <g id="peer-links" text-anchor="middle">
+    <text x="540" y="407" class="bold blue">Peer RPC</text>
+    <path class="control" d="M541 433H401"/>
+    <path class="control" d="M539 433H679"/>
+    <text x="540" y="468" class="note blue">Read/write requests</text>
+    <text x="540" y="495" class="note blue">Buffer descriptors</text>
+    <text x="540" y="522" class="note blue">Operation results</text>
+    <text x="540" y="749" class="bold green">Direct transfer</text>
+    <path class="data" d="M541 767H401"/>
+    <path class="data" d="M539 767H679"/>
+    <text x="540" y="798" class="note green bold">Payload</text>
+  </g>
+</svg>

@@ -7719,7 +7719,7 @@ def _config_with_group_id(config: Any, group_id: str) -> Any:
     if not hasattr(grouped_config, "group_ids"):
         raise NotImplementedError(
             "structured DataProto groups require ReplicateConfig.group_ids; "
-            "select the C++ Store backend"
+            "select the centralized Store backend"
         )
     grouped_config.group_ids = [group_id]
     return grouped_config

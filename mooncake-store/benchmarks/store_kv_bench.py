@@ -103,9 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--store-backend",
-        choices=["cpp", "rs"],
-        default="cpp",
-        help="Store implementation to drive: the C++ Store (cpp) or Store-RS (rs).",
+        choices=["centralized", "rs"],
+        default="centralized",
+        help="Store implementation to drive: centralized Store (centralized) or Store-RS (rs).",
     )
     parser.add_argument(
         "--rs-metadata-url",
@@ -251,17 +251,17 @@ def probe_nof_capabilities(args: argparse.Namespace) -> dict:
         }
 
     state = "not_configured"
-    reason = "Set --nof-replica-num > 0 and install a USE_NOF=ON C++ Store build."
+    reason = "Use a USE_NOF=ON centralized Store build with --nof-replica-num > 0."
     if args.nof_replica_num > 0:
         module = load_store_module(args.store_backend)
         nof_enabled = getattr(module, "NOF_ENABLED", None)
         if nof_enabled is True:
             state = "supported"
-            reason = "The C++ Store build enables NoF and NoF replicas are requested."
+            reason = "The centralized Store enables NoF and NoF replicas are requested."
         elif nof_enabled is False:
-            reason = "The C++ Store was built with USE_NOF=OFF."
+            reason = "The centralized Store was built with USE_NOF=OFF."
         else:
-            reason = "This C++ Store binding does not report NOF_ENABLED; rebuild it."
+            reason = "Rebuild the centralized Store binding to report NOF_ENABLED."
 
     promotion = capability_status(state, reason)
     if state == "supported" and args.memory_replica_num == 0:
@@ -763,7 +763,7 @@ class StoreSession:
         self, keys: List[str], *, allow_missing: bool = False
     ) -> None:
         for key in keys:
-            if self.args.store_backend == "cpp":
+            if self.args.store_backend == "centralized":
                 replicas = self.store.get_replica_desc(key)
                 if not replicas and allow_missing:
                     continue
@@ -956,8 +956,8 @@ class StoreRuntime:
             # Store-RS stages each write through one hot replica and drains it
             # before acknowledging the benchmark request.
             config.replica_num = 1
-        # C++ carries NoF in its per-put config; Store-RS configures NoF targets
-        # and replication when constructing the runtime.
+        # The centralized Store configures NoF per put. Store-RS configures
+        # NoF targets and replication when constructing the runtime.
         if hasattr(config, "nof_replica_num"):
             config.nof_replica_num = args.nof_replica_num
         if hasattr(config, "dfs_replica_num"):
@@ -992,7 +992,7 @@ class StoreRuntime:
                     route_control=args.rs_route_control,
                 )
         LOG.info(
-            "cpp store setup: metadata_server=%s master=%s protocol=%s",
+            "centralized Store setup: metadata_server=%s master=%s protocol=%s",
             args.metadata_server,
             args.master_server,
             args.protocol,
@@ -1077,7 +1077,7 @@ def summarize_backend(args: argparse.Namespace) -> dict:
             **common,
         }
     return {
-        "store": "cpp",
+        "store": "centralized",
         "metadata_server": args.metadata_server,
         "master_server": args.master_server,
         "routing": "master",

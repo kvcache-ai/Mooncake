@@ -51,6 +51,7 @@ if(WITH_PG AND NOT WITH_TE)
   )
 endif()
 option(WITH_STORE "build mooncake store library and sample code" ON)
+option(WITH_STORE_P2P "build the native C++ P2P Store" OFF)
 option(WITH_STORE_GO "build Go bindings for mooncake store" OFF)
 option(WITH_P2P_STORE "build p2p store library and sample code" OFF)
 option(WITH_RUST_EXAMPLE
@@ -163,7 +164,7 @@ option(STORE_USE_JEMALLOC
        "Use jemalloc in the mooncake store master and client binaries" OFF)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Dependencies.cmake)
-if(WITH_STORE OR WITH_CONDUCTOR)
+if(WITH_STORE OR WITH_STORE_P2P OR WITH_CONDUCTOR)
   mooncake_provide_boost()
   get_target_property(_mooncake_boost_include_dir Mooncake::boost
                       INTERFACE_INCLUDE_DIRECTORIES)
@@ -204,6 +205,12 @@ include_directories(mooncake-common/include)
 if(WITH_TE)
   add_subdirectory(mooncake-transfer-engine)
   include_directories(mooncake-transfer-engine/include)
+endif()
+
+# Configure native P2P before adding the centralized Store include directory.
+if(WITH_STORE_P2P)
+  message(STATUS "Native C++ P2P Store will be built")
+  add_subdirectory(mooncake-store-p2p)
 endif()
 
 if(WITH_STORE)

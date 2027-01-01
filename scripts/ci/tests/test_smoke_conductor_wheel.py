@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -299,7 +300,7 @@ class ConductorServerPreservationTest(unittest.TestCase):
 
 
 class WheelBuildCallerTest(unittest.TestCase):
-    """build_wheel.sh requires _conductor, so every direct caller must build it."""
+    """Configure Conductor upstream and check it at the shared wheel entry point."""
 
     ROOT = Path(SMOKE.__file__).resolve().parents[1]
 
@@ -325,8 +326,15 @@ class WheelBuildCallerTest(unittest.TestCase):
         for pattern in ("docker/*Dockerfile*", "*.sh", "scripts/**/*.sh"):
             for path in sorted(self.ROOT.glob(pattern)):
                 script = self.code(path.read_text())
-                if path.name != "build_wheel.sh" and "build_wheel.sh" in script:
-                    found[str(path.relative_to(self.ROOT))] = script
+                if path.name == "build_wheel.sh" or "build_wheel.sh" not in script:
+                    continue
+                # Forwarding scripts use an existing CMake tree. Exercise their
+                # Conductor gate through the public entry points below.
+                if path.suffix == ".sh" and not re.search(
+                    r"\bcmake\s+(?!--(?:build|install)\b)\S", script
+                ):
+                    continue
+                found[str(path.relative_to(self.ROOT))] = script
         return found
 
     def test_every_wheel_build_caller_enables_conductor(self):
@@ -348,15 +356,11 @@ class StoreRsWheelConductorTest(unittest.TestCase):
     def test_wrapper_builds_conductor_before_packaging(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            scripts = root / "scripts"
-            scripts.mkdir()
-            shutil.copy2(
-                Path(SMOKE.__file__).parent / "build_store_rs_wheel.sh", scripts
-            )
             build = root / "build"
             build.mkdir()
             cache = build / "CMakeCache.txt"
             options = (
+                "WITH_TE:BOOL=ON\n"
                 "WITH_STORE_RS:BOOL=ON\n" "WITH_STORE:BOOL=ON\n" "USE_REDIS:BOOL=ON\n"
             )
             binary_dir = root / "bin"
@@ -375,20 +379,20 @@ class StoreRsWheelConductorTest(unittest.TestCase):
                 "fi\n"
             )
             cmake.chmod(0o755)
-            packager = scripts / "build_wheel.sh"
-            packager.write_text(
-                "#!/bin/bash\n"
+            builder = Path(SMOKE.__file__).parent / "build_wheel.sh"
+            command = (
+                f"source {shlex.quote(str(builder))}\n"
+                'build_store_backends "$BUILD_DIR"\n'
                 'test -f "$BUILD_DIR/_conductor" && '
                 'test -f "$BUILD_DIR/mooncake_conductor"\n'
             )
-            packager.chmod(0o755)
             env = {
                 **os.environ,
                 "PATH": f"{binary_dir}:{os.environ['PATH']}",
                 "BUILD_DIR": "build",
+                "INCLUDE_STORE_RS": "1",
+                "INCLUDE_STORE_P2P": "0",
                 "BUILD_JOBS": "1",
-                "PYTHON_VERSION": "3.12",
-                "STORE_RS_PYTHON_PREFIX": str(root / "prefix"),
             }
             for enabled in (False, True):
                 with self.subTest(enabled=enabled):
@@ -396,7 +400,7 @@ class StoreRsWheelConductorTest(unittest.TestCase):
                         options + f"WITH_CONDUCTOR:BOOL={'ON' if enabled else 'OFF'}\n"
                     )
                     result = subprocess.run(
-                        ["bash", str(scripts / "build_store_rs_wheel.sh")],
+                        ["bash", "-ec", command],
                         cwd=root,
                         env=env,
                         capture_output=True,

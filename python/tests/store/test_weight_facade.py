@@ -8,19 +8,19 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("backend", ["cpp", "rs"])
+@pytest.mark.parametrize("backend", ["centralized", "rs"])
 def test_weight_entry_selects_backend_without_loading_other_backend(backend):
     root = Path(__file__).resolve().parents[3]
     source = f"""
 import sys
 import types
-native_name = 'mooncake._store' if {backend!r} == 'cpp' else 'mooncake._store_rs'
+native_name = 'mooncake._store' if {backend!r} == 'centralized' else 'mooncake._store_rs'
 native = types.ModuleType(native_name)
 for name in ('MooncakeDistributedStore', 'MooncakeHostMemAllocator', 'BufferPool'):
     setattr(native, name, type(name, (), {{}}))
 sys.modules[native_name] = native
 from mooncake.store import WeightStore, WeightSnapshotDescriptor, WeightStoreError
-assert WeightStore.__module__ == {("mooncake.reshard.weight._store.store" if backend == "cpp" else "mooncake.store.rs.weight.store")!r}
+assert WeightStore.__module__ == {("mooncake.reshard.weight._store.store" if backend == "centralized" else "mooncake.store.rs.weight.store")!r}
 from mooncake.reshard.weight.store import WeightSnapshotDescriptor as Descriptor
 from mooncake.reshard.weight.store import WeightStoreError as Error
 assert WeightSnapshotDescriptor is Descriptor
@@ -34,7 +34,7 @@ for name in ('begin_weight_import', 'commit_weight_import', 'abort_weight_import
              'release_weight_revision_lease', 'start_weight_residency_operation',
              'query_weight_operation', 'delete_weight_revision'):
     assert not hasattr(WeightStore, name), name
-other = 'mooncake._store_rs' if {backend!r} == 'cpp' else 'mooncake._store'
+other = 'mooncake._store_rs' if {backend!r} == 'centralized' else 'mooncake._store'
 assert other not in sys.modules
 """
     environment = os.environ.copy()

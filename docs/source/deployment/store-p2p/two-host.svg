@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="552" viewBox="0 0 1080 552" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Two hosts with a single Master</title>
+  <desc id="desc">Node A runs the Master and Real Client A. Node B runs Real Client B. Both clients connect to the Master on port 50051. Peer RPC uses port 12345 and TE transfers the data. Each Real Client manages a local DRAM tier.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #102f4c; font-size: 22px; }
+      .head { font-size: 26px; font-weight: 650; }
+      .name { font-size: 24px; font-weight: 650; }
+      .note { font-size: 19px; fill: #405b73; }
+      .mono { font-family: "SFMono-Regular",Menlo,Consolas,monospace; font-size: 20px; }
+      .blue { fill: #1d57a7; }
+      .green { fill: #006f64; }
+      .white { fill: #fff; }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .process { fill: #fff; stroke: #93b2ce; stroke-width: 1.7; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+      .rpc { fill: none; stroke: #225fb5; stroke-width: 3; stroke-linejoin: round; marker-end: url(#ctrl); }
+      .data { fill: none; stroke: #007a70; stroke-width: 4; marker-end: url(#payload); }
+    </style>
+    <marker id="ctrl" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="payload" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="15" markerHeight="15" refX="11" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 12 6 0 12Z" fill="#007a70"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="552" fill="#fff"/>
+  <rect class="panel" x="8" y="8" width="520" height="536" rx="15"/>
+  <rect class="panel" x="552" y="8" width="520" height="536" rx="15"/>
+  <text x="42" y="58" class="head">Node A</text>
+  <text x="494" y="56" class="note mono" text-anchor="end">192.0.2.10</text>
+  <text x="586" y="58" class="head">Node B</text>
+  <text x="1038" y="56" class="note mono" text-anchor="end">192.0.2.20</text>
+  <path d="M40 78H496M584 78H1040" stroke="#c7d8e7" stroke-width="1.5"/>
+  <g text-anchor="middle">
+    <rect x="44" y="104" width="366" height="110" rx="11" class="process"/>
+    <text x="227" y="146" class="head blue">Master</text>
+    <text x="227" y="186" class="mono">RPC 50051 · HTTP 9004</text>
+    <path d="M227 287V216" class="rpc"/>
+    <path d="M853 287V160H412" class="rpc"/>
+    <rect x="436" y="110" width="461" height="40" rx="8" fill="#fff"/>
+    <text x="666" y="138" class="blue">Registration, heartbeats, and route queries</text>
+    <text x="666" y="191" class="mono blue">192.0.2.10:50051</text>
+    <text x="243" y="258" class="note blue" text-anchor="start">Local RPC</text>
+    <rect x="44" y="287" width="366" height="130" rx="12" fill="#153d5e"/>
+    <rect x="670" y="287" width="366" height="130" rx="12" fill="#153d5e"/>
+    <text x="227" y="331" class="head white">Real Client A</text>
+    <text x="853" y="331" class="head white">Real Client B</text>
+    <text x="227" y="370" class="mono white">Peer RPC 12345</text>
+    <text x="853" y="370" class="mono white">Peer RPC 12345</text>
+    <text x="227" y="398" class="mono white">HTTP 9003</text>
+    <text x="853" y="398" class="mono white">HTTP 9003</text>
+    <rect x="427" y="278" width="226" height="146" rx="10" fill="#fff"/>
+    <text x="540" y="311" class="blue">Peer RPC</text>
+    <path d="M414 329H666" class="rpc" marker-start="url(#ctrl)"/>
+    <text x="540" y="375" class="green">TE data transfer</text>
+    <path d="M414 394H666" class="data" marker-start="url(#payload)"/>
+    <path d="M227 417V452" class="data"/>
+    <path d="M853 417V452" class="data"/>
+    <rect class="store" x="44" y="454" width="366" height="60" rx="9"/>
+    <rect class="store" x="670" y="454" width="366" height="60" rx="9"/>
+    <text x="227" y="493" class="green">Local DRAM · 64 MiB</text>
+    <text x="853" y="493" class="green">Local DRAM · 64 MiB</text>
+  </g>
+</svg>

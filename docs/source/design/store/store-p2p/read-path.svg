@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="638" viewBox="0 0 1080 638" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Local commit and remote read of key K</title>
+  <desc id="desc">A commits K and asynchronously publishes its location to the Master. After a local miss, B looks up K and sends the key and a destination buffer descriptor to A. A issues a TE WRITE into the buffer on B and returns the completion status.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; fill: #102f4c; font-size: 21px; }
+      .title { font-size: 31px; font-weight: 700; }
+      .head { font-size: 24px; font-weight: 700; }
+      .bold { font-weight: 700; }
+      .note { font-size: 19px; fill: #405b73; }
+      .white { fill: #fff; }
+      .blue { fill: #1d57a7; }
+      .purple { fill: #7043a3; }
+      .green { fill: #006f64; }
+      .orange { fill: #994910; }
+      .control, .route, .data { fill: none; stroke-linejoin: round; }
+      .control { stroke: #225fb5; stroke-width: 3; marker-end: url(#b); }
+      .route { stroke: #8155af; stroke-width: 3; stroke-dasharray: 8 6; marker-end: url(#p); }
+      .data { stroke: #008076; stroke-width: 5; marker-end: url(#g); }
+      .panel { fill: #f4f8fc; stroke: #b7cde0; stroke-width: 1.6; }
+      .inner { fill: white; stroke: #c4d5e5; stroke-width: 1.5; }
+      .store { fill: #e3f6f1; stroke: #8ecfc0; stroke-width: 1.5; }
+    </style>
+    <marker id="b" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#225fb5"/>
+    </marker>
+    <marker id="p" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#8155af"/>
+    </marker>
+    <marker id="g" viewBox="0 0 12 12" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="11" refY="6" orient="auto">
+      <path d="M0 0 12 6 0 12Z" fill="#008076"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="638" fill="white"/>
+  <text x="24" y="54" class="title">Local write and remote read of K</text>
+  <g class="bold">
+    <path class="control" d="M574 43h47"/>
+    <text x="632" y="50" class="note">Control</text>
+    <path class="route" d="M748 43h47"/>
+    <text x="806" y="50" class="note">Routing</text>
+    <path class="data" d="M920 43h47"/>
+    <text x="979" y="50" class="note">Payload</text>
+  </g>
+  <path d="M24 74H1056" stroke="#c6d6e4" stroke-width="1.5"/>
+
+  <g id="lifelines">
+    <path d="M190 145V609 M540 145V403 M890 145V609" stroke="#9eb4ce" stroke-width="2" stroke-dasharray="7 6"/>
+    <g text-anchor="middle">
+      <rect class="store" x="28" y="93" width="324" height="56" rx="9"/>
+      <text x="190" y="129" class="head green">A · Storage node</text>
+      <rect x="378" y="93" width="324" height="56" rx="9" fill="#f2edf9" stroke="#c6afdf" stroke-width="1.5"/>
+      <text x="540" y="129" class="head purple">Master</text>
+      <rect x="728" y="93" width="324" height="56" rx="9" fill="#eaf3ff" stroke="#a9c5e6" stroke-width="1.5"/>
+      <text x="890" y="129" class="head blue">B · Requester</text>
+    </g>
+  </g>
+
+  <g id="storage" text-anchor="middle">
+    <rect class="store" x="28" y="176" width="324" height="48" rx="8"/>
+    <text x="190" y="208" class="bold green">Allocate space and commit K</text>
+    <text x="365" y="255" class="purple bold" style="font-size:18px">Publish location of K (async)</text>
+    <circle cx="190" cy="269" r="5" fill="#8155af"/>
+    <path class="route" d="M190 269H538"/>
+    <rect class="panel" x="728" y="262" width="324" height="48" rx="8"/>
+    <text x="890" y="294" class="bold blue">Local miss for K</text>
+    <text x="715" y="341" class="purple bold">Look up the route for K</text>
+    <circle cx="890" cy="355" r="5" fill="#8155af"/>
+    <path class="route" d="M890 355H542"/>
+    <text x="715" y="393" class="purple bold" style="font-size:17.5px">A’s address, segment ID, object size</text>
+    <circle cx="540" cy="407" r="5" fill="#8155af"/>
+    <path class="route" d="M540 407H888"/>
+  </g>
+  <g id="remote-read" text-anchor="middle">
+    <text x="540" y="456" class="blue bold">Peer RPC · Read request for K and destination buffer descriptor</text>
+    <circle cx="890" cy="470" r="5" fill="#225fb5"/>
+    <path class="control" d="M890 470H192"/>
+    <text x="540" y="517" class="bold green">TE WRITE · A writes the value into B’s buffer</text>
+    <circle cx="190" cy="533" r="6" fill="#008076"/>
+    <path class="data" d="M190 533H888"/>
+    <text x="540" y="579" class="bold blue">Peer RPC · Completion status</text>
+    <circle cx="190" cy="593" r="5" fill="#225fb5"/>
+    <path class="control" d="M190 593H888"/>
+  </g>
+</svg>

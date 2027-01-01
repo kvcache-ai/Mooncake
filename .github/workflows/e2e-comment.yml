@@ -29,6 +29,7 @@ jobs:
       cuda_classic: ${{ steps.request.outputs.cuda_classic }}
       cuda_tent: ${{ steps.request.outputs.cuda_tent }}
       store_rs: ${{ steps.request.outputs.store_rs }}
+      store_p2p: ${{ steps.request.outputs.store_p2p }}
       rocm: ${{ steps.request.outputs.rocm }}
       ascend: ${{ steps.request.outputs.ascend }}
       xpu: ${{ steps.request.outputs.xpu }}
@@ -51,8 +52,8 @@ jobs:
           script: |
             const rocmDefault = process.env.ENABLE_ROCM_DEFAULT === 'true';
             const defaultTargets = rocmDefault
-              ? ['cuda_classic', 'cuda_tent', 'store_rs', 'rocm', 'ascend', 'xpu']
-              : ['cuda_classic', 'cuda_tent', 'store_rs', 'ascend', 'xpu'];
+              ? ['cuda_classic', 'cuda_tent', 'store_rs', 'store_p2p', 'rocm', 'ascend', 'xpu']
+              : ['cuda_classic', 'cuda_tent', 'store_rs', 'store_p2p', 'ascend', 'xpu'];
             await require('./scripts/ci/workflow_control.js').handleCommentRequest(
               { github, context, core },
               {
@@ -63,6 +64,7 @@ jobs:
                   'cuda_classic',
                   'cuda_tent',
                   'store_rs',
+                  'store_p2p',
                   'rocm',
                   'ascend',
                   'xpu',
@@ -81,16 +83,16 @@ jobs:
                 },
                 defaultMode: 'all',
                 allowSubset: true,
-                usageExample: '`/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`, or `/e2e all`.',
+                usageExample: '`/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e store-p2p`, `/e2e xpu-model`, `/e2e hygon`, or `/e2e all`.',
                 helpText: [
                   '#### E2E CI commands (single-line, repository writers only)',
                   rocmDefault
-                    ? '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `rocm`, `ascend`, `xpu`'
-                    : '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `ascend`, `xpu`',
+                    ? '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `store-p2p`, `rocm`, `ascend`, `xpu`'
+                    : '- **Default (`all` / `/e2e`)**: `cuda` (classic + TENT), `store-rs`, `store-p2p`, `ascend`, `xpu`',
                   rocmDefault
                     ? '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `xpu-model`, `hygon` (`hcu`)'
                     : '- **Fine-grained / opt-in**: `cuda-classic` (`classic`), `cuda-tent` (`tent`), `rocm`, `xpu-model`, `hygon` (`hcu`)',
-                  '- **Examples**: `/e2e`, `/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e xpu-model`, `/e2e hygon`',
+                  '- **Examples**: `/e2e`, `/e2e cuda`, `/e2e cuda-tent rocm`, `/e2e store-rs`, `/e2e store-p2p`, `/e2e xpu-model`, `/e2e hygon`',
                 ].join('\n'),
               }
             );
@@ -113,6 +115,7 @@ jobs:
       cuda_classic: ${{ needs.request.outputs.cuda_classic == 'true' }}
       cuda_tent: ${{ needs.request.outputs.cuda_tent == 'true' }}
       store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
+      store_p2p: ${{ needs.request.outputs.store_p2p == 'true' }}
       rocm: ${{ needs.request.outputs.rocm == 'true' }}
       ascend: ${{ needs.request.outputs.ascend == 'true' }}
       xpu: ${{ needs.request.outputs.xpu == 'true' }}

@@ -108,7 +108,7 @@ sleep 2
 MASTER_PID=$!
 sleep 3
 
-MOONCAKE_STORE_BACKEND=cpp MC_NOF_TRTYPE=TCP "${MOONCAKE_PYTHON_BIN:?MOONCAKE_PYTHON_BIN must point to the installed root-wheel virtualenv}" - <<PY >"$LOG_DIR/register.log" 2>&1
+MOONCAKE_STORE_BACKEND=centralized MC_NOF_TRTYPE=TCP "${MOONCAKE_PYTHON_BIN:?MOONCAKE_PYTHON_BIN must point to the installed root-wheel virtualenv}" - <<PY >"$LOG_DIR/register.log" 2>&1
 from mooncake.store import MooncakeDistributedNoFRegister
 ret = MooncakeDistributedNoFRegister().real_register(
     "$TARGET_NQN",

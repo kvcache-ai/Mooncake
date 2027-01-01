@@ -831,11 +831,11 @@ TEST_F(RDMAEndpointReestablishTest,
 namespace mooncake {
 class RdmaEndPointTestPeer {
    public:
-    static void addDummyQp(RdmaEndPoint &endpoint, ibv_qp *qp) {
+    static void addDummyQp(RdmaEndPoint& endpoint, ibv_qp* qp) {
         endpoint.qp_list_.push_back(qp);
     }
 
-    static void clearDummyQp(RdmaEndPoint &endpoint) {
+    static void clearDummyQp(RdmaEndPoint& endpoint) {
         endpoint.qp_list_.clear();
     }
 
@@ -854,7 +854,8 @@ class RdmaEndPointTestPeer {
     }
 
     static int getResetStageValue() {
-        return static_cast<int>(RdmaEndPoint::SetupConnectionFailureStage::kReset);
+        return static_cast<int>(
+            RdmaEndPoint::SetupConnectionFailureStage::kReset);
     }
 
     static int getInitStageValue() {
@@ -862,7 +863,7 @@ class RdmaEndPointTestPeer {
             RdmaEndPoint::SetupConnectionFailureStage::kInit);
     }
 };
-}
+}  // namespace mooncake
 
 extern std::atomic<int> g_inject_modify_qp_error;
 extern std::atomic<int> g_inject_query_qp_state;

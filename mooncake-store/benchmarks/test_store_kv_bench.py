@@ -592,10 +592,10 @@ class StoreBackendTest(unittest.TestCase):
             ReplicateConfig=store_module.ReplicateConfig,
         )
 
-    def test_cpp_setup_uses_master_and_metadata_server(self):
+    def test_centralized_setup_uses_master_and_metadata_server(self):
         store = Mock()
         store.setup.return_value = 0
-        args = self._args(["--store-backend=cpp"])
+        args = self._args(["--store-backend=centralized"])
         with patch.object(
             bench, "load_store_module", return_value=self._fake_module(store)
         ):
@@ -615,7 +615,7 @@ class StoreBackendTest(unittest.TestCase):
         )
         self.assertEqual(call.kwargs, {"enable_ssd_offload": False})
         summary = bench.summarize_backend(args)
-        self.assertEqual(summary["store"], "cpp")
+        self.assertEqual(summary["store"], "centralized")
         self.assertEqual(summary["routing"], "master")
 
     def test_rs_setup_uses_store_rs_arguments(self):
@@ -687,7 +687,7 @@ class NofCapabilityTest(unittest.TestCase):
             self.assertEqual(capabilities[name]["result"], "SKIP_NOT_IMPLEMENTED")
             self.assertTrue(capabilities[name]["reason"])
 
-    def test_cpp_default_report_does_not_need_a_native_module_or_target(self):
+    def test_centralized_default_report_needs_no_native_module_or_target(self):
         with patch.object(bench, "load_store_module") as load:
             capabilities = bench.probe_nof_capabilities(self._args())
         load.assert_not_called()
@@ -698,7 +698,7 @@ class NofCapabilityTest(unittest.TestCase):
             capabilities["nof_zero_copy_write"]["result"], "SKIP_NOT_IMPLEMENTED"
         )
 
-    def test_cpp_build_flag_is_required_even_when_config_exposes_nof(self):
+    def test_centralized_build_flag_is_required_even_when_config_exposes_nof(self):
         args = self._args("--nof-replica-num=1", "--io-api=zcopy")
         for enabled in (True, False, None):
             with self.subTest(enabled=enabled):
@@ -725,7 +725,7 @@ class NofCapabilityTest(unittest.TestCase):
                         None if enabled else "SKIP_NOT_CONFIGURED",
                     )
 
-    def test_cpp_promotion_and_registered_reads_require_their_configuration(self):
+    def test_centralized_promotion_and_registered_reads_require_configuration(self):
         args = self._args("--nof-replica-num=1", "--memory-replica-num=0")
         with patch.object(
             bench, "load_store_module", return_value=SimpleNamespace(NOF_ENABLED=True)
@@ -764,7 +764,7 @@ class NofCapabilityTest(unittest.TestCase):
         for backend, enabled, io_api, expected in (
             ("rs", None, "plain", "SKIP_NOT_CONFIGURED"),
             ("rs", None, "zcopy", "SKIP_NOT_IMPLEMENTED"),
-            ("cpp", False, "plain", "SKIP_NOT_CONFIGURED"),
+            ("centralized", False, "plain", "SKIP_NOT_CONFIGURED"),
         ):
             with self.subTest(
                 backend=backend, io_api=io_api
@@ -797,7 +797,7 @@ class NofCapabilityTest(unittest.TestCase):
                 self.assertEqual(summary["phases"], {})
                 self.assertTrue(summary["capability"]["reason"])
 
-    def test_configured_cpp_executes_io_and_reports_real_success_or_failure(self):
+    def test_configured_centralized_store_executes_io_and_reports_results(self):
         for put_result in (0, -800):
             with self.subTest(put_result=put_result), TemporaryDirectory() as root:
                 store = Mock()
@@ -1013,8 +1013,8 @@ class NofCopyTest(unittest.TestCase):
                 self.assertEqual(os.environ["MC_STORE_RS_NOF_TARGETS"], "previous")
                 self.assertEqual(os.environ["MC_STORE_RS_NOF_REPLICA_COUNT"], "2")
 
-    def test_cpp_copy_rejects_memory_replicas(self):
-        args = self._args("unused.json", "--store-backend=cpp")
+    def test_centralized_copy_rejects_memory_replicas(self):
+        args = self._args("unused.json", "--store-backend=centralized")
         store = Mock()
         store.put.return_value = 0
         store.get_replica_desc.return_value = [
@@ -1038,8 +1038,8 @@ class NofCopyTest(unittest.TestCase):
         result = session.put_ids([1])
         self.assertTrue(result.request_ok)
 
-    def test_cpp_nof_copy_disables_local_payload_cache_during_setup(self):
-        args = self._args("unused.json", "--store-backend=cpp")
+    def test_centralized_nof_copy_disables_local_payload_cache_during_setup(self):
+        args = self._args("unused.json", "--store-backend=centralized")
         store = Mock()
 
         def setup(*args, **kwargs):

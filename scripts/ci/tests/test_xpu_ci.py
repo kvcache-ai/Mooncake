@@ -495,6 +495,7 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
             "RUN_CUDA_CLASSIC": "false",
             "RUN_CUDA_TENT": "false",
             "RUN_STORE_RS": "false",
+            "RUN_STORE_P2P": "false",
             "RUN_ROCM": "true",
             "RUN_ASCEND": "false",
             "RUN_XPU": "true",
@@ -639,7 +640,7 @@ class InstalledWheelTest(unittest.TestCase):
         store_class = object()
         self.modules["mooncake._store"].MooncakeDistributedStore = store_class
         self.modules["mooncake.store"] = SimpleNamespace(
-            _BACKEND="cpp", MooncakeDistributedStore=store_class
+            _BACKEND="centralized", MooncakeDistributedStore=store_class
         )
         distribution = SimpleNamespace(
             files=self.records,

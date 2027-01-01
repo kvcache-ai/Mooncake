@@ -21,7 +21,8 @@ def tensor_codec_helper(name: str) -> Any:
     helper = None if module is None else getattr(module, name, None)
     if not callable(helper):
         raise RuntimeError(
-            "the C++ Store tensor codec is required for this structured tensor operation"
+            "the centralized Store tensor codec is required for this "
+            "structured tensor operation"
         )
     return helper
 

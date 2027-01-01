@@ -71,7 +71,7 @@ It reports promotion / NoF zero-copy reads as `not_implemented`. Neither backend
 dedicated NoF zero-copy write workload. Registered-buffer I/O over TCP remains
 available; it is separate from NoF zero copy.
 
-For C++, use `--nof-replica-num > 0` to inspect the installed binding's
+For the centralized Store, use a positive `--nof-replica-num` to inspect the binding's
 `mooncake.store.NOF_ENABLED` build flag. A build with `USE_NOF=OFF`, or an older
 binding that cannot report the flag, yields `not_configured`. NoF promotion
 also requires a positive memory replica count; NoF zero-copy reads require
@@ -98,7 +98,8 @@ Setup, import, and runtime errors remain errors; they are not converted to skips
 
 Use a dedicated NVMe-oF namespace for each target and run the two backends
 separately. Store-RS owns the supplied byte ranges and writes its ExtentStore
-format there. Do not share those ranges with C++ Store or another storage user.
+format there. Do not share those ranges with the centralized Store or another
+storage user.
 An SPDK Malloc bdev with an NVMe/TCP listener is sufficient for functional checks;
 physical NVMe devices are needed for storage performance measurements.
 
@@ -148,17 +149,18 @@ MC_STORE_RS_ENABLE_COLD_TIER=1 python3 mooncake-store/benchmarks/store_kv_bench.
   --output-dir /tmp/nof-copy-rs
 ```
 
-For C++, register a separate namespace using the normal NoF registration tool,
-then run the same workload with `--store-backend cpp`, the C++ metadata/master
-addresses, and no `--rs-*` flags. Use `--memory-replica-num 0 --nof-replica-num 1`
+For the centralized Store, register a separate namespace using the normal NoF
+registration tool. Run the same workload with `--store-backend centralized`,
+`--metadata-server`, `--master-server`, and no `--rs-*` flags.
+Use `--memory-replica-num 0 --nof-replica-num 1`
 on both backends so reads cannot be served by a requested DRAM replica.
 The shared copy comparison requires value sizes that are multiples of 4 KiB,
-matching the C++ NoF transfer alignment requirements.
-For this C++ copy-only mode the driver disables the local payload hot cache
+matching the centralized Store's NoF transfer alignment requirements.
+In centralized copy-only mode the driver disables the local payload hot cache
 during setup, then restores the previous `MC_STORE_LOCAL_HOT_CACHE_SIZE`
 environment setting. It also checks that the authoritative descriptors are
-complete NoF replicas before reads and after writes. Rebuild the C++ binding
-to expose `ReplicaDescriptor.is_nof_replica()`.
+complete NoF replicas before reads and after writes. Rebuild the centralized
+Store binding to expose `ReplicaDescriptor.is_nof_replica()`.
 
 Store-RS first stages each put in one hot replica, then the driver invokes its
 existing diagnostic eviction path and checks that every key has the requested
@@ -310,8 +312,8 @@ necessarily mean a physical disk read.
 backends run the same scenarios, report the same phase names, and produce the
 same metric fields.
 
-- `cpp` (default): the C++ Store. `setup()` receives the classic argument order
-  and the run uses `--metadata-server` and `--master-server`.
+- `centralized` (default): the centralized Store. `setup()` receives the classic
+  argument order and the run uses `--metadata-server` and `--master-server`.
 - `rs`: Store-RS. The tool sets `MOONCAKE_STORE_BACKEND=rs` before importing
   `mooncake.store` and passes the Store-RS `setup()` arguments.
 
@@ -324,8 +326,8 @@ Store-RS options:
 | `--rs-keyspace` | empty | Metadata keyspace prefix |
 | `--rs-route-control` | `embedded_wrh` | Route control mode |
 
-The `zcopy` buffer strategy differs by backend. The C++ Store allocates from its
-registered local buffer pool. Store-RS allocates a dedicated region and
+The `zcopy` buffer strategy differs by backend. The centralized Store allocates
+from its registered local buffer pool. Store-RS allocates a dedicated region and
 registers it with `register_buffer`, because its local scratch pool is already
 registered with the transfer engine and cannot be registered a second time.
 
@@ -427,7 +429,7 @@ The tables below describe the current defaults and workload semantics.
 | Option | Default | Meaning |
 |---|---|---|
 | `--scenario` | Required | One of the nine scenarios listed above. |
-| `--store-backend` | `cpp` | Store implementation: `cpp` or `rs`. The Store-RS options are listed under [Backends](#backends). |
+| `--store-backend` | `centralized` | Store implementation: `centralized` or `rs`. The Store-RS options are listed under [Backends](#backends). |
 | `--local-hostname` | `127.0.0.1:50071` | Client endpoint; use a distinct endpoint for separate benchmark processes. |
 | `--metadata-server` | `http://127.0.0.1:8080/metadata` | Transfer Engine metadata connection string. |
 | `--master-server` | `127.0.0.1:50051` | Store master endpoint. |

@@ -2,6 +2,8 @@
 # Script to build the mooncake wheel package
 # Usage: ./scripts/build_wheel.sh [python_version] [output_dir]
 # Example: ./scripts/build_wheel.sh 3.10 dist-3.10
+# Set INCLUDE_STORE_RS=1 and/or INCLUDE_STORE_P2P=1 to add optional backends
+# to the ordinary host build. A configured backend is not implicitly shipped.
 
 cleanup_build_directory() {
     DEVICE_STAGING_TEMP=""
@@ -74,6 +76,92 @@ stage_engram_backend() {
     fi
 }
 
+stage_store_extension() {
+    local installed="$1" module="$2" package_dir="$3"
+    local extensions=("$installed"/"$module".*.so)
+    local suffix
+    if [ "${#extensions[@]}" -ne 1 ] || [ ! -f "${extensions[0]}" ]; then
+        echo "Error: expected one $module extension under $installed" >&2
+        return 1
+    fi
+    suffix=$("python${PYTHON_VERSION}" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+    if [ "${extensions[0]}" != "$installed/$module$suffix" ]; then
+        echo "Error: $module was built for a different Python ABI: ${extensions[0]}" >&2
+        return 1
+    fi
+    cp -a "${extensions[0]}" "$package_dir/"
+}
+
+require_cmake_options() {
+    local option
+    for option in "$@"; do
+        if ! cmake_option_enabled "$option"; then
+            echo "Error: combined wheels require -D$option=ON: $CMAKE_CACHE" >&2
+            return 1
+        fi
+    done
+}
+
+# Only combined wheels request native targets. Leave dependencies and
+# incremental rebuilds to CMake, including when both backends are enabled.
+build_store_backends() {
+    local build_dir="$1" scripts_dir
+    local CMAKE_CACHE="$build_dir/CMakeCache.txt"
+    if [[ "$INCLUDE_STORE_RS" != 1 && "$INCLUDE_STORE_P2P" != 1 ]]; then
+        return 0
+    fi
+    if [[ ! -f "$CMAKE_CACHE" ]]; then
+        echo "Error: CMake cache not found at $CMAKE_CACHE; configure the build before packaging" >&2
+        return 1
+    fi
+    local targets=(engine store mooncake_master mooncake_client
+                   _conductor mooncake_conductor transfer_engine_bench)
+    scripts_dir=$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    require_cmake_options WITH_STORE WITH_TE WITH_CONDUCTOR
+    if cmake_option_enabled USE_CUDA; then
+        targets+=(_engram_cuda)
+    fi
+    if [ "$INCLUDE_STORE_RS" = "1" ]; then
+        source "$scripts_dir/build_store_rs_wheel.sh"
+        check_store_rs_config
+        targets+=(build_store_rs)
+    fi
+    if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+        source "$scripts_dir/build_store_p2p_wheel.sh"
+        check_store_p2p_config
+        targets+=(build_store_p2p)
+    fi
+    cmake --build "$build_dir" --target "${targets[@]}" \
+        --parallel "${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
+}
+
+prepare_store_backends() {
+    local build_dir="$1" staging="$2" package_dir="$3"
+    if [ "$INCLUDE_STORE_RS" = "1" ]; then
+        prepare_store_rs "$build_dir" "${STORE_RS_PYTHON_PREFIX:-$staging/rs}" "$package_dir"
+    fi
+    if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+        prepare_store_p2p "$build_dir" "$staging/p2p" "$package_dir"
+    fi
+}
+
+cleanup_native_staging() {
+    local package_dir="$BUILD_ROOT/mooncake-wheel/mooncake"
+    if [ -n "${STORE_WHEEL_TEMP:-}" ]; then
+        rm -rf "$STORE_WHEEL_TEMP"
+    fi
+    if [ "${INCLUDE_STORE_RS:-0}" = "1" ]; then
+        rm -f "$package_dir"/_store_rs.*.so \
+            "$package_dir"/libmooncake_{classic,tent}_shim.so \
+            "$package_dir"/mooncake-store-rs-{client,admin,bench}
+    fi
+    if [ "${INCLUDE_STORE_P2P:-0}" = "1" ]; then
+        rm -f "$package_dir"/_store_p2p.*.so "$package_dir"/libmooncake_store_p2p.so \
+            "$package_dir"/mooncake_p2p_{master,client}
+    fi
+    rm -rf "$CONDUCTOR_SMOKE_DIR"
+}
+
 # Sourcing exposes the helpers above without starting a wheel build.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
@@ -82,24 +170,46 @@ fi
 set -e  # Exit immediately if a command exits with a non-zero status
 set -x
 
-# Get Python version from environment variable or argument
-PYTHON_VERSION=${PYTHON_VERSION:-${1:-$(python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")}}
-# Get output directory from environment variable or argument
-OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
+INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"
+INCLUDE_STORE_P2P="${INCLUDE_STORE_P2P:-0}"
+# Preserve the ordinary builder's python default and the wrappers' python3 default.
+python_cmd=python
+if [ "$INCLUDE_STORE_RS" = "1" ] || [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    python_cmd=python3
+fi
+PYTHON_VERSION=${PYTHON_VERSION:-${1:-$("$python_cmd" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')}}
+OUTPUT_DIR=${OUTPUT_DIR:-${2:-dist}}
 # CMake build directory (default: build). EP and PG device extensions share
 # the existing staging directory and are selected from the CMake cache below.
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_DIR_ABS="$(cd "$BUILD_DIR" && pwd)"
+BUILD_ROOT="$(pwd)"
+CMAKE_CACHE="${BUILD_DIR_ABS}/CMakeCache.txt"
+
+if [ "$INCLUDE_STORE_RS" = "1" ] || [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    # Keep the RS checkout restriction and never clean a combined build outside it.
+    native_dir=$(cd -P -- "$BUILD_DIR" && pwd -P)
+    if [[ "$native_dir" != "$(pwd -P)/"* ]] &&
+       [[ "$INCLUDE_STORE_RS" == 1 || "$FREE_BUILD_DIR" == 1 || ( "$CI" == true && "$FREE_BUILD_DIR" != 0 ) ]]; then
+        echo "Error: BUILD_DIR must be inside the Mooncake checkout: $native_dir" >&2
+        exit 1
+    fi
+    if [[ "$INCLUDE_STORE_RS" == 1 && -n "${STORE_RS_PYTHON_PREFIX:-}" ]]; then
+        prefix=$(realpath -m -- "$STORE_RS_PYTHON_PREFIX")
+        if [[ "$prefix" == "$native_dir" || "$prefix" == "$native_dir/"* ]]; then
+            echo "Preserving BUILD_DIR because it contains STORE_RS_PYTHON_PREFIX"
+            FREE_BUILD_DIR=0
+        fi
+    fi
+    build_store_backends "$native_dir"
+fi
+
 # Release wheels expose mooncake.conductor in every supported variant. Fail
 # before touching staging files if the native API was not built.
 if ! compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; then
     echo "Error: missing _conductor extension; configure with -DWITH_CONDUCTOR=ON and build it" >&2
     exit 1
 fi
-INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"
-BUILD_ROOT="$(pwd)"
-CMAKE_CACHE="${BUILD_DIR_ABS}/CMakeCache.txt"
-
 if [ ! -f "$CMAKE_CACHE" ]; then
     echo "Error: CMake cache not found at ${CMAKE_CACHE}; configure the build before packaging"
     exit 1
@@ -145,35 +255,6 @@ rm -rf mooncake-wheel/tent
 rm -f mooncake-wheel/mooncake/*.so
 rm -rf mooncake-wheel/mooncake/_pg_jit
 
-if [ "$INCLUDE_STORE_RS" = "1" ]; then
-    STORE_RS_PYTHON_PREFIX=${STORE_RS_PYTHON_PREFIX:?STORE_RS_PYTHON_PREFIX must name the Store-RS CMake install prefix}
-    STORE_RS_PACKAGE_DIR="${STORE_RS_PYTHON_PREFIX}/mooncake"
-    store_rs_extensions=("${STORE_RS_PACKAGE_DIR}"/_store_rs.*.so)
-    if [ "${#store_rs_extensions[@]}" -ne 1 ] || [ ! -f "${store_rs_extensions[0]}" ]; then
-        echo "Error: expected one Store-RS extension under ${STORE_RS_PACKAGE_DIR}"
-        exit 1
-    fi
-    STORE_RS_EXPECTED_EXTENSION="_store_rs$("python${PYTHON_VERSION}" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
-    if [ "$(basename "${store_rs_extensions[0]}")" != "${STORE_RS_EXPECTED_EXTENSION}" ]; then
-        echo "Error: Store-RS extension was built for a different Python ABI: ${store_rs_extensions[0]}"
-        exit 1
-    fi
-    for artifact in \
-        "${store_rs_extensions[0]}" \
-        "${STORE_RS_PACKAGE_DIR}/libmooncake_classic_shim.so" \
-        "${STORE_RS_PACKAGE_DIR}/libmooncake_tent_shim.so" \
-        "${STORE_RS_PACKAGE_DIR}/libtent_shared.so" \
-        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-client" \
-        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-admin" \
-        "${STORE_RS_PACKAGE_DIR}/mooncake-store-rs-bench"; do
-        if [ ! -f "$artifact" ]; then
-            echo "Error: Store-RS CMake install is missing ${artifact}"
-            exit 1
-        fi
-        cp -a "$artifact" mooncake-wheel/mooncake/
-    done
-fi
-
 if [ "$WITH_PG_BUILD" = "1" ] && [ -d "$PG_JIT_STAGING_DIR" ]; then
     cp -R "$PG_JIT_STAGING_DIR" mooncake-wheel/mooncake/
 fi
@@ -209,7 +290,7 @@ cp mooncake-integration/shared_segment.py mooncake-wheel/mooncake/shared_segment
 # Copy libasio.so to mooncake directory (runtime dependency of engine.so)
 cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
 
-# Copy the private C++ Store extension to the mooncake package.
+# Copy the private centralized Store extension to the mooncake package.
 if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     echo "Copying _store extension..."
     cp ${BUILD_DIR}/mooncake-integration/_store.*.so mooncake-wheel/mooncake/
@@ -220,6 +301,9 @@ if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     cp ${BUILD_DIR}/mooncake-store/src/mooncake_client mooncake-wheel/mooncake/
     # Stage the canonical async Store client for the legacy wheel builder.
     cp python/mooncake/async_store.py mooncake-wheel/mooncake/async_store.py
+elif [ "$INCLUDE_STORE_RS" = "1" ] || [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    echo "Error: combined wheels require the centralized _store extension" >&2
+    exit 1
 else
     echo "Skipping _store extension (not built - likely WITH_STORE is set to OFF)"
 fi
@@ -351,11 +435,9 @@ cp ${BUILD_DIR}/mooncake-transfer-engine/example/transfer_engine_bench mooncake-
 # relative path would silently point to the wrong location.
 # Preserve the Conductor server and its build-local runtime dependency before
 # CI deletes build/. These files are only for the E2E server, not wheel contents.
+STORE_WHEEL_TEMP=""
 CONDUCTOR_SMOKE_DIR=$(mktemp -d)
-cleanup_conductor_smoke() {
-    rm -rf "$CONDUCTOR_SMOKE_DIR"
-}
-trap cleanup_conductor_smoke EXIT
+trap cleanup_native_staging EXIT
 cp "${BUILD_DIR_ABS}/mooncake-conductor/mooncake_conductor" "$CONDUCTOR_SMOKE_DIR/"
 cp "${BUILD_DIR_ABS}/mooncake-common/libasio.so" "$CONDUCTOR_SMOKE_DIR/"
 # Kernel header tree the CUDA EP JIT compiles against at runtime.
@@ -425,7 +507,7 @@ cleanup_migrated_python_staging() {
     rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
     rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
 }
-trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
+trap 'cleanup_migrated_python_staging; cleanup_native_staging' EXIT
 cleanup_migrated_python_staging
 if [ "$WITH_PG_BUILD" != "1" ] && [ -f "$PG_MODULE_SOURCE" ]; then
     PG_MODULE_BACKUP=$(mktemp)
@@ -440,6 +522,30 @@ done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
 cp -R "${COMPRESSION_SOURCE_DIR}" "${COMPRESSION_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
+if [ "$INCLUDE_STORE_RS" = "1" ] || [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    STORE_WHEEL_TEMP=$(mktemp -d "${TMPDIR:-/tmp}/mooncake-store-wheel.XXXXXX")
+    prepare_store_backends "$BUILD_DIR_ABS" "$STORE_WHEEL_TEMP" "$MIGRATED_PYTHON_STAGING_DIR"
+    # Validate the actual runtime copies selected by the ordinary wheel builder.
+    if [[ "$INCLUDE_STORE_RS" == 1 || -f "$MIGRATED_PYTHON_STAGING_DIR/libmooncake_store_p2p.so" ]] &&
+       [[ ! -f "$MIGRATED_PYTHON_STAGING_DIR/libtransfer_engine.so" ]]; then
+        echo "Error: missing libtransfer_engine.so; configure with -DBUILD_SHARED_LIBS=ON" >&2
+        exit 1
+    fi
+    if [[ "$INCLUDE_STORE_RS" == 1 && ! -f "$MIGRATED_PYTHON_STAGING_DIR/libtent_shared.so" ]]; then
+        echo "Error: Store-RS requires libtent_shared.so" >&2
+        exit 1
+    fi
+    if [[ -f "$MIGRATED_PYTHON_STAGING_DIR/libmooncake_store_p2p.so" &&
+          ! -f "$MIGRATED_PYTHON_STAGING_DIR/libmooncake_common.so" ]]; then
+        echo "Error: the shared P2P Store requires libmooncake_common.so" >&2
+        exit 1
+    fi
+    if [[ "$INCLUDE_STORE_P2P" == 1 ]] && cmake_option_enabled STORE_USE_ETCD &&
+       [[ ! -f "$MIGRATED_PYTHON_STAGING_DIR/libetcd_wrapper.so" ]]; then
+        echo "Error: missing libetcd_wrapper.so for STORE_USE_ETCD" >&2
+        exit 1
+    fi
+fi
 stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
 
 # CI only: remove build/ to free disk before python -m build.
@@ -504,7 +610,7 @@ cleanup_wheel_metadata_state() {
     rm -f "${WHEEL_DIR}/README.md"
     rm -rf "${WHEEL_DIR}/tent"
     cleanup_migrated_python_staging
-    cleanup_conductor_smoke
+    cleanup_native_staging
 }
 trap cleanup_wheel_metadata_state EXIT
 
@@ -607,21 +713,15 @@ else
     echo "Using standard package name: mooncake-transfer-engine"
 fi
 
-if [ "$INCLUDE_STORE_RS" = "1" ]; then
-    # The legacy wheel metadata intentionally omits Store-RS commands from
-    # ordinary release wheels. Preserve the pristine metadata (unless a build
-    # variant already did so), then add the Store-RS-only entry points and
-    # native executables for this opt-in wheel build. The EXIT trap above
-    # restores pyproject.toml even when the build fails.
+if [ "$INCLUDE_STORE_RS" = "1" ] || [ "$INCLUDE_STORE_P2P" = "1" ]; then
     if [ ! -f pyproject.toml.backup ]; then
         cp pyproject.toml pyproject.toml.backup
     fi
-    sed -i '/^transfer_engine_bench = /a\mooncake-store-rs-client = "mooncake._launcher:store_rs_client"\nmooncake-store-rs-admin = "mooncake._launcher:store_rs_admin"\nmooncake-store-rs-bench = "mooncake._launcher:store_rs_bench"' pyproject.toml
-    sed -i 's/"transfer_engine_bench",/"transfer_engine_bench", "mooncake-store-rs-client", "mooncake-store-rs-admin", "mooncake-store-rs-bench",/' pyproject.toml
-    if ! grep -q '^mooncake-store-rs-client = ' pyproject.toml || \
-       ! grep -q '"mooncake-store-rs-client"' pyproject.toml; then
-        echo "Error: failed to add Store-RS metadata to the legacy wheel"
-        exit 1
+    if [ "$INCLUDE_STORE_RS" = "1" ]; then
+        add_store_rs_metadata
+    fi
+    if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+        add_store_p2p_metadata
     fi
 fi
 
@@ -686,6 +786,10 @@ elif [ "${MEMFABRIC_BUILD:-0}" = "1" ] || [ "${TENT_BUILD:-0}" = "1" ]; then
         patchelf --set-rpath "${package_origin_rpath}${existing_rpath:+:$existing_rpath}" "$elf_file"
     done < <(find "$WHEEL_PACKAGE_DIR" -type f \
         -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0)
+fi
+if [ "$INCLUDE_STORE_P2P" = "1" ] && [ "$NPU_BUILD" != "1" ] && [ "${MEMFABRIC_BUILD:-0}" != "1" ]; then
+    # Drop the native bin/../lib search path from the two installed wheel copies.
+    patchelf --set-rpath '$ORIGIN' "$WHEEL_PACKAGE_DIR"/mooncake_p2p_{master,client}
 fi
 
 # Create directory for repaired wheels

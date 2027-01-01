@@ -239,8 +239,9 @@ over RDMA from unregistered user buffers fail at runtime with
 ### Build with Store-RS
 
 Store-RS is an optional Rust-native Mooncake Store. The default CMake build
-leaves it disabled, and the Python Store facade uses the C++ backend. Enable
-it when building a root wheel that should include the Rust backend and its standalone commands.
+leaves it disabled, and the Python Store facade defaults to the centralized
+Store. Enable Store-RS when building a root wheel that should include the Rust
+backend and its standalone commands.
 
 The build needs a root checkout with submodules, CMake, a C++ toolchain, Rust
 (`cargo` on `PATH`), and Python 3.10 or newer. A multi-client runtime also
@@ -271,12 +272,13 @@ then select its Store backend before importing mooncake.store:
 
 | Setting | Backend |
 |---------|---------|
-| Unset or cpp | C++ Store |
-| rs | Store-RS, included by WITH_STORE_RS=ON |
+| Unset or `centralized` | centralized Store |
+| `p2p` | Store-P2P, included by `WITH_STORE_P2P=ON` |
+| `rs` | Store-RS, included by `WITH_STORE_RS=ON` |
 
-The facade reads MOONCAKE_STORE_BACKEND when mooncake.store is first imported.
-Use exactly cpp or rs. The setting does not change the standalone command
-names.
+The facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
+imported. Use separate processes to select different backends from the same
+installation. Each standalone command selects a fixed backend.
 
 ```bash
 MOONCAKE_STORE_BACKEND=rs .venv-store-rs/bin/python -c \
@@ -297,6 +299,43 @@ Configuration, validation, and API details are in the
 [Rust API](../api-reference/rust/store-rs.md), the
 [Python API](../api-reference/python/store-rs.md), and the
 [Admin HTTP API](../api-reference/http/store-rs-admin.md).
+
+(build-with-store-p2p)=
+### Build with Store-P2P
+
+Store-P2P is an optional C++ backend for Mooncake Store. It is disabled by
+default. Set `WITH_STORE_P2P=ON` to build the native library, the Python
+extension, and the `mooncake_p2p_master` and `mooncake_p2p_client` executables.
+
+After installing the common build dependencies, run these commands from the
+repository root:
+
+```bash
+cmake -S . -B build/store-p2p \
+  -DWITH_STORE_P2P=ON \
+  -DWITH_TE=ON \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/store-p2p --target build_store_p2p --parallel
+```
+
+To build a Python wheel with Store-P2P, run:
+
+```bash
+uv build --wheel -Ccmake.define.WITH_STORE_P2P=ON
+```
+
+After installing a wheel that includes Store-P2P, select the backend before
+the first import of `mooncake.store`:
+
+```bash
+export MOONCAKE_STORE_BACKEND=p2p
+```
+
+See the [Store-P2P deployment guide](../deployment/store-p2p/index.md)
+and [configuration reference](../deployment/store-p2p/configuration.md).
+For interface details, see the Store-P2P [Python](../api-reference/python/store-p2p.md),
+[C++](../api-reference/cpp/store-p2p.md), and
+[HTTP](../api-reference/http/store-p2p.md) API references.
 
 ### RISC-V Build
 
@@ -616,7 +655,8 @@ The following options can be passed to `cmake ..`.
 | Option | Default | Description |
 | --- | --- | --- |
 | `-DWITH_TE=ON/OFF` | `ON` | Build the Mooncake Transfer Engine component and sample code. |
-| `-DWITH_STORE=ON/OFF` | `ON` | Build the Mooncake Store component. |
+| `-DWITH_STORE=ON/OFF` | `ON` | Build the centralized Mooncake Store component. |
+| `-DWITH_STORE_P2P=ON/OFF` | `OFF` | Build Store-P2P, its Python extension, and its standalone service executables. See {ref}`Build with Store-P2P <build-with-store-p2p>`. |
 | `-DWITH_STORE_GO=ON/OFF` | `OFF` | Build Go bindings for Mooncake Store when `-DWITH_STORE=ON`. |
 | `-DWITH_CONDUCTOR=ON/OFF` | `OFF` | Build the Mooncake Conductor service. |
 | `-DWITH_P2P_STORE=ON/OFF` | `OFF` | Enable Golang support and build the P2P Store component. Requires Go 1.23+. |

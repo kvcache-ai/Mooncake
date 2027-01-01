@@ -12,9 +12,8 @@ pip install mooncake-transfer-engine
 📦 **Package Details**: [https://pypi.org/project/mooncake-transfer-engine/](https://pypi.org/project/mooncake-transfer-engine/)
 
 ### Required Service
-The only always-required service is:
-
-- `mooncake_master` — Master service for cluster membership and object placement
+The centralized Store requires `mooncake_master` for cluster membership and
+object placement.
 
 For Transfer Engine metadata, use the `P2PHANDSHAKE` connection string for
 decentralized peer discovery, enable the master's embedded HTTP metadata
@@ -22,16 +21,23 @@ server, or provide an external metadata service.
 
 ## Backend Selection
 
-The Python facade in mooncake.store uses the C++ Store when
-MOONCAKE_STORE_BACKEND is unset or set to cpp. A root wheel built with Store-RS
-enabled also supports rs. The setting is read when mooncake.store is first
-imported and accepts cpp or rs.
+The Python facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
+imported. It accepts `centralized`, `rs`, and `p2p`. When the variable is unset,
+the facade selects the centralized Store. If you previously set the variable
+to `cpp`, change it to `centralized` or unset it. The old value raises `ValueError`.
 
-This page describes the shared facade and the default C++ backend. See the
-[Store-RS Python API](store-rs.md) for backend-specific runtime behavior, API
-coverage, and compatibility notes. The
-{ref}`Build with Store-RS <build-with-store-rs>` section shows how to
-build the root wheel with Store-RS enabled.
+The facade loads only the selected extension. If the wheel lacks that extension,
+the import raises `ImportError` without switching backends. Build with
+`WITH_STORE=ON` for the centralized Store, `WITH_STORE_RS=ON` for Store-RS, or
+`WITH_STORE_P2P=ON` for P2P. This choice is independent of Transfer Engine
+selection and the standalone commands.
+
+This page describes the shared Python interface and the default centralized
+backend. For backend-specific behavior, API coverage, and limitations, see
+the [Store-RS Python API](store-rs.md) and the [Store-P2P Python API](store-p2p.md).
+
+For build instructions, see {ref}`Build with Store-RS <build-with-store-rs>`
+and {ref}`Build with Store-P2P <build-with-store-p2p>`.
 
 ## Quick Start
 
@@ -152,6 +158,8 @@ store.close()
 </details>
 
 ## Structured Object Store Helper
+
+P2P Store does not support this helper.
 
 `mooncake.structured_object_store` provides a higher-level helper for one logical object that contains multiple named members.
 It is designed for cases such as rollout / batch transfer where callers want to keep their own object semantics locally while using Mooncake for fast payload movement.
@@ -986,7 +994,8 @@ for the configuration and execution boundaries.
 ## Model Weight Snapshot API
 
 Heterogeneous model-weight snapshots use the manifest-backed Reshard API.
-Set `MOONCAKE_STORE_BACKEND=cpp` or `rs` before importing `mooncake.store`.
+Set `MOONCAKE_STORE_BACKEND=centralized` or `rs` before importing `mooncake.store`.
+P2P Store does not support model-weight snapshots.
 Both backends share Python snapshot orchestration; each uses its own native
 Store implementation through a backend adapter.
 The framework adapter owns model semantics and exports a complete source
@@ -1662,8 +1671,8 @@ if count >= 0:
 
 #### remove_by_prefixes()
 
-Delete objects whose keys start with any of the supplied literal prefixes in
-the direct C++ Store client's tenant. For example, one call can remove the KV
+Delete objects in the client's tenant whose keys start with any of the supplied
+literal prefixes. For example, one call can remove the KV
 blocks of several completed sessions. The master scans the tenant once and
 counts each removed object once, including when prefixes overlap. It keeps one
 temporary object reference per removable match while it rechecks and deletes
@@ -1683,7 +1692,8 @@ error code. If an HA OpLog write fails, the call returns the first persistence
 error. Other matches may already have been deleted, so callers can retry the
 same prefixes.
 
-Prefix deletion requires the direct C++ backend and a compatible master.
+Prefix deletion requires a direct client of the centralized Store and a
+compatible master.
 Dummy clients and KVCS return `NOT_SUPPORTED` for nonempty lists. Upgrade the
 master before enabling this RPC on clients. Existing clients can continue
 using their deletion APIs. Rebuild native C++ callers when replacing the
@@ -2500,7 +2510,7 @@ store.close()
 #### create_drain_job()
 
 Start draining mounted memory segments using an initialized
-`MooncakeDistributedStore` with the C++ backend. A positive `timeout_ms`
+`MooncakeDistributedStore` with the centralized backend. A positive `timeout_ms`
 sets a deadline in milliseconds from job creation. The default of `0`
 creates a job with no deadline.
 
