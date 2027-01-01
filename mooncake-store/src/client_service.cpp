@@ -519,6 +519,97 @@ FinalizeDecision DetermineFinalizeDecision(
                          : summary.first_error};
 }
 
+// Always drain submitted writes before releasing caller buffers.
+void CompleteExternalPut(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    ExternalWritePolicy policy,
+    std::span<tl::expected<void, ErrorCode>> native_results) {
+    std::vector<tl::expected<void, ErrorCode>> statuses;
+    if (!submission) {
+        LOG(WARNING) << "External put submission failed: "
+                     << submission.error();
+        statuses.assign(native_results.size(),
+                        tl::unexpected(submission.error()));
+    } else {
+        ExternalStoreBackend::TaskOutput output;
+        statuses = submission->Wait(output);
+    }
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        const auto& external = statuses[i];
+        if (submission && !external) {
+            LOG(WARNING) << "External store operation failed at index=" << i
+                         << ": " << external.error();
+        }
+
+        auto& native = native_results[i];
+        if (policy == ExternalWritePolicy::EITHER && external) {
+            native = {};
+        } else if (policy == ExternalWritePolicy::BOTH && native && !external) {
+            native = tl::unexpected(external.error());
+        }
+    }
+}
+
+tl::expected<void, ErrorCode> CompleteExternalPut(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    ExternalWritePolicy policy,
+    tl::expected<void, ErrorCode> native_result = {}) {
+    CompleteExternalPut(submission, policy, std::span(&native_result, 1));
+    return native_result;
+}
+
+// A miss on either side defers to the other store's result.
+void CompleteExternalRemove(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    std::span<tl::expected<void, ErrorCode>> native_results) {
+    std::vector<tl::expected<void, ErrorCode>> statuses;
+    if (!submission) {
+        statuses.assign(native_results.size(),
+                        tl::unexpected(submission.error()));
+    } else {
+        ExternalStoreBackend::TaskOutput output;
+        statuses = submission->Wait(output);
+    }
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        const auto& external = statuses[i];
+        if (!external && external.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            continue;
+        }
+        auto& native = native_results[i];
+        if (native || native.error() == ErrorCode::OBJECT_NOT_FOUND) {
+            native = external;
+        }
+    }
+}
+
+// Only two confirmed misses constitute a miss. A hit wins over backend errors.
+void CompleteExternalQuery(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode>& submission,
+    std::span<tl::expected<bool, ErrorCode>> results,
+    std::vector<size_t>* external_only_indices = nullptr) {
+    if (!submission) {
+        for (auto& result : results) {
+            if (result && !*result) result = tl::unexpected(submission.error());
+        }
+        return;
+    }
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submission->Wait(output);
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!statuses[i]) {
+            if (results[i] && !*results[i]) {
+                results[i] = tl::unexpected(statuses[i].error());
+            }
+        } else if (output.exists[i] &&
+                   (results[i]
+                        ? !*results[i]
+                        : results[i].error() != ErrorCode::INVALID_PARAMS)) {
+            results[i] = true;
+            if (external_only_indices) external_only_indices->push_back(i);
+        }
+    }
+}
+
 }  // namespace
 
 [[nodiscard]] size_t CalculateSliceSize(const std::vector<Slice>& slices) {
@@ -1661,6 +1752,11 @@ Client::CreateWithError(const std::string& local_hostname,
         return tl::make_unexpected(CreateFailure{ErrorCode::INVALID_PARAMS});
     }
     client->InitTransferSubmitter();
+
+    auto external = client->InitExternalStoreBackendFromEnvironment();
+    if (!external) {
+        return tl::make_unexpected(CreateFailure{external.error()});
+    }
     // Initialize local hot cache
     err = client->InitLocalHotCache();
     if (err != ErrorCode::OK) {
@@ -1674,10 +1770,13 @@ Client::CreateWithError(const std::string& local_hostname,
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           std::vector<Slice>& slices) {
     auto query_result = Query(object_key);
-    if (!query_result) {
+    if (query_result) return Get(object_key, query_result.value(), slices);
+    if (!ShouldGetFromExternalStore(query_result.error())) {
         return tl::unexpected(query_result.error());
     }
-    return Get(object_key, query_result.value(), slices);
+    auto read = BatchGetExternal({object_key}, {slices}).front();
+    if (!read) return tl::unexpected(read.error());
+    return {};
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
@@ -1685,8 +1784,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::unordered_map<std::string, std::vector<Slice>>& slices) {
     auto batched_query_results = BatchQuery(object_keys);
 
-    // If any queries failed, return error results immediately for failed
-    // queries
+    // The slice map has one destination per key. Read each external key once.
+    std::unordered_map<std::string, size_t> external_positions;
+    std::vector<ObjectKey> external_keys;
+    std::vector<std::vector<Slice>> external_targets;
+    std::vector<std::pair<size_t, size_t>> external_indices;
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_keys.size());
 
@@ -1700,6 +1802,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             valid_indices.emplace_back(i);
             valid_keys.emplace_back(object_keys[i]);
             results.emplace_back();  // placeholder for successful results
+        } else if (ShouldGetFromExternalStore(
+                       batched_query_results[i].error())) {
+            const auto& key = object_keys[i];
+            auto target = slices.find(key);
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            if (target == slices.end()) continue;
+            auto [pos, inserted] =
+                external_positions.emplace(key, external_keys.size());
+            if (inserted) {
+                external_keys.push_back(key);
+                external_targets.push_back(target->second);
+            }
+            external_indices.emplace_back(i, pos->second);
         } else {
             results.emplace_back(
                 tl::unexpected(batched_query_results[i].error()));
@@ -1722,6 +1837,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         // Merge results back
         for (size_t i = 0; i < valid_indices.size(); ++i) {
             results[valid_indices[i]] = valid_results[i];
+        }
+    }
+    if (!external_keys.empty()) {
+        auto reads = BatchGetExternal(external_keys, external_targets);
+        for (auto [index, pos] : external_indices) {
+            if (reads[pos])
+                results[index] = {};
+            else
+                results[index] = tl::unexpected(reads[pos].error());
         }
     }
 
@@ -2533,7 +2657,8 @@ tl::expected<void, ErrorCode> Client::Put(
     const ReplicateConfig& config, const WriteBufferStager& prepare_memory,
     bool require_direct) {
     if (require_direct &&
-        (object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
+        (external_write_policy_ == ExternalWritePolicy::BOTH ||
+         object_checksum_enabled_ || !HasClassicTransport("rdma"))) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     std::optional<uint64_t> object_checksum;
@@ -2563,6 +2688,11 @@ tl::expected<void, ErrorCode> Client::Put(
     }
 
     // Start put operation
+    // A strict direct write must use the native RDMA path.
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> external;
+    if (external_store_backend_ && !require_direct) {
+        external = BatchPutExternalAsync({key}, {slices});
+    }
     auto start_result = master_client_.PutStart(key, slice_lengths, client_cfg);
     if (!start_result &&
         start_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS &&
@@ -2573,7 +2703,7 @@ tl::expected<void, ErrorCode> Client::Put(
         ErrorCode err = start_result.error();
         if (err == ErrorCode::OBJECT_ALREADY_EXISTS) {
             VLOG(1) << "object_already_exists key=" << key;
-            return {};
+            return CompleteExternalPut(external, external_write_policy_);
         }
         if (err == ErrorCode::NO_AVAILABLE_HANDLE) {
             LOG(WARNING) << "Failed to start put operation for key=" << key
@@ -2582,22 +2712,23 @@ tl::expected<void, ErrorCode> Client::Put(
             LOG(ERROR) << "Failed to start put operation for key=" << key
                        << ": " << toString(err);
         }
-        return tl::unexpected(err);
+        return CompleteExternalPut(external, external_write_policy_,
+                                   tl::unexpected(err));
     }
 
     uint64_t shared_kv_allocation_id = 0;
     for (const auto& replica : *start_result) {
         if (replica.is_local_disk_replica()) {
-            if (!cold_write_handler_)
-                return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
-            auto result =
-                cold_write_handler_(key, replica, slices, object_checksum);
-            if (!result) {
-                // An unknown remote completion retains the reservation until
-                // its timeout.
-                return result;
+            if (!cold_write_handler_) {
+                return CompleteExternalPut(
+                    external, external_write_policy_,
+                    tl::unexpected(ErrorCode::UNABLE_OFFLOAD));
             }
-            return {};
+            // An unknown remote completion retains the reservation until
+            // its timeout.
+            return CompleteExternalPut(
+                external, external_write_policy_,
+                cold_write_handler_(key, replica, slices, object_checksum));
         }
     }
 
@@ -2605,7 +2736,8 @@ tl::expected<void, ErrorCode> Client::Put(
         auto prepared = prepare_memory(slices);
         if (!prepared) {
             auto ignored = master_client_.PutRevoke(key, ReplicaType::ALL);
-            return tl::make_unexpected(prepared.error());
+            return CompleteExternalPut(external, external_write_policy_,
+                                       tl::unexpected(prepared.error()));
         }
         slices = std::move(*prepared);
     }
@@ -2725,7 +2857,8 @@ tl::expected<void, ErrorCode> Client::Put(
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
-            return tl::unexpected(err);
+            return CompleteExternalPut(external, external_write_policy_,
+                                       tl::unexpected(err));
         }
     }
 
@@ -2734,15 +2867,17 @@ tl::expected<void, ErrorCode> Client::Put(
             key, *finalize_decision.revoke_type, shared_kv_allocation_id);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
-            return tl::unexpected(revoke_result.error());
+            return CompleteExternalPut(external, external_write_policy_,
+                                       tl::unexpected(revoke_result.error()));
         }
     }
 
     if (!finalize_decision.success) {
-        return tl::unexpected(finalize_decision.error);
+        return CompleteExternalPut(external, external_write_policy_,
+                                   tl::unexpected(finalize_decision.error));
     }
 
-    return {};
+    return CompleteExternalPut(external, external_write_policy_);
 }
 
 namespace {
@@ -4332,6 +4467,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                 keys.size(), tl::unexpected(*err));
         }
     }
+    auto external = BatchPutExternalAsync(keys, batched_slices);
     StartBatchPut(ops, client_cfg);
     std::vector<size_t> cold_indices;
     for (size_t i = 0; i < ops.size(); ++i) {
@@ -4402,7 +4538,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     FinalizeBatchPut(ops);
-    return CollectResults(ops);
+    auto native_results = CollectResults(ops);
+    CompleteExternalPut(external, external_write_policy_,
+                        std::span(native_results));
+    return native_results;
 }
 
 // Defined after PutOperation: std::vector<PutOperation> must be instantiated
@@ -4519,17 +4658,16 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
     if (hot_cache_) {
         hot_cache_->BumpKeyGeneration(key);
     }
+    auto external = BatchRemoveExternalAsync({key});
     auto result = master_client_.Remove(key, force);
     // if (storage_backend_) {
     //     storage_backend_->RemoveFile(key);
     // }
-    if (!result) {
-        return tl::unexpected(result.error());
-    }
-    if (hot_cache_) {
+    if (result && hot_cache_) {
         hot_cache_->RemoveHotKey(key);
     }
-    return {};
+    CompleteExternalRemove(external, std::span(&result, 1));
+    return result;
 }
 
 tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
@@ -4595,6 +4733,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
         hot_cache_->BumpKeyGenerations(keys);
     }
 
+    auto external = BatchRemoveExternalAsync(keys);
     auto results = master_client_.BatchRemove(keys, force);
 
     const size_t result_count = std::min(keys.size(), results.size());
@@ -4627,6 +4766,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
     if (hot_cache_ && !removed_keys.empty())
         hot_cache_->RemoveHotKeys(removed_keys);
 
+    CompleteExternalRemove(external, std::span(results));
     return results;
 }
 
@@ -5268,73 +5408,106 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
             addr, length, location, remote_accessible, update_metadata) != 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    // Register with both TE and the external backend.
+    if (external_store_backend_) {
+        auto registered =
+            external_store_backend_->RegisterMemory(addr, length, location);
+        if (!registered) {
+            // Roll back TE registration if the external registration fails.
+            auto rollback =
+                transfer_engine_->unregisterLocalMemory(addr, update_metadata);
+            if (rollback != 0) {
+                LOG(ERROR) << "TE registration rollback failed: " << rollback;
+            }
+            return tl::unexpected(registered.error());
+        }
+    }
     return {};
 }
 
 tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     void* addr, bool update_metadata) {
-    const int rc =
+    tl::expected<void, ErrorCode> result;
+    if (external_store_backend_) {
+        auto unregistered = external_store_backend_->UnregisterMemory(addr);
+        if (!unregistered) {
+            result = tl::unexpected(unregistered.error());
+        }
+    }
+    auto te_result =
         transfer_engine_->unregisterLocalMemory(addr, update_metadata);
-    if (rc != 0) {
+    if (te_result != 0) {
+        if (external_store_backend_) {
+            LOG(ERROR) << "TE memory unregistration failed: " << te_result;
+        }
         // Distinguish "not registered" from real failures so callers can
         // tell an already-cleaned buffer apart from a live registration
         // whose deregistration failed.
-        return tl::unexpected(rc == ERR_ADDRESS_NOT_REGISTERED
-                                  ? ErrorCode::NOT_REGISTERED
-                                  : ErrorCode::INVALID_PARAMS);
+        if (result) {
+            result = tl::unexpected(te_result == ERR_ADDRESS_NOT_REGISTERED
+                                        ? ErrorCode::NOT_REGISTERED
+                                        : ErrorCode::INVALID_PARAMS);
+        }
     }
-    return {};
+    return result;
 }
 
-tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
+tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key,
+                                              bool* external_only_hit) {
+    if (external_only_hit) *external_only_hit = false;
+    if (!external_store_backend_) return master_client_.ExistKey(key);
+    auto submitted = BatchExistsExternalAsync({key});
     auto result = master_client_.ExistKey(key);
+    const bool native_hit = result.value_or(false);
+    CompleteExternalQuery(submitted, std::span(&result, 1));
+    if (external_only_hit)
+        *external_only_hit = !native_hit && result.value_or(false);
     return result;
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
+    if (!external_store_backend_) return master_client_.ProbeKey(key);
+    auto submitted = BatchExistsExternalAsync({key});
     auto result = master_client_.ProbeKey(key);
+    CompleteExternalQuery(submitted, std::span(&result, 1));
     return result;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
-    const std::vector<std::string>& keys) {
+    const std::vector<std::string>& keys,
+    std::vector<size_t>* external_only_indices) {
+    if (external_only_indices) external_only_indices->clear();
+    auto submitted = BatchExistsExternalAsync(keys);
     auto response = master_client_.BatchExistKey(keys);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
         LOG(ERROR) << "BatchExistKey response size mismatch. Expected: "
                    << keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
-        std::vector<tl::expected<bool, ErrorCode>> results;
-        results.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
-        }
-        return results;
+        response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
     }
 
-    // Return the response directly as it's already in the correct
-    // format
+    if (external_store_backend_ && !keys.empty()) {
+        CompleteExternalQuery(submitted, std::span(response),
+                              external_only_indices);
+    }
     return response;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     const std::vector<std::string>& keys, const GrantLeasePolicy& policy) {
+    auto submitted = BatchExistsExternalAsync(keys);
     auto response = master_client_.BatchProbeKey(keys, policy);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
         LOG(ERROR) << "BatchProbeKey response size mismatch. Expected: "
                    << keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
-        std::vector<tl::expected<bool, ErrorCode>> results;
-        results.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
-        }
-        return results;
+        response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
     }
-
+    if (external_store_backend_ && !keys.empty()) {
+        CompleteExternalQuery(submitted, std::span(response));
+    }
     return response;
 }
 

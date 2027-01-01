@@ -144,6 +144,7 @@ rm -rf mooncake-wheel/build/
 rm -rf mooncake-wheel/tent
 rm -f mooncake-wheel/mooncake/*.so
 rm -rf mooncake-wheel/mooncake/_pg_jit
+rm -f mooncake-wheel/mooncake/include/external_store_plugin.h
 
 if [ "$INCLUDE_STORE_RS" = "1" ]; then
     STORE_RS_PYTHON_PREFIX=${STORE_RS_PYTHON_PREFIX:?STORE_RS_PYTHON_PREFIX must name the Store-RS CMake install prefix}
@@ -213,6 +214,8 @@ cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
 if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     echo "Copying _store extension..."
     cp ${BUILD_DIR}/mooncake-integration/_store.*.so mooncake-wheel/mooncake/
+    install -Dm644 -t mooncake-wheel/mooncake/include \
+        mooncake-store/include/storage/external/external_store_plugin.h
     echo "Copying master binary..."
     # Copy master binary
     cp ${BUILD_DIR}/mooncake-store/src/mooncake_master mooncake-wheel/mooncake/

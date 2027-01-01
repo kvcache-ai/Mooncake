@@ -542,6 +542,32 @@ Do not set `--root_fs_dir` with `--enable_offload=true`. `--root_fs_dir` is a le
 
 ---
 
+### External store backends
+
+An external store manages its own key catalog, capacity, and eviction while the
+Master tracks native replicas only. Configure each direct Store client process,
+or the Store client daemon for IPC deployments. Leave
+`MC_EXTERNAL_STORE_BACKEND` unset for native-only behavior.
+
+```bash
+export MC_EXTERNAL_STORE_BACKEND=plugin
+export MC_EXTERNAL_STORE_OPTIONS='{"write_policy":"either","plugin_path":"/path/to/libexternal_store.so","config_path":"/path/to/backend.conf"}'
+```
+
+The `plugin` backend requires a `plugin_path` containing `/` and a nonempty
+`config_path`. The C99 plugin ABI (`external_store_plugin.h`) is
+**Experimental**: plugins must export only `mooncake_external_store_get_api`,
+hide internal symbols, and stop and join all background threads before `destroy`
+returns.
+
+By default (`either`), one store must write the entire value. Set
+`write_policy` to `both` in `MC_EXTERNAL_STORE_OPTIONS` to require both
+stores to do so. Strict direct writes, such as `put_from` with
+`require_direct=True`, use native RDMA only and are incompatible with
+`both`.
+
+---
+
 ### CXL-Aware Allocation — Memory Tiering
 
 When the host has CXL-attached memory, the master can preferentially allocate new objects on the CXL tier, reserving local DRAM for latency-sensitive operations.

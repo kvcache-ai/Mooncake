@@ -166,6 +166,31 @@ class RealClientTest : public ::testing::Test {
                   0);
     }
 
+    tl::expected<void, ErrorCode> StartMasterAndSetupExternalClient(
+        const char* write_policy = nullptr, const char* segment_size = "16MB") {
+        if (!master_.Start(InProcMasterConfigBuilder().build())) {
+            ADD_FAILURE() << "Failed to start in-proc master";
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        master_address_ = master_.master_address();
+
+        auto config = MakeConfigDict("127.0.0.1", segment_size, "16MB");
+        config[CONFIG_KEY_PROTOCOL] = "tcp";
+        config[CONFIG_KEY_TENANT_ID] = "tenant";
+        ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+        std::string options = "{";
+        if (write_policy) {
+            options +=
+                R"("write_policy":")" + std::string(write_policy) + R"(",)";
+        }
+        options +=
+            R"("config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+            R"("})";
+        ScopedEnvVar store_options("MC_EXTERNAL_STORE_OPTIONS",
+                                   options.c_str());
+        return py_client_->setup_internal(config);
+    }
+
     ConfigDict MakeConfigDict(const std::string& local_hostname,
                               const std::string& global_segment_size,
                               const std::string& local_buffer_size) const {
@@ -2127,6 +2152,229 @@ TEST_F(RealClientTest, BasicPutGetOperations) {
     // Test isExist
     int exist_result = py_client_->isExist(key);
     EXPECT_EQ(exist_result, 1) << "Key should exist";
+}
+
+TEST_F(RealClientTest, ReadsExternalCopyAfterNativeRemoval) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto config = MakeConfigDict("127.0.0.1", "16MB", "16MB");
+    config[CONFIG_KEY_PROTOCOL] = "tcp";
+    config[CONFIG_KEY_TENANT_ID] = "tenant";
+
+    auto native = RealClient::create();
+    {
+        ScopedEnvVar no_backend("MC_EXTERNAL_STORE_BACKEND");
+        ASSERT_TRUE(native->setup_internal(config));
+    }
+    {
+        ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+        ScopedEnvVar options(
+            "MC_EXTERNAL_STORE_OPTIONS",
+            R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+            R"("})");
+        ASSERT_TRUE(py_client_->setup_internal(config));
+    }
+
+    const std::string key = "external-copy";
+    const std::string value("KV\0cache", 8);
+    ASSERT_EQ(py_client_->put(key, std::span<const char>(value)), 0);
+    {
+        auto copy = native->get_buffer(key);
+        ASSERT_NE(copy, nullptr);
+        ASSERT_EQ(
+            std::string(static_cast<const char*>(copy->ptr()), copy->size()),
+            value);
+    }
+    // Only the plugin still has the object after the native client removes it.
+    ASSERT_EQ(native->remove(key, /*force=*/true), 0);
+    ASSERT_EQ(native->isExist(key), 0);
+    ASSERT_EQ(native->probeKey(key), 0);
+    EXPECT_EQ(py_client_->probeKey(key), 1);
+    EXPECT_EQ(py_client_->batchIsExist({"missing", key}),
+              (std::vector<int>{0, 1}));
+    EXPECT_EQ(py_client_->batchProbeKey({"missing", key}),
+              (std::vector<int>{0, 1}));
+
+    std::string dest(value.size() + 1, '?');
+    ASSERT_EQ(py_client_->register_buffer(dest.data(), dest.size()), 0);
+    EXPECT_EQ(py_client_->get_into(key, dest.data(), dest.size()),
+              static_cast<int64_t>(value.size()));
+    EXPECT_EQ(dest, value + '?');
+    dest[0] = '?';
+    ASSERT_EQ(native->put("native", std::span<const char>(value)), 0);
+    auto copies = py_client_->batch_get_buffer({key, "missing", "native", key});
+    ASSERT_EQ(copies.size(), 4);
+    EXPECT_EQ(copies[1], nullptr);
+    for (size_t i : {0, 2, 3}) {
+        ASSERT_NE(copies[i], nullptr);
+        EXPECT_EQ(std::string(static_cast<const char*>(copies[i]->ptr()),
+                              copies[i]->size()),
+                  value);
+    }
+    EXPECT_NE(copies[0]->ptr(), copies[3]->ptr());
+    EXPECT_EQ(py_client_->batch_get_into({key}, {dest.data()}, {dest.size()}),
+              std::vector<int64_t>{static_cast<int64_t>(value.size())});
+    EXPECT_EQ(dest, value + '?');
+    EXPECT_EQ(py_client_->unregister_buffer(dest.data()), 0);
+}
+
+TEST_F(RealClientTest, ExternalOnlyPutSessionOwnsAndReleasesItsKey) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    // No native segment is mounted, so only the plugin can accept a write.
+    auto config = MakeConfigDict("127.0.0.1", "0", "16MB");
+    config[CONFIG_KEY_PROTOCOL] = "tcp";
+    config[CONFIG_KEY_TENANT_ID] = "tenant";
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+    ScopedEnvVar options(
+        "MC_EXTERNAL_STORE_OPTIONS",
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})");
+    ASSERT_TRUE(py_client_->setup_internal(config));
+
+    const std::string key = "external-only";
+    const int invalid = toInt(ErrorCode::INVALID_PARAMS);
+    std::string payload = "data";
+    ASSERT_EQ(py_client_->register_buffer(payload.data(), payload.size()), 0);
+    ASSERT_EQ(py_client_->batch_put_session_start({key, key}, {4, 4}),
+              (std::vector<int>{0, invalid}));
+    EXPECT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                  {key}, {{payload.data()}}, {{4}}, {{0}}),
+              std::vector<int>{4});
+    EXPECT_EQ(py_client_->batch_put_session_end({key, key}),
+              (std::vector<int>{0, invalid}));
+    EXPECT_EQ(py_client_->batch_put_session_end({key}),
+              std::vector<int>{invalid});
+    EXPECT_EQ(py_client_->unregister_buffer(payload.data()), 0);
+
+    ASSERT_EQ(py_client_->batch_put_session_start({key}, {4}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_put_session_revoke({key}), std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_put_session_revoke({key}),
+              std::vector<int>{invalid});
+    // Revoking the new session must preserve the previously published object.
+    auto copy = py_client_->get_buffer(key);
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(std::string(static_cast<const char*>(copy->ptr()), copy->size()),
+              payload);
+}
+
+TEST_F(RealClientTest, BothRejectsExternalOnlyWrites) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient("both", "0"));
+    const std::string value = "data";
+    EXPECT_LT(py_client_->put("external", std::span<const char>(value)), 0);
+    EXPECT_EQ(py_client_->isExist("external"), 1);
+    auto result = py_client_->batch_put_session_start({"session"}, {4});
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_LT(result.front(), 0);
+}
+
+TEST_F(RealClientTest, FailedRangeRevokesNativeCopyWithoutPublishingIt) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    auto config = MakeConfigDict("127.0.0.1", "16MB", "16MB");
+    config[CONFIG_KEY_PROTOCOL] = "tcp";
+    config[CONFIG_KEY_TENANT_ID] = "tenant";
+    ScopedEnvVar backend("MC_EXTERNAL_STORE_BACKEND", "plugin");
+    ScopedEnvVar options(
+        "MC_EXTERNAL_STORE_OPTIONS",
+        R"({"config_path":"test","plugin_path":")" EXTERNAL_TEST_LIBRARY
+        R"("})");
+    ASSERT_TRUE(py_client_->setup_internal(config));
+
+    const std::vector<std::string> keys{"failed-range"};
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {64}),
+              std::vector<int>{0});
+    // Neither backend accepts an empty list of fragments.
+    auto result =
+        py_client_->batch_put_from_multi_buffer_ranges(keys, {{}}, {{}}, {{}});
+    ASSERT_EQ(result.size(), 1u);
+    ASSERT_LT(result.front(), 0);
+    EXPECT_EQ(py_client_->batch_put_session_end(keys), result);
+    EXPECT_EQ(py_client_->isExist(keys.front()), 0);
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {64}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_put_session_revoke(keys), std::vector<int>{0});
+}
+
+TEST_F(RealClientTest, BothReportsRangeFailureAndKeepsNativeCopy) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient("both"));
+    std::string value = "data";
+    ASSERT_EQ(py_client_->register_buffer(value.data(), value.size()), 0);
+    const std::vector<std::string> keys{"native-only"};
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {4}),
+              std::vector<int>{0});
+    const std::vector<int> invalid{toInt(ErrorCode::INVALID_PARAMS)};
+    EXPECT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                  keys, {{value.data()}}, {{4}}, {{0}}),
+              invalid);
+    EXPECT_EQ(py_client_->batch_put_session_end(keys), invalid);
+    EXPECT_EQ(py_client_->unregister_buffer(value.data()), 0);
+    auto copy = py_client_->get_buffer(keys.front());
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(std::string(static_cast<const char*>(copy->ptr()), copy->size()),
+              value);
+}
+
+TEST_F(RealClientTest, RejectsInvalidExternalWritePolicy) {
+    auto result = StartMasterAndSetupExternalClient("invalid");
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(RealClientTest, DefaultPolicyAcceptsNativeWriteOnSubmissionFailure) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient());
+    // The plugin rejects values larger than 64 bytes.
+    std::string value(65, 'x');
+    EXPECT_EQ(py_client_->put("large", std::span<const char>(value)), 0);
+}
+
+TEST_F(RealClientTest, BothRequiresExternalSuccessPerKey) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient("both"));
+    std::string value(65, 'x');
+    EXPECT_EQ(py_client_->put("large", std::span<const char>(value)),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(py_client_->isExist("large"), 1);
+    ASSERT_EQ(py_client_->register_buffer(value.data(), value.size()), 0);
+    EXPECT_EQ(py_client_->batch_put_from(
+                  {"good", "failed"}, {value.data(), value.data() + 4}, {4, 4}),
+              (std::vector<int>{0, toInt(ErrorCode::TRANSFER_FAIL)}));
+    EXPECT_EQ(py_client_->unregister_buffer(value.data()), 0);
+}
+
+TEST_F(RealClientTest, RemoveCombinesExternalResultsPerKey) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient("either"));
+    EXPECT_EQ(py_client_->remove("missing", true),
+              toInt(ErrorCode::OBJECT_NOT_FOUND));
+    EXPECT_EQ(py_client_->remove("failed", true),
+              toInt(ErrorCode::TRANSFER_FAIL));
+
+    // Only native accepts this object. Its successful removal must not hide
+    // the plugin's per-key error.
+    std::string value(65, 'x');
+    ASSERT_EQ(py_client_->put("failed", std::span<const char>(value)), 0);
+    ASSERT_EQ(py_client_->put("native", std::span<const char>(value)), 0);
+    EXPECT_EQ(py_client_->batchRemove({"native", "missing", "failed"}, true),
+              (std::vector<int>{0, toInt(ErrorCode::OBJECT_NOT_FOUND),
+                                toInt(ErrorCode::TRANSFER_FAIL)}));
+    // With the native copy gone, the plugin's query error is visible.
+    EXPECT_EQ(py_client_->isExist("failed"), toInt(ErrorCode::TRANSFER_FAIL));
+
+    // The test plugin rejects a batch larger than three before submission.
+    EXPECT_EQ(py_client_->batchRemove({"a", "b", "c", "d"}, true),
+              std::vector<int>(4, toInt(ErrorCode::INVALID_PARAMS)));
+}
+
+TEST_F(RealClientTest, RemoveDeletesAnExternalOnlyObject) {
+    ASSERT_TRUE(StartMasterAndSetupExternalClient("either", "0"));
+    const std::string key = "external";
+    const std::string value = "data";
+    ASSERT_EQ(py_client_->put(key, std::span<const char>(value)), 0);
+    ASSERT_EQ(py_client_->isExist(key), 1);
+    EXPECT_EQ(py_client_->remove(key, /*force=*/true), 0);
+    EXPECT_EQ(py_client_->isExist(key), 0);
+    EXPECT_EQ(py_client_->remove(key, /*force=*/true),
+              toInt(ErrorCode::OBJECT_NOT_FOUND));
 }
 
 TEST_F(RealClientTest, GetIntoAcceptsSubrangeOfLocalRegisteredBuffer) {
