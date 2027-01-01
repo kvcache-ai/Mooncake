@@ -1,0 +1,73 @@
+name: Monthly release
+
+on:
+  schedule:
+    # 10:15 Asia/Shanghai on the 15th. Only cut an RC on a timer.
+    - cron: '15 2 15 * *'
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: 'RC to promote (vX.Y.Z-rcN). Leave empty to cut the next RC1.'
+        type: string
+      dry_run:
+        description: 'Preview without pushing any refs'
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: monthly-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'kvcache-ai/Mooncake' && github.ref == 'refs/heads/main'
+    environment: monthly-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare and verify release refs locally
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+          GIT_AUTHOR_NAME: 'github-actions[bot]'
+          GIT_AUTHOR_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'
+        run: |
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          python3 scripts/ci/monthly_release.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # GITHUB_TOKEN pushes would suppress the existing tag-triggered workflows.
+      - name: Get a short-lived release token
+        if: steps.plan.outputs.tag && !inputs.dry_run
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MONTHLY_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MONTHLY_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push new refs together
+        if: steps.plan.outputs.tag && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          BRANCH: ${{ steps.plan.outputs.branch }}
+        run: |
+          set -euo pipefail
+          refs=("refs/tags/$TAG")
+          if [[ -n "$BRANCH" ]]; then
+            # An empty lease only permits creation, even if a fast-forward is possible.
+            refs+=("--force-with-lease=refs/heads/$BRANCH:" "HEAD:refs/heads/$BRANCH")
+          fi
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --atomic origin "${refs[@]}"

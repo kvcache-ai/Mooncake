@@ -247,6 +247,7 @@ api-reference/rust/index
 :hidden:
 
 community/governance
+community/releases
 Ecosystem PRs <community/ecosystem-prs>
 PyPI Downloads <community/pypi-downloads>
 :::

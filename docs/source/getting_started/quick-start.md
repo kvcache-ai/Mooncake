@@ -23,6 +23,9 @@ platforms, see [Other Platforms](#other-platforms) below.
 
 ## Installation
 
+Mooncake targets one stable release per month. See the
+[release schedule](../community/releases.md) for candidate testing and publication.
+
 The same package provides:
 
 - Mooncake Store Python bindings for vLLM and SGLang HiCache integrations.
