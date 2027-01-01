@@ -168,6 +168,11 @@ struct MooncakeEpBuffer {
         return reinterpret_cast<uint64_t>(comm_stream);
     }
     std::tuple<uint64_t, size_t> get_local_buffer_descriptor() const;
+    std::tuple<uint64_t, size_t, std::vector<int64_t>, std::vector<int64_t>,
+               int>
+    get_next_combine_buffer_descriptor(int num_max_dispatch_tokens_per_rank,
+                                       int hidden, int num_experts,
+                                       int rank_bound) const;
     void destroy();
 
     std::tuple<std::optional<EventHandle>, std::optional<std::function<void()>>>

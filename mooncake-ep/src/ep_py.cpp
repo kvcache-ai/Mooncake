@@ -119,6 +119,8 @@ PYBIND11_MODULE(_ep, m) {
              &MooncakeEpBuffer::get_local_buffer_descriptor)
         .def("destroy", &MooncakeEpBuffer::destroy);
 #endif
+    buffer.def("_get_next_combine_buffer_descriptor",
+               &MooncakeEpBuffer::get_next_combine_buffer_descriptor);
     buffer
         .def("dispatch", &MooncakeEpBuffer::dispatch, py::arg("x_ptr"),
              py::arg("topk_idx_ptr"), py::arg("active_ranks_ptr"),
