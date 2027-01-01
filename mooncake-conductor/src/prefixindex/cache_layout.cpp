@@ -1,119 +1,57 @@
 #include "conductor/prefixindex/cache_layout.h"
 
-#include <array>
-#include <string_view>
+#include <algorithm>
+#include <numeric>
+#include <set>
 
 namespace mooncake::conductor::prefixindex {
-namespace {
 
-// HF checkpoint basenames used by vLLM, vLLM-Ascend and SGLang. GLM-5.2/5.3
-// use DSA/MLA with ordinary logical-prefix semantics; only the Flash variant
-// mixes KDA with attention and pooled indexer state.
-constexpr std::array<ModelCacheSpec, 6> kModels{{
-    {"DeepSeek-V4", false, true, true},
-    {"DeepSeek-V4.1-Flash", false, true, true},
-    {"GLM-5.2", false, false, false},
-    {"GLM-5.3", false, false, false},
-    {"GLM-5.3-Flash", true, false, true},
-    {"Kimi-K3", true, false, false},
-}};
-
-struct ModelAlias {
-    std::string_view name;
-    size_t model;
-};
-
-constexpr std::array<ModelAlias, 8> kAliases{{
-    {"deepseekv4", 0},
-    {"deepseekv4flash", 0},
-    {"deepseekv4pro", 0},
-    {"deepseekv41flash", 1},
-    {"glm52", 2},
-    {"glm53", 3},
-    {"glm53flash", 4},
-    {"kimik3", 5},
-}};
-
-std::string NormalizeModelName(std::string_view name) {
-    while (!name.empty() && (name.back() == '/' || name.back() == '\\'))
-        name.remove_suffix(1);
-    if (const auto slash = name.find_last_of("/\\");
-        slash != std::string_view::npos)
-        name.remove_prefix(slash + 1);
-    std::string result;
-    for (char ch : name) {
-        if (ch == '-' || ch == '_' || ch == '.' || ch == ' ') continue;
-        result.push_back(ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch);
-    }
-    // Known weight formats preserve the cache algorithm. Arbitrary suffix or
-    // substring matching could incorrectly recognize a different model.
-    for (auto suffix : {"fp8", "bf16", "w4a8", "w8a8"}) {
-        if (result.ends_with(suffix)) {
-            result.resize(result.size() - std::string_view(suffix).size());
-            break;
-        }
-    }
-    return result;
+bool CacheLayout::HasUnconfirmedGroups() const {
+    return std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+        return group.required && !group.policy_confirmed;
+    });
 }
 
-}  // namespace
-
-const ModelCacheSpec* FindModelCacheSpec(std::string_view model_name) {
-    const auto name = NormalizeModelName(model_name);
-    for (const auto& alias : kAliases) {
-        if (alias.name == name) return &kModels[alias.model];
-    }
-    return nullptr;
+bool CacheLayout::HasConfirmedDenseGroup() const {
+    return std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+        return group.required && group.policy_confirmed &&
+               group.match == MatchPolicy::kDense;
+    });
 }
 
-SourceLayout ResolveModelLayout(const common::ServiceConfig& service) {
-    const auto* model = FindModelCacheSpec(service.model_name);
-    if (!model || !model->RequiresGroupedMatching()) return {};
+bool CacheLayout::CanServeQueries() const {
+    if (!unavailable_reason.empty() || groups.empty()) return false;
+    if (HasUnconfirmedGroups()) return false;
+    if (require_dense_group && !HasConfirmedDenseGroup()) return false;
+    return std::any_of(groups.begin(), groups.end(),
+                       [](const auto& group) { return group.required; });
+}
 
-    auto layout = std::make_shared<CacheLayout>();
-    layout->id = std::string(model->name);
-    // Registration supplies the actual producer hash unit. Do not synthesize
-    // a different hash chain from physical compression ratios or page sizes.
-    layout->hash_unit_tokens = service.block_size;
-    layout->alignment_tokens = service.block_size;
-    const bool sglang = service.hash_profile.strategy == "sglang" ||
-                        service.hash_profile.strategy == "sglang_bigram";
-    if (sglang)
-        layout->hash_domains = {HashDomain::kSglangStorage,
-                                HashDomain::kSglangEvent};
-
-    // A model identifies required algorithms, not deployed layer-to-group or
-    // shard coverage. vLLM can split one attention type into multiple groups;
-    // SGLang pages omit independent state changes; Mooncake keys do not list
-    // all required parts/rank namespaces. Observed groups are not an inventory.
-    layout->unavailable_reason =
-        "existing events do not certify the complete deployed cache-group "
-        "and recovery layout";
-
-    SourceLayout result;
-    result.layout = std::move(layout);
-    switch (service.publisher_kind) {
-        case common::PublisherKind::kVllm:
-            result.source = LayoutSource::kVllm;
-            break;
-        case common::PublisherKind::kSglang:
-            result.source = LayoutSource::kSglang;
-            result.hash_domain = HashDomain::kSglangEvent;
-            break;
-        case common::PublisherKind::kMooncake:
-            result.source = LayoutSource::kMooncake;
-            result.hash_domain =
-                sglang ? HashDomain::kSglangStorage : HashDomain::kRaw;
-            break;
+std::optional<int64_t> CheckedLcm(int64_t a, int64_t b) {
+    if (a <= 0 || b <= 0) return std::nullopt;
+    const uint64_t ua = static_cast<uint64_t>(a);
+    const uint64_t ub = static_cast<uint64_t>(b);
+    const uint64_t g = std::gcd(ua, ub);
+    const uint64_t scaled = ua / g;
+    if (scaled > static_cast<uint64_t>(kMaxAlignmentTokens) / ub) {
+        return std::nullopt;
     }
-    return result;
+    return static_cast<int64_t>(scaled * ub);
+}
+
+int64_t RequiredWindowTrailingBlocks(int64_t window_tokens,
+                                     int64_t block_tokens) {
+    if (window_tokens <= 0 || block_tokens <= 0) return 0;
+    const int64_t reachable = window_tokens - 1;
+    const int64_t blocks =
+        reachable / block_tokens + (reachable % block_tokens != 0);
+    return std::max<int64_t>(1, blocks);
 }
 
 std::string ValidateCacheLayout(const CacheLayout& layout) {
     if (layout.id.empty() || layout.hash_unit_tokens <= 0 ||
         layout.alignment_tokens <= 0 ||
         layout.alignment_tokens % layout.hash_unit_tokens != 0 ||
-        layout.max_records == 0 ||
         (layout.groups.empty() && layout.unavailable_reason.empty()))
         return "invalid cache layout geometry";
     if (layout.hash_domains.empty() ||

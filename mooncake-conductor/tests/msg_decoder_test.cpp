@@ -21,9 +21,12 @@
 
 namespace {
 
+using mooncake::conductor::kvevent::IsOrdinarySglangKvSuffix;
 using mooncake::conductor::kvevent::ParsedSglangObjectKey;
+using mooncake::conductor::kvevent::ParsedVllmObjectKey;
 using mooncake::conductor::kvevent::ParseSglangObjectKey;
 using mooncake::conductor::kvevent::ParseVllmObjectKey;
+using mooncake::conductor::kvevent::VllmKeyFormat;
 using mooncake::conductor::test::LoadJsonFixture;
 using mooncake::conductor::zmq::DecodeMooncakeEventBatch;
 using mooncake::conductor::zmq::DecodeSglangEventBatch;
@@ -376,7 +379,9 @@ void ExpectErrorContains(const std::string& error, std::string_view expected) {
     EXPECT_NE(error.find(expected), std::string::npos) << error;
 }
 
-TEST(DecodeVllmEventBatch, OptionalDeploymentFieldPreservesLegacyStoredFields) {
+TEST(DecodeVllmEventBatch, UnknownWireKvCacheLayoutFieldIsSafelyIgnored) {
+    // Older connectors may still transmit kv_cache_layout on the wire; the
+    // decoder ignores it as an unknown key while preserving recognized fields.
     for (auto layout :
          {std::optional<std::string>{},
           std::optional<std::string>{"{\"format\":\"ascend-store-v1\"}"}}) {
@@ -387,7 +392,6 @@ TEST(DecodeVllmEventBatch, OptionalDeploymentFieldPreservesLegacyStoredFields) {
         ASSERT_TRUE(result.ok) << result.error;
         const auto* stored = GetEvent<VllmStoredEvent>(result.batch.events[0]);
         ASSERT_NE(stored, nullptr) << result.batch.events[0].error;
-        EXPECT_EQ(stored->kv_cache_layout, layout);
         EXPECT_EQ(stored->block_size, 2);
         EXPECT_EQ(std::get<uint64_t>(stored->block_hashes.at(0)), 42u);
     }
@@ -1676,33 +1680,66 @@ TEST(SglangObjectKeyParser, CanonicalizesPhysicalComponents) {
     EXPECT_EQ(key_v.component_suffix, "_0_v");
 }
 
+TEST(SglangObjectKeyParser, IsOrdinarySglangKvSuffixClassifiesStandardAndHybrid) {
+    for (const std::string_view ordinary :
+         {"", "_0", "_12", "_0_1", "_k", "_v", "_mla", "_0_k", "_0_v",
+          "_0_mla", "_0_0_k", "_1_2_v", "_0_1_mla", "__k", "__v", "__mla",
+          "_0__k", "_0_1__mla"}) {
+        SCOPED_TRACE(ordinary);
+        EXPECT_TRUE(IsOrdinarySglangKvSuffix(ordinary));
+    }
+    for (const std::string_view non_ordinary :
+         {"_", "__", "___k", "_0_", "k", "0_k", "_K", "_V", "_MLA", "_swa",
+          "_0_swa", "_mamba", "_0_mamba", "_temporal", "_0_temporal",
+          "_conv_0", "_window0", "_ssm", "_gdn", "_kda", "_deepseek_v4_c4",
+          "_indexer", "_k_extra", "_0_k_0", "_-1_k"}) {
+        SCOPED_TRACE(non_ordinary);
+        EXPECT_FALSE(IsOrdinarySglangKvSuffix(non_ordinary));
+    }
+}
+
 TEST(VllmObjectKeyParser, AcceptsOptionalHexPrefixAndRejectsMalformedKeys) {
     const std::string hash = "0123456789abcdef000000000000002a";
-    ParsedSglangObjectKey parsed;
+    ParsedVllmObjectKey parsed;
     ASSERT_TRUE(ParseVllmObjectKey(
                     "model-a@tp_rank:0@pcp0@dcp0@pp_rank:0@0x" + hash, &parsed)
                     .empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kVllmLabelled);
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_EQ(parsed.namespace_prefix, "");
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(0));
+    EXPECT_FALSE(parsed.group_id.has_value());
+    EXPECT_FALSE(parsed.layer_id.has_value());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002aULL);
 
     EXPECT_FALSE(ParseVllmObjectKey("model-a@tp_rank:0@pcp0", &parsed).empty());
 }
 
-TEST(VllmObjectKeyParser, PreservesMultiSegmentCachePrefix) {
+TEST(VllmObjectKeyParser, PreservesMultiSegmentCachePrefixAndOptionalLabels) {
     const std::string hash = "0123456789abcdef000000000000002a";
-    ParsedSglangObjectKey parsed;
+    ParsedVllmObjectKey parsed;
     ASSERT_TRUE(
         ParseVllmObjectKey(
-            "prefix-a@prefix-b@model-a@tp_rank:0@pcp0@dcp0@pp_rank:0@" + hash,
+            "prefix-a@prefix-b@model-a@tp_rank:2@pcp0@dcp0@pp_rank:1@"
+            "group:3@cache_role:kv@cache_family:c1@" +
+                hash,
             &parsed)
             .empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kVllmLabelled);
     EXPECT_EQ(parsed.namespace_prefix, "prefix-a@prefix-b");
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(2));
+    EXPECT_EQ(parsed.group_id, std::optional<int64_t>(3));
+    EXPECT_EQ(parsed.cache_role, std::optional<std::string>("kv"));
+    EXPECT_EQ(parsed.cache_family, std::optional<std::string>("c1"));
+    EXPECT_FALSE(parsed.layer_id.has_value());
     EXPECT_EQ(parsed.full_hash, hash);
 }
 
 TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
     const std::string hash = "0123456789abcdef000000000000002e";
-    ParsedSglangObjectKey parsed;
+    ParsedVllmObjectKey parsed;
 
     ASSERT_TRUE(
         ParseVllmObjectKey("model-a@pcp1@dcp2@head_or_tp_rank:3@pp_rank:0@"
@@ -1710,15 +1747,28 @@ TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
                                hash,
                            &parsed)
             .empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kAscendLabelled);
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
+    EXPECT_EQ(parsed.group_id, std::optional<int64_t>(0));
+    EXPECT_EQ(parsed.cache_role, std::optional<std::string>("kv"));
+    EXPECT_EQ(parsed.cache_family, std::optional<std::string>("default"));
+    EXPECT_FALSE(parsed.layer_id.has_value());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
 
     ASSERT_TRUE(
-        ParseVllmObjectKey("model-a@pcp1@dcp2@head_or_tp_rank:3@group:0@"
+        ParseVllmObjectKey("model-a@pcp1@dcp2@head_or_tp_rank:3@group:1@"
                            "cache_role:kv@cache_family:c2@layer_id:7@" +
                                hash,
                            &parsed)
             .empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kAscendLabelled);
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
+    EXPECT_EQ(parsed.group_id, std::optional<int64_t>(1));
+    EXPECT_EQ(parsed.cache_role, std::optional<std::string>("kv"));
+    EXPECT_EQ(parsed.cache_family, std::optional<std::string>("c2"));
+    EXPECT_EQ(parsed.layer_id, std::optional<int64_t>(7));
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
 
@@ -1727,8 +1777,11 @@ TEST(VllmObjectKeyParser, AcceptsCurrentAscendCacheMetadataLayouts) {
         "cache_role:kv@cache_family:default@" +
         hash;
     ASSERT_TRUE(ParseVllmObjectKey(key, &parsed).empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kAscendLabelled);
     EXPECT_EQ(parsed.logical_key, key);
     EXPECT_EQ(parsed.namespace_prefix, "model-a");
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002eULL);
 }
@@ -1741,10 +1794,13 @@ TEST(VllmObjectKeyParser, PreservesAscendModelPrefixAcrossRankLayouts) {
                          "@head_or_tp_rank:3@pp_rank:0@group:0@"
                          "cache_role:kv@cache_family:default@" +
                          hash;
-        ParsedSglangObjectKey parsed;
+        ParsedVllmObjectKey parsed;
         const auto error = ParseVllmObjectKey(key, &parsed);
         EXPECT_TRUE(error.empty()) << error;
+        EXPECT_EQ(parsed.format, VllmKeyFormat::kAscendLabelled);
         EXPECT_EQ(parsed.namespace_prefix, "tenant@model@v2");
+        EXPECT_EQ(parsed.physical_model, "tenant@model@v2");
+        EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
         EXPECT_EQ(parsed.logical_key, key);
         EXPECT_EQ(parsed.full_hash, hash);
         EXPECT_EQ(parsed.prefix.value, 46u);
@@ -1758,36 +1814,48 @@ TEST(VllmObjectKeyParser, RejectsMalformedAscendRankPairs) {
     for (const auto* ranks :
          {"pcp0@dcp:1", "pcp:0@dcp1", "pcp:x@dcp:1", "pcp:0@dcp:-1", "dcp1"}) {
         SCOPED_TRACE(ranks);
-        ParsedSglangObjectKey parsed;
+        ParsedVllmObjectKey parsed;
         EXPECT_FALSE(
             ParseVllmObjectKey(std::string("model@") + ranks + suffix, &parsed)
                 .empty());
     }
 }
 
-TEST(VllmObjectKeyParser, AcceptsAscendMetadataAcrossRankLayouts) {
+TEST(VllmObjectKeyParser, AcceptsAscendMetadataAndSeparatesLayerFromRank) {
     const std::string hash(64, 'a');
     for (const auto* ranks : {"pcp0@dcp0", "pcp:0@dcp:0", "dcp:0"}) {
         const auto prefix =
-            std::string("model-a@") + ranks + "@head_or_tp_rank:0@pp_rank:0@";
+            std::string("model-a@") + ranks + "@head_or_tp_rank:5@pp_rank:0@";
         for (const auto& tail : {
                  "group:1@cache_role:kv@cache_family:default@" + hash,
                  "group:0@cache_role:mtp@cache_family:default@" + hash,
                  "group:0@cache_role:kv@cache_family:c2@" + hash,
                  "group:0@cache_role:kv@cache_family:default@layer_id:1@" +
                      hash,
-                 "group:0@cache_role:kv@cache_family:default@" + hash + "@1",
+                 "group:0@cache_role:kv@cache_family:default@" + hash + "@9",
              }) {
             SCOPED_TRACE(prefix + tail);
-            ParsedSglangObjectKey parsed;
+            ParsedVllmObjectKey parsed;
             ASSERT_TRUE(ParseVllmObjectKey(prefix + tail, &parsed).empty());
+            EXPECT_EQ(parsed.format, VllmKeyFormat::kAscendLabelled);
+            EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(5));
             EXPECT_EQ(parsed.full_hash, hash);
             EXPECT_EQ(parsed.logical_key, prefix + tail);
+            if (tail.find("layer_id:1") != std::string::npos) {
+                EXPECT_EQ(parsed.layer_id, std::optional<int64_t>(1));
+            } else if (tail.ends_with("@9")) {
+                EXPECT_EQ(parsed.layer_id, std::optional<int64_t>(9));
+            } else {
+                EXPECT_FALSE(parsed.layer_id.has_value());
+            }
+            if (tail.find("cache_role:mtp") != std::string::npos) {
+                EXPECT_EQ(parsed.cache_role, std::optional<std::string>("mtp"));
+            }
         }
         for (const auto* invalid :
              {"group:x@", "cache_role:@", "cache_family:@", "layer_id:-1@"}) {
             SCOPED_TRACE(prefix + invalid);
-            ParsedSglangObjectKey parsed;
+            ParsedVllmObjectKey parsed;
             EXPECT_FALSE(
                 ParseVllmObjectKey(prefix + invalid + hash, &parsed).empty());
         }
@@ -1796,47 +1864,87 @@ TEST(VllmObjectKeyParser, AcceptsAscendMetadataAcrossRankLayouts) {
 
 TEST(VllmObjectKeyParser, AcceptsCompactAscendLayerwiseLayouts) {
     const std::string hash = "0123456789abcdef000000000000002f";
-    ParsedSglangObjectKey parsed;
+    ParsedVllmObjectKey parsed;
 
     ASSERT_TRUE(ParseVllmObjectKey("model-a@" + hash + "@3", &parsed).empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kCompactGva);
     EXPECT_EQ(parsed.namespace_prefix, "model-a");
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_FALSE(parsed.group_id.has_value());
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
+    EXPECT_FALSE(parsed.layer_id.has_value());
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002fULL);
 
     ASSERT_TRUE(
         ParseVllmObjectKey("model-a@7@" + hash + "@3", &parsed).empty());
+    EXPECT_EQ(parsed.format, VllmKeyFormat::kCompactGva);
     EXPECT_EQ(parsed.namespace_prefix, "model-a@7");
+    EXPECT_EQ(parsed.physical_model, "model-a");
+    EXPECT_EQ(parsed.group_id, std::optional<int64_t>(7));
+    EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
     EXPECT_EQ(parsed.full_hash, hash);
     EXPECT_EQ(parsed.prefix.value, 0x000000000000002fULL);
 }
 
-TEST(VllmObjectKeyParser, AcceptsHybridLayerwiseGroupAndRankNamespaces) {
-    const auto head = "model-a@mooncake_hybrid_v1:" + std::string(64, 'a');
+TEST(VllmObjectKeyParser,
+     AcceptsHybridLayerwiseGroupAndRankNamespacesWithAtInModelName) {
+    const std::string digest(64, 'A');
+    const std::string expected_digest(64, 'a');
     const std::string hash = "0123456789abcdef000000000000002f";
-    ParsedSglangObjectKey parsed;
-    ASSERT_TRUE(
-        ParseVllmObjectKey(head + "@group:2@block:128@" + hash + "@3", &parsed)
-            .empty());
-    EXPECT_EQ(parsed.full_hash, hash);
-    EXPECT_EQ(parsed.prefix.value, 47u);
-    for (const auto& tail : {"@group:2@block:0@", "@group:-1@block:128@"})
+
+    for (const std::string& model : {"model-a", "org@team@model@v2"}) {
+        SCOPED_TRACE(model);
+        const auto head = model + "@mooncake_hybrid_v1:" + digest;
+        ParsedVllmObjectKey parsed;
+        ASSERT_TRUE(
+            ParseVllmObjectKey(head + "@group:2@block:128@" + hash + "@3",
+                               &parsed)
+                .empty());
+        EXPECT_EQ(parsed.format, VllmKeyFormat::kMooncakeHybridV1);
+        EXPECT_EQ(parsed.physical_model, model);
+        EXPECT_EQ(parsed.namespace_prefix, head + "@group:2@block:128");
+        EXPECT_EQ(parsed.hybrid_schema_digest,
+                  std::optional<std::string>(expected_digest));
+        EXPECT_EQ(parsed.group_id, std::optional<int64_t>(2));
+        EXPECT_EQ(parsed.block_tokens, std::optional<int64_t>(128));
+        EXPECT_EQ(parsed.rank_id, std::optional<int64_t>(3));
+        EXPECT_FALSE(parsed.layer_id.has_value());
+        EXPECT_EQ(parsed.full_hash, hash);
+        EXPECT_EQ(parsed.prefix.value, 47u);
+    }
+
+    const auto head = "model-a@mooncake_hybrid_v1:" + expected_digest;
+    ParsedVllmObjectKey parsed;
+    for (const auto& tail :
+         {"@group:2@block:0@", "@group:-1@block:128@", "@group:-0@block:128@",
+          "@group:9223372036854775808@block:128@"}) {
+        SCOPED_TRACE(tail);
         EXPECT_FALSE(
             ParseVllmObjectKey(head + tail + hash + "@3", &parsed).empty());
+    }
     EXPECT_FALSE(
         ParseVllmObjectKey(head + "@group:2@block:128@" + hash + "@-1", &parsed)
             .empty());
+    EXPECT_FALSE(ParseVllmObjectKey(
+                     head + "@group:2@block:128@" + hash +
+                         "@9223372036854775808",
+                     &parsed)
+                     .empty());
 }
 
 TEST(VllmObjectKeyParser, RejectsMalformedNumericMetadata) {
     const std::string hash = "0123456789abcdef000000000000002e";
-    ParsedSglangObjectKey parsed;
-    const std::array<std::string, 6> malformed = {
+    ParsedVllmObjectKey parsed;
+    const std::array<std::string, 8> malformed = {
         "model-a@pcp-x@dcp0@head_or_tp_rank:0@pp_rank:0@" + hash,
         "model-a@pcp0@dcp-1@head_or_tp_rank:0@pp_rank:0@" + hash,
         "model-a@pcp0@dcp0@head_or_tp_rank:x@pp_rank:0@" + hash,
         "model-a@pcp0@dcp0@head_or_tp_rank:0@pp_rank:-1@" + hash,
         "model-a@pcp0@dcp0@head_or_tp_rank:0@group:x@" + hash,
         "model-a@pcp0@dcp0@head_or_tp_rank:0@layer_id:x@" + hash,
+        "model-a@pcp0@dcp0@head_or_tp_rank:0@group:-0@" + hash,
+        "model-a@pcp0@dcp0@head_or_tp_rank:9223372036854775808@" + hash,
     };
     for (const auto& key : malformed) {
         SCOPED_TRACE(key);

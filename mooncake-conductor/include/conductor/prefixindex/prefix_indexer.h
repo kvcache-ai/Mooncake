@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -15,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "conductor/prefixindex/cache_layout.h"
 #include "conductor/prefixindex/types.h"
 
 namespace mooncake::conductor::prefixindex {
@@ -22,7 +25,6 @@ namespace mooncake::conductor::prefixindex {
 class HashStrategy;
 class HybridIndex;
 struct GroupMutation;
-struct SourceLayout;
 
 struct RegistrationResult {
     bool inserted = false;
@@ -30,6 +32,20 @@ struct RegistrationResult {
     bool created_context = false;
     std::string error;
 };
+
+struct ObservedVllmGroup {
+    int64_t group_idx = 0;
+    std::optional<std::string> spec_kind;
+    int64_t block_size = 0;
+    std::optional<int64_t> sliding_window;
+};
+
+// Optional callbacks to keep prefixindex decoupled from kvevent key parsers.
+using ExtractStoreGroupIdFn =
+    std::function<std::optional<int64_t>(const std::string& object_id)>;
+using ParseSglangStoredObjectFn = std::function<bool(
+    const std::string& object_id, std::string* namespace_prefix,
+    std::string* component_suffix, ProjectedPrefix* prefix)>;
 
 // Compact inline-first interleaved bitset across the 3 per-engine storage
 // tiers (device, cpu_local, disk_engine), indexed by dense per-context engine
@@ -238,17 +254,29 @@ struct ContextState {
                           size_t block_limit = kDefaultMaxBlocks);
 
     // Lock order is global context-map mutex, then this mutex. Code holding
-    // this mutex must never reacquire the global mutex.
+    // this mutex must never reacquire the global mutex. Keep mutex isolated on
+    // its own cache line so multi-core shared_lock traffic never false-shares
+    // with the hot query-read fields below.
     mutable std::shared_mutex mutex;
-    const HashProfile profile;
+
+    // Hot query-read fields, read-only in steady state:
+    alignas(64) const HashProfile profile;
     // Cached immutable HashStrategy instances for kRaw queries (untagged and
     // tagged vLLM extra-key formats), avoiding per-query profile validation
     // and root-digest hex decoding.
     std::shared_ptr<const HashStrategy> raw_strategy_untagged;
     std::shared_ptr<const HashStrategy> raw_strategy_tagged;
+    // Allocated only for contexts requiring grouped KV matching. Must only be
+    // read or written while holding mutex; once non-null, never reset/replaced.
+    // Kept adjacent to hot query-read fields to avoid an extra cache-line fetch
+    // on the ordinary Full-KV fast path.
+    std::shared_ptr<HybridIndex> hybrid;
     // Set by the first engine registration with a detected version; queries
     // use kUntagged until then.
     std::optional<VllmExtraKeyFormat> extra_key_format;
+    // True while an SGLang cold-start HTTP /server_info probe is retrying;
+    // keeps Query fail-closed without prematurely allocating hybrid.
+    bool sglang_probe_pending = false;
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
@@ -272,11 +300,24 @@ struct ContextState {
     const size_t max_blocks;
     // Cumulative number of entries removed by capacity eviction.
     int64_t evicted_by_capacity = 0;
-    // Allocated only for contexts requiring grouped KV matching.
-    std::shared_ptr<HybridIndex> hybrid;
-    // Set before erasing an empty context from the map. Writers holding an old
-    // shared_ptr must treat it as unregistered instead of mutating it.
-    bool retired = false;
+    // Monotonically incremented under unique_lock(mutex) whenever hybrid or its
+    // layout/source_layout changes; handlers poll with acquire loads.
+    std::atomic<uint64_t> layout_version{0};
+    // Set before erasing or replacing a context from contexts_. Writers holding
+    // an old shared_ptr must re-check under unique_lock(mutex) before mutating.
+    std::atomic<bool> retired{false};
+    // False when created provisionally by early Store events before any engine
+    // registered; the first engine registration confirms or replaces it.
+    bool profile_confirmed_by_engine = true;
+    // Shared storage domains readable by engines registered in this context.
+    std::set<std::string> default_readable_domains{"context-default"};
+    // Distinct Mooncake source_streams that have written to this context.
+    std::set<std::string> mooncake_streams;
+    // First observed Mooncake hybrid_schema_digest, if any.
+    std::optional<std::string> active_schema_digest;
+    // Observed vLLM /metrics mamba_cache_mode values across engines.
+    std::optional<std::string> observed_mamba_cache_mode;
+    bool any_non_align_mamba = false;
 };
 
 // Returns the cached immutable kRaw HashStrategy on `state` for `format`,
@@ -336,11 +377,6 @@ class PrefixCacheTable {
                            const HashProfile& profile,
                            std::shared_ptr<const CacheLayout> layout,
                            bool* created_context = nullptr);
-    std::string ActivateDeployment(const ContextKey& context,
-                                   const HashProfile& profile,
-                                   const SourceLayout& binding,
-                                   const std::string& instance, int64_t rank);
-    bool GetDeployment(const ContextKey& context, SourceLayout* binding) const;
     std::string ValidateProfileBinding(
         const ContextKey& context, const HashProfile& profile,
         std::shared_ptr<const CacheLayout> layout = nullptr) const;
@@ -348,6 +384,71 @@ class PrefixCacheTable {
                            const std::string& instance_id, int64_t dp_rank);
     // Erases the context if no engine is registered and no entry is indexed.
     void DiscardUnusedContext(const ContextKey& context);
+
+    bool GetContextLayoutSnapshot(
+        const ContextKey& context, uint64_t* version, bool* is_hybrid,
+        SourceLayout* layout,
+        std::shared_ptr<ContextState>* out_state = nullptr) const;
+
+    // Applies dynamically observed vLLM GPU groups, upgrading Ordinary->Hybrid
+    // or lazily extending slots, confirming provisional groups, promoting
+    // spans, or fail-closing on unsupported/conflicting policies.
+    std::string ObserveVllmGroups(
+        const ContextKey& context, const HashProfile& profile,
+        const std::vector<ObservedVllmGroup>& groups,
+        bool require_metrics_for_mamba, SourceLayout* out_layout,
+        uint64_t* out_version,
+        const ExtractStoreGroupIdFn& extract_store_group_id = {});
+
+    // Ensures a context exists for an incoming Mooncake Store event (creating
+    // an engine-unconfirmed context only when allow_create_unconfirmed is true
+    // for the subscription's own configured context), validates profile
+    // compatibility and records source_stream.
+    std::string EnsureMooncakeContext(const ContextKey& context,
+                                      const HashProfile& profile,
+                                      const std::string& source_stream,
+                                      bool* is_hybrid, SourceLayout* out_layout,
+                                      uint64_t* out_version,
+                                      bool allow_create_unconfirmed = false);
+
+    // Ensures a provisional Store group slot exists for group_id, upgrading
+    // Ordinary->HybridProvisional or O(1)-extending an active dynamic layout.
+    // Creates an engine-unconfirmed context only when allow_create_unconfirmed
+    // is true.
+    std::string EnsureProvisionalStoreGroup(
+        const ContextKey& context, const HashProfile& profile,
+        const std::string& source_stream, int64_t group_id,
+        const std::optional<std::string>& schema_digest,
+        const std::optional<int64_t>& block_tokens, SourceLayout* out_layout,
+        uint64_t* out_version,
+        const ExtractStoreGroupIdFn& extract_store_group_id = {},
+        bool allow_create_unconfirmed = false);
+
+    // Transitions a context monotonically to HybridUnavailable and clears its
+    // indexed blocks.
+    std::string FailCloseContext(const ContextKey& context,
+                                 const HashProfile& profile,
+                                 const std::string& reason,
+                                 uint64_t* out_version = nullptr);
+
+    // Applies the result of an asynchronous SGLang /server_info probe.
+    std::string ApplySglangProbeResult(
+        const ContextKey& context, const HashProfile& profile,
+        const std::optional<SourceLayout>& source_layout,
+        const std::optional<std::string>& fail_closed_reason,
+        bool probe_exhausted_fallback,
+        const ParseSglangStoredObjectFn& parse_sglang_object = {});
+
+    // Applies the result of an asynchronous vLLM /version + /metrics probe.
+    // Returns a non-empty error string on extra_key_format conflict (after
+    // fail-closing the context) so the caller can stop the conflicting source.
+    std::string ApplyVllmProbeResult(
+        const ContextKey& context,
+        std::optional<VllmExtraKeyFormat> extra_key_format,
+        std::optional<std::string> mamba_cache_mode, bool any_non_align_mamba);
+
+    void UnregisterMooncakeStream(const ContextKey& context,
+                                  const std::string& source_stream);
 
     std::string StoreEngine(const EngineMutation& mutation);
     std::string RemoveEngine(const EngineMutation& mutation);

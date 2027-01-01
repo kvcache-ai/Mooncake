@@ -3,9 +3,11 @@
 // Test-only accessors for EventManager internals. Shared by
 // event_manager_test.cpp and concurrency_test.cpp.
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "conductor/kvevent/event_manager.h"
 
@@ -14,19 +16,30 @@ namespace mooncake::conductor::kvevent {
 class EventManagerTestPeer {
    public:
     static std::pair<bool, std::string> Subscribe(
-        EventManager& mgr, const common::ServiceConfig& svc) {
+        EventManager& mgr, const common::ServiceConfig& svc,
+        const EngineProbeInfo* probe = nullptr) {
         std::unique_lock lock(mgr.mu_);
-        return mgr.SubscribeToService(svc);
+        return mgr.SubscribeToService(svc, probe);
     }
 
     static std::pair<bool, std::string> Register(
-        EventManager& mgr, const common::ServiceConfig& svc) {
+        EventManager& mgr, const common::ServiceConfig& svc,
+        const EngineProbeInfo* probe = nullptr) {
         std::unique_lock lock(mgr.mu_);
-        auto result = mgr.SubscribeToService(svc);
+        auto result = mgr.SubscribeToService(svc, probe);
         if (result.first) {
             mgr.services_.push_back(svc);
         }
         return result;
+    }
+
+    static void SetProbeRetrySchedule(
+        EventManager& mgr, std::vector<std::chrono::milliseconds> delays,
+        std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mgr.mu_);
+        std::lock_guard probe_lock(mgr.probe_mu_);
+        mgr.probe_retry_delays_ = std::move(delays);
+        mgr.probe_retry_timeout_ = timeout;
     }
 
     static std::pair<bool, std::string> Unsubscribe(

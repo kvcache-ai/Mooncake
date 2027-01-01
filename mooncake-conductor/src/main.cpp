@@ -52,14 +52,19 @@ int main(int argc, char** argv) {
     // the config file may override it, and 0 disables capacity eviction.
     size_t max_blocks_per_context =
         mooncake::conductor::prefixindex::kDefaultMaxBlocks;
+    mooncake::conductor::kvevent::ConductorRuntimeOptions runtime_options;
     auto config = mooncake::conductor::kvevent::ParseConfig(
-        &http_server_port, &rpc_server_port, &max_blocks_per_context);
+        &http_server_port, &rpc_server_port, &max_blocks_per_context,
+        &runtime_options);
     LOG(INFO) << "Prefix index capacity max_blocks_per_context="
               << max_blocks_per_context
-              << (max_blocks_per_context == 0 ? " (unlimited)" : "");
+              << (max_blocks_per_context == 0 ? " (unlimited)" : "")
+              << " require_vllm_metrics_for_mamba="
+              << runtime_options.require_vllm_metrics_for_mamba
+              << " require_sglang_server_info="
+              << runtime_options.require_sglang_server_info;
 
-    const auto versions =
-        mooncake::conductor::kvevent::ProbeEngineVersions(config);
+    const auto probes = mooncake::conductor::kvevent::ProbeEngines(config);
     std::vector<mooncake::conductor::common::ServiceConfig> services;
     services.reserve(config.size());
     for (auto& entry : config) {
@@ -67,7 +72,7 @@ int main(int argc, char** argv) {
     }
     mooncake::conductor::kvevent::EventManager manager(
         std::move(services), http_server_port, rpc_server_port,
-        max_blocks_per_context);
+        max_blocks_per_context, runtime_options);
 
     if (!manager.StartHTTPServer()) {
         LOG(ERROR) << "Failed to start HTTP server";
@@ -79,7 +84,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    manager.Start(versions);
+    manager.Start(probes);
 
     std::signal(SIGINT, HandleSignal);
     std::signal(SIGTERM, HandleSignal);

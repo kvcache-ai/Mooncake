@@ -1,170 +1,27 @@
 #include "conductor/prefixindex/layout_parser.h"
 
-#include <json/json.h>
-
-#include <algorithm>
-#include <memory>
-#include <set>
 #include <string>
 
 namespace mooncake::conductor::prefixindex {
 namespace {
 
-bool IsLayerwiseNamespace(std::string_view prefix, const std::string& group,
-                          int64_t block_tokens) {
-    constexpr std::string_view head = "mooncake_hybrid_v1:";
-    const auto tail =
-        "@group:" + group + "@block:" + std::to_string(block_tokens) + "@";
-    if (prefix.size() != head.size() + 64 + tail.size() ||
-        !prefix.starts_with(head) || !prefix.ends_with(tail))
-        return false;
-    const auto digest = prefix.substr(head.size(), 64);
-    return std::all_of(digest.begin(), digest.end(), [](char ch) {
-        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
-               (ch >= 'A' && ch <= 'F');
-    });
+bool KindMatchesDeclared(std::string_view declared, std::string_view actual) {
+    if (declared == actual) return true;
+    if (IsVllmWindowKind(declared)) return IsVllmWindowKind(actual);
+    if (IsVllmFullAttentionKind(declared))
+        return IsVllmFullAttentionKind(actual);
+    return false;
 }
 
 }  // namespace
 
-std::string ResolveVllmDeployment(const common::ServiceConfig& service,
-                                  std::string_view declaration,
-                                  SourceLayout* result) {
-    const auto* model = FindModelCacheSpec(service.model_name);
-    if (!result || !model || !model->checkpoints || model->sliding_window ||
-        service.publisher_kind != common::PublisherKind::kVllm ||
-        service.hash_profile.strategy != "vllm_v1")
-        return "unsupported vLLM deployment/model";
-    if (declaration.empty() || declaration.size() > 65536)
-        return "cache layout declaration must contain at most 65536 bytes";
-    Json::CharReaderBuilder builder;
-    builder["rejectDupKeys"] = true;
-    builder["failIfExtra"] = true;
-    Json::Value root;
-    std::string error;
-    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    if (!reader->parse(declaration.data(),
-                       declaration.data() + declaration.size(), &root,
-                       &error) ||
-        !root.isObject())
-        return "invalid cache layout JSON";
-    auto positive = [](const Json::Value& value) {
-        return value.isInt64() && value.asInt64() > 0;
-    };
-    if (!root["format"].isString() ||
-        root["format"].asString() != "ascend-store-v1" ||
-        !root["model_name"].isString() || !positive(root["hash_unit_tokens"]) ||
-        root["hash_unit_tokens"].asInt64() != service.block_size ||
-        !positive(root["alignment_tokens"]) ||
-        !root["storage_domain"].isString() ||
-        root["storage_domain"].asString().empty() ||
-        !root["groups"].isArray() || root["groups"].empty() ||
-        root["groups"].size() > 128)
-        return "invalid deployment identity or geometry";
-    const bool layerwise = root.isMember("object_key_format");
-    if (layerwise && root["object_key_format"] != "mooncake-layerwise-v1")
-        return "unsupported deployment object key format";
-    auto layout = std::make_shared<CacheLayout>();
-    layout->id = std::string(model->name);
-    layout->hash_unit_tokens = service.block_size;
-    layout->alignment_tokens = root["alignment_tokens"].asInt64();
-    // GLM-Next's private Indexer K-pool tail is regenerated at pool-aligned
-    // boundaries, not a persisted checkpoint. Never infer this for other rings.
-    if (model->token_compression && (root["transient_alignment_tokens"] != 4 ||
-                                     layout->alignment_tokens % 4 != 0))
-        return "GLM Flash requires verified pool-aligned tail recovery";
-    SourceLayout binding;
-    binding.source = LayoutSource::kVllmAnnouncement;
-    binding.layout = layout;
-    binding.storage_domain = root["storage_domain"].asString();
-    binding.readable_domains.insert(binding.storage_domain);
-    const auto declared_model = root["model_name"].asString();
-    if (!declared_model.empty()) {
-        binding.physical_model_name = declared_model;
-    } else if (layerwise) {
-        return "layerwise deployment requires a physical model name";
-    }
-    bool checkpoint = false, dense = false;
-    std::set<std::pair<std::string, std::string>> namespaces;
-    for (const auto& item : root["groups"]) {
-        if (!item.isObject() || !item["group_idx"].isInt64() ||
-            item["group_idx"].asInt64() < 0 || !item["kind"].isString() ||
-            !positive(item["block_tokens"]) ||
-            !item["key_prefixes"].isArray() || item["key_prefixes"].empty() ||
-            item["key_prefixes"].size() > 256)
-            return "invalid cache group declaration";
-        const auto id = item["group_idx"].asInt64();
-        const auto slot = layout->groups.size();
-        if (!binding.groups.emplace(id, slot).second)
-            return "duplicate deployment group";
-        CacheGroupLayout group;
-        group.id = std::to_string(id);
-        group.event_kind = item["kind"].asString();
-        group.block_tokens = item["block_tokens"].asInt64();
-        group.alignment_tokens = group.block_tokens;
-        if (group.event_kind == "mamba") {
-            if (item["mamba_cache_mode"] != "align")
-                return "only aligned KDA checkpoints are supported";
-            group.match = MatchPolicy::kCheckpoint;
-            checkpoint = true;
-        } else if (group.event_kind == "full_attention" ||
-                   group.event_kind == "mla_attention") {
-            group.match = MatchPolicy::kDense;
-            dense = true;
-        } else {
-            return "unsupported group recovery policy";
-        }
-        group.parts.clear();
-        const auto& suffixes = item["key_suffixes"];
-        if (layerwise ? (!suffixes.isArray() ||
-                         suffixes.size() != item["key_prefixes"].size())
-                      : item.isMember("key_suffixes"))
-            return "object suffixes conflict with deployment key format";
-        for (Json::ArrayIndex part_id = 0;
-             part_id < item["key_prefixes"].size(); ++part_id) {
-            const auto& part = item["key_prefixes"][part_id];
-            if (!part.isString()) return "invalid object namespace";
-            const auto prefix = part.asString();
-            const auto separator = prefix.find('@');
-            if (separator == 0 || separator == std::string::npos)
-                return "missing physical model in object namespace";
-            const auto key_model =
-                std::string_view(prefix).substr(0, separator);
-            // Whole-key producers may declare an empty basename for a model
-            // path ending in '/'. Every group and shard must still agree.
-            if (!binding.physical_model_name)
-                binding.physical_model_name.emplace(key_model);
-            if (key_model != *binding.physical_model_name)
-                return "object namespace conflicts with physical model name";
-            if (layerwise && !suffixes[part_id].isString())
-                return "invalid layerwise object suffix";
-            const auto suffix = layerwise ? suffixes[part_id].asString() : "";
-            const bool valid_namespace =
-                layerwise
-                    ? IsLayerwiseNamespace(
-                          std::string_view(prefix).substr(separator + 1),
-                          group.id, group.block_tokens) &&
-                          suffix == "@" + std::to_string(part_id)
-                    : prefix.find("@group:" + group.id + "@") !=
-                              std::string::npos &&
-                          prefix.find("@cache_role:kv@") != std::string::npos;
-            if (prefix.size() > 1024 || !prefix.ends_with('@') ||
-                !valid_namespace || !namespaces.emplace(prefix, suffix).second)
-                return "invalid or duplicate object namespace";
-            binding.objects.push_back({.key_prefix = prefix,
-                                       .key_suffix = suffix,
-                                       .group = slot,
-                                       .part = group.parts.size()});
-            group.parts.push_back(prefix + suffix);
-        }
-        layout->groups.push_back(std::move(group));
-    }
-    if (!checkpoint || !dense)
-        return "hybrid deployment must declare dense and checkpoint groups";
-    if (auto validation = ValidateCacheLayout(*layout); !validation.empty())
-        return validation;
-    *result = std::move(binding);
-    return "";
+bool IsVllmFullAttentionKind(std::string_view kind) {
+    return kind == "full_attention" || kind == "mla_attention" ||
+           kind == "sink_full_attention";
+}
+
+bool IsVllmWindowKind(std::string_view kind) {
+    return kind == "sliding_window" || kind == "sliding_window_mla";
 }
 
 std::string ValidateVllmGroup(std::optional<int64_t> group) {
@@ -202,9 +59,7 @@ std::string ValidateVllmStoredAssertions(const zmq::VllmStoredEvent& event,
     // MLA shares the full-attention prefix lifecycle. Static sink blocks are
     // separate from request blocks and do not participate in their events.
     if (event.kv_cache_spec_kind.has_value() &&
-        *event.kv_cache_spec_kind != "full_attention" &&
-        *event.kv_cache_spec_kind != "mla_attention" &&
-        *event.kv_cache_spec_kind != "sink_full_attention") {
+        !IsVllmFullAttentionKind(*event.kv_cache_spec_kind)) {
         return "unsupported kv_cache_spec_kind assertion: " +
                *event.kv_cache_spec_kind;
     }
@@ -218,16 +73,11 @@ std::string ValidateVllmGroupedStoredAssertions(
     const zmq::VllmStoredEvent& event, const common::ServiceConfig& service,
     const CacheLayout& layout, const CacheGroupLayout& group,
     StorageTier tier) {
-    if (group.trailing_blocks > 0) {
-        const int64_t expected =
-            group.window_tokens > 0
-                ? (group.window_tokens - 1) / group.block_tokens +
-                      ((group.window_tokens - 1) % group.block_tokens != 0)
-                : -1;
-        if (expected < 0 ||
-            group.trailing_blocks != std::max<int64_t>(1, expected))
-            return "retained-page policy is not a native vLLM sliding window";
-    }
+    if (group.trailing_blocks > 0 &&
+        (group.window_tokens <= 0 ||
+         group.trailing_blocks != RequiredWindowTrailingBlocks(
+                                      group.window_tokens, group.block_tokens)))
+        return "retained-page policy is not a native vLLM sliding window";
     if (event.block_size <= 0)
         return "placeholder event cannot prove cache residency";
     // Native vLLM also advertises fine-grained aliases for an existing dense
@@ -240,6 +90,10 @@ std::string ValidateVllmGroupedStoredAssertions(
     if (group.match != MatchPolicy::kCheckpoint &&
         event.block_size != group.block_tokens && !dense_alias)
         return "event block_size conflicts with group logical span";
+    if (group.match == MatchPolicy::kCheckpoint &&
+        (event.block_size > kMaxBlockTokens ||
+         event.block_size % layout.hash_unit_tokens != 0))
+        return "checkpoint block_size must align with producer hash unit";
     const auto lora_name = event.lora_name.value_or("");
     if (lora_name != service.lora_name ||
         (event.lora_id && (*event.lora_id <= 0 || lora_name.empty())))
@@ -247,12 +101,12 @@ std::string ValidateVllmGroupedStoredAssertions(
     if (event.kv_cache_spec_kind) {
         const auto& kind = *event.kv_cache_spec_kind;
         const bool accepted =
-            !group.event_kind.empty()                 ? kind == group.event_kind
+            !group.event_kind.empty()
+                ? KindMatchesDeclared(group.event_kind, kind)
             : group.match == MatchPolicy::kCheckpoint ? kind == "mamba"
             : group.match == MatchPolicy::kWindow
-                ? kind == "sliding_window"
-                : (kind == "full_attention" || kind == "mla_attention" ||
-                   kind == "sink_full_attention");
+                ? IsVllmWindowKind(kind)
+                : IsVllmFullAttentionKind(kind);
         if (!accepted) return "event kind conflicts with group match policy";
     }
     if (event.kv_cache_spec_sliding_window &&

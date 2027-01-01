@@ -17,6 +17,11 @@ struct StaticServiceConfig {
     std::optional<std::string> engine_http_base_url;
 };
 
+struct ConductorRuntimeOptions {
+    bool require_vllm_metrics_for_mamba = false;
+    bool require_sglang_server_info = false;
+};
+
 // Loads the static service list from CONDUCTOR_CONFIG_PATH (default
 // ~/.mooncake/conductor_config.json).
 //  - .yaml and .yml use YAML, other paths use JSON/JSONC;
@@ -32,8 +37,13 @@ struct StaticServiceConfig {
 //    max_blocks_per_context field; an absent field keeps the caller's
 //    incoming value, 0 disables capacity eviction, and a negative or
 //    non-integer value logs an error and exits(1).
+//  - *runtime_options (when non-null) is updated from optional boolean fields
+//    require_vllm_metrics_for_mamba and require_sglang_server_info; absent
+//    fields keep the caller's incoming values, while non-boolean values log
+//    an error and exit(1).
 std::vector<StaticServiceConfig> ParseConfig(
     int* http_server_port, int* rpc_server_port,
-    size_t* max_blocks_per_context = nullptr);
+    size_t* max_blocks_per_context = nullptr,
+    ConductorRuntimeOptions* runtime_options = nullptr);
 
 }  // namespace mooncake::conductor::kvevent

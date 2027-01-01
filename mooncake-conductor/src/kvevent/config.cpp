@@ -235,9 +235,9 @@ bool ParseCacheGroup(const Json::Value& raw,
 
 }  // namespace
 
-std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
-                                             int* rpc_server_port,
-                                             size_t* max_blocks_per_context) {
+std::vector<StaticServiceConfig> ParseConfig(
+    int* http_server_port, int* rpc_server_port, size_t* max_blocks_per_context,
+    ConductorRuntimeOptions* runtime_options) {
     const std::string config_path =
         common::LoadEnv("CONDUCTOR_CONFIG_PATH", DefaultConductorConfigPath());
 
@@ -279,6 +279,28 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
         }
         *max_blocks_per_context = static_cast<size_t>(parsed);
     }
+
+    const auto parse_optional_bool = [&](const char* field, bool* out) {
+        if (!cfg.isMember(field)) {
+            return;
+        }
+        if (!cfg[field].isBool()) {
+            LOG(ERROR) << "Invalid " << field << "; expected a boolean";
+            std::exit(1);
+        }
+        if (out != nullptr) {
+            *out = cfg[field].asBool();
+        }
+    };
+    parse_optional_bool(
+        "require_vllm_metrics_for_mamba",
+        runtime_options != nullptr
+            ? &runtime_options->require_vllm_metrics_for_mamba
+            : nullptr);
+    parse_optional_bool(
+        "require_sglang_server_info",
+        runtime_options != nullptr ? &runtime_options->require_sglang_server_info
+                                   : nullptr);
 
     std::vector<StaticServiceConfig> services;
     const Json::Value& instances = cfg["kvevent_instance"];

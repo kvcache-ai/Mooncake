@@ -115,7 +115,6 @@ const std::set<std::string_view> kVllmFields = {
     "group_idx",
     "kv_cache_spec_kind",
     "kv_cache_spec_sliding_window",
-    "kv_cache_layout",
     "lookahead_token_ids",
 };
 
@@ -206,9 +205,7 @@ ValueResult<VllmEvent> ParseVllmEvent(const object& raw) {
                            &event.kv_cache_spec_kind, &error) ||
             !ParseOptional(reader, "kv_cache_spec_sliding_window",
                            ParseNullableInt64,
-                           &event.kv_cache_spec_sliding_window, &error) ||
-            !ParseOptional(reader, "kv_cache_layout", ParseNullableString,
-                           &event.kv_cache_layout, &error)) {
+                           &event.kv_cache_spec_sliding_window, &error)) {
             return ValueResult<VllmEvent>::Err(error);
         }
         if (const object* extra_keys = reader.Get("extra_keys");

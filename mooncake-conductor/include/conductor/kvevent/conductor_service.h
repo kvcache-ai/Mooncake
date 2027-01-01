@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,12 @@ class ConductorService {
 
     tl::expected<RegisterResult, ErrorCode> Register(
         const common::ServiceConfig& config);
+    // Registration path used by HTTP /register when optional
+    // engine_http_base_url is supplied. Probes the engine endpoint before
+    // acquiring EventManager::mu_ without modifying the ServiceConfig ABI.
+    tl::expected<RegisterResult, ErrorCode> RegisterWithMetadata(
+        const common::ServiceConfig& config,
+        std::optional<std::string> engine_http_base_url);
     tl::expected<UnregisterResult, ErrorCode> Unregister(
         const std::string& instance_id, const std::string& tenant_id,
         int dp_rank);

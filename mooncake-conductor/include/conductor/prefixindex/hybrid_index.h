@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "conductor/prefixindex/cache_layout.h"
@@ -37,13 +38,17 @@ struct GroupMutation {
 // contexts do not allocate this index or add fields to BlockPresence.
 class HybridIndex {
    public:
-    explicit HybridIndex(std::shared_ptr<const CacheLayout> layout)
-        : layout_(std::move(layout)) {}
+    explicit HybridIndex(std::shared_ptr<const CacheLayout> layout,
+                         SourceLayout source_layout = {});
 
     const CacheLayout& Layout() const { return *layout_; }
-    std::string ActivateDeployment(const SourceLayout& binding,
-                                   const std::string& instance, int64_t rank);
-    std::optional<SourceLayout> Deployment() const { return deployment_; }
+    std::shared_ptr<const CacheLayout> LayoutPtr() const { return layout_; }
+    const SourceLayout& CurrentSourceLayout() const { return source_layout_; }
+    void UpdateLayout(std::shared_ptr<const CacheLayout> layout,
+                      SourceLayout source_layout);
+    void UpdateAllReaderDomains(const std::set<std::string>& domains);
+    void ClearAll();
+
     std::string Register(const std::string& instance, int64_t rank,
                          const std::set<std::string>& readable_domains);
     void Unregister(const std::string& instance, int64_t rank);
@@ -82,7 +87,7 @@ class HybridIndex {
         auto operator<=>(const ReplicaKey&) const = default;
     };
     struct Replica {
-        std::vector<std::set<std::string>> parts;
+        std::vector<std::unordered_set<std::string>> parts;
         size_t present_parts = 0;
     };
     struct PrefixState {
@@ -97,10 +102,11 @@ class HybridIndex {
     void Erase(DomainPrefix prefix);
     uint8_t Presence(ProjectedPrefix prefix, HashDomain domain, size_t group,
                      const std::string& instance, int64_t rank,
-                     const std::set<std::string>& domains) const;
+                     const std::set<std::string>& domains,
+                     size_t expected_parts) const;
 
     std::shared_ptr<const CacheLayout> layout_;
-    std::optional<SourceLayout> deployment_;
+    SourceLayout source_layout_;
     std::map<std::pair<std::string, int64_t>, std::set<std::string>> readers_;
     std::unordered_map<DomainPrefix, PrefixState, DomainPrefixHash> blocks_;
     std::list<DomainPrefix> write_order_;

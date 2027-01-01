@@ -2,6 +2,7 @@
 
 #include "conductor/client/types.h"
 #include "conductor/kvevent/conductor_service.h"
+#include "conductor/kvevent/object_key_parser.h"
 #include "conductor/kvevent/rpc_service.h"
 #include "http_body_limit.h"
 #include "integer_parser.h"
@@ -576,13 +577,23 @@ bool ParseQueryMsgpackRequest(coro_http_request& req, coro_http_response& resp,
     return true;
 }
 
-bool ParseServiceConfigRequest(const msgpack::object_map& body,
-                               coro_http_response& resp,
-                               common::ServiceConfig* service) {
+bool ParseServiceConfigRequest(
+    const msgpack::object_map& body, coro_http_response& resp,
+    common::ServiceConfig* service,
+    std::optional<std::string>* engine_http_base_url) {
     static const std::set<std::string> kAllowedFields = {
-        "block_size",      "cache_group", "dp_rank",   "endpoint",
-        "hash_profile",    "instance_id", "lora_name", "modelname",
-        "replay_endpoint", "tenant_id",   "type"};
+        "block_size",
+        "cache_group",
+        "dp_rank",
+        "endpoint",
+        "engine_http_base_url",
+        "hash_profile",
+        "instance_id",
+        "lora_name",
+        "modelname",
+        "replay_endpoint",
+        "tenant_id",
+        "type"};
     std::string publisher_type;
     if (!RejectUnknownFields(body, kAllowedFields, resp) ||
         !RequiredString(body, "endpoint", resp, &service->endpoint) ||
@@ -610,6 +621,26 @@ bool ParseServiceConfigRequest(const msgpack::object_map& body,
     service->publisher_kind = *publisher_kind;
     if (service->tenant_id.empty()) {
         service->tenant_id = "default";
+    }
+
+    if (engine_http_base_url != nullptr) {
+        engine_http_base_url->reset();
+        const msgpack::object* url_value =
+            MapFind(body, "engine_http_base_url");
+        if (url_value != nullptr && url_value->type != msgpack::type::NIL) {
+            if (url_value->type != msgpack::type::STR) {
+                HttpValidationError(
+                    resp, "invalid_type",
+                    "engine_http_base_url must be a string or null",
+                    "engine_http_base_url");
+                return false;
+            }
+            // Match static config.cpp: ignore engine_http_base_url for
+            // Mooncake Store subscriptions.
+            if (service->publisher_kind != common::PublisherKind::kMooncake) {
+                *engine_http_base_url = std::string(ObjectStr(*url_value));
+            }
+        }
     }
 
     const msgpack::object* dp_rank_value = MapFind(body, "dp_rank");
@@ -784,18 +815,19 @@ std::string MakeServiceKey(const std::string& instance_id,
 
 EventManager::EventManager(std::vector<common::ServiceConfig> services,
                            int http_server_port, int rpc_server_port,
-                           size_t max_blocks_per_context)
+                           size_t max_blocks_per_context,
+                           ConductorRuntimeOptions runtime_options)
     : indexer_(max_blocks_per_context),
       services_(std::move(services)),
       http_server_port_(http_server_port),
       rpc_server_port_(rpc_server_port),
+      runtime_options_(runtime_options),
       service_(std::make_unique<ConductorService>(*this)) {}
 
 EventManager::~EventManager() { Stop(); }
 
 bool EventManager::IsStopped() {
-    std::shared_lock lock(mu_);
-    return stopped_;
+    return stopped_.load(std::memory_order_acquire);
 }
 
 std::optional<EngineVersionInfo> EventManager::GetEngineVersion(
@@ -804,8 +836,9 @@ std::optional<EngineVersionInfo> EventManager::GetEngineVersion(
         instance_id, tenant_id.empty() ? "default" : tenant_id, dp_rank);
     std::shared_lock lock(mu_);
     const auto service = active_configs_.find(key);
-    if (stopped_ || service == active_configs_.end() ||
-        unregistering_.contains(key) || cleanup_quarantined_.contains(key)) {
+    if (stopped_.load(std::memory_order_acquire) ||
+        service == active_configs_.end() || unregistering_.contains(key) ||
+        cleanup_quarantined_.contains(key)) {
         return std::nullopt;
     }
     if (const auto version = engine_versions_.find(key);
@@ -816,6 +849,14 @@ std::optional<EngineVersionInfo> EventManager::GetEngineVersion(
 }
 
 void EventManager::Start(const EngineVersionSnapshot& versions) {
+    EngineProbeSnapshot probes;
+    for (const auto& [key, info] : versions) {
+        probes.try_emplace(key, EngineProbeInfo{.version = info});
+    }
+    StartWithProbes(probes);
+}
+
+void EventManager::StartWithProbes(const EngineProbeSnapshot& probes) {
     LOG(INFO) << "Starting KV Event Manager...";
 
     std::vector<common::ServiceConfig> services_snapshot;
@@ -828,17 +869,17 @@ void EventManager::Start(const EngineVersionSnapshot& versions) {
     // Release the lock between services so HTTP work can make progress.
     size_t failure_count = 0;
     for (const auto& svc : services_snapshot) {
-        const auto version =
-            versions.empty()
-                ? versions.end()
-                : versions.find({MakeServiceKey(svc.instance_id, svc.tenant_id,
-                                                svc.dp_rank),
-                                 svc.endpoint, svc.publisher_kind});
+        const auto probe =
+            probes.empty()
+                ? probes.end()
+                : probes.find({MakeServiceKey(svc.instance_id, svc.tenant_id,
+                                              svc.dp_rank),
+                               svc.endpoint, svc.publisher_kind});
         std::pair<bool, std::string> result;
         {
             std::unique_lock lock(mu_);
             result = SubscribeToService(
-                svc, version == versions.end() ? nullptr : &version->second);
+                svc, probe == probes.end() ? nullptr : &probe->second);
         }
         if (!result.second.empty()) {
             LOG(ERROR) << "Failed to initiate subscription service_type="
@@ -858,15 +899,23 @@ void EventManager::Start(const EngineVersionSnapshot& versions) {
 void EventManager::Stop() {
     {
         std::unique_lock lock(mu_);
-        if (stopped_) {
+        if (stopped_.load(std::memory_order_acquire)) {
             stop_cv_.wait(lock, [this] { return stop_complete_; });
             return;
         }
-        stopped_ = true;
+        stopped_.store(true, std::memory_order_release);
+        active_epochs_.clear();
         for (const auto& [unused_key, handler] : handlers_) {
             (void)unused_key;
             handler->MarkUnavailable();
         }
+        {
+            std::lock_guard probe_lock(probe_mu_);
+            probe_stopping_ = true;
+            pending_probes_.clear();
+        }
+        probe_thread_.request_stop();
+        probe_cv_.notify_all();
     }
 
     LOG(INFO) << "Stopping Conductor KV Event Manager.....";
@@ -881,6 +930,13 @@ void EventManager::Stop() {
         LOG(INFO) << "Shutting down RPC server";
         rpc_server_->stop();
         rpc_server_.reset();
+    }
+
+    // Join the cold-start probe retry worker outside mu_ so an in-flight
+    // callback acquiring mu_ cannot deadlock. stop_token + condition_variable
+    // ensures 0 ms wakeup when sleeping between retries.
+    if (probe_thread_.joinable()) {
+        probe_thread_.join();
     }
 
     // Stop all ZMQ clients. Collect them under the lock but Stop()
@@ -912,53 +968,244 @@ void EventManager::Stop() {
     stop_cv_.notify_all();
 }
 
-void EventManager::PropagateDeployment(
-    const prefixindex::ContextKey& context,
-    const prefixindex::SourceLayout& binding) {
-    std::vector<std::shared_ptr<KVEventHandler>> selected;
-    {
-        std::shared_lock lock(mu_);
-        if (stopped_) return;
-        for (const auto& [key, service] : active_configs_) {
-            // Mooncake publishers are not registered as readers. Their event
-            // handlers load the active layout through the Store refresh path.
-            if (service.publisher_kind == common::PublisherKind::kMooncake)
-                continue;
-            if (ContextFromService(service) == context) {
-                selected.push_back(handlers_.at(key));
-            }
-        }
+void EventManager::ScheduleProbeRetryLocked(const std::string& svc_key,
+                                            uint64_t epoch,
+                                            const common::ServiceConfig& svc,
+                                            std::string base_url) {
+    std::lock_guard lock(probe_mu_);
+    if (probe_stopping_ || probe_retry_delays_.empty()) {
+        return;
     }
-    LOG(INFO) << "Propagating cache deployment model=" << context.model_name
-              << " block_size=" << context.block_size
-              << " tenant=" << context.tenant_id
-              << " instances=" << selected.size();
-    // Do not hold mu_ while calling subscriber handlers.
-    for (const auto& handler : selected) handler->AttachDeployment(binding);
+    pending_probes_.push_back(ProbeRetryTask{
+        .svc_key = svc_key,
+        .epoch = epoch,
+        .service = svc,
+        .base_url = std::move(base_url),
+        .next_attempt =
+            std::chrono::steady_clock::now() + probe_retry_delays_.front(),
+        .attempt_index = 0,
+    });
+    if (!probe_thread_.joinable()) {
+        probe_thread_ = std::jthread(
+            [this](std::stop_token stoken) { ProbeRetryLoop(stoken); });
+    }
+    probe_cv_.notify_all();
 }
 
-void EventManager::RefreshMooncakeDeployments(
-    const prefixindex::ContextKey& context) {
-    std::vector<std::shared_ptr<KVEventHandler>> selected;
+void EventManager::CancelProbeRetriesLocked(const std::string& svc_key) {
     {
-        std::shared_lock lock(mu_);
-        if (stopped_) return;
-        for (const auto& [key, service] : active_configs_) {
-            if (service.publisher_kind == common::PublisherKind::kMooncake &&
-                ContextFromService(service) == context)
-                selected.push_back(handlers_.at(key));
+        std::lock_guard lock(probe_mu_);
+        std::erase_if(pending_probes_, [&](const ProbeRetryTask& task) {
+            return task.svc_key == svc_key;
+        });
+    }
+    probe_cv_.notify_all();
+}
+
+void EventManager::ProbeRetryLoop(std::stop_token stoken) {
+    while (!stoken.stop_requested()) {
+        ProbeRetryTask task;
+        std::chrono::milliseconds timeout = std::chrono::seconds(1);
+        {
+            std::unique_lock lock(probe_mu_);
+            while (!stoken.stop_requested() && !probe_stopping_) {
+                if (pending_probes_.empty()) {
+                    probe_cv_.wait(lock, stoken, [this] {
+                        return probe_stopping_ || !pending_probes_.empty();
+                    });
+                    continue;
+                }
+                auto earliest = std::min_element(
+                    pending_probes_.begin(), pending_probes_.end(),
+                    [](const ProbeRetryTask& a, const ProbeRetryTask& b) {
+                        return a.next_attempt < b.next_attempt;
+                    });
+                const auto due = earliest->next_attempt;
+                if (std::chrono::steady_clock::now() < due) {
+                    probe_cv_.wait_until(lock, stoken, due, [this, due] {
+                        if (probe_stopping_ || pending_probes_.empty()) {
+                            return true;
+                        }
+                        auto it = std::min_element(
+                            pending_probes_.begin(), pending_probes_.end(),
+                            [](const ProbeRetryTask& a,
+                               const ProbeRetryTask& b) {
+                                return a.next_attempt < b.next_attempt;
+                            });
+                        return it->next_attempt < due;
+                    });
+                    continue;
+                }
+                task = std::move(*earliest);
+                pending_probes_.erase(earliest);
+                timeout = probe_retry_timeout_;
+                break;
+            }
+            if (stoken.stop_requested() || probe_stopping_) {
+                break;
+            }
+        }
+
+        // Skip network I/O if this registration epoch is no longer active.
+        {
+            std::shared_lock lock(mu_);
+            const auto epoch_it = active_epochs_.find(task.svc_key);
+            if (stopped_.load(std::memory_order_acquire) ||
+                epoch_it == active_epochs_.end() ||
+                epoch_it->second != task.epoch) {
+                continue;
+            }
+        }
+
+        // Perform the HTTP probe outside all EventManager / PrefixCacheTable
+        // locks.
+        const EngineProbeInfo result =
+            ProbeSingleEngine(task.service, task.base_url, timeout);
+        if (stoken.stop_requested()) {
+            break;
+        }
+
+        if (result.version.source == EngineVersionSource::kDetected) {
+            ApplyAsyncProbeSuccess(task, result);
+            continue;
+        }
+
+        bool rescheduled = false;
+        bool stopping = false;
+        {
+            std::lock_guard lock(probe_mu_);
+            stopping = probe_stopping_ || stoken.stop_requested();
+            const size_t next_index = task.attempt_index + 1;
+            if (!stopping && next_index < probe_retry_delays_.size()) {
+                task.attempt_index = next_index;
+                task.next_attempt = std::chrono::steady_clock::now() +
+                                    probe_retry_delays_[next_index];
+                pending_probes_.push_back(std::move(task));
+                rescheduled = true;
+            }
+        }
+        if (!rescheduled && !stopping) {
+            ApplyAsyncProbeExhausted(task);
         }
     }
-    // Never enter a subscriber while holding mu_: its callback may need it.
-    for (const auto& handler : selected) handler->RefreshDeployment();
+}
+
+void EventManager::ApplyAsyncProbeSuccess(const ProbeRetryTask& task,
+                                          const EngineProbeInfo& result) {
+    // Lock hierarchy: Level 1 (mu_) -> Level 2/3 (PrefixCacheTable) / Level 5
+    // (lifecycle_mu_). Exclusive mu_ is required to mutate engine_versions_
+    // and serialize cleanly against concurrent Unsubscribe/Subscribe.
+    std::unique_lock lock(mu_);
+    const auto epoch_it = active_epochs_.find(task.svc_key);
+    if (stopped_.load(std::memory_order_acquire) ||
+        epoch_it == active_epochs_.end() || epoch_it->second != task.epoch) {
+        return;
+    }
+
+    engine_versions_[task.svc_key] = result.version;
+    const auto context = ContextFromService(task.service);
+
+    if (task.service.publisher_kind == common::PublisherKind::kSglang) {
+        const std::optional<prefixindex::SourceLayout> source_layout =
+            result.sglang_metadata ? result.sglang_metadata->l3_layout
+                                   : std::nullopt;
+        const std::optional<std::string> fail_reason =
+            result.sglang_metadata ? result.sglang_metadata->fail_closed_reason
+                                   : std::nullopt;
+        const auto parse_sglang_object =
+            [](const std::string& object_id, std::string* ns_prefix,
+               std::string* comp_suffix,
+               prefixindex::ProjectedPrefix* prefix) -> bool {
+            ParsedSglangObjectKey parsed;
+            if (!ParseSglangObjectKey(object_id, &parsed).empty()) {
+                return false;
+            }
+            *ns_prefix = std::move(parsed.namespace_prefix);
+            *comp_suffix = std::move(parsed.component_suffix);
+            *prefix = parsed.prefix;
+            return true;
+        };
+        const std::string err = indexer_.ApplySglangProbeResult(
+            context, ProfileFromService(task.service), source_layout,
+            fail_reason, /*probe_exhausted_fallback=*/false,
+            parse_sglang_object);
+        if (!err.empty()) {
+            LOG(WARNING) << "Failed to apply async SGLang probe result "
+                            "service_key="
+                         << task.svc_key << " error=" << err;
+        } else {
+            LOG(INFO) << "Applied async SGLang /server_info probe result "
+                         "service_key="
+                      << task.svc_key
+                      << " version=" << result.version.effective_version;
+        }
+        return;
+    }
+
+    if (task.service.publisher_kind == common::PublisherKind::kVllm) {
+        const auto extra_key_format =
+            ExtraKeyFormatFor(task.service, &result.version);
+        std::optional<std::string> mamba_mode;
+        bool any_non_align = false;
+        if (result.vllm_metrics.has_value()) {
+            mamba_mode = result.vllm_metrics->mamba_cache_mode;
+            any_non_align = result.vllm_metrics->any_non_align_mamba;
+        }
+        const std::string err = indexer_.ApplyVllmProbeResult(
+            context, extra_key_format, std::move(mamba_mode), any_non_align);
+        if (!err.empty()) {
+            LOG(ERROR) << "Async vLLM probe detected conflict; fail-closing "
+                          "context and stopping conflicting handler "
+                          "service_key="
+                       << task.svc_key << " error=" << err;
+            if (auto handler_it = handlers_.find(task.svc_key);
+                handler_it != handlers_.end()) {
+                handler_it->second->MarkUnavailable();
+            }
+        } else {
+            LOG(INFO) << "Applied async vLLM probe result service_key="
+                      << task.svc_key
+                      << " version=" << result.version.effective_version;
+        }
+    }
+}
+
+void EventManager::ApplyAsyncProbeExhausted(const ProbeRetryTask& task) {
+    std::unique_lock lock(mu_);
+    const auto epoch_it = active_epochs_.find(task.svc_key);
+    if (stopped_.load(std::memory_order_acquire) ||
+        epoch_it == active_epochs_.end() || epoch_it->second != task.epoch) {
+        return;
+    }
+    if (task.service.publisher_kind == common::PublisherKind::kSglang) {
+        LOG(WARNING) << "SGLang /server_info probe retries exhausted "
+                        "service_key="
+                     << task.svc_key << " url=" << task.base_url
+                     << " require_sglang_server_info="
+                     << runtime_options_.require_sglang_server_info;
+        const std::optional<std::string> fail_reason =
+            runtime_options_.require_sglang_server_info
+                ? std::optional<std::string>(
+                      "SGLang /server_info probe retries exhausted "
+                      "(require_sglang_server_info=true)")
+                : std::nullopt;
+        indexer_.ApplySglangProbeResult(
+            ContextFromService(task.service), ProfileFromService(task.service),
+            std::nullopt, fail_reason,
+            /*probe_exhausted_fallback=*/
+            !runtime_options_.require_sglang_server_info);
+    } else if (task.service.publisher_kind == common::PublisherKind::kVllm) {
+        LOG(WARNING) << "vLLM /version + /metrics probe retries exhausted "
+                        "service_key="
+                     << task.svc_key << " url=" << task.base_url;
+    }
 }
 
 std::pair<bool, std::string> EventManager::SubscribeToService(
-    const common::ServiceConfig& svc, const EngineVersionInfo* version) {
-    // The caller holds mu_ exclusively, so read stopped_ directly rather
-    // than recursively acquiring the non-recursive shared mutex via
-    // IsStopped().
-    if (stopped_) {
+    const common::ServiceConfig& svc, const EngineProbeInfo* probe) {
+    // The caller holds mu_ exclusively; check stopped_ atomically to match
+    // Stop()'s release store.
+    if (stopped_.load(std::memory_order_acquire)) {
         return {false, "manager stopped"};
     }
 
@@ -977,7 +1224,8 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     if (auto existing = active_configs_.find(svc_key);
         existing != active_configs_.end()) {
         if (existing->second == svc) {
-            if (version) engine_versions_.try_emplace(svc_key, *version);
+            if (probe && svc.publisher_kind != common::PublisherKind::kMooncake)
+                engine_versions_.try_emplace(svc_key, probe->version);
             return {false, ""};
         }
         return {false, "conflicting registration for service key: " + svc_key};
@@ -995,27 +1243,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     // Use ReplayEndpoint directly, fallback to empty if not provided
     const std::string replay_endpoint = svc.replay_endpoint;
 
-    auto layout = prefixindex::ResolveModelLayout(svc);
-    if (layout.layout &&
-        svc.publisher_kind == common::PublisherKind::kMooncake) {
-        // The declaration identifies the engine's Store domain, whereas a
-        // raw object event does not identify its master RPC address. Until
-        // that association is explicit, never attach a second, potentially
-        // unrelated Store publisher to this hybrid deployment.
-        for (const auto& [key, active] : active_configs_) {
-            if (active.publisher_kind == common::PublisherKind::kMooncake &&
-                ContextFromService(active) == ContextFromService(svc))
-                return {false,
-                        "hybrid deployment requires one unambiguous Mooncake "
-                        "publisher per context"};
-        }
-    }
-    if (layout.layout && !layout.layout->unavailable_reason.empty()) {
-        LOG(WARNING) << "Special-KV matching is unavailable model="
-                     << svc.model_name
-                     << " reason=" << layout.layout->unavailable_reason;
-    }
-    auto handler = std::make_shared<KVEventHandler>(this, svc, layout);
+    auto handler = std::make_shared<KVEventHandler>(this, svc);
 
     // Configure ZMQ Client
     zmq::ZMQClientConfig zmq_config;
@@ -1042,14 +1270,99 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         indexer_.DiscardUnusedContext(context);
     }
 
+    const EngineVersionInfo* version = probe ? &probe->version : nullptr;
+    bool has_retry_delays = false;
+    {
+        std::lock_guard probe_lock(probe_mu_);
+        has_retry_delays = !probe_retry_delays_.empty();
+    }
+    const bool should_retry_probe =
+        has_retry_delays && probe != nullptr &&
+        svc.publisher_kind != common::PublisherKind::kMooncake &&
+        probe->version.source == EngineVersionSource::kProbeFailed &&
+        probe->normalized_base_url.has_value() &&
+        !probe->normalized_base_url->empty();
+
+    auto make_sglang_fail_closed_source =
+        [&](const std::string& reason,
+            const std::optional<std::string>& supernode_domain) {
+            const bool is_sglang_profile =
+                svc.hash_profile.strategy == "sglang" ||
+                svc.hash_profile.strategy == "sglang_bigram";
+            auto fail_layout = std::make_shared<prefixindex::CacheLayout>();
+            fail_layout->id = svc.model_name;
+            fail_layout->hash_unit_tokens = svc.block_size;
+            fail_layout->alignment_tokens = svc.block_size;
+            fail_layout->require_dense_group = false;
+            fail_layout->hash_domains = {
+                is_sglang_profile ? prefixindex::HashDomain::kSglangStorage
+                                  : prefixindex::HashDomain::kRaw};
+            fail_layout->unavailable_reason = reason;
+
+            auto fail_source = std::make_shared<prefixindex::SourceLayout>();
+            fail_source->layout = fail_layout;
+            fail_source->source = prefixindex::LayoutSource::kSglang;
+            fail_source->storage_domain =
+                supernode_domain.value_or("context-default");
+            fail_source->readable_domains = {fail_source->storage_domain};
+            fail_source->hash_domain = fail_layout->hash_domains.front();
+            fail_source->dynamic_groups_allowed = false;
+            return fail_source;
+        };
+
     bool inserted_registration = false;
     bool created_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
         registration.extra_key_format = ExtraKeyFormatFor(svc, version);
-        registration.layout = layout.layout;
-        registration.readable_domains = layout.readable_domains;
+        if (svc.publisher_kind == common::PublisherKind::kVllm) {
+            if (probe && probe->vllm_metrics.has_value()) {
+                registration.observed_mamba_cache_mode =
+                    probe->vllm_metrics->mamba_cache_mode;
+                registration.any_non_align_mamba =
+                    probe->vllm_metrics->any_non_align_mamba;
+            }
+        } else {
+            if (probe &&
+                probe->version.source == EngineVersionSource::kDetected &&
+                probe->sglang_metadata.has_value()) {
+                const auto& meta = *probe->sglang_metadata;
+                if (meta.fail_closed_reason.has_value()) {
+                    LOG(WARNING)
+                        << "Special-KV matching is unavailable model="
+                        << svc.model_name
+                        << " reason=" << *meta.fail_closed_reason;
+                    auto fail_source = make_sglang_fail_closed_source(
+                        *meta.fail_closed_reason, meta.supernode_domain);
+                    registration.layout = fail_source->layout;
+                    registration.source_layout = fail_source;
+                    registration.readable_domains =
+                        fail_source->readable_domains;
+                } else if (meta.l3_layout.has_value()) {
+                    auto l3 = std::make_shared<prefixindex::SourceLayout>(
+                        *meta.l3_layout);
+                    registration.layout = l3->layout;
+                    registration.source_layout = l3;
+                    registration.readable_domains = l3->readable_domains;
+                } else if (meta.supernode_domain.has_value()) {
+                    registration.readable_domains = {*meta.supernode_domain};
+                }
+            } else if (should_retry_probe) {
+                registration.sglang_probe_pending = true;
+            } else if (runtime_options_.require_sglang_server_info) {
+                const std::string reason =
+                    "SGLang /server_info verification is required "
+                    "(require_sglang_server_info=true)";
+                LOG(WARNING) << "Special-KV matching is unavailable model="
+                             << svc.model_name << " reason=" << reason;
+                auto fail_source =
+                    make_sglang_fail_closed_source(reason, std::nullopt);
+                registration.layout = fail_source->layout;
+                registration.source_layout = fail_source;
+                registration.readable_domains = fail_source->readable_domains;
+            }
+        }
         const auto registration_result = indexer_.Register(registration);
         if (!registration_result.error.empty()) {
             return {false, "failed to register prefix context: " +
@@ -1058,16 +1371,8 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         inserted_registration = registration_result.inserted;
         created_context = registration_result.created_context;
     } else {
-        if (layout.layout) {
-            if (auto error = indexer_.BindLayout(
-                    ContextFromService(svc), ProfileFromService(svc),
-                    layout.layout, &created_context);
-                !error.empty()) {
-                return {false, "failed to bind cache layout: " + error};
-            }
-        }
         const std::string binding_error = indexer_.ValidateProfileBinding(
-            ContextFromService(svc), ProfileFromService(svc), layout.layout);
+            ContextFromService(svc), ProfileFromService(svc), nullptr);
         if (!binding_error.empty() &&
             binding_error != "ContextKey is not registered") {
             return {false,
@@ -1096,8 +1401,16 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     subscribers_[svc_key] = client;
     handlers_[svc_key] = handler;
     active_configs_[svc_key] = svc;
-    if (version) engine_versions_.try_emplace(svc_key, *version);
+    if (probe && svc.publisher_kind != common::PublisherKind::kMooncake) {
+        engine_versions_.try_emplace(svc_key, probe->version);
+    }
     active_endpoints_[svc.endpoint] = svc_key;
+    const uint64_t epoch = ++next_registration_epoch_;
+    active_epochs_[svc_key] = epoch;
+    if (should_retry_probe) {
+        ScheduleProbeRetryLocked(svc_key, epoch, svc,
+                                 *probe->normalized_base_url);
+    }
 
     LOG(INFO) << "Successfully subscribed to service publisher_kind="
               << common::PublisherKindName(svc.publisher_kind)
@@ -1135,6 +1448,8 @@ std::pair<bool, std::string> EventManager::UnsubscribeFromService(
         // reserves the key and prevents a replacement registration from being
         // removed by this in-flight unregister operation.
         unregistering_.insert(svc_key);
+        active_epochs_.erase(svc_key);
+        CancelProbeRetriesLocked(svc_key);
         handler->MarkUnavailable();
     }
 
@@ -1258,13 +1573,17 @@ void EventManager::RegisterHttpHandlers() {
             }
 
             common::ServiceConfig svc;
-            if (!ParseServiceConfigRequest(body, resp, &svc)) {
+            std::optional<std::string> engine_http_base_url;
+            if (!ParseServiceConfigRequest(body, resp, &svc,
+                                           &engine_http_base_url)) {
                 return;
             }
 
-            // ConductorService::Register takes mu_ exclusively inside; the
-            // handler must not add a lock around the call.
-            auto result = GetService().Register(svc);
+            // ConductorService::RegisterWithMetadata probes outside mu_ and
+            // takes mu_ exclusively inside; the handler must not add a lock
+            // around the call.
+            auto result = GetService().RegisterWithMetadata(
+                svc, std::move(engine_http_base_url));
             if (!result) {
                 LOG(ERROR) << "Dynamic register failed instance_id="
                            << svc.instance_id
