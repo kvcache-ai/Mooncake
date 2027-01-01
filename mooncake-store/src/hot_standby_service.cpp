@@ -310,6 +310,7 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
 
     state_machine_.ProcessEvent(StandbyEvent::SYNC_COMPLETE);
     snapshot_cancel_requested_.store(false, std::memory_order_release);
+    oplog_applier_->EnableAppliedSequenceMetric();
     replication_loop_running_.store(true, std::memory_order_release);
     replication_thread_ =
         std::thread(&HotStandbyService::ReplicationLoop, this);
@@ -695,6 +696,8 @@ ErrorCode HotStandbyService::PreservePromotionBaseline(
     preserved_segments_ = std::move(segments);
     applied_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
     primary_seq_id_.store(applied_cursor.last_seq, std::memory_order_release);
+    HAMetricManager::instance().set_oplog_applied_sequence_id(
+        static_cast<int64_t>(applied_cursor.last_seq));
     preserve_promotion_baseline_ = true;
     LOG(INFO) << "Reinstalled detached promotion baseline, applied_seq="
               << applied_cursor.last_seq
@@ -1136,6 +1139,7 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     // Locals destroy the old reader before its applier and metadata store.
     metadata_store_.swap(metadata);
     oplog_applier_.swap(applier);
+    oplog_applier_->EnableAppliedSequenceMetric();
     batch_standby_reader_.swap(reader);
     batch_snapshot_baseline_ = *cursor;
     batch_snapshot_producer_view_version_ = restored->producer_view_version;

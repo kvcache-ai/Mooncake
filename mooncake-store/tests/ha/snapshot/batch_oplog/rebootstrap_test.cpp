@@ -244,10 +244,44 @@ class RebootstrapTest : public ::testing::Test {
              EncodeDurablePrefix({.batch_id = 4, .last_seq = 4})},
         });
     }
+    void ExpectLiveSuffix(uint64_t id) {
+        OpLogBatchRecord batch;
+        batch.batch_id = id;
+        batch.first_seq = id;
+        batch.last_seq = id + 1;
+        for (uint64_t seq = batch.first_seq; seq <= batch.last_seq; ++seq) {
+            OpLogEntry entry;
+            entry.sequence_id = seq;
+            entry.op_type = OpType::REMOVE;
+            entry.tenant_id = "default";
+            entry.object_key = "remove-me";
+            batch.entries.push_back(entry);
+        }
+        backend_->PutBatchAtomically({
+            {BuildBatchRecordKey("n09", id), EncodeOpLogBatchRecord(batch)},
+            {BuildDurablePrefixKey("n09"),
+             EncodeDurablePrefix({.batch_id = id, .last_seq = batch.last_seq})},
+        });
+
+        ASSERT_TRUE(WaitUntil([&] {
+            return service_->GetSyncStatus().applied_seq_id == batch.last_seq;
+        }));
+        EXPECT_EQ(batch.last_seq, service_->GetLatestAppliedSequenceId());
+        EXPECT_EQ(0u, service_->GetSyncStatus().lag_entries);
+        auto& metrics = HAMetricManager::instance();
+        EXPECT_EQ(id, metrics.get_snapshot_runtime().applied_batch);
+        EXPECT_EQ(static_cast<int64_t>(batch.last_seq),
+                  metrics.get_oplog_applied_sequence_id());
+    }
     void ExpectOldState() {
         StandbySnapshot snapshot;
         ASSERT_TRUE(service_->ExportStandbySnapshot(snapshot));
         EXPECT_EQ(1u, snapshot.oplog_sequence_id);
+        EXPECT_EQ(1u, service_->GetSyncStatus().applied_seq_id);
+        auto& metrics = HAMetricManager::instance();
+        EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
+        EXPECT_NE(std::string::npos, metrics.serialize_metrics().find(
+                                         "\nha_oplog_applied_sequence_id 1\n"));
         ASSERT_EQ(2u, snapshot.objects.size());
         ASSERT_EQ(1u, snapshot.segments.size());
         EXPECT_EQ("old", snapshot.segments[0].segment_name);
@@ -310,6 +344,42 @@ TEST_F(RebootstrapTest, SnapshotBootstrapWithoutSuffixSetsAppliedMetric) {
     EXPECT_EQ(1u, status.applied_seq_id);
     EXPECT_EQ(0u, status.lag_entries);
     EXPECT_EQ(1, metrics.get_oplog_applied_sequence_id());
+    EXPECT_EQ(1u, metrics.get_snapshot_runtime().applied_batch);
+}
+
+TEST_F(RebootstrapTest, AppliedMetricAdvancesWithLiveSuffixAfterBootstrap) {
+    ExpectLiveSuffix(2);
+}
+
+TEST_F(RebootstrapTest, AppliedMetricAdvancesWithLiveSuffixAfterSwap) {
+    Publish(3, "new", false);
+    Compact();
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto status = service_->GetSyncStatus();
+        return status.applied_seq_id == 4 && !status.is_recovering;
+    }));
+    ExpectLiveSuffix(5);
+}
+
+TEST_F(RebootstrapTest, RejectedSuffixDoesNotPublishCandidateSequence) {
+    auto& metrics = HAMetricManager::instance();
+    const auto operation = HAMetricManager::SnapshotOperation::Rebootstrap;
+    const auto before = metrics.get_snapshot_operation(operation);
+    Publish(3, "new", false);
+    // The candidate replays batch 4, then discovers a corrupt batch 5
+    // during catch-up. The live standby still owns sequence 1.
+    backend_->AdvancePrefixAfterRangeContaining(
+        BuildBatchRecordKey("n09", 4),
+        {.key = BuildBatchRecordKey("n09", 5), .value = "corrupt"},
+        {.key = BuildDurablePrefixKey("n09"),
+         .value = EncodeDurablePrefix({.batch_id = 5, .last_seq = 5})},
+        0);
+    Compact();
+
+    ASSERT_TRUE(WaitUntil([&] {
+        return metrics.get_snapshot_operation(operation).errors > before.errors;
+    }));
+    ExpectOldState();
     EXPECT_EQ(1u, metrics.get_snapshot_runtime().applied_batch);
 }
 
@@ -460,6 +530,7 @@ TEST_F(RebootstrapTest, StopDuringSwapDoesNotDeadlockOrInstallCandidate) {
     ASSERT_EQ(std::future_status::ready,
               stopped.wait_for(std::chrono::seconds(5)));
     EXPECT_EQ(1u, service_->GetLatestAppliedSequenceId());
+    EXPECT_EQ(1, HAMetricManager::instance().get_oplog_applied_sequence_id());
     EXPECT_EQ(2u, service_->GetMetadataCount());
     EXPECT_EQ(1u,
               HAMetricManager::instance().get_snapshot_runtime().applied_batch);
@@ -497,6 +568,8 @@ TEST_F(RebootstrapTest, RestartResumesPreservedPromotionCursor) {
     ASSERT_EQ(ErrorCode::OK, service_->PreservePromotionBaseline(
                                  std::move(metadata), cursor,
                                  /*producer_view_version=*/7, {}));
+    EXPECT_EQ(50u, service_->GetSyncStatus().applied_seq_id);
+    EXPECT_EQ(50, HAMetricManager::instance().get_oplog_applied_sequence_id());
     Prefix(50);
     HAMetricManager::instance().set_oplog_applied_sequence_id(0);
     ASSERT_EQ(ErrorCode::OK, service_->Start("", "", "n09"));
