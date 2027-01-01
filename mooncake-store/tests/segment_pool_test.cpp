@@ -558,6 +558,119 @@ TEST(SegmentPoolTest, RemovedCxlBindingInvalidatesBuffersWhileSiblingRemains) {
     }
 }
 
+TEST(SegmentPoolTest, ProjectionDuringUnmountKeepsOnlyLiveCapacity) {
+    auto& metrics = MasterMetricManager::instance();
+    constexpr int64_t bytes = 16LL << 30;
+    for (bool same_name : {false, true}) {
+        SCOPED_TRACE(same_name);
+        SegmentPool pool(Drivers());
+        const UUID client = generate_uuid();
+        auto old = MakeSegment(0, "retiring");
+        auto live = MakeSegment(1, same_name ? old.name : "surviving");
+        old.size = live.size = bytes;
+        live.base = old.base + bytes;
+        auto mount = [&](const Segment& segment, const UUID& owner) {
+            auto allocator = std::make_shared<TestBufferAllocator>(
+                segment.name, segment.te_endpoint, bytes, segment.base);
+            return pool.AcquireWriteAccess().AdoptSegment(
+                {segment, owner, SegmentStatus::OK, RegionKind::HOST_MEMORY, 0,
+                 SessionFor(owner)},
+                allocator, true);
+        };
+        ASSERT_EQ(mount(old, client), ErrorCode::OK);
+        ASSERT_EQ(mount(live, generate_uuid()), ErrorCode::OK);
+        auto refresh = [&] {
+            TieredStorageUsageSnapshot snapshot;
+            snapshot.memory = pool.GetMemoryUsageSnapshot();
+            metrics.project_storage_usage(snapshot);
+        };
+        refresh();
+        ASSERT_EQ(metrics.get_total_mem_capacity(), 2 * bytes);
+
+        auto txn = pool.AcquireWriteAccess().PrepareUnmount(old.id, client);
+        ASSERT_TRUE(txn);
+        // A scrape after prepare already excludes the retiring allocator.
+        refresh();
+        ASSERT_EQ(metrics.get_total_mem_capacity(), bytes);
+        {
+            auto access = pool.AcquireWriteAccess();
+            ASSERT_EQ(txn->Commit(access), ErrorCode::OK);
+        }
+        EXPECT_EQ(metrics.get_total_mem_capacity(), bytes);
+        EXPECT_EQ(metrics.get_segment_total_mem_capacity(live.name), bytes);
+        EXPECT_EQ(metrics.get_segment_total_mem_capacity(old.name),
+                  same_name ? bytes : 0);
+        refresh();
+        EXPECT_EQ(metrics.get_total_mem_capacity(), bytes);
+        EXPECT_EQ(metrics.get_segment_total_mem_capacity(live.name), bytes);
+        if (!same_name) {
+            EXPECT_EQ(metrics.serialize_metrics().find("segment=\"retiring\""),
+                      std::string::npos);
+        }
+    }
+    metrics.project_storage_usage({});
+}
+
+TEST(SegmentPoolTest, NoFProjectionDuringUnmountDoesNotSubtractTwice) {
+    auto& metrics = MasterMetricManager::instance();
+    SegmentPool pool(Drivers(false, true));
+    auto segment = MakeNoFSegment(0, "retiring-nof");
+    const auto client = generate_uuid();
+    ASSERT_EQ(pool.AcquireWriteAccess().MountNoFSegment(segment, client),
+              ErrorCode::OK);
+    TieredStorageUsageSnapshot snapshot;
+    snapshot.nof = pool.GetNoFUsageSnapshot();
+    metrics.project_storage_usage(snapshot);
+    ASSERT_EQ(metrics.get_total_nof_capacity(), kRegionSize);
+    auto txn = pool.AcquireWriteAccess().PrepareUnmount(segment.id, client);
+    ASSERT_TRUE(txn);
+    snapshot.nof = pool.GetNoFUsageSnapshot();
+    metrics.project_storage_usage(snapshot);
+    ASSERT_EQ(metrics.get_total_nof_capacity(), 0);
+    {
+        auto access = pool.AcquireWriteAccess();
+        ASSERT_EQ(txn->Commit(access), ErrorCode::OK);
+    }
+    EXPECT_EQ(metrics.get_total_nof_capacity(), 0);
+    EXPECT_EQ(metrics.serialize_metrics().find("segment=\"retiring-nof\""),
+              std::string::npos);
+    metrics.project_storage_usage({});
+}
+
+TEST(SegmentPoolTest, StepDownBeforeFirstScrapeDropsMountedLabels) {
+    auto& metrics = MasterMetricManager::instance();
+    SegmentPool pool(Drivers(false, true));
+    auto memory = MakeSegment(0, "before-scrape-memory");
+    auto nof = MakeNoFSegment(0, "before-scrape-nof");
+    ASSERT_EQ(pool.AcquireWriteAccess().MountSegment(
+                  memory, SessionFor(generate_uuid())),
+              ErrorCode::OK);
+    ASSERT_EQ(pool.AcquireWriteAccess().MountNoFSegment(nof, generate_uuid()),
+              ErrorCode::OK);
+    metrics.project_storage_usage({});
+    const auto text = metrics.serialize_metrics();
+    EXPECT_EQ(text.find("segment=\"before-scrape-memory\""), std::string::npos);
+    EXPECT_EQ(text.find("segment=\"before-scrape-nof\""), std::string::npos);
+}
+
+TEST(SegmentPoolTest, CxlTeardownAfterStepDownDoesNotRecreateLabel) {
+    auto& metrics = MasterMetricManager::instance();
+    {
+        SegmentPool pool(Drivers(true));
+        TieredStorageUsageSnapshot snapshot;
+        snapshot.memory = pool.GetMemoryUsageSnapshot();
+        metrics.project_storage_usage(snapshot);
+        ASSERT_EQ(metrics.get_segment_total_mem_capacity("cxl-test-path"),
+                  kRegionSize);
+        metrics.project_storage_usage({});
+    }
+    EXPECT_EQ(metrics.get_total_mem_capacity(), 0);
+    EXPECT_EQ(metrics.get_segment_total_mem_capacity("cxl-test-path"), 0);
+    metrics.project_storage_usage({});
+    EXPECT_EQ(metrics.serialize_metrics().find("segment=\"cxl-test-path\""),
+              std::string::npos);
+}
+
 TEST(SegmentPoolTest, CxlBindingsShareUsageAndDriverCapacityLifetime) {
     auto& metrics = MasterMetricManager::instance();
     const auto before = metrics.get_total_mem_capacity();

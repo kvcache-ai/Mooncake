@@ -31,7 +31,8 @@ MasterMetricManager::MasterMetricManager()
           "master_allocated_bytes",
           "Total memory bytes currently allocated across all segments"),
       mem_total_capacity_("master_total_capacity_bytes",
-                          "Total memory capacity across all mounted segments"),
+                          "Total memory capacity across all mounted segments",
+                          /*dupli_count=*/1),
       mem_allocated_size_per_segment_(
           "segment_allocated_bytes",
           "Total memory bytes currently allocated of the segment", {"segment"}),
@@ -42,7 +43,8 @@ MasterMetricManager::MasterMetricManager()
           "master_nof_allocated_bytes",
           "Total nof ssd bytes currently allocated across all segments"),
       nof_total_capacity_("master_total_nof_capacity_bytes",
-                          "Total nof ssd capacity across all mounted segments"),
+                          "Total nof ssd capacity across all mounted segments",
+                          /*dupli_count=*/1),
       nof_allocated_size_per_segment_(
           "nof_segment_allocated_bytes",
           "Total nof ssd bytes currently allocated of the segment",
@@ -831,6 +833,42 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     // actual segment names.
 }
 
+namespace {
+
+// Called under storage_projection_mutex_. A snapshot replaces the entire
+// visible label set, including mounts made since the previous scrape.
+void AdjustSegmentCapacity(const std::string& segment, int64_t delta,
+                           ylt::metric::gauge_t& total,
+                           ylt::metric::dynamic_gauge_1t& capacity,
+                           ylt::metric::dynamic_gauge_1t& allocated,
+                           std::set<std::string>& labels) {
+    if (delta > 0) {
+        total.inc(delta);
+        if (!segment.empty()) {
+            labels.insert(segment);
+            capacity.inc({segment}, delta);
+        }
+        return;
+    }
+
+    // Step-down may have already withdrawn this contribution. In particular,
+    // dynamic_gauge::dec would recreate a missing label with a negative value.
+    if (delta == 0 || total.value() < -delta ||
+        (!segment.empty() && capacity.value({segment}) < -delta)) {
+        return;
+    }
+    total.dec(-delta);
+    if (segment.empty()) return;
+    capacity.dec({segment}, -delta);
+    if (capacity.value({segment}) == 0 && allocated.value({segment}) == 0) {
+        capacity.remove_label_value({{"segment", segment}});
+        allocated.remove_label_value({{"segment", segment}});
+        labels.erase(segment);
+    }
+}
+
+}  // namespace
+
 // Memory Storage Metrics
 void MasterMetricManager::reset_allocated_mem_size() {
     mem_allocated_size_.reset();
@@ -838,15 +876,18 @@ void MasterMetricManager::reset_allocated_mem_size() {
 
 void MasterMetricManager::inc_total_mem_capacity(const std::string& segment,
                                                  int64_t val) {
-    mem_total_capacity_.inc(val);
-    if (!segment.empty()) mem_total_capacity_per_segment_.inc({segment}, val);
+    std::lock_guard lock(storage_projection_mutex_);
+    AdjustSegmentCapacity(
+        segment, val, mem_total_capacity_, mem_total_capacity_per_segment_,
+        mem_allocated_size_per_segment_, projected_mem_segments_);
 }
 
 void MasterMetricManager::dec_total_mem_capacity(const std::string& segment,
                                                  int64_t val) {
-    mem_total_capacity_.dec(val);
-    if (!segment.empty()) mem_total_capacity_per_segment_.dec({segment}, val);
-    remove_segment_metrics(segment);
+    std::lock_guard lock(storage_projection_mutex_);
+    AdjustSegmentCapacity(
+        segment, -val, mem_total_capacity_, mem_total_capacity_per_segment_,
+        mem_allocated_size_per_segment_, projected_mem_segments_);
 }
 
 void MasterMetricManager::reset_total_mem_capacity() {
@@ -881,16 +922,6 @@ int64_t MasterMetricManager::get_segment_total_mem_capacity(
     return mem_total_capacity_per_segment_.value({segment});
 }
 
-void MasterMetricManager::remove_segment_metrics(const std::string& segment) {
-    if (segment.empty() ||
-        mem_allocated_size_per_segment_.value({segment}) != 0 ||
-        mem_total_capacity_per_segment_.value({segment}) != 0) {
-        return;
-    }
-    mem_allocated_size_per_segment_.remove_label_value({{"segment", segment}});
-    mem_total_capacity_per_segment_.remove_label_value({{"segment", segment}});
-}
-
 // NoF segment Metrics
 void MasterMetricManager::reset_allocated_nof_size() {
     nof_allocated_size_.reset();
@@ -898,14 +929,18 @@ void MasterMetricManager::reset_allocated_nof_size() {
 
 void MasterMetricManager::inc_total_nof_capacity(const std::string& segment,
                                                  int64_t val) {
-    nof_total_capacity_.inc(val);
-    if (!segment.empty()) nof_total_capacity_per_segment_.inc({segment}, val);
+    std::lock_guard lock(storage_projection_mutex_);
+    AdjustSegmentCapacity(
+        segment, val, nof_total_capacity_, nof_total_capacity_per_segment_,
+        nof_allocated_size_per_segment_, projected_nof_segments_);
 }
 
 void MasterMetricManager::dec_total_nof_capacity(const std::string& segment,
                                                  int64_t val) {
-    nof_total_capacity_.dec(val);
-    if (!segment.empty()) nof_total_capacity_per_segment_.dec({segment}, val);
+    std::lock_guard lock(storage_projection_mutex_);
+    AdjustSegmentCapacity(
+        segment, -val, nof_total_capacity_, nof_total_capacity_per_segment_,
+        nof_allocated_size_per_segment_, projected_nof_segments_);
 }
 
 void MasterMetricManager::reset_total_nof_capacity() {
@@ -973,12 +1008,6 @@ int64_t MasterMetricManager::get_segment_allocated_nof_size(
 int64_t MasterMetricManager::get_segment_total_nof_capacity(
     const std::string& segment) {
     return nof_total_capacity_per_segment_.value({segment});
-}
-
-void MasterMetricManager::remove_nof_segment_metrics(
-    const std::string& segment) {
-    nof_allocated_size_per_segment_.remove_label_value({{"segment", segment}});
-    nof_total_capacity_per_segment_.remove_label_value({{"segment", segment}});
 }
 
 // File Storage Metrics

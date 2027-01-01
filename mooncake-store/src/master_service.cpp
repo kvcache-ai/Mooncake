@@ -1603,10 +1603,7 @@ void MasterService::StopWorkersAndPublisherLocked() {
 MasterService::~MasterService() {
     Stop();
 
-    // Segments still mounted here never went through CommitUnmountSegment;
-    // release their capacity contribution so the process-lifetime
-    // MasterMetricManager stays consistent when the next leadership term
-    // constructs a fresh MasterService and the clients remount.
+    // Retire only regions that are still contributing capacity.
     segment_pool_.ReleaseCapacityMetrics();
 }
 

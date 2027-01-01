@@ -223,12 +223,8 @@ CxlRegionDriver::CxlRegionDriver(
 }
 
 CxlRegionDriver::~CxlRegionDriver() {
-    const std::string name = global_allocator_->getSegmentName();
-    auto& metrics = MasterMetricManager::instance();
-    metrics.dec_total_mem_capacity(name, global_allocator_->capacity());
-    if (metrics.get_segment_total_mem_capacity(name) == 0) {
-        metrics.remove_segment_metrics(name);
-    }
+    MasterMetricManager::instance().dec_total_mem_capacity(
+        global_allocator_->getSegmentName(), global_allocator_->capacity());
 }
 
 tl::expected<RegionResource*, ErrorCode> CxlRegionDriver::Open(

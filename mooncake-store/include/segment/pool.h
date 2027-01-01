@@ -69,6 +69,7 @@ class SegmentPool final {
    private:
     ScopedPlacementReadAccess AcquirePlacementAccess() const;
     void ReleaseCapacityMetricsLocked() noexcept;
+    static void ReleaseRegionCapacity(const MountedRegion& mounted) noexcept;
     bool ExistsMemorySegmentNameLocked(std::string_view name) const;
     bool IsMemorySegmentAllocatableLocked(std::string_view name) const;
     bool HasAllocatedMemoryLocked(std::string_view name) const;
