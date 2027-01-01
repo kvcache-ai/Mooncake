@@ -33,4 +33,4 @@ ci_start_service dummy-client "$RUNNER_TEMP/mooncake-dummy-client.log" \
 ci_wait_service dummy-client 50052
 DEFAULT_KV_LEASE_TTL=500 python -m unittest discover \
   -s mooncake-wheel/tests -p test_dummy_client.py \
-  -k tensor_from -k test_external_host -v
+  -k tensor_from -k test_external_host -k test_cpu_session_ranges -k TestDummyClientConfiguration -v

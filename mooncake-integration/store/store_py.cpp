@@ -806,6 +806,17 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
+    // Setup and close enter and leave under the GIL. Reject overlapping
+    // transitions instead of waiting for another thread to reacquire the GIL.
+    bool lifecycle_busy_ = false;
+    struct LifecycleGuard {
+        explicit LifecycleGuard(MooncakeStorePyWrapper &self) : owner(self) {
+            owner.lifecycle_busy_ = true;
+        }
+        ~LifecycleGuard() { owner.lifecycle_busy_ = false; }
+        MooncakeStorePyWrapper &owner;
+    };
+
 #ifdef MOONCAKE_STORE_COMPRESSION
     std::mutex kv_lifecycle_mutex_;
     size_t active_kv_operations_{};
@@ -844,7 +855,8 @@ class MooncakeStorePyWrapper {
     bool is_client_initialized() const {
         // Check if the store and client are initialized
         // Dummy client does not use client_ instance
-        return (store_ && (use_dummy_client_ || store_->client_));
+        return !lifecycle_busy_ && store_ &&
+               (use_dummy_client_ || store_->client_);
     }
 
     int health_check() {
@@ -3032,6 +3044,7 @@ void BindEngramControl(py::module_ &module) {
 }  // namespace
 
 NB_MODULE(_store, m) {
+    m.attr("CUDA_BUFFER_IN_USE") = toInt(ErrorCode::CUDA_BUFFER_IN_USE);
 #ifdef USE_NOF
     m.attr("NOF_ENABLED") = py::bool_(true);
 #else
@@ -3525,6 +3538,11 @@ NB_MODULE(_store, m) {
                bool enable_client_http_server = false,
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
                bool enable_embedded_master = false) {
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
+                    return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
                 auto real_client = self.init_real_client();
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
@@ -3560,6 +3578,11 @@ NB_MODULE(_store, m) {
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
+                    return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
                 auto real_client = self.init_real_client();
 
                 // Convert py::dict to ConfigDict (all values as strings)
@@ -3618,25 +3641,52 @@ NB_MODULE(_store, m) {
             "setup_dummy",
             [](MooncakeStorePyWrapper &self, size_t mem_pool_size,
                size_t local_buffer_size, const std::string &server_address,
-               const std::string &ipc_socket_path) {
-                auto &resource_tracker = ResourceTracker::getInstance();
-                self.use_dummy_client_ = true;
-                self.store_ = std::make_shared<DummyClient>();
-                self.real_client_.reset();
-                resource_tracker.registerInstance(
-                    std::static_pointer_cast<PyClient>(self.store_));
+               const std::string &ipc_socket_path,
+               const py::object &cuda_ipc_persistent_registration) {
+                if (!cuda_ipc_persistent_registration.is_none() &&
+                    !py::isinstance<py::bool_>(
+                        cuda_ipc_persistent_registration))
+                    throw py::type_error(
+                        "cuda_ipc_persistent_registration must be bool or "
+                        "None");
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                if (self.store_ && self.store_->has_pending_cleanup())
+                    return toInt(ErrorCode::CUDA_BUFFER_IN_USE);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
+                auto dummy =
+                    std::make_shared<DummyClient>(py::cast<std::optional<bool>>(
+                        cuda_ipc_persistent_registration));
                 auto [ip, port] = parseHostNameWithPort(server_address);
-                return self.store_->setup_dummy(
-                    mem_pool_size, local_buffer_size, server_address,
-                    resolveClientIpcSocketName(ipc_socket_path, port));
+                const auto socket =
+                    resolveClientIpcSocketName(ipc_socket_path, port);
+                int rc;
+                {
+                    py::gil_scoped_release release;
+                    rc = dummy->setup_dummy(mem_pool_size, local_buffer_size,
+                                            server_address, socket);
+                    if (rc != 0) dummy.reset();
+                }
+                if (rc != 0) return rc;
+                self.use_dummy_client_ = true;
+                self.store_ = dummy;
+                self.real_client_.reset();
+                ResourceTracker::getInstance().registerInstance(
+                    std::static_pointer_cast<PyClient>(dummy));
+                return rc;
             },
             py::arg("mem_pool_size"), py::arg("local_buffer_size"),
             py::arg("server_address"), py::arg("ipc_socket_path") = "",
+            py::kw_only(),
+            py::arg("cuda_ipc_persistent_registration").none() = py::none(),
             "Connect to a local real client as a dummy client.\n"
             "  ipc_socket_path: Unix socket shared with the real client for "
             "fd passing. Empty falls back to $MOONCAKE_IPC_SOCKET_PATH, then "
             "@mooncake_client_<port>.sock. Use a path starting with '/' when "
-            "the real client runs in another pod.")
+            "the real client runs in another pod.\n"
+            "  cuda_ipc_persistent_registration: Set to True for persistent "
+            "GPU registration, False to disable it, or None to read "
+            "MC_CUDA_IPC_PERSISTENT_REGISTRATION (enabled by '1').")
         .def("init_all",
              [](MooncakeStorePyWrapper &self, const std::string &protocol,
                 const std::string &device_name,
@@ -3965,19 +4015,31 @@ NB_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
+                if (self.lifecycle_busy_)
+                    return toInt(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                MooncakeStorePyWrapper::LifecycleGuard transition(self);
 #ifdef MOONCAKE_STORE_COMPRESSION
-                std::lock_guard lock(self.kv_lifecycle_mutex_);
-                if (self.active_kv_operations_)
-                    throw std::runtime_error("Store has active KV operations");
+                {
+                    std::lock_guard lock(self.kv_lifecycle_mutex_);
+                    if (self.active_kv_operations_)
+                        throw std::runtime_error(
+                            "Store has active KV operations");
+                }
 #endif
-                int rc = self.store_ ? self.store_->tearDownAll() : 0;
+                const auto store = self.store_;
+                int rc = 0;
+                if (store) {
+                    py::gil_scoped_release release;
+                    rc = store->tearDownAll();
+                }
+                if (store && store->has_pending_cleanup()) return rc;
                 self.store_.reset();
                 self.real_client_.reset();
                 self.use_dummy_client_ = false;
                 return rc;
             },
-            "Close the store and clear the native client, including on "
-            "cleanup failure. A nonzero result is terminal, not retryable.")
+            "Close the store. If a persistent CUDA transfer is still pending "
+            "(-802), keep the buffers alive and retry close().")
         .def("health_check", &MooncakeStorePyWrapper::health_check,
              "Health check for store connectivity. "
              "Returns 0 if healthy, 1 if not initialized/closed, "

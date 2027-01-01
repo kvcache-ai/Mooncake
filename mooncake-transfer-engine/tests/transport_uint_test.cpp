@@ -1288,14 +1288,21 @@ TEST_F(TransportTest, RealSliceTimeoutDefersBatchCleanup) {
     auto batch_id = multi_transport.allocateBatchID(1);
     auto* slice = TransferEngineImplTestPeer::prepareAgedSliceBatch(
         multi_transport, batch_id, /*slice_age_ns=*/2'000'000'000LL);
+    std::array<char, 16> region{};
+    slice->source_addr = region.data() + 4;
+    slice->length = 8;
 
     Transport::TransferStatus status;
     ASSERT_EQ(multi_transport.getTransferStatus(batch_id, 0, status),
               Status::OK());
     EXPECT_EQ(status.s, Transport::TransferStatusEnum::TIMEOUT);
 
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
     Status free_status = multi_transport.freeBatchID(batch_id);
     EXPECT_TRUE(free_status.IsBatchCleanupDeferred());
+    EXPECT_TRUE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data(), 4));
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 12, 4));
     EXPECT_EQ(free_status.ToString(),
               "BatchCleanupDeferred: BatchID is invalid because cleanup has "
               "been deferred");
@@ -1314,6 +1321,7 @@ TEST_F(TransportTest, RealSliceTimeoutDefersBatchCleanup) {
     }
     EXPECT_FALSE(TransferEngineImplTestPeer::isCleanupDeferred(multi_transport,
                                                                batch_id));
+    EXPECT_FALSE(multi_transport.hasPendingTransfer(region.data() + 5, 1));
 }
 
 TEST_F(TransportTest, TimedOutBatchIsReclaimedAfterCallbacksFinish) {
@@ -1764,6 +1772,42 @@ TEST_F(TransportTest, MemoryRegistrationReuseAdoptsExistingRegistrations) {
     ASSERT_EQ(engine.unregisterLocalMemory(base + 64), 0);
     EXPECT_FALSE(engine.checkOverlap(base, 128));
     ASSERT_EQ(engine.unregisterLocalMemory(base + 128), 0);
+    EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
+}
+
+TEST_F(TransportTest, MemoryRegistrationReuseKeepsCudaImportsExclusive) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:0"), 0);
+    ASSERT_NE(installRegistrationReuseTcp(engine), nullptr);
+    std::array<char, 192> allocation{};
+    auto* base = allocation.data();
+    auto registerImport = [&](char* addr) {
+        return engine.registerLocalMemory(
+            addr, 64, kWildcardLocation, true, true,
+            RegisterMemoryOptions{.exclusive = true});
+    };
+    EXPECT_EQ(engine.registerLocalMemory(
+                  base, 64, kWildcardLocation, true, true,
+                  RegisterMemoryOptions{.dmabuf_fd = 0, .exclusive = true}),
+              ERR_NOT_IMPLEMENTED);
+    ASSERT_EQ(registerImport(base), 0);
+    ASSERT_EQ(engine.enableMemoryRegistrationReuse(), 0);
+    ASSERT_EQ(registerImport(base + 64), 0);
+    auto* shared = base + 128;
+    ASSERT_EQ(engine.registerLocalMemory(shared, 64), 0);
+    ASSERT_EQ(engine.registerLocalMemory(shared + 16, 16), 0);
+    EXPECT_EQ(registerImport(shared), ERR_ADDRESS_OVERLAPPED);
+    for (auto* imported : {base, base + 64}) {
+        EXPECT_EQ(engine.registerLocalMemory(imported, 64),
+                  ERR_ADDRESS_OVERLAPPED);
+        EXPECT_EQ(engine.registerLocalMemoryBatch({{imported + 16, 16}}, "*"),
+                  ERR_ADDRESS_OVERLAPPED);
+        ASSERT_EQ(engine.unregisterLocalMemory(imported), 0);
+        EXPECT_FALSE(engine.checkOverlap(imported, 64));
+        ASSERT_EQ(engine.registerLocalMemory(imported, 64), 0);
+        EXPECT_EQ(engine.unregisterLocalMemory(imported), 0);
+    }
+    EXPECT_EQ(engine.unregisterLocalMemoryBatch({shared, shared + 16}), 0);
     EXPECT_FALSE(engine.checkOverlap(base, allocation.size()));
 }
 

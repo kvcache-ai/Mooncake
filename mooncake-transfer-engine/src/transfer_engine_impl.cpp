@@ -23,6 +23,7 @@
 #include <netdb.h>
 #include <set>
 #include <string>
+#include <string_view>
 #include <sys/resource.h>
 #include <unistd.h>
 #ifdef WITH_METRICS
@@ -667,6 +668,16 @@ int TransferEngineImpl::freeEngine() {
     return 0;
 }
 
+bool TransferEngineImpl::supportsExternalDmabuf() const {
+    if (!multi_transports_) return false;
+    auto transports = multi_transports_->listTransports();
+    return !transports.empty() &&
+           std::all_of(transports.begin(), transports.end(),
+                       [](auto* transport) {
+                           return transport->supportsExternalDmabuf();
+                       });
+}
+
 static bool supportsRegistrationReuse(const std::string& proto) {
     return proto != "nvmeof" && proto != "barex";
 }
@@ -749,6 +760,7 @@ int TransferEngineImpl::freeSharedMemory(void* addr) {
         LOG(WARNING) << "unregisterLocalMemory failed before freeSharedMemory, "
                         "ret="
                      << uret;
+        return uret;
     }
     return shm->freeSharedMemory(addr);
 }
@@ -907,7 +919,9 @@ int TransferEngineImpl::enableMemoryRegistrationReuse() {
     std::lock_guard<std::mutex> transaction(registration_reuse_mutex_);
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (memory_registration_reuse_) return 0;
-    if (!registering_memory_regions_.empty()) return ERR_INVALID_ARGUMENT;
+    if (!registering_memory_regions_.empty() ||
+        !unregistering_addresses_.empty())
+        return ERR_INVALID_ARGUMENT;
     for (auto transport : multi_transports_->listTransports())
         if (!supportsRegistrationReuse(transport->getName()))
             return ERR_NOT_IMPLEMENTED;
@@ -942,7 +956,7 @@ int TransferEngineImpl::registerReusableMemory(
                     if (region.releasing) return ERR_CONTEXT;
                     if (region.location != location)
                         return ERR_INVALID_ARGUMENT;
-                    if (!region.remote_accessible)
+                    if (region.exclusive || !region.remote_accessible)
                         return ERR_ADDRESS_OVERLAPPED;
                     bases.push_back(base);
                     continue;
@@ -958,7 +972,9 @@ int TransferEngineImpl::registerReusableMemory(
     }
     std::unique_lock<std::shared_mutex> lock(mutex_);
     for (size_t i = 0; i < buffers.size(); ++i) {
-        ++local_memory_regions_.at(bases[i]).users;
+        auto region = local_memory_regions_.find(bases[i]);
+        if (region == local_memory_regions_.end()) return ERR_CONTEXT;
+        ++region->second.users;
         ++registration_users_[reinterpret_cast<uintptr_t>(buffers[i].addr)];
     }
     return 0;
@@ -1015,8 +1031,17 @@ int TransferEngineImpl::releaseReusableRegions(
     for (auto transport : transports) {
         for (auto addr : regions) {
             int ret = transport->unregisterLocalMemory(addr, false);
-            if (ret && ret != ERR_ADDRESS_NOT_REGISTERED && !first_error)
-                first_error = ret;
+            if (ret == ERR_ADDRESS_NOT_REGISTERED) {
+                if (transport->missingRegistrationConfirmsRemoval()) continue;
+                std::shared_lock lock(mutex_);
+                auto region = local_memory_regions_.find(
+                    reinterpret_cast<uintptr_t>(addr));
+                if (region != local_memory_regions_.end() &&
+                    !region->second.exclusive)
+                    continue;
+                ret = ERR_CONTEXT;
+            }
+            if (ret && !first_error) first_error = ret;
         }
     }
     if (!transports.empty()) {
@@ -1053,8 +1078,25 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
                                             const std::string& location,
                                             bool remote_accessible,
                                             bool update_metadata) {
-    if (memory_registration_reuse_)
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata, {});
+}
+
+int TransferEngineImpl::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata,
+    const RegisterMemoryOptions& options) {
+    if (options.dmabuf_fd >= 0) {
+        if (!supportsExternalDmabuf()) return ERR_NOT_IMPLEMENTED;
+        if (!options.exclusive) return ERR_INVALID_ARGUMENT;
+    }
+    if (memory_registration_reuse_ && !options.exclusive)
         return registerReusableMemory({{addr, length}}, location);
+    std::unique_lock transaction(registration_reuse_mutex_, std::defer_lock);
+    if (memory_registration_reuse_) {
+        transaction.lock();
+        retryFailedRollbacks();
+    }
     if (length == 0) {
         LOG(ERROR)
             << "Transfer Engine does not support zero length memory region";
@@ -1062,7 +1104,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     }
 
     std::vector<MemoryRegion> regions = {
-        {addr, length, location, remote_accessible}};
+        {addr, length, location, remote_accessible, options.exclusive}};
     if (!tryReserveMemoryRegions(regions)) {
         LOG(ERROR)
             << "Transfer Engine does not support overlapped memory region";
@@ -1072,8 +1114,9 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
         attempted_transports.push_back(transport);
-        int ret = transport->registerLocalMemory(
-            addr, length, location, remote_accessible, update_metadata);
+        int ret = transport->registerLocalMemory(addr, length, location,
+                                                 remote_accessible,
+                                                 update_metadata, options);
         if (ret < 0) {
             // Roll back the transports that already registered so a partial
             // failure doesn't leave the region registered on some of them.
@@ -1094,23 +1137,52 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
         }
     }
 
+    if (memory_registration_reuse_) regions.front().users = 1;
     commitMemoryRegions(regions);
+    if (memory_registration_reuse_) {
+        std::unique_lock lock(mutex_);
+        registration_users_[reinterpret_cast<uintptr_t>(addr)] = 1;
+    }
     return 0;
 }
 
 int TransferEngineImpl::unregisterLocalMemory(void* addr,
                                               bool update_metadata) {
     if (memory_registration_reuse_) return unregisterReusableMemory({addr});
+    UnregisterClaim claim(*this, {&addr, 1});
+    if (!claim.acquired()) return ERR_CONTEXT;
     // Best-effort: try every transport so one failure can't leave the region
     // registered on the others; mirrors unregisterLocalMemoryBatch (#2869).
     int first_error = 0;
+    bool already_removed = false;
+    bool unconfirmed_removal = false;
     for (auto& transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemory(addr, update_metadata);
-        if (ret && !first_error) first_error = ret;
+        if (ret == ERR_ADDRESS_NOT_REGISTERED) {
+            already_removed = true;
+            if (!transport->missingRegistrationConfirmsRemoval())
+                unconfirmed_removal = true;
+        } else if (ret && !first_error) {
+            first_error = ret;
+        }
     }
     if (first_error) return first_error;
 
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (already_removed) {
+        {
+            std::shared_lock lock(mutex_);
+            if (!local_memory_regions_.count(reinterpret_cast<uintptr_t>(addr)))
+                return ERR_ADDRESS_NOT_REGISTERED;
+        }
+        if (unconfirmed_removal) return ERR_CONTEXT;
+        // A transport may have removed its local descriptor before an earlier
+        // publish failed. Keep the range reserved until peers can see removal.
+        if (update_metadata) {
+            int ret = metadata_->updateLocalSegmentDesc();
+            if (ret) return ret;
+        }
+    }
+    std::unique_lock lock(mutex_);
     clearSkipRegistrationLocked(addr);
     eraseMemoryRegionLocked(addr);
     return 0;
@@ -1215,6 +1287,12 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
     std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
         buffer_map) {
     if (memory_registration_reuse_) return ERR_NOT_IMPLEMENTED;
+    std::vector<void*> addresses;
+    for (const auto& [_, buffers] : buffer_map)
+        for (const auto& buffer : buffers) addresses.push_back(buffer.addr);
+    UnregisterClaim claim(*this, addresses);
+    if (!claim.acquired()) return ERR_CONTEXT;
+
     for (const auto& buffer_entry : buffer_map) {
         const std::string& protocol = buffer_entry.first;
         const std::vector<RegisteredBuffer>& buffer_list = buffer_entry.second;
@@ -1284,7 +1362,7 @@ int TransferEngineImpl::registerLocalMemoryBatchImpl(
     regions.reserve(buffer_list.size());
     addr_list.reserve(buffer_list.size());
     for (const auto& buffer : buffer_list) {
-        regions.push_back({buffer.addr, buffer.length, location, true});
+        regions.push_back({buffer.addr, buffer.length, location, true, false});
         addr_list.push_back(buffer.addr);
     }
     if (!tryReserveMemoryRegions(regions)) {
@@ -1342,6 +1420,8 @@ int TransferEngineImpl::unregisterLocalMemoryBatch(
 
 int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
     const std::vector<void*>& addr_list) {
+    UnregisterClaim claim(*this, addr_list);
+    if (!claim.acquired()) return ERR_CONTEXT;
     int first_error = 0;
     for (auto transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemoryBatch(addr_list);
@@ -1357,8 +1437,37 @@ int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
     return 0;
 }
 
+TransferEngineImpl::UnregisterClaim::UnregisterClaim(
+    TransferEngineImpl& engine, std::span<void* const> addresses)
+    : engine_(engine), addresses_(addresses) {
+    // Allocate before updating shared state so even a failed batch allocation
+    // leaves no claims behind. Repeated addresses within a call share a claim.
+    std::set<uintptr_t> pending;
+    for (void* addr : addresses)
+        pending.insert(reinterpret_cast<uintptr_t>(addr));
+    std::unique_lock lock(engine_.mutex_);
+    for (auto addr : pending) {
+        if (engine_.unregistering_addresses_.count(addr) ||
+            engine_.registering_memory_regions_.count(addr))
+            return;
+    }
+    engine_.unregistering_addresses_.merge(pending);
+    acquired_ = true;
+}
+
+TransferEngineImpl::UnregisterClaim::~UnregisterClaim() {
+    if (!acquired_) return;
+    std::unique_lock lock(engine_.mutex_);
+    for (void* addr : addresses_)
+        engine_.unregistering_addresses_.erase(
+            reinterpret_cast<uintptr_t>(addr));
+}
+
 bool TransferEngineImpl::hasOverlapLocked(uintptr_t addr,
                                           uint64_t length) const {
+    auto next = unregistering_addresses_.lower_bound(addr);
+    if (next != unregistering_addresses_.end() && *next - addr < length)
+        return true;
     return hasOverlapInMapLocked(local_memory_regions_, addr, length) ||
            hasOverlapInMapLocked(registering_memory_regions_, addr, length);
 }

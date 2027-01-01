@@ -1511,6 +1511,25 @@ std::string TransferEngine::showLinks(bool json) const {
 
 namespace mooncake {
 
+bool TransferEngine::supportsExternalDmabuf() const {
+    return !use_tent_ && impl_ && impl_->supportsExternalDmabuf();
+}
+
+int TransferEngine::registerLocalMemory(void* addr, size_t length,
+                                        const std::string& location,
+                                        bool remote_accessible,
+                                        bool update_metadata,
+                                        const RegisterMemoryOptions& options) {
+    if (use_tent_ || !impl_) return ERR_NOT_IMPLEMENTED;
+    return impl_->registerLocalMemory(addr, length, location, remote_accessible,
+                                      update_metadata, options);
+}
+
+bool TransferEngine::hasPendingTransfer(const void* address,
+                                        size_t length) const {
+    return impl_ && impl_->hasPendingTransfer(address, length);
+}
+
 void TransferEngine::releaseFailedRegistrationBuffer(OwnedBuffer buffer) {
     if (!use_tent_ && impl_)
         impl_->releaseFailedRegistrationBuffer(std::move(buffer));

@@ -6,13 +6,16 @@
 #include <atomic>
 #include <csignal>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
 #include "client_metric.h"
 #include "device/cuda_ipc_buffer_handle.h"
+#include <shared_mutex>
 #include "pyclient.h"
+#include "rpc_types.h"
 #include "store_rpc_client_io_context.h"
 #include "shm_helper.h"
 #include <memory>
@@ -21,9 +24,20 @@ namespace mooncake {
 
 class DummyClient : public PyClient {
    public:
-    DummyClient();
+    // Explicit values override the environment; nullopt reads the existing
+    // MC_CUDA_IPC_PERSISTENT_REGISTRATION=1 opt-in (disabled by default).
+    explicit DummyClient(
+        std::optional<bool> cuda_ipc_persistent_registration = std::nullopt);
     // Drains in-flight RPCs before the pool member is released (#3909).
     ~DummyClient();
+
+    bool has_pending_cleanup() const override {
+        return cuda_transfer_pending() || local_cleanup_pending_.load();
+    }
+
+    bool cuda_transfer_pending() const {
+        return cuda_transfer_state_.load() == CudaTransferState::kPending;
+    }
 
     int64_t unregister_shm();
 
@@ -120,6 +134,26 @@ class DummyClient : public PyClient {
         std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) override;
 
+    std::vector<int> batch_get_session_start(
+        const std::vector<std::string> &keys) override;
+    std::vector<int> batch_get_into_multi_buffer_ranges(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets) override;
+    int batch_get_session_end(const std::vector<std::string> &keys) override;
+    std::vector<int> batch_put_session_start(
+        const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{}) override;
+    std::vector<int> batch_put_from_multi_buffer_ranges(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_dst_offsets) override;
+    std::vector<int> batch_put_session_end(
+        const std::vector<std::string> &keys) override;
+    std::vector<int> batch_put_session_revoke(
+        const std::vector<std::string> &keys) override;
     std::vector<int> batch_put_from_cuda_ipc(
         const std::vector<CudaIpcWriteRequest> &requests,
         const ReplicateConfig &config = ReplicateConfig{});
@@ -247,42 +281,69 @@ class DummyClient : public PyClient {
 
    private:
     friend class DummyClientTeardownTestPeer;
+    friend class DummyClientCudaLifecycleTest;
 
     struct PreparedBuffer {
         void *original = nullptr;
         void *dummy = nullptr;
         size_t size = 0;
         std::unique_ptr<BufferHandle> staging;
-        bool copy_back = false;
+        bool direct_cuda = false;
     };
 
     bool is_device_buffer(void *buffer) const;
-    bool is_dummy_shm_buffer(void *buffer, size_t size) const;
-    std::optional<size_t> external_buffer_remaining(void *buffer) const;
-    bool is_registered_buffer(void *buffer, size_t size) const;
+    bool is_dummy_shm_buffer(void *buffer, size_t size,
+                             bool *uses_pool = nullptr) const;
+    std::optional<size_t> external_buffer_remaining(
+        void *buffer, bool *direct_cuda = nullptr) const;
+    bool is_registered_buffer(void *buffer, size_t size,
+                              bool *direct_cuda = nullptr) const;
     int register_external_buffer(void *buffer, size_t size);
     int unregister_external_buffer(void *buffer);
+    std::optional<size_t> registered_cuda_buffer_remaining(void *buffer) const;
+    struct CudaBufferIpcResult {
+        int status;
+        bool sent;
+    };
+    CudaBufferIpcResult cuda_buffer_ipc_request(
+        IpcRequestType type, uint64_t dummy_addr,
+        const CudaIpcBufferHandle &handle, int fd = -1);
+    CudaBufferIpcResult register_cuda_via_ipc(
+        uint64_t dummy_addr, const CudaIpcBufferHandle &handle);
+    int register_cuda_buffer(void *buffer, size_t size);
+    std::optional<int> unregister_cuda_buffer(void *buffer);
+    int reregister_cuda_buffers();
 #if defined(USE_ASCEND_DIRECT)
     std::optional<size_t> registered_ascend_buffer_remaining(
         void *buffer) const;
 #endif
     std::optional<PreparedBuffer> prepare_buffer(void *buffer, size_t size,
-                                                 bool copy_to_staging,
-                                                 bool copy_back = false);
+                                                 bool copy_to_staging);
     std::optional<PreparedBuffer> prepare_ranged_read_buffer(
         void *buffer, std::vector<std::vector<size_t>> &dst_offsets,
         const std::vector<std::vector<size_t>> &sizes);
     bool copy_from_staging(const PreparedBuffer &buffer, size_t size,
                            size_t offset = 0, size_t staging_offset = 0) const;
 
+    bool prepare_buffers(const std::vector<void *> &buffers,
+                         const std::vector<size_t> &sizes, bool write,
+                         std::vector<uint64_t> &addresses,
+                         std::vector<PreparedBuffer> &prepared);
+    bool can_export_cuda_buffers(const std::vector<void *> &buffers,
+                                 const std::vector<size_t> &sizes) const;
     struct PreparedMultiBuffers {
         std::vector<PreparedBuffer> buffers;
         std::vector<std::vector<uint64_t>> dummy_buffers;
     };
     std::optional<PreparedMultiBuffers> prepare_multi_buffers(
         const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes, bool write = true);
+
+    std::vector<int> transfer_session_ranges(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
-        bool copy_to_staging = true, bool copy_back = false);
+        const std::vector<std::vector<size_t>> &all_offsets, bool is_write);
 
     struct ExternalBufferRegistration {
         size_t size = 0;
@@ -299,13 +360,42 @@ class DummyClient : public PyClient {
     mutable std::mutex registered_external_buffers_mutex_;
     BufferRegistrationMap registered_external_buffers_;
 
+    enum class CudaRegistrationState { kUnconfirmed, kRegistered, kReleasing };
+    struct CudaBufferRegistration {
+        size_t size = 0;
+        CudaIpcBufferHandle handle;
+        // Count only registrations that returned success to the application.
+        size_t references = 0;
+        CudaRegistrationState state = CudaRegistrationState::kUnconfirmed;
+    };
+    const bool cuda_ipc_persistent_registration_;
+    // Once a direct transfer loses its reply, this UUID can never import
+    // GPU memory again. A delayed data request may still carry its address.
+    enum class CudaTransferState { kActive, kPending, kDrained };
+    std::atomic<CudaTransferState> cuda_transfer_state_{
+        CudaTransferState::kActive};
+    ErrorCode drain_failed_cuda_transfer();
+    ErrorCode buffer_rpc_error(bool dispatched, ErrorCode error,
+                               std::span<const PreparedBuffer> buffers);
+    int unmap_client_locked();
+    void mark_cuda_cleanup_pending();
+    // Only control operations serialize on this mutex. Lookups may proceed
+    // while the control operation waits for a daemon acknowledgement.
+    std::mutex cuda_control_mutex_;
+    mutable std::shared_mutex registered_cuda_buffers_mutex_;
+    std::map<uintptr_t, CudaBufferRegistration> registered_cuda_buffers_;
+
     ErrorCode connect(const std::string &server_address);
+    tl::expected<PingResponse, ErrorCode> ping_daemon(
+        bool establish_context = false);
 
     int register_ascend_shm(const ShmHelper::ShmSegment *shm,
                             bool is_local = false);
 
+    int map_shm(const ShmHelper::ShmSegment *shm, bool local,
+                bool *sent = nullptr);
     int register_shm_via_ipc(const ShmHelper::ShmSegment *shm,
-                             bool is_local = false);
+                             bool is_local = false, bool *sent = nullptr);
 
 #if defined(USE_ASCEND_DIRECT)
     int register_device_buffer_for_reconnect(void *buffer, size_t size);
@@ -327,7 +417,15 @@ class DummyClient : public PyClient {
      */
     template <auto ServiceMethod, typename ReturnType, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
-        Args &&...args);
+        Args &&...args) {
+        bool dispatched = false;
+        return invoke_rpc_tracked<ServiceMethod, ReturnType>(
+            dispatched, std::forward<Args>(args)...);
+    }
+
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_tracked(
+        bool &dispatched, Args &&...args);
 
     /**
      * @brief Generic RPC invocation helper for batch operations
@@ -341,6 +439,11 @@ class DummyClient : public PyClient {
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args &&...args);
+
+    template <auto ServiceMethod, typename ResultType, typename... Args>
+    [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
+    invoke_batch_rpc(std::span<const PreparedBuffer> buffers, size_t input_size,
+                     Args &&...args);
 
     template <auto ServiceMethod, typename... Args>
     int invoke_observed_void_rpc(TransferOperationKind kind,
@@ -363,6 +466,8 @@ class DummyClient : public PyClient {
 
     // The client identification.
     const UUID client_id_;
+    // Set once by setup_dummy before the heartbeat thread starts.
+    UUID daemon_id_{};
 
     // Mutex to insure the Connect function is atomic.
     mutable Mutex connect_mutex_;
@@ -372,7 +477,13 @@ class DummyClient : public PyClient {
     // For shared memory management
     ShmHelper *shm_helper_ = nullptr;
     std::string ipc_socket_path_;
-    void *local_buffer_base_ = nullptr;
+    // Serialize map/unmap and reconnect without blocking address lookups.
+    std::mutex shm_control_mutex_;
+    mutable std::mutex shm_mutex_;  // guards the registry and pending frees
+    std::atomic<void *> local_buffer_base_{nullptr};
+    std::unordered_map<void *, std::shared_ptr<ShmHelper::ShmSegment>>
+        registered_shms_;
+    std::vector<void *> pending_session_staging_;
 
     // Hot cache shm mapping (obtained from real client via IPC)
     void *hot_cache_base_ = nullptr;
@@ -389,6 +500,9 @@ class DummyClient : public PyClient {
     std::atomic<bool> last_ping_healthy_{false};
     TimerScheduler::Duration run_ping_tick();
     std::atomic<bool> connected_{false};
+    // A failed close still needs its unmap RPC after connected_ is cleared.
+    bool remote_cleanup_pending_ = false;
+    std::atomic<bool> local_cleanup_pending_{false};
 
 #if defined(USE_ASCEND_DIRECT)
     mutable std::mutex external_fabric_registration_mutex_;

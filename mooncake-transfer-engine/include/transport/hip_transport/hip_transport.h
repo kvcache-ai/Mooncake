@@ -64,6 +64,7 @@ class HipTransport : public Transport {
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                     uint64_t target_id);
 
+    bool missingRegistrationConfirmsRemoval() const override { return true; }
     const char* getName() const override { return "hip"; }
 
    private:

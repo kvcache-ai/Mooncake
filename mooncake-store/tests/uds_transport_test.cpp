@@ -18,11 +18,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __linux__
 #include <sched.h>
-#include <sys/wait.h>
 #endif
 
 namespace mooncake {
@@ -143,6 +143,8 @@ TEST(UdsTransportTest, SendsFdFromClientToServer) {
         uint32_t marker = 0;
         int fd = connection.recvFd(&marker, sizeof(marker));
         ASSERT_GE(fd, 0);
+        EXPECT_EQ(fcntl(connection.fd(), F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
+        EXPECT_EQ(fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
         EXPECT_EQ(marker, 7u);
         EXPECT_EQ(readFdContent(fd), "client-to-server");
         close(fd);
@@ -242,6 +244,31 @@ TEST(UdsTransportTest, StopWakesAcceptLoop) {
 
     UdsConnector connector(testSocketPath("stop"));
     EXPECT_FALSE(connector.connect());
+}
+
+TEST(UdsTransportTest, StoppedAcceptorReleasesNameBeforeProcessExit) {
+    const auto name = testSocketPath("quarantine");
+    const pid_t owner = fork();
+    ASSERT_GE(owner, 0);
+    if (owner == 0) {
+        {
+            UdsAcceptor acceptor(name);
+            acceptor.registerHandler([](UdsConnection &) {});
+            if (!acceptor.start()) _exit(1);
+            acceptor.stop();
+        }
+        UdsAcceptor replacement(name);
+        replacement.registerHandler([](UdsConnection &) {});
+        if (UdsConnector(name).connect() || !replacement.start()) _exit(2);
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(owner, &status, 0), owner);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+    UdsAcceptor replacement(name);
+    replacement.registerHandler([](UdsConnection &) {});
+    EXPECT_TRUE(replacement.start());
 }
 
 TEST(UdsTransportTest, StopWakesActiveClientHandler) {

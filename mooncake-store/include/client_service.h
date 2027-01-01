@@ -36,12 +36,15 @@
 
 namespace mooncake {
 
+namespace test {
+class RealClientTeardownTest;
+}  // namespace test
+
 class BufferHandle;
 
 class NvmeKvObjectStore;
 class SharedNvmeKvBackend;
 struct SharedKvIORequest;
-
 class PutOperation;
 class DistributedStorageBackend;
 class RealClient;
@@ -95,6 +98,8 @@ class QueryResult {
  * @brief Client for interacting with the mooncake distributed object store
  */
 class Client {
+    friend class test::RealClientTeardownTest;
+
    public:
     virtual ~Client();
 
@@ -647,6 +652,11 @@ class Client {
      */
     tl::expected<void, ErrorCode> RegisterLocalMemory(
         void* addr, size_t length, const std::string& location,
+        bool remote_accessible, bool update_metadata,
+        const RegisterMemoryOptions& options);
+
+    tl::expected<void, ErrorCode> RegisterLocalMemory(
+        void* addr, size_t length, const std::string& location,
         bool remote_accessible = true, bool update_metadata = true);
 
     /**
@@ -991,6 +1001,15 @@ class Client {
         void* address) const;
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
+
+    [[nodiscard]] bool HasPendingTransfer(const void* addr, size_t size) const {
+        return transfer_engine_ &&
+               transfer_engine_->hasPendingTransfer(addr, size);
+    }
+
+    [[nodiscard]] bool SupportsExternalDmabuf() const {
+        return transfer_engine_ && transfer_engine_->supportsExternalDmabuf();
+    }
 
     [[nodiscard]] bool SupportsStrictDirectRead() const {
         return transfer_engine_ && !transfer_engine_->isUsingTent();

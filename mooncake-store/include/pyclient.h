@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "client_buffer.h"
 #include "mutex.h"
 #include "common/result.h"
+#include "device/cuda_ipc_buffer_handle.h"
 #include "file_storage.h"
 
 namespace mooncake {
@@ -29,6 +31,9 @@ namespace mooncake {
 enum IpcRequestType : uint32_t {
     IPC_SHM_REGISTER = 0,    // dummy → real: register a shm fd
     IPC_SHM_FD_REQUEST = 1,  // dummy → real: request a shm fd from real
+    IPC_CUDA_REGISTER = 2,
+    IPC_CUDA_UNREGISTER = 3,
+    IPC_CUDA_UNMAP_CLIENT = 4,
 };
 
 // Segment types for IPC_SHM_FD_REQUEST
@@ -129,6 +134,18 @@ struct ShmRegisterRequest {
     int32_t device_id = kInvalidPhysicalDeviceId;
     bool is_local_buffer;
 };
+
+// The daemon identity returned by the persistent handshake fences old
+// requests after a restart. Only registration carries an SCM_RIGHTS fd.
+struct CudaRegisterRequest {
+    uint64_t daemon_id_first;
+    uint64_t daemon_id_second;
+    uint64_t client_id_first;
+    uint64_t client_id_second;
+    uint64_t dummy_addr;
+    CudaIpcBufferHandle handle;
+};
+static_assert(std::is_trivially_copyable_v<CudaRegisterRequest>);
 
 // Payload for IPC_SHM_FD_REQUEST
 struct ShmFdRequest {
@@ -468,56 +485,34 @@ class PyClient {
         std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
-    // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient
-    // overrides with the real implementations.
+    // Put/get sessions. RealClient executes transfers; DummyClient forwards
+    // them to its own session state in a shared RealClient process.
     virtual std::vector<int> batch_get_session_start(
-        const std::vector<std::string> &keys) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::string> &keys) = 0;
 
     virtual std::vector<int> batch_get_into_multi_buffer_ranges(
         const std::vector<std::string> &keys,
-        const std::vector<std::vector<void *>> & /*all_buffers*/,
-        const std::vector<std::vector<size_t>> & /*all_sizes*/,
-        const std::vector<std::vector<size_t>> & /*all_src_offsets*/) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets) = 0;
 
-    virtual int batch_get_session_end(
-        const std::vector<std::string> & /*keys*/) {
-        return static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
-    }
+    virtual int batch_get_session_end(const std::vector<std::string> &keys) = 0;
 
     virtual std::vector<int> batch_put_session_start(
-        const std::vector<std::string> &keys,
-        const std::vector<size_t> & /*sizes*/,
-        const ReplicateConfig & /*config*/ = ReplicateConfig{}) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
+        const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
     virtual std::vector<int> batch_put_from_multi_buffer_ranges(
         const std::vector<std::string> &keys,
-        const std::vector<std::vector<void *>> & /*all_buffers*/,
-        const std::vector<std::vector<size_t>> & /*all_sizes*/,
-        const std::vector<std::vector<size_t>> & /*all_dst_offsets*/) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_dst_offsets) = 0;
 
     virtual std::vector<int> batch_put_session_end(
-        const std::vector<std::string> &keys) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::string> &keys) = 0;
 
     virtual std::vector<int> batch_put_session_revoke(
-        const std::vector<std::string> &keys) {
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
+        const std::vector<std::string> &keys) = 0;
 
     virtual std::shared_ptr<BufferHandle> get_buffer(
         const std::string &key) = 0;
@@ -656,6 +651,7 @@ class PyClient {
         const std::vector<std::string> &keys,
         const std::string &segment_name = "") = 0;
 
+    virtual bool has_pending_cleanup() const { return false; }
     virtual int tearDownAll() = 0;
 
     virtual int health_check() = 0;

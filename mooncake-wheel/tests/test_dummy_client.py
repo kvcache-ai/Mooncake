@@ -1,9 +1,11 @@
+import contextlib
 import json
 import math
 import os
 import threading
 import time
 import unittest
+import uuid
 
 try:
     import torch
@@ -482,6 +484,38 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         self.assertEqual(self.store.unregister_buffer(buffer_ptr1), 0)
         self.assertEqual(self.store.remove(key1), 0)
         self.assertEqual(self.store.remove(key2), 0)
+
+    def test_cpu_session_ranges_without_local_pool(self):
+        import ctypes
+
+        store = MooncakeDistributedStore()
+        self.assertEqual(store.setup_dummy(0, 0, "127.0.0.1:50052"), 0)
+        self.addCleanup(store.close)
+        key = f"cpu_session_{uuid.uuid4().hex}"
+        data = ctypes.create_string_buffer(b"abcdefgh")
+        address = ctypes.addressof(data)
+        self.assertEqual(store.register_buffer(address, len(data)), 0)
+        self.addCleanup(store.unregister_buffer, address)
+        self.assertEqual(store.batch_put_session_start([key], [8]), [0])
+        self.assertEqual(
+            store.batch_put_from_multi_buffer_ranges(
+                [key], [[address, address + 4]], [[4, 4]], [[4, 0]]
+            ),
+            [8],
+        )
+        self.assertEqual(store.batch_put_session_end([key]), [0])
+        self.addCleanup(store.remove, key, force=True)
+        self.assertEqual(store.batch_get_session_start([key]), [0])
+        results = store.batch_get_into_multi_buffer_ranges(
+            ["bad", key], [[address], [address]], [[32], [8]], [[0], [0]]
+        )
+        self.assertLess(results[0], 0)
+        self.assertEqual(results[1], 8)
+        self.assertEqual(data.value, b"efghabcd")
+        self.assertEqual(store.batch_get_session_end([key]), 0)
+        pending = [key + "_revoke"]
+        self.assertEqual(store.batch_put_session_start(pending, [8]), [0])
+        self.assertEqual(store.batch_put_session_revoke(pending), [0])
 
     def test_external_host_registered_tensor_roundtrip(self):
         """Registered pageable CPU tensors support bounded raw transfers."""
@@ -1347,6 +1381,130 @@ class TestDistributedObjectStoreSingleStore(unittest.TestCase):
         config_str = str(config)
         self.assertIsInstance(config_str, str)
         self.assertIn("3", config_str)  # Should contain replica_num
+
+
+class TestDummyClientConfiguration(unittest.TestCase):
+    def test_cleanup_status_and_keyword_only_option(self):
+        self.assertEqual(mooncake_store.CUDA_BUFFER_IN_USE, -802)
+        store = MooncakeDistributedStore()
+        with self.assertRaises(TypeError):
+            store.setup_dummy(0, 0, "", "", True)
+        self.assertEqual(store.close(), 0)
+
+    def test_setup_dummy_rejects_non_boolean_persistent_registration(self):
+        store = MooncakeDistributedStore()
+        for value in (0, 1, 0.0, "false", [], {}, object()):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    TypeError, "cuda_ipc_persistent_registration must be bool or None"
+                ),
+            ):
+                store.setup_dummy(0, 0, "", cuda_ipc_persistent_registration=value)
+
+
+@unittest.skipUnless(os.getenv("MC_CUDA_REAL_CLIENT"), "requires a separate daemon")
+@unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires CUDA")
+class TestDummyClientCudaSessions(unittest.TestCase):
+    def connect(self, pool_size=0, persistent=True):
+        store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(store.close(), 0))
+        key = f"cuda_session_{uuid.uuid4().hex}"
+        self.assertEqual(
+            store.setup_dummy(
+                0,
+                pool_size,
+                os.environ["MC_CUDA_REAL_CLIENT"],
+                cuda_ipc_persistent_registration=persistent,
+            ),
+            0,
+        )
+        self.addCleanup(store.remove, key, force=True)
+        return store, key
+
+    def register(self, store, *tensors):
+        def unregister(tensor):
+            self.assertEqual(store.unregister_buffer(tensor.data_ptr()), 0)
+
+        for tensor in tensors:
+            self.assertEqual(store.register_buffer(tensor.data_ptr(), tensor.nbytes), 0)
+            self.addCleanup(unregister, tensor)
+        return [tensor.data_ptr() for tensor in tensors]
+
+    def test_registered_cuda_fragments(self):
+        # None follows the environment, allowing the same test to exercise
+        # staged CUDA and persistent CUDA mixed with staged CPU fragments.
+        store, key = self.connect(4 << 20, None)
+        source = torch.arange(64, dtype=torch.uint8, device="cuda")
+        dest = torch.zeros_like(source)
+        tail = torch.tensor([91, 92], dtype=torch.uint8)
+        tail_dest = torch.zeros_like(tail)
+        torch.cuda.synchronize()
+        src, dst, cpu_src, cpu_dst = self.register(store, source, dest, tail, tail_dest)
+        with contextlib.ExitStack() as cleanup:
+            self.assertEqual(store.batch_put_session_start([key], [66]), [0])
+            cleanup.callback(store.batch_put_session_revoke, [key])
+            self.assertEqual(
+                store.batch_put_from_multi_buffer_ranges(
+                    [key], [[src, cpu_src, src + 17]], [[17, 2, 47]], [[0, 64, 17]]
+                ),
+                [66],
+            )
+            self.assertEqual(store.batch_put_session_end([key]), [0])
+            self.assertEqual(store.batch_get_session_start([key]), [0])
+            cleanup.callback(store.batch_get_session_end, [key])
+            self.assertEqual(
+                store.batch_get_into_multi_buffer_ranges(
+                    [key], [[dst + 17, cpu_dst, dst]], [[47, 2, 17]], [[17, 64, 0]]
+                ),
+                [66],
+            )
+            self.assertTrue(torch.equal(dest, source))
+            self.assertTrue(torch.equal(tail_dest, tail))
+
+    def test_persistent_gpu_only_batch_put_and_adjacent_range_reads(self):
+        store, key = self.connect()
+        size = 256
+        pool = torch.zeros((4, size), dtype=torch.uint8, device="cuda")
+        pool[0].fill_(17)
+        pool[1].fill_(53)
+        torch.cuda.synchronize()
+        # Register adjacent slices from highest address first.
+        ptrs = self.register(store, *reversed(pool.unbind()))[::-1]
+        config = mooncake_store.ReplicateConfig()
+        config.prefer_alloc_in_same_node = True
+        self.assertEqual(
+            store.batch_put_from([key, key], ptrs[:2], [size, size], config), [0, 0]
+        )
+        self.assertEqual(
+            store.get_into_ranges(
+                ptrs[2:],
+                [[key], [key]],
+                [[[0]], [[0]]],
+                [[[0]], [[0]]],
+                [[[size]], [[size]]],
+            ),
+            [[[size]], [[size]]],
+        )
+        self.assertTrue(bool(torch.all(pool[2:] == 17)))
+
+    @unittest.skipUnless(
+        os.getenv("MC_TEST_CUDA_NOF") == "1", "requires a mounted NVMe-oF replica"
+    )
+    def test_persistent_gpu_batch_put_get_nof_with_unaligned_subranges(self):
+        store, key = self.connect()
+        size = 4096
+        source = torch.full((size + 1,), 91, dtype=torch.uint8, device="cuda")
+        dest = torch.zeros_like(source)
+        torch.cuda.synchronize()
+        src, dst = self.register(store, source, dest)
+        config = mooncake_store.ReplicateConfig()
+        config.replica_num = 0
+        config.nof_replica_num = 1
+        self.assertEqual(store.batch_put_from([key], [src + 1], [size], config), [0])
+        self.assertEqual(store.batch_get_into([key], [dst + 1], [size]), [size])
+        self.assertEqual(dest[0].item(), 0)
+        self.assertTrue(torch.equal(dest[1:], source[1:]))
 
 
 if __name__ == "__main__":

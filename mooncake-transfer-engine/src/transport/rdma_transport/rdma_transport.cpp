@@ -586,11 +586,31 @@ int RdmaTransport::registerLocalMemory(void *addr, size_t length,
                                        update_metadata, false);
 }
 
-int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
-                                               const std::string &name,
-                                               bool remote_accessible,
-                                               bool update_metadata,
-                                               bool force_sequential) {
+bool RdmaTransport::supportsExternalDmabuf() const {
+#ifdef USE_CUDA
+    return !globalConfig().rdma_data_direct;
+#else
+    return false;
+#endif
+}
+
+int RdmaTransport::registerLocalMemory(void *addr, size_t length,
+                                       const std::string &name,
+                                       bool remote_accessible,
+                                       bool update_metadata,
+                                       const RegisterMemoryOptions &options) {
+    if (options.dmabuf_fd < 0)
+        return registerLocalMemory(addr, length, name, remote_accessible,
+                                   update_metadata);
+    if (!supportsExternalDmabuf()) return ERR_NOT_IMPLEMENTED;
+    return registerLocalMemoryInternal(addr, length, name, remote_accessible,
+                                       update_metadata, false,
+                                       options.dmabuf_fd);
+}
+
+int RdmaTransport::registerLocalMemoryInternal(
+    void *addr, size_t length, const std::string &name, bool remote_accessible,
+    bool update_metadata, bool force_sequential, int dmabuf_fd) {
 #if defined(USE_HYLINK) && defined(ENABLE_MULTI_PROTOCOL)
     // When HyLink is installed, device memory registration is delegated
     // to HyLink, which rejects allocations it cannot export.
@@ -663,7 +683,8 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // the RAII guard below.
     DmabufExport dmabuf_exp;
     if (!context_list_.empty()) {
-        int eret = RdmaContext::exportDmabuf(addr, length, dmabuf_exp);
+        int eret =
+            RdmaContext::exportDmabuf(addr, length, dmabuf_exp, dmabuf_fd);
         if (eret != 0) {
             LOG(ERROR) << "Failed to export dma_buf for addr=" << addr;
             return eret;

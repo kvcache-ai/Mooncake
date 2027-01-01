@@ -70,6 +70,8 @@ class MultiTransport {
     // An OK or BatchCleanupDeferred return invalidates batch_id. A deferred
     // cleanup means in-flight transport work may still own transfer buffers.
     Status freeBatchID(BatchID batch_id);
+    // Released batches whose transport work has not been confirmed complete.
+    bool hasPendingTransfer(const void *address, size_t length) const;
 
     Status cancelBatch(BatchID batch_id);
 
@@ -211,7 +213,11 @@ class MultiTransport {
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
 
-    std::mutex deferred_cleanup_mutex_;
+    mutable std::mutex deferred_cleanup_mutex_;
+    std::atomic<bool> has_deferred_cleanup_{false};
+    // Only ranges whose cleanup failed permanently remain quarantined.
+    std::vector<std::pair<uintptr_t, size_t>> failed_cleanup_ranges_;
+    void rememberFailedCleanup(BatchID batch_id);
     std::condition_variable deferred_cleanup_cv_;
     std::unordered_map<BatchID, std::function<void()>>
         deferred_cleanup_batches_;

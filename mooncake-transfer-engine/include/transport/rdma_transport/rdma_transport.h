@@ -70,6 +70,7 @@ class RdmaTransport : public Transport {
                 std::shared_ptr<TransferMetadata> meta,
                 std::shared_ptr<Topology> topo) override;
 
+    bool missingRegistrationConfirmsRemoval() const override { return true; }
     const char *getName() const override { return "rdma"; }
 
     bool supportsBatchCompletionCounter() const override { return true; }
@@ -105,11 +106,16 @@ class RdmaTransport : public Transport {
 
    private:
     // Internal version with force_sequential option to avoid nested parallelism
+    bool supportsExternalDmabuf() const override;
+    int registerLocalMemory(void *addr, size_t length,
+                            const std::string &location, bool remote_accessible,
+                            bool update_metadata,
+                            const RegisterMemoryOptions &options) override;
     int registerLocalMemoryInternal(void *addr, size_t length,
                                     const std::string &location,
                                     bool remote_accessible,
-                                    bool update_metadata,
-                                    bool force_sequential);
+                                    bool update_metadata, bool force_sequential,
+                                    int dmabuf_fd = -1);
 
     // defer_publish_to_caller: used by unregisterLocalMemoryBatch, whose
     // members must not each publish the local segment desc. A member that has

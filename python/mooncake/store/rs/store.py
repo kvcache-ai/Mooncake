@@ -30,6 +30,8 @@ _logger = logging.getLogger("mooncake.store.rs.store")
 BufferPool = _native.BufferPool
 RegisteredBufferPool = BufferPool
 NOF_ENABLED = getattr(_native, "NOF_ENABLED", False)
+CUDA_BUFFER_IN_USE = -802
+_NOT_SUPPORTED = -1012
 
 # Do not resurrect removed APIs when loading an older native wheel.
 _REMOVED_PARALLEL_METHODS = frozenset(
@@ -458,10 +460,22 @@ class MooncakeDistributedStore:
         mem_pool_size: int,
         local_buffer_size: int,
         server_address: str,
+        ipc_socket_path: str = "",
         *,
+        cuda_ipc_persistent_registration: bool | None = None,
         keyspace: str | None = None,
         worker_scope: str | None = None,
     ):
+        if cuda_ipc_persistent_registration is not None and not isinstance(
+            cuda_ipc_persistent_registration, bool
+        ):
+            raise TypeError("cuda_ipc_persistent_registration must be bool or None")
+        persistent = cuda_ipc_persistent_registration
+        if persistent is None:
+            persistent = os.getenv("MC_CUDA_IPC_PERSISTENT_REGISTRATION") == "1"
+        # The native Rust client has no CUDA import or custom UDS support.
+        if persistent or ipc_socket_path:
+            return _NOT_SUPPORTED
         kwargs = _apply_dummy_setup_env_defaults(
             {
                 "keyspace": keyspace,

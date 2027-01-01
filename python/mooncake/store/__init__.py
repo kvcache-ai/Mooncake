@@ -122,6 +122,10 @@ else:
         f"MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; got {_BACKEND!r}"
     )
 
+# Older native wheels do not expose this cleanup status.
+if hasattr(_IMPLEMENTATION, "CUDA_BUFFER_IN_USE"):
+    _EXPORTS = _EXPORTS | {"CUDA_BUFFER_IN_USE"}
+
 _WEIGHT_EXPORTS = frozenset(
     {
         "WeightStore",

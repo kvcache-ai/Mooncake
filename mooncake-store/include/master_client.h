@@ -65,21 +65,6 @@ inline bool MaybeEnableRdmaSocketConfig(SocketConfigVariant& socket_config) {
 #endif
 }
 
-// Applies the RPC timeout overrides to any mooncake-store RPC client config.
-// Shared by the client->master pool and the store->store offload pool so the
-// two cannot drift. Absent overrides leave the caller's defaults in place.
-// A negative request timeout disables the per-request timer.
-template <typename ClientConfig>
-inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
-                                     const RpcTimeoutConfig& config) {
-    if (config.request_timeout.has_value()) {
-        client_config.request_timeout_duration = *config.request_timeout;
-    }
-    if (config.connect_timeout.has_value()) {
-        client_config.connect_timeout_duration = *config.connect_timeout;
-    }
-}
-
 inline constexpr uint32_t kDefaultTcpMasterRpcMaxConnections = 512;
 inline constexpr int32_t kDefaultTcpMasterRpcReuseLimit =
     std::numeric_limits<int32_t>::max();

@@ -5,6 +5,9 @@
 #include <utility>
 
 #if defined(USE_CUDA)
+#include <unistd.h>
+#include <glog/logging.h>
+
 #include "cuda_alike.h"
 #endif
 
@@ -20,6 +23,54 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> UnsupportedCudaIpc() {
 bool AddOverflows(uint64_t a, uint64_t b) {
     return a > std::numeric_limits<uint64_t>::max() - b;
 }
+
+bool DriverOk(CUresult status, const char *operation) {
+    if (status == CUDA_SUCCESS) return true;
+    const char *message = nullptr;
+    MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(status, &message);
+    LOG(ERROR) << operation << " failed: " << status << " "
+               << (message ? message : "unknown CUDA error");
+    return false;
+}
+
+// A reconnect worker may not have a current CUDA context. Preserve even a
+// null or non-primary context belonging to the calling thread.
+class ScopedPrimaryContext {
+   public:
+    ScopedPrimaryContext() {
+        // Even cudaPointerGetAttributes may attach a runtime context.
+        captured_ = DriverOk(MOONCAKE_CUDA_SYMBOL(cuInit)(0), "cuInit") &&
+                    DriverOk(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&previous_),
+                             "cuCtxGetCurrent");
+    }
+    ScopedPrimaryContext(const ScopedPrimaryContext &) = delete;
+    ScopedPrimaryContext &operator=(const ScopedPrimaryContext &) = delete;
+    bool Bind(int ordinal) {
+        if (!captured_ ||
+            !DriverOk(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device_, ordinal),
+                      "cuDeviceGet") ||
+            !DriverOk(MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&primary_,
+                                                                     device_),
+                      "cuDevicePrimaryCtxRetain"))
+            return false;
+        return DriverOk(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(primary_),
+                        "cuCtxSetCurrent");
+    }
+    ~ScopedPrimaryContext() {
+        if (!captured_) return;
+        DriverOk(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(previous_),
+                 "restore CUDA context");
+        if (primary_)
+            DriverOk(MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(device_),
+                     "cuDevicePrimaryCtxRelease");
+    }
+
+   private:
+    bool captured_ = false;
+    CUdevice device_{};
+    CUcontext previous_ = nullptr;
+    CUcontext primary_ = nullptr;
+};
 
 void ClearCudaError() { cudaGetLastError(); }
 
@@ -59,6 +110,38 @@ tl::expected<int32_t, ErrorCode> ResolveCudaDevice(
     return tl::unexpected(ErrorCode::INVALID_PARAMS);
 }
 
+// Validate a possibly suballocated view before exporting or importing its base.
+bool GetCudaAllocationRange(const void *ptr, size_t length, CUdeviceptr &base,
+                            size_t &capacity) {
+    const auto addr = reinterpret_cast<CUdeviceptr>(ptr);
+    auto fn = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange);
+    return DriverOk(fn(&base, &capacity, addr), "cuMemGetAddressRange") &&
+           base != 0 && addr >= base && length <= capacity &&
+           addr - base <= capacity - length;
+}
+
+tl::expected<int, ErrorCode> ExportAllocationDmabuf(
+    const CudaIpcBufferHandle &handle, const void *ptr) {
+    CUdeviceptr base = 0;
+    size_t capacity = 0;
+    if (!GetCudaAllocationRange(ptr, handle.size, base, capacity) ||
+        reinterpret_cast<CUdeviceptr>(ptr) - base != handle.offset) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    if (AddOverflows(capacity, page_size - 1))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    const size_t length = (capacity + page_size - 1) / page_size * page_size;
+    int fd = -1;
+    if (!DriverOk(
+            MOONCAKE_CUDA_SYMBOL(cuMemGetHandleForAddressRange)(
+                &fd, base, length, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0),
+            "cuMemGetHandleForAddressRange")) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return fd;
+}
 #endif
 
 }  // namespace
@@ -71,45 +154,28 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
 
     if (ptr == nullptr || size == 0) return UnsupportedCudaIpc();
 
+    ScopedPrimaryContext context;
     cudaPointerAttributes attr{};
     if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess ||
-        attr.type != cudaMemoryTypeDevice || attr.devicePointer == nullptr) {
+        attr.type != cudaMemoryTypeDevice) {
         ClearCudaError();
         return UnsupportedCudaIpc();
     }
 
+    if (!context.Bind(attr.device))
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     // PyTorch may hand out suballocated pointers; CUDA IPC must export the
     // allocation base and carry the caller pointer offset separately.
     const auto ptr_addr = reinterpret_cast<uintptr_t>(ptr);
     CUdeviceptr base_ptr = 0;
     size_t allocation_size = 0;
-    CUresult cu_ret = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
-        &base_ptr, &allocation_size, (CUdeviceptr)ptr);
-    if (cu_ret != CUDA_SUCCESS || base_ptr == 0 || allocation_size == 0) {
+    if (!GetCudaAllocationRange(ptr, size, base_ptr, allocation_size)) {
         ClearCudaError();
         return UnsupportedCudaIpc();
-    }
-
-    const auto base_addr = static_cast<uintptr_t>(base_ptr);
-    if (ptr_addr < base_addr) return UnsupportedCudaIpc();
-
-    const uint64_t offset = static_cast<uint64_t>(ptr_addr - base_addr);
-    const uint64_t payload_size = static_cast<uint64_t>(size);
-    if (AddOverflows(offset, payload_size) ||
-        offset + payload_size > allocation_size) {
-        return UnsupportedCudaIpc();
-    }
-
-    int current_device = -1;
-    cudaGetDevice(&current_device);
-    if (cudaSetDevice(attr.device) != cudaSuccess) {
-        ClearCudaError();
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
     cudaIpcMemHandle_t ipc_handle{};
     cudaError_t ret = cudaIpcGetMemHandle(&ipc_handle, (void *)base_ptr);
-    if (current_device >= 0) cudaSetDevice(current_device);
     if (ret != cudaSuccess) {
         ClearCudaError();
         return UnsupportedCudaIpc();
@@ -117,8 +183,8 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
 
     CudaIpcBufferHandle exported;
     std::memcpy(exported.handle.data(), &ipc_handle, sizeof(ipc_handle));
-    exported.offset = offset;
-    exported.size = payload_size;
+    exported.offset = ptr_addr - base_ptr;
+    exported.size = size;
     exported.device_id = attr.device;
     CUdevice device = 0;
     CUuuid uuid{};
@@ -136,6 +202,26 @@ tl::expected<CudaIpcBufferHandle, ErrorCode> ExportCudaIpcBuffer(
     (void)ptr;
     (void)size;
     return UnsupportedCudaIpc();
+#endif
+}
+
+tl::expected<int, ErrorCode> ExportCudaIpcDmabuf(
+    const CudaIpcBufferHandle &handle, const void *ptr) {
+#if defined(USE_CUDA)
+    if (ptr == nullptr || handle.size == 0) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto device = ResolveCudaDevice(handle);
+    if (!device) return tl::unexpected(device.error());
+
+    ScopedPrimaryContext context;
+    if (!context.Bind(*device))
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    return ExportAllocationDmabuf(handle, ptr);
+#else
+    (void)handle;
+    (void)ptr;
+    return tl::unexpected(ErrorCode::INVALID_PARAMS);
 #endif
 }
 
@@ -176,26 +262,36 @@ CudaIpcBufferMapping::CudaIpcBufferMapping(
     CudaIpcBufferMapping &&other) noexcept
     : base_(std::exchange(other.base_, nullptr)),
       ptr_(std::exchange(other.ptr_, nullptr)),
-      device_id_(std::exchange(other.device_id_, -1)) {}
+      device_id_(std::exchange(other.device_id_, -1)),
+      allocation_size_(std::exchange(other.allocation_size_, 0)) {}
 
 CudaIpcBufferMapping &CudaIpcBufferMapping::operator=(
     CudaIpcBufferMapping &&other) noexcept {
     if (this != &other) {
         Close();
-        base_ = std::exchange(other.base_, nullptr);
-        ptr_ = std::exchange(other.ptr_, nullptr);
-        device_id_ = std::exchange(other.device_id_, -1);
+        std::swap(base_, other.base_);
+        std::swap(ptr_, other.ptr_);
+        std::swap(device_id_, other.device_id_);
+        std::swap(allocation_size_, other.allocation_size_);
     }
     return *this;
 }
 
 tl::expected<CudaIpcBufferMapping, ErrorCode> CudaIpcBufferMapping::Open(
     const CudaIpcBufferHandle &handle) {
+    CudaIpcBufferMapping mapping;
+    auto result = mapping.OpenInto(handle);
+    if (!result) return tl::unexpected(result.error());
+    return mapping;
+}
+
+tl::expected<void, ErrorCode> CudaIpcBufferMapping::OpenInto(
+    const CudaIpcBufferHandle &handle) {
 #if defined(USE_CUDA)
     static_assert(sizeof(cudaIpcMemHandle_t) == kCudaIpcHandleSize,
                   "Unexpected CUDA IPC handle size");
 
-    if (handle.size == 0 || AddOverflows(handle.offset, handle.size)) {
+    if (base_ || handle.size == 0 || AddOverflows(handle.offset, handle.size)) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
@@ -220,13 +316,11 @@ tl::expected<CudaIpcBufferMapping, ErrorCode> CudaIpcBufferMapping::Open(
     CUdeviceptr allocation_base = 0;
     size_t allocation_size = 0;
     if (ret == cudaSuccess && base != nullptr) {
-        CUresult cu_ret = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
-            &allocation_base, &allocation_size, (CUdeviceptr)base);
-        if (cu_ret != CUDA_SUCCESS || allocation_base != (CUdeviceptr)base ||
-            allocation_size == 0 || AddOverflows(handle.offset, handle.size) ||
-            handle.offset + handle.size > allocation_size) {
-            cudaIpcCloseMemHandle(base);
-            base = nullptr;
+        base_ = base;
+        device_id_ = *resolved_device;
+        if (!GetCudaAllocationRange(base, handle.offset + handle.size,
+                                    allocation_base, allocation_size) ||
+            allocation_base != reinterpret_cast<CUdeviceptr>(base)) {
             ret = cudaErrorInvalidValue;
         }
     }
@@ -236,15 +330,16 @@ tl::expected<CudaIpcBufferMapping, ErrorCode> CudaIpcBufferMapping::Open(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto *ptr = static_cast<char *>(base) + handle.offset;
-    return CudaIpcBufferMapping(base, ptr, *resolved_device);
+    ptr_ = static_cast<char *>(base) + handle.offset;
+    allocation_size_ = allocation_size;
+    return {};
 #else
     (void)handle;
     return tl::unexpected(ErrorCode::INVALID_PARAMS);
 #endif
 }
 
-void CudaIpcBufferMapping::Close() {
+tl::expected<void, ErrorCode> CudaIpcBufferMapping::Close() {
 #if defined(USE_CUDA)
     if (base_ != nullptr) {
         int current_device = -1;
@@ -252,14 +347,25 @@ void CudaIpcBufferMapping::Close() {
             cudaGetDevice(&current_device) == cudaSuccess;
         if (device_id_ >= 0 && cudaSetDevice(device_id_) != cudaSuccess) {
             ClearCudaError();
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        cudaIpcCloseMemHandle(base_);
+        const auto result = cudaIpcCloseMemHandle(base_);
         if (restore_device) cudaSetDevice(current_device);
+        if (result != cudaSuccess) {
+            ClearCudaError();
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
     }
 #endif
+    Abandon();
+    return {};
+}
+
+void CudaIpcBufferMapping::Abandon() noexcept {
     base_ = nullptr;
     ptr_ = nullptr;
     device_id_ = -1;
+    allocation_size_ = 0;
 }
 
 }  // namespace device

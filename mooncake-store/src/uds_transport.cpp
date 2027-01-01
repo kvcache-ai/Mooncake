@@ -286,7 +286,7 @@ int UdsConnection::sendRaw(const void *data, size_t len) {
     const char *pos = static_cast<const char *>(data);
     size_t remaining = len;
     while (remaining > 0) {
-        ssize_t sent = ::send(fd_, pos, remaining, 0);
+        ssize_t sent = ::send(fd_, pos, remaining, MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) continue;
         if (sent <= 0) return -1;
         pos += sent;
@@ -330,7 +330,7 @@ int UdsConnection::sendFd(int fd, void *data, size_t data_len) {
     memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
 
     while (true) {
-        ssize_t sent = sendmsg(fd_, &msg, 0);
+        ssize_t sent = sendmsg(fd_, &msg, MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) continue;
         if (sent < 0) return -1;
         return sent == static_cast<ssize_t>(data_len) ? 0 : -1;
@@ -354,7 +354,11 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
 
     ssize_t received = 0;
     while (true) {
+#ifdef MSG_CMSG_CLOEXEC
+        received = recvmsg(fd_, &msg, MSG_CMSG_CLOEXEC);
+#else
         received = recvmsg(fd_, &msg, 0);
+#endif
         if (received < 0 && errno == EINTR) continue;
         if (received <= 0) return -1;
         break;
@@ -372,6 +376,12 @@ int UdsConnection::recvFd(void *data, size_t data_len) {
             ::close(received_fd);
             return -1;
         }
+#ifndef MSG_CMSG_CLOEXEC
+        if (fcntl(received_fd, F_SETFD, FD_CLOEXEC) < 0) {
+            ::close(received_fd);
+            return -1;
+        }
+#endif
         return received_fd;
     }
     return -1;
@@ -505,7 +515,15 @@ void UdsAcceptor::stop() {
 
 void UdsAcceptor::acceptLoop() {
     while (running_.load()) {
+#if defined(__linux__)
+        int client_sock = accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+#else
         int client_sock = accept(listen_fd_, nullptr, nullptr);
+        if (client_sock >= 0 && fcntl(client_sock, F_SETFD, FD_CLOEXEC) < 0) {
+            ::close(client_sock);
+            client_sock = -1;
+        }
+#endif
         if (client_sock < 0) {
             if (running_.load()) {
                 LOG(ERROR) << "Accept failed: " << strerror(errno);

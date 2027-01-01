@@ -186,6 +186,55 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
 }
 
 namespace {
+// TransferTask::request borrows caller storage. The descriptor owns its
+// slices until cleanup, including every fragment in a grouped scatter.
+template <typename Fn>
+bool visitPendingSlices(Transport::BatchID id, Fn&& fn) {
+    for (const auto& task : Transport::toBatchDesc(id).task_list) {
+        if (__atomic_load_n(&task.is_finished, __ATOMIC_ACQUIRE)) continue;
+        // CQ counters are authoritative even before the next non-EDC poll.
+        const auto completed =
+            __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE) +
+            __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+        if (completed == task.slice_count) continue;
+        for (const auto* slice : task.slice_list) {
+            if (slice->length &&
+                fn(reinterpret_cast<uintptr_t>(slice->source_addr),
+                   slice->length))
+                return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+bool MultiTransport::hasPendingTransfer(const void* address,
+                                        size_t length) const {
+    if (!length || !has_deferred_cleanup_.load(std::memory_order_acquire))
+        return false;
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    const auto overlaps = [start, length](uintptr_t base, size_t size) {
+        return start >= base ? start - base < size : base - start < length;
+    };
+    std::lock_guard guard(deferred_cleanup_mutex_);
+    for (const auto& [base, size] : failed_cleanup_ranges_)
+        if (overlaps(base, size)) return true;
+    for (const auto& entry : deferred_cleanup_batches_)
+        if (visitPendingSlices(entry.first, overlaps)) return true;
+    return false;
+}
+
+void MultiTransport::rememberFailedCleanup(BatchID id) {
+    if (!Transport::isValidBatchID(id)) return;
+    visitPendingSlices(id, [this](uintptr_t base, size_t length) {
+        failed_cleanup_ranges_.emplace_back(base, length);
+        return false;
+    });
+    if (!failed_cleanup_ranges_.empty())
+        has_deferred_cleanup_.store(true, std::memory_order_release);
+}
+
+namespace {
 // A terminal transfer status becomes visible to pollers before the CQ thread
 // drops its CompletionCallbackPin (see Slice::markSuccess in transport.h), so
 // an eager freeBatchID() can observe "still busy" for a microsecond-scale
@@ -252,6 +301,10 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
         }
     }
     if (!status.IsBatchBusy()) {
+        if (!status.ok()) {
+            std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
+            rememberFailedCleanup(batch_id);
+        }
         return status;
     }
 
@@ -265,6 +318,7 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
     // not deliver this id. The descriptor stays until it is not busy.
     suppressCompletion(&Transport::toBatchDesc(batch_id));
     deferred_cleanup_batches_.emplace(batch_id, before_delete);
+    has_deferred_cleanup_.store(true, std::memory_order_release);
     if (!deferred_cleanup_thread_.joinable()) {
         // Start the cleanup worker lazily after taking ownership of a busy
         // batch. BatchCleanupDeferred tells callers that in-flight transport
@@ -600,6 +654,7 @@ void MultiTransport::deferredCleanupLoop() {
             } else if (!status.IsBatchBusy()) {
                 // A permanent error (e.g. a stale task reference) will never
                 // resolve on retry; drop the entry instead of polling forever.
+                rememberFailedCleanup(it->first);
                 LOG(ERROR) << "Dropping deferred cleanup for batch "
                            << it->first << ": " << status.ToString();
                 it = deferred_cleanup_batches_.erase(it);
@@ -608,6 +663,8 @@ void MultiTransport::deferredCleanupLoop() {
             }
         }
 
+        if (deferred_cleanup_batches_.empty() && failed_cleanup_ranges_.empty())
+            has_deferred_cleanup_.store(false, std::memory_order_release);
         if (stop_deferred_cleanup_) {
             if (!deferred_cleanup_batches_.empty()) {
                 LOG(WARNING)

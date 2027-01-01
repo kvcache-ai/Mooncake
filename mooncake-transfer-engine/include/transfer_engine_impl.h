@@ -24,7 +24,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -139,6 +141,12 @@ class TransferEngineImpl {
 
     void releaseFailedRegistrationBuffer(TransferEngine::OwnedBuffer buffer);
 
+    bool supportsExternalDmabuf() const;
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata,
+                            const RegisterMemoryOptions& options);
+
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
@@ -228,6 +236,11 @@ class TransferEngineImpl {
 
     BatchID allocateBatchID(size_t batch_size) {
         return multi_transports_->allocateBatchID(batch_size);
+    }
+
+    bool hasPendingTransfer(const void* address, size_t length) const {
+        return multi_transports_ &&
+               multi_transports_->hasPendingTransfer(address, length);
     }
 
     Status freeBatchID(BatchID batch_id) {
@@ -509,11 +522,30 @@ class TransferEngineImpl {
         uint64_t length;
         std::string location;
         bool remote_accessible;
+        // The CUDA exporter may reuse its allocation after the final IPC ack.
+        bool exclusive = false;
         size_t users = 0;
         bool releasing = false;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
+
+    // Only one unregister may interpret a missing descriptor or release the
+    // range. Other addresses can continue registering and unregistering.
+    class UnregisterClaim {
+       public:
+        UnregisterClaim(TransferEngineImpl& engine,
+                        std::span<void* const> addresses);
+        ~UnregisterClaim();
+        UnregisterClaim(const UnregisterClaim&) = delete;
+        UnregisterClaim& operator=(const UnregisterClaim&) = delete;
+        bool acquired() const { return acquired_; }
+
+       private:
+        TransferEngineImpl& engine_;
+        std::span<void* const> addresses_;
+        bool acquired_ = false;
+    };
 
     int registerReusableMemory(const std::vector<BufferEntry>& buffers,
                                const std::string& location);
@@ -555,6 +587,7 @@ class TransferEngineImpl {
     std::shared_mutex mutex_;
     MemoryRegionMap local_memory_regions_;
     MemoryRegionMap registering_memory_regions_;
+    std::set<uintptr_t> unregistering_addresses_;
     std::shared_ptr<Topology> local_topology_;
 
     RWSpinlock send_notifies_lock_;

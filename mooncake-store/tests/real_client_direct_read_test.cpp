@@ -43,8 +43,15 @@ class DirectGpuReadTest : public ::testing::Test {
         client_.shm_contexts_.try_emplace(client_id);
     }
 
-    std::shared_lock<std::shared_mutex> PinDummyMappings() {
-        return std::shared_lock(client_.dummy_client_mutex_);
+    std::shared_lock<std::shared_mutex> PinDummyMappings(const UUID &id) {
+        std::shared_lock table_lock(client_.dummy_client_mutex_);
+        std::shared_lock<std::shared_mutex> io_lock;
+        EXPECT_NE(client_.pin_dummy_context(id, io_lock), nullptr);
+        return io_lock;
+    }
+
+    void RegisterImportedRange(void *base, size_t length) {
+        client_.cuda_import_ranges_[reinterpret_cast<uintptr_t>(base)] = length;
     }
 
     tl::expected<void, ErrorCode> UnmapDummyContext(const UUID &client_id) {
@@ -77,6 +84,15 @@ TEST_F(DirectGpuReadTest,
     EXPECT_FALSE(CanUseDirectRead("rdma", buffer + 4, 13));
 }
 
+TEST_F(DirectGpuReadTest, ImportedRangeAllowsOnlyBoundedDirectRdmaReads) {
+    char buffer[32];
+    RegisterImportedRange(buffer + 8, 16);
+    EXPECT_TRUE(CanUseDirectRead("rdma", buffer + 12, 12));
+    EXPECT_FALSE(CanUseDirectRead("rdma", buffer + 12, 13));
+    EXPECT_FALSE(CanUseDirectRead("rdma", buffer + 7, 1));
+    EXPECT_FALSE(CanUseDirectRead("tcp", buffer + 8, 16));
+}
+
 TEST_F(DirectGpuReadTest, OtherReplicaProtocolsKeepStagingFallback) {
     SetProtocol("nvlink");
     char buffer[16];
@@ -92,7 +108,7 @@ TEST_F(DirectGpuReadTest, DummyBufferAcquiresAdmitConcurrentReaders) {
         // An existing read pins the mappings. Another acquire must enter
         // without waiting for that reader to finish. No backend is set up,
         // so the actual acquire methods then report a normal missing value.
-        auto pin = PinDummyMappings();
+        auto pin = PinDummyMappings(client_id);
         auto read = std::async(std::launch::async, [&] {
             if (batched) {
                 auto results =
@@ -119,7 +135,7 @@ TEST_F(DirectGpuReadTest, DummyBufferAcquiresAdmitConcurrentReaders) {
 TEST_F(DirectGpuReadTest, DummyMappingPinDelaysUnmapUntilReadersFinish) {
     const UUID client_id{3, 4};
     AddDummyContext(client_id);
-    auto pin = PinDummyMappings();
+    auto pin = PinDummyMappings(client_id);
     std::promise<void> started;
     auto unmap = std::async(std::launch::async, [&] {
         started.set_value();

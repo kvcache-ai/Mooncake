@@ -148,6 +148,7 @@ class ShmTransport : public Transport {
     int unregisterLocalMemoryBatch(
         const std::vector<void*>& addr_list) override;
 
+    bool missingRegistrationConfirmsRemoval() const override { return true; }
     const char* getName() const override { return "shm"; }
 
     friend class ShmTransportTestPeer;
