@@ -56,4 +56,11 @@ Fields:
 
 The trace files contain only anonymized timing, length, and remapped hash information. They are intended for reproducible simulation and evaluation of KV cache reuse behavior without exposing user content.
 
+## Replaying prefix cache lookups
+
+When reporting prefix hit rates, specify two replay choices:
+
+- **Equal timestamps.** The trace records arrival times, but does not say when new blocks become visible. For example, the first two requests in `traces/toolagent_trace.jsonl` arrive at 0 ms and share their first block. Starting with an empty cache, the second request hits that block if each row publishes its blocks immediately after lookup. It misses if all requests at 0 ms look up their blocks before any of them publish.
+- **Partial blocks.** State how you handle the final incomplete block in both lookups and the hit-rate denominator. For a full-block-only replay, use `hash_ids[:input_length // 512]`. The first request in the trace format example has 6,955 input tokens, so this counts 13 full blocks and excludes the remaining 299 tokens.
+
 For more details, see the FAST'25 paper appendix in [`Mooncake-FAST25.pdf`](Mooncake-FAST25.pdf).
