@@ -319,6 +319,7 @@ class TransferEnginePy {
     int resetReshardPeersQuiescent(const std::vector<std::string> &peers) {
 #ifdef USE_INTRA_NVLINK
         std::lock_guard<std::mutex> guard(mutex_);
+        if (!engine_) return -1;
         auto *transport = dynamic_cast<mooncake::IntraNodeNvlinkTransport *>(
             engine_->getTransport("nvlink_intra"));
         if (!transport) return -1;
