@@ -60,7 +60,8 @@ class StructuredStoreBackend:
     supports_storage_groups = True
 
     def supports_native_tensor(self, tensor: Any) -> bool:
-        return True
+        # TensorMetadata only has room for eight dimensions (kMaxTensorDims).
+        return tensor.dim() <= 8
 
     def validate_write_config(self, config: Any) -> None:
         pass
