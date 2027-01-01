@@ -422,6 +422,8 @@ enum class ErrorCode : int32_t {
     RPC_INCOMPATIBLE =
         -903,  ///< RPC argument or result layout is incompatible with the peer
                ///< (e.g. client/server schema mismatch).
+    OFFLOAD_NOT_DISPATCHED =
+        -904,  ///< The offload completion RPC could not run on the master.
 
     // High availability errors (Range: -1000 to -1099)
     ETCD_OPERATION_ERROR = -1000,   ///< etcd operation failed.

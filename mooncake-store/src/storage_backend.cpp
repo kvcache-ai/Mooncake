@@ -2085,8 +2085,6 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     // Commit to metadata maps under exclusive lock FIRST.
     // This ensures any concurrent BatchLoad arriving after Master redirects
     // reads to this node can find the key in object_bucket_map_.
-    // Even if complete_handler fails later, the read path is correct —
-    // RollbackCommittedBucket will undo the commit safely.
     {
         SharedMutexLocker lock(&mutex_);
 
@@ -2180,26 +2178,27 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << committed_keys.size()
                        << ", Bucket id: " << bucket_id;
-            // Master was NOT notified. The local index has entries that
-            // Master doesn't know about — a "client can read but Master
-            // doesn't know" ghost replica. Rollback the local commit
-            // (removes index entries + waits for inflight reads + deletes
-            // on-disk files).
             if (writer && StreamCompletionUnknown(error_code)) {
                 return tl::make_unexpected(error_code);
             }
-            RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
-                                    rollback_sources);
-            InvalidatePhysicalUsage(disk_index);
-            return tl::make_unexpected(error_code);
+            // A batch can fail after the master has registered some keys,
+            // or the reply can be lost after it has registered all of them.
+            if (writer || error_code == ErrorCode::OFFLOAD_NOT_DISPATCHED) {
+                RollbackCommittedBucket(bucket_id, committed_keys, disk_index,
+                                        rollback_sources);
+                InvalidatePhysicalUsage(disk_index);
+                return tl::make_unexpected(error_code);
+            }
         }
-    }
-
-    if (complete_handler != nullptr) {
-        SharedMutexLocker lock(&mutex_);
-        auto it = buckets_.find(bucket_id);
-        if (it != buckets_.end()) {
-            it->second->offload_notification_pending_ = false;
+        {
+            SharedMutexLocker lock(&mutex_);
+            auto it = buckets_.find(bucket_id);
+            if (it != buckets_.end()) {
+                it->second->offload_notification_pending_ = false;
+            }
+        }
+        if (error_code != ErrorCode::OK) {
+            return tl::make_unexpected(error_code);
         }
     }
     return bucket_id;

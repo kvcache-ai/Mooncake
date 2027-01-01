@@ -280,7 +280,7 @@ TEST_P(BucketDirectWriteTest, ConcurrentWritesRollbackAndRestartReadback) {
             std::barrier ready(4);
             const bool fail_sync = round == 2;
             const auto registration = [round](size_t i) {
-                return round == 1 && i == 1 ? ErrorCode::RPC_FAIL
+                return round == 1 && i == 1 ? ErrorCode::OFFLOAD_NOT_DISPATCHED
                                             : ErrorCode::OK;
             };
             backend.SetDatasyncFailureForTest(fail_sync);
@@ -361,11 +361,12 @@ TEST_P(BucketDirectWriteTest, LayoutRollbackAndRestartReadback) {
                           std::filesystem::directory_iterator{});
         Values failed{{"must-rollback", std::string(8193, 'z')}};
         auto failed_batch = MakeBatch(failed);
-        auto failure = backend.BatchOffload(
-            failed_batch,
-            [](const auto&, auto&) { return ErrorCode::INTERNAL_ERROR; });
+        auto failure =
+            backend.BatchOffload(failed_batch, [](const auto&, auto&) {
+                return ErrorCode::OFFLOAD_NOT_DISPATCHED;
+            });
         ASSERT_FALSE(failure);
-        EXPECT_EQ(failure.error(), ErrorCode::INTERNAL_ERROR);
+        EXPECT_EQ(failure.error(), ErrorCode::OFFLOAD_NOT_DISPATCHED);
         EXPECT_FALSE(backend.IsExist("must-rollback").value_or(true));
         EXPECT_EQ(std::distance(std::filesystem::directory_iterator(path_),
                                 std::filesystem::directory_iterator{}),
