@@ -24,10 +24,14 @@
 
 namespace mooncake {
 
-enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
+enum class ProbeLeaseMode : uint8_t {
+    None = 0,
+    LastHitOnly = 1,
+    Touch = 2,  // Refresh eviction recency on readable hits with zero TTL.
+};
 
-// Candidates are consecutive groups of candidate_size keys in caller order.
-// None preserves the lease-free existence probe and ignores candidate_size.
+// Only LastHitOnly uses candidate_size, grouping consecutive keys in caller
+// order. None leaves deadlines unchanged and Touch advances them to now.
 struct GrantLeasePolicy {
     ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
     uint64_t candidate_size{1};
