@@ -13,6 +13,7 @@
 #include "master_client.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
+#include "real_client.h"
 #include "rpc_service.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
@@ -87,6 +88,30 @@ class SoftPinRpcTest : public ::testing::Test {
     std::unique_ptr<coro_rpc::coro_rpc_server> server_;
     std::string address_;
 };
+
+TEST_F(SoftPinRpcTest, RealClientUsesConfiguredTenantWithoutDataBuffers) {
+    auto client = RealClient::create();
+    ASSERT_EQ(client->setup_real("127.0.0.1", "P2PHANDSHAKE", 0, 0, "tcp", "",
+                                 address_, nullptr, "", false, "", "tenant-a"),
+              0);
+    const auto baseline = PinCount();
+    EXPECT_TRUE(client->batchUpdateSoftPin({}, 1).empty());
+    // Only tenant-a has a write in progress. Both tenants have "key".
+    EXPECT_EQ(client->batchUpdateSoftPin(
+                  {"key", "missing", "", "key", "writing"}, 60000),
+              (std::vector<int>{0, toInt(ErrorCode::OBJECT_NOT_FOUND),
+                                toInt(ErrorCode::INVALID_PARAMS), 0,
+                                toInt(ErrorCode::REPLICA_IS_NOT_READY)}));
+    EXPECT_EQ(PinCount(), baseline + 1);
+
+    EXPECT_EQ(client->batchUpdateSoftPin({"key", "missing"}, 60001),
+              std::vector<int>(2, toInt(ErrorCode::INVALID_PARAMS)));
+    ASSERT_TRUE(service_->BatchUpdateSoftPin({"key"}, 0, "default").at(0));
+    EXPECT_EQ(PinCount(), baseline + 1);
+    EXPECT_EQ(client->batchUpdateSoftPin({"key"}, 0), std::vector<int>{0});
+    EXPECT_EQ(PinCount(), baseline);
+    EXPECT_EQ(client->tearDownAll(), 0);
+}
 
 TEST_F(SoftPinRpcTest, PinRenewUnpinAndTenantIsolation) {
     MasterClient tenant(client_id_, nullptr, "tenant-a");

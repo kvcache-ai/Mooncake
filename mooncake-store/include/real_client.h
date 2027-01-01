@@ -401,6 +401,9 @@ class RealClient : public PyClient {
 
     long removeAll(bool force = false);
 
+    std::vector<int> batchUpdateSoftPin(const std::vector<std::string> &keys,
+                                        uint64_t ttl_ms) override;
+
     std::vector<int> batchRemove(const std::vector<std::string> &keys,
                                  bool force = false);
 
@@ -922,6 +925,9 @@ class RealClient : public PyClient {
                                                          bool force = false);
 
     tl::expected<int64_t, ErrorCode> removeAll_internal(bool force = false);
+
+    std::vector<tl::expected<void, ErrorCode>> batchUpdateSoftPin_internal(
+        const std::vector<std::string> &keys, uint64_t ttl_ms);
 
     std::vector<tl::expected<void, ErrorCode>> batchRemove_internal(
         const std::vector<std::string> &keys, bool force = false);

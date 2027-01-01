@@ -1709,6 +1709,48 @@ print(f"Removed {count} objects")
 
 ---
 
+#### batch_update_soft_pin()
+
+Set or clear eviction hints on existing objects without reading or rewriting
+their payloads. This method is available on the C++ Store backend.
+
+```python
+def batch_update_soft_pin(self, keys: List[str], ttl_ms: int) -> List[int]
+```
+
+A positive `ttl_ms` replaces each deadline relative to when the Master processes
+that key. It can shorten or extend an existing hint. Zero clears it. An integer
+outside the unsigned 64-bit range raises `TypeError` before dispatch.
+
+The result contains one status per input position, including duplicate keys.
+An empty batch returns `[]` without an RPC. Updates can partially succeed.
+
+| Status | Meaning |
+| --- | --- |
+| `0` | The hint was updated or cleared. |
+| `-704` (`OBJECT_NOT_FOUND`) | The key is missing in the configured tenant. |
+| `-600` (`INVALID_PARAMS`) | An empty key fails individually. A TTL above the Master's `max_kv_soft_pin_ttl` fails every key. |
+| `-703` (`REPLICA_IS_NOT_READY`) | A write is pending or no replica is complete. |
+| `-1012` (`NOT_SUPPORTED`) | The object uses a Shared KV allocation. |
+| `-902` (`RPC_NOT_SUPPORTED`) | The Master or local RealClient service lacks the required RPC. |
+
+Errors are negative integers. A direct client uses its configured tenant.
+DummyClient uses its local RealClient service's tenant and requires a service
+with the forwarding RPC. Neither path falls back to HTTP.
+
+```python
+keys = ["prefix-page-1", "prefix-page-2"]
+statuses = store.batch_update_soft_pin(keys, ttl_ms=60_000)
+failed = [(key, code) for key, code in zip(keys, statuses) if code < 0]
+cleared = store.batch_update_soft_pin(keys, ttl_ms=0)
+```
+
+Soft pins are runtime hints and do not guarantee residency. Callers sharing a
+key can replace each other's hints. After a timeout, the outcome is unknown
+and retrying a positive TTL can move the deadline forward.
+
+---
+
 #### batch_remove()
 Remove multiple objects by their keys in a single batch operation.
 

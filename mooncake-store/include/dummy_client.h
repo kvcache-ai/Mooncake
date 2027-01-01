@@ -181,6 +181,9 @@ class DummyClient : public PyClient {
 
     long removeAll(bool force = false);
 
+    std::vector<int> batchUpdateSoftPin(const std::vector<std::string> &keys,
+                                        uint64_t ttl_ms) override;
+
     std::vector<int> batchRemove(const std::vector<std::string> &keys,
                                  bool force = false);
 

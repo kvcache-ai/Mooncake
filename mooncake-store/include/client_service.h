@@ -535,6 +535,11 @@ class Client {
      */
     tl::expected<long, ErrorCode> RemoveAll(bool force = false);
 
+    // Replace this tenant's soft-pin deadlines without transferring data.
+    // Zero clears the hint. Results follow input order, including duplicates.
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
+        const std::vector<ObjectKey>& keys, uint64_t ttl_ms);
+
     /**
      * @brief Batch remove objects and all their replicas
      * @param keys List of keys to remove
