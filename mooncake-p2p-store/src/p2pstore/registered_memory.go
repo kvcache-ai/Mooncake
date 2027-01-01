@@ -43,8 +43,8 @@ func NewRegisteredMemory(transferEngine *TransferEngine, maxChunkSize uint64) *R
 
 // Register memory region [addr, addr + length]. If the address has been registered, the reference count is incremented.
 // Registration of intersecting (but inconsistent) memory regions is not supported.
-func (memory *RegisteredMemory) Add(addr uintptr, length uint64, maxShardSize uint64, location string) error {
-	if memory.maxChunkSize == 0 || memory.maxChunkSize%maxShardSize != 0 {
+func (memory *RegisteredMemory) Add(addr uintptr, length uint64, location string) error {
+	if memory.maxChunkSize == 0 {
 		return ErrInvalidArgument
 	}
 
@@ -123,8 +123,8 @@ func (memory *RegisteredMemory) Add(addr uintptr, length uint64, maxShardSize ui
 	return nil
 }
 
-func (memory *RegisteredMemory) Remove(addr uintptr, length uint64, maxShardSize uint64) error {
-	if memory.maxChunkSize == 0 || memory.maxChunkSize%maxShardSize != 0 {
+func (memory *RegisteredMemory) Remove(addr uintptr, length uint64) error {
+	if memory.maxChunkSize == 0 {
 		return ErrInvalidArgument
 	}
 
