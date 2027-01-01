@@ -37,7 +37,17 @@ use mooncake_store_route::placement::ResolvedReplicationPolicy;
 use mooncake_store_rs_transport::{
     Opcode, SegmentInfo, TransferBatchHints, TransferPacingMode, TransferRequest,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+pub(super) struct PendingRangeReadFragment {
+    pub(super) buf_idx: usize,
+    pub(super) key_idx: usize,
+    pub(super) frag_idx: usize,
+    pub(super) resolved_idx: usize,
+    pub(super) dst_ptr: *mut u8,
+    pub(super) src_offset: usize,
+    pub(super) size: usize,
+}
 use std::ffi::c_void;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -4547,7 +4557,7 @@ impl StoreClient {
         Ok(target_offset)
     }
 
-    fn replica_storage_target_offset(
+    pub(super) fn replica_storage_target_offset(
         info: &SegmentInfo,
         target_chunks: &[SegmentTargetChunk],
         replica: &ReplicaRoute,
@@ -4596,7 +4606,10 @@ impl StoreClient {
         resolved
     }
 
-    fn replica_target_chunks(&self, replica: &ReplicaRoute) -> Result<Vec<SegmentTargetChunk>> {
+    pub(super) fn replica_target_chunks(
+        &self,
+        replica: &ReplicaRoute,
+    ) -> Result<Vec<SegmentTargetChunk>> {
         {
             let state = self.state.lock();
             if let Some(target_chunks) =
@@ -5413,6 +5426,409 @@ impl StoreClient {
 
         self.execute_remote_range_read(transport, resolved, buffer, src_offset, size)?;
         Ok(size)
+    }
+
+    fn has_overlapping_destination_ranges(fragments: &[PendingRangeReadFragment]) -> bool {
+        if fragments.len() <= 1 {
+            return false;
+        }
+        let mut monotonic_non_overlapping = true;
+        let mut prev_end = (fragments[0].dst_ptr as usize).saturating_add(fragments[0].size);
+        for frag in &fragments[1..] {
+            let start = frag.dst_ptr as usize;
+            if start < prev_end {
+                monotonic_non_overlapping = false;
+                break;
+            }
+            prev_end = start.saturating_add(frag.size);
+        }
+        if monotonic_non_overlapping {
+            return false;
+        }
+        let mut spans: Vec<(usize, usize)> = fragments
+            .iter()
+            .map(|frag| {
+                let start = frag.dst_ptr as usize;
+                (start, start.saturating_add(frag.size))
+            })
+            .collect();
+        spans.sort_unstable_by_key(|&(start, end)| (start, end));
+        spans.windows(2).any(|pair| pair[1].0 < pair[0].1)
+    }
+
+    /// Execute validated non-zero range-read fragments in batched local and remote passes.
+    ///
+    /// Local fragments prepare copy instructions under a single state lock and execute
+    /// `memcpy` lock-free. Remote fragments share per-segment metadata lookups and submit
+    /// bounded RDMA/TCP transfer batches, falling back per fragment if a batch fails so
+    /// healthy fragments preserve partial-success semantics. If any destination ranges
+    /// overlap, falls back to sequential per-fragment execution to preserve write ordering.
+    pub(super) fn execute_range_reads_batched(
+        &self,
+        resolved: &mut [ResolvedObject],
+        fragments: &[PendingRangeReadFragment],
+        results: &mut [Vec<Vec<i64>>],
+    ) {
+        if fragments.is_empty() {
+            return;
+        }
+        if Self::has_overlapping_destination_ranges(fragments) {
+            for frag in fragments {
+                let target_slice =
+                    unsafe { std::slice::from_raw_parts_mut(frag.dst_ptr, frag.size) };
+                if let Ok(read_bytes) = self.execute_range_read(
+                    &mut resolved[frag.resolved_idx],
+                    target_slice,
+                    frag.src_offset,
+                ) {
+                    results[frag.buf_idx][frag.key_idx][frag.frag_idx] = read_bytes as i64;
+                }
+            }
+            return;
+        }
+        if self.ensure_local_memory().is_err() {
+            return;
+        }
+        let Ok(transport) = self.transport() else {
+            return;
+        };
+        let max_reg = transport.max_registration_bytes();
+        let local_open_segment_names = resolved
+            .iter()
+            .map(|entry| self.local_transport_open_segment_name(&entry.replica.segment_name))
+            .collect::<Vec<_>>();
+
+        // Phase 1: single state lock to classify local vs remote objects, prepare
+        // lock-free copy instructions for cache-hit local segments, and check
+        // destination buffer registration for remote fragments.
+        let (mut local_copies, local_miss_fragments, cache_miss_local_segments, remote_fragments) = {
+            let state = self.state.lock();
+            let Ok(memory) = state.memory_ref() else {
+                return;
+            };
+            let is_local = resolved
+                .iter()
+                .map(|entry| {
+                    entry.replica.owner == self.lease.runtime
+                        && memory.has_storage_segment(&entry.replica.segment_name)
+                })
+                .collect::<Vec<_>>();
+
+            let mut local_segment_metadata: BTreeMap<
+                SegmentName,
+                (SegmentInfo, Vec<SegmentTargetChunk>),
+            > = BTreeMap::new();
+            let mut cache_miss_local_segments: BTreeSet<SegmentName> = BTreeSet::new();
+            for ((entry, local), open_segment_name) in resolved
+                .iter()
+                .zip(is_local.iter())
+                .zip(local_open_segment_names.iter())
+            {
+                if !*local
+                    || local_segment_metadata.contains_key(&entry.replica.segment_name)
+                    || cache_miss_local_segments.contains(&entry.replica.segment_name)
+                {
+                    continue;
+                }
+                let info = state.cached_segment_info(open_segment_name);
+                let chunks = state.cached_segment_target_chunks(
+                    &entry.replica.owner,
+                    &entry.replica.segment_name,
+                );
+                match (info, chunks) {
+                    (Some(info), Some(chunks)) => {
+                        local_segment_metadata
+                            .insert(entry.replica.segment_name.clone(), (info, chunks));
+                    }
+                    _ => {
+                        cache_miss_local_segments.insert(entry.replica.segment_name.clone());
+                    }
+                }
+            }
+
+            let local_base_offsets = resolved
+                .iter()
+                .zip(is_local.iter())
+                .map(|(entry, local)| {
+                    if !*local {
+                        return None;
+                    }
+                    let (info, chunks) = local_segment_metadata.get(&entry.replica.segment_name)?;
+                    Self::replica_storage_target_offset(info, chunks, &entry.replica).ok()
+                })
+                .collect::<Vec<_>>();
+
+            let mut local_copies: Vec<(usize, PreparedCopy, *mut u8)> = Vec::new();
+            let mut local_miss_fragments: Vec<usize> = Vec::new();
+            let mut remote_fragments: Vec<usize> = Vec::new();
+
+            for (frag_idx, frag) in fragments.iter().enumerate() {
+                let entry = &resolved[frag.resolved_idx];
+                if is_local[frag.resolved_idx] {
+                    if let (Some(base_offset), Some((info, _))) = (
+                        local_base_offsets[frag.resolved_idx],
+                        local_segment_metadata.get(&entry.replica.segment_name),
+                    ) {
+                        if let Some(range_offset) = base_offset.checked_add(frag.src_offset as u64)
+                        {
+                            if let Ok(instructions) = memory.prepare_storage_copy_instructions(
+                                &entry.replica.segment_name,
+                                info,
+                                range_offset,
+                                frag.size,
+                                max_reg,
+                            ) {
+                                local_copies.push((frag_idx, instructions, frag.dst_ptr));
+                            }
+                        }
+                    } else if cache_miss_local_segments.contains(&entry.replica.segment_name) {
+                        local_miss_fragments.push(frag_idx);
+                    }
+                } else if state.buffer_is_registered(frag.dst_ptr.cast::<c_void>(), frag.size) {
+                    remote_fragments.push(frag_idx);
+                }
+            }
+
+            (
+                local_copies,
+                local_miss_fragments,
+                cache_miss_local_segments,
+                remote_fragments,
+            )
+        };
+
+        // Phase 2: resolve cold local segment metadata outside the main lock, then
+        // prepare remaining local copies under one additional lock.
+        if !local_miss_fragments.is_empty() {
+            let mut miss_segment_metadata: BTreeMap<
+                SegmentName,
+                (SegmentInfo, Vec<SegmentTargetChunk>),
+            > = BTreeMap::new();
+            for entry in resolved.iter() {
+                if !cache_miss_local_segments.contains(&entry.replica.segment_name)
+                    || miss_segment_metadata.contains_key(&entry.replica.segment_name)
+                {
+                    continue;
+                }
+                let open_segment_name =
+                    self.local_transport_open_segment_name(&entry.replica.segment_name);
+                let open_result = {
+                    let mut state = self.state.lock();
+                    state.open_segment_with_info(transport, &open_segment_name)
+                };
+                let Ok((_, info)) = open_result else {
+                    continue;
+                };
+                let Ok(chunks) = self.replica_target_chunks(&entry.replica) else {
+                    continue;
+                };
+                miss_segment_metadata.insert(entry.replica.segment_name.clone(), (info, chunks));
+            }
+            if !miss_segment_metadata.is_empty() {
+                let state = self.state.lock();
+                if let Ok(memory) = state.memory_ref() {
+                    let mut miss_base_offsets: HashMap<usize, u64> = HashMap::new();
+                    for &frag_idx in &local_miss_fragments {
+                        let frag = &fragments[frag_idx];
+                        let entry = &resolved[frag.resolved_idx];
+                        let Some((info, chunks)) =
+                            miss_segment_metadata.get(&entry.replica.segment_name)
+                        else {
+                            continue;
+                        };
+                        let base_offset = match miss_base_offsets.get(&frag.resolved_idx).copied() {
+                            Some(offset) => offset,
+                            None => {
+                                let Ok(offset) = Self::replica_storage_target_offset(
+                                    info,
+                                    chunks,
+                                    &entry.replica,
+                                ) else {
+                                    continue;
+                                };
+                                miss_base_offsets.insert(frag.resolved_idx, offset);
+                                offset
+                            }
+                        };
+                        if let Some(range_offset) = base_offset.checked_add(frag.src_offset as u64)
+                        {
+                            if let Ok(instructions) = memory.prepare_storage_copy_instructions(
+                                &entry.replica.segment_name,
+                                info,
+                                range_offset,
+                                frag.size,
+                                max_reg,
+                            ) {
+                                local_copies.push((frag_idx, instructions, frag.dst_ptr));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: execute all local copies without holding the state lock.
+        for (frag_idx, instructions, dst_ptr) in &local_copies {
+            execute_copy_instructions(instructions, *dst_ptr);
+            let frag = &fragments[*frag_idx];
+            results[frag.buf_idx][frag.key_idx][frag.frag_idx] = frag.size as i64;
+        }
+
+        // Phase 4: resolve remote segment metadata once per distinct segment and submit
+        // remote range reads in bounded transfer batches.
+        if remote_fragments.is_empty() {
+            return;
+        }
+        type RemoteRangeSegmentMeta = (u64, SegmentInfo, Vec<SegmentTargetChunk>);
+        let mut remote_segments: BTreeMap<
+            (ClientRuntimeId, SegmentName),
+            Option<RemoteRangeSegmentMeta>,
+        > = BTreeMap::new();
+        let mut remote_base_offsets: HashMap<usize, Option<u64>> = HashMap::new();
+        let mut ready_remote: Vec<(usize, Vec<TransferRequest>)> =
+            Vec::with_capacity(remote_fragments.len());
+
+        for frag_idx in remote_fragments {
+            let frag = &fragments[frag_idx];
+            let entry = &resolved[frag.resolved_idx];
+            let seg_key = (
+                entry.replica.owner.clone(),
+                entry.replica.segment_name.clone(),
+            );
+            // Cache failed segment opens as `None` for the duration of this call so an
+            // unreachable peer is not retried for every fragment targeting it.
+            let segment_meta = remote_segments.entry(seg_key).or_insert_with(|| {
+                let target_chunks = self.replica_target_chunks(&entry.replica).ok()?;
+                let open_segment_name = self
+                    .replica_transport_open_segment_name(&entry.replica)
+                    .ok()?;
+                let (segment, info) = {
+                    let mut state = self.state.lock();
+                    let (segment, mut info) = state
+                        .open_segment_with_info(transport, &open_segment_name)
+                        .ok()?;
+                    state.augment_segment_info_from_target_metadata(
+                        &mut info,
+                        &entry.replica.owner,
+                        &entry.replica.segment_name,
+                    );
+                    (segment, info)
+                };
+                Some((segment, info, target_chunks))
+            });
+            let Some((segment, info, target_chunks)) = segment_meta.as_ref() else {
+                continue;
+            };
+            let base_offset = *remote_base_offsets
+                .entry(frag.resolved_idx)
+                .or_insert_with(|| {
+                    Self::replica_storage_target_offset(info, target_chunks, &entry.replica).ok()
+                });
+            let Some(base_offset) = base_offset else {
+                continue;
+            };
+            let Some(range_offset) = base_offset.checked_add(frag.src_offset as u64) else {
+                continue;
+            };
+            let Ok(requests) = Self::target_buffer_transfer_requests(
+                Opcode::Read,
+                *segment,
+                range_offset,
+                frag.dst_ptr.cast::<c_void>(),
+                frag.size as u64,
+                info,
+                max_reg,
+            ) else {
+                continue;
+            };
+            ready_remote.push((frag_idx, requests));
+        }
+
+        if ready_remote.is_empty() {
+            return;
+        }
+
+        let max_frag_size = ready_remote
+            .iter()
+            .map(|(frag_idx, _)| fragments[*frag_idx].size)
+            .max()
+            .unwrap_or(1);
+        let chunk_limit = self.remote_batch_chunk_limit(max_frag_size, ready_remote.len());
+
+        for chunk in ready_remote.chunks(chunk_limit) {
+            let total_requests = chunk.iter().map(|(_, reqs)| reqs.len()).sum::<usize>();
+            let mut batch_requests = Vec::with_capacity(total_requests);
+            let mut chunk_bytes = 0u64;
+            for (frag_idx, reqs) in chunk {
+                chunk_bytes = chunk_bytes.saturating_add(fragments[*frag_idx].size as u64);
+                batch_requests.extend_from_slice(reqs);
+            }
+            let mode = if chunk.len() == 1 {
+                TransferPacingMode::LatencySensitive
+            } else {
+                TransferPacingMode::ThroughputOptimized
+            };
+            let tenant = &resolved[fragments[chunk[0].0].resolved_idx].tenant;
+            let hints = self.remote_batch_hints(tenant, chunk_bytes, mode);
+            let request_deadline = self.request_deadline_for_transfer(chunk_bytes, 1);
+
+            let batch_result = (|| -> Result<()> {
+                let batch_id = transport.allocate_batch(batch_requests.len())?;
+                if let Err(error) = transport.submit_with_hints(batch_id, &batch_requests, &hints) {
+                    let _ = transport.free_batch(batch_id);
+                    return Err(error);
+                }
+                let wait_result = self
+                    .wait_for_peer_batch(
+                        transport,
+                        batch_id,
+                        chunk.iter().map(|(frag_idx, _)| {
+                            &resolved[fragments[*frag_idx].resolved_idx].replica.owner
+                        }),
+                        request_deadline,
+                    )
+                    .map_err(StoreError::from);
+                if let Err(error) = transport.free_batch(batch_id) {
+                    warn!(
+                        runtime = %self.lease.runtime,
+                        batch_id,
+                        error = %error,
+                        "failed to free remote range read transfer batch"
+                    );
+                }
+                wait_result
+            })();
+
+            match batch_result {
+                Ok(()) => {
+                    for (frag_idx, _) in chunk {
+                        let frag = &fragments[*frag_idx];
+                        results[frag.buf_idx][frag.key_idx][frag.frag_idx] = frag.size as i64;
+                    }
+                }
+                Err(_) => {
+                    // Fall back per fragment so a single failing peer or transfer does not
+                    // discard healthy fragments in the same batch.
+                    for (frag_idx, _) in chunk {
+                        let frag = &fragments[*frag_idx];
+                        let target_slice =
+                            unsafe { std::slice::from_raw_parts_mut(frag.dst_ptr, frag.size) };
+                        if self
+                            .execute_remote_range_read(
+                                transport,
+                                &resolved[frag.resolved_idx],
+                                target_slice,
+                                frag.src_offset,
+                                frag.size,
+                            )
+                            .is_ok()
+                        {
+                            results[frag.buf_idx][frag.key_idx][frag.frag_idx] = frag.size as i64;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn copy_local_replica_range(

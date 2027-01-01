@@ -24615,6 +24615,7 @@ mod offload_waves_alignment_tests;
 mod pinned_reconcile_review_tests;
 mod public_placement_rollback_tests;
 mod publication_failure_tests;
+mod range_read_batch_tests;
 mod readable_filter_baseline_tests;
 mod write_scratch_lifetime_tests;
 
