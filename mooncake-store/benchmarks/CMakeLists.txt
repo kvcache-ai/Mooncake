@@ -83,6 +83,19 @@ target_link_libraries(
   exists_evict_bench PRIVATE master_service_test_peer cachelib_memory_allocator
                              gflags::gflags glog::glog pthread)
 
+add_executable(prefix_eviction_bench prefix_eviction_bench.cpp)
+target_link_libraries(
+  prefix_eviction_bench
+  PRIVATE master_service_test_peer cachelib_memory_allocator gflags::gflags
+          glog::glog pthread)
+if(BUILD_UNIT_TESTS)
+  add_executable(prefix_eviction_workload_test
+                 prefix_eviction_workload_test.cpp)
+  target_link_libraries(prefix_eviction_workload_test PRIVATE gtest_main)
+  add_test(NAME prefix_eviction_workload_test
+           COMMAND prefix_eviction_workload_test)
+endif()
+
 add_executable(master_trace_bench master_trace_bench.cpp)
 target_compile_definitions(
   master_trace_bench
