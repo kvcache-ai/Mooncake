@@ -273,6 +273,12 @@ static inline bool isValidIpV6(const std::string &address) {
     return inet_pton(AF_INET6, addr_to_check.c_str(), &addr.sin6_addr) == 1;
 }
 
+static inline bool isIpAddress(const std::string &address) {
+    in_addr ipv4;
+    return inet_pton(AF_INET, address.c_str(), &ipv4) == 1 ||
+           isValidIpV6(address);
+}
+
 static inline std::string maybeWrapIpV6(const std::string &address) {
     if (isValidIpV6(address)) {
         return "[" + address + "]";
