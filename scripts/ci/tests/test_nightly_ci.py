@@ -182,6 +182,16 @@ class NightlyCITest(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, bool(token))
                 self.assertNotIn("not-a-real-api-token", result.stdout + result.stderr)
 
+    def test_nightly_coverage_cleans_up_at_86_gb_free(self):
+        cleanup = self.step("nightly-coverage", "Free up disk space")
+        self.assertEqual(cleanup["uses"], "./.github/actions/free-disk-space")
+        action = yaml.safe_load(
+            (REPOSITORY / cleanup["uses"] / "action.yml").read_text()
+        )
+        default = action["inputs"]["min-free-gb"]["default"]
+        threshold = cleanup.get("with", {}).get("min-free-gb", default)
+        self.assertGreater(int(threshold), 86)
+
     def test_nightly_builds_bound_compiler_memory(self):
         for job in ("build-musa", "nightly-test", "nightly-coverage"):
             with self.subTest(job=job):

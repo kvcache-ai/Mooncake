@@ -659,6 +659,9 @@ jobs:
 
       - name: Free up disk space
         uses: ./.github/actions/free-disk-space
+        with:
+          # ASan coverage builds ran out of disk even with 86G free at startup.
+          min-free-gb: '100'
 
       - name: Set up swap space
         uses: ./.github/actions/setup-swap
