@@ -8,6 +8,7 @@ const wc = require('../workflow_control.js');
 
 const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
+const SHA_BASE = 'c'.repeat(40);
 const PATHS_FILE = path.resolve(__dirname, '../../../.github/ci-paths.json');
 
 const E2E_CFG = {
@@ -36,11 +37,13 @@ const CI_CFG = {
   label: 'Heavy CI',
   runLinkLabel: 'CI run',
   statusContext: 'Heavy CI',
+  stickyMarker: 'mooncake-heavy-ci-status',
   targets: ['src', 'tent', 'store_rs'],
   defaultMode: 'paths',
   pathsFile: PATHS_FILE,
-  allowSubset: false,
-  usageExample: '`/ci` or `/ci all`.',
+  allowSubset: true,
+  usageExample: '`/ci`, `/ci src`, `/ci tent`, `/ci store-rs`, `/ci all`, or `/ci help`.',
+  subsetHint: '`/ci tent`, `/ci store-rs`, or `/ci src`',
 };
 
 function makeHarness({
@@ -48,6 +51,8 @@ function makeHarness({
   permission = 'write',
   prState = 'open',
   baseRef = 'main',
+  baseSha = SHA_BASE,
+  mergeable = true,
   headSha = SHA_A,
   secondHeadSha = headSha,
   files = [{ filename: 'mooncake-store/src/master.cpp' }],
@@ -55,11 +60,14 @@ function makeHarness({
   checkRuns = [],
   failCheckRuns = false,
   jobs = [],
+  existingComments = [],
+  annotationsByJob = {},
   failComment = false,
   eventName = 'issue_comment',
   runId = 100,
 } = {}) {
   const comments = [];
+  const updatedComments = [];
   const createdStatuses = [];
   const outputs = {};
   const failed = [];
@@ -68,6 +76,9 @@ function makeHarness({
 
   const github = {
     rest: {
+      git: {
+        getRef: async () => ({ data: { object: { sha: baseSha } } }),
+      },
       repos: {
         getCollaboratorPermissionLevel: async () => ({
           data: { permission, user: { permissions: { push: permission === 'write' } } },
@@ -80,6 +91,9 @@ function makeHarness({
       },
       checks: {
         listForRef: 'checks.listForRef',
+        listAnnotations: async ({ check_run_id }) => ({
+          data: annotationsByJob[check_run_id] || [],
+        }),
       },
       pulls: {
         get: async () => {
@@ -89,7 +103,8 @@ function makeHarness({
             data: {
               number: 42,
               state: prState,
-              base: { ref: baseRef },
+              mergeable,
+              base: { ref: baseRef, sha: baseSha },
               head: { sha },
               changed_files: files.length,
             },
@@ -98,9 +113,14 @@ function makeHarness({
         listFiles: 'listFiles',
       },
       issues: {
+        listComments: 'listComments',
         createComment: async ({ body: msg }) => {
           if (failComment) throw new Error('403 Forbidden');
           comments.push(msg);
+        },
+        updateComment: async ({ comment_id, body: msg }) => {
+          if (failComment) throw new Error('403 Forbidden');
+          updatedComments.push({ comment_id, body: msg });
         },
       },
       actions: {
@@ -111,6 +131,7 @@ function makeHarness({
       async (endpoint) => {
         if (endpoint === 'listFiles') return files;
         if (endpoint === 'listJobsForWorkflowRun') return jobs;
+        if (endpoint === 'listComments') return existingComments;
         if (endpoint === 'checks.listForRef') {
           if (failCheckRuns) throw new Error('500 API error');
           return checkRuns;
@@ -169,7 +190,17 @@ function makeHarness({
     },
   };
 
-  return { github, context, core, comments, createdStatuses, outputs, failed, warnings };
+  return {
+    github,
+    context,
+    core,
+    comments,
+    updatedComments,
+    createdStatuses,
+    outputs,
+    failed,
+    warnings,
+  };
 }
 
 test('parseTargets handles defaults, aliases, opt-in targets, canonical labels, and errors', () => {
@@ -408,4 +439,193 @@ test('planDispatch handles scheduled dedup, default targets, is_full_main, and d
   await wc.planDispatch(h, planCfg);
   assert.match(h.failed[0], /does not match pr_sha/);
   assert.equal(h.outputs.checkout_sha, undefined);
+
+  // Conflicting PR fails fast in planDispatch without emitting checkout_sha="undefined".
+  process.env.INPUT_TARGETS = 'cuda';
+  process.env.INPUT_PR_NUMBER = '42';
+  process.env.INPUT_PR_SHA = '';
+  h = makeHarness({ eventName: 'workflow_dispatch', headSha: SHA_A, mergeable: false });
+  await wc.planDispatch(h, planCfg);
+  assert.match(h.failed[0], /merge conflicts with main/);
+  assert.equal(h.outputs.checkout_sha, undefined);
+  assert.equal(h.outputs.run, undefined);
+});
+
+test('dual-SHA pinning, merge conflict fast-fail, subset safety, sticky comments, and annotations', async () => {
+  process.env.GITHUB_RUN_ATTEMPT = '1';
+
+  // Full /ci pins both head_sha and live base_sha, updates sticky comment in place,
+  // and sets pending Heavy CI status.
+  let h = makeHarness({
+    runId: 120,
+    body: '/ci',
+    headSha: SHA_A,
+    baseSha: SHA_BASE,
+    files: [{ filename: 'mooncake-transfer-engine/tent/src/foo.cpp' }],
+    existingComments: [
+      { id: 10, user: { login: 'human', type: 'User' }, body: '<!-- mooncake-heavy-ci-status run_id=999 attempt=1 --> fake' },
+      { id: 20, user: { login: 'github-actions[bot]', type: 'Bot' }, body: '<!-- mooncake-heavy-ci-status run_id=100 attempt=1 -->\nold' },
+    ],
+  });
+  await wc.handleCommentRequest(h, CI_CFG);
+  assert.equal(h.outputs.accepted, 'true');
+  assert.equal(h.outputs.sha, SHA_A);
+  assert.equal(h.outputs.base_sha, SHA_BASE);
+  assert.equal(h.outputs.update_status, 'true');
+  assert.equal(h.outputs.src, 'true');
+  assert.equal(h.outputs.tent, 'true');
+  assert.equal(h.createdStatuses.length, 1);
+  assert.equal(h.createdStatuses[0].state, 'pending');
+  assert.equal(h.comments.length, 0);
+  assert.equal(h.updatedComments.length, 1);
+  assert.equal(h.updatedComments[0].comment_id, 20);
+  assert.match(h.updatedComments[0].body, /run_id=120 attempt=1/);
+  assert.match(h.updatedComments[0].body, new RegExp(`main@${SHA_BASE.slice(0, 7)}`));
+
+  // Mergeable=false fails fast before setting pending status or accepting run.
+  h = makeHarness({ body: '/ci', mergeable: false });
+  await wc.handleCommentRequest(h, CI_CFG);
+  assert.equal(h.outputs.accepted, undefined);
+  assert.equal(h.createdStatuses.length, 0);
+  assert.match(h.comments[0], /merge conflicts with `main`/);
+
+  // Partial subset command on a conflicting PR must NOT overwrite the authoritative sticky card.
+  h = makeHarness({
+    runId: 300,
+    body: '/ci tent',
+    mergeable: false,
+    existingComments: [
+      { id: 20, user: { login: 'github-actions[bot]', type: 'Bot' }, body: '<!-- mooncake-heavy-ci-status run_id=120 attempt=1 -->\nauth' },
+    ],
+  });
+  await wc.handleCommentRequest(h, CI_CFG);
+  assert.equal(h.outputs.accepted, undefined);
+  assert.equal(h.updatedComments.length, 0);
+  assert.equal(h.comments.length, 1);
+  assert.match(h.comments[0], /merge conflicts with `main`/);
+
+  // Partial subset (/ci tent when src is also required by changed files) must NOT
+  // touch the required Heavy CI commit status or overwrite the authoritative sticky card.
+  h = makeHarness({
+    body: '/ci tent',
+    files: [{ filename: 'mooncake-transfer-engine/tent/src/foo.cpp' }],
+    existingComments: [
+      { id: 20, user: { login: 'github-actions[bot]', type: 'Bot' }, body: '<!-- mooncake-heavy-ci-status run_id=120 attempt=1 -->\nauth' },
+    ],
+  });
+  await wc.handleCommentRequest(h, CI_CFG);
+  assert.equal(h.outputs.accepted, 'true');
+  assert.equal(h.outputs.src, 'false');
+  assert.equal(h.outputs.tent, 'true');
+  assert.equal(h.outputs.update_status, 'false');
+  assert.equal(h.createdStatuses.length, 0);
+  assert.equal(h.updatedComments.length, 0);
+  assert.equal(h.comments.length, 1);
+  assert.match(h.comments[0], /Partial subset run.*`src`/);
+
+  // Subset that covers every path-required target DOES update Heavy CI status.
+  h = makeHarness({
+    body: '/ci store-rs',
+    files: [{ filename: 'mooncake-store-rs/src/lib.rs' }],
+  });
+  await wc.handleCommentRequest(h, CI_CFG);
+  assert.equal(h.outputs.accepted, 'true');
+  assert.equal(h.outputs.store_rs, 'true');
+  assert.equal(h.outputs.update_status, 'true');
+  assert.equal(h.createdStatuses.length, 1);
+
+  // Partial subset report (UPDATE_STATUS=false) posts a normal reply with failure
+  // highlights without overwriting the authoritative sticky card or commit status.
+  process.env.HEAD_SHA = SHA_A;
+  process.env.BASE_SHA = SHA_BASE;
+  process.env.PR_NUMBER = '42';
+  process.env.TARGETS = 'tent';
+  process.env.UPDATE_STATUS = 'false';
+  process.env.RESULT = 'failure';
+  process.env.GITHUB_RUN_ATTEMPT = '1';
+
+  h = makeHarness({
+    runId: 200,
+    existingComments: [
+      { id: 30, user: { login: 'github-actions[bot]', type: 'Bot' }, body: '<!-- mooncake-heavy-ci-status run_id=190 attempt=1 -->\nauth' },
+    ],
+    jobs: [
+      {
+        id: 77,
+        name: 'ci / CTest unit tests (Python 3.12)',
+        run_attempt: 1,
+        conclusion: 'failure',
+        html_url: 'https://example/77',
+        steps: [{ name: 'Run all CTest unit tests', conclusion: 'failure' }],
+      },
+      {
+        id: 78,
+        name: 'ci / Heavy CI Gate',
+        run_attempt: 1,
+        conclusion: 'failure',
+        html_url: 'https://example/78',
+      },
+    ],
+    annotationsByJob: {
+      77: [
+        { annotation_level: 'failure', title: '', message: 'Process completed with exit code 8.' },
+        { annotation_level: 'warning', title: 'FLAKY_PASS', message: 'ignored warning' },
+        { annotation_level: 'failure', title: 'Failed CTest', message: 'MasterServiceTest.Evict\nwith `backticks`' },
+      ],
+    },
+  });
+  await wc.handleCommentReport(h, CI_CFG);
+  assert.equal(h.createdStatuses.length, 0);
+  assert.equal(h.updatedComments.length, 0);
+  assert.equal(h.comments.length, 1);
+  assert.match(h.comments[0], /partial subset run/);
+  assert.match(h.comments[0], /Failed CTest: MasterServiceTest\.Evict with 'backticks'/);
+  assert.doesNotMatch(h.comments[0], /Process completed with exit code 8/);
+  const failedSection = h.comments[0].split('<details>')[0];
+  assert.match(failedSection, /#### Failed jobs \(1\)/);
+  assert.doesNotMatch(failedSection, /Heavy CI Gate/);
+
+  // Authoritative report on superseded head SHA updates commit status on old SHA
+  // but must NOT clobber the sticky status card for the newer PR head.
+  process.env.UPDATE_STATUS = 'true';
+  process.env.RESULT = 'success';
+  h = makeHarness({
+    runId: 200,
+    headSha: SHA_B, // PR has already advanced to SHA_B while report is for SHA_A
+    statuses: [
+      {
+        context: 'Heavy CI',
+        target_url: 'https://github.com/kvcache-ai/Mooncake/actions/runs/200/attempts/1',
+      },
+    ],
+    existingComments: [
+      { id: 30, user: { login: 'github-actions[bot]', type: 'Bot' }, body: `<!-- mooncake-heavy-ci-status run_id=210 attempt=1 sha=${SHA_B} -->\nnewer` },
+    ],
+  });
+  await wc.handleCommentReport(h, CI_CFG);
+  assert.equal(h.createdStatuses.length, 1);
+  assert.equal(h.createdStatuses[0].sha, SHA_A);
+  assert.equal(h.updatedComments.length, 0);
+  assert.equal(h.comments.length, 0);
+
+  // Monotonic sticky fence refuses to overwrite a newer run_id even on the same head SHA.
+  h = makeHarness({
+    runId: 180,
+    headSha: SHA_A,
+    statuses: [
+      {
+        context: 'Heavy CI',
+        target_url: 'https://github.com/kvcache-ai/Mooncake/actions/runs/180/attempts/1',
+      },
+    ],
+    existingComments: [
+      { id: 30, user: { login: 'github-actions[bot]', type: 'Bot' }, body: `<!-- mooncake-heavy-ci-status run_id=210 attempt=1 sha=${SHA_A} -->\nnewer` },
+    ],
+  });
+  await wc.handleCommentReport(h, CI_CFG);
+  assert.equal(h.updatedComments.length, 0);
+  assert.equal(h.comments.length, 0);
+
+  delete process.env.BASE_SHA;
+  delete process.env.UPDATE_STATUS;
 });

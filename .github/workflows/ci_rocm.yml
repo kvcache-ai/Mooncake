@@ -13,6 +13,16 @@ on:
         description: 'Git revision to build (used by trusted E2E dispatches)'
         required: false
         type: string
+      base_ref:
+        description: 'Optional immutable base-branch SHA to merge checkout_ref onto'
+        required: false
+        default: ''
+        type: string
+      pr_number:
+        description: 'Optional PR number used as a fetch fallback for fork PR heads'
+        required: false
+        default: ''
+        type: string
       python_versions:
         description: 'JSON array of Python versions to build'
         required: false
@@ -60,13 +70,23 @@ jobs:
     - name: Check out source
       uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.checkout_ref || github.sha }}
+        ref: ${{ inputs.base_ref || inputs.checkout_ref || github.sha }}
+        fetch-depth: ${{ inputs.base_ref == '' && 1 || 0 }}
         persist-credentials: false
         submodules: false
 
     - name: Mark repository as safe
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
       shell: bash
+
+    - name: Merge PR head onto pinned base
+      if: inputs.base_ref != '' && inputs.checkout_ref != '' && inputs.base_ref != inputs.checkout_ref
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+      shell: bash
+      run: bash scripts/ci/merge_pr_head.sh
 
     - name: Check out submodules
       shell: bash

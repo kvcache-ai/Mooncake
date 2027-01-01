@@ -94,7 +94,8 @@ function parseTargets(raw, allowed, { aliases = {}, defaultTargets = allowed, la
   };
 }
 
-// Snapshot an open PR head SHA and re-verify it after optional async work (TOCTOU).
+// Snapshot an open PR head SHA + current base branch tip SHA, and re-verify
+// after optional async work (TOCTOU).
 async function pinOpenPr(github, ctx, pull_number, { allowedBases, prepare } = {}) {
   const { data: pr } = await github.rest.pulls.get({ ...ctx.repo, pull_number });
   const base = pr.base.ref;
@@ -102,16 +103,32 @@ async function pinOpenPr(github, ctx, pull_number, { allowedBases, prepare } = {
     !allowedBases ||
     allowedBases.some((r) => (r.endsWith('/') ? base.startsWith(r) : base === r));
   if (pr.state !== 'open' || !baseOk) return { error: 'unsupported_pr', pr };
+  if (pr.mergeable === false) return { error: 'conflict', pr };
 
   const sha = pr.head.sha;
   if (!SHA_RE.test(sha)) throw new Error('Expected an immutable head commit SHA');
+
+  let baseSha = '';
+  if (github.rest.git?.getRef) {
+    const { data: refData } = await github.rest.git.getRef({
+      ...ctx.repo,
+      ref: `heads/${base}`,
+    });
+    baseSha = refData.object?.sha || '';
+  } else if (pr.base?.sha) {
+    baseSha = pr.base.sha;
+  }
+  if (baseSha && !SHA_RE.test(baseSha)) {
+    throw new Error('Expected an immutable base commit SHA');
+  }
 
   const prepared = prepare ? await prepare(pr) : undefined;
   const { data: cur } = await github.rest.pulls.get({ ...ctx.repo, pull_number });
   if (cur.state !== 'open' || cur.head.sha !== sha || cur.base.ref !== base) {
     return { error: 'changed', pr };
   }
-  return { sha, pr, prepared };
+  if (cur.mergeable === false) return { error: 'conflict', pr: cur };
+  return { sha, baseSha, pr, prepared };
 }
 
 async function classifyPrFiles(github, ctx, pr, { pathsFile, targets }) {
@@ -134,6 +151,68 @@ async function classifyPrFiles(github, ctx, pr, { pathsFile, targets }) {
   );
 }
 
+const parseStickyMeta = (body, markerName) => {
+  const escaped = markerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`<!--\\s*${escaped}(?:\\s+([^>]*?))?\\s*-->`);
+  const m = String(body || '').match(re);
+  if (!m) return null;
+  const attrs = m[1] || '';
+  const runIdMatch = attrs.match(/\brun_id=(\d+)\b/);
+  const attemptMatch = attrs.match(/\battempt=(\d+)\b/);
+  return {
+    runId: runIdMatch ? Number(runIdMatch[1]) : 0,
+    attempt: attemptMatch ? Number(attemptMatch[1]) : 0,
+  };
+};
+
+async function upsertStickyComment(
+  github,
+  ctx,
+  issue_number,
+  markerName,
+  body,
+  { runId = Number(ctx.runId) || 0, attempt = Number(process.env.GITHUB_RUN_ATTEMPT) || 1, sha = '' } = {}
+) {
+  const shaAttr = SHA_RE.test(sha) ? ` sha=${sha}` : '';
+  const header = `<!-- ${markerName} run_id=${runId} attempt=${attempt}${shaAttr} -->`;
+  const markedBody = `${header}\n${body}`;
+  if (github.rest.issues.listComments && github.rest.issues.updateComment) {
+    const existing = await github.paginate(github.rest.issues.listComments, {
+      ...ctx.repo,
+      issue_number,
+      per_page: 100,
+    });
+    const match = [...existing]
+      .reverse()
+      .find(
+        (c) =>
+          (c.user?.type === 'Bot' || String(c.user?.login || '').endsWith('[bot]')) &&
+          parseStickyMeta(c.body, markerName) !== null
+      );
+    if (match) {
+      const prev = parseStickyMeta(match.body, markerName);
+      if (
+        prev &&
+        runId > 0 &&
+        prev.runId > 0 &&
+        (prev.runId > runId || (prev.runId === runId && prev.attempt > attempt))
+      ) {
+        return null;
+      }
+      return github.rest.issues.updateComment({
+        ...ctx.repo,
+        comment_id: match.id,
+        body: markedBody,
+      });
+    }
+  }
+  return github.rest.issues.createComment({
+    ...ctx.repo,
+    issue_number,
+    body: markedBody,
+  });
+}
+
 async function handleCommentRequest({ github, context: ctx, core }, cfg) {
   const body = (ctx.payload.comment.body || '').trim();
   if (!body) return;
@@ -149,6 +228,10 @@ async function handleCommentRequest({ github, context: ctx, core }, cfg) {
 
   const issue_number = ctx.issue.number;
   const reply = (msg) => github.rest.issues.createComment({ ...ctx.repo, issue_number, body: msg });
+  const publishStatus = (msg, { useSticky = true, sha = '' } = {}) =>
+    cfg.stickyMarker && useSticky
+      ? upsertStickyComment(github, ctx, issue_number, cfg.stickyMarker, msg, { sha })
+      : reply(msg);
   const setStatus = (sha, state, description) =>
     github.rest.repos.createCommitStatus({
       ...ctx.repo,
@@ -188,7 +271,13 @@ async function handleCommentRequest({ github, context: ctx, core }, cfg) {
   }
 
   let parsed = null;
-  if (cfg.allowSubset) {
+  if (cfg.allowSubset && rest.length > 0 && !isAll) {
+    try {
+      parsed = parseTargets(rest.join(' '), cfg.targets, cfg);
+    } catch (err) {
+      return reply(`${err.message}${cfg.usageExample ? ` Example: ${cfg.usageExample}` : ''}`);
+    }
+  } else if (cfg.allowSubset && cfg.defaultMode !== 'paths') {
     try {
       parsed = parseTargets(rest.join(' '), cfg.targets, cfg);
     } catch (err) {
@@ -200,7 +289,16 @@ async function handleCommentRequest({ github, context: ctx, core }, cfg) {
   const pinned = await pinOpenPr(github, ctx, issue_number, {
     allowedBases,
     prepare: async (pr) => {
-      if (parsed) return parsed;
+      if (parsed) {
+        let coversRequired = true;
+        let missingRequired = [];
+        if (cfg.defaultMode === 'paths' && cfg.pathsFile) {
+          const requiredFlags = await classifyPrFiles(github, ctx, pr, cfg);
+          missingRequired = cfg.targets.filter((t) => requiredFlags[t] && !parsed.flags[t]);
+          coversRequired = missingRequired.length === 0;
+        }
+        return { ...parsed, coversRequired, missingRequired };
+      }
       if (isAll || cfg.defaultMode !== 'paths') {
         const chosen = cfg.defaultTargets || cfg.targets;
         const chosenSet = new Set(chosen);
@@ -209,10 +307,17 @@ async function handleCommentRequest({ github, context: ctx, core }, cfg) {
           label: cfg.labelGroups
             ? formatTargetLabel(chosenSet, cfg.targets, cfg.labelGroups)
             : cfg.targets.filter((t) => chosenSet.has(t)).join(','),
+          coversRequired: true,
+          missingRequired: [],
         };
       }
       const flags = await classifyPrFiles(github, ctx, pr, cfg);
-      return { flags, label: cfg.targets.filter((t) => flags[t]).join(',') };
+      return {
+        flags,
+        label: cfg.targets.filter((t) => flags[t]).join(','),
+        coversRequired: true,
+        missingRequired: [],
+      };
     },
   });
 
@@ -220,28 +325,56 @@ async function handleCommentRequest({ github, context: ctx, core }, cfg) {
     const bases = allowedBases.map((b) => (b.endsWith('/') ? `${b}**` : b)).join(' or ');
     return reply(`${cfg.label} only supports open PRs targeting ${bases}.`);
   }
+  if (pinned.error === 'conflict') {
+    return publishStatus(
+      `Cannot run ${cfg.label} for \`${pinned.pr.head.sha}\`: PR #${issue_number} has merge conflicts with \`${pinned.pr.base.ref}\`. ` +
+        `Please rebase onto \`${pinned.pr.base.ref}\` and send \`${cfg.command}\` again.`,
+      { useSticky: !parsed, sha: pinned.pr.head.sha }
+    );
+  }
   if (pinned.error === 'changed') {
     return reply(`The PR changed while preparing ${cfg.label}. Please send the command again.`);
   }
 
-  const { sha, prepared: sel } = pinned;
+  const { sha, baseSha, pr, prepared: sel } = pinned;
   const link = `[${cfg.runLinkLabel || 'CI run'}](${runUrl(ctx)})`;
   if (!cfg.targets.some((t) => sel.flags[t])) {
     if (cfg.statusContext) await setStatus(sha, 'success', 'No relevant paths changed');
     const note = cfg.statusContext ? `, marked \`${cfg.statusContext}\` as **success**` : '';
-    return reply(`Accepted \`${body}\` for \`${sha}\`: no relevant paths changed${note}. ${link}.`);
+    return publishStatus(
+      `Accepted \`${body}\` for \`${sha}\`: no relevant paths changed${note}. ${link}.`,
+      { sha }
+    );
   }
 
+  const updateStatus = Boolean(cfg.statusContext && sel.coversRequired !== false);
+  const useSticky = !cfg.statusContext || updateStatus;
+  const mergeNote =
+    baseSha && baseSha !== sha ? ` (merged onto \`${pr.base.ref}@${baseSha.slice(0, 7)}\`)` : '';
+  const targetNote = sel.label ? ` (targets: \`${sel.label}\`)` : '';
+  const partialNote =
+    cfg.statusContext && !updateStatus
+      ? ` Partial subset run: \`${cfg.statusContext}\` commit status will not be updated because path-required target(s) ${sel.missingRequired.map((t) => `\`${t.replace(/_/g, '-')}\``).join(', ')} are omitted.`
+      : '';
   // Post acceptance comment before setting pending status so comment failure
   // cannot leave an orphaned pending status behind.
-  const targetNote = sel.label ? ` (targets: \`${sel.label}\`)` : '';
-  await reply(
-    `Accepted \`${body}\` for \`${sha}\`${targetNote}. ${link}. ${cfg.label} on a new commit requires a new writer command.`
+  await publishStatus(
+    `Accepted \`${body}\` for \`${sha}\`${mergeNote}${targetNote}. ${link}. ` +
+      `${cfg.label} on a new commit requires a new writer command.${partialNote}`,
+    { useSticky, sha }
   );
-  if (cfg.statusContext) {
+  if (updateStatus) {
     await setStatus(sha, 'pending', `${cfg.label} requested by a repository writer`);
   }
-  emit(core, { accepted: true, number: issue_number, sha, targets: sel.label, ...sel.flags });
+  emit(core, {
+    accepted: true,
+    number: issue_number,
+    sha,
+    base_sha: baseSha || '',
+    targets: sel.label,
+    update_status: updateStatus,
+    ...sel.flags,
+  });
 }
 
 function formatDuration(startedAt, completedAt) {
@@ -274,9 +407,57 @@ function mergeJobsUpToAttempt(jobs, attempt) {
 const escapeMdLink = (s) => String(s).replace(/([|\\[\]])/g, '\\$1');
 const escapeCode = (s) => String(s).replace(/`/g, "'");
 
+const sanitizeInline = (s, maxLen = 160) => {
+  const flat = String(s || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const clipped = flat.length > maxLen ? `${flat.slice(0, maxLen - 3)}...` : flat;
+  return escapeCode(clipped);
+};
+
+async function collectFailureHighlights(github, ctx, failedJobs, maxTotal = 5) {
+  const highlights = new Map();
+  if (!github.rest.checks?.listAnnotations) return highlights;
+  let remaining = maxTotal;
+  for (const job of failedJobs.slice(0, 5)) {
+    if (remaining <= 0) break;
+    try {
+      const { data: annotations } = await github.rest.checks.listAnnotations({
+        ...ctx.repo,
+        check_run_id: job.id,
+        per_page: 25,
+      });
+      const notes = [];
+      for (const ann of annotations || []) {
+        if (ann.annotation_level !== 'failure') continue;
+        const msg = sanitizeInline(ann.message);
+        if (!msg || /^Process completed with exit code \d+\.?$/i.test(msg)) continue;
+        const prefix = ann.title ? `${sanitizeInline(ann.title, 48)}: ` : '';
+        const entry = `${prefix}${msg}`;
+        if (!notes.includes(entry)) {
+          notes.push(entry);
+          remaining -= 1;
+          if (remaining <= 0) break;
+        }
+      }
+      if (notes.length) highlights.set(job.id, notes);
+    } catch {
+      // Never block reporting if annotations are unavailable.
+    }
+  }
+  return highlights;
+}
+
 function formatJobReport(
   jobs,
-  { link, excludeJobs = ['request', 'report'], gateJobs = ['CI Gate', 'E2E Gate'] }
+  {
+    link,
+    excludeJobs = ['request', 'report'],
+    gateJobs = ['CI Gate', 'Heavy CI Gate', 'E2E Gate'],
+    failureHighlights = new Map(),
+    subsetHint = '',
+  }
 ) {
   const excluded = new Set(excludeJobs);
   const items = jobs.filter((j) => !excluded.has(j.name));
@@ -315,11 +496,18 @@ function formatJobReport(
       const step = (j.steps || []).find((s) => FAILURE_STATES.has(s.conclusion));
       const where = step ? ` — failed at \`${escapeCode(step.name)}\`` : '';
       const dur = formatDuration(j.started_at, j.completed_at);
-      return `- ${icon[stateOf(j)] || '❌'} [${escapeMdLink(j.name)}](${j.html_url})${where} (${dur})`;
+      const notes = failureHighlights.get(j.id) || [];
+      const detailLines = notes.map((n) => `  - \`${n}\``);
+      return [
+        `- ${icon[stateOf(j)] || '❌'} [${escapeMdLink(j.name)}](${j.html_url})${where} (${dur})`,
+        ...detailLines,
+      ].join('\n');
     });
+    const targeted = subsetHint ? ` (or ${subsetHint})` : '';
     sections.push(
       `#### Failed jobs (${failed.length})\n${lines.join('\n')}\n\n` +
-        `> Tip: use **Re-run failed jobs** on the ${link} page to retry only failed jobs.`
+        `> Tip: Maintainers can click **Re-run failed jobs** on the ${link} page${targeted}. ` +
+        `Contributors can push fixes and ask a maintainer to re-run once ready.`
     );
   }
 
@@ -345,15 +533,27 @@ function formatJobReport(
 
 async function handleCommentReport({ github, context: ctx }, cfg) {
   const sha = process.env.HEAD_SHA || '';
+  const baseSha = process.env.BASE_SHA || '';
   const issue_number = Number(process.env.PR_NUMBER);
   const result = process.env.RESULT || '';
   const targets = process.env.TARGETS || '';
+  const updateStatus = Boolean(cfg.statusContext && process.env.UPDATE_STATUS !== 'false');
   if (!SHA_RE.test(sha)) throw new Error('Expected the authorized commit SHA');
 
   const url = runUrl(ctx);
   const link = `[${cfg.runLinkLabel || 'CI run'}](${url})`;
   const title = targets ? `${cfg.label} (\`${targets}\`)` : cfg.label;
-  const reply = (msg) => github.rest.issues.createComment({ ...ctx.repo, issue_number, body: msg });
+  const mergeNote =
+    SHA_RE.test(baseSha) && baseSha !== sha ? ` (merged onto \`${baseSha.slice(0, 7)}\`)` : '';
+  const partialNote =
+    cfg.statusContext && !updateStatus
+      ? ` (partial subset run — \`${cfg.statusContext}\` status unchanged)`
+      : '';
+  const useSticky = Boolean(cfg.stickyMarker && (!cfg.statusContext || updateStatus));
+  const reply = (msg) =>
+    useSticky
+      ? upsertStickyComment(github, ctx, issue_number, cfg.stickyMarker, msg, { sha })
+      : github.rest.issues.createComment({ ...ctx.repo, issue_number, body: msg });
   const setStatus = (state, description) =>
     github.rest.repos.createCommitStatus({
       ...ctx.repo,
@@ -365,7 +565,7 @@ async function handleCommentReport({ github, context: ctx }, cfg) {
     });
 
   const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
-  if (cfg.statusContext) {
+  if (updateStatus) {
     // Fence out-of-order completions while allowing higher attempts ("Re-run failed jobs").
     const prefix = runPrefix(ctx);
     let latest = null;
@@ -382,6 +582,17 @@ async function handleCommentReport({ github, context: ctx }, cfg) {
     }
   }
 
+  let prData = null;
+  if (useSticky || result === 'cancelled') {
+    try {
+      const { data } = await github.rest.pulls.get({ ...ctx.repo, pull_number: issue_number });
+      prData = data;
+    } catch {
+      // Fall back safely if PR lookup fails.
+    }
+  }
+  const headSuperseded = Boolean(prData && prData.head?.sha && prData.head.sha !== sha);
+
   let details = '';
   try {
     const allJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
@@ -390,32 +601,44 @@ async function handleCommentReport({ github, context: ctx }, cfg) {
       filter: 'all',
       per_page: 100,
     });
-    details = formatJobReport(mergeJobsUpToAttempt(allJobs, attempt), {
+    const mergedJobs = mergeJobsUpToAttempt(allJobs, attempt);
+    const gateJobs = cfg.gateJobs || ['CI Gate', 'Heavy CI Gate', 'E2E Gate'];
+    const isGate = (name) => gateJobs.some((g) => name === g || name.endsWith(` / ${g}`));
+    const failedForHighlights = mergedJobs.filter(
+      (j) => FAILURE_STATES.has(j.conclusion || j.status || '') && !isGate(j.name)
+    );
+    const failureHighlights =
+      result !== 'success' && failedForHighlights.length
+        ? await collectFailureHighlights(github, ctx, failedForHighlights)
+        : new Map();
+    details = formatJobReport(mergedJobs, {
       link,
       excludeJobs: cfg.excludeJobs,
-      gateJobs: cfg.gateJobs,
+      gateJobs,
+      failureHighlights,
+      subsetHint: cfg.subsetHint || '',
     });
   } catch {
     // Never block status/comment reporting if the job-list lookup fails.
   }
 
   if (result === 'success') {
-    if (cfg.statusContext) await setStatus('success', `${cfg.label}: success`);
-    return reply(`${title} for \`${sha}\`: **success**. ${link}.${details}`);
+    if (updateStatus) await setStatus('success', `${cfg.label}: success`);
+    if (useSticky && headSuperseded) return;
+    return reply(`${title} for \`${sha}\`${mergeNote}: **success**${partialNote}. ${link}.${details}`);
   }
   if (result === 'cancelled') {
-    const { data: pr } = await github.rest.pulls.get({ ...ctx.repo, pull_number: issue_number });
-    const superseded = pr.head.sha !== sha;
-    if (cfg.statusContext) {
-      await setStatus('failure', `${cfg.label}: ${superseded ? 'superseded' : 'cancelled'}`);
+    if (updateStatus) {
+      await setStatus('failure', `${cfg.label}: ${headSuperseded ? 'superseded' : 'cancelled'}`);
     }
-    if (!superseded && pr.state === 'open') {
-      await reply(`${title} for \`${sha}\`: **cancelled**. ${link}.${details}`);
+    if (!headSuperseded && (!prData || prData.state === 'open')) {
+      await reply(`${title} for \`${sha}\`${mergeNote}: **cancelled**${partialNote}. ${link}.${details}`);
     }
     return;
   }
-  if (cfg.statusContext) await setStatus('failure', `${cfg.label}: ${result || 'incomplete'}`);
-  await reply(`${title} for \`${sha}\`: **failure**. ${link}.${details}`);
+  if (updateStatus) await setStatus('failure', `${cfg.label}: ${result || 'incomplete'}`);
+  if (useSticky && headSuperseded) return;
+  await reply(`${title} for \`${sha}\`${mergeNote}: **failure**${partialNote}. ${link}.${details}`);
 }
 
 async function hasPassingCheckRun(github, ctx, sha, checkName) {
@@ -507,6 +730,11 @@ async function planDispatch({ github, context: ctx, core }, cfg) {
     const pull_number = Number(prNumRaw);
     const pinned = await pinOpenPr(github, ctx, pull_number);
     if (pinned.error === 'unsupported_pr') return core.setFailed(`PR #${pull_number} is ${pinned.pr.state}.`);
+    if (pinned.error === 'conflict') {
+      return core.setFailed(
+        `PR #${pull_number} has merge conflicts with ${pinned.pr.base.ref}; rebase before dispatching.`
+      );
+    }
     if (pinned.error === 'changed') return core.setFailed(`PR #${pull_number} changed while resolving head; retry.`);
     if (prSha && prSha !== pinned.sha) {
       return core.setFailed(`PR #${pull_number} head (${pinned.sha}) does not match pr_sha (${prSha}).`);
@@ -557,4 +785,6 @@ module.exports = {
   classifyPrFiles,
   mergeJobsUpToAttempt,
   formatJobReport,
+  upsertStickyComment,
+  collectFailureHighlights,
 };

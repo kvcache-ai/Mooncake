@@ -25,7 +25,9 @@ jobs:
       accepted: ${{ steps.request.outputs.accepted }}
       number: ${{ steps.request.outputs.number }}
       sha: ${{ steps.request.outputs.sha }}
+      base_sha: ${{ steps.request.outputs.base_sha }}
       targets: ${{ steps.request.outputs.targets }}
+      update_status: ${{ steps.request.outputs.update_status }}
       src: ${{ steps.request.outputs.src }}
       tent: ${{ steps.request.outputs.tent }}
       store_rs: ${{ steps.request.outputs.store_rs }}
@@ -51,11 +53,18 @@ jobs:
                 label: 'Heavy CI',
                 runLinkLabel: 'CI run',
                 statusContext: 'Heavy CI',
+                stickyMarker: 'mooncake-heavy-ci-status',
                 targets: ['src', 'tent', 'store_rs'],
                 defaultMode: 'paths',
                 pathsFile: '.github/ci-paths.json',
-                allowSubset: false,
-                usageExample: '`/ci` or `/ci all`.',
+                allowSubset: true,
+                usageExample: '`/ci`, `/ci src`, `/ci tent`, `/ci store-rs`, `/ci all`, or `/ci help`.',
+                helpText: [
+                  '#### Heavy CI commands (single-line, repository writers only)',
+                  '- **Path-based default (`/ci`)**: runs only the groups matched by `.github/ci-paths.json` and updates the `Heavy CI` commit status.',
+                  '- **Full sweep (`/ci all`)**: runs `src`, `tent`, and `store-rs` and updates the `Heavy CI` commit status.',
+                  '- **Targeted subset (`/ci src`, `/ci tent`, `/ci store-rs`)**: runs the selected group(s); updates the `Heavy CI` status only if all path-required groups are covered.',
+                ].join('\n'),
                 unauthorizedNote: 'Ordinary checks run automatically on PR updates.',
               }
             );
@@ -65,14 +74,21 @@ jobs:
     if: needs.request.outputs.accepted == 'true'
     permissions:
       contents: read
-    # Cancel superseded heavy runs for the same PR. Unauthorized comments never
-    # reach this job because request authorizes first.
+    # Authoritative runs (update_status=true) share one concurrency group per PR
+    # so newer full /ci requests cancel older runs even when changed paths shift;
+    # partial subset runs are scoped by target set so orthogonal subsets do not
+    # cancel each other or the main run.
     concurrency:
-      group: comment-ci-${{ needs.request.outputs.number }}
+      group: >-
+        ${{ needs.request.outputs.update_status == 'true' &&
+            format('comment-ci-{0}', needs.request.outputs.number) ||
+            format('comment-ci-{0}-{1}', needs.request.outputs.number, needs.request.outputs.targets) }}
       cancel-in-progress: true
     uses: ./.github/workflows/_ci-heavy.yml
     with:
       checkout_ref: ${{ needs.request.outputs.sha }}
+      base_ref: ${{ needs.request.outputs.base_sha }}
+      pr_number: ${{ needs.request.outputs.number }}
       src: ${{ needs.request.outputs.src == 'true' }}
       tent: ${{ needs.request.outputs.tent == 'true' }}
       store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
@@ -84,6 +100,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      checks: read
       contents: read
       pull-requests: write
       issues: write
@@ -100,8 +117,10 @@ jobs:
         uses: actions/github-script@v8
         env:
           HEAD_SHA: ${{ needs.request.outputs.sha }}
+          BASE_SHA: ${{ needs.request.outputs.base_sha }}
           PR_NUMBER: ${{ needs.request.outputs.number }}
           TARGETS: ${{ needs.request.outputs.targets }}
+          UPDATE_STATUS: ${{ needs.request.outputs.update_status }}
           RESULT: ${{ needs.ci.result }}
         with:
           script: |
@@ -111,5 +130,7 @@ jobs:
                 label: 'Heavy CI',
                 runLinkLabel: 'CI run',
                 statusContext: 'Heavy CI',
+                stickyMarker: 'mooncake-heavy-ci-status',
+                subsetHint: '`/ci tent`, `/ci store-rs`, or `/ci src`',
               }
             );

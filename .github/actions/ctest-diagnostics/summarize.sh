@@ -56,3 +56,35 @@ readonly LAST_TEST_LOG="$3"
     echo
     echo "Download the CTest diagnostics artifact for the complete log and JUnit report."
 } >> "$GITHUB_STEP_SUMMARY"
+
+# Emit concise workflow error annotations (max 5) so PR comment reporters can
+# surface failing test names via the Checks Annotations API without downloading
+# untrusted build artifacts.
+emitted=0
+if [[ -s "$LAST_TEST_LOG" ]]; then
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        echo "::error title=Failed CTest::${line}"
+        emitted=$((emitted + 1))
+        if [[ "$emitted" -ge 5 ]]; then
+            break
+        fi
+    done < <(grep -E '^\[  FAILED  \]' "$LAST_TEST_LOG" |
+        sed -E \
+            -e '/^\[  FAILED  \] [0-9]+ tests?, listed below:$/d' \
+            -e 's/^\[  FAILED  \] //' \
+            -e 's/ \([0-9]+ ms\)$//' |
+        sort -u || true)
+fi
+
+if [[ "$emitted" -eq 0 && -s "$FAILED_TESTS_LOG" ]]; then
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        echo "::error title=Failed CTest::${line}"
+        emitted=$((emitted + 1))
+        if [[ "$emitted" -ge 5 ]]; then
+            break
+        fi
+    done < <(sed 's/^[0-9]*://' "$FAILED_TESTS_LOG" | head -n 5)
+fi
+exit 0
