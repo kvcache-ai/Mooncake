@@ -3803,7 +3803,12 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
     std::string shm_name =
         std::string(MOONCAKE_SHM_NAME) + "_" + std::to_string(client_id.first) +
         "_" + std::to_string(client_id.second) + "_" + addr_stream.str();
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    // Keeps the checks below valid until the mapping is installed.
+    std::lock_guard<std::mutex> registration_lock(shm_registration_mutex_);
+    // Shared, like a transfer: mapping and registering this memory must not
+    // stop the transfers of other clients. Unmap, expiry and teardown still
+    // wait for it.
+    std::shared_lock<std::shared_mutex> shared_lock(dummy_client_mutex_);
 
     // Check if this shm is already mapped
     auto context_it = shm_contexts_.find(client_id);
@@ -3819,7 +3824,6 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
     }
 
     // Reject a second local buffer before mapping or registering its memory.
-    // The exclusive lock also keeps this check valid through installation.
     if (is_local_buffer && context_it != shm_contexts_.end() &&
         context_it->second.client_buffer_allocator) {
         LOG(ERROR) << "A local buffer is already mapped for this "
@@ -3889,8 +3893,6 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
         false;  // memfd/POSIX path; teardown differs from Ascend VMM/IPC
     shm.device_id = physical_device_id;
 
-    auto &context = shm_contexts_[client_id];
-
     if (shm_size > 0) {
         auto result = client_->RegisterLocalMemory(
             shm.shm_buffer, shm_size, kWildcardLocation, false, true);
@@ -3900,6 +3902,11 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
             return tl::unexpected(result.error());
         }
     }
+
+    // Installing the mapping changes shm_contexts_.
+    shared_lock.unlock();
+    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto &context = shm_contexts_[client_id];
 
     if (is_local_buffer) {
         context.client_buffer_allocator =
