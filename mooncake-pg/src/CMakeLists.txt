@@ -193,6 +193,7 @@ add_library(
   mooncake_pg SHARED
   control_plane/link_manager.cpp
   control_plane/coordinator.cpp
+  control_plane/collective_selection.cpp
   control_plane/coordinator_host.cpp
   control_plane/agent.cpp
   control_plane/agent_host.cpp

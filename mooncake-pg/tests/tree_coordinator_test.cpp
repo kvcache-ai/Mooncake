@@ -1,4 +1,5 @@
 #include "control_plane/coordinator.h"
+#include "control_plane/agent.h"
 
 #include <algorithm>
 #include <array>
@@ -358,6 +359,158 @@ TEST(TreeCoordinatorTest, AutoRingOneShotAndCpuPoliciesRemainUnchanged) {
     EXPECT_TRUE(cpu.snapshot().all_reduce_algorithm_choices.empty());
 }
 
+TEST(ControlPlaneBootstrapTest, RejectsFoundingAgentAndLateRegistration) {
+    CoordinatorFixture fixture(std::nullopt);
+    auto first = fixture.coordinator
+                     .handleRegisterGroup(fixture.registration(0, std::nullopt))
+                     .response;
+    ASSERT_TRUE(first.success);
+    fixture.group = first.view.group_id;
+    ASSERT_TRUE(fixture.coordinator
+                    .handleRegisterGroup(fixture.registration(1, std::nullopt))
+                    .response.success);
+    auto termination = fixture.coordinator.handleUnregisterAgent({1, 101});
+    ASSERT_TRUE(termination.response.success);
+    const auto rejected = fixture.snapshot();
+    EXPECT_EQ(rejected.status, GroupStatus::BootstrapRejected);
+    ASSERT_TRUE(rejected.bootstrap_reject_reason.has_value());
+    EXPECT_NE(rejected.bootstrap_reject_reason.value().find("unregistered"),
+              std::string::npos);
+    const auto retry =
+        fixture.coordinator
+            .handleRegisterGroup(fixture.registration(0, std::nullopt))
+            .response;
+    ASSERT_TRUE(retry.success);
+    EXPECT_EQ(retry.view, rejected);
+}
+
+TEST(ControlPlaneBootstrapTest, RejectsConfirmedIncompatibleEndpoint) {
+    CoordinatorFixture fixture(DeviceAllReduceAlgorithm::Tree);
+    auto first =
+        fixture.coordinator.handleRegisterGroup(fixture.registration(0));
+    ASSERT_TRUE(first.response.success);
+    fixture.group = first.response.view.group_id;
+    ASSERT_TRUE(fixture.coordinator.handleRegisterGroup(fixture.registration(1))
+                    .response.success);
+    auto endpoint = fixture.endpoint(1);
+    endpoint.device_collective.tree.reset();
+    auto response = fixture.publish(1, endpoint);
+    EXPECT_FALSE(response.success);
+    auto rejected = fixture.snapshot();
+    EXPECT_EQ(rejected.status, GroupStatus::BootstrapRejected);
+    EXPECT_FALSE(rejected.members[1].endpoint);
+}
+
+TEST(ControlPlaneBootstrapTest, LateAckCannotCommitRejectedView) {
+    CoordinatorFixture fixture(std::nullopt);
+    auto first = fixture.coordinator.handleRegisterGroup(
+        fixture.registration(0, std::nullopt));
+    ASSERT_TRUE(first.response.success);
+    fixture.group = first.response.view.group_id;
+    for (const auto& effect : first.effects) {
+        const auto* update = std::get_if<PushTransferEndpointUpdate>(&effect);
+        if (!update) continue;
+        const auto& snapshot = update->push.snapshot;
+        for (auto rank : snapshot.participants) {
+            fixture.coordinator.handleTransferEndpointUpdateAck(
+                {.rank = rank,
+                 .rank_epoch = snapshot.rank_epochs[rank],
+                 .version = snapshot.version,
+                 .applied = true});
+        }
+    }
+    ASSERT_TRUE(fixture.coordinator
+                    .handleRegisterGroup(fixture.registration(1, std::nullopt))
+                    .response.success);
+    for (GlobalRank rank = 0; rank < 2; ++rank) {
+        PublishEndpointRequest req;
+        req.rank = rank;
+        req.agent_session_id = 100 + rank;
+        req.endpoints.push_back({fixture.group, GroupEndpointInfo{}});
+        ASSERT_TRUE(
+            fixture.coordinator.handlePublishEndpoint(req).response.success);
+    }
+    const auto pending = fixture.snapshot();
+    ASSERT_EQ(pending.status, GroupStatus::BootstrapSyncing);
+    ASSERT_TRUE(
+        fixture.coordinator.handleUnregisterAgent({1, 101}).response.success);
+    fixture.coordinator.handleViewUpdateAck(fixture.group, 0, pending.epoch,
+                                            true);
+    fixture.coordinator.handleViewUpdateAck(fixture.group, 1, pending.epoch,
+                                            true);
+    EXPECT_EQ(fixture.snapshot().status, GroupStatus::BootstrapRejected);
+}
+
+TEST(ControlPlaneBootstrapTest, ReadyGroupIsNotRejectedByUnregister) {
+    CoordinatorFixture fixture(std::nullopt);
+    fixture.ready(false, std::nullopt);
+    ASSERT_TRUE(
+        fixture.coordinator.handleUnregisterAgent({1, 101}).response.success);
+    EXPECT_EQ(fixture.snapshot().status, GroupStatus::Ready);
+}
+
+TEST(ControlPlaneBootstrapTest, AgentDoesNotInstallRejectedView) {
+    AgentStateMachine agent(0, 2);
+    GroupView view;
+    view.group_id = "test-bootstrap";
+    view.rank_order = {0, 1};
+    view.members.resize(2);
+    view.members[0].status = GroupMemberState::Active;
+    view.members[1].status = GroupMemberState::Active;
+    agent.registerGroup(view);
+    view.status = GroupStatus::BootstrapRejected;
+    view.bootstrap_reject_reason = "incompatible endpoint";
+    ++view.epoch;
+    auto result = agent.applyGroupView(view);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 1u);
+    auto* rejected = std::get_if<NotifyGroupRejected>(&result->front());
+    ASSERT_NE(rejected, nullptr);
+    EXPECT_EQ(rejected->reason, "incompatible endpoint");
+    ++view.epoch;
+    view.status = GroupStatus::Ready;
+    EXPECT_FALSE(agent.applyGroupView(view).has_value());
+}
+
+TEST(CollectiveSelectionTest, RejectsActiveEndpointThatChangesSelection) {
+    CoordinatorFixture fixture(DeviceAllReduceAlgorithm::OneShot);
+    fixture.ready(true);
+    const auto before = fixture.snapshot();
+    auto endpoint = fixture.endpoint(0, true);
+    endpoint.device_collective.one_shot.reset();
+    const auto response = fixture.publish(0, endpoint);
+    EXPECT_FALSE(response.success);
+    EXPECT_EQ(fixture.snapshot(), before);
+}
+
+TEST(CollectiveSelectionTest, IncompatibleActiveRegistrationDisallowsFallback) {
+    CoordinatorFixture fixture(std::nullopt);
+    fixture.ready(true);
+    const auto before = fixture.snapshot();
+    const auto response = fixture.coordinator
+                              .handleRegisterGroup(fixture.registration(
+                                  0, GpuCollectiveBackend::Legacy))
+                              .response;
+    EXPECT_FALSE(response.success);
+    ASSERT_TRUE(response.allow_local_fallback.has_value());
+    EXPECT_FALSE(*response.allow_local_fallback);
+    EXPECT_EQ(fixture.snapshot(), before);
+}
+
+TEST(CollectiveSelectionTest, InvalidPublicationBatchDoesNotChangeView) {
+    CoordinatorFixture fixture(std::nullopt);
+    fixture.ready(true);
+    const auto before = fixture.snapshot();
+    PublishEndpointRequest request;
+    request.rank = 0;
+    request.agent_session_id = 100;
+    request.endpoints.push_back({fixture.group, fixture.endpoint(0, true)});
+    request.endpoints.push_back({"missing-group", GroupEndpointInfo{}});
+    EXPECT_FALSE(
+        fixture.coordinator.handlePublishEndpoint(request).response.success);
+    EXPECT_EQ(fixture.snapshot(), before);
+}
+
 TEST(TreeControlUpdateTest,
      FullRecoveryConfigurationUsesEightOperationsWithinPayload) {
     SimpleBindings simple{};
@@ -386,6 +539,14 @@ TEST(TreeControlUpdateTest,
     EXPECT_EQ(builder.controlUpdate().operation_count, 8u);
     EXPECT_LE(builder.controlUpdate().payload_size,
               kDeviceControlUpdatePayloadBytes);
+    // The eight Tree recovery operations need not exhaust the shared
+    // mailbox. Exercise the configured operation limit, not a fixed count.
+    while (builder.controlUpdate().operation_count <
+           kMaxDeviceControlUpdateOperations) {
+        ASSERT_TRUE(builder.fillBytes(progress.data(), 0, 0).has_value());
+    }
+    EXPECT_EQ(builder.controlUpdate().operation_count,
+              kMaxDeviceControlUpdateOperations);
     EXPECT_FALSE(builder.fillBytes(progress.data(), 0, 0).has_value());
 }
 

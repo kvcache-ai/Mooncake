@@ -22,6 +22,12 @@ AgentStateMachine::AgentStateMachine(GlobalRank rank, int max_world_size)
 
 void AgentStateMachine::appendApplyGroupStateEffect(
     const GroupView& view, AgentApplyResult& effects) const {
+    if (view.status == GroupStatus::BootstrapRejected) {
+        effects.push_back(NotifyGroupRejected{
+            view.group_id,
+            view.bootstrap_reject_reason.value_or("group bootstrap rejected")});
+        return;
+    }
     std::vector<bool> activatable(view.rank_order.size());
     for (size_t i = 0; i < view.rank_order.size(); ++i) {
         GlobalRank gr = view.rank_order[i];
@@ -62,6 +68,11 @@ std::vector<GlobalRank> AgentStateMachine::appendPeerSegmentRefreshEffects(
 
 AgentApplyResult AgentStateMachine::registerGroup(const GroupView& group) {
     AgentApplyResult effects;
+    if (group.status == GroupStatus::BootstrapRejected) {
+        groups_.insert_or_assign(group.group_id, group);
+        appendApplyGroupStateEffect(group, effects);
+        return effects;
+    }
     // The registration view already holds the endpoints that peers published
     // before this rank registered, and later views do not change them. Their
     // segments need a refresh all the same: a peer may register this group's
@@ -94,6 +105,7 @@ GroupView AgentStateMachine::getGroupView(GroupId group_id) const {
 void AgentStateMachine::appendApplyRankStateEffects(
     GlobalRank rank, AgentApplyResult& effects) const {
     for (const auto& [group_id, view] : groups_) {
+        if (view.status == GroupStatus::BootstrapRejected) continue;
         const auto it =
             std::find(view.rank_order.begin(), view.rank_order.end(), rank);
         if (it == view.rank_order.end()) continue;
@@ -242,6 +254,17 @@ PGResult<AgentApplyResult> AgentStateMachine::applyGroupView(
         return makePGError(PGErrorCode::InternalError,
                            "conflicting GroupView for group " + group_id +
                                " at epoch " + std::to_string(view.epoch));
+    }
+
+    if (old_view.status == GroupStatus::BootstrapRejected &&
+        view.status != GroupStatus::BootstrapRejected) {
+        return makePGError(PGErrorCode::InvalidState,
+                           "rejected bootstrap cannot become ready");
+    }
+    if (view.status == GroupStatus::BootstrapRejected) {
+        it->second = view;
+        appendApplyGroupStateEffect(view, effects);
+        return effects;
     }
 
     // Detect endpoint updates; these peers' segment caches must be refreshed.

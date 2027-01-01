@@ -206,21 +206,22 @@ PGResult<void> AgentHost::waitUntilRegistered(
     return {};
 }
 
-// Block until the group reaches Ready status (all active ranks ACKed the
-// bootstrap ViewUpdate). Returns a timeout error if the deadline expires.
-//
-// Note: if a peer dies during the BootstrapSyncing phase, the Coordinator
-// will not transition the group to Ready, and this call will hang until
-// the timeout expires.  The caller should handle this as a bootstrap failure.
+// Block until bootstrap commits or is explicitly rejected. The timeout
+// remains a guard for unreachable coordinators or incomplete registration.
 PGResult<GroupView> AgentHost::waitUntilGroupReady(
     GroupId group_id, std::chrono::milliseconds timeout) {
-    auto promise = std::make_shared<std::promise<GroupView>>();
+    auto promise = std::make_shared<std::promise<PGResult<GroupView>>>();
     auto future = promise->get_future();
 
     PG_TRY(executor_.post([this, group_id, promise]() {
         auto view = agent_.getGroupView(group_id);
         if (view.status == GroupStatus::Ready) {
             promise->set_value(view);
+        } else if (view.status == GroupStatus::BootstrapRejected) {
+            promise->set_value(
+                makePGError(PGErrorCode::NotSupported,
+                            view.bootstrap_reject_reason.value_or(
+                                "group bootstrap rejected")));
         } else {
             group_ready_promises_[group_id].push_back(promise);
         }
@@ -822,6 +823,15 @@ void AgentHost::runEffects(const AgentApplyResult& effects) {
                     if (it == group_ready_promises_.end()) return;
                     auto view = agent_.getGroupView(e.group_id);
                     for (auto& p : it->second) p->set_value(view);
+                    group_ready_promises_.erase(it);
+                },
+                [this](const NotifyGroupRejected& e) {
+                    auto it = group_ready_promises_.find(e.group_id);
+                    if (it == group_ready_promises_.end()) return;
+                    for (auto& p : it->second) {
+                        p->set_value(
+                            makePGError(PGErrorCode::NotSupported, e.reason));
+                    }
                     group_ready_promises_.erase(it);
                 },
                 [this](const NotifyRanksActivated& e) {

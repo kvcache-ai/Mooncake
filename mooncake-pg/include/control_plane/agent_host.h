@@ -223,8 +223,9 @@ class AgentHost : public AgentInterface {
 
     // group_ready_promises_ is fulfilled when registerGroup returns and
     // the GroupView is applied.
-    std::unordered_map<GroupId,
-                       std::vector<std::shared_ptr<std::promise<GroupView>>>>
+    std::unordered_map<
+        GroupId,
+        std::vector<std::shared_ptr<std::promise<PGResult<GroupView>>>>>
         group_ready_promises_;
 
     // rank_active_promises_[group_id][rank] is fulfilled when a ViewUpdate

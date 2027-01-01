@@ -1,4 +1,5 @@
 #include "control_plane/coordinator.h"
+#include "control_plane/collective_selection.h"
 
 #include <algorithm>
 #include <iterator>
@@ -20,96 +21,6 @@ bool validDeviceCollectiveWorkspaceEndpoint(
            endpoint.buffer_offset <= transfer_endpoint.region_size &&
            endpoint.buffer_size <=
                transfer_endpoint.region_size - endpoint.buffer_offset;
-}
-
-bool validTreeEndpoint(const DeviceGroupEndpoint& endpoint,
-                       const DeviceCollectiveWorkspaceEndpoint& workspace,
-                       const DeviceTransferEndpoint& transfer,
-                       uint32_t capacity) {
-    if (!endpoint.supportsTree()) return false;
-    const auto signal_words = kMaxDeviceCollectiveChannels * capacity *
-                              (1 + 2 * kSimplePipelineDepth);
-    const auto range_valid = [&](uint64_t offset, uint64_t bytes) {
-        return offset % alignof(uint64_t) == 0 &&
-               offset <= transfer.region_size &&
-               bytes <= transfer.region_size - offset;
-    };
-    const auto disjoint = [](uint64_t a, uint64_t as, uint64_t b, uint64_t bs) {
-        return a + as <= b || b + bs <= a;
-    };
-    const auto simple_bytes =
-        uint64_t{endpoint.simple->signal_count} * sizeof(uint64_t);
-    const auto epoch_bytes =
-        uint64_t{endpoint.view_epoch_signal_count} * sizeof(uint64_t);
-    // Tree v1 uses two child receive roles and one parent role, each pipelined.
-    return workspace.buffer_offset % kSimplePayloadAlignment == 0 &&
-           workspace.buffer_size >=
-               3 * kSimplePipelineDepth * kSimplePayloadAlignment &&
-           endpoint.simple->signal_count >= signal_words &&
-           endpoint.view_epoch_signal_count >= capacity &&
-           range_valid(endpoint.simple->signal_offset, simple_bytes) &&
-           range_valid(endpoint.view_epoch_signal, epoch_bytes) &&
-           disjoint(endpoint.simple->signal_offset, simple_bytes,
-                    workspace.buffer_offset, workspace.buffer_size) &&
-           disjoint(endpoint.view_epoch_signal, epoch_bytes,
-                    workspace.buffer_offset, workspace.buffer_size) &&
-           disjoint(endpoint.view_epoch_signal, epoch_bytes,
-                    endpoint.simple->signal_offset, simple_bytes);
-}
-
-bool memberSupportsGpuCollectiveBackend(const GroupMember& member,
-                                        GpuCollectiveBackend backend) {
-    if (backend == GpuCollectiveBackend::Legacy) return true;
-    return member.endpoint.has_value() &&
-           member.endpoint->device_collective.supportsBackend(backend);
-}
-
-bool groupSupportsOneShot(const GroupView& view) {
-    std::vector<const LLEndpoint*> endpoints;
-    for (const auto& member : view.members) {
-        if (!member.isActive()) continue;
-        if (!member.endpoint) return false;
-        const auto& endpoint = member.endpoint->device_collective;
-        if (!endpoint.ll || !endpoint.one_shot) return false;
-        endpoints.push_back(&*endpoint.ll);
-    }
-    // One-shot needs every directed edge, not just a connected topology.
-    for (const auto* source : endpoints) {
-        for (const auto* destination : endpoints) {
-            if (source == destination) continue;
-            const auto& peers = source->native_atomic_peer_uuids;
-            if (std::find(peers.begin(), peers.end(),
-                          destination->device_uuid) == peers.end()) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// Direct two-shot needs every directed native-atomic P2P edge. Validate the
-// active set together so ranks never select incompatible collective paths.
-bool groupSupportsTwoShot(const GroupView& view) {
-    std::vector<const TwoShotEndpoint*> endpoints;
-    for (const auto& member : view.members) {
-        if (!member.isActive()) continue;
-        if (!member.endpoint) return false;
-        const auto& endpoint = member.endpoint->device_collective;
-        if (!endpoint.simple || !endpoint.two_shot ||
-            endpoint.two_shot->version != kTwoShotEndpointVersion)
-            return false;
-        endpoints.push_back(&*endpoint.two_shot);
-    }
-    for (const auto* source : endpoints) {
-        for (const auto* destination : endpoints) {
-            if (source == destination) continue;
-            const auto& peers = source->native_atomic_peer_uuids;
-            if (std::find(peers.begin(), peers.end(),
-                          destination->device_uuid) == peers.end())
-                return false;
-        }
-    }
-    return !endpoints.empty();
 }
 
 }  // namespace
@@ -195,6 +106,10 @@ CentralizedCoordinatorStateMachine::handleRegisterAgent(
         return result;
     }
 
+    if (info.agent_session_id != 0) {
+        retireBootstrapRank(req.rank, "founding Agent session replaced",
+                            result.effects);
+    }
     ++info.rank_epoch;
     info.agent_addr = req.agent_addr;
     info.te_server_name = req.te_server_name;
@@ -214,6 +129,7 @@ CentralizedCoordinatorStateMachine::handleRegisterAgent(
     info.last_link_event_report_id = 0;
 
     for (auto& [group_id, view] : group_views_) {
+        if (view.status == GroupStatus::BootstrapRejected) continue;
         auto& member = view.members[req.rank];
         // AwaitingActivation is an uncommitted promise made by the old Agent
         // session, so a new rank epoch cancels it. Active membership is already
@@ -329,10 +245,11 @@ CentralizedCoordinatorStateMachine::handleUnregisterAgent(
         return result;
     }
 
-    // Agent lifetime is process-scoped and independent from every group. This
-    // RPC does not change GroupView; group lifecycle and fault handling remain
-    // separate operations.
+    // Running groups keep their independent lifecycle. A founding session
+    // that terminates cannot finish an in-progress bootstrap.
     if (invalidateAgentSession(req.rank)) {
+        retireBootstrapRank(req.rank, "founding Agent unregistered",
+                            result.effects);
         result.effects.push_back(makeRankStateEffect(req.rank));
         updateTransferEndpoints(result.effects);
         updateRankStates(result.effects);
@@ -365,6 +282,32 @@ CentralizedCoordinatorStateMachine::handleRegisterGroup(
     auto group_id = resolveGroupId(req, result.response, new_group);
     if (!group_id.has_value()) return result;
 
+    if (!new_group) {
+        const auto& existing = group_views_.at(*group_id);
+        if (existing.status == GroupStatus::BootstrapRejected) {
+            result.response.success = true;
+            result.response.view = existing;
+            return result;
+        }
+        if ((existing.status == GroupStatus::Ready ||
+             existing.status == GroupStatus::BootstrapSyncing) &&
+            existing.members[req.rank].isActive() &&
+            existing.members[req.rank].preferred_gpu_collective_backend !=
+                req.preferred_gpu_collective_backend) {
+            auto candidate = existing;
+            candidate.members[req.rank].preferred_gpu_collective_backend =
+                req.preferred_gpu_collective_backend;
+            if (existing.status == GroupStatus::BootstrapSyncing ||
+                !preservesCollectiveSelection(existing, candidate,
+                                              all_reduce_algorithm_)) {
+                result.response.reject_reason =
+                    "active registration is incompatible with collective "
+                    "selection";
+                result.response.allow_local_fallback.emplace(false);
+                return result;
+            }
+        }
+    }
     processGroupRegistration(req, *group_id, result.effects);
 
     if (new_group) {
@@ -405,6 +348,11 @@ CentralizedCoordinatorStateMachine::handleConfirmReadyForActivation(
     }
 
     auto& view = group_it->second;
+    if (view.status == GroupStatus::BootstrapRejected) {
+        result.response.reject_reason =
+            view.bootstrap_reject_reason.value_or("group bootstrap rejected");
+        return result;
+    }
     auto& member = view.members[req.rank];
     if (member.isAwaitingActivation()) {
         result.response.success = true;
@@ -415,12 +363,9 @@ CentralizedCoordinatorStateMachine::handleConfirmReadyForActivation(
         return result;
     }
 
-    if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree &&
-        member.preferred_gpu_collective_backend &&
-        (!member.endpoint ||
-         !member.endpoint->device_collective.supportsTree())) {
-        result.response.reject_reason =
-            "joining member does not support Tree v1";
+    if (const char* error = validateCollectiveJoin(
+            view, req.rank, all_reduce_algorithm_, false)) {
+        result.response.reject_reason = error;
         return result;
     }
     member.status = GroupMemberState::AwaitingActivation;
@@ -457,9 +402,17 @@ CentralizedCoordinatorStateMachine::handleUnregisterGroup(
         return result;
     }
 
+    const bool abort_bootstrap =
+        (view.status == GroupStatus::Bootstrapping ||
+         view.status == GroupStatus::BootstrapSyncing) &&
+        member.isActive();
     member.status = GroupMemberState::Left;
     member.endpoint = std::nullopt;
     view.epoch++;
+    if (abort_bootstrap) {
+        rejectBootstrap(view, "founding rank left before bootstrap completed",
+                        result.effects);
+    }
     rejectPendingProposals(req.group_id, req.rank, "target rank left the group",
                            result.effects);
     rejectPendingSyncs(req.group_id, req.rank, "rank left the group",
@@ -487,78 +440,71 @@ CentralizedCoordinatorStateMachine::handlePublishEndpoint(
         return result;
     }
 
-    if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree) {
-        for (const auto& ep : req.endpoints) {
-            const auto found = group_views_.find(ep.group_id);
-            if (found == group_views_.end()) {
-                result.response.reject_reason = "group not found";
+    for (const auto& ep : req.endpoints) {
+        const auto it = group_views_.find(ep.group_id);
+        if (it == group_views_.end()) {
+            result.response.reject_reason = "group not found";
+            return result;
+        }
+        const auto& view = it->second;
+        if (view.status == GroupStatus::BootstrapRejected) {
+            result.response.reject_reason =
+                view.bootstrap_reject_reason.value_or(
+                    "group bootstrap rejected");
+            return result;
+        }
+        if (view.status == GroupStatus::BootstrapSyncing) {
+            const auto& member = view.members[req.rank];
+            auto incoming = ep.endpoint_info;
+            if (member.endpoint) {
+                incoming.endpoint_epoch = member.endpoint->endpoint_epoch;
+            }
+            if (!member.endpoint || *member.endpoint != incoming) {
+                result.response.reject_reason =
+                    "bootstrap view is awaiting ACKs";
                 return result;
             }
-            const auto& view = found->second;
-            const auto& member = view.members[req.rank];
-            const bool gpu_group = std::any_of(
-                view.members.begin(), view.members.end(),
-                [](const auto& participant) {
-                    return participant.isMember() &&
-                           participant.preferred_gpu_collective_backend
-                               .has_value();
-                });
-            if (gpu_group &&
-                (member.preferred_gpu_collective_backend !=
-                     GpuCollectiveBackend::New ||
-                 !ranks_[req.rank].transfer_service_endpoint ||
-                 !ranks_[req.rank].collective_workspace_endpoint ||
-                 !validTreeEndpoint(
-                     ep.endpoint_info.device_collective,
-                     *ranks_[req.rank].collective_workspace_endpoint,
-                     *ranks_[req.rank].transfer_service_endpoint,
-                     view.max_group_size))) {
+        }
+    }
+
+    // Validate the complete publication batch before changing any group.
+    std::set<GroupId> published_groups;
+    for (const auto& ep : req.endpoints) {
+        if (!published_groups.insert(ep.group_id).second) {
+            result.response.reject_reason =
+                "duplicate group endpoint publication";
+            return result;
+        }
+        auto& view = group_views_.at(ep.group_id);
+        if (const char* error = validateCollectiveEndpoint(
+                view, req.rank, ep.endpoint_info,
+                ranks_[req.rank].transfer_service_endpoint,
+                ranks_[req.rank].collective_workspace_endpoint,
+                all_reduce_algorithm_)) {
+            result.response.reject_reason = error;
+            if (view.members[req.rank].isActive()) {
+                rejectBootstrap(view, error, result.effects);
+            }
+            return result;
+        }
+        if (view.status == GroupStatus::Ready &&
+            view.members[req.rank].isActive()) {
+            auto candidate = view;
+            candidate.members[req.rank].endpoint = ep.endpoint_info;
+            if (!preservesCollectiveSelection(view, candidate,
+                                              all_reduce_algorithm_)) {
                 result.response.reject_reason =
-                    "explicit tree requires new backend, Simple and Tree v1 "
-                    "endpoints";
+                    "active endpoint update is incompatible with collective "
+                    "selection";
                 return result;
             }
         }
     }
 
     for (const auto& ep : req.endpoints) {
-        auto it = group_views_.find(ep.group_id);
-        if (it == group_views_.end()) {
-            result.response.success = false;
-            result.response.reject_reason = "group not found";
-            return result;
-        }
-
-        auto& view = it->second;
+        auto& view = group_views_.at(ep.group_id);
+        if (view.status == GroupStatus::BootstrapSyncing) continue;
         auto& member = view.members[req.rank];
-        const auto& device_group_endpoint = ep.endpoint_info.device_collective;
-        if (!device_group_endpoint.empty() &&
-            !ranks_[req.rank].collective_workspace_endpoint.has_value()) {
-            result.response.success = false;
-            result.response.reject_reason =
-                "device group endpoint requires a collective workspace, "
-                "but the rank did not publish one";
-            return result;
-        }
-        if (view.gpu_collective_backend && member.isActive() &&
-            !device_group_endpoint.supportsBackend(
-                *view.gpu_collective_backend)) {
-            result.response.success = false;
-            result.response.reject_reason =
-                "active member does not support the group's GPU collective "
-                "backend";
-            return result;
-        }
-        if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree &&
-            member.preferred_gpu_collective_backend &&
-            (member.preferred_gpu_collective_backend !=
-                 GpuCollectiveBackend::New ||
-             !device_group_endpoint.supportsTree())) {
-            result.response.reject_reason =
-                "explicit tree requires new backend, Simple and Tree v1 "
-                "endpoints";
-            return result;
-        }
         member.endpoint = ep.endpoint_info;
         member.endpoint->endpoint_epoch = ++endpoint_epochs_[req.rank];
 
@@ -905,6 +851,50 @@ bool CentralizedCoordinatorStateMachine::invalidateAgentSession(
     return true;
 }
 
+void CentralizedCoordinatorStateMachine::rejectBootstrap(
+    GroupView& view, std::string reason,
+    std::vector<CoordinatorEffect>& effects) {
+    if (view.status != GroupStatus::Bootstrapping &&
+        view.status != GroupStatus::BootstrapSyncing) {
+        return;
+    }
+    view.status = GroupStatus::BootstrapRejected;
+    view.bootstrap_reject_reason = std::move(reason);
+    ++view.epoch;
+    // Remove the bootstrap barrier before notifying waiters. Late ACKs
+    // must not commit a rejected view.
+    pending_barriers_.erase(view.group_id);
+    effects.push_back(PushViewUpdate{view});
+    tryAdmitPendingProposals(view.group_id, effects);
+}
+
+void CentralizedCoordinatorStateMachine::retireBootstrapRank(
+    GlobalRank rank, const char* reason,
+    std::vector<CoordinatorEffect>& effects) {
+    std::vector<GroupId> empty_groups;
+    for (auto& [group_id, view] : group_views_) {
+        auto& member = view.members[rank];
+        if (member.isActive() &&
+            (view.status == GroupStatus::Bootstrapping ||
+             view.status == GroupStatus::BootstrapSyncing)) {
+            member.status = GroupMemberState::Left;
+            member.endpoint = std::nullopt;
+            rejectBootstrap(
+                view, "rank " + std::to_string(rank) + ": " + reason, effects);
+        } else if (view.status == GroupStatus::BootstrapRejected &&
+                   member.isMember()) {
+            member.status = GroupMemberState::Left;
+            member.endpoint = std::nullopt;
+            ++view.epoch;
+        }
+        if (view.status == GroupStatus::BootstrapRejected &&
+            canEraseGroup(view)) {
+            empty_groups.push_back(group_id);
+        }
+    }
+    for (const auto& group_id : empty_groups) eraseGroup(group_id, effects);
+}
+
 void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
     GlobalRank rank, const char* reason,
     std::vector<CoordinatorEffect>& effects) {
@@ -915,7 +905,9 @@ void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
               << " state=" << static_cast<int>(previous_state)
               << " reason=" << reason;
 
+    retireBootstrapRank(rank, reason, effects);
     for (auto& [group_id, view] : group_views_) {
+        if (view.status == GroupStatus::BootstrapRejected) continue;
         auto& member = view.members[rank];
         bool view_changed = false;
         bool membership_changed = false;
@@ -946,7 +938,7 @@ void CentralizedCoordinatorStateMachine::handleTimedOutAgent(
 
         if (view_changed) {
             if (membership_changed) {
-                resolveGpuCollectiveBackend(view);
+                selectGpuCollectives(view, all_reduce_algorithm_);
             }
             view.epoch++;
             effects.push_back(PushViewUpdate{view});
@@ -1219,9 +1211,8 @@ void CentralizedCoordinatorStateMachine::applyAutoDeactivate(
     auto healthy_set = extendHealthySet();
 
     // For auto_deactivate groups, remove unhealthy ranks from the active set.
-    // However, during bootstrap we do NOT do this: we wait for full mutual
-    // connectivity and let waitUntilGroupReady() time out if a peer is truly
-    // dead.
+    // During bootstrap, transient connectivity loss must not shrink the group.
+    // Termination of a founding Agent is handled by retireBootstrapRank.
     for (auto& [group_id, view] : group_views_) {
         if (!view.auto_deactivate) continue;
         if (view.status != GroupStatus::Ready) continue;
@@ -1239,7 +1230,7 @@ void CentralizedCoordinatorStateMachine::applyAutoDeactivate(
             }
         }
         if (!deactivated_ranks.empty()) {
-            resolveGpuCollectiveBackend(view);
+            selectGpuCollectives(view, all_reduce_algorithm_);
             view.epoch++;
             effects.push_back(PushViewUpdate{view});
             LOG(INFO) << "[COORD] auto_deactivate view update group="
@@ -1350,21 +1341,17 @@ void CentralizedCoordinatorStateMachine::tryAdmitPendingProposals(
             continue;
         }
 
-        if (req.is_activation &&
-            all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree &&
-            view.gpu_collective_backend == GpuCollectiveBackend::New &&
-            std::any_of(
-                requested_global_ranks.begin(), requested_global_ranks.end(),
-                [&](GlobalRank rank) {
-                    const auto& member = view.members[rank];
-                    return member.preferred_gpu_collective_backend !=
-                               GpuCollectiveBackend::New ||
-                           (member.endpoint &&
-                            !member.endpoint->device_collective.supportsTree());
-                })) {
-            reply_and_pop(ProposalStatus::Rejected,
-                          "joining member is incompatible with explicit Tree");
-            continue;
+        if (req.is_activation) {
+            const char* error = nullptr;
+            for (auto rank : requested_global_ranks) {
+                error = validateCollectiveJoin(view, rank,
+                                               all_reduce_algorithm_, true);
+                if (error) break;
+            }
+            if (error) {
+                reply_and_pop(ProposalStatus::Rejected, error);
+                continue;
+            }
         }
 
         if (req.is_activation &&
@@ -1386,11 +1373,11 @@ void CentralizedCoordinatorStateMachine::tryAdmitPendingProposals(
             }
         }
 
-        if (!resolveGpuCollectiveBackend(view)) {
+        if (!selectGpuCollectives(view, all_reduce_algorithm_)) {
             view = std::move(old_view);
             reply_and_pop(
                 ProposalStatus::Rejected,
-                "explicit Tree requires compatible new-backend members");
+                "incompatible collective selection for proposed membership");
             continue;
         }
 
@@ -1536,130 +1523,6 @@ bool CentralizedCoordinatorStateMachine::isRankActivatable(
            member.hasEndpoint();
 }
 
-bool CentralizedCoordinatorStateMachine::resolveGpuCollectiveBackend(
-    GroupView& view) {
-    std::optional<GpuCollectiveBackend> consensus;
-    bool has_active_rank = false;
-    bool preferences_conflict = false;
-    size_t active_rank_count = 0;
-
-    for (const auto& member : view.members) {
-        if (!member.isActive()) continue;
-        ++active_rank_count;
-
-        const auto& preferred = member.preferred_gpu_collective_backend;
-        if (!has_active_rank) {
-            consensus = preferred;
-            has_active_rank = true;
-            continue;
-        }
-        preferences_conflict |= consensus != preferred;
-    }
-
-    if (!has_active_rank) return true;
-
-    if (preferences_conflict) {
-        LOG(WARNING) << "[PG] Conflicting GPU collective backend preferences; "
-                        "falling back to legacy"
-                     << " group=" << view.group_id
-                     << " active_rank_count=" << active_rank_count;
-        consensus = GpuCollectiveBackend::Legacy;
-    }
-
-    // CPU groups consistently have no GPU backend preference.
-    if (!consensus.has_value()) return true;
-
-    auto selected = *consensus;
-    const bool all_support_selected = std::all_of(
-        view.members.begin(), view.members.end(),
-        [&](const GroupMember& member) {
-            return !member.isActive() ||
-                   memberSupportsGpuCollectiveBackend(member, selected);
-        });
-    if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree &&
-        (preferences_conflict || selected != GpuCollectiveBackend::New ||
-         !all_support_selected ||
-         std::any_of(
-             view.members.begin(), view.members.end(), [](const auto& member) {
-                 return member.isActive() &&
-                        (!member.endpoint ||
-                         !member.endpoint->device_collective.supportsTree());
-             }))) {
-        LOG(ERROR) << "[PG] Explicit Tree rejects an incompatible GPU group"
-                   << " group=" << view.group_id;
-        return false;
-    }
-    if (!all_support_selected) {
-        LOG(WARNING) << "[PG] Preferred GPU collective backend is not "
-                        "available on every active rank; falling back to legacy"
-                     << " group=" << view.group_id
-                     << " preferred=" << gpuCollectiveBackendName(selected)
-                     << " active_rank_count=" << active_rank_count;
-        selected = GpuCollectiveBackend::Legacy;
-    }
-
-    if (view.gpu_collective_backend != selected) {
-        view.gpu_collective_backend = selected;
-        LOG(INFO) << "[PG] Coordinator selected GPU collective backend"
-                  << " group=" << view.group_id
-                  << " backend=" << gpuCollectiveBackendName(selected)
-                  << " active_rank_count=" << active_rank_count;
-    }
-
-    view.all_reduce_algorithm_choices.clear();
-    if (selected != GpuCollectiveBackend::New) return true;
-
-    if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree) {
-        view.all_reduce_algorithm_choices.push_back(
-            {std::numeric_limits<uint64_t>::max(),
-             DeviceAllReduceAlgorithm::Tree});
-        LOG(INFO) << "[PG] Coordinator selected AllReduce algorithm=tree"
-                  << " group=" << view.group_id;
-        return true;
-    }
-
-    // Keep auto's existing policy until two-shot has benchmarked thresholds.
-    const bool use_two_shot =
-        all_reduce_algorithm_ == DeviceAllReduceAlgorithm::TwoShot &&
-        groupSupportsTwoShot(view);
-    const bool use_one_shot =
-        (!all_reduce_algorithm_ ||
-         all_reduce_algorithm_ == DeviceAllReduceAlgorithm::OneShot) &&
-        groupSupportsOneShot(view);
-    if (use_two_shot) {
-        view.all_reduce_algorithm_choices.push_back(
-            {std::numeric_limits<uint64_t>::max(),
-             DeviceAllReduceAlgorithm::TwoShot});
-    } else if (use_one_shot) {
-        const uint64_t max_bytes =
-            all_reduce_algorithm_ == DeviceAllReduceAlgorithm::OneShot
-                ? std::numeric_limits<uint64_t>::max()
-                : 512 * 1024;
-        view.all_reduce_algorithm_choices.push_back(
-            {max_bytes, DeviceAllReduceAlgorithm::OneShot});
-    }
-    if (all_reduce_algorithm_.has_value()) {
-        LOG(INFO) << "[PG] Coordinator selected AllReduce algorithm="
-                  << (use_two_shot   ? "twoshot"
-                      : use_one_shot ? "oneshot"
-                                     : "ring")
-                  << " group=" << view.group_id;
-        if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::OneShot &&
-            !use_one_shot) {
-            LOG(WARNING) << "[PG] OneShot is unavailable on this group; "
-                            "falling back to Ring"
-                         << " group=" << view.group_id;
-        }
-        if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::TwoShot &&
-            !use_two_shot) {
-            LOG(WARNING) << "[PG] TwoShot is unavailable on this group; "
-                            "falling back to Ring"
-                         << " group=" << view.group_id;
-        }
-    }
-    return true;
-}
-
 void CentralizedCoordinatorStateMachine::checkGroupTransitions(
     std::vector<CoordinatorEffect>& effects) {
     for (auto& [group_id, view] : group_views_) {
@@ -1685,7 +1548,11 @@ void CentralizedCoordinatorStateMachine::checkGroupTransitions(
                 // All active ranks have endpoints and are Healthy.
                 // Resolve preferences before starting the bootstrap barrier.
                 // Every active rank installs this decision before Ready.
-                if (!resolveGpuCollectiveBackend(view)) continue;
+                if (!selectGpuCollectives(view, all_reduce_algorithm_)) {
+                    rejectBootstrap(view, "incompatible GPU collective backend",
+                                    effects);
+                    continue;
+                }
 
                 // Transition to BootstrapSyncing and initiate a barrier.
                 view.status = GroupStatus::BootstrapSyncing;
@@ -1721,11 +1588,10 @@ bool CentralizedCoordinatorStateMachine::validateGroupRegistration(
         return false;
     }
 
-    if (all_reduce_algorithm_ == DeviceAllReduceAlgorithm::Tree && preferred &&
-        preferred != GpuCollectiveBackend::New) {
+    if (const char* error =
+            validateCollectivePreference(preferred, all_reduce_algorithm_)) {
         response.success = false;
-        response.reject_reason =
-            "explicit tree requires the new GPU collective backend";
+        response.reject_reason = error;
         response.allow_local_fallback.emplace(false);
         return false;
     }
@@ -2098,6 +1964,7 @@ void CentralizedCoordinatorStateMachine::commitBarrier(
                 auto it = group_views_.find(barrier.group_id);
                 if (it == group_views_.end()) return;
                 GroupView& view = it->second;
+                if (view.status != GroupStatus::BootstrapSyncing) return;
                 view.status = GroupStatus::Ready;
                 view.epoch++;
                 effects.push_back(PushViewUpdate{view});

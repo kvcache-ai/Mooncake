@@ -257,6 +257,10 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
     static constexpr auto kHeartbeatTimeout = std::chrono::seconds(30);
 
     bool invalidateAgentSession(GlobalRank rank);
+    void rejectBootstrap(GroupView& view, std::string reason,
+                         std::vector<CoordinatorEffect>& effects);
+    void retireBootstrapRank(GlobalRank rank, const char* reason,
+                             std::vector<CoordinatorEffect>& effects);
 
     void handleTimedOutAgent(GlobalRank rank, const char* reason,
                              std::vector<CoordinatorEffect>& effects);
@@ -305,10 +309,6 @@ class CentralizedCoordinatorStateMachine : public CoordinatorStateMachine {
     //
     // Called after every state-changing operation.
     void checkGroupTransitions(std::vector<CoordinatorEffect>& effects);
-
-    // Resolve actives members' preferences into the backend published in the
-    // next GroupView. Called before bootstrap and membership ViewUpdates.
-    bool resolveGpuCollectiveBackend(GroupView& view);
 
     void processGroupRegistration(const RegisterGroupRequest& request,
                                   const GroupId& group_id,

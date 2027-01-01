@@ -361,6 +361,11 @@ struct NotifyGroupReady {
     GroupId group_id;
 };
 
+struct NotifyGroupRejected {
+    GroupId group_id;
+    std::string reason;
+};
+
 struct NotifyRanksActivated {
     GroupId group_id;
     std::vector<GlobalRank> ranks;
@@ -373,7 +378,7 @@ using AgentEffect =
                  StopReconnect, DisconnectAllLinks, ClearAllPeerMetadata,
                  ApplyGroupStateToCommunicator, ApplyRankStateToCommunicator,
                  ResetPeerState, RefreshPeerLink, NotifyLinkRefreshed,
-                 NotifyGroupReady, NotifyRanksActivated>;
+                 NotifyGroupReady, NotifyGroupRejected, NotifyRanksActivated>;
 
 // Results produced by the Coordinator/Agent state machine
 
