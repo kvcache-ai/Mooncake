@@ -19,10 +19,7 @@ namespace route {
 // Every object carries one, and almost every object carries neither a task nor
 // a candidate. Keep the optional task pointers and cooldown in one block.
 struct ObjectState {
-    // A primary write or a background task is in flight for this key.
-    bool is_processing{false};
-    // KV event state fits in the padding after `is_processing`, so it adds
-    // zero bytes to KeySlot. Announcements may outlive availability while a
+    // KV event state. Announcements may outlive availability while a
     // removed replica waits for durable finalization.
     uint8_t announced_kv_media{0};
     uint8_t live_kv_media{0};
@@ -38,9 +35,10 @@ struct ObjectState {
     // pressure) ignores it. Fits in the padding after the fields above.
     uint32_t offload_retry_after{0};
 
+    // A background task is in flight for this key. Whether a primary write is
+    // unfinished is a question about the parts, which the metadata answers.
     bool HasWorkInFlight() const noexcept {
-        return is_processing || replication_task() || offloading_task() ||
-               promotion_task();
+        return replication_task() || offloading_task() || promotion_task();
     }
     bool HasTaskFields() const noexcept { return tasks_.has_value(); }
 

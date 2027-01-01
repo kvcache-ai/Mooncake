@@ -125,10 +125,14 @@ struct LocalEvictionHarness {
         auto guard = ns.objects.WriteKey(key);
         std::vector<Replica> replicas;
         replicas.emplace_back(desc, status);
-        guard.Publish(
-            client_id,
-            std::chrono::system_clock::now() - std::chrono::seconds(10),
-            desc.object_size, std::move(replicas), std::nullopt, hard_pin);
+        const auto started =
+            std::chrono::system_clock::now() - std::chrono::seconds(10);
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                            hard_pin, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, desc.object_size,
+                                    std::move(replicas), client_id, "", started)
+                        .has_value());
     }
 
     bool Exists(const std::string& key) {

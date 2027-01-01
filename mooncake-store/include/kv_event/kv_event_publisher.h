@@ -65,7 +65,7 @@ class KvEventPublisher final : public metadata::NamespaceObserver {
                            std::string_view tenant_id,
                            std::string_view group_id,
                            std::string_view session_id, uint8_t removed_mask,
-                           uint8_t stored_mask);
+                           uint8_t stored_mask, uint32_t part_count = 1);
 
     void PublishCleared(std::string_view tenant_id = "");
 

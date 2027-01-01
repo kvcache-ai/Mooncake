@@ -67,7 +67,8 @@ size_t ComputeEventMapSize(bool is_stored, bool is_cleared, bool emit_legacy,
         map_size += 1;  // object_key
     }
     if (is_stored) {
-        map_size += 4;  // base_block_idx, parent_hash, token_ids, session_id
+        map_size += 5;  // base_block_idx, parent_hash, token_ids, session_id,
+                        // part_count
         if (emit_legacy) {
             map_size += 1;  // parent_block_hash
         }
@@ -95,6 +96,9 @@ struct KvEventPublisher::Transport {
         std::string tenant_id;
         std::string group_id;
         std::string session_id{};
+        // How many parts the object's content is split into. Only a stored
+        // event carries it.
+        uint32_t part_count{1};
     };
 
     Transport(KvEventPublisher& owner, const KvEventConfig& config)
@@ -179,7 +183,7 @@ struct KvEventPublisher::Transport {
                            std::string_view tenant_id,
                            std::string_view group_id,
                            std::string_view session_id, uint8_t removed_mask,
-                           uint8_t stored_mask) {
+                           uint8_t stored_mask, uint32_t part_count = 1) {
         const std::string normalized_tenant = NormalizeTenant(tenant_id);
         bool notify = false;
         {
@@ -201,13 +205,13 @@ struct KvEventPublisher::Transport {
                 PushEventLocked(PendingEvent{
                     EventKind::kStored, std::string(object_key), "cpu",
                     normalized_tenant, std::string(group_id),
-                    std::string(session_id)});
+                    std::string(session_id), part_count});
             }
             if ((stored_mask & kMediumDisk) != 0) {
                 PushEventLocked(PendingEvent{
                     EventKind::kStored, std::string(object_key), "disk",
                     normalized_tenant, std::string(group_id),
-                    std::string(session_id)});
+                    std::string(session_id), part_count});
             }
             notify = notify || (previous_size < kMaxBatchSize &&
                                 queue_.size() >= kMaxBatchSize);
@@ -429,6 +433,8 @@ struct KvEventPublisher::Transport {
             if (is_stored) {
                 packer.pack("session_id");
                 PackOptionalString(packer, item.pending.session_id);
+                packer.pack("part_count");
+                packer.pack(item.pending.part_count);
                 packer.pack("base_block_idx");
                 packer.pack_nil();
                 packer.pack("parent_hash");
@@ -561,24 +567,23 @@ KvEventPublisher::Stats KvEventPublisher::GetStats() const noexcept {
     return stats;
 }
 
-void KvEventPublisher::PublishTransition(std::string_view object_key,
-                                         std::string_view tenant_id,
-                                         std::string_view group_id,
-                                         std::string_view session_id,
-                                         uint8_t removed_mask,
-                                         uint8_t stored_mask) {
+void KvEventPublisher::PublishTransition(
+    std::string_view object_key, std::string_view tenant_id,
+    std::string_view group_id, std::string_view session_id,
+    uint8_t removed_mask, uint8_t stored_mask, uint32_t part_count) {
     if (!publishing_.load(std::memory_order_acquire) ||
         (removed_mask | stored_mask) == 0) {
         return;
     }
 #if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
     transport_->PublishTransition(object_key, tenant_id, group_id, session_id,
-                                  removed_mask, stored_mask);
+                                  removed_mask, stored_mask, part_count);
 #else
     (void)object_key;
     (void)tenant_id;
     (void)group_id;
     (void)session_id;
+    (void)part_count;
 #endif
 }
 
@@ -608,38 +613,74 @@ void KvEventPublisher::InvalidateContent(route::ObjectState& state) noexcept {
 // medium so subscribers see one logical tier per storage class.
 KvEventPublisher::KvMediaMasks KvEventPublisher::ComputeMediaMasks(
     const ObjectMetadata& metadata) {
+    auto is_live_complete = [](const Replica& replica) {
+        if (!replica.is_completed()) {
+            return false;
+        }
+        if (replica.is_memory_replica()) {
+            return !replica.has_invalid_mem_handle();
+        }
+        if (replica.is_nof_replica()) {
+            return !replica.has_invalid_nof_handle();
+        }
+        if (replica.is_local_disk_replica()) {
+            return !replica.has_invalid_local_disk_handle();
+        }
+        return replica.is_disk_replica() || replica.is_dfs_replica() ||
+               replica.is_shared_kv_replica();
+    };
+    // A multi-part object is only live once every part has a complete replica
+    // with a valid handle. Checking handle validity rather than IsReadable()
+    // keeps restored objects on yet-to-be-remounted segments seeded before
+    // Start().
+    bool all_parts_live = metadata.HasEveryPart();
+    if (all_parts_live) {
+        for (size_t i = 0; i < metadata.PartCount(); ++i) {
+            const ObjectPart* part = metadata.GetPart(i);
+            if (part == nullptr ||
+                !std::any_of(part->replicas().begin(), part->replicas().end(),
+                             is_live_complete)) {
+                all_parts_live = false;
+                break;
+            }
+        }
+    }
+
     KvMediaMasks masks;
-    for (const Replica& replica : metadata.GetAllReplicas()) {
+    metadata.VisitReplicas([&](const Replica& replica) {
         const bool complete = replica.is_completed();
         // HA removal marks replicas before the OpLog is durable. Retain their
         // announced tiers until the finalizer erases them. An explicit content
         // invalidation (in-place Upsert) overrides this retention on release.
         if (!complete && replica.status() != ReplicaStatus::REMOVED) {
-            continue;
+            return;
         }
         if (replica.is_memory_replica()) {
             masks.retained |= kMediumCpu;
-            if (complete && !replica.has_invalid_mem_handle()) {
+            if (all_parts_live && complete &&
+                !replica.has_invalid_mem_handle()) {
                 masks.live |= kMediumCpu;
             }
         } else if (replica.is_nof_replica()) {
             masks.retained |= kMediumDisk;
-            if (complete && !replica.has_invalid_nof_handle()) {
+            if (all_parts_live && complete &&
+                !replica.has_invalid_nof_handle()) {
                 masks.live |= kMediumDisk;
             }
         } else if (replica.is_local_disk_replica()) {
             masks.retained |= kMediumDisk;
-            if (complete && !replica.has_invalid_local_disk_handle()) {
+            if (all_parts_live && complete &&
+                !replica.has_invalid_local_disk_handle()) {
                 masks.live |= kMediumDisk;
             }
         } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||
                    replica.is_shared_kv_replica()) {
             masks.retained |= kMediumDisk;
-            if (complete) {
+            if (all_parts_live && complete) {
                 masks.live |= kMediumDisk;
             }
         }
-    }
+    });
     return masks;
 }
 
@@ -689,7 +730,8 @@ void KvEventPublisher::OnWriteRelease(const TenantId& tenant_id,
     }
     if (publishing_.load(std::memory_order_acquire)) {
         PublishTransition(guard.key(), tenant_id.value(), metadata.group_id,
-                          metadata.session_id, removed, stored);
+                          metadata.WriteSessionId(), removed, stored,
+                          static_cast<uint32_t>(metadata.PartCount()));
     }
 }
 

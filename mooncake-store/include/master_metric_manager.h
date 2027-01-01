@@ -154,6 +154,7 @@ class MasterMetricManager {
     uint8_t classify_key_group(std::string_view key) const;
     void inc_key_group(uint8_t group, int64_t value_bytes);
     void dec_key_group(uint8_t group, int64_t value_bytes);
+    void adjust_key_group_bytes(uint8_t group, int64_t delta_bytes);
 
     // Cluster Metrics
     void inc_active_clients(int64_t val = 1);

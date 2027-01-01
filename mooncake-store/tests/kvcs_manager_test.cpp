@@ -131,11 +131,14 @@ class KvcsDfsOnlyPolicy final : public eviction::EvictionPolicy {
     tl::expected<eviction::Plan, eviction::SkipReason> Decide(
         const eviction::Candidate& candidate) const override {
         eviction::Plan plan;
-        for (const Replica& replica : candidate.metadata().GetAllReplicas()) {
-            if (replica.is_dfs_replica() && replica.is_completed()) {
-                plan.release.push_back(replica.id());
-            }
-        }
+        candidate.metadata().ForEachPart(
+            [&plan](size_t, const ObjectPart& part) {
+                for (const Replica& replica : part.replicas()) {
+                    if (replica.is_dfs_replica() && replica.is_completed()) {
+                        plan.release.push_back(replica.id());
+                    }
+                }
+            });
         if (plan.release.empty()) {
             return tl::make_unexpected(eviction::SkipReason::kNothingToRelease);
         }
@@ -229,7 +232,12 @@ struct LocalKvcsHarness {
         replicas.emplace_back(std::move(desc), ReplicaStatus::COMPLETE);
         const auto past =
             std::chrono::system_clock::now() - std::chrono::seconds(10);
-        guard.Publish(client_id, past, size, std::move(replicas));
+        (void)guard.Publish(/*part_count=*/1, "", ObjectDataType::UNKNOWN,
+                            false, std::nullopt);
+        ASSERT_TRUE(guard.metadata()
+                        .BeginWrite(/*index=*/0, size, std::move(replicas),
+                                    client_id, "", past)
+                        .has_value());
         guard.metadata().SetLeaseDeadline(past);
     }
 

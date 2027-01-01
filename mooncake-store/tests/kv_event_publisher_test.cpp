@@ -38,8 +38,12 @@ void PublishDiskObject(metadata::Namespace& ns, const std::string& key,
     auto guard = ns.objects.WriteKey(key);
     std::vector<Replica> reps;
     reps.emplace_back("/tmp/" + key, 128, ReplicaStatus::COMPLETE);
-    guard.Publish(client_id, std::chrono::system_clock::now(), 128,
-                  std::move(reps));
+    guard.Publish(size_t{1}, std::string{}, ObjectDataType::UNKNOWN, false,
+                  std::nullopt);
+    ASSERT_TRUE(guard.metadata()
+                    .BeginWrite(0, 128, std::move(reps), client_id, "",
+                                std::chrono::system_clock::now())
+                    .has_value());
 }
 
 UUID MountTestSegment(MasterService& service, const std::string& name = "ep1",
@@ -115,6 +119,76 @@ TEST(KvEventPublisherTest, DisabledPublisherIsNoop) {
 
     publisher.Stop();
     publisher.Stop();
+}
+
+TEST(KvEventPublisherTest,
+     SeedRestoredObjectSeedsUnmountedSegmentAndMultiPart) {
+    // A restored object on a not-yet-remounted segment has a valid memory
+    // allocator handle (has_invalid_mem_handle() == false). SeedRestoredObject
+    // must mark it announced before Start() so a post-Start removal after
+    // pre-Start remount does not drop the removed event.
+    MasterServiceConfig cfg;
+    MasterService service(cfg);
+    StandbySegmentInfo seg;
+    seg.segment_name = "ep_restore";
+    seg.transport_endpoint = "ep_restore";
+    seg.capacity = kRestoreSegmentSize;
+    seg.is_memory_segment = true;
+
+    StandbyObjectEntry entry;
+    entry.tenant_id = "default";
+    entry.key = "restored_before_remount";
+    entry.metadata.client_id = UUID{1, 2};
+    entry.metadata.size = 4096;
+    AllocatedBuffer::Descriptor buf;
+    buf.size_ = 4096;
+    buf.buffer_address_ = kRestoreSegmentBase;
+    buf.transport_endpoint_ = seg.transport_endpoint;
+    Replica::Descriptor desc;
+    desc.id = kRestoreSegmentBase;
+    desc.descriptor_variant = MemoryDescriptor{buf};
+    desc.status = ReplicaStatus::COMPLETE;
+    entry.metadata.replicas.push_back(desc);
+
+    ASSERT_TRUE(
+        service.RestoreFromStandbySnapshot({entry}, 0, {seg}).has_value());
+    auto guard = test::MasterServiceTestPeer::ReadObject(
+        service, {TenantId::Default(), "restored_before_remount"});
+    ASSERT_TRUE(guard.has_value());
+    EXPECT_EQ(guard->state().announced_kv_media, KvEventPublisher::kMediumCpu);
+    EXPECT_EQ(guard->state().live_kv_media, KvEventPublisher::kMediumCpu);
+
+    // Multi-part mask must remain 0 while any part is missing or PROCESSING,
+    // and become live once every part has a complete valid replica.
+    metadata::Namespace ns(TenantId::Default());
+    auto mp = ns.objects.WriteKey("mp_mask");
+    mp.Publish(size_t{2}, std::string{}, ObjectDataType::UNKNOWN, false,
+               std::nullopt);
+    {
+        std::vector<Replica> p0;
+        p0.emplace_back("/tmp/mp_mask_0", 128, ReplicaStatus::COMPLETE);
+        ASSERT_TRUE(mp.metadata()
+                        .BeginWrite(0, 128, std::move(p0), UUID{1, 2}, "",
+                                    std::chrono::system_clock::now())
+                        .has_value());
+    }
+    KvEventPublisher::SeedRestoredObject(mp.metadata(), mp.state());
+    EXPECT_EQ(mp.state().live_kv_media, 0u);
+    {
+        std::vector<Replica> p1;
+        p1.emplace_back("/tmp/mp_mask_1", 128, ReplicaStatus::PROCESSING);
+        ASSERT_TRUE(mp.metadata()
+                        .BeginWrite(1, 128, std::move(p1), UUID{1, 2}, "",
+                                    std::chrono::system_clock::now())
+                        .has_value());
+    }
+    KvEventPublisher::SeedRestoredObject(mp.metadata(), mp.state());
+    EXPECT_EQ(mp.state().live_kv_media, 0u);
+
+    mp.metadata().MutablePart(1).replicas().front().mark_complete();
+    KvEventPublisher::SeedRestoredObject(mp.metadata(), mp.state());
+    EXPECT_EQ(mp.state().live_kv_media, KvEventPublisher::kMediumDisk);
+    EXPECT_EQ(mp.state().announced_kv_media, KvEventPublisher::kMediumDisk);
 }
 
 #if !defined(MOONCAKE_ENABLE_KV_EVENTS) || !MOONCAKE_ENABLE_KV_EVENTS
@@ -813,7 +887,7 @@ TEST(KvEventPublisherTest, MemoryCleanupDefersInvalidNoFRemoval) {
             {
                 Accessor accessor(&service, object_id);
                 ASSERT_TRUE(accessor.IsPublished());
-                EXPECT_EQ(accessor.Get().GetAllReplicas().size(),
+                EXPECT_EQ(accessor.Get().CountReplicas(),
                           surviving_nof ? 3u : 2u);
             }
             EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
@@ -832,8 +906,7 @@ TEST(KvEventPublisherTest, MemoryCleanupDefersInvalidNoFRemoval) {
         {
             Accessor accessor(&service, object_id);
             ASSERT_TRUE(accessor.IsPublished());
-            EXPECT_EQ(accessor.Get().GetAllReplicas().size(),
-                      surviving_nof ? 2u : 1u);
+            EXPECT_EQ(accessor.Get().CountReplicas(), surviving_nof ? 2u : 1u);
         }
         peer.ClearInvalidHandles();
         EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
@@ -1251,6 +1324,42 @@ TEST(KvEventPublisherTest, EmptyTransitionProducesNoEvent) {
 
     publisher.PublishTransition("object-a", "tenant-a", "group-a", "", 0, 0);
     EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
+}
+
+// A stored event says how many parts the object's content is split into, so a
+// reader of a parted object learns the part index space from the event instead
+// of from a read. An object of one part says one.
+TEST(KvEventPublisherTest, StoredEventCarriesPartCount) {
+    const std::string endpoint = MakeIpcEndpoint();
+    KvEventPublisher publisher(MakeEnabledConfig(endpoint));
+    ASSERT_EQ(ErrorCode::OK, publisher.Start());
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint));
+
+    publisher.PublishTransition("parted", "default", "", "", 0,
+                                KvEventPublisher::kMediumCpu, 8);
+    publisher.PublishTransition("single", "", "", "", 0,
+                                KvEventPublisher::kMediumCpu);
+
+    size_t seen = 0;
+    while (seen < 2) {
+        msgpack::object_handle payload;
+        ASSERT_TRUE(ReceivePayload(subscriber.sub, &payload));
+        for (uint32_t i = 0; i < EventCount(payload); ++i) {
+            const auto& event = EventAt(payload, i);
+            const auto* parts = FindMapValue(event, "part_count");
+            ASSERT_NE(parts, nullptr);
+            ASSERT_EQ(parts->type, msgpack::type::POSITIVE_INTEGER);
+            const auto key = MsgpackString(*FindMapValue(event, "object_key"));
+            if (key == "parted") {
+                EXPECT_EQ(parts->via.u64, 8u);
+            } else {
+                EXPECT_EQ(key, "single");
+                EXPECT_EQ(parts->via.u64, 1u);
+            }
+            ++seen;
+        }
+    }
 }
 
 namespace {

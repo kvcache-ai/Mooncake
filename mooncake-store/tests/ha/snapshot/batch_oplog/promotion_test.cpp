@@ -248,7 +248,8 @@ TEST(BatchOpLogPromotionTest,
                                                         "managed-weight"});
     ASSERT_TRUE(accessor.IsPublished());
     const auto& restored = accessor.Get();
-    EXPECT_EQ(object.client_id, restored.client_id);
+    ASSERT_NE(restored.GetAttempt(0), nullptr);
+    EXPECT_EQ(object.client_id, restored.GetAttempt(0)->writer);
     EXPECT_EQ(object.group_id, restored.group_id);
     EXPECT_EQ(object.data_type, restored.data_type);
     EXPECT_TRUE(restored.IsHardPinned());
