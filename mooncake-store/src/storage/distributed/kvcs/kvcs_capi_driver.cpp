@@ -18,7 +18,7 @@
 #include "storage/distributed/kvcs/kvcs_driver.h"
 
 #ifdef MOONCAKE_HAVE_KVCS_SDK
-#include <kvcs_capi.h>
+#include "kvcs_capi_loader.h"
 #endif
 
 namespace mooncake {
@@ -198,10 +198,12 @@ void SetBatchError(KvcsIoResults& results, const std::vector<size_t>& indices,
 
 class KvcsLowLevelDriver final : public KvcsDriver {
    public:
-    KvcsLowLevelDriver(Config config, uint32_t index)
-        : config_(std::move(config)), options_{.mountpoint_index = index} {}
+    KvcsLowLevelDriver(Config config, uint32_t index, KvcsApi api)
+        : config_(std::move(config)),
+          options_{.mountpoint_index = index},
+          api_(std::move(api)) {}
     ~KvcsLowLevelDriver() override {
-        if (client_) kvcs_ll_client_destroy(client_);
+        if (client_) api_.destroy(client_);
     }
 
     tl::expected<void, ErrorCode> Init() override {
@@ -214,7 +216,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         config.get_workers = config_.get_workers;
         config.set_workers = config_.set_workers;
         config.simple_workers = config_.simple_workers;
-        client_ = kvcs_ll_create(&config);
+        client_ = api_.create(&config);
         if (!client_)
             return tl::make_unexpected(
                 errno == EINVAL ? ErrorCode::INVALID_PARAMS
@@ -235,9 +237,17 @@ class KvcsLowLevelDriver final : public KvcsDriver {
         if (!client_) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         std::vector<kvcs_mountpoint_stat_t> native(KVCS_MOUNTPOINT_MAX);
         int count = 0;
-        const int call = kvcs_ll_mp_stat(
-            client_, native.data(), static_cast<int>(native.size()), &count,
-            DeadlineNs(config_.operation_timeout_ms));
+        const auto deadline_ns = DeadlineNs(config_.operation_timeout_ms);
+        const auto query = [&] {
+            return api_.mp_stat(client_, native.data(),
+                                static_cast<int>(native.size()), &count,
+                                deadline_ns);
+        };
+        int call = query();
+        if (call == -KVCS_BUFFER_TOO_SMALL && count > KVCS_MOUNTPOINT_MAX) {
+            native.resize(static_cast<size_t>(count));
+            call = query();
+        }
         if (call < 0) return tl::make_unexpected(CallError(call));
         if (count < 0 || static_cast<size_t>(count) > native.size())
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -287,7 +297,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                             .seg_lens = sizes[i].data(),
                             .seg_count = static_cast<int>(sizes[i].size())};
             }
-            const int call = kvcs_ll_batch_put(
+            const int call = api_.batch_put(
                 client_, items.data(), static_cast<int>(count), native.data(),
                 static_cast<int>(count),
                 DeadlineNs(config_.operation_timeout_ms), &options_);
@@ -351,7 +361,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
                               ErrorCode::RPC_TIMEOUT);
                 continue;
             }
-            const int call = kvcs_ll_batch_get_into(
+            const int call = api_.batch_get_into(
                 client_, items.data(), static_cast<int>(count), buffers.data(),
                 capacities.data(), statuses.data(), lengths.data(), deadline_ns,
                 &options_);
@@ -403,7 +413,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
             std::vector<int> statuses(count);
             for (size_t i = 0; i < count; ++i)
                 pointers[i] = keys[valid_indices[begin + i]].c_str();
-            const int call = kvcs_ll_batch_delete(
+            const int call = api_.batch_delete(
                 client_, pointers.data(), static_cast<int>(count),
                 statuses.data(), static_cast<int>(count),
                 DeadlineNs(config_.operation_timeout_ms), &options_);
@@ -443,6 +453,7 @@ class KvcsLowLevelDriver final : public KvcsDriver {
 
     Config config_;
     kvcs_ll_batch_opts_t options_;
+    KvcsApi api_;
     kvcs_ll_client_t* client_ = nullptr;
 };
 
@@ -456,8 +467,10 @@ tl::expected<std::unique_ptr<KvcsDriver>, ErrorCode> CreateKvcsLowLevelDriver(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     auto config = ReadConfig();
     if (!config) return tl::make_unexpected(config.error());
-    return std::unique_ptr<KvcsDriver>(
-        std::make_unique<KvcsLowLevelDriver>(*config, mountpoint_index));
+    auto api = KvcsApi::Load();
+    if (!api) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    return std::unique_ptr<KvcsDriver>(std::make_unique<KvcsLowLevelDriver>(
+        *config, mountpoint_index, std::move(*api)));
 #else
     (void)mountpoint_index;
     return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);

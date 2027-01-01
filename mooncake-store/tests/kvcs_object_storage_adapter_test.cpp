@@ -23,6 +23,10 @@
 
 #include <gtest/gtest.h>
 
+#ifdef MOONCAKE_KVCS_DLOPEN
+#include "../src/storage/distributed/kvcs/kvcs_capi_loader.h"
+#endif
+
 #ifdef __linux__
 #include <cerrno>
 #include <dlfcn.h>
@@ -1013,9 +1017,20 @@ TEST(KvcsObjectStorageAdapterTest, MissingSdkIsExplicitlyUnsupported) {
 }
 #endif
 
+#ifdef MOONCAKE_KVCS_DLOPEN
+TEST(KvcsObjectStorageAdapterTest, RejectsMissingRuntimeLibrary) {
+    EXPECT_FALSE(KvcsApi::Load({"/dev/null/libkvcs.so"}));
+}
+
+TEST(KvcsObjectStorageAdapterTest, RejectsMissingLowLevelSymbols) {
+    EXPECT_FALSE(KvcsApi::Load({"libc.so.6"}));
+}
+#endif
+
 #ifdef MOONCAKE_KVCS_TEST_SDK
 TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
-    if (!std::getenv("MOONCAKE_KVCS_TEST_MOCK")) GTEST_SKIP();
+    const char* mock = std::getenv("MOONCAKE_KVCS_TEST_MOCK");
+    if (!mock) GTEST_SKIP();
     auto created = CreateKvcsLowLevelDriver(1);
     ASSERT_TRUE(created);
     auto& driver = **created;
@@ -1023,6 +1038,15 @@ TEST(KvcsObjectStorageAdapterTest, OfficialMockSingleValueRoundTrip) {
     auto stats = driver.GetMountpointStats();
     ASSERT_TRUE(stats);
     ASSERT_FALSE(stats->empty());
+    // The 1.0.1 large-pool mock adds a summary row before 256 mountpoints.
+    if (std::strcmp(mock, "v1") == 0) {
+        ASSERT_EQ(stats->size(), 257u);
+        EXPECT_EQ(stats->front().index, 0u);
+        EXPECT_EQ(stats->back().index, 256u);
+    } else if (std::strcmp(mock, "fallback") == 0) {
+        ASSERT_EQ(stats->size(), 1u);
+        EXPECT_EQ(stats->front().index, 1u);
+    }
     EXPECT_GT(stats->front().total_bytes, 0u);
     std::string value = "value";
     const KvcsIoRequest put{.logical_key = "pr1-mock-roundtrip",

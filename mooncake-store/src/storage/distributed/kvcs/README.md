@@ -42,11 +42,10 @@ metadata unchanged. Put and Upsert finalization use the existing Mooncake
 paths, with no KVCS-specific finalization retry or client-side uncertain-key
 index.
 
-The SDK is optional at build time. Without it, other storage backends still
-build and explicit KVCS initialization returns `NOT_SUPPORTED`. KVCS-enabled
-builds require SDK 0.6.0 or newer because capacity management uses the Low
-Level `kvcs_ll_mp_stat` API introduced in 0.6.0. CMake enforces this minimum
-through `pkg-config`.
+The [Linux wheel builds](../../../../../docs/source/getting_started/build.md#kvcachestore-low-level-backend)
+try `libkvcs.so.1` then `libkvcs.so.0` when creating the driver. If neither
+provides the required API (including `kvcs_ll_mp_stat` for capacity management),
+the adapter returns `NOT_SUPPORTED` and Master disables capacity refresh.
 
 ## Configuration
 
