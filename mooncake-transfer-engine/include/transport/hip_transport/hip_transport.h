@@ -19,6 +19,7 @@
 #include "transfer_metadata.h"
 #include "transport/transport.h"
 #include "transport/hip_transport/event_pool.h"
+#include "transport/hip_transport/hip_share_handle.h"
 #include "transport/hip_transport/stream_pool.h"
 
 namespace mooncake {
@@ -72,6 +73,8 @@ class HipTransport : public Transport {
     struct OpenedShmEntry {
         void* shm_addr;
         uint64_t length;
+        // Decides how the mapping is closed.
+        hip_share::Kind kind;
     };
 
     // Enqueue the copies without waiting for them; getTransferStatus() polls
@@ -98,6 +101,10 @@ class HipTransport : public Transport {
         // The IPC handle published for the base (IPC mode only), which keys
         // this engine's entry in the process-wide table of local exports.
         std::string shm_name;
+        // The POSIX fd published for the base (POSIX fd mode only). Peers
+        // duplicate it while it is open, and it keeps the allocation alive
+        // until closed.
+        int export_fd = -1;
     };
     std::unordered_map<uint64_t, uint64_t> registered_addr_to_base_;
     std::unordered_map<uint64_t, BaseRegistration> registered_base_refs_;

@@ -33,6 +33,7 @@
 #include "config.h"
 #include "hip_device_guard.h"
 #include "transfer_metadata.h"
+#include "transport/hip_transport/hip_share_handle.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -44,14 +45,18 @@ namespace mooncake {
 constexpr int kDefaultNumStreams = 64;
 constexpr int kDefaultNumEvents = 64;
 
-// HIP-specific type aliases
-constexpr auto HIPX_MEM_HANDLE_TYPE_FABRIC =
+constexpr auto HIPX_MEM_HANDLE_TYPE_POSIX_FD =
     hipMemHandleTypePosixFileDescriptor;
 
 struct hipxFabricHandle {
     int fd;
     int pid;
 };
+
+static_assert(sizeof(hipxFabricHandle) == hip_share::kLegacyPosixFdBytes,
+              "legacy POSIX fd share handle layout changed");
+static_assert(sizeof(hipIpcMemHandle_t) == hip_share::kLegacyIpcBytes,
+              "legacy IPC share handle layout changed");
 
 // RAII wrapper for file descriptor management
 struct FdGuard {
@@ -99,10 +104,10 @@ static hipError_t importFromShareableHandle(
     if (runtime_version >= 70100000) {
         return hipMemImportFromShareableHandle(
             handle, (void*)(uintptr_t)export_handle->fd,
-            HIPX_MEM_HANDLE_TYPE_FABRIC);
+            HIPX_MEM_HANDLE_TYPE_POSIX_FD);
     } else {
         return hipMemImportFromShareableHandle(handle, export_handle,
-                                               HIPX_MEM_HANDLE_TYPE_FABRIC);
+                                               HIPX_MEM_HANDLE_TYPE_POSIX_FD);
     }
 }
 
@@ -193,18 +198,14 @@ static int openShareableHandle(const std::vector<unsigned char>& buffer,
     hipxFabricHandle export_handle;
     memcpy(&export_handle, buffer.data(), sizeof(export_handle));
 
-    // Use RAII guard for automatic fd cleanup
-    FdGuard fd_guard(-1);
-
-    if (HIPX_MEM_HANDLE_TYPE_FABRIC == hipMemHandleTypePosixFileDescriptor) {
-        int opened_fd = open_fd(export_handle);
-        if (opened_fd == -1) {
-            LOG(ERROR) << "HIPTransport: failed to open fd";
-            return -1;
-        }
-        fd_guard.fd = opened_fd;
-        export_handle.fd = opened_fd;
+    int opened_fd = open_fd(export_handle);
+    if (opened_fd == -1) {
+        LOG(ERROR) << "HIPTransport: failed to open fd";
+        return -1;
     }
+    // Use RAII guard for automatic fd cleanup
+    FdGuard fd_guard(opened_fd);
+    export_handle.fd = opened_fd;
 
     hipMemGenericAllocationHandle_t handle;
     if (!checkHip(importFromShareableHandle(&handle, &export_handle),
@@ -215,11 +216,15 @@ static int openShareableHandle(const std::vector<unsigned char>& buffer,
     if (!checkHip(hipMemAddressReserve((hipDeviceptr_t*)shm_addr, length, 0,
                                        nullptr, 0),
                   "HipTransport: hipMemAddressReserve failed")) {
+        (void)hipMemRelease(handle);
         return -1;
     }
 
-    if (!checkHip(hipMemMap((hipDeviceptr_t)*shm_addr, length, 0, handle, 0),
-                  "HipTransport: hipMemMap failed")) {
+    hipError_t map_err =
+        hipMemMap((hipDeviceptr_t)*shm_addr, length, 0, handle, 0);
+    // The mapping keeps the allocation alive.
+    (void)hipMemRelease(handle);
+    if (!checkHip(map_err, "HipTransport: hipMemMap failed")) {
         (void)hipMemAddressFree((hipDeviceptr_t)*shm_addr, length);
         return -1;
     }
@@ -463,19 +468,22 @@ HipTransport::~HipTransport() {
     // An engine can be destroyed without unregistering its buffers
     // (freeEngine() does not), so drop its exports here; otherwise other
     // engines in this process would keep copying to the released buffers.
-    if (!use_fabric_mem_) {
+    {
         std::lock_guard<std::mutex> lock(register_mutex_);
         for (auto& [base, registration] : registered_base_refs_) {
-            removeLocalIpcExport(base, registration.shm_name);
+            if (!use_fabric_mem_) {
+                removeLocalIpcExport(base, registration.shm_name);
+            }
+            if (registration.export_fd >= 0) close(registration.export_fd);
         }
     }
-    if (use_fabric_mem_) {
-        for (auto& entry : remap_entries_) {
-            freePinnedLocalMemory(entry.second.shm_addr);
-        }
-    } else {
-        for (auto& entry : remap_entries_) {
-            (void)hipIpcCloseMemHandle(entry.second.shm_addr);
+    for (auto& [key, entry] : remap_entries_) {
+        if (entry.kind == hip_share::Kind::kIpc) {
+            (void)hipIpcCloseMemHandle(entry.shm_addr);
+        } else {
+            (void)hipMemUnmap((hipDeviceptr_t)entry.shm_addr, entry.length);
+            (void)hipMemAddressFree((hipDeviceptr_t)entry.shm_addr,
+                                    entry.length);
         }
     }
     remap_entries_.clear();
@@ -927,7 +935,7 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
         hipxFabricHandle export_handle_raw = {};
         if (!checkHip(
                 hipMemExportToShareableHandle(&export_handle_raw, handle,
-                                              HIPX_MEM_HANDLE_TYPE_FABRIC, 0),
+                                              HIPX_MEM_HANDLE_TYPE_POSIX_FD, 0),
                 "HipTransport: hipMemExportToShareableHandle failed")) {
             registered_addr_to_base_.erase((uint64_t)addr);
             (void)hipMemRelease(handle);
@@ -951,13 +959,14 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
 #endif
         int rc = metadata_->addLocalMemoryBuffer(desc, true);
         if (rc == 0) {
-            registered_base_refs_[page] = {1, {}};
+            registered_base_refs_[page] = {1, {}, export_handle_raw.fd};
         } else {
             // addLocalMemoryBuffer appends the desc before publishing it;
             // drop the leftover so a failed registration leaves nothing
             // behind for a later rollback or unregister to miss.
             metadata_->removeLocalMemoryBuffer(real_addr, isOwnDesc, false);
             registered_addr_to_base_.erase((uint64_t)addr);
+            close(export_handle_raw.fd);
         }
         return rc;
     }
@@ -993,6 +1002,7 @@ int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     auto reg_it = registered_base_refs_.find(base);
     if (--reg_it->second.refs > 0) return 0;
     if (!use_fabric_mem_) removeLocalIpcExport(base, reg_it->second.shm_name);
+    if (reg_it->second.export_fd >= 0) close(reg_it->second.export_fd);
     registered_base_refs_.erase(reg_it);
     return metadata_->removeLocalMemoryBuffer((void*)base, isOwnDesc,
                                               update_metadata);
@@ -1029,24 +1039,34 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
 
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
             if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                std::vector<unsigned char> output_buffer;
-                deserializeBinaryData(entry.shm_name, output_buffer);
+                hip_share::Descriptor share;
+                if (!hip_share::decodeFromShmName(entry.shm_name, share) ||
+                    share.chunks.empty()) {
+                    LOG(ERROR) << "HipTransport: unrecognized share handle "
+                                  "for buffer "
+                               << (void*)entry.addr;
+                    return -1;
+                }
+                const std::vector<unsigned char> raw(
+                    share.chunks[0].handle.begin(),
+                    share.chunks[0].handle.end());
 
                 void* shm_addr = nullptr;
                 int rc = -1;
-
-                if (output_buffer.size() == sizeof(hipIpcMemHandle_t) &&
-                    !use_fabric_mem_) {
-                    rc = openIPCHandle(output_buffer, &shm_addr);
-                } else if (output_buffer.size() == sizeof(hipxFabricHandle) &&
-                           use_fabric_mem_) {
-                    rc = openShareableHandle(output_buffer, entry.length,
-                                             &shm_addr);
-                } else {
-                    LOG(ERROR) << "Mismatched HIP data transfer method";
-                    return -1;
+                switch (share.kind) {
+                    case hip_share::Kind::kIpc:
+                        rc = openIPCHandle(raw, &shm_addr);
+                        break;
+                    case hip_share::Kind::kPosixFd:
+                        rc = openShareableHandle(raw, entry.length, &shm_addr);
+                        break;
+                    default:
+                        LOG(ERROR)
+                            << "HipTransport: cannot open a "
+                            << hip_share::kindName(share.kind)
+                            << " share handle for buffer " << (void*)entry.addr;
+                        break;
                 }
-
                 if (rc != 0) {
                     return -1;
                 }
@@ -1054,6 +1074,7 @@ int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                 OpenedShmEntry shm_entry;
                 shm_entry.shm_addr = shm_addr;
                 shm_entry.length = entry.length;
+                shm_entry.kind = share.kind;
                 remap_entries_[std::make_pair(target_id, entry.addr)] =
                     shm_entry;
             }
@@ -1121,7 +1142,7 @@ void* HipTransport::allocatePinnedLocalMemory(size_t size) {
 
     prop.type = hipMemAllocationTypePinned;
     prop.location.type = hipMemLocationTypeDevice;
-    prop.requestedHandleType = HIPX_MEM_HANDLE_TYPE_FABRIC;
+    prop.requestedHandleType = HIPX_MEM_HANDLE_TYPE_POSIX_FD;
     prop.location.id = currentDev;
 
     hipError_t result = hipDeviceGetAttribute(
@@ -1183,27 +1204,27 @@ void* HipTransport::allocatePinnedLocalMemory(size_t size) {
 }
 
 void HipTransport::freePinnedLocalMemory(void* ptr) {
-    if (!supportFabricMem()) {
+    if (!ptr) return;
+    // Decided per pointer rather than by MC_USE_HIP_IPC, which may have
+    // changed since the allocation.
+    hipMemGenericAllocationHandle_t handle;
+    if (hipMemRetainAllocationHandle(&handle, ptr) != hipSuccess) {
+        (void)hipGetLastError();
         (void)hipFree(ptr);
         return;
     }
 
-    hipMemGenericAllocationHandle_t handle;
-    size_t size = 0;
-
-    if (!checkHip(hipMemRetainAllocationHandle(&handle, ptr),
-                  "HipTransport: hipMemRetainAllocationHandle failed")) {
-        return;
-    }
-
     hipDeviceptr_t base = nullptr;
+    size_t size = 0;
     hipError_t result =
         hipMemGetAddressRange(&base, &size, (hipDeviceptr_t)ptr);
     if (checkHip(result, "HipTransport: hipMemGetAddressRange")) {
-        (void)hipMemUnmap((hipDeviceptr_t)ptr, size);
-        (void)hipMemAddressFree((hipDeviceptr_t)ptr, size);
+        (void)hipMemUnmap(base, size);
+        (void)hipMemAddressFree(base, size);
     }
 
+    // One reference from the retain above, one from hipMemCreate.
+    (void)hipMemRelease(handle);
     (void)hipMemRelease(handle);
 }
 }  // namespace mooncake
