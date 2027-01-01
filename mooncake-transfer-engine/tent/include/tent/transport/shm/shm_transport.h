@@ -63,7 +63,13 @@ class ShmTransport : public Transport {
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
 
+    virtual Status validateMemoryBuffer(const BufferDesc &desc,
+                                        const MemoryOptions &options);
+
     virtual Status addMemoryBuffer(BufferDesc &desc,
+                                   const MemoryOptions &options);
+
+    virtual Status addMemoryBuffer(std::vector<BufferDesc> &desc_list,
                                    const MemoryOptions &options);
 
     virtual Status removeMemoryBuffer(BufferDesc &desc);
@@ -84,8 +90,39 @@ class ShmTransport : public Transport {
 
     void *createSharedMemory(const std::string &path, size_t size);
 
-    Status relocateSharedMemoryAddress(uint64_t &dest_addr, uint64_t length,
-                                       uint64_t target_id);
+    Status findAllocationPath(const BufferDesc &desc, std::string &path);
+
+    bool isAllocationPath(const std::string &path);
+
+    Status resolveShmPath(const BufferDesc &desc, const MemoryOptions &options,
+                          std::string &path);
+
+    struct MappedBuffer {
+        SegmentID target_id;
+        uint64_t addr;
+        uint64_t length;
+        std::shared_ptr<void> mapping;
+
+        bool contains(SegmentID segment_id, uint64_t start,
+                      uint64_t size) const {
+            return segment_id == target_id && start >= addr && size <= length &&
+                   start - addr <= length - size;
+        }
+
+        uint64_t localAddress(uint64_t remote_addr) const {
+            return remote_addr - addr +
+                   reinterpret_cast<uint64_t>(mapping.get());
+        }
+    };
+
+    Status mapRemoteBuffer(SegmentID target_id, uint64_t remote_addr,
+                           uint64_t length, MappedBuffer &mapped);
+
+    std::shared_ptr<void> findReusableMapping(SegmentID target_id,
+                                              const BufferDesc &buffer);
+
+    Status mapSharedMemory(const BufferDesc &buffer,
+                           std::shared_ptr<void> &mapping);
 
    private:
     bool installed_;
@@ -94,15 +131,13 @@ class ShmTransport : public Transport {
     std::shared_ptr<ControlService> metadata_;
 
     struct OpenedShmEntry {
-        void *shm_addr;
+        std::shared_ptr<void> mapping;
         uint64_t length;
+        std::string shm_path;
     };
 
     using RelocateMap = std::unordered_map<uint64_t, OpenedShmEntry>;
     using HashMap = std::unordered_map<SegmentID, RelocateMap>;
-
-    static bool tryResolve(const RelocateMap &relocate_map, uint64_t &dest_addr,
-                           uint64_t length);
 
     RWSpinlock relocate_lock_;
     HashMap relocate_map_;

@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -115,8 +116,19 @@ class ShmTransportTestPeer {
    public:
     static Status relocate(ShmTransport& transport, uint64_t& address,
                            uint64_t length, SegmentID target_id) {
-        return transport.relocateSharedMemoryAddress(address, length,
-                                                     target_id);
+        std::shared_ptr<void> mapping;
+        return relocate(transport, address, length, target_id, mapping);
+    }
+
+    static Status relocate(ShmTransport& transport, uint64_t& address,
+                           uint64_t length, SegmentID target_id,
+                           std::shared_ptr<void>& mapping) {
+        ShmTransport::MappedBuffer mapped;
+        CHECK_STATUS(
+            transport.mapRemoteBuffer(target_id, address, length, mapped));
+        address = mapped.localAddress(address);
+        mapping = mapped.mapping;
+        return Status::OK();
     }
 
     static size_t mappingCount(ShmTransport& transport, SegmentID target_id) {
@@ -277,6 +289,51 @@ TEST_P(ShmReleaseTest, FreeRetriesFailedUnmapWithoutUnlinkingAgain) {
     EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
     EXPECT_EQ(calls_.unlinks, 1);
     EXPECT_EQ(calls_.unmaps, 2);
+}
+
+TEST_P(ShmReleaseTest, FailedUnmapDoesNotRejectOtherBuffers) {
+    calls_.fail_unmap = true;
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).IsInternalError());
+
+    std::vector<char> heap(size_);
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(heap.data());
+    desc.length = heap.size();
+    EXPECT_TRUE(transport_.addMemoryBuffer(desc, MemoryOptions{}).ok());
+    EXPECT_TRUE(desc.transports.empty());
+
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+}
+
+TEST_P(ShmReleaseTest, RegistersMemoryReusingRangeBeingReleased) {
+    const size_t page_size = size_ / 2;
+    void* second_page = static_cast<char*>(addr_) + page_size;
+    MemoryOptions replacement;
+    replacement.location = "cpu:0";
+    void* reused = nullptr;
+    calls_.after_unmap = [&] {
+        BufferDesc other_memory;
+        other_memory.addr = reinterpret_cast<uint64_t>(second_page);
+        other_memory.length = page_size;
+        EXPECT_TRUE(
+            transport_.addMemoryBuffer(other_memory, MemoryOptions{}).ok());
+        EXPECT_TRUE(other_memory.transports.empty());
+
+        next_mmap_address = second_page;
+        EXPECT_TRUE(
+            transport_.allocateLocalMemory(&reused, page_size, replacement)
+                .ok());
+        next_mmap_address = nullptr;
+        BufferDesc desc;
+        desc.addr = reinterpret_cast<uint64_t>(reused);
+        desc.length = page_size;
+        auto status = transport_.addMemoryBuffer(desc, MemoryOptions{});
+        EXPECT_TRUE(status.ok()) << status.ToString();
+        EXPECT_EQ(desc.shm_path, replacement.shm_path);
+    };
+    EXPECT_TRUE(transport_.freeLocalMemory(addr_, size_).ok());
+    ASSERT_EQ(reused, second_page);
+    EXPECT_TRUE(transport_.freeLocalMemory(reused, page_size).ok());
 }
 
 TEST_P(ShmReleaseTest, FreeAcceptsAlreadyAbsentBackingName) {
@@ -536,7 +593,7 @@ TEST(ShmTransportTest, CreateSharedMemoryDoesNotTruncateExisting) {
 
 // NeedsRefreshCache must not munmap cached mappings: memcpy may still be
 // in flight on a previously resolved address after the relocate lock is
-// released (no transfer-level refcount/quiesce yet).
+// released.
 TEST(ShmTransportTest, NeedsRefreshCacheKeepsExistingMappings) {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     constexpr uint64_t kRemoteAddress = 0x30000000;
@@ -645,6 +702,280 @@ TEST(ShmTransportTest, SubmitIsAllOrNothingWhenRelocateFailsMidBatch) {
 
     ASSERT_TRUE(transport.freeSubBatch(batch).ok());
     ASSERT_TRUE(transport.uninstall().ok());
+}
+
+class ShmAllocationTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        page_size_ = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        metadata_ = std::make_shared<ControlService>("p2p", "", nullptr);
+        std::string local_segment_name = "shm_test_segment";
+        ASSERT_TRUE(transport_
+                        .install(local_segment_name, metadata_, nullptr,
+                                 std::make_shared<Config>())
+                        .ok());
+        options_.location = "cpu:0";
+        ASSERT_TRUE(
+            transport_.allocateLocalMemory(&base_, 2 * page_size_, options_)
+                .ok());
+        bytes_ = static_cast<unsigned char*>(base_);
+        std::memset(bytes_, 0, 2 * page_size_);
+    }
+
+    void TearDown() override {
+        ASSERT_TRUE(transport_.uninstall().ok());
+        ASSERT_TRUE(transport_.freeLocalMemory(base_, 2 * page_size_).ok());
+    }
+
+    BufferDesc makeDesc(size_t offset, size_t length) {
+        BufferDesc desc;
+        desc.addr = reinterpret_cast<uint64_t>(bytes_ + offset);
+        desc.length = length;
+        desc.location = "cpu:0";
+        return desc;
+    }
+
+    size_t page_size_ = 0;
+    std::shared_ptr<ControlService> metadata_;
+    ShmTransport transport_;
+    MemoryOptions options_;
+    void* base_ = nullptr;
+    unsigned char* bytes_ = nullptr;
+};
+
+TEST_F(ShmAllocationTest, RejectsRegistrationThatIsNotTheAllocationStart) {
+    for (const auto& options : {options_, MemoryOptions{}}) {
+        auto inner = makeDesc(page_size_, page_size_);
+        EXPECT_TRUE(
+            transport_.addMemoryBuffer(inner, options).IsInvalidArgument());
+        EXPECT_TRUE(inner.shm_path.empty());
+        EXPECT_TRUE(inner.transports.empty());
+    }
+
+    auto oversized = makeDesc(0, 3 * page_size_);
+    EXPECT_TRUE(
+        transport_.addMemoryBuffer(oversized, options_).IsInvalidArgument());
+
+    auto wrapping = makeDesc(0, std::numeric_limits<size_t>::max());
+    EXPECT_TRUE(
+        transport_.addMemoryBuffer(wrapping, options_).IsInvalidArgument());
+    EXPECT_TRUE(wrapping.transports.empty());
+
+    auto with_offset = options_;
+    with_offset.shm_offset = page_size_;
+    auto whole = makeDesc(0, 2 * page_size_);
+    EXPECT_TRUE(
+        transport_.addMemoryBuffer(whole, with_offset).IsInvalidArgument());
+    EXPECT_TRUE(whole.transports.empty());
+}
+
+TEST_F(ShmAllocationTest, PeerWriteLandsAtRegisteredOffset) {
+    auto prefix = makeDesc(0, page_size_);
+    ASSERT_TRUE(transport_.addMemoryBuffer(prefix, MemoryOptions{}).ok());
+    EXPECT_EQ(prefix.shm_path, options_.shm_path);
+
+    auto whole = makeDesc(0, 2 * page_size_);
+    ASSERT_TRUE(transport_.addMemoryBuffer(whole, options_).ok());
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) -> Status {
+                        segment.name = "shm_test_segment";
+                        segment.machine_id = "shm_test_machine";
+                        segment.type = SegmentType::Memory;
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        memory.buffers = {whole};
+                        return Status::OK();
+                    })
+                    .ok());
+
+    uint64_t address = whole.addr + page_size_;
+    ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, address, page_size_,
+                                               LOCAL_SEGMENT_ID)
+                    .ok());
+    ASSERT_NE(address, whole.addr + page_size_);
+    std::memset(reinterpret_cast<void*>(address), 0xAB, 16);
+    EXPECT_EQ(bytes_[page_size_], 0xAB);
+    EXPECT_EQ(bytes_[0], 0x00);
+}
+
+TEST_F(ShmAllocationTest, PeerRemapsPrefixThatGrows) {
+    const auto base = reinterpret_cast<uint64_t>(base_);
+    ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, options_.shm_path, base,
+                                           page_size_)
+                    .ok());
+    uint64_t prefix_address = base;
+    std::shared_ptr<void> mapping_in_use;
+    ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, prefix_address,
+                                               page_size_, LOCAL_SEGMENT_ID,
+                                               mapping_in_use)
+                    .ok());
+
+    ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, options_.shm_path, base,
+                                           2 * page_size_)
+                    .ok());
+    uint64_t second_page_address = base + page_size_;
+    ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, second_page_address,
+                                               page_size_, LOCAL_SEGMENT_ID)
+                    .ok());
+    ASSERT_NE(second_page_address, prefix_address + page_size_)
+        << "the one-page mapping was reused for the second page";
+    std::memset(reinterpret_cast<void*>(second_page_address), 0xAB, 16);
+    EXPECT_EQ(bytes_[page_size_], 0xAB);
+    EXPECT_EQ(bytes_[0], 0x00);
+
+    auto* prefix_mapping = reinterpret_cast<unsigned char*>(prefix_address);
+    unsigned char residency = 0;
+    ASSERT_EQ(mincore(prefix_mapping, page_size_, &residency), 0);
+    prefix_mapping[0] = 0xCD;
+    EXPECT_EQ(bytes_[0], 0xCD);
+
+    mapping_in_use.reset();
+    EXPECT_EQ(mincore(prefix_mapping, page_size_, &residency), -1);
+}
+
+TEST_F(ShmAllocationTest, PeerRemapsAddressReusedByAnotherAllocation) {
+    MemoryOptions reused_options;
+    reused_options.location = "cpu:0";
+    void* reused = nullptr;
+    ASSERT_TRUE(
+        transport_.allocateLocalMemory(&reused, 2 * page_size_, reused_options)
+            .ok());
+    auto* reused_bytes = static_cast<unsigned char*>(reused);
+    const auto address = reinterpret_cast<uint64_t>(base_);
+
+    for (const auto& [path, bytes] :
+         {std::pair{options_.shm_path, bytes_},
+          std::pair{reused_options.shm_path, reused_bytes}}) {
+        ASSERT_TRUE(installLocalSegmentWithShm(*metadata_, path, address,
+                                               2 * page_size_)
+                        .ok());
+        uint64_t relocated = address;
+        ASSERT_TRUE(ShmTransportTestPeer::relocate(transport_, relocated,
+                                                   page_size_, LOCAL_SEGMENT_ID)
+                        .ok());
+        std::memset(reinterpret_cast<void*>(relocated), 0xAB, 16);
+        EXPECT_EQ(bytes[0], 0xAB);
+        bytes[0] = 0;
+    }
+    EXPECT_EQ(bytes_[0], 0);
+
+    ASSERT_TRUE(transport_.freeLocalMemory(reused, 2 * page_size_).ok());
+}
+
+TEST_F(ShmAllocationTest, BatchAlternatingBetweenBuffersWritesEachInPlace) {
+    MemoryOptions other_options;
+    other_options.location = "cpu:0";
+    void* other = nullptr;
+    ASSERT_TRUE(
+        transport_.allocateLocalMemory(&other, page_size_, other_options).ok());
+    auto* other_bytes = static_cast<unsigned char*>(other);
+
+    std::vector<BufferDesc> buffers{makeDesc(0, 2 * page_size_), BufferDesc{}};
+    buffers[1].addr = reinterpret_cast<uint64_t>(other);
+    buffers[1].length = page_size_;
+    buffers[1].location = "cpu:0";
+    ASSERT_TRUE(transport_.addMemoryBuffer(buffers, MemoryOptions{}).ok());
+
+    ControlService peer("p2p", "", nullptr);
+    ASSERT_TRUE(peer.segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) -> Status {
+                        segment.name = "shm_test_peer";
+                        segment.type = SegmentType::Memory;
+                        std::get<MemorySegmentDesc>(segment.detail).buffers =
+                            buffers;
+                        return Status::OK();
+                    })
+                    .ok());
+    uint16_t port = 0;
+    ASSERT_TRUE(peer.start(port).ok());
+    SegmentID peer_id = 0;
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .openRemote(peer_id, "127.0.0.1:" + std::to_string(port))
+                    .ok());
+
+    const std::vector<unsigned char*> targets{bytes_, bytes_ + page_size_,
+                                              other_bytes, bytes_ + 16,
+                                              other_bytes + 16};
+    std::vector<std::vector<unsigned char>> sources;
+    std::vector<Request> requests;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        sources.emplace_back(16, static_cast<unsigned char>(i + 1));
+        Request request;
+        request.opcode = Request::WRITE;
+        request.source = sources.back().data();
+        request.target_id = peer_id;
+        request.target_offset = reinterpret_cast<uint64_t>(targets[i]);
+        request.length = 16;
+        requests.push_back(request);
+    }
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport_.allocateSubBatch(batch, requests.size()).ok());
+    EXPECT_TRUE(transport_.submitTransferTasks(batch, requests).ok());
+    for (size_t i = 0; i < targets.size(); ++i) EXPECT_EQ(*targets[i], i + 1);
+
+    ASSERT_TRUE(transport_.freeSubBatch(batch).ok());
+    ASSERT_TRUE(transport_.freeLocalMemory(other, page_size_).ok());
+}
+
+TEST_F(ShmAllocationTest, AcceptsSharedMemoryCreatedOutsideTheTransport) {
+    ScopedShmFile external(page_size_);
+    std::vector<char> mapping(page_size_);
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(mapping.data());
+    desc.length = mapping.size();
+    MemoryOptions options;
+    options.shm_path = external.name();
+    ASSERT_TRUE(transport_.addMemoryBuffer(desc, options).ok());
+    EXPECT_EQ(desc.shm_path, external.name());
+    EXPECT_EQ(desc.transports, std::vector<TransportType>{SHM});
+}
+
+TEST_F(ShmAllocationTest, MixedBatchRejectsOnlyTheInvalidBuffer) {
+    MemoryOptions split_options;
+    split_options.location = "cpu:0";
+    void* split = nullptr;
+    ASSERT_TRUE(
+        transport_.allocateLocalMemory(&split, 2 * page_size_, split_options)
+            .ok());
+    BufferDesc inside_split;
+    inside_split.addr = reinterpret_cast<uint64_t>(split) + page_size_;
+    inside_split.length = page_size_;
+    inside_split.location = "cpu:0";
+    std::vector<char> heap(page_size_);
+    BufferDesc heap_buffer;
+    heap_buffer.addr = reinterpret_cast<uint64_t>(heap.data());
+    heap_buffer.length = heap.size();
+    heap_buffer.location = "cpu:0";
+    const std::vector<BufferDesc> batch{makeDesc(0, 2 * page_size_),
+                                        inside_split, heap_buffer};
+    Transport& transport = transport_;
+
+    auto unspecified_batch = batch;
+    ASSERT_TRUE(
+        transport.addMemoryBuffer(unspecified_batch, split_options).ok());
+    EXPECT_EQ(unspecified_batch[0].shm_path, options_.shm_path);
+    EXPECT_EQ(unspecified_batch[0].transports, std::vector<TransportType>{SHM});
+    for (size_t rejected : {1, 2}) {
+        SCOPED_TRACE(rejected);
+        EXPECT_TRUE(unspecified_batch[rejected].shm_path.empty());
+        EXPECT_TRUE(unspecified_batch[rejected].transports.empty());
+    }
+
+    std::vector<BufferDesc> rejected_batch{inside_split, heap_buffer};
+    EXPECT_TRUE(transport.addMemoryBuffer(rejected_batch, split_options)
+                    .IsInvalidArgument());
+
+    auto shm_options = split_options;
+    shm_options.type = SHM;
+    for (const auto& invalid : {inside_split, heap_buffer}) {
+        std::vector<BufferDesc> shm_batch{batch[0], invalid};
+        EXPECT_TRUE(transport.addMemoryBuffer(shm_batch, shm_options)
+                        .IsInvalidArgument());
+        EXPECT_TRUE(shm_batch[0].shm_path.empty());
+        EXPECT_TRUE(shm_batch[0].transports.empty());
+    }
+
+    ASSERT_TRUE(transport_.freeLocalMemory(split, 2 * page_size_).ok());
 }
 
 }  // namespace

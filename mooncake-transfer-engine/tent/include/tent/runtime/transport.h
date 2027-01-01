@@ -201,6 +201,11 @@ class Transport {
     // prefault). Default: no-op, returns false.
     virtual bool warmupMemory(void* addr, size_t length) { return false; }
 
+    virtual Status validateMemoryBuffer(const BufferDesc& desc,
+                                        const MemoryOptions& options) {
+        return Status::OK();
+    }
+
     virtual Status addMemoryBuffer(BufferDesc& desc,
                                    const MemoryOptions& options) {
         return Status::NotImplemented(
