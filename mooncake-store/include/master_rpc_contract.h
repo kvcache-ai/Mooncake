@@ -233,6 +233,9 @@ class MasterRpcContract {
     tl::expected<void, ErrorCode> ReportSsdCapacity(
         const UUID& client_id, int64_t ssd_total_capacity_bytes);
 
+    tl::expected<void, ErrorCode> ReportNoFTargetUnreachable(
+        const UUID& client_id, const std::vector<std::string>& te_endpoints);
+
     tl::expected<void, ErrorCode> NotifyOffloadSuccess(
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
@@ -486,6 +489,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(UnmountLocalDiskSegment);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(OffloadObjectHeartbeat);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PollRemoveAll);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ReportSsdCapacity);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ReportNoFTargetUnreachable);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(NotifyOffloadSuccess);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PromotionObjectHeartbeat);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RegisterPrefetchTask);
