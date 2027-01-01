@@ -17,10 +17,12 @@
 
 #include <acl/acl.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -34,16 +36,16 @@ namespace tent {
 
 // Same-engine copies: one aclrtMemcpyAsync per slice spread over several
 // streams, each closed by a D2H of a host completion flag. A group is done
-// when every stream it used has set its flag, so nothing here waits on a
-// stream. Any submit/timeout failure destroys the streams, recreates them,
-// and fails every in-flight group on them.
+// when every stream it used has set its flag. Recovery reuses drained streams
+// and protects consumer waits before discarding streams that failed to drain.
 class LocalCopyEngine {
    public:
     // Runs one stream's issue work. The transport supplies a pool so a group
     // spread over several streams does not issue one stream at a time.
     using TaskRunner = std::function<void(std::function<void()>)>;
 
-    LocalCopyEngine() = default;
+    explicit LocalCopyEngine(size_t event_pool_capacity = 0)
+        : event_pool_capacity_(event_pool_capacity) {}
     ~LocalCopyEngine();
 
     LocalCopyEngine(const LocalCopyEngine&) = delete;
@@ -60,13 +62,22 @@ class LocalCopyEngine {
     void finalize();
     void setTaskRunner(TaskRunner runner, size_t worker_concurrency = 0);
 
+    // Pass an empty vector. ACL copies record one event per participating
+    // stream. Ownership passes to the caller only on successful submission.
+    // A partial copy that could not be stopped returns a tracked request.
+    // Poll it to a terminal status before reusing either buffer.
     Status submit(bool write, const std::vector<HixlOpDesc>& ops, void*& req,
                   std::vector<void*>& failed_handles,
-                  bool uniform_kind = false);
+                  std::vector<aclrtEvent>& completion_events,
+                  bool uniform_kind = false, bool native_stream_wait = false);
 
     TransferStatusEnum poll(void* req);
-    void release(void* req);
-    std::vector<void*> failAndRecreate();
+    bool release(void* req);
+    void releaseEvents(std::vector<aclrtEvent>& events, bool completed = false);
+    bool aclWaitAllowed() const { return !acl_disabled_.load(); }
+    std::vector<void*> failAndRecreate(
+        void* failed_req,
+        TransferStatusEnum reason = TransferStatusEnum::FAILED);
 
    private:
     struct Group {
@@ -76,7 +87,8 @@ class LocalCopyEngine {
         size_t stream_count = 0;
         bool use_ubdma = false;
         std::vector<UbDmaSlotTarget> ubdma_targets;
-        bool failed = false;
+        // A sibling can poll before the transport publishes the failure.
+        std::optional<TransferStatusEnum> failure;
     };
 
     class ContextGuard {
@@ -97,16 +109,30 @@ class LocalCopyEngine {
     void destroyStreamsLocked();
     bool issueGroupLocked(size_t stream_count,
                           const std::function<bool(size_t)>& issue_stream);
+    static bool flagsReady(const Group& group);
     Status allocHostFlags(Group& group);
     void freeHostFlags(Group& group);
     static volatile uint32_t* flagAt(const Group& group, size_t index);
-    std::vector<void*> failAndRecreateLocked();
+    // True only when the streams are safe to reuse. A timeout with
+    // outstanding records disables further ACL submissions.
+    bool drainStreamsLocked();
+    bool recoveryPendingLocked();
+    std::vector<void*> failAndRecreateLocked(
+        void* failed_req, bool use_ubdma,
+        TransferStatusEnum reason = TransferStatusEnum::FAILED);
     static aclrtMemcpyKind memcpyKind(void* src, void* dst);
 
     mutable std::mutex mutex_;
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
     std::vector<aclrtStream> streams_;
+    std::atomic<bool> acl_disabled_{false};
+    std::vector<void*> deferred_flags_;
+    const size_t event_pool_capacity_;
+    std::vector<aclrtEvent> idle_events_;
+    std::vector<aclrtEvent> deferred_events_;
+    // Under mutex_, entries before this index wait for finalize().
+    size_t retried_events_{0};
     std::unique_ptr<UbDmaCopyEngine> ubdma_engine_;
     bool ubdma_probed_{false};
     void* device_one_{nullptr};

@@ -76,6 +76,10 @@ In the table below, variables supported by **both Classic TE and TENT** are list
 | `MC_ASCEND_BUFFER_POOL` / `ASCEND_BUFFER_POOL` *(Deprecated)* | Buffer pool configuration for intermediate transfer mode (`BUFFER_NUM:BUFFER_SIZE_MB`) | `"0:0"` (disabled) | Not supported | `MC_ASCEND_BUFFER_POOL=4:8` |
 | `HCCL_INTRA_ROCE_ENABLE` *(Deprecated)* | Enable intra-node RDMA protocol when not using `hixl_cs` before CANN 9.2 | 0 (disabled) | Fallback detection only | `HCCL_INTRA_ROCE_ENABLE=1` |
 
+On Ascend 950 (A5), set `transports/ascend_direct/native_stream_wait` to `true` (default `false`) to route local copies through ACL streams instead of HAL UBDMA at submission. Local ACL copies support `waitBatchOnStream` with either setting. If a HAL UBDMA or remote HIXL transfer is still pending, `waitBatchOnStream` returns `NotImplemented`.
+
+TENT can reuse local ACL copy events when `transports/ascend_direct/completion_event_pool` is `true` (default `false`). Set `transports/ascend_direct/completion_event_pool_capacity` to a nonnegative integer to limit idle events per copy engine (default `256`, `0` disables caching). The limit does not cap in-flight events. The pool accepts only completed records from successful batches. It uses `aclrtCreateEventExWithFlag` so that recording an event again preserves the dependencies of previously submitted waits.
+
 **Detailed Descriptions:**
 
 - **MC_ASCEND_TRANSFER_TIMEOUT / ASCEND_TRANSFER_TIMEOUT**: Controls data transfer timeout in milliseconds (default: `10000`). Supported in both classic TE and TENT (auto-converted to `transports/ascend_direct/transfer_timeout_ms`).

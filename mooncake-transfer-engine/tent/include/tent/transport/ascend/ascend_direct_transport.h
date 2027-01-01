@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,9 @@ struct HixlTask {
     // is then tracked like every other submitted task. Guarded by req_mutex_;
     // never read or written without it.
     bool submission_claimed = false;
+    // Index into HixlSubBatch::completion_groups for native ACL records.
+    static constexpr size_t kNoCompletionGroup = SIZE_MAX;
+    size_t completion_group = kNoCompletionGroup;
     // Non-null for a transfer to a peer host buffer imported as a shared
     // memfd: the ACL local copy engine copies to/from this mapped address.
     void* mapped_remote_addr = nullptr;
@@ -87,6 +91,14 @@ struct HixlTask {
 
 struct HixlSubBatch : public Transport::SubBatch {
     std::vector<HixlTask> task_list;
+    // Each ACL submission owns one event per participating stream. Keep
+    // them until freeSubBatch even after polling releases the copy request.
+    struct CompletionGroup {
+        // A batch can outlive uninstall and still needs the original context.
+        std::shared_ptr<LocalCopyEngine> owner;
+        std::vector<aclrtEvent> events;
+    };
+    std::vector<CompletionGroup> completion_groups;
     // Interned remote HIXL engine names referenced by HixlTask::remote_hixl_idx
     // (index 0 is always empty string).
     std::vector<std::string> remote_names;
@@ -144,6 +156,10 @@ class AscendDirectTransport : public Transport {
 
     Status getTransferStatus(SubBatchRef batch, int task_id,
                              TransferStatus& status) override;
+
+    Status validateSubBatchStreamWait(SubBatchRef batch,
+                                      void* stream) const override;
+    Status waitSubBatchOnStream(SubBatchRef batch, void* stream) override;
 
     Status addMemoryBuffer(BufferDesc& desc,
                            const MemoryOptions& options) override;
@@ -254,7 +270,7 @@ class AscendDirectTransport : public Transport {
     void startLocalCopy(HixlSubBatch* batch, size_t local_engine_idx,
                         bool write, std::vector<HixlTask*> tasks,
                         bool use_mapped_remote = false);
-    void failLocalCopyStream(size_t engine_idx, TransferStatusEnum status);
+    void failLocalCopyStream(size_t engine_idx, void* handle);
     void markGroupHandles(size_t engine_idx, const std::vector<void*>& handles,
                           TransferStatusEnum status);
     bool finalizeGroupLocked(const GroupKey& key,
@@ -294,7 +310,10 @@ class AscendDirectTransport : public Transport {
 
     std::vector<std::unique_ptr<HixlEngine>> engines_;
     std::vector<int32_t> engine_physical_ids_;
-    std::vector<std::unique_ptr<LocalCopyEngine>> local_copies_;
+    std::vector<std::shared_ptr<LocalCopyEngine>> local_copies_;
+    // Serialize publication, recovery and wait enqueue per device. Acquire
+    // before either the engine lock or req_mutex_.
+    std::deque<std::mutex> local_copy_mutexes_;
     // Indexed like engines_: workers that hand remote groups to HIXL, and the
     // workers a local copy spreads its streams over.
     std::vector<std::unique_ptr<AscendThreadPool>> transfer_pools_;

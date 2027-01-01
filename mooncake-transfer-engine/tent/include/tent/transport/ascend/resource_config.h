@@ -48,6 +48,8 @@ struct AscendDirectOptions {
     size_t thread_pool_size = kAscendDefaultThreadPoolSize;
     bool agent_mode = false;
     bool store_te_init = false;
+    bool native_stream_wait = false;
+    size_t completion_event_pool_capacity = 0;
     bool use_fabric_mem = false;
     bool use_shmem = false;
     bool standalone_pairwise = false;
