@@ -19,8 +19,9 @@ namespace mooncake {
 namespace {
 
 bool SameBatchRecord(const OpLogBatchRecord& lhs, const OpLogBatchRecord& rhs) {
-    if (lhs.schema_version != rhs.schema_version ||
-        lhs.batch_id != rhs.batch_id || lhs.first_seq != rhs.first_seq ||
+    // UTF-8 batches can be encoded as v1 from a v2 record. The codec
+    // validates the wire format, so compare the decoded contents on retry.
+    if (lhs.batch_id != rhs.batch_id || lhs.first_seq != rhs.first_seq ||
         lhs.last_seq != rhs.last_seq ||
         lhs.entries.size() != rhs.entries.size()) {
         return false;
