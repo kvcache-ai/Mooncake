@@ -406,6 +406,18 @@ TEST(HipIpcTest, Target) {
     fflush(stdout);
     char c;
     while (read(STDIN_FILENO, &c, 1) > 0) {
+        // Replace the buffer with a new allocation filled with the byte.
+        engine.unregisterLocalMemory(buf);
+        (void)cudaFree(buf);
+        buf = allocOnDevice(kIpcLen, device_count - 1);
+        ASSERT_EQ(cudaMemset(buf, c, kIpcLen), cudaSuccess);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(
+            engine.registerLocalMemory(
+                buf, kIpcLen, GPU_PREFIX + std::to_string(device_count - 1)),
+            0);
+        printf("\nIPC_TARGET_REPLACED\n");
+        fflush(stdout);
     }
     engine.unregisterLocalMemory(buf);
     (void)cudaFree(buf);
@@ -466,7 +478,7 @@ TEST(HipIpcTest, TwoProcessCopies) {
     ASSERT_GE(segment, 0);
     auto desc = engine.getMetadata()->getSegmentDescByID(segment);
     ASSERT_TRUE(desc && !desc->buffers.empty());
-    const uint64_t remote = desc->buffers[0].addr;
+    uint64_t remote = desc->buffers[0].addr;
 
     void* local = allocOnDevice(kIpcLen, 0);
     void* back = allocOnDevice(kIpcLen, 0);
@@ -511,6 +523,25 @@ TEST(HipIpcTest, TwoProcessCopies) {
     EXPECT_EQ(cudaGetDevice(&current), cudaSuccess);
     EXPECT_EQ(current, 1);
 
+    // The child replaces its buffer. A read through the refreshed descriptor
+    // must see the new buffer, also when it has the old buffer's address.
+    bool reused = false;
+    for (char fill = 'a'; fill < 'e'; ++fill) {
+        const uint64_t old_remote = remote;
+        ASSERT_EQ(write(to_child[1], &fill, 1), 1);
+        do {
+            ASSERT_NE(fgets(line, sizeof(line), out), nullptr);
+        } while (strncmp(line, "IPC_TARGET_REPLACED", 19) != 0);
+        ASSERT_EQ(engine.syncSegmentCache(target), 0);
+        desc = engine.getMetadata()->getSegmentDescByID(segment);
+        ASSERT_TRUE(desc && !desc->buffers.empty());
+        remote = desc->buffers[0].addr;
+        reused |= remote == old_remote;
+
+        copy(TransferRequest::READ, back);
+        EXPECT_TRUE(all(back, fill));
+    }
+
     for (void* ptr : {local, back}) {
         engine.unregisterLocalMemory(ptr);
         (void)cudaFree(ptr);
@@ -524,6 +555,10 @@ TEST(HipIpcTest, TwoProcessCopies) {
     int wstatus = 0;
     ASSERT_EQ(waitpid(pid, &wstatus, 0), pid);
     EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    // Without a replacement at the previous buffer's address, which HIP does
+    // not promise, the reads above may never have met a stale mapping.
+    // GTEST_SKIP returns, so it comes after the cleanup.
+    if (!reused) GTEST_SKIP() << "No replacement got the previous address.";
 }
 
 namespace {
