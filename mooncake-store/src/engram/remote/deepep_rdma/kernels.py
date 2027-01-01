@@ -18,7 +18,7 @@ def route(
     shard: tl.constexpr,
     B: tl.constexpr,
 ):
-    i = tl.program_id(0) * B + tl.arange(0, B)
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     column = i % heads
     value = tl.load(IDS + i // heads * s0 + column * s1, i < count, -1).to(tl.int64)
     owner = tl.load(META + column)
@@ -49,7 +49,7 @@ def finish(
     B: tl.constexpr,
 ):
     LOCAL = LOCAL.to(tl.pointer_type(tl.uint8))
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     b = tl.arange(0, B)
     mapped = tl.load(MAPPED + row).to(tl.int64)
     live = mapped >= 0
