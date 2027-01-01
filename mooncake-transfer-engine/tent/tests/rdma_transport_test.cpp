@@ -35,12 +35,15 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -479,6 +482,11 @@ class RdmaTransportTestPeer {
 class RdmaContextTestPeer {
    public:
     static IbvSymbols& verbs(RdmaContext& context) { return context.verbs_; }
+
+    static std::optional<RdmaContext::HugeTlbRange> enclosingHugeTlbRange(
+        std::istream& smaps, uintptr_t begin, uintptr_t end) {
+        return RdmaContext::findEnclosingHugeTlbRange(smaps, begin, end);
+    }
 
     static void initForkCompatibility(const IbvSymbols& verbs) {
         RdmaContext::initForkCompatibility(verbs);
@@ -3827,12 +3835,15 @@ TEST(XpuDmabufBackingTest, RoundedForeignBackingIsNotProofOfNoPooling) {
 struct FakeMrVerbs {
     ibv_pd pd{};
     ibv_mr host_mr{};
+    ibv_mr extra_host_mrs[7]{};
     ibv_mr dmabuf_mr{};
+    int host_mrs_used = 0;
     int reg_mr_calls = 0;
     int reg_dmabuf_calls = 0;
     int dereg_calls = 0;
     bool fail_reg_mr = false;
     bool fail_dmabuf_reg = false;
+    size_t host_page_alignment = 0;
     uint64_t last_offset = 0;
     size_t last_length = 0;
     uint64_t last_iova = 0;
@@ -3840,20 +3851,37 @@ struct FakeMrVerbs {
     int last_access = 0;
 };
 FakeMrVerbs fake_mr;
+std::mutex fake_mr_mutex;
 
 ibv_mr* fakeRegMr(ibv_pd*, void* addr, size_t length, int) {
+    std::lock_guard<std::mutex> lock(fake_mr_mutex);
     ++fake_mr.reg_mr_calls;
     if (fake_mr.fail_reg_mr) {
         errno = EFAULT;
         return nullptr;
     }
-    fake_mr.host_mr.addr = addr;
-    fake_mr.host_mr.length = length;
-    return &fake_mr.host_mr;
+    if (fake_mr.host_page_alignment &&
+        (reinterpret_cast<uintptr_t>(addr) % fake_mr.host_page_alignment ||
+         length % fake_mr.host_page_alignment)) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    if (fake_mr.host_mrs_used >= 8) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    ibv_mr* slot = fake_mr.host_mrs_used == 0
+                       ? &fake_mr.host_mr
+                       : &fake_mr.extra_host_mrs[fake_mr.host_mrs_used - 1];
+    ++fake_mr.host_mrs_used;
+    slot->addr = addr;
+    slot->length = length;
+    return slot;
 }
 
 ibv_mr* fakeRegDmabufMr(ibv_pd*, uint64_t offset, size_t length, uint64_t iova,
                         int fd, int access) {
+    std::lock_guard<std::mutex> lock(fake_mr_mutex);
     ++fake_mr.reg_dmabuf_calls;
     fake_mr.last_offset = offset;
     fake_mr.last_length = length;
@@ -3871,6 +3899,7 @@ ibv_mr* fakeRegDmabufMr(ibv_pd*, uint64_t offset, size_t length, uint64_t iova,
 }
 
 int fakeDeregMr(ibv_mr*) {
+    std::lock_guard<std::mutex> lock(fake_mr_mutex);
     ++fake_mr.dereg_calls;
     return 0;
 }
@@ -3993,6 +4022,250 @@ TEST_F(RdmaContextDmabufTest, HostMemoryTakesThePlainPath) {
     EXPECT_EQ(fake_mr.reg_dmabuf_calls, 0);
     EXPECT_EQ(fake_mr.reg_mr_calls, 1);
     EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+}
+
+TEST_F(RdmaContextDmabufTest, RetriesHugeTlbSubviewRegistration) {
+    constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+    void* raw = std::aligned_alloc(kHugePageSize, kHugePageSize);
+    ASSERT_NE(raw, nullptr);
+    struct FreeDeleter {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    std::unique_ptr<void, FreeDeleter> owner(raw);
+    const auto base = reinterpret_cast<uintptr_t>(raw);
+    fake_mr.host_page_alignment = kHugePageSize;
+    int detector_calls = 0;
+    context_->setHugeTlbRangeDetector(
+        [&](uintptr_t begin,
+            uintptr_t end) -> std::optional<RdmaContext::HugeTlbRange> {
+            ++detector_calls;
+            EXPECT_EQ(begin, base + 4096);
+            EXPECT_EQ(end, base + 8192);
+            return RdmaContext::HugeTlbRange{base, base + kHugePageSize};
+        });
+    auto* mr = static_cast<ibv_mr*>(context_->registerMemReg(
+        static_cast<char*>(raw) + 4096, 4096, IBV_ACCESS_LOCAL_WRITE));
+    ASSERT_EQ(mr, &fake_mr.host_mr);
+    EXPECT_EQ(detector_calls, 1);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 2);
+    EXPECT_EQ(fake_mr.host_mr.addr, raw);
+    EXPECT_EQ(fake_mr.host_mr.length, kHugePageSize);
+    EXPECT_EQ(context_->unregisterMemReg(mr), 0);
+}
+
+TEST_F(RdmaContextDmabufTest,
+       RejectsWidenedRegistrationOverlappingLiveHugeTlbRange) {
+    constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+    void* raw = std::aligned_alloc(kHugePageSize, kHugePageSize);
+    ASSERT_NE(raw, nullptr);
+    struct FreeDeleter {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    std::unique_ptr<void, FreeDeleter> owner(raw);
+    const auto base = reinterpret_cast<uintptr_t>(raw);
+    fake_mr.host_page_alignment = kHugePageSize;
+    int detector_calls = 0;
+    context_->setHugeTlbRangeDetector(
+        [&](uintptr_t begin,
+            uintptr_t end) -> std::optional<RdmaContext::HugeTlbRange> {
+            ++detector_calls;
+            EXPECT_GE(begin, base);
+            EXPECT_LE(end, base + kHugePageSize);
+            EXPECT_LT(begin, end);
+            return RdmaContext::HugeTlbRange{base, base + kHugePageSize};
+        });
+    auto* first = static_cast<ibv_mr*>(context_->registerMemReg(
+        static_cast<char*>(raw) + 4096, 4096, IBV_ACCESS_LOCAL_WRITE));
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->addr, raw);
+    EXPECT_EQ(first->length, kHugePageSize);
+    EXPECT_EQ(detector_calls, 1);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 2);
+
+    // A disjoint caller range in the same huge page widens onto the same
+    // whole page and must be refused while the first MR is live.
+    EXPECT_EQ(context_->registerMemReg(static_cast<char*>(raw) + 8192, 4096,
+                                       IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(detector_calls, 1);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 2);
+
+    ASSERT_EQ(context_->unregisterMemReg(first), 0);
+    auto* second = static_cast<ibv_mr*>(context_->registerMemReg(
+        static_cast<char*>(raw) + 8192, 4096, IBV_ACCESS_LOCAL_WRITE));
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->addr, raw);
+    EXPECT_EQ(second->length, kHugePageSize);
+    EXPECT_EQ(detector_calls, 2);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 4);
+    EXPECT_EQ(context_->unregisterMemReg(second), 0);
+}
+
+TEST_F(RdmaContextDmabufTest,
+       RejectsHugeTlbSubviewOverlappingAlignedRegistration) {
+    constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+    void* raw = std::aligned_alloc(kHugePageSize, kHugePageSize);
+    ASSERT_NE(raw, nullptr);
+    struct FreeDeleter {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    std::unique_ptr<void, FreeDeleter> owner(raw);
+    const auto base = reinterpret_cast<uintptr_t>(raw);
+    fake_mr.host_page_alignment = kHugePageSize;
+    int detector_calls = 0;
+    context_->setHugeTlbRangeDetector(
+        [&](uintptr_t begin,
+            uintptr_t end) -> std::optional<RdmaContext::HugeTlbRange> {
+            ++detector_calls;
+            EXPECT_GE(begin, base);
+            EXPECT_LE(end, base + kHugePageSize);
+            EXPECT_LT(begin, end);
+            return RdmaContext::HugeTlbRange{base, base + kHugePageSize};
+        });
+    auto* aligned = static_cast<ibv_mr*>(
+        context_->registerMemReg(raw, kHugePageSize, IBV_ACCESS_LOCAL_WRITE));
+    ASSERT_NE(aligned, nullptr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+    EXPECT_EQ(detector_calls, 0);
+
+    // The aligned MR covers the whole huge page, so a later sub-view whose
+    // widened range overlaps it is refused before the widened retry.
+    EXPECT_EQ(context_->registerMemReg(static_cast<char*>(raw) + 4096, 4096,
+                                       IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(detector_calls, 1);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 2);
+
+    ASSERT_EQ(context_->unregisterMemReg(aligned), 0);
+    auto* view = static_cast<ibv_mr*>(context_->registerMemReg(
+        static_cast<char*>(raw) + 4096, 4096, IBV_ACCESS_LOCAL_WRITE));
+    ASSERT_NE(view, nullptr);
+    EXPECT_EQ(view->addr, raw);
+    EXPECT_EQ(view->length, kHugePageSize);
+    EXPECT_EQ(detector_calls, 2);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 4);
+    EXPECT_EQ(context_->unregisterMemReg(view), 0);
+}
+
+TEST_F(RdmaContextDmabufTest, ConcurrentHugeTlbSubviewsAdmitOnlyOne) {
+    constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+    void* raw = std::aligned_alloc(kHugePageSize, kHugePageSize);
+    ASSERT_NE(raw, nullptr);
+    struct FreeDeleter {
+        void operator()(void* ptr) const { std::free(ptr); }
+    };
+    std::unique_ptr<void, FreeDeleter> owner(raw);
+    const auto base = reinterpret_cast<uintptr_t>(raw);
+    fake_mr.host_page_alignment = kHugePageSize;
+    std::mutex detector_mutex;
+    std::condition_variable detector_cv;
+    int detector_calls = 0;
+    context_->setHugeTlbRangeDetector(
+        [&](uintptr_t begin,
+            uintptr_t end) -> std::optional<RdmaContext::HugeTlbRange> {
+            std::unique_lock<std::mutex> lock(detector_mutex);
+            ++detector_calls;
+            if (detector_calls == 2) {
+                detector_cv.notify_all();
+            } else {
+                detector_cv.wait_for(lock, std::chrono::seconds(5),
+                                     [&] { return detector_calls == 2; });
+            }
+            if (begin < base || end > base + kHugePageSize) return std::nullopt;
+            return RdmaContext::HugeTlbRange{base, base + kHugePageSize};
+        });
+    RdmaContext::MemReg results[2] = {nullptr, nullptr};
+    std::thread first([&] {
+        results[0] = context_->registerMemReg(static_cast<char*>(raw) + 4096,
+                                              4096, IBV_ACCESS_LOCAL_WRITE);
+    });
+    std::thread second([&] {
+        results[1] = context_->registerMemReg(static_cast<char*>(raw) + 8192,
+                                              4096, IBV_ACCESS_LOCAL_WRITE);
+    });
+    first.join();
+    second.join();
+    const int succeeded = (results[0] != nullptr) + (results[1] != nullptr);
+    EXPECT_EQ(succeeded, 1);
+    EXPECT_EQ(detector_calls, 2);
+    EXPECT_EQ(fake_mr.dereg_calls, 0);
+    for (auto* result : results) {
+        if (!result) continue;
+        auto* mr = static_cast<ibv_mr*>(result);
+        EXPECT_EQ(mr->addr, raw);
+        EXPECT_EQ(mr->length, kHugePageSize);
+        EXPECT_EQ(context_->unregisterMemReg(result), 0);
+    }
+    EXPECT_EQ(fake_mr.dereg_calls, 1);
+}
+
+TEST_F(RdmaContextDmabufTest, DoesNotRetryNonEINVALHostFailure) {
+    fake_mr.fail_reg_mr = true;
+    int detector_calls = 0;
+    context_->setHugeTlbRangeDetector(
+        [&](uintptr_t, uintptr_t) -> std::optional<RdmaContext::HugeTlbRange> {
+            ++detector_calls;
+            return RdmaContext::HugeTlbRange{0, 2 * 1024 * 1024};
+        });
+    EXPECT_EQ(context_->registerMemReg(host_buffer_.data(), 4096,
+                                       IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+    EXPECT_EQ(detector_calls, 0);
+}
+
+TEST_F(RdmaContextDmabufTest, HostEINVALOutsideHugeTlbIsNotWidened) {
+    fake_mr.host_page_alignment = 2 * 1024 * 1024;
+    EXPECT_EQ(context_->registerMemReg(host_buffer_.data() + 1, 2048,
+                                       IBV_ACCESS_LOCAL_WRITE),
+              nullptr);
+    EXPECT_EQ(fake_mr.reg_mr_calls, 1);
+}
+
+TEST(RdmaContextHugeTlbRangeTest, FindsEnclosingHugeTlbPages) {
+    constexpr uintptr_t kBase = 0x7f0000000000;
+    std::istringstream smaps(
+        "7f0000000000-7f0000200000 rw-s 00000000 00:01 123 /dev/hugepages/x\n"
+        "Size:               2048 kB\n"
+        "KernelPageSize:     2048 kB\n"
+        "MMUPageSize:        2048 kB\n");
+    auto range = RdmaContextTestPeer::enclosingHugeTlbRange(
+        smaps, kBase + 0x1000, kBase + 0x3000);
+    ASSERT_TRUE(range.has_value());
+    EXPECT_EQ(range->begin, kBase);
+    EXPECT_EQ(range->end, kBase + 0x200000);
+}
+
+TEST(RdmaContextHugeTlbRangeTest, IgnoresOrdinaryMapping) {
+    constexpr uintptr_t kBase = 0x7f0000000000;
+    std::istringstream smaps(
+        "7f0000000000-7f0000200000 rw-p 00000000 00:01 123 [heap]\n"
+        "Size:                  2048 kB\n"
+        "KernelPageSize:         4 kB\n"
+        "MMUPageSize:            4 kB\n");
+    EXPECT_FALSE(RdmaContextTestPeer::enclosingHugeTlbRange(
+                     smaps, kBase + 0x1000, kBase + 0x3000)
+                     .has_value());
+}
+
+TEST(RdmaContextHugeTlbRangeTest, RequiresEntireRangeInsideMapping) {
+    constexpr uintptr_t kBase = 0x7f0000000000;
+    std::istringstream smaps(
+        "7f0000000000-7f0000200000 rw-s 00000000 00:01 123 /dev/hugepages/x\n"
+        "KernelPageSize:     2048 kB\n");
+    EXPECT_FALSE(RdmaContextTestPeer::enclosingHugeTlbRange(
+                     smaps, kBase + 0x1ff000, kBase + 0x201000)
+                     .has_value());
+}
+
+TEST(RdmaContextHugeTlbRangeTest, SkipsAlreadyAlignedWholePage) {
+    constexpr uintptr_t kBase = 0x7f0000000000;
+    std::istringstream smaps(
+        "7f0000000000-7f0000200000 rw-s 00000000 00:01 123 /dev/hugepages/x\n"
+        "KernelPageSize:     2048 kB\n");
+    EXPECT_FALSE(RdmaContextTestPeer::enclosingHugeTlbRange(smaps, kBase,
+                                                            kBase + 0x200000)
+                     .has_value());
 }
 
 TEST_F(RdmaContextDmabufTest, PlatformWithoutExportTakesThePlainPath) {

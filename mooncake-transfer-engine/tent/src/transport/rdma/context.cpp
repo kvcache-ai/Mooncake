@@ -24,10 +24,14 @@
 #include <infiniband/shca_17b_types.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <cstdlib>
@@ -500,6 +504,10 @@ void RdmaContext::cleanupResources() {
         }
         mr_set_.clear();
         dmabuf_mr_set_.clear();
+        hugetlb_widened_ranges_.clear();
+        host_mr_ranges_.clear();
+        host_reg_inflight_.clear();
+        hugetlb_widen_inflight_.clear();
     }
     for (auto& entry : cq_list_) {
         delete entry;
@@ -568,6 +576,54 @@ int RdmaContext::resume() {
                                            std::memory_order_relaxed)
                ? 0
                : -1;
+}
+
+std::optional<RdmaContext::HugeTlbRange> RdmaContext::enclosingHugeTlbRange(
+    uintptr_t begin, uintptr_t end) {
+    std::ifstream smaps("/proc/self/smaps");
+    if (!smaps.is_open()) return std::nullopt;
+    return findEnclosingHugeTlbRange(smaps, begin, end);
+}
+
+std::optional<RdmaContext::HugeTlbRange> RdmaContext::findEnclosingHugeTlbRange(
+    std::istream& smaps, uintptr_t begin, uintptr_t end) {
+    const long base_page_raw = sysconf(_SC_PAGESIZE);
+    if (base_page_raw <= 0 || begin >= end) return std::nullopt;
+    const size_t base_page = static_cast<size_t>(base_page_raw);
+    std::string line;
+    while (std::getline(smaps, line)) {
+        unsigned long vma_begin = 0;
+        unsigned long vma_end = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx", &vma_begin, &vma_end) != 2)
+            continue;
+        if (begin < vma_begin || end > vma_end) continue;
+
+        size_t page_size = 0;
+        while (std::getline(smaps, line)) {
+            unsigned long next_begin = 0;
+            unsigned long next_end = 0;
+            if (std::sscanf(line.c_str(), "%lx-%lx", &next_begin, &next_end) ==
+                2)
+                break;
+            unsigned long kb = 0;
+            if (std::sscanf(line.c_str(), "KernelPageSize: %lu kB", &kb) == 1 &&
+                kb > 0) {
+                page_size = static_cast<size_t>(kb) * 1024;
+                break;
+            }
+        }
+        if (page_size <= base_page) return std::nullopt;
+        const uintptr_t mask = page_size - 1;
+        const uintptr_t aligned_begin = begin & ~mask;
+        if (end > std::numeric_limits<uintptr_t>::max() - mask)
+            return std::nullopt;
+        const uintptr_t aligned_end = (end + mask) & ~mask;
+        if (aligned_begin < vma_begin || aligned_end > vma_end)
+            return std::nullopt;
+        if (aligned_begin == begin && aligned_end == end) return std::nullopt;
+        return HugeTlbRange{aligned_begin, aligned_end};
+    }
+    return std::nullopt;
 }
 
 RdmaContext::MemReg RdmaContext::registerMemReg(
@@ -724,17 +780,148 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         memory_type == MTYPE_TPU)
         return nullptr;
 
-    // Standard CPU memory registration
+    // Standard CPU memory registration. ibv_fork_init() makes ibv_reg_mr()
+    // run MADV_DONTFORK over the registered range; a HugeTLB VMA cannot be
+    // split inside a huge page, so a sub-view fails with EINVAL. Retry once
+    // with the enclosing huge pages, like the classic RDMA transport, while
+    // the published descriptor keeps the caller's range.
+    //
+    // A widened MR covers whole huge pages, and ibv_dereg_mr() restores fork
+    // state over the full MR range. Overlapping another live HugeTLB MR would
+    // therefore make the still-registered range fork-visible. Reject overlap
+    // with live widened ranges and with plain host or widened registrations in
+    // flight, so a batch registering two views of one huge page concurrently
+    // admits at most one.
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(addr);
+    const bool has_range =
+        length > 0 && begin <= std::numeric_limits<uintptr_t>::max() - length;
+    const uintptr_t end = has_range ? begin + length : 0;
+    auto overlaps = [](uintptr_t a_begin, uintptr_t a_end, uintptr_t b_begin,
+                       uintptr_t b_end) {
+        return a_begin < b_end && b_begin < a_end;
+    };
+    auto overlapsWidenedLocked = [&](uintptr_t range_begin,
+                                     uintptr_t range_end) {
+        auto next = hugetlb_widened_ranges_.upper_bound(range_begin);
+        if (next != hugetlb_widened_ranges_.end() && next->first < range_end)
+            return true;
+        if (next != hugetlb_widened_ranges_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->second > range_begin) return true;
+        }
+        return false;
+    };
+    auto overlapsInflightLocked =
+        [&](const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges,
+            uintptr_t range_begin, uintptr_t range_end) {
+            for (const auto& range : ranges) {
+                if (overlaps(range.first, range.second, range_begin, range_end))
+                    return true;
+            }
+            return false;
+        };
+    auto removeInflightLocked =
+        [](std::vector<std::pair<uintptr_t, uintptr_t>>& ranges,
+           uintptr_t range_begin, uintptr_t range_end) {
+            auto it = std::find(ranges.begin(), ranges.end(),
+                                std::make_pair(range_begin, range_end));
+            if (it != ranges.end()) ranges.erase(it);
+        };
+
+    if (has_range) {
+        std::lock_guard<std::mutex> lock(mr_set_mutex_);
+        if (overlapsWidenedLocked(begin, end) ||
+            overlapsInflightLocked(hugetlb_widen_inflight_, begin, end)) {
+            LOG(ERROR)
+                << "HugeTLB registration at " << addr << " (" << length
+                << " bytes) overlaps a live HugeTLB registration. A "
+                   "HugeTLB-backed mapping can be registered only once; "
+                   "register the mapping itself or unregister the earlier "
+                   "registration first.";
+            errno = EINVAL;
+            return nullptr;
+        }
+        host_reg_inflight_.emplace_back(begin, end);
+    }
+
+    errno = 0;
     ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
+    int reg_errno = errno;
+    {
+        std::lock_guard<std::mutex> lock(mr_set_mutex_);
+        if (has_range) removeInflightLocked(host_reg_inflight_, begin, end);
+        if (entry) {
+            mr_set_.insert(entry);
+            if (has_range) host_mr_ranges_[entry] = {begin, end};
+        }
+    }
+    if (!entry && reg_errno == EINVAL && has_range) {
+        auto widened = huge_tlb_range_detector_
+                           ? huge_tlb_range_detector_(begin, end)
+                           : enclosingHugeTlbRange(begin, end);
+        if (widened && widened->begin < widened->end &&
+            (widened->begin != begin || widened->end != end)) {
+            const uintptr_t wide_begin = widened->begin;
+            const uintptr_t wide_end = widened->end;
+            bool conflict = false;
+            {
+                std::lock_guard<std::mutex> lock(mr_set_mutex_);
+                conflict = overlapsWidenedLocked(wide_begin, wide_end) ||
+                           overlapsInflightLocked(hugetlb_widen_inflight_,
+                                                  wide_begin, wide_end) ||
+                           overlapsInflightLocked(host_reg_inflight_,
+                                                  wide_begin, wide_end);
+                if (!conflict) {
+                    for (const auto& host_mr : host_mr_ranges_) {
+                        if (overlaps(host_mr.second.first,
+                                     host_mr.second.second, wide_begin,
+                                     wide_end)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (!conflict)
+                    hugetlb_widen_inflight_.emplace_back(wide_begin, wide_end);
+            }
+            if (conflict) {
+                LOG(ERROR)
+                    << "HugeTLB registration at " << addr << " (" << length
+                    << " bytes) widens to ["
+                    << reinterpret_cast<void*>(wide_begin) << ", "
+                    << reinterpret_cast<void*>(wide_end)
+                    << "), which overlaps a live HugeTLB registration. A "
+                       "HugeTLB-backed mapping can be registered only once; "
+                       "register the mapping itself or unregister the earlier "
+                       "registration first.";
+                errno = reg_errno;
+                return nullptr;
+            }
+            VLOG(1) << "Widening HugeTLB memory registration from " << addr
+                    << " (" << length << " bytes) to ["
+                    << reinterpret_cast<void*>(wide_begin) << ", "
+                    << reinterpret_cast<void*>(wide_end) << ")";
+            errno = 0;
+            entry = verbs_.ibv_reg_mr_default(
+                native_pd_, reinterpret_cast<void*>(wide_begin),
+                wide_end - wide_begin, access);
+            reg_errno = errno;
+            std::lock_guard<std::mutex> lock(mr_set_mutex_);
+            removeInflightLocked(hugetlb_widen_inflight_, wide_begin, wide_end);
+            if (entry) {
+                mr_set_.insert(entry);
+                hugetlb_widened_ranges_.emplace(wide_begin, wide_end);
+                host_mr_ranges_[entry] = {wide_begin, wide_end};
+            }
+        }
+    }
     if (!entry) {
-        const void* end = static_cast<const char*>(addr) + length;
+        errno = reg_errno;
+        const void* addr_end = static_cast<const char*>(addr) + length;
         PLOG(ERROR) << "Failed to register memory from " << addr << " to "
-                    << end << " in RDMA device " << device_name_;
+                    << addr_end << " in RDMA device " << device_name_;
         return nullptr;
     }
-    mr_set_mutex_.lock();
-    mr_set_.insert(entry);
-    mr_set_mutex_.unlock();
     return entry;
 }
 
@@ -772,9 +959,23 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     // reading entry->addr/entry->length afterwards is a use-after-free.
     void* region_addr = entry->addr;
     size_t region_length = entry->length;
+    const uintptr_t region_begin = reinterpret_cast<uintptr_t>(region_addr);
+    const bool region_in_range =
+        region_length > 0 &&
+        region_begin <= std::numeric_limits<uintptr_t>::max() - region_length;
+    bool widened_entry = false;
+    bool host_entry = false;
     mr_set_mutex_.lock();
     mr_set_.erase(entry);
     const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
+    if (!is_dmabuf) {
+        host_entry = host_mr_ranges_.count(entry) != 0;
+        if (region_in_range) {
+            auto it = hugetlb_widened_ranges_.find(region_begin);
+            widened_entry = it != hugetlb_widened_ranges_.end() &&
+                            it->second == region_begin + region_length;
+        }
+    }
     mr_set_mutex_.unlock();
 
     if (verbs_.ibv_dereg_mr(entry)) {
@@ -782,6 +983,20 @@ int RdmaContext::unregisterMemReg(MemReg id) {
         LOG(ERROR) << "Failed to unregister memory from " << region_addr
                    << " to " << end << " in RDMA device " << device_name_;
         return -1;
+    }
+    if (host_entry || widened_entry) {
+        // Keep the range blocked until deregistration actually succeeds: a
+        // failed ibv_dereg_mr leaves the MR live.
+        mr_set_mutex_.lock();
+        if (host_entry) host_mr_ranges_.erase(entry);
+        if (widened_entry) {
+            auto it = hugetlb_widened_ranges_.find(region_begin);
+            if (it != hugetlb_widened_ranges_.end() &&
+                it->second == region_begin + region_length) {
+                hugetlb_widened_ranges_.erase(it);
+            }
+        }
+        mr_set_mutex_.unlock();
     }
     // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
     // `addr`, not a host VMA, so there is no fork state to restore.

@@ -23,12 +23,17 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "cq.h"
 #include "params.h"
@@ -100,12 +105,19 @@ class RdmaContext {
    public:
     using MemReg = void *;
 
+    struct HugeTlbRange {
+        uintptr_t begin = 0;
+        uintptr_t end = 0;
+    };
+
     // Registers [addr, addr+length). Device memory that the platform can
     // export as a dma-buf is registered with ibv_reg_dmabuf_mr when the verbs
     // library provides it, so the NIC targets device memory directly;
-    // everything else goes through ibv_reg_mr. Returns nullptr on failure
-    // (including a failed dma-buf registration of an exportable buffer, which
-    // makes the caller drop RDMA for that buffer and stage instead).
+    // everything else goes through ibv_reg_mr. A host sub-range inside a
+    // HugeTLB mapping is retried widened to its enclosing huge pages when
+    // ibv_reg_mr returns EINVAL. Returns nullptr on failure (including a
+    // failed dma-buf registration of an exportable buffer, which makes the
+    // caller drop RDMA for that buffer and stage instead).
     // A shared export is borrowed; its owner closes it after all NICs finish.
     // An empty shared export skips export and uses the ordinary MR path.
     MemReg registerMemReg(void *addr, size_t length, int access,
@@ -125,6 +137,13 @@ class RdmaContext {
         std::function<Status(void *, size_t, DmabufExport &)>;
     void setDmabufExporter(DmabufExporter exporter) {
         dmabuf_exporter_ = std::move(exporter);
+    }
+
+    // Hook used by tests to replace /proc/self/smaps HugeTLB detection.
+    using HugeTlbRangeDetector = std::function<std::optional<HugeTlbRange>(
+        uintptr_t begin, uintptr_t end)>;
+    void setHugeTlbRangeDetector(HugeTlbRangeDetector detector) {
+        huge_tlb_range_detector_ = std::move(detector);
     }
 
     // Warm up RDMA MR registration by temporarily registering/deregistering.
@@ -251,6 +270,11 @@ class RdmaContext {
     // way.
     static void initForkCompatibility(const IbvSymbols &verbs);
 
+    static std::optional<HugeTlbRange> enclosingHugeTlbRange(uintptr_t begin,
+                                                             uintptr_t end);
+    static std::optional<HugeTlbRange> findEnclosingHugeTlbRange(
+        std::istream &smaps, uintptr_t begin, uintptr_t end);
+
     int openDevice(const std::string &device_name, uint8_t port);
     // Decode one ibv_query_port result into active_speed_/active_width_.
     void recordPortSpeed(const ibv_port_attr &port_attr);
@@ -310,7 +334,20 @@ class RdmaContext {
     // unregisterMemReg must not madvise() their range. Guarded by
     // mr_set_mutex_.
     std::unordered_set<ibv_mr *> dmabuf_mr_set_;
+    // Live widened HugeTLB host MR ranges (begin -> end), all live plain host
+    // MRs keyed by MR pointer, and short-lived reservations for plain host and
+    // widened registrations in flight. A widened MR covers whole huge pages,
+    // and ibv_dereg_mr() restores fork state over that full range; overlapping
+    // another live HugeTLB MR would therefore make the still-registered range
+    // fork-visible. These are guarded by mr_set_mutex_, which is never held
+    // across ibv_reg_mr().
+    std::map<uintptr_t, uintptr_t> hugetlb_widened_ranges_;
+    std::unordered_map<ibv_mr *, std::pair<uintptr_t, uintptr_t>>
+        host_mr_ranges_;
+    std::vector<std::pair<uintptr_t, uintptr_t>> host_reg_inflight_;
+    std::vector<std::pair<uintptr_t, uintptr_t>> hugetlb_widen_inflight_;
     DmabufExporter dmabuf_exporter_;
+    HugeTlbRangeDetector huge_tlb_range_detector_;
 
     std::shared_ptr<EndpointStore> endpoint_store_;
     std::vector<RdmaCQ *> cq_list_;
