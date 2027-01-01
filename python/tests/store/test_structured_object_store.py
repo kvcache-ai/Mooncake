@@ -6557,6 +6557,15 @@ def test_materialize_ranges_batch_shares_one_transfer(monkeypatch) -> None:
 @pytest.mark.parametrize("payloads", [(b"abcdef",), (b"ab", b"cdef")])
 def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch, payloads) -> None:
     monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", 2)
+    prepare = sos._prepare_member_ranges
+    planned = []
+
+    def track_plans(*args, **kwargs):
+        plans = prepare(*args, **kwargs)
+        planned.extend(plans.values())
+        return plans
+
+    monkeypatch.setattr(sos, "_prepare_member_ranges", track_plans)
     store, transfer = make_transfer()
     requests = []
     buffers = []
@@ -6581,6 +6590,8 @@ def test_materialize_ranges_batch_splits_at_range_budget(monkeypatch, payloads) 
         for *_, sizes in store.get_into_ranges_requests
     ] == [2, 1]
     assert b"".join(buf.raw for buf in buffers) == b"ace"
+    # Only the three submitted bytes should have physical plans.
+    assert sum(sum(column) for plan in planned for column in plan.sizes) == 3
 
 
 def test_materialize_ranges_into_still_rejects_empty_ranges() -> None:
@@ -6675,7 +6686,11 @@ def test_materialize_ranges_into_rejects_an_unrequested_destination() -> None:
         )
 
 
-def test_materialize_ranges_batch_rejects_overlap_across_objects() -> None:
+@pytest.mark.parametrize("budget", [1, 2])
+def test_materialize_ranges_batch_rejects_overlap_across_objects(
+    monkeypatch, budget
+) -> None:
+    monkeypatch.setattr(sos, "MAX_MATRIX_RANGES", budget)
     store, transfer = make_transfer()
     left = transfer.put_structured_object(structured_payload(payload=bytes(range(8))))
     right = transfer.put_structured_object(
