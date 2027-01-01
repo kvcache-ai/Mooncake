@@ -40,9 +40,30 @@
 
 #include "tent/common/config.h"
 #include "tent/runtime/platform.h"
+#include "../../src/platform/xpu/xpu_sycl_backend.h"
 
 namespace mooncake {
 namespace tent {
+class XpuSyclBackendTestPeer {
+   public:
+    static bool supportsHostPrepare() {
+#ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
+        auto &be = XpuSyclBackend::instance();
+        be.init();
+        std::shared_lock<std::shared_mutex> lock(be.mu_);
+        return be.contexts_.size() == 1 &&
+               be.contexts_[0].get_backend() ==
+                   sycl::backend::ext_oneapi_level_zero;
+#else
+        return false;
+#endif
+    }
+    static void failNextHostRelease() {
+        XpuSyclBackend::instance().fail_next_host_release_.store(
+            true, std::memory_order_release);
+    }
+};
+
 namespace {
 
 constexpr size_t kChunk = 64ul << 10;  // 64 KiB
@@ -352,6 +373,72 @@ TEST_F(XpuTransportTest, ReRegistrationPublishesDistinctIpcAttribute) {
     ASSERT_TRUE(transport_.removeMemoryBuffer(desc).ok());
 
     loader_->free(dev, kChunk);
+}
+
+TEST_F(XpuTransportTest, HostPrepareOverlapAndUninstallRetry) {
+    MemoryOptions host_opts;
+    host_opts.location = "cpu:0";
+    void *host = nullptr;
+    ASSERT_TRUE(loader_->allocate(&host, 2 * kChunk, host_opts).ok());
+    ASSERT_NE(host, nullptr);
+
+    MemoryOptions internal_opts;
+    internal_opts.internal = true;
+
+    BufferDesc desc;
+    desc.addr = reinterpret_cast<uint64_t>(host);
+    desc.length = kChunk;
+    desc.location = "cpu:0";
+    ASSERT_TRUE(transport_.addMemoryBuffer(desc, internal_opts).ok());
+
+    if (XpuSyclBackendTestPeer::supportsHostPrepare()) {
+        EXPECT_TRUE(transport_.tracksLocalBuffer(desc));
+
+        // Overlapping non-identical registration falls back without disturbing
+        // the outer DMA-prepared range.
+        BufferDesc overlap = desc;
+        overlap.length = kChunk / 2;
+        ASSERT_TRUE(transport_.addMemoryBuffer(overlap, internal_opts).ok());
+        EXPECT_FALSE(transport_.tracksLocalBuffer(overlap));
+        ASSERT_TRUE(transport_.removeMemoryBuffer(overlap).ok());
+        EXPECT_TRUE(transport_.tracksLocalBuffer(desc));
+
+        // A failed host release during uninstall() reports the error and keeps
+        // the entry retryable until a subsequent uninstall() (or destructor)
+        // succeeds.
+        XpuSyclBackendTestPeer::failNextHostRelease();
+        EXPECT_FALSE(transport_.uninstall().ok());
+        EXPECT_TRUE(transport_.tracksLocalBuffer(desc));
+        EXPECT_TRUE(loader_->free(host, 2 * kChunk).IsInvalidArgument());
+
+        EXPECT_TRUE(transport_.uninstall().ok());
+        EXPECT_FALSE(transport_.tracksLocalBuffer(desc));
+        EXPECT_TRUE(loader_->free(host, 2 * kChunk).ok());
+
+        // Destructor also retries cleanup after a failed explicit uninstall().
+        void *host2 = nullptr;
+        ASSERT_TRUE(loader_->allocate(&host2, kChunk, host_opts).ok());
+        auto local_xport = std::make_unique<XpuTransport>();
+        std::string segment = "local-retry";
+        ASSERT_TRUE(
+            local_xport->install(segment, nullptr, nullptr, nullptr).ok());
+        BufferDesc desc2;
+        desc2.addr = reinterpret_cast<uint64_t>(host2);
+        desc2.length = kChunk;
+        desc2.location = "cpu:0";
+        ASSERT_TRUE(local_xport->addMemoryBuffer(desc2, internal_opts).ok());
+        EXPECT_TRUE(local_xport->tracksLocalBuffer(desc2));
+
+        XpuSyclBackendTestPeer::failNextHostRelease();
+        EXPECT_FALSE(local_xport->uninstall().ok());
+        EXPECT_TRUE(loader_->free(host2, kChunk).IsInvalidArgument());
+        local_xport.reset();
+        EXPECT_TRUE(loader_->free(host2, kChunk).ok());
+    } else {
+        EXPECT_FALSE(transport_.tracksLocalBuffer(desc));
+        EXPECT_TRUE(transport_.uninstall().ok());
+        EXPECT_TRUE(loader_->free(host, 2 * kChunk).ok());
+    }
 }
 
 }  // namespace

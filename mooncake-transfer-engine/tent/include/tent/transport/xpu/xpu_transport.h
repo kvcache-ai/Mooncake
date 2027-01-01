@@ -167,6 +167,8 @@ class XpuTransport : public Transport {
 
     Status removeMemoryBuffer(BufferDesc &desc) override;
 
+    bool tracksLocalBuffer(const BufferDesc &desc) const override;
+
     const char *getName() const override { return "xpu"; }
 
     // USM pointer resolution, Level Zero IPC mappings, and pooled per-sub-batch
@@ -261,6 +263,7 @@ class XpuTransport : public Transport {
    private:
     bool installed_;
     bool ipc_enabled_;
+    bool host_register_{false};
     std::string local_segment_name_;
     std::string machine_id_;
     std::string pid_namespace_;
@@ -268,6 +271,13 @@ class XpuTransport : public Transport {
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Config> conf_;
     XpuPlatform *platform_;
+
+    struct HostRange {
+        uint64_t addr;
+        size_t length;
+    };
+    mutable std::mutex host_lock_;
+    std::vector<HostRange> prepared_host_buffers_;
 
     // Distinguishes successive registrations of the same allocation in the
     // published attribute, so a peer never mistakes a re-registered buffer

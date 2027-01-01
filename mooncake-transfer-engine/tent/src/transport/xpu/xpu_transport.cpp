@@ -180,9 +180,19 @@ bool rangeWithin(uint64_t addr, uint64_t length, uint64_t base, uint64_t size) {
 }  // namespace
 
 XpuTransport::XpuTransport()
-    : installed_(false), ipc_enabled_(false), platform_(nullptr) {}
+    : installed_(false),
+      ipc_enabled_(false),
+      host_register_(false),
+      platform_(nullptr) {}
 
-XpuTransport::~XpuTransport() { uninstall(); }
+XpuTransport::~XpuTransport() {
+    auto status = uninstall();
+    if (!status.ok()) {
+        LOG(WARNING) << "XpuTransport: teardown left unreleased host DMA "
+                        "buffers: "
+                     << status.ToString();
+    }
+}
 
 Status XpuTransport::install(std::string &local_segment_name,
                              std::shared_ptr<ControlService> metadata,
@@ -194,8 +204,8 @@ Status XpuTransport::install(std::string &local_segment_name,
     }
     // Bind to the concrete XpuPlatform (as NVLinkTransport binds to
     // CudaPlatform); every device operation is driven through it.
-    platform_ = dynamic_cast<XpuPlatform *>(&Platform::getLoader());
-    if (!platform_) {
+    auto *platform = dynamic_cast<XpuPlatform *>(&Platform::getLoader());
+    if (!platform) {
         return Status::InvalidArgument(
             "XPU transport requires the XpuPlatform to be active" LOC_MARK);
     }
@@ -204,6 +214,7 @@ Status XpuTransport::install(std::string &local_segment_name,
     local_topology_ = local_topology;
     conf_ = conf;
     ipc_enabled_ = !(conf && conf->get("transports/xpu/disable_ipc", false));
+    host_register_ = conf && conf->get("transports/xpu/host_register", false);
     if (metadata_) {
         auto local = metadata_->segmentManager().getLocal();
         if (local) machine_id_ = local->machine_id;
@@ -211,7 +222,11 @@ Status XpuTransport::install(std::string &local_segment_name,
     pid_namespace_ = pidNamespace();
     ipc_generation_ = bootTimeNs();
     stop_watcher_ = false;
-    installed_ = true;
+    {
+        std::lock_guard<std::mutex> host_lock(host_lock_);
+        platform_ = platform;
+        installed_ = true;
+    }
     // Executes same-host copies only: the device<->host staging hop, the
     // intra-node device<->device copy (same XPU, or PCIe P2P between two XPUs
     // with peer access; the platform bounces through host memory otherwise),
@@ -246,10 +261,40 @@ Status XpuTransport::uninstall() {
         watcher_wakeup_fd_ = -1;
         imports.clear();  // closes the mappings outside imports_lock_
         metadata_.reset();
-        platform_ = nullptr;
+        local_topology_.reset();
+        conf_.reset();
+        std::lock_guard<std::mutex> host_lock(host_lock_);
         installed_ = false;
     }
-    return Status::OK();
+    Status first_error = Status::OK();
+    {
+        std::lock_guard<std::mutex> host_lock(host_lock_);
+        for (auto it = prepared_host_buffers_.begin();
+             it != prepared_host_buffers_.end();) {
+            if (!platform_) {
+                first_error = Status::InternalError(
+                    "XPU platform unavailable to release prepared host "
+                    "buffer" LOC_MARK);
+                break;
+            }
+            auto status = platform_->releaseHost(
+                reinterpret_cast<void *>(it->addr), it->length);
+            if (!status.ok()) {
+                LOG(WARNING)
+                    << "XpuTransport: failed to release prepared host buffer "
+                    << reinterpret_cast<void *>(it->addr) << " (" << it->length
+                    << " bytes) during uninstall: " << status.ToString();
+                if (first_error.ok()) first_error = status;
+                ++it;
+                continue;
+            }
+            it = prepared_host_buffers_.erase(it);
+        }
+        if (prepared_host_buffers_.empty() && !installed_) {
+            platform_ = nullptr;
+        }
+    }
+    return first_error;
 }
 
 Status XpuTransport::allocateSubBatch(SubBatchRef &batch, size_t max_size) {
@@ -411,6 +456,38 @@ Status XpuTransport::addMemoryBuffer(BufferDesc &desc,
                   TransportType::XPU) == desc.transports.end()) {
         desc.transports.push_back(TransportType::XPU);
     }
+    // Prepare TENT's internal host staging pools (and caller host buffers when
+    // `transports/xpu/host_register` is opted into) for Level Zero DMA so
+    // VRAM<->DRAM copies avoid driver bounce buffers. Best-effort: if the
+    // backend does not use host imports or the import fails, copies still run
+    // through ordinary pageable memory.
+    if (location.type() != "xpu" && (options.internal || host_register_)) {
+        std::lock_guard<std::mutex> host_lock(host_lock_);
+        if (installed_ && platform_) {
+            const bool already_prepared = std::any_of(
+                prepared_host_buffers_.begin(), prepared_host_buffers_.end(),
+                [&](const HostRange &entry) {
+                    return entry.addr == desc.addr &&
+                           entry.length == desc.length;
+                });
+            if (!already_prepared) {
+                prepared_host_buffers_.reserve(prepared_host_buffers_.size() +
+                                               1);
+                const auto prep = platform_->prepareHost(
+                    reinterpret_cast<void *>(desc.addr), desc.length);
+                if (prep == XpuPlatform::HostPrepareStatus::kPrepared) {
+                    prepared_host_buffers_.push_back({desc.addr, desc.length});
+                } else if (prep == XpuPlatform::HostPrepareStatus::kFailed) {
+                    LOG_FIRST_N(WARNING, 1)
+                        << "XpuTransport: failed to prepare host buffer "
+                        << reinterpret_cast<void *>(desc.addr) << " ("
+                        << desc.length
+                        << " bytes) for DMA; copies will use pageable host "
+                           "memory";
+                }
+            }
+        }
+    }
     // Publish the Level Zero IPC handle of an XPU buffer so a peer process on
     // this host can map it (prepareRemoteBuffer). The handle stays valid until
     // the allocation is freed. desc.addr/length are left as registered -- the
@@ -444,6 +521,24 @@ Status XpuTransport::addMemoryBuffer(BufferDesc &desc,
 }
 
 Status XpuTransport::removeMemoryBuffer(BufferDesc &desc) {
+    {
+        std::lock_guard<std::mutex> host_lock(host_lock_);
+        if (platform_) {
+            for (auto it = prepared_host_buffers_.begin();
+                 it != prepared_host_buffers_.end(); ++it) {
+                if (it->addr != desc.addr || it->length != desc.length)
+                    continue;
+                auto status = platform_->releaseHost(
+                    reinterpret_cast<void *>(desc.addr), desc.length);
+                if (!status.ok()) return status;
+                prepared_host_buffers_.erase(it);
+                if (prepared_host_buffers_.empty() && !installed_) {
+                    platform_ = nullptr;
+                }
+                break;
+            }
+        }
+    }
     // Keep buffer metadata consistent with addMemoryBuffer by dropping the tag.
     desc.transports.erase(
         std::remove(desc.transports.begin(), desc.transports.end(),
@@ -451,6 +546,15 @@ Status XpuTransport::removeMemoryBuffer(BufferDesc &desc) {
         desc.transports.end());
     desc.transport_attrs.erase(TransportType::XPU);
     return Status::OK();
+}
+
+bool XpuTransport::tracksLocalBuffer(const BufferDesc &desc) const {
+    std::lock_guard<std::mutex> host_lock(host_lock_);
+    return std::any_of(
+        prepared_host_buffers_.begin(), prepared_host_buffers_.end(),
+        [&](const HostRange &entry) {
+            return entry.addr == desc.addr && entry.length == desc.length;
+        });
 }
 
 bool XpuTransport::sharesHost(SegmentID target_id, const SegmentDesc &segment,
