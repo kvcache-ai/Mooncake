@@ -679,6 +679,41 @@ TEST_F(OffsetAllocatorTest,
     EXPECT_EQ(allocator->getLargestFreeRegion(), maximum_free_region);
 }
 
+TEST_F(OffsetAllocatorTest,
+       LargestFreeRegionHintRecoversAfterMetadataCapacityExhaustion) {
+    constexpr uint32 ALLOCATOR_SIZE = 4096;
+    constexpr uint32 MAX_ALLOCS = 4;
+    constexpr uint32 BLOCK_SIZE = 64;
+    auto allocator =
+        OffsetAllocator::create(0, ALLOCATOR_SIZE, MAX_ALLOCS, MAX_ALLOCS);
+
+    auto a1 = allocator->allocate(BLOCK_SIZE);
+    auto a2 = allocator->allocate(BLOCK_SIZE);
+    auto a3 = allocator->allocate(BLOCK_SIZE);
+    ASSERT_TRUE(a1.has_value());
+    ASSERT_TRUE(a2.has_value());
+    ASSERT_TRUE(a3.has_value());
+
+    ASSERT_FALSE(allocator->allocate(BLOCK_SIZE).has_value());
+    ASSERT_EQ(allocator->getLargestFreeRegion(), 0);
+    ASSERT_TRUE(isLargestFreeRegionHintTightened(allocator));
+
+    // Freeing a1 without merging keeps node capacity exhausted.
+    a1.reset();
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 0);
+
+    // Freeing a2 merges [0, 64) + [64, 128), releasing a metadata node so the
+    // pre-existing [192, 4096) free region becomes allocatable again.
+    a2.reset();
+    const uint64_t actual_largest =
+        allocator->storageReport().largestFreeRegion;
+    EXPECT_GT(actual_largest, 2 * BLOCK_SIZE);
+    EXPECT_EQ(allocator->getLargestFreeRegion(), actual_largest);
+
+    auto large = allocator->allocate(1024);
+    EXPECT_TRUE(large.has_value());
+}
+
 TEST_F(OffsetAllocatorTest, ImpossibleAllocationDoesNotAcquireMutex) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;
     constexpr uint32 MAX_ALLOCS = 1000;
