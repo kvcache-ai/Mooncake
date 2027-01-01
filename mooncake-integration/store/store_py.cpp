@@ -3641,6 +3641,13 @@ NB_MODULE(_store, m) {
              [](MooncakeStorePyWrapper &self, const std::string &protocol,
                 const std::string &device_name,
                 size_t mount_segment_size = 1024 * 1024 * 16) {
+                 // init_all() creates the native client, so only a missing
+                 // store_ is invalid here; is_client_initialized() is false
+                 // until this call succeeds.
+                 if (!self.store_) {
+                     LOG(ERROR) << "Client is not initialized";
+                     return to_py_ret(ErrorCode::INVALID_PARAMS);
+                 }
                  return self.store_->initAll(protocol, device_name,
                                              mount_segment_size);
              })
@@ -3666,6 +3673,10 @@ NB_MODULE(_store, m) {
              py::arg("grace_period_seconds") = 0)
         .def("alloc_from_mem_pool",
              [](MooncakeStorePyWrapper &self, size_t size) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "Client is not initialized";
+                     return static_cast<uint64_t>(0);
+                 }
                  py::gil_scoped_release release;
                  return self.store_->alloc_from_mem_pool(size);
              })
@@ -3818,6 +3829,10 @@ NB_MODULE(_store, m) {
         .def(
             "get_buffer",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::shared_ptr<BufferHandle>(nullptr);
+                }
                 py::gil_scoped_release release;
                 return self.store_->get_buffer(key);
             },
@@ -3826,6 +3841,11 @@ NB_MODULE(_store, m) {
             "batch_get_buffer",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<std::shared_ptr<BufferHandle>>(
+                        keys.size(), nullptr);
+                }
                 py::gil_scoped_release release;
                 return self.store_->batch_get_buffer(keys);
             },
@@ -3834,6 +3854,10 @@ NB_MODULE(_store, m) {
             "remove",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 py::gil_scoped_release release;
                 return self.store_->remove(key, force);
             },
@@ -3844,6 +3868,11 @@ NB_MODULE(_store, m) {
             "remove_by_regex",
             [](MooncakeStorePyWrapper &self, const std::string &str,
                bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->removeByRegex(str, force);
             },
@@ -3876,6 +3905,11 @@ NB_MODULE(_store, m) {
         .def(
             "remove_all",
             [](MooncakeStorePyWrapper &self, bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return static_cast<long>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->removeAll(force);
             },
@@ -3886,6 +3920,11 @@ NB_MODULE(_store, m) {
             "batch_remove",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys, bool force) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->batchRemove(keys, force);
             },
@@ -3896,6 +3935,10 @@ NB_MODULE(_store, m) {
             "is_exist",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                const ExistOptions &options) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 py::gil_scoped_release release;
                 return self.store_->isExist(key, options);
             },
@@ -3910,6 +3953,11 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const ExistOptions &options) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->batchIsExist(keys, options);
             },
@@ -3922,6 +3970,10 @@ NB_MODULE(_store, m) {
         .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 py::gil_scoped_release release;
                 return self.store_->probeKey(key);
             },
@@ -3984,6 +4036,11 @@ NB_MODULE(_store, m) {
              "2 if master unreachable.")
         .def("get_size",
              [](MooncakeStorePyWrapper &self, const std::string &key) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "Client is not initialized";
+                     return static_cast<int64_t>(
+                         to_py_ret(ErrorCode::INVALID_PARAMS));
+                 }
                  py::gil_scoped_release release;
                  return self.store_->getSize(key);
              })
@@ -4277,6 +4334,10 @@ NB_MODULE(_store, m) {
             "register_buffer",
             [](MooncakeStorePyWrapper &self, uintptr_t buffer_ptr,
                size_t size) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Register memory buffer for RDMA operations
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
                 py::gil_scoped_release release;
@@ -4287,6 +4348,10 @@ NB_MODULE(_store, m) {
         .def(
             "unregister_buffer",
             [](MooncakeStorePyWrapper &self, uintptr_t buffer_ptr) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Unregister memory buffer
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
                 py::gil_scoped_release release;
@@ -4302,6 +4367,11 @@ NB_MODULE(_store, m) {
             "get_into",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                uintptr_t buffer_ptr, size_t size) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return static_cast<int64_t>(
+                        to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 // Get data directly into user-provided buffer
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
                 py::gil_scoped_release release;
@@ -4320,6 +4390,12 @@ NB_MODULE(_store, m) {
                    &all_src_offsets,
                const std::vector<std::vector<std::vector<size_t>>> &all_sizes,
                bool require_direct) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return build_ranged_read_error_results(
+                        buffer_ptrs.size(), all_keys, all_dst_offsets,
+                        ErrorCode::INVALID_PARAMS);
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -4406,6 +4482,11 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int64_t>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -4474,6 +4555,11 @@ NB_MODULE(_store, m) {
                const std::vector<uintptr_t> &buffer_ptrs,
                const std::vector<size_t> &sizes,
                const ReplicateConfig &config = ReplicateConfig{}) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 std::vector<void *> buffers;
                 buffers.reserve(buffer_ptrs.size());
                 for (uintptr_t ptr : buffer_ptrs) {
@@ -4493,6 +4579,10 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle buf,
                const ReplicateConfig &config = ReplicateConfig{}) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 PythonBuffer buffer(buf);
                 const auto &info = buffer.view();
                 const auto value = contiguous_buffer_span(info);
@@ -4506,6 +4596,10 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::args parts,
                const ReplicateConfig &config = ReplicateConfig{}) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // 1) Python buffer → span
                 std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
@@ -4534,6 +4628,10 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<py::object> &buffers,
                const ReplicateConfig &config = ReplicateConfig{}) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
                 // Convert pybuffers to spans without copying
                 std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
@@ -4553,6 +4651,10 @@ NB_MODULE(_store, m) {
             py::arg("config") = ReplicateConfig{})
         .def("get_hostname",
              [](MooncakeStorePyWrapper &self) {
+                 if (!self.is_client_initialized()) {
+                     LOG(ERROR) << "Client is not initialized";
+                     return std::string();
+                 }
                  return self.store_->get_hostname();
              })
         .def(
@@ -4582,6 +4684,11 @@ NB_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                bool prefer_alloc_in_same_node = false) {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return std::vector<int>(
+                        keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 return self.store_->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
@@ -4742,6 +4849,11 @@ NB_MODULE(_store, m) {
             "create_copy_task",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                const std::vector<std::string> &targets) -> py::tuple {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return py::make_tuple(UUID{0, 0},
+                                          toInt(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 auto result = self.store_->create_copy_task(key, targets);
                 py::gil_scoped_acquire acquire;
@@ -4766,6 +4878,11 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &key,
                const std::string &source,
                const std::string &target) -> py::tuple {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return py::make_tuple(UUID{0, 0},
+                                          toInt(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 auto result =
                     self.store_->create_move_task(key, source, target);
@@ -4790,6 +4907,11 @@ NB_MODULE(_store, m) {
         .def(
             "query_task",
             [](MooncakeStorePyWrapper &self, const UUID &task_id) -> py::tuple {
+                if (!self.is_client_initialized()) {
+                    LOG(ERROR) << "Client is not initialized";
+                    return py::make_tuple(py::none(),
+                                          toInt(ErrorCode::INVALID_PARAMS));
+                }
                 py::gil_scoped_release release;
                 auto result = self.store_->query_task(task_id);
                 py::gil_scoped_acquire acquire;
