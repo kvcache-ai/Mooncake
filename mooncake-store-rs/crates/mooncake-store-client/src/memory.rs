@@ -414,9 +414,13 @@ impl LocalMemoryState {
                 && length <= region.capacity
                 && align_up(length, region.alignment) <= region.capacity
         })?;
+        let bytes = align_up(length, region.alignment);
+        if !self.scratch.state.lock().can_fit_later(bytes) {
+            return None;
+        }
         Some(ScratchWaiter {
             state: Arc::clone(&self.scratch.state),
-            bytes: align_up(length, region.alignment),
+            bytes,
         })
     }
 
@@ -435,6 +439,13 @@ impl LocalMemoryState {
         I: IntoIterator<Item = Option<usize>>,
     {
         self.scratch.plan_batch(items)
+    }
+
+    /// Scratch bytes held back after transfers whose completion was not
+    /// confirmed.
+    #[cfg(test)]
+    pub(crate) fn quarantined_scratch_bytes(&self) -> usize {
+        self.scratch.quarantined_bytes()
     }
 
     pub fn has_storage_segment(&self, segment: &SegmentName) -> bool {
@@ -808,6 +819,16 @@ impl ScratchSpace {
         Ok((accepted, scratch))
     }
 
+    #[cfg(test)]
+    fn quarantined_bytes(&self) -> usize {
+        let state = self.state.lock();
+        state
+            .quarantined
+            .iter()
+            .map(|reservation| reservation.len)
+            .sum()
+    }
+
     fn release(self, transport: &dyn StoreTransport) -> Result<()> {
         release_registered_regions(transport, self.regions)
     }
@@ -816,17 +837,23 @@ impl ScratchSpace {
 #[derive(Debug)]
 struct ScratchAllocatorState {
     regions: Vec<ScratchRegionState>,
+    capacities: Vec<usize>,
+    /// Ranges read by a transfer whose completion was never confirmed. They
+    /// stay out of the free lists, since the engine may still read them.
+    quarantined: Vec<ScratchRegionReservation>,
     available: Arc<Condvar>,
 }
 
 impl ScratchAllocatorState {
     fn new(regions: &[RegisteredRegion]) -> Self {
         Self {
+            capacities: regions.iter().map(|region| region.capacity).collect(),
             available: Arc::new(Condvar::new()),
             regions: regions
                 .iter()
                 .map(|region| ScratchRegionState::new(region.capacity))
                 .collect(),
+            quarantined: Vec::new(),
         }
     }
 
@@ -837,6 +864,30 @@ impl ScratchAllocatorState {
         length: usize,
     ) -> Result<(RegionAllocation, ScratchRegionReservation)> {
         self.regions[region_index].reserve(region, region_index, length)
+    }
+
+    /// Whether `len` contiguous bytes can become free again. Quarantined ranges
+    /// never do, and waiting for one would end at the request's deadline.
+    fn can_fit_later(&self, len: usize) -> bool {
+        self.capacities
+            .iter()
+            .enumerate()
+            .any(|(region_index, &capacity)| {
+                let mut held: Vec<_> = self
+                    .quarantined
+                    .iter()
+                    .filter(|range| range.region_index == region_index)
+                    .map(|range| (range.offset, range.len))
+                    .collect();
+                held.sort_unstable();
+                held.push((capacity, 0));
+                let mut start = 0;
+                held.into_iter().any(|(offset, held_len)| {
+                    let gap = offset - start;
+                    start = offset + held_len;
+                    gap >= len
+                })
+            })
     }
 
     fn release_all(&mut self, reservations: &[ScratchRegionReservation]) {
@@ -1012,15 +1063,29 @@ impl ScratchWaiter {
         available.wait_while_until(
             &mut state,
             |state| {
-                !state.regions.iter().any(|region| {
-                    region
-                        .free_ranges
-                        .iter()
-                        .any(|range| range.len >= self.bytes)
-                })
+                state.can_fit_later(self.bytes)
+                    && !state.regions.iter().any(|region| {
+                        region
+                            .free_ranges
+                            .iter()
+                            .any(|range| range.len >= self.bytes)
+                    })
             },
             deadline,
         );
+    }
+}
+
+impl ScratchReservation {
+    /// Keeps the reserved ranges out of the allocator instead of freeing them,
+    /// and returns their size in bytes. Use it when a transfer that reads the
+    /// ranges was not confirmed finished: a later reservation must not
+    /// overwrite bytes the engine may still read.
+    pub(crate) fn quarantine(mut self) -> usize {
+        let reservations = std::mem::take(&mut self.reservations);
+        let bytes = reservations.iter().map(|reservation| reservation.len).sum();
+        self.state.lock().quarantined.extend(reservations);
+        bytes
     }
 }
 
@@ -3206,6 +3271,33 @@ mod tests {
         assert_eq!(at_max.free_ranges.len(), 1);
         assert_eq!(at_max.free_ranges[0].offset, usize::MAX);
         assert_eq!(at_max.free_ranges[0].len, 10);
+    }
+
+    #[test]
+    fn scratch_waiter_does_not_wait_for_quarantined_ranges() {
+        let transport = RecordingTransport::default();
+        let config = LocalMemoryConfig::new()
+            .numa_aware(false)
+            .storage_bytes(0)
+            .scratch_bytes(128)
+            .alignment(16);
+        let state = LocalMemoryState::register(
+            &transport,
+            &SegmentName::new("scratch-quarantine-test"),
+            &config,
+        )
+        .expect("scratch-only state should register");
+
+        let lost = state.plan_scratch(&[64]).unwrap();
+        let waiter = state.scratch_waiter(96).unwrap();
+        lost.quarantine();
+
+        // 96 bytes fit only with the lost range, which never comes back.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        waiter.wait_until(deadline);
+        assert!(std::time::Instant::now() < deadline);
+        assert!(state.scratch_waiter(96).is_none());
+        assert!(state.scratch_waiter(64).is_some());
     }
 
     #[test]
