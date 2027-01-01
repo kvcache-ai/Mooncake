@@ -1,4 +1,3 @@
-#[allow(unused_imports)]
 use super::*;
 
 fn prometheus_counter_value(metrics: &str, name: &str, labels: &[&str]) -> u64 {
@@ -133,7 +132,7 @@ fn env_only_cold_tier_does_not_register_fallback_backend_for_eviction() {
         !client
             .storage_owner
             .cold_tier_devices
-            .has_usable_device(scoped.as_ref())
+            .has_usable_device()
             .expect("usable-device check should succeed"),
         "metadata-only device must not make eviction use cold offload without a local backend"
     );
@@ -258,9 +257,7 @@ fn allocator_pressure_batches_pending_cold_victims() {
         .transport(Arc::new(TestTransport::new(
             "background-eviction-batch-offload-segment",
         )))
-        .local_memory(
-            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
-        )
+        .local_memory(storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO))
         .cold_tier_target(cold_tier_test_config_with_root(
             "background-eviction-batch-offload",
             cold_root.clone(),
@@ -289,12 +286,10 @@ fn allocator_pressure_batches_pending_cold_victims() {
         .try_begin_materialization()
         .expect("test should reserve the generic materializer guard");
 
-    assert!(
-        client
-            .storage_owner
-            .evict_one_for_reservation(None, &[])
-            .expect("allocator-pressure eviction should succeed")
-    );
+    assert!(client
+        .storage_owner
+        .evict_one_for_reservation(None, &[])
+        .expect("allocator-pressure eviction should succeed"));
     for key in &keys {
         let route = client
             .query_route(key)
@@ -315,7 +310,10 @@ fn allocator_pressure_batches_pending_cold_victims() {
             "status=\"ok\"",
         ],
     );
-    assert_eq!(backend_batches, 1, "pending victims should share one backend write batch");
+    assert_eq!(
+        backend_batches, 1,
+        "pending victims should share one backend write batch"
+    );
 
     let _ = std::fs::remove_dir_all(cold_root);
 }
@@ -333,9 +331,7 @@ fn allocator_pressure_batches_hot_only_cold_victims() {
         .transport(Arc::new(TestTransport::new(
             "background-eviction-hot-only-batch-segment",
         )))
-        .local_memory(
-            storage_config_with_bytes(256).eviction_poll_interval(Duration::ZERO),
-        )
+        .local_memory(storage_config_with_bytes(256).eviction_poll_interval(Duration::ZERO))
         .cold_tier_target(cold_tier_test_config_with_root(
             "background-eviction-hot-only-batch",
             cold_root.clone(),
@@ -363,12 +359,10 @@ fn allocator_pressure_batches_hot_only_cold_victims() {
         })
         .collect::<Vec<_>>();
 
-    assert!(
-        client
-            .storage_owner
-            .evict_one_for_reservation(None, &[])
-            .expect("allocator-pressure eviction should succeed")
-    );
+    assert!(client
+        .storage_owner
+        .evict_one_for_reservation(None, &[])
+        .expect("allocator-pressure eviction should succeed"));
     for key in &keys {
         let route = client
             .query_route(key)
@@ -449,7 +443,10 @@ fn background_materializer_drains_single_target_admission_waves() {
             "status=\"ok\"",
         ],
     );
-    assert_eq!(backend_batches, 2, "eight writes should use two four-entry waves");
+    assert_eq!(
+        backend_batches, 2,
+        "eight writes should use two four-entry waves"
+    );
     let admission_retries = prometheus_counter_value(
         &metrics,
         "mooncake_store_cold_tier_operation_total{",
@@ -480,9 +477,7 @@ fn stale_pending_entry_does_not_reoffload_materialized_route() {
         .transport(Arc::new(TestTransport::new(
             "stale-pending-materialized-route-segment",
         )))
-        .local_memory(
-            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
-        )
+        .local_memory(storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO))
         .cold_tier_target(cold_tier_test_config_with_root(
             "stale-pending-materialized-route",
             cold_root.clone(),
@@ -570,9 +565,7 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
         .transport(Arc::new(TestTransport::new(
             "forced-eviction-in-flight-owner-segment",
         )))
-        .local_memory(
-            storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO),
-        )
+        .local_memory(storage_config_with_bytes(128).eviction_poll_interval(Duration::ZERO))
         .cold_tier_target(cold_tier_test_config_with_root(
             "forced-eviction-in-flight-owner",
             cold_root.clone(),
@@ -615,12 +608,10 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
     }));
 
     client.storage_owner.pending_offloads.retry(claimed);
-    assert!(
-        client
-            .storage_owner
-            .evict_one_blocking(None)
-            .expect("eviction should proceed after the owner releases the key")
-    );
+    assert!(client
+        .storage_owner
+        .evict_one_blocking(None)
+        .expect("eviction should proceed after the owner releases the key"));
     let materialized = client
         .query_route("forced-eviction-in-flight-owner")
         .expect("route query should succeed")
@@ -634,10 +625,13 @@ fn forced_eviction_preserves_in_flight_offload_owner() {
 }
 
 #[test]
-fn mixed_route_cold_fallback_preserves_hot_replicas() {
+fn mixed_route_cold_fallback_promotes_and_preserves_hot_replicas() {
     let _cold_tier_env = enable_cold_tier_for_test();
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let cold_root = cold_tier_test_root("mixed-route-preserve-hot");
+    let backend = Arc::new(CountingStorageBackend::new(
+        LocalDirPersistentStorageBackend::new_with_root(cold_root.clone()),
+    ));
     let transport = Arc::new(TestTransport::new("mixed-route-preserve-hot-owner"));
     let owner = StoreClientBuilder::new(metadata.clone(), "mixed-route-preserve-hot-owner")
         .state(ClientLifecycleState::Active)
@@ -650,6 +644,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
             "mixed-route-preserve-hot",
             cold_root.clone(),
         ))
+        .cold_tier_backend_override("mixed-route-preserve-hot", backend.clone())
         .build(test_future_expiry_ms())
         .expect("owner build should succeed");
     owner.register_local_memory().unwrap();
@@ -661,6 +656,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         .build(test_future_expiry_ms())
         .expect("reader build should succeed");
     reader.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &reader]);
 
     for (client, key, batch) in [
         (&owner, "mixed-route-local-single", false),
@@ -673,6 +669,11 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         wait_for_materialized_cold_backing(&owner, key);
         let route = owner.query_route(key).unwrap().unwrap();
         assert_eq!(route.replicas.len(), 1);
+        let reads_before = backend.read_count();
+        assert_eq!(client.get(key).unwrap(), payload);
+        client.wait_for_restore_promotions();
+        assert_eq!(owner.query_route(key).unwrap().unwrap(), route);
+        assert_eq!(backend.read_count(), reads_before);
         let mut mixed = route.clone();
         mixed.version = route.version.next();
         // Keep the hot record but make its runtime unavailable without waiting for lease expiry.
@@ -684,6 +685,7 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
                 .applied
         );
 
+        let cold_reads_before = backend.read_count();
         if batch {
             assert_eq!(
                 client.batch_get(&[ObjectRef::new(key)]).unwrap(),
@@ -694,22 +696,63 @@ fn mixed_route_cold_fallback_preserves_hot_replicas() {
         }
         client.wait_for_restore_promotions();
         owner.wait_for_restore_promotions();
+        let promoted = owner.query_route(key).unwrap().unwrap();
         assert_eq!(
-            owner.query_route(key).unwrap().unwrap(),
-            mixed,
-            "cold fallback must preserve every route field, including version and hot replicas"
+            promoted.replicas.len(),
+            mixed.replicas.len() + 1,
+            "cold fallback must append a readable DRAM replica for {key}"
+        );
+        for replica in &mixed.replicas {
+            assert!(
+                promoted.replicas.contains(replica),
+                "old hot record was lost"
+            );
+        }
+        let added = promoted
+            .replicas
+            .iter()
+            .find(|replica| !mixed.replicas.contains(replica))
+            .unwrap();
+        assert_eq!(added.owner, *owner.runtime_id());
+        assert_eq!(added.tier, ReplicaTier::Dram);
+        assert_eq!(promoted.version, mixed.version.next());
+        let mut preserved = promoted.clone();
+        preserved.version = mixed.version;
+        preserved.replicas = mixed.replicas.clone();
+        assert_eq!(
+            preserved, mixed,
+            "promotion must preserve cold backing and identity"
+        );
+        let cold_reads_after = backend.read_count();
+        assert!(
+            cold_reads_after > cold_reads_before,
+            "first read must use cold backing"
+        );
+        if batch {
+            assert_eq!(
+                client.batch_get(&[ObjectRef::new(key)]).unwrap(),
+                vec![payload.to_vec()]
+            );
+        } else {
+            assert_eq!(client.get(key).unwrap(), payload);
+        }
+        assert_eq!(
+            backend.read_count(),
+            cold_reads_after,
+            "second read must use the new hot replica for {key}"
         );
     }
 
     let _ = std::fs::remove_dir_all(cold_root);
 }
 
-fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool) {
+fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool, mixed: bool) {
     let _cold_tier_env = enable_cold_tier_for_test();
-    let key = if batch {
-        "recovered-hot-batch"
-    } else {
-        "recovered-hot-single"
+    let key = match (batch, mixed) {
+        (false, false) => "recovered-hot-single",
+        (true, false) => "recovered-hot-batch",
+        (false, true) => "mixed-recovered-hot-single",
+        (true, true) => "mixed-recovered-hot-batch",
     };
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
@@ -767,18 +810,34 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
         .unwrap();
     wait_for_materialized_cold_backing(&owner, key);
     assert!(owner.storage_owner.evict_one_blocking(None).unwrap());
-    let cold = owner.query_route(key).unwrap().unwrap();
+    let mut cold = owner.query_route(key).unwrap().unwrap();
     assert!(cold.replicas.is_empty());
+    if mixed {
+        let mut original = cold.clone();
+        original.version = cold.version.next();
+        original.replicas = donor.replicas.clone();
+        original.replicas[0].owner.epoch = ClientEpoch(original.replicas[0].owner.epoch.0 + 1);
+        assert!(
+            owner
+                .cas_route(key, Some(cold.version), Some(&original))
+                .unwrap()
+                .applied
+        );
+        cold = original;
+    }
     // The offload worker can still pin the evicted replica after publishing the cold route.
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner.allocator.lock().usage_bytes().0 != used_before {
-        assert!(Instant::now() < deadline, "evicted replica was not released");
+        assert!(
+            Instant::now() < deadline,
+            "evicted replica was not released"
+        );
         sleep(Duration::from_millis(1));
     }
     let mut recovered = cold.clone();
     recovered.version = cold.version.next();
     // Reuse a real allocation on another active owner with identical bytes.
-    recovered.replicas = donor.replicas;
+    recovered.replicas.extend(donor.replicas);
 
     blocking.arm_blocked_cas();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -793,24 +852,27 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
     });
     if !blocking.wait_until_blocked(Duration::from_secs(5)) {
         blocking.release_blocked_cas();
-        panic!("cold-only promotion must reach its first CAS");
+        read.join().unwrap();
+        panic!("cold fallback promotion must reach its first CAS");
     }
     // The reader must finish before recovery wins the blocked promotion CAS.
     let result = receiver.recv_timeout(Duration::from_secs(5));
     if !matches!(&result, Ok(Ok(bytes)) if bytes == &vec![payload.to_vec()]) {
         blocking.release_blocked_cas();
+        read.join().unwrap();
         panic!("cold read did not return the original payload: {result:?}");
     }
     let reserved = owner.allocator.lock().usage_bytes().0 > used_before;
-    let published =
-        inner.compare_and_swap_object_route(&cold.key, Some(cold.version), Some(&recovered));
+    let published = inner.compare_exchange(&cold.key, Some(cold.version), Some(&recovered));
     blocking.release_blocked_cas();
+    read.join().unwrap();
+    reader.wait_for_restore_promotions();
+    owner.wait_for_restore_promotions();
     assert!(
         reserved,
         "promotion must reserve memory before its first CAS"
     );
     assert!(published.unwrap().applied);
-    read.join().unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -828,19 +890,29 @@ fn assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(batch: bool)
         );
         std::thread::yield_now();
     }
-    assert_eq!(reader.get(key).unwrap(), payload);
     assert_eq!(reader.query_route(key).unwrap().unwrap(), recovered);
+    assert_eq!(reader.get(key).unwrap(), payload);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
-    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false);
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, false);
 }
 
 #[test]
 fn cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
-    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true);
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, false);
+}
+
+#[test]
+fn mixed_route_cold_restore_single_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(false, true);
+}
+
+#[test]
+fn mixed_route_cold_restore_batch_cas_conflict_preserves_recovered_hot_replica() {
+    assert_cold_restore_cas_conflict_preserves_recovered_hot_replica(true, true);
 }
 
 #[test]
@@ -1220,11 +1292,10 @@ fn batch_get_restores_cold_only_entry_mixed_with_hot_entry() {
 #[ignore = "too slow for default CI gate"]
 fn cold_put_conflict_removes_unpublished_pending_source() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
-    let metadata: Arc<dyn MetadataBackend> =
-        Arc::new(BlockingCasMetadataBackend::with_empty_conflict(
-            inner,
-            "default::ns/default/default/pending-conflict-key",
-        ));
+    let metadata = Arc::new(BlockingCasMetadataBackend::with_empty_conflict(
+        inner,
+        "default::ns/default/default/pending-conflict-key",
+    ));
     let root = cold_tier_test_root("pending-conflict-cleanup");
     let transport = Arc::new(TestTransport::new("pending-conflict-segment"));
     let client = StoreClientBuilder::new(metadata, "pending-conflict-cleanup")
@@ -1266,11 +1337,10 @@ fn cold_put_conflict_removes_unpublished_pending_source() {
 #[ignore = "too slow for default CI gate"]
 fn cold_put_cas_error_removes_unpublished_pending_source() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
-    let metadata: Arc<dyn MetadataBackend> =
-        Arc::new(BlockingCasMetadataBackend::with_route_error(
-            inner,
-            "default::ns/default/default/pending-error-key",
-        ));
+    let metadata = Arc::new(BlockingCasMetadataBackend::with_route_error(
+        inner,
+        "default::ns/default/default/pending-error-key",
+    ));
     let root = cold_tier_test_root("pending-error-cleanup");
     let transport = Arc::new(TestTransport::new("pending-error-segment"));
     let client = StoreClientBuilder::new(metadata, "pending-error-cleanup")
@@ -1468,4 +1538,92 @@ fn cold_only_data_visible_and_readable_with_active_readable_filter() {
     // --- Cleanup ---
     mooncake_store_route::update_readable_filter(&namespace, None);
     let _ = std::fs::remove_dir_all(cold_root);
+}
+
+#[test]
+fn device_drain_moves_cold_only_payload_to_another_store() {
+    use crate::migration::{
+        RouteMigrationMode, RouteMigrationTaskState, RouteMigrationTaskSubmitRequest,
+    };
+    let _enabled = enable_cold_tier_for_test();
+    let backend = Arc::new(InMemoryMetadataBackend::new());
+    let root = cold_tier_test_root("device-drain-move");
+    let origin = Arc::new(TestTransport::new("drain-source-segment"));
+    let owner = StoreClientBuilder::new(backend.clone(), "drain-source")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(origin.clone())
+        .transport_factory(origin.factory())
+        .local_memory(storage_config())
+        .cold_tier_target(cold_tier_test_config_with_root(
+            "device-drain-move",
+            root.clone(),
+        ))
+        .build(test_future_expiry_ms())
+        .unwrap();
+    owner.register_local_memory().unwrap();
+    let key = "drain-cold-only";
+    let payload = b"drain-device-payload";
+    owner.put(key, payload).unwrap();
+    let cold = wait_for_materialized_cold_backing(&owner, key);
+    force_cold_only_route(&owner, key);
+    let target = StoreClientBuilder::new(backend.clone(), "drain-destination")
+        .state(ClientLifecycleState::Active)
+        .label("storage", "true")
+        .live_client_sync_interval(fast_live_client_sync_interval())
+        .transport(Arc::new(origin.peer("drain-destination-segment")))
+        .transport_factory(origin.factory())
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .unwrap();
+    target.register_local_memory().unwrap();
+    wait_for_membership_convergence(&[&owner, &target]);
+    let request = RouteMigrationTaskSubmitRequest {
+        tenant: "default".into(),
+        domain: None,
+        object_set: None,
+        authority: owner.runtime_id().stable_id.0.clone(),
+        task_executor: target.runtime_id().stable_id.0.clone(),
+        key: cold.cold_tier_id.clone(),
+        source_segment: mooncake_store_core::COLD_TIER_MIGRATION_SOURCE_SEGMENT.into(),
+        target_segments: vec![target.segment_name().unwrap().0],
+        max_retries: Some(2),
+    };
+    let task = owner
+        .submit_route_migration_task(RouteMigrationMode::Drain, request)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let current = owner.get_route_migration_task(&task.task_id).unwrap();
+        if current.state == RouteMigrationTaskState::Succeeded {
+            let progress = current.drain.unwrap();
+            assert_eq!(progress.migrated, 1);
+            assert_eq!(progress.reclaimed, 1);
+            break;
+        }
+        assert!(
+            current.state != RouteMigrationTaskState::Failed && Instant::now() < deadline,
+            "{current:?}"
+        );
+        std::thread::yield_now();
+    }
+    let route = owner.query_route(key).unwrap().unwrap();
+    assert!(route.cold_backing.is_none());
+    assert!(route
+        .replicas
+        .iter()
+        .any(|r| r.owner == *target.runtime_id()));
+    assert_eq!(target.get(key).unwrap(), payload);
+    assert_eq!(
+        backend
+            .get_cold_tier_device(&cold.cold_tier_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        mooncake_store_core::ColdTierDeviceState::Draining
+    );
+    drop(target);
+    drop(owner);
+    let _ = std::fs::remove_dir_all(root);
 }

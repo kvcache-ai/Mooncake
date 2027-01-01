@@ -52,7 +52,8 @@ class ReleaseNpuWorkflowTest(unittest.TestCase):
         for tag, expected in (
             ("v0.3.15", True),
             ("v0.3.14.post1", False),
-            ("v0.3.15-rc1", False),
+            ("v0.3.15-rc1", True),
+            ("v0.3.15-foo", False),
             ("npu-v0.3.14", True),
             ("npu-v0.3.14.post1", True),
             ("npu-v0.3.14-rc1", False),

@@ -67,18 +67,34 @@ path (RDMA dma-buf or host staging).
 ### Intent-Based Policy Binding
 
 `Request::intent_type` can select an intent-specific policy before transport,
-device, QP-pool, and SL/TC resolution:
+device, and QP-pool resolution. Link-layer QoS (`service_level` and
+`traffic_class`) belongs on the QP pool under `transports/rdma/endpoint/qp_pools`
+and is referenced from `policy[]` via `"qp_pool": "<name>"`. Setting
+`service_level` or `traffic_class` directly inside `policy[]` has no effect (a
+warning is logged):
 
 ```json
 {
+  "transports": {
+    "rdma": {
+      "endpoint": {
+        "qp_pools": [
+          {
+            "name": "foreground",
+            "num_qp": 2,
+            "service_level": 3,
+            "traffic_class": 96
+          }
+        ]
+      }
+    }
+  },
   "policy": [
     {
       "name": "foreground-kv",
       "segment_type": "memory",
       "intent_type": "foreground_get",
       "qp_pool": "foreground",
-      "service_level": 3,
-      "traffic_class": 96,
       "transports": ["rdma"]
     },
     {
@@ -106,10 +122,11 @@ For `memory` segments, you can filter by source/destination memory type:
 
 | Pattern | Matches |
 |---------|---------|
-| `"cuda"` | CUDA GPU memory |
+| `"cuda"` | CUDA GPU memory (Ascend NPU memory also maps to `"cuda"`/`MTYPE_CUDA` internally) |
 | `"cpu"` | CPU/host memory |
-| `"hip"` | ROCm/HIP GPU memory |
-| `"npu"` | Ascend NPU memory |
+| `"hip"` / `"rocm"` | ROCm/HIP GPU memory (`"rocm"` is accepted as an alias for `"hip"`) |
+| `"tpu"` | TPU device memory |
+| `"mlu"` | Cambricon MLU device memory |
 | `"xpu"` | Intel GPU device memory (host/shared USM matches `"cpu"`) |
 | `"*"` | Any memory type |
 
@@ -180,7 +197,11 @@ auto result = selector.select(context, transports, transport_index);
 
 ## Per-request override (`transport_hint`)
 
-`Request::transport_hint` lets a caller bypass the policy lookup for one request at a time. It's the per-request analogue of `transport_index` and sits on top of the configured policies, so callers can keep the global policy config as the default while still pinning specific requests.
+`Request::transport_hint` pins the first attempt for one request at a time
+within the matched policy. `TransportSelector::select(...)` still matches a
+policy first and then reorders the hinted transport to the front of that
+policy's allowed `transports` list; if the hinted transport is not allowed by
+the matched policy, selection returns `UNSPEC`.
 
 ```cpp
 Request r{};
@@ -196,7 +217,7 @@ engine.submitTransfer(batch_id, {r});
 ### Semantics
 
 * **`UNSPEC` (default)**: unchanged — `TransportSelector::select(...)` runs as documented above.
-* **Pinned**: the request's first attempt uses the hinted transport. On failover (when enabled), the engine asks the selector for the next candidate **with the hint excluded**, so failover never loops back onto the transport that already failed.
+* **Pinned**: the request's first attempt uses the hinted transport (provided the matched policy permits it). On failover (when enabled), the engine asks the selector for the next candidate **with the hint excluded**, so failover never loops back onto the transport that already failed.
 
 ## Default Behavior
 
@@ -204,22 +225,26 @@ If no `policy` is configured, TENT falls back to original behavior:
 
 | Segment Type | Default Transport Order |
 |--------------|-------------------------|
-| File | GDS → IOURING → RDMA |
+| File | GDS → IOURING |
 | Memory | Uses `buffer_transports` order from buffer registration |
 
 ### UB as a selectable transport
 
 UB (`TransportType::UB`) takes part in the same policy machinery as every other
 transport: it can be listed in a policy's `transports` array, pinned with
-`transport_hint`, or reached through `transport_index`. Two places name it
-explicitly instead:
+`transport_hint`, or reached through `transport_index`. Local memory allocation
+also names it explicitly:
 
 * **Local memory allocation.** When the requested transport is `UNSPEC`,
-  allocation walks `MNNVL → RDMA → UB → FABRIC → TCP → HP_TCP` (with `SHM` taking the
-  host-memory slot ahead of RDMA for CPU and wildcard locations), so an
-  installed UB transport is preferred over the generic TCP paths.
+  the `Location` overload walks `MNNVL → SHM → RDMA → UB → FABRIC → TCP → HP_TCP`
+  for CPU and wildcard locations (using `MNNVL` only when `dram_to_dram` is
+  supported), and `MNNVL → RDMA → UB → FABRIC → TCP → HP_TCP` for device
+  locations. The `MemoryOptions` overload (also backing C `tent_allocate_memory`)
+  walks `MNNVL` (when `require_fabric` or host `dram_to_dram` applies)
+  `→ RDMA → UB → FABRIC → TCP → HP_TCP → SHM`.
 * **TPU staging.** The TPU staging policy needs a host-DRAM network transport
-  for the host↔host hop and gates on `RDMA`, `UB`, `FABRIC`, `TCP` or `HP_TCP`.
+  for the host↔host hop and gates on `RDMA`, `FABRIC`, `TCP` or `HP_TCP`
+  (not `UB`).
 
 Once UB is the selected transport, the rail for each slice is chosen inside
 `UbTransport` rather than by this selector; see {ref}`TENT Failover

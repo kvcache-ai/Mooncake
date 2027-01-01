@@ -426,9 +426,9 @@ int EpilogueChild(int argc, char** argv) {
         if (!check(i + 1, exp_pdl, 60416, 0, exp_pdl)) return 10 + i;
     }
     for (int i = 0; i < 2; ++i) {
-        launch_elastic_combine_reduce_epilogue_jit(8, 132, 1, 8, 4096, 128, 256,
-                                                   8, i == 0 ? 232448 : 0,
-                                                   c_args, nullptr);
+        launch_elastic_combine_reduce_epilogue_jit(
+            8, 132, 1, 8, 4096, 128, 256, 8, false, i == 0 ? 232448 : 0, c_args,
+            nullptr);
         if (!check(i + 3, exp_pdl, 65536, 0, exp_pdl)) return 12 + i;
     }
 
@@ -466,9 +466,10 @@ TEST(JitCompileFailureTest, EpilogueRejectsUndersizedSmem) {
                      EPException);
     }
     for (int bad : {65535, 1024, -1}) {
-        EXPECT_THROW(launch_elastic_combine_reduce_epilogue_jit(
-                         8, 132, 1, 8, 4096, 128, 256, 8, bad, c_args, nullptr),
-                     EPException);
+        EXPECT_THROW(
+            launch_elastic_combine_reduce_epilogue_jit(
+                8, 132, 1, 8, 4096, 128, 256, 8, false, bad, c_args, nullptr),
+            EPException);
     }
     int total = -1;
     jit_test_stub_get_launch_record(&total, nullptr, nullptr, nullptr, nullptr,

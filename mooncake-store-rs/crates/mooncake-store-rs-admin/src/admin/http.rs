@@ -212,7 +212,26 @@ fn route_request(
             update_tracing_request(service, &request.body, TracingAction::Flush)
         }
         ("GET", "/v1/route-migrations") => {
-            http_json_response("200 OK", &service.list_route_migration_tasks())
+            let limit = match query_param(&request.path, "limit") {
+                None => 256,
+                Some(value) => match value.parse::<usize>() {
+                    Ok(limit) if (1..=256).contains(&limit) => limit,
+                    _ => {
+                        return http_error_response(
+                            "400 Bad Request",
+                            "limit must be an integer between 1 and 256",
+                        )
+                    }
+                },
+            };
+            match service.list_route_migration_tasks_page(
+                query_param(&request.path, "tenant").as_deref(),
+                query_param(&request.path, "cursor").as_deref(),
+                limit,
+            ) {
+                Ok(response) => http_json_response("200 OK", &response),
+                Err(error) => http_store_error(error),
+            }
         }
         ("POST", "/v1/cold-tier/devices") => {
             create_cold_tier_device(service, &request.path, &request.body)
@@ -350,6 +369,15 @@ fn route_migration_request(
     let Some(task_id) = path_only.strip_prefix("/v1/route-migrations/") else {
         return http_error_response("404 Not Found", "not found");
     };
+    if let Some(id) = task_id.strip_suffix("/cancel") {
+        if request.method != "POST" {
+            return http_error_response("405 Method Not Allowed", "method not allowed");
+        }
+        return match service.cancel_device_drain(id) {
+            Ok(task) => http_json_response("202 Accepted", &task),
+            Err(error) => http_store_error(error),
+        };
+    }
     if request.method != "GET" {
         return http_error_response("405 Method Not Allowed", "method not allowed");
     }
@@ -852,6 +880,9 @@ fn http_store_error(error: StoreError) -> String {
         StoreError::Unsupported(message) => http_error_response("501 Not Implemented", &message),
         StoreError::InvalidState(message) => http_error_response("400 Bad Request", &message),
         StoreError::Backpressure(message) => http_error_response("429 Too Many Requests", &message),
+        error @ StoreError::RouteCasUnknown(_) => {
+            http_error_response("500 Internal Server Error", &error.to_string())
+        }
         StoreError::Metadata(message)
         | StoreError::Transport(message)
         | StoreError::Allocator(message) => {
@@ -893,6 +924,8 @@ fn http_error_response(status: &str, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mooncake_store_core::MetadataBackend;
+    use mooncake_store_rs_metadata::StoreBackends;
     use std::collections::VecDeque;
     use std::fs;
     use std::io::{Read, Write};
@@ -906,9 +939,9 @@ mod tests {
     use mooncake_store_core::{
         scoped_object_key, ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState,
         ClientRuntimeId, ColdBackingRoute, ColdBackingState, ColdTierDeviceRecord,
-        ColdTierDeviceState, ColdTierTargetSpec, CompatibilityDescriptor, MetadataBackend,
-        ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState, RouteVersion, SegmentName,
-        StoreError, TenantObjectAccountingState, TenantPolicySpec, TenantQuotaPolicy,
+        ColdTierDeviceState, ColdTierTargetSpec, CompatibilityDescriptor, ObjectKey, ObjectRoute,
+        ReplicaRoute, ReplicaTier, RouteState, RouteVersion, SegmentName, StoreError,
+        TenantObjectAccountingState, TenantPolicySpec, TenantQuotaPolicy,
         TenantQuotaReservationRequest, TenantRoutePolicy,
     };
     use mooncake_store_rs_metadata::{InMemoryMetadataBackend, MetadataKeyspace};
@@ -917,7 +950,7 @@ mod tests {
     use crate::admin::models::PolicyPatchInput;
     use crate::admin::models::TriggerColdTierOffloadRequest;
     use crate::admin::service::{
-        AdminService, MigrationExecutionProbe, MigrationQueueConfig, MigrationRpc,
+        AdminPeerRpc, AdminService, MigrationExecutionProbe, MigrationQueueConfig,
     };
 
     use super::{
@@ -939,11 +972,11 @@ mod tests {
     }
 
     fn test_service() -> AdminService {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         AdminService::new(backend, "memory://test", MetadataKeyspace::default())
     }
 
-    fn test_service_with_backend(backend: Arc<dyn MetadataBackend>) -> AdminService {
+    fn test_service_with_backend(backend: impl Into<StoreBackends>) -> AdminService {
         AdminService::new(backend, "memory://test", MetadataKeyspace::default())
     }
 
@@ -998,7 +1031,7 @@ mod tests {
         offload_calls: Arc<AtomicUsize>,
     }
 
-    impl MigrationRpc for FakeMigrationRpc {
+    impl AdminPeerRpc for FakeMigrationRpc {
         fn submit_migration_task(
             &self,
             _lease: &ClientLease,
@@ -1086,15 +1119,15 @@ mod tests {
         }
     }
 
-    fn test_migration_service(rpc: Arc<dyn MigrationRpc>) -> AdminService {
+    fn test_migration_service(rpc: Arc<dyn AdminPeerRpc>) -> AdminService {
         test_migration_service_with_stable_id(rpc, "executor-a")
     }
 
     fn test_migration_service_with_stable_id(
-        rpc: Arc<dyn MigrationRpc>,
+        rpc: Arc<dyn AdminPeerRpc>,
         stable_id: &str,
     ) -> AdminService {
-        let backend: Arc<dyn MetadataBackend> = Arc::new(InMemoryMetadataBackend::new());
+        let backend = Arc::new(InMemoryMetadataBackend::new());
         backend
             .upsert_client_lease(&live_lease("authority-a", 1))
             .expect("authority lease should store");
@@ -1549,11 +1582,13 @@ mod tests {
 
     #[test]
     fn admin_http_server_handles_multiple_cold_tier_devices_for_one_runtime() {
-        let backend: Arc<dyn MetadataBackend> =
-            Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-        let tenant_backend = backend.for_tenant("tenant-a").expect("tenant backend");
+        let backend = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+        let tenant_backend = StoreBackends::from(backend.clone())
+            .for_tenant("tenant-a")
+            .expect("tenant backend");
         let service = test_service_with_backend(backend);
         tenant_backend
+            .metadata
             .upsert_client_lease(&live_lease("store-a", 7))
             .expect("store lease should store");
         let mut route = ObjectRoute {
@@ -1590,7 +1625,8 @@ mod tests {
             }),
         };
         tenant_backend
-            .compare_and_swap_object_route(&route.key, None, Some(&route))
+            .routes
+            .compare_exchange(&route.key, None, Some(&route))
             .expect("route should store");
         let mut server =
             AdminHttpServerHandle::start("127.0.0.1:0", service.clone()).expect("server start");
@@ -1749,7 +1785,8 @@ mod tests {
             }),
         };
         tenant_backend
-            .compare_and_swap_object_route(&cold_only_route.key, None, Some(&cold_only_route))
+            .routes
+            .compare_exchange(&cold_only_route.key, None, Some(&cold_only_route))
             .expect("cold-only route should store");
         let force_cold_only = serde_json::json!({"force": true}).to_string();
         let cold_only_force = http_request(
@@ -1778,13 +1815,15 @@ mod tests {
     #[test]
     fn admin_http_server_uses_shared_in_memory_backend_for_cold_tier_queries() {
         let shared = Arc::new(InMemoryMetadataBackend::new());
-        let runtime_backend = shared
+        let runtime_backend = StoreBackends::from(shared.clone())
             .for_tenant("tenant-a")
             .expect("tenant view should exist");
         runtime_backend
+            .metadata
             .upsert_client_lease(&live_lease("store-a", 7))
             .expect("store lease should store");
         runtime_backend
+            .metadata
             .put_cold_tier_device_if_absent(&ColdTierDeviceRecord {
                 device_id: "ssd-shared".to_string(),
                 stable_id: "store-a".to_string(),
@@ -1895,14 +1934,22 @@ mod tests {
     #[test]
     fn admin_http_server_keeps_async_cold_tier_drain_in_draining_state() {
         let rpc = Arc::new(FakeMigrationRpc::default());
+        // Keep the execution pending until the controller observes it.
+        rpc.status_results.lock().extend((0..256).map(|_| {
+            Ok(MigrationExecutionProbe {
+                state: control_plane_pb::MigrationExecutionState::Running,
+                attempts: 1,
+                last_error: String::new(),
+            })
+        }));
         let service = test_migration_service(rpc);
         service
             .backend()
             .put_cold_tier_device_if_absent(&sample_cold_tier_device("ssd-async-drain"))
             .expect("device should seed");
         service
-            .backend()
-            .compare_and_swap_object_route(
+            .route_store()
+            .compare_exchange(
                 &ObjectKey::new("drain-object"),
                 None,
                 Some(&ObjectRoute {
@@ -1948,13 +1995,16 @@ mod tests {
                 body
             ),
         );
-        assert!(drain.contains("HTTP/1.1 200 OK"));
-        assert!(drain.contains("\"state\":\"draining\""));
-        assert!(drain.contains("\"blocked_objects\":1"));
-        assert!(drain.contains("\"reclaimable_objects\":0"));
-        assert!(drain.contains("\"marked_pending_delete\":0"));
-        assert!(drain.contains("\"collected_pending_delete\":0"));
-        assert!(drain.contains("\"migration_tasks_submitted\":1"));
+        assert!(drain.contains("HTTP/1.1 202 Accepted"));
+        let reply: serde_json::Value =
+            serde_json::from_str(drain.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let id = reply["task_id"].as_str().unwrap();
+        let progress = wait_for_http_task_state(&address, id, "\"scanned\":1");
+        assert!(progress.contains("\"mode\":\"drain\""));
+        assert!(progress.contains("\"reclaimed\":0"));
+        // The executor acknowledgement alone cannot complete a drain while
+        // the device still has this materialized backing.
+        assert!(!progress.contains("\"state\":\"succeeded\""));
 
         let device = http_request(
             &address,
@@ -1983,6 +2033,15 @@ mod tests {
         );
         assert!(tasks.contains("HTTP/1.1 200 OK"));
         assert!(tasks.contains("\"count\":1"));
+
+        let cancel=http_request(&address,&format!(
+            "POST /v1/route-migrations/{id}/cancel HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(cancel.contains("HTTP/1.1 202 Accepted"), "{cancel}");
+        let invalid=http_request(&address,&format!(
+            "GET /v1/route-migrations?limit=257 HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(invalid.contains("HTTP/1.1 400 Bad Request"));
 
         server.shutdown().expect("server shutdown");
     }
@@ -2033,8 +2092,8 @@ mod tests {
             .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-a"))
             .expect("device should seed");
         service
-            .backend()
-            .compare_and_swap_object_route(&key, None, Some(&route))
+            .route_store()
+            .compare_exchange(&key, None, Some(&route))
             .expect("route should store");
         let mut server =
             AdminHttpServerHandle::start("127.0.0.1:0", service).expect("server start");
@@ -2110,8 +2169,8 @@ mod tests {
             }),
         };
         service
-            .backend()
-            .compare_and_swap_object_route(&key, None, Some(&route))
+            .route_store()
+            .compare_exchange(&key, None, Some(&route))
             .expect("route should store");
         let pending_key = ObjectKey::new("tenant-a/ns/key-2");
         let pending_route = ObjectRoute {
@@ -2138,8 +2197,8 @@ mod tests {
             }),
         };
         service
-            .backend()
-            .compare_and_swap_object_route(&pending_key, None, Some(&pending_route))
+            .route_store()
+            .compare_exchange(&pending_key, None, Some(&pending_route))
             .expect("pending route should store");
         let hot_key = ObjectKey::new("tenant-a/ns/hot-key");
         let hot_route = ObjectRoute {
@@ -2158,8 +2217,8 @@ mod tests {
             nof_backing: None,
         };
         service
-            .backend()
-            .compare_and_swap_object_route(&hot_key, None, Some(&hot_route))
+            .route_store()
+            .compare_exchange(&hot_key, None, Some(&hot_route))
             .expect("hot route should store");
         let mut server =
             AdminHttpServerHandle::start("127.0.0.1:0", service).expect("server start");
@@ -2231,22 +2290,24 @@ mod tests {
 
     #[test]
     fn admin_http_server_scopes_cold_tier_object_lookup_by_tenant() {
-        let shared: Arc<dyn MetadataBackend> =
-            Arc::new(InMemoryMetadataBackend::new_hard_isolated());
-        let tenant_a = shared
+        let shared = Arc::new(InMemoryMetadataBackend::new_hard_isolated());
+        let tenant_a = StoreBackends::from(shared.clone())
             .for_tenant("tenant-a")
             .expect("tenant-a view should exist");
-        let tenant_b = shared
+        let tenant_b = StoreBackends::from(shared.clone())
             .for_tenant("tenant-b")
             .expect("tenant-b view should exist");
         tenant_a
+            .metadata
             .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-a"))
             .expect("tenant-a device should seed");
         tenant_b
+            .metadata
             .put_cold_tier_device_if_absent(&sample_cold_tier_device("device-b"))
             .expect("tenant-b device should seed");
         tenant_a
-            .compare_and_swap_object_route(
+            .routes
+            .compare_exchange(
                 &ObjectKey::new("shared-key"),
                 None,
                 Some(&ObjectRoute {
@@ -2275,7 +2336,8 @@ mod tests {
             )
             .expect("tenant-a route should store");
         tenant_b
-            .compare_and_swap_object_route(
+            .routes
+            .compare_exchange(
                 &ObjectKey::new("shared-key"),
                 None,
                 Some(&ObjectRoute {
@@ -3148,8 +3210,8 @@ mod tests {
             .put_cold_tier_device_if_absent(&sample_cold_tier_device("ssd-blockers"))
             .expect("device should seed");
         service
-            .backend()
-            .compare_and_swap_object_route(
+            .route_store()
+            .compare_exchange(
                 &ObjectKey::new("blocker-object"),
                 None,
                 Some(&ObjectRoute {

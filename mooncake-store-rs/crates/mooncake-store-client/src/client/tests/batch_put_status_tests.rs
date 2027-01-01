@@ -6,7 +6,7 @@ fn routed_status_writer(
 ) -> (StoreClient, StoreClient, Arc<TestTransport>) {
     let storage_transport = Arc::new(TestTransport::new(&format!("{name}-storage-segment")));
     let writer_transport = Arc::new(storage_transport.peer(&format!("{name}-writer-segment")));
-    let storage = StoreClientBuilder::new(metadata.clone(), format!("{name}-storage"))
+    let storage = StoreClientBuilder::new_embedded(metadata.clone(), format!("{name}-storage"))
         .state(ClientLifecycleState::Active)
         .label("storage", "true")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -17,7 +17,7 @@ fn routed_status_writer(
     storage
         .register_local_memory()
         .expect("storage should register");
-    let writer = StoreClientBuilder::new(metadata.clone(), name)
+    let writer = StoreClientBuilder::new_embedded(metadata.clone(), name)
         .state(ClientLifecycleState::Active)
         .label("storage", "false")
         .live_client_sync_interval(fast_live_client_sync_interval())
@@ -379,6 +379,7 @@ struct BatchReplyFaultRouteDirectory {
     inner: Arc<dyn RouteDirectory>,
     key: ObjectKey,
     version_retry: bool,
+    reply_error: fn(String) -> StoreError,
     calls: AtomicUsize,
 }
 
@@ -397,22 +398,27 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
         key: &ObjectKey,
         expected: Option<RouteVersion>,
         next: Option<&ObjectRoute>,
-    ) -> mooncake_store_core::Result<mooncake_store_core::CasResult> {
-        self.inner
-            .compare_and_swap_object_route(observer, key, expected, next)
+    ) -> mooncake_store_core::Result<CasResult> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .inner
+            .compare_and_swap_object_route(observer, key, expected, next)?;
+        if result.applied && *key == self.key {
+            return Err((self.reply_error)("injected single reply loss".to_string()));
+        }
+        Ok(result)
     }
 
     fn compare_and_swap_object_routes(
         &self,
         observer: &ClientLease,
         requests: &[RouteCasRequest],
-    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<mooncake_store_core::CasResult>>>
-    {
+    ) -> mooncake_store_core::Result<Vec<mooncake_store_core::Result<CasResult>>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.version_retry && call > 0 {
             self.inner
                 .compare_and_swap_object_routes(observer, requests)?;
-            return Err(StoreError::Transport(
+            return Err((self.reply_error)(
                 "injected version retry reply loss".to_string(),
             ));
         }
@@ -420,7 +426,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
             .iter()
             .map(|request| {
                 if request.key == self.key && self.version_retry {
-                    Ok(mooncake_store_core::CasResult {
+                    Ok(CasResult {
                         applied: false,
                         current: None,
                         delete_version: None,
@@ -435,9 +441,7 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
                     );
                     if request.key == self.key {
                         result?;
-                        Err(StoreError::Transport(
-                            "injected item reply loss".to_string(),
-                        ))
+                        Err((self.reply_error)("injected item reply loss".to_string()))
                     } else {
                         result
                     }
@@ -448,6 +452,78 @@ impl RouteDirectory for BatchReplyFaultRouteDirectory {
 
     fn metadata(&self) -> &dyn MetadataBackend {
         self.inner.metadata()
+    }
+}
+
+#[test]
+fn route_cas_unknown_retains_put_allocation_and_quota() {
+    for (mode, batch, version_retry) in [
+        (RouteControlMode::MetadataOnly, false, false),
+        (RouteControlMode::MetadataOnly, true, false),
+        (RouteControlMode::MetadataOnly, true, true),
+        (RouteControlMode::EmbeddedWrh, false, false),
+    ] {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let name = format!("unknown-quota-{mode:?}-{batch}-{version_retry}");
+        let mut client = StoreClientBuilder::new(metadata.clone(), name.clone())
+            .state(ClientLifecycleState::Active)
+            .route_control(mode)
+            .namespace_quota(NamespaceQuota::new().max_bytes(64))
+            .label("storage", "true")
+            .transport(Arc::new(TestTransport::new(&name)))
+            .local_memory(storage_config())
+            .routed_writes(PlacementPlanner::new(metadata.clone()), 1)
+            .build(test_future_expiry_ms())
+            .unwrap();
+        client.register_local_memory().unwrap();
+        let directory = Arc::new(BatchReplyFaultRouteDirectory {
+            inner: client.route_directory.clone(),
+            key: ObjectKey::from_logical_id(&LogicalObjectId::new(
+                NamespaceScope::default(),
+                "unknown",
+            )),
+            version_retry,
+            reply_error: |message| StoreError::Transport(message).into_route_cas_unknown(),
+            calls: AtomicUsize::new(0),
+        });
+        client.route_directory = directory.clone();
+        let error = if batch {
+            client
+                .batch_put(&[
+                    PutRequest::new("success", b"first"),
+                    PutRequest::new("unknown", b"second"),
+                ])
+                .unwrap_err()
+        } else {
+            client.put("unknown", b"second").unwrap_err()
+        };
+        assert!(matches!(error, StoreError::RouteCasUnknown(_)), "{error:?}");
+        assert_eq!(
+            directory.calls.load(Ordering::SeqCst),
+            if version_retry { 2 } else { 1 }
+        );
+        let route = client.query_route("unknown").unwrap().unwrap();
+        let replica = &route.replicas[0];
+        let span = AllocationSpan {
+            segment_name: replica.segment_name.clone(),
+            offset_bytes: replica.segment_offset,
+            length_bytes: replica.length,
+        };
+        assert_eq!(
+            client.allocator.lock().allocation_id(&span),
+            replica.allocation_id
+        );
+        let quota = metadata
+            .get_tenant_quota_state(&TenantPolicyScope::new(
+                client.default_tenant(),
+                None::<String>,
+                None::<String>,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(quota.pending_reserved_bytes, 6);
+        assert_eq!(quota.pending_reserved_objects, 1);
+        assert_eq!(quota.used_bytes, if batch { 5 } else { 0 });
     }
 }
 
@@ -500,6 +576,7 @@ fn routed_batch_statuses_preserve_success_when_another_publish_reply_is_lost() {
                 "unknown",
             )),
             version_retry,
+            reply_error: StoreError::Transport,
             calls: AtomicUsize::new(0),
         });
         writer.route_directory = directory.clone();

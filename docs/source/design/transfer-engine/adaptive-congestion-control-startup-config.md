@@ -62,8 +62,8 @@ healthy sibling routes on the device. Errors do not create another recovery
 state machine. Idle epochs do not grow the window.
 
 With the build option disabled, adapter state and branches are compiled out.
-With runtime mode `off`, workers use the original posting path. No task-status
-API or TENT admission behavior is added by this integration.
+With runtime mode `off`, workers use the original posting path. No TENT
+admission behavior is added by this integration.
 
 ## Health ownership and draft migration
 
@@ -74,6 +74,9 @@ existing transport's health/recovery configuration instead. Legacy health
 signal fields and path-state enum values remain source-compatible, but the
 shared controller does not use them to quarantine, probe, or recover a path.
 
-TENT integration, task-scoped status APIs, and physical congestion-benefit
-validation are separate follow-ups. The core microbenchmark measures only
-controller overhead and is not evidence of end-to-end RDMA performance.
+Classic TE task-scoped congestion status APIs (`getTaskCongestionState`,
+`getTaskCongestionDetail`) are now implemented; see
+[Task Congestion Status API](task-congestion-status-api.md). TENT integration
+and physical congestion-benefit validation remain separate follow-ups. The core
+microbenchmark measures only controller overhead and is not evidence of
+end-to-end RDMA performance.

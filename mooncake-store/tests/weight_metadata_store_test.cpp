@@ -235,14 +235,19 @@ TEST(WeightMetadataStoreTest, UpsertClaimIsCasFencedAndIdempotent) {
     EXPECT_EQ(WeightManagementError::BUSY, competing.error());
 }
 
-TEST(WeightMetadataStoreTest, UpsertLayoutSurvivesSnapshotAndFencesRetries) {
-    WeightMetadataStore store;
-    PublishReady(store);
+BeginWeightUpsertRequest UpsertWithLayout() {
     auto request = UpsertRequest();
     request.import.payload_layout = {
         {"a", 1024, "a"}, {"b", 1024, "b"}, {"c", 2048, "c"}};
     request.import.affinity_summary.affinity_digest =
         ComputeWeightAffinityMappingSha256(request.import.payload_layout);
+    return request;
+}
+
+TEST(WeightMetadataStoreTest, UpsertLayoutSurvivesSnapshotAndFencesRetries) {
+    WeightMetadataStore store;
+    PublishReady(store);
+    auto request = UpsertWithLayout();
     auto prepared = store.PrepareBeginUpsert(request, 300);
     ASSERT_TRUE(prepared);
     ASSERT_TRUE(store.Publish(*prepared));
@@ -372,18 +377,22 @@ TEST(WeightMetadataStoreTest, RejectsCorruptedLineageSnapshotRecords) {
 TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
     WeightMetadataStore metadata_store;
     PublishReady(metadata_store);
-    auto first = UpsertRequest();
+    auto first = UpsertWithLayout();
     auto claim = metadata_store.PrepareBeginUpsert(first, 300);
     ASSERT_TRUE(claim.has_value());
     ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
-    auto importing = PublishBegin(metadata_store, first.import, 310);
+    auto begin =
+        metadata_store.PrepareBeginImport(first.import, 310, false, true);
+    ASSERT_TRUE(begin);
+    auto importing = metadata_store.Publish(*begin);
+    ASSERT_TRUE(importing);
     auto manifest = Manifest();
     manifest.manifest_key = MakeWeightManifestKey(first.target_identity);
     manifest.payload_group_id = first.import.payload_group_id;
     auto committed = metadata_store.PrepareCommitImport(
         CommitWeightImportRequest{
             .identity = first.target_identity,
-            .expected_metadata_generation = importing.metadata_generation,
+            .expected_metadata_generation = importing->metadata_generation,
             .manifest = manifest,
         },
         320);
@@ -395,14 +404,23 @@ TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
             .base_identity = first.base_identity,
             .target_identity = first.target_identity,
         },
-        330);
+        290);
     ASSERT_TRUE(retiring.has_value());
     auto lineage = metadata_store.Publish(*retiring);
     ASSERT_TRUE(lineage.has_value());
+    EXPECT_EQ(lineage->latest_claim->updated_at_ms, 300u);
+    EXPECT_TRUE(lineage->latest_claim->import.payload_layout.empty());
     auto completed = metadata_store.PrepareAdvanceUpsert(
-        lineage->identity, first.request_id, WeightUpsertPhase::COMPLETED, 340);
+        lineage->identity, first.request_id, WeightUpsertPhase::COMPLETED, 280);
     ASSERT_TRUE(completed.has_value());
     ASSERT_TRUE(metadata_store.Publish(*completed).has_value());
+    EXPECT_EQ(completed->next.latest_claim->updated_at_ms, 300u);
+    auto retry = metadata_store.PrepareBeginUpsert(first, 350);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE(retry->no_op);
+    auto stale = metadata_store.PrepareBeginImport(first.import, 350);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), WeightManagementError::STALE_GENERATION);
 
     auto stale_base = UpsertRequest("request-2");
     stale_base.target_identity.weight_generation = 9;
@@ -414,6 +432,29 @@ TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
     EXPECT_EQ(WeightManagementError::STALE_GENERATION, rejected.error());
 }
 
+TEST(WeightMetadataStoreTest, AbortedClaimCannotRestartTargetImport) {
+    WeightMetadataStore store;
+    PublishReady(store);
+    auto request = UpsertWithLayout();
+    auto claim = store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(claim);
+    ASSERT_TRUE(store.Publish(*claim));
+    auto abort = store.PrepareAbortUpsert(
+        AbortWeightUpsertRequest{
+            .request_id = request.request_id,
+            .base_identity = request.base_identity,
+            .target_identity = request.target_identity,
+        },
+        290);
+    ASSERT_TRUE(abort);
+    EXPECT_EQ(abort->next.latest_claim->updated_at_ms, 300u);
+    EXPECT_TRUE(abort->next.latest_claim->import.payload_layout.empty());
+    ASSERT_TRUE(store.Publish(*abort));
+    auto retry = store.PrepareBeginUpsert(request, 310);
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(retry.error(), WeightManagementError::CONFLICT);
+}
+
 TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     WeightMetadataStore metadata_store;
     PublishReady(metadata_store);
@@ -423,6 +464,9 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     ASSERT_TRUE(claim.has_value());
     auto lineage = metadata_store.Publish(*claim);
     ASSERT_TRUE(lineage.has_value());
+    auto direct = metadata_store.PrepareBeginImport(request.import, 301);
+    ASSERT_FALSE(direct);
+    EXPECT_EQ(direct.error(), WeightManagementError::BUSY);
     auto deletion = metadata_store.PrepareDelete(
         DeleteWeightRevisionRequest{
             .identity = request.base_identity,
@@ -433,6 +477,15 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     ASSERT_TRUE(deletion);
     auto deleting = metadata_store.Publish(*deletion);
     ASSERT_TRUE(deleting);
+    auto late_abort = metadata_store.PrepareAbortUpsert(
+        AbortWeightUpsertRequest{
+            .request_id = request.request_id,
+            .base_identity = request.base_identity,
+            .target_identity = request.target_identity,
+        },
+        304);
+    ASSERT_FALSE(late_abort);
+    EXPECT_EQ(late_abort.error(), WeightManagementError::CONFLICT);
     auto finish = metadata_store.PrepareFinishDelete(
         request.base_identity, deleting->metadata_generation, 305);
     ASSERT_TRUE(finish);
@@ -442,7 +495,8 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
         WeightUpsertPhase::TARGET_IMPORTING, 310);
     ASSERT_TRUE(importing.has_value());
     ASSERT_TRUE(metadata_store.Publish(*importing).has_value());
-    auto target = metadata_store.PrepareBeginImport(request.import, 320);
+    auto target =
+        metadata_store.PrepareBeginImport(request.import, 320, false, true);
     ASSERT_TRUE(target.has_value());
     ASSERT_TRUE(metadata_store.Publish(*target).has_value());
 
@@ -465,7 +519,8 @@ TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
     ASSERT_TRUE(retry.has_value());
     EXPECT_TRUE(retry->no_op);
     EXPECT_TRUE(metadata_store.Publish(*retry));
-    auto import_retry = metadata_store.PrepareBeginImport(request.import, 340);
+    auto import_retry =
+        metadata_store.PrepareBeginImport(request.import, 340, false, true);
     ASSERT_TRUE(import_retry.has_value());
     EXPECT_TRUE(import_retry->no_op);
 }
@@ -484,7 +539,8 @@ TEST(WeightMetadataStoreTest, DeleteFirstCanRestartAbortedTargetGeneration) {
         WeightUpsertPhase::TARGET_IMPORTING, 310);
     ASSERT_TRUE(importing_phase.has_value());
     ASSERT_TRUE(metadata_store.Publish(*importing_phase).has_value());
-    auto begin = metadata_store.PrepareBeginImport(request.import, 320);
+    auto begin =
+        metadata_store.PrepareBeginImport(request.import, 320, false, true);
     ASSERT_TRUE(begin.has_value());
     auto importing = metadata_store.Publish(*begin);
     ASSERT_TRUE(importing.has_value());
@@ -502,11 +558,20 @@ TEST(WeightMetadataStoreTest, DeleteFirstCanRestartAbortedTargetGeneration) {
     ASSERT_TRUE(finish.has_value());
     ASSERT_TRUE(metadata_store.Publish(*finish).has_value());
 
-    auto retry = metadata_store.PrepareBeginImport(request.import, 350, true);
+    auto changed = request.import;
+    ++changed.expected_logical_bytes;
+    auto invalid = metadata_store.PrepareBeginImport(changed, 350, true, true);
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), WeightManagementError::CONFLICT);
+    auto retry =
+        metadata_store.PrepareBeginImport(request.import, 300, true, true);
     ASSERT_TRUE(retry.has_value());
     auto restarted = metadata_store.Publish(*retry);
     ASSERT_TRUE(restarted.has_value());
     EXPECT_EQ(WeightAvailabilityState::IMPORTING, restarted->availability);
+    EXPECT_EQ(restarted->created_at_ms, 320u);
+    EXPECT_EQ(restarted->updated_at_ms, 340u);
+    EXPECT_EQ(restarted->last_accessed_at_ms, 320u);
     EXPECT_GT(restarted->metadata_generation, deleting->metadata_generation);
 
     auto competing = metadata_store.PrepareBeginUpsert(
@@ -855,6 +920,33 @@ TEST(WeightMetadataStoreTest, LeaseExpiryIsGenerationFencedAndIdempotent) {
     EXPECT_FALSE(metadata_store.HasActiveLease(ready.identity,
                                                ready.metadata_generation, 350));
     EXPECT_TRUE(metadata_store.PrepareExpireLeases(350).empty());
+}
+
+TEST(WeightMetadataStoreTest, LeaseAccessTimeSurvivesClockRollback) {
+    WeightMetadataStore store;
+    const auto ready = PublishReady(store);
+    auto acquire = store.PrepareAcquireLease(
+        AcquireWeightRevisionLeaseRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .holder = "worker",
+            .ttl_ms = 1000,
+        },
+        90);
+    ASSERT_TRUE(acquire);
+    EXPECT_EQ(acquire->last_accessed_at_ms, ready.last_accessed_at_ms);
+    auto lease = store.Publish(*acquire);
+    ASSERT_TRUE(lease);
+    auto renew = store.PrepareRenewLease(
+        RenewWeightRevisionLeaseRequest{
+            .tenant_id = ready.identity.tenant_id,
+            .lease_id = lease->lease_id,
+            .ttl_ms = 2000,
+        },
+        80);
+    ASSERT_TRUE(renew);
+    EXPECT_EQ(renew->last_accessed_at_ms, ready.last_accessed_at_ms);
+    EXPECT_TRUE(store.Publish(*renew));
 }
 
 TEST(WeightMetadataStoreTest, RenewalNeverShortensLeaseExpiry) {

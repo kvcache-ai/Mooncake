@@ -5,6 +5,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +14,8 @@
 #include "types.h"
 
 namespace mooncake::store {
+inline constexpr size_t kOwnerPushTargetsPerRpc = 1024;
+
 struct GatherReadRange {
     uint64_t offset;  // Absolute address in a mounted CPU Store segment.
     uint64_t length;
@@ -61,10 +64,8 @@ inline bool ForceReadViaWriteNoFallback() {
     return ForceReadViaWrite() && ForceReadViaWriteStrict();
 }
 
-// Upper bound on one owner-push execution wait (queueing + DMA). On expiry the
-// request fails with Unknown instead of blocking the caller indefinitely and
-// instead of falling back to a reader-issued READ while owner writes may still
-// land. Override with MC_STORE_OWNER_PUSH_EXEC_MS.
+// Data RPC timeout (MC_STORE_OWNER_PUSH_EXEC_MS). Recovery fences the
+// session before exposing a terminal result.
 std::chrono::milliseconds OwnerPushExecTimeout();
 
 // Clears the process-wide cached gather-read environment. Production resolves
@@ -152,6 +153,16 @@ struct GatherReadOptions {
     size_t max_batch_targets = 16384;
 };
 
+struct OwnerPushSettings {
+    GatherReadOptions service;
+    size_t clients = 8;
+    size_t prewarm_threads = 4;
+    std::chrono::milliseconds wait_timeout{5000};
+    bool batch_ranges = true;
+};
+
+const OwnerPushSettings& GetOwnerPushSettings();
+
 // Store-owned service for mounted CPU segments. removeSource waits for active
 // packing/transfers before the caller can release the backing allocation.
 // The shared TE must outlive the service and must not be reconfigured
@@ -178,8 +189,10 @@ class GatherReadService {
     friend class GatherReadClient;
 };
 
+class GatherReadBatchOperation;
 class GatherReadOperation {
    public:
+    explicit GatherReadOperation(GatherReadBatchOperation single_target);
     GatherReadResult wait() const;
     // Pending means no cancellation: the destination must remain live.
     GatherReadResult waitFor(std::chrono::milliseconds timeout) const;
@@ -201,6 +214,31 @@ class GatherReadBatchOperation {
     explicit GatherReadBatchOperation(std::shared_ptr<State> state);
     std::shared_ptr<State> state_;
     friend class GatherReadClient;
+};
+
+// Borrowed outputs cannot be quarantined. Share registered scratch buffers
+// across sessions, returning them only after the consumer finishes copying.
+class GatherReadStagingPool
+    : public std::enable_shared_from_this<GatherReadStagingPool> {
+   public:
+    explicit GatherReadStagingPool(std::shared_ptr<TransferEngine> engine)
+        : engine_(std::move(engine)) {
+        idle_.reserve(kMaxSlots);
+    }
+    std::shared_ptr<void> acquire(size_t bytes);
+
+   private:
+    static constexpr size_t kMaxSlots = 64;
+    static constexpr size_t kMaxIdleBytes = 64ULL << 20;
+    struct Buffer {
+        std::shared_ptr<void> memory;
+        size_t capacity;
+    };
+    void recycle(Buffer buffer);
+    std::shared_ptr<TransferEngine> engine_;
+    std::mutex mutex_;  // protects idle_ and idle_bytes_
+    std::vector<Buffer> idle_;
+    size_t idle_bytes_ = 0;
 };
 
 // One persistent RPC connection and at most one in-flight operation per client.
@@ -251,6 +289,11 @@ class GatherReadClient {
     GatherReadBatchOperation submitReservedGatherReadBatch(
         const std::vector<GatherReadTarget>& targets,
         std::shared_ptr<void> destination_lifetime);
+    // Store callers borrow arbitrary output buffers. Only expose registered
+    // staging memory to the peer and copy drained data on the waiting thread.
+    GatherReadBatchOperation submitReservedStagedBatch(
+        const std::vector<GatherReadTarget>& targets,
+        GatherReadStagingPool& staging);
     void release();
 
     // Called after an in-flight operation releases the connection (success,
@@ -259,6 +302,9 @@ class GatherReadClient {
     void setOnRelease(std::function<void()> on_release);
 
    private:
+    GatherReadBatchOperation submitBatch(
+        const std::vector<GatherReadTarget>& targets,
+        std::shared_ptr<void> lifetime, GatherReadStagingPool* staging);
     class Impl;
     std::shared_ptr<Impl> impl_;
 };

@@ -91,11 +91,21 @@ class BenchRunner {
     // Returns elapsed microseconds on success, or a negative value if the
     // transfer failed or the run stopped. Implementations must not call
     // exit() from worker threads; use noteTransferFailed() instead.
-    virtual double runSingleTransfer(
-        uint64_t local_addr, uint64_t target_id, uint64_t target_addr,
-        uint64_t block_size, uint64_t batch_size, OpCode opcode,
-        uint64_t deadline_ns, IntentType intent_type,
-        const uint64_t* block_offsets = nullptr) = 0;
+    virtual double runSingleTransfer(uint64_t local_addr, uint64_t target_id,
+                                     uint64_t target_addr, uint64_t block_size,
+                                     uint64_t batch_size, OpCode opcode,
+                                     uint64_t deadline_ns,
+                                     IntentType intent_type,
+                                     BatchLayout layout = {}) = 0;
+
+    // One untimed DRAM WRITE, with independent contiguous readback of the
+    // entire target span. The caller has checked both buffer capacities.
+    int checkWriteLayout(uint64_t local_addr, uint64_t target_id,
+                         uint64_t target_addr, const WriteLayout& layout);
+
+    // By default one failed transfer ends the run for every worker. Pass false
+    // to let the other workers go on, for runs that count failures.
+    void setStopOnFailure(bool stop) noexcept { stop_on_failure_ = stop; }
 
     // True once SIGINT or SIGTERM has been received. Never reset.
     static bool stopRequested() noexcept;
@@ -108,9 +118,11 @@ class BenchRunner {
         return !aborted_.load(std::memory_order_relaxed) && !stopRequested();
     }
 
-    // Ends the run from a worker thread. The remaining workers see
-    // running() == false and return; runInitiatorTasks() then fails.
+    // Ends the run from a worker thread, unless setStopOnFailure(false) was
+    // called. The remaining workers see running() == false and return;
+    // runInitiatorTasks() then fails.
     void noteTransferFailed() noexcept {
+        if (!stop_on_failure_) return;
         aborted_.store(true, std::memory_order_relaxed);
     }
 
@@ -147,6 +159,7 @@ class BenchRunner {
     bool shutdown_ = false;
     bool task_failed_ = false;
     std::atomic<bool> aborted_{false};
+    std::atomic<bool> stop_on_failure_{true};
 };
 
 }  // namespace tent

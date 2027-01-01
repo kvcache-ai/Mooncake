@@ -355,6 +355,7 @@ std::shared_ptr<FabricLocalBuffer> FabricTransport::findLocalBuffer(
     const auto& buffer = it->second;
     if (addr + length < addr || addr + length > buffer->addr + buffer->length)
         return nullptr;
+    buffer->active.fetch_add(1, std::memory_order_acq_rel);
     return buffer;
 }
 
@@ -478,6 +479,8 @@ Status FabricTransport::planRequest(const Request& request, FabricTask* task,
         return Status::AddressNotRegistered(
             "Fabric source buffer is not registered" LOC_MARK);
     }
+    task->local_buffer = local;
+    task->local_active = &local->active;
     Target target;
     CHECK_STATUS(resolveTarget(request, target));
 
@@ -489,8 +492,6 @@ Status FabricTransport::planRequest(const Request& request, FabricTask* task,
             "Fabric request is outside the registered chunks" LOC_MARK);
     }
 
-    task->local_buffer = local;
-    task->local_active = &local->active;
     for (const auto& span : spans) {
         const auto& lchunk = local->chunks[span.local_chunk];
         const auto& rchunk = target.buffer->attr.chunks[span.remote_chunk];
@@ -587,7 +588,6 @@ Status FabricTransport::submitTransferTasks(
         } else {
             task->pending.store(count, std::memory_order_relaxed);
             task->refs.fetch_add(count, std::memory_order_relaxed);
-            task->local_active->fetch_add(1, std::memory_order_acq_rel);
         }
         fabric_batch->task_list.push_back(task);
     }
@@ -760,8 +760,26 @@ Status FabricTransport::addMemoryBuffer(BufferDesc& desc,
     }
 
     std::shared_ptr<FabricLocalBuffer> buffer;
+    // A retired MR's last reference must also be dropped outside the map lock.
+    std::vector<std::shared_ptr<FabricLocalBuffer>> retired_pins;
+    // Called only with buffers_mutex_ held, including after MR registration.
+    auto check_retired = [&]() -> Status {
+        for (const auto& weak : retired_) {
+            auto retired = weak.lock();
+            if (!retired) continue;
+            const bool active = retired->addr == desc.addr &&
+                                retired->active.load(std::memory_order_acquire);
+            retired_pins.push_back(std::move(retired));
+            if (active) {
+                return Status::InternalError(
+                    "Fabric buffer address is still retiring" LOC_MARK);
+            }
+        }
+        return Status::OK();
+    };
     {
         std::shared_lock<std::shared_mutex> guard(buffers_mutex_);
+        CHECK_STATUS(check_retired());
         auto it = buffers_.find(desc.addr);
         if (it != buffers_.end()) {
             if (it->second->length != desc.length) {
@@ -773,21 +791,25 @@ Status FabricTransport::addMemoryBuffer(BufferDesc& desc,
         }
     }
     if (!buffer) {
+        // Keep a losing registration alive until after the map lock is
+        // released: closing its MRs may call into the provider.
+        std::shared_ptr<FabricLocalBuffer> candidate;
         CHECK_STATUS(
-            registerBuffer(desc.addr, desc.length, cuda_device, buffer));
-        for (auto& chunk : buffer->chunks) {
+            registerBuffer(desc.addr, desc.length, cuda_device, candidate));
+        for (auto& chunk : candidate->chunks) {
             chunk.post_nics =
                 nearNics(chunk.nics, desc.addr, desc.location, cuda_device);
         }
         std::unique_lock<std::shared_mutex> guard(buffers_mutex_);
+        CHECK_STATUS(check_retired());
         auto& slot = buffers_[desc.addr];
         if (slot && slot->length != desc.length) {
             return Status::InvalidArgument(
                 "Fabric buffer address already registered with a "
                 "different length" LOC_MARK);
         }
-        if (slot) retired_.push_back(slot);
-        slot = buffer;
+        if (!slot) slot = std::move(candidate);
+        buffer = slot;
     }
     if (options.perm == kLocalReadWrite) return Status::OK();
 
@@ -804,7 +826,6 @@ Status FabricTransport::addMemoryBuffer(BufferDesc& desc,
             entry.near = chunk.post_nics;
         attr.chunks.push_back(std::move(entry));
     }
-    buffer->published = true;
     desc.transport_attrs[TransportType::FABRIC] = encodeFabricBufferAttr(attr);
     if (!hasTransport(desc, TransportType::FABRIC))
         desc.transports.push_back(TransportType::FABRIC);

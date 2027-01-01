@@ -7,9 +7,8 @@ use std::sync::Arc;
 use hashlink::LinkedHashMap;
 use mooncake_store_core::{
     route_reuse_identity, AllocationRouteIdentity, AllocationRouteReference,
-    AllocationRouteReferenceState, CasResult, ClientRuntimeId, ColdBackingState, NamespaceScope,
-    ObjectKey, ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteCasRequest, RouteState,
-    RouteVersion, StoreError,
+    AllocationRouteReferenceState, ClientRuntimeId, NamespaceScope, ObjectKey, ObjectRoute,
+    ReplicaRoute, Result, ReuseIdentity, RouteState, RouteVersion, StoreError,
 };
 
 use super::stored::{
@@ -17,37 +16,10 @@ use super::stored::{
     StoredRoute,
 };
 use super::ReadableOwners;
-use crate::metrics::record_cas_outcome;
-use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
-use crate::table::{DeleteMarkerStore, RouteGaugeSnapshot};
+use crate::table::DeleteMarkerStore;
+use crate::RouteGaugeSnapshot;
+use crate::{CasResult, RouteCasRequest, RouteMetricsSink, RouteOwnerPage, RouteTable};
 use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
-use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
-
-pub fn route_has_readable_replicas(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
-    replicas_are_readable(&route.replicas, route.cold_backing.as_ref(), readable)
-}
-
-fn replicas_are_readable(
-    replicas: &[ReplicaRoute],
-    cold_backing: Option<&mooncake_store_core::ColdBackingRoute>,
-    readable: &ReadableOwners,
-) -> bool {
-    replicas
-        .iter()
-        .any(|replica| readable.contains(replica.owner.stable_id.0.as_str(), replica.owner.epoch.0))
-        || cold_backing.is_some_and(|cold| {
-            // Persistent cold copies can be served by a successor of their owner.
-            let owner_is_readable = |owner: &ClientRuntimeId| {
-                readable.contains_at_or_after(owner.stable_id.0.as_str(), owner.epoch.0)
-            };
-            cold.state == ColdBackingState::Materialized
-                && (owner_is_readable(&cold.owner)
-                    || cold
-                        .replicas
-                        .iter()
-                        .any(|replica| owner_is_readable(&replica.owner)))
-        })
-}
 
 const DEFAULT_SUSPECT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
@@ -57,8 +29,10 @@ struct SuspectRoute {
 }
 
 fn route_is_suspect(route: &ObjectRoute, readable: &ReadableOwners) -> bool {
-    // NoF backends have a lifecycle independent of the descriptor owner's lease.
-    !route_has_readable_replicas(route, readable)
+    // Non-active routes act as delete fences and NoF backends have a lifecycle
+    // independent of the descriptor owner's lease.
+    route.state == RouteState::Active
+        && !readable.route_is_readable(route)
         && route.nof_backing.is_none()
         && !route.is_hard_pinned()
 }
@@ -143,10 +117,11 @@ fn suspect_route_bytes(key: &ObjectKey, route: &ObjectRoute) -> usize {
 }
 
 #[derive(Default)]
-pub struct LocalRouteTable {
+pub(crate) struct LocalRouteTable {
     routes: HashMap<Arc<str>, StoredRoute>,
     intern: Interner,
     owner_index: HashMap<OwnerKey, BTreeSet<Arc<str>>>,
+    cold_index: HashMap<String, BTreeSet<Arc<str>>>,
     allocation_start_index: HashMap<AllocKey, AllocSlot>,
     owner_epochs: HashMap<OwnerKey, u64>,
     // Snapshot tokens are taken from this clock. Dropping an owner that no
@@ -161,85 +136,57 @@ pub struct LocalRouteTable {
     gauges: RouteGaugeSnapshot,
 }
 
-impl LocalRouteTable {
-    #[cfg(test)]
-    fn with_suspect_budget(budget: usize) -> Self {
-        Self {
-            suspect_budget: Some(budget),
-            ..Self::default()
-        }
-    }
-
-    pub fn has_suspects(&self, keys: &[ObjectKey]) -> bool {
+impl RouteTable for LocalRouteTable {
+    fn has_suspects(&self, keys: &[ObjectKey]) -> bool {
         keys.iter().any(|key| self.suspects.contains_key(key))
     }
 
-    pub fn clear_suspects(&mut self, keys: &[ObjectKey]) {
+    fn clear_suspects(&mut self, keys: &[ObjectKey]) {
         for key in keys {
             self.clear_suspect(key);
         }
     }
 
-    fn clear_suspect(&mut self, key: &ObjectKey) {
-        if let Some(marker) = self.suspects.remove(key) {
-            self.suspect_bytes = self.suspect_bytes.saturating_sub(marker.accounted_bytes);
-        }
-    }
-
-    pub fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
+    fn gauge_snapshot(&self) -> &RouteGaugeSnapshot {
         &self.gauges
     }
 
-    pub fn with_delete_marker_budget(budget_bytes: usize) -> Self {
-        Self {
-            delete_markers: DeleteMarkerStore::new(budget_bytes),
-            ..Self::default()
-        }
-    }
-
-    fn materialize(&self, key: &Arc<str>, route: &StoredRoute) -> ObjectRoute {
-        route.to_route(&self.intern, key.as_ref())
-    }
-
-    pub fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
+    fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
         self.routes
             .get_key_value(key.0.as_str())
             .map(|(stored_key, route)| self.materialize(stored_key, route))
     }
 
-    pub fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
+    fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
         keys.iter().map(|key| self.get(key)).collect()
     }
 
-    pub fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord {
+    fn get_record(&self, key: &ObjectKey) -> RouteAuthorityRecord {
         RouteAuthorityRecord {
             route: self.get(key),
             delete_version: self.delete_marker(key),
         }
     }
 
-    pub fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
+    fn get_records(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityRecord> {
         keys.iter().map(|key| self.get_record(key)).collect()
     }
 
-    pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
-        RouteAuthorityPresence {
-            live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
-            delete_version: self.delete_marker(key),
-        }
-    }
-
-    pub fn get_presence_many(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityPresence> {
+    fn get_presence_many(&self, keys: &[ObjectKey]) -> Vec<RouteAuthorityPresence> {
         keys.iter().map(|key| self.get_presence(key)).collect()
     }
 
-    pub fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
+    fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
-            .map(|key| self.routes.contains_key(key.0.as_str()))
+            .map(|key| {
+                self.routes
+                    .get(key.0.as_str())
+                    .is_some_and(|route| route.state == RouteState::Active)
+            })
             .collect()
     }
 
-    pub fn contains_and_evict_unreadable(
+    fn contains_and_evict_unreadable(
         &mut self,
         keys: &[ObjectKey],
         readable: &ReadableOwners,
@@ -254,6 +201,307 @@ impl LocalRouteTable {
             }
         }
         results
+    }
+
+    fn delete_marker(&self, key: &ObjectKey) -> Option<RouteVersion> {
+        self.delete_markers.get(key)
+    }
+
+    fn delete_markers(&self, keys: &[ObjectKey]) -> Vec<Option<RouteVersion>> {
+        self.delete_markers.get_many(keys)
+    }
+
+    fn list_routes(&self) -> Vec<ObjectRoute> {
+        self.routes
+            .iter()
+            .map(|(key, route)| self.materialize(key, route))
+            .collect()
+    }
+
+    fn allocation_route_references(
+        &self,
+        identities: &[AllocationRouteIdentity],
+    ) -> Result<Vec<AllocationRouteReferenceState>> {
+        identities
+            .iter()
+            .map(|identity| self.allocation_reference_state(identity))
+            .collect()
+    }
+
+    fn allocation_route_reference_keys(
+        &self,
+        identities: &[AllocationRouteIdentity],
+    ) -> Result<Vec<AllocationRouteReference>> {
+        identities
+            .iter()
+            .map(|identity| self.allocation_reference_key(identity))
+            .collect()
+    }
+
+    fn list_by_replica_owner_page(
+        &self,
+        owner: &ClientRuntimeId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> RouteOwnerPage {
+        self.list_by_replica_owner_page_at_epoch(owner, cursor, limit, None)
+            .expect("unconditional owner page must succeed")
+    }
+
+    fn list_by_replica_owner_page_at_epoch(
+        &self,
+        owner: &ClientRuntimeId,
+        cursor: Option<&str>,
+        limit: usize,
+        expected_epoch: Option<u64>,
+    ) -> Result<RouteOwnerPage> {
+        let owner_key = owner_key_for(&self.intern, owner);
+        let snapshot_epoch = owner_key
+            .and_then(|key| self.owner_epochs.get(&key).copied())
+            .unwrap_or_default();
+        if let Some(expected_epoch) = expected_epoch.filter(|epoch| *epoch != snapshot_epoch) {
+            return Err(StoreError::StaleEpoch(format!(
+                "owner-route snapshot changed for {owner}: expected epoch {expected_epoch}, current epoch {snapshot_epoch}"
+            )));
+        }
+        let Some(owner_key) = owner_key else {
+            return Ok(RouteOwnerPage {
+                routes: Vec::new(),
+                next_cursor: None,
+                snapshot_epoch: Some(snapshot_epoch),
+            });
+        };
+        let Some(keys) = self.owner_index.get(&owner_key) else {
+            return Ok(RouteOwnerPage {
+                routes: Vec::new(),
+                next_cursor: None,
+                snapshot_epoch: Some(snapshot_epoch),
+            });
+        };
+        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let limit = if limit == 0 {
+            RouteOwnerPage::DEFAULT_PAGE_SIZE
+        } else {
+            limit.clamp(1, RouteOwnerPage::DEFAULT_PAGE_SIZE)
+        };
+        let mut routes: Vec<ObjectRoute> = Vec::with_capacity(limit);
+        for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+            let Some(route) = self.routes.get(key.as_ref()) else {
+                continue;
+            };
+            if routes.len() == limit.max(1) {
+                let next_cursor = routes.last().map(|route| route.key.0.clone());
+                return Ok(RouteOwnerPage {
+                    routes,
+                    next_cursor,
+                    snapshot_epoch: Some(snapshot_epoch),
+                });
+            }
+            routes.push(self.materialize(key, route));
+        }
+        Ok(RouteOwnerPage {
+            routes,
+            next_cursor: None,
+            snapshot_epoch: Some(snapshot_epoch),
+        })
+    }
+
+    fn list_by_cold_backing_page(
+        &self,
+        cold_tier_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<RouteOwnerPage> {
+        let Some(keys) = self.cold_index.get(cold_tier_id) else {
+            return Ok(RouteOwnerPage {
+                routes: Vec::new(),
+                next_cursor: None,
+                snapshot_epoch: None,
+            });
+        };
+        let limit = if limit == 0 {
+            RouteOwnerPage::DEFAULT_PAGE_SIZE
+        } else {
+            limit.clamp(1, RouteOwnerPage::DEFAULT_PAGE_SIZE)
+        };
+        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut routes = Vec::with_capacity(limit);
+        for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+            let Some(route) = self.routes.get(key.as_ref()) else {
+                continue;
+            };
+            routes.push(self.materialize(key, route));
+            if routes.len() == limit {
+                return Ok(RouteOwnerPage {
+                    next_cursor: routes.last().map(|route| route.key.0.clone()),
+                    routes,
+                    snapshot_epoch: None,
+                });
+            }
+        }
+        Ok(RouteOwnerPage {
+            routes,
+            next_cursor: None,
+            snapshot_epoch: None,
+        })
+    }
+
+    fn list_in_scope(&self, scope: &NamespaceScope) -> Vec<ObjectRoute> {
+        self.scope_index
+            .get(scope)
+            .into_iter()
+            .flat_map(|keys| keys.iter())
+            .filter_map(|key| {
+                self.routes
+                    .get(key.as_ref())
+                    .map(|route| self.materialize(key, route))
+            })
+            .collect()
+    }
+
+    fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute> {
+        let Some(keys) = self.reuse_index.get(&reuse_fingerprint(reuse)) else {
+            return Vec::new();
+        };
+        keys.iter()
+            .filter_map(|key| {
+                let route = self.routes.get(key.as_ref())?;
+                let restored = self.materialize(key, route);
+                route_reuse_identity(&restored)
+                    .ok()
+                    .filter(|identity| identity == reuse)
+                    .map(|_| restored)
+            })
+            .collect()
+    }
+
+    fn compare_and_swap(
+        &mut self,
+        key: &ObjectKey,
+        expected: Option<RouteVersion>,
+        next: Option<&ObjectRoute>,
+    ) -> CasResult {
+        let current_version = self.routes.get(key.0.as_str()).map(|route| route.version);
+        let marker = self.delete_marker(key);
+        let matches = match (expected, current_version, marker) {
+            (None, None, _) => true,
+            (Some(version), Some(current), _) => current == version,
+            (Some(version), None, Some(marker)) => marker == version,
+            _ => false,
+        };
+        let marker_blocked = self.delete_marker_blocks_insert(key, next);
+        if !matches || marker_blocked {
+            if marker_blocked {
+                <dyn RouteMetricsSink>::delete_marker_event("blocked_stale_route", 1);
+            }
+            let delete_version = if current_version.is_none() {
+                marker
+            } else {
+                None
+            };
+            let result = CasResult {
+                applied: false,
+                current: self.get(key),
+                delete_version,
+                version_floor: None,
+            };
+            <dyn RouteMetricsSink>::cas_outcome(&result);
+            return result;
+        }
+
+        let applied_delete_version = self.apply_update(key, next, expected);
+        let result = CasResult {
+            applied: true,
+            current: next
+                .filter(|route| route.state != RouteState::Tombstone)
+                .cloned(),
+            delete_version: applied_delete_version,
+            version_floor: None,
+        };
+        <dyn RouteMetricsSink>::cas_outcome(&result);
+        result
+    }
+
+    fn compare_and_swap_many(&mut self, requests: &[RouteCasRequest]) -> Vec<CasResult> {
+        requests
+            .iter()
+            .map(|request| {
+                self.compare_and_swap(&request.key, request.expected, request.next.as_ref())
+            })
+            .collect()
+    }
+
+    fn replace(&mut self, key: &ObjectKey, next: Option<&ObjectRoute>) {
+        if self.replace_is_stale(key, None, next) {
+            if self.delete_marker_blocks_insert(key, next) {
+                <dyn RouteMetricsSink>::delete_marker_event("blocked_stale_route", 1);
+            }
+            return;
+        }
+        self.apply_update(key, next, None);
+    }
+
+    fn replace_many(&mut self, requests: &[RouteCasRequest]) {
+        for request in requests {
+            if self.replace_is_stale(&request.key, request.expected, request.next.as_ref()) {
+                if self.delete_marker_blocks_insert(&request.key, request.next.as_ref()) {
+                    <dyn RouteMetricsSink>::delete_marker_event("blocked_stale_route", 1);
+                }
+                continue;
+            }
+            self.apply_update(&request.key, request.next.as_ref(), request.expected);
+        }
+    }
+
+    fn record_delete_marker_state(&self) {
+        let snapshot = self.delete_markers.snapshot();
+        <dyn RouteMetricsSink>::delete_marker_state(
+            snapshot.entries as u64,
+            snapshot.accounted_bytes as u64,
+            snapshot.budget_bytes as u64,
+        );
+    }
+}
+
+impl LocalRouteTable {
+    #[cfg(test)]
+    fn with_suspect_budget(budget: usize) -> Self {
+        Self {
+            suspect_budget: Some(budget),
+            ..Self::default()
+        }
+    }
+
+    fn clear_suspect(&mut self, key: &ObjectKey) {
+        if let Some(marker) = self.suspects.remove(key) {
+            self.suspect_bytes = self.suspect_bytes.saturating_sub(marker.accounted_bytes);
+        }
+    }
+
+    pub(crate) fn with_delete_marker_budget(budget_bytes: usize) -> Self {
+        Self {
+            delete_markers: DeleteMarkerStore::new(budget_bytes),
+            ..Self::default()
+        }
+    }
+
+    fn materialize(&self, key: &Arc<str>, route: &StoredRoute) -> ObjectRoute {
+        route.to_route(&self.intern, key.as_ref())
+    }
+
+    pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
+        let (live_version, non_active_version) = match self.routes.get(key.0.as_str()) {
+            Some(route) if route.state == RouteState::Active => (Some(route.version), None),
+            Some(route) => (None, Some(route.version)),
+            None => (None, None),
+        };
+        RouteAuthorityPresence {
+            live_version,
+            delete_version: match (self.delete_marker(key), non_active_version) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+        }
     }
 
     fn contains_readable_many(&self, keys: &[ObjectKey], readable: &ReadableOwners) -> Vec<bool> {
@@ -326,41 +574,6 @@ impl LocalRouteTable {
                 }
             }
         }
-    }
-
-    pub fn delete_marker(&self, key: &ObjectKey) -> Option<RouteVersion> {
-        self.delete_markers.get(key)
-    }
-
-    pub fn delete_markers(&self, keys: &[ObjectKey]) -> Vec<Option<RouteVersion>> {
-        self.delete_markers.get_many(keys)
-    }
-
-    pub fn list_routes(&self) -> Vec<ObjectRoute> {
-        self.routes
-            .iter()
-            .map(|(key, route)| self.materialize(key, route))
-            .collect()
-    }
-
-    pub fn allocation_route_references(
-        &self,
-        identities: &[AllocationRouteIdentity],
-    ) -> Result<Vec<AllocationRouteReferenceState>> {
-        identities
-            .iter()
-            .map(|identity| self.allocation_reference_state(identity))
-            .collect()
-    }
-
-    pub fn allocation_route_reference_keys(
-        &self,
-        identities: &[AllocationRouteIdentity],
-    ) -> Result<Vec<AllocationRouteReference>> {
-        identities
-            .iter()
-            .map(|identity| self.allocation_reference_key(identity))
-            .collect()
     }
 
     fn allocation_reference_state(
@@ -444,181 +657,6 @@ impl LocalRouteTable {
             Some(key) => AllocationRouteReference::exact(key),
             None => AllocationRouteReference::absent(),
         })
-    }
-
-    pub fn list_by_replica_owner_page(
-        &self,
-        owner: &ClientRuntimeId,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> RouteOwnerPage {
-        self.list_by_replica_owner_page_at_epoch(owner, cursor, limit, None)
-            .expect("unconditional owner page must succeed")
-    }
-
-    pub fn list_by_replica_owner_page_at_epoch(
-        &self,
-        owner: &ClientRuntimeId,
-        cursor: Option<&str>,
-        limit: usize,
-        expected_epoch: Option<u64>,
-    ) -> Result<RouteOwnerPage> {
-        let owner_key = owner_key_for(&self.intern, owner);
-        let snapshot_epoch = owner_key
-            .and_then(|key| self.owner_epochs.get(&key).copied())
-            .unwrap_or_default();
-        if let Some(expected_epoch) = expected_epoch.filter(|epoch| *epoch != snapshot_epoch) {
-            return Err(StoreError::StaleEpoch(format!(
-                "owner-route snapshot changed for {owner}: expected epoch {expected_epoch}, current epoch {snapshot_epoch}"
-            )));
-        }
-        let Some(owner_key) = owner_key else {
-            return Ok(RouteOwnerPage {
-                routes: Vec::new(),
-                next_cursor: None,
-                snapshot_epoch: Some(snapshot_epoch),
-            });
-        };
-        let Some(keys) = self.owner_index.get(&owner_key) else {
-            return Ok(RouteOwnerPage {
-                routes: Vec::new(),
-                next_cursor: None,
-                snapshot_epoch: Some(snapshot_epoch),
-            });
-        };
-        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
-        let limit = if limit == 0 {
-            DEFAULT_ROUTE_OWNER_PAGE_SIZE
-        } else {
-            limit.clamp(1, DEFAULT_ROUTE_OWNER_PAGE_SIZE)
-        };
-        let mut routes: Vec<ObjectRoute> = Vec::with_capacity(limit);
-        for key in keys.range::<str, _>((start, Bound::Unbounded)) {
-            let Some(route) = self.routes.get(key.as_ref()) else {
-                continue;
-            };
-            if routes.len() == limit.max(1) {
-                let next_cursor = routes.last().map(|route| route.key.0.clone());
-                return Ok(RouteOwnerPage {
-                    routes,
-                    next_cursor,
-                    snapshot_epoch: Some(snapshot_epoch),
-                });
-            }
-            routes.push(self.materialize(key, route));
-        }
-        Ok(RouteOwnerPage {
-            routes,
-            next_cursor: None,
-            snapshot_epoch: Some(snapshot_epoch),
-        })
-    }
-
-    pub fn list_in_scope(&self, scope: &NamespaceScope) -> Vec<ObjectRoute> {
-        self.scope_index
-            .get(scope)
-            .into_iter()
-            .flat_map(|keys| keys.iter())
-            .filter_map(|key| {
-                self.routes
-                    .get(key.as_ref())
-                    .map(|route| self.materialize(key, route))
-            })
-            .collect()
-    }
-
-    pub fn list_reuse_candidates(&self, reuse: &ReuseIdentity) -> Vec<ObjectRoute> {
-        let Some(keys) = self.reuse_index.get(&reuse_fingerprint(reuse)) else {
-            return Vec::new();
-        };
-        keys.iter()
-            .filter_map(|key| {
-                let route = self.routes.get(key.as_ref())?;
-                let restored = self.materialize(key, route);
-                route_reuse_identity(&restored)
-                    .ok()
-                    .filter(|identity| identity == reuse)
-                    .map(|_| restored)
-            })
-            .collect()
-    }
-
-    pub fn compare_and_swap(
-        &mut self,
-        key: &ObjectKey,
-        expected: Option<RouteVersion>,
-        next: Option<&ObjectRoute>,
-    ) -> CasResult {
-        let current_version = self.routes.get(key.0.as_str()).map(|route| route.version);
-        let marker = self.delete_marker(key);
-        let matches = match (expected, current_version, marker) {
-            (None, None, _) => true,
-            (Some(version), Some(current), _) => current == version,
-            (Some(version), None, Some(marker)) => marker == version,
-            _ => false,
-        };
-        let marker_blocked = self.delete_marker_blocks_insert(key, next);
-        if !matches || marker_blocked {
-            if marker_blocked {
-                record_delete_marker_event("blocked_stale_route", 1);
-            }
-            let delete_version = if current_version.is_none() {
-                marker
-            } else {
-                None
-            };
-            let result = CasResult {
-                applied: false,
-                current: self.get(key),
-                delete_version,
-                version_floor: None,
-            };
-            record_cas_outcome(&result);
-            return result;
-        }
-
-        let applied_delete_version = self.apply_update(key, next, expected);
-        let result = CasResult {
-            applied: true,
-            current: next
-                .filter(|route| route.state != RouteState::Tombstone)
-                .cloned(),
-            delete_version: applied_delete_version,
-            version_floor: None,
-        };
-        record_cas_outcome(&result);
-        result
-    }
-
-    pub fn compare_and_swap_many(&mut self, requests: &[RouteCasRequest]) -> Vec<CasResult> {
-        requests
-            .iter()
-            .map(|request| {
-                self.compare_and_swap(&request.key, request.expected, request.next.as_ref())
-            })
-            .collect()
-    }
-
-    pub fn replace(&mut self, key: &ObjectKey, next: Option<&ObjectRoute>) {
-        if self.replace_is_stale(key, None, next) {
-            if self.delete_marker_blocks_insert(key, next) {
-                record_delete_marker_event("blocked_stale_route", 1);
-            }
-            return;
-        }
-        self.apply_update(key, next, None);
-    }
-
-    pub fn replace_many(&mut self, requests: &[RouteCasRequest]) {
-        for request in requests {
-            if self.replace_is_stale(&request.key, request.expected, request.next.as_ref()) {
-                if self.delete_marker_blocks_insert(&request.key, request.next.as_ref()) {
-                    record_delete_marker_event("blocked_stale_route", 1);
-                }
-                continue;
-            }
-            self.apply_update(&request.key, request.next.as_ref(), request.expected);
-        }
     }
 
     fn replace_is_stale(
@@ -727,7 +765,7 @@ impl LocalRouteTable {
                     previous.release_names(&mut self.intern);
                 }
                 if self.delete_markers.remove_if_older(key, route.version) {
-                    record_delete_marker_event("superseded", 1);
+                    <dyn RouteMetricsSink>::delete_marker_event("superseded", 1);
                     self.record_delete_marker_state();
                 }
                 self.insert_indexes(&stored_key);
@@ -770,18 +808,9 @@ impl LocalRouteTable {
     fn record_delete_marker(&mut self, key: &ObjectKey, version: RouteVersion) {
         let evicted_count = self.delete_markers.record(key, version);
         if evicted_count != 0 {
-            record_delete_marker_event("capacity_evicted", evicted_count as u64);
+            <dyn RouteMetricsSink>::delete_marker_event("capacity_evicted", evicted_count as u64);
         }
         self.record_delete_marker_state();
-    }
-
-    pub fn record_delete_marker_state(&self) {
-        let snapshot = self.delete_markers.snapshot();
-        record_delete_marker_state(
-            snapshot.entries as u64,
-            snapshot.accounted_bytes as u64,
-            snapshot.budget_bytes as u64,
-        );
     }
 
     fn bump_owner_epochs(&mut self, old: &BTreeSet<OwnerKey>, next: &BTreeSet<OwnerKey>) {
@@ -816,6 +845,12 @@ impl LocalRouteTable {
                 .or_default()
                 .insert(key.clone());
         }
+        for device_id in route.cold_devices() {
+            self.cold_index
+                .entry(device_id.to_owned())
+                .or_default()
+                .insert(key.clone());
+        }
         if let Some(fingerprint) = route.reuse_fingerprint() {
             insert_unique_slot(&mut self.reuse_index, fingerprint, key);
         }
@@ -838,6 +873,14 @@ impl LocalRouteTable {
         }
         if let Some(scope) = scope {
             remove_index_key(&mut self.scope_index, &scope, key);
+        }
+        for device_id in route.cold_devices() {
+            if let Some(keys) = self.cold_index.get_mut(device_id) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    self.cold_index.remove(device_id);
+                }
+            }
         }
         if let Some(fingerprint) = fingerprint {
             remove_unique_slot(&mut self.reuse_index, &fingerprint, key);
@@ -993,10 +1036,6 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
-    use crate::metrics::record_cas_outcome;
-
-    use crate::metrics::{set_route_metrics_sink, RouteMetricsSink};
-
     static METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -1105,6 +1144,34 @@ mod tests {
             }],
         });
         route
+    }
+
+    #[test]
+    fn cold_device_pages_follow_replacement_and_removal() {
+        let mut table = LocalRouteTable::with_suspect_budget(1 << 20);
+        let a = ObjectKey::new("device-a");
+        let b = ObjectKey::new("device-b");
+        for key in [&a, &b] {
+            let mut route = cold_route(key);
+            route.replicas.clear();
+            table.replace(key, Some(&route));
+        }
+        let first = table.list_by_cold_backing_page("disk", None, 1).unwrap();
+        assert_eq!(first.routes[0].key, a);
+        table.replace(&a, None);
+        let second = table
+            .list_by_cold_backing_page("disk", first.next_cursor.as_deref(), 1)
+            .unwrap();
+        assert_eq!(second.routes[0].key, b);
+        assert_eq!(
+            table
+                .list_by_cold_backing_page("replica-disk", None, 10)
+                .unwrap()
+                .routes,
+            second.routes
+        );
+        table.replace(&b, Some(&test_route(&b, 2)));
+        assert!(table.cold_index.is_empty());
     }
 
     #[test]
@@ -1256,6 +1323,134 @@ mod tests {
             assert!(table.suspects.is_empty());
             assert_eq!(table.delete_marker(&key), None);
         }
+    }
+
+    #[test]
+    fn materialized_nof_only_route_is_readable_even_with_empty_readable_set() {
+        let key = ObjectKey::new("nof-materialized-only");
+        let mut route = cold_route(&key);
+        route.replicas.clear();
+        route.nof_backing = Some(mooncake_store_core::NofBackingRoute::from_cold(
+            route.cold_backing.as_ref().unwrap(),
+        ));
+        route.cold_backing = None;
+
+        let empty = ReadableOwners::default();
+        assert!(empty.route_is_readable(&route));
+
+        let mut table = LocalRouteTable::with_suspect_budget(0);
+        table.replace(&key, Some(&route));
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+            vec![true]
+        );
+        assert!(table.get(&key).is_some());
+        assert!(table.suspects.is_empty());
+        assert_eq!(table.delete_marker(&key), None);
+    }
+
+    #[test]
+    fn non_materialized_nof_only_route_is_unreadable_without_eviction() {
+        let key = ObjectKey::new("nof-non-materialized-only");
+        for state in [
+            ColdBackingState::PendingOffload,
+            ColdBackingState::PendingDelete,
+        ] {
+            let mut route = cold_route(&key);
+            let hot_replica = route.replicas.pop().unwrap();
+            route.cold_backing.as_mut().unwrap().state = state;
+            let nof = mooncake_store_core::NofBackingRoute::from_cold(
+                route.cold_backing.as_ref().unwrap(),
+            );
+            let nof_owner_readable =
+                ReadableOwners::from_runtimes(BTreeSet::from([nof.owner.clone()]));
+            route.nof_backing = Some(nof);
+            route.cold_backing = None;
+
+            let empty = ReadableOwners::default();
+            assert!(!empty.route_is_readable(&route));
+            assert!(!nof_owner_readable.route_is_readable(&route));
+
+            let mut table = LocalRouteTable::with_suspect_budget(0);
+            table.replace(&key, Some(&route));
+            assert_eq!(
+                table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+                vec![false]
+            );
+            assert!(table.get(&key).is_some());
+            assert!(table.suspects.is_empty());
+            assert_eq!(table.delete_marker(&key), None);
+
+            // Adding a readable hot replica makes the route readable while pending.
+            let hot_readable =
+                ReadableOwners::from_runtimes(BTreeSet::from([hot_replica.owner.clone()]));
+            route.replicas.push(hot_replica);
+            table.replace(&key, Some(&route));
+            assert!(hot_readable.route_is_readable(&route));
+            assert_eq!(
+                table.contains_and_evict_unreadable(std::slice::from_ref(&key), &hot_readable),
+                vec![true]
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_materialized_nof_only_route_is_unreadable_without_eviction() {
+        let key = ObjectKey::new("nof-deleting-only");
+        let mut route = cold_route(&key);
+        route.version = RouteVersion(4);
+        route.state = RouteState::Deleting;
+        route.replicas.clear();
+        let nof =
+            mooncake_store_core::NofBackingRoute::from_cold(route.cold_backing.as_ref().unwrap());
+        let nof_owner_readable = ReadableOwners::from_runtimes(BTreeSet::from([nof.owner.clone()]));
+        route.nof_backing = Some(nof);
+        route.cold_backing = None;
+
+        let empty = ReadableOwners::default();
+        assert!(!empty.route_is_readable(&route));
+        assert!(!nof_owner_readable.route_is_readable(&route));
+
+        let mut table = LocalRouteTable::with_suspect_budget(0);
+        table.replace(&key, Some(&route));
+        assert_eq!(table.contains_many(std::slice::from_ref(&key)), vec![false]);
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &empty),
+            vec![false]
+        );
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&key), &nof_owner_readable),
+            vec![false]
+        );
+        assert_eq!(
+            table.get(&key).map(|stored| stored.state),
+            Some(RouteState::Deleting)
+        );
+        assert!(table.suspects.is_empty());
+        assert_eq!(table.delete_marker(&key), None);
+        assert_eq!(
+            table.get_presence(&key),
+            RouteAuthorityPresence {
+                live_version: None,
+                delete_version: Some(RouteVersion(4)),
+            }
+        );
+
+        // Deleting non-NoF routes must also remain non-visible without being evicted as suspect.
+        let cold_key = ObjectKey::new("cold-deleting");
+        let mut deleting_cold = cold_route(&cold_key);
+        deleting_cold.version = RouteVersion(5);
+        deleting_cold.state = RouteState::Deleting;
+        table.replace(&cold_key, Some(&deleting_cold));
+        assert_eq!(
+            table.contains_and_evict_unreadable(std::slice::from_ref(&cold_key), &empty),
+            vec![false]
+        );
+        assert_eq!(
+            table.get(&cold_key).map(|stored| stored.state),
+            Some(RouteState::Deleting)
+        );
+        assert!(table.suspects.is_empty());
     }
 
     #[test]
@@ -1695,7 +1890,7 @@ mod tests {
     fn cas_outcomes_are_reported_to_the_event_sink() {
         let _guard = METRICS_TEST_LOCK.lock().unwrap();
         let sink = Arc::new(RecordingRouteMetricsSink::default());
-        set_route_metrics_sink(sink.clone());
+        <dyn RouteMetricsSink>::install(sink.clone());
         let result = CasResult {
             applied: true,
             current: None,
@@ -1703,7 +1898,7 @@ mod tests {
             version_floor: None,
         };
 
-        record_cas_outcome(&result);
+        <dyn RouteMetricsSink>::cas_outcome(&result);
 
         assert!(sink.cas_outcomes.lock().unwrap().contains(&"ok"));
     }
@@ -1936,7 +2131,7 @@ mod tests {
     fn replace_many_records_routes_blocked_by_delete_markers() {
         let _guard = METRICS_TEST_LOCK.lock().unwrap();
         let sink = Arc::new(RecordingRouteMetricsSink::default());
-        set_route_metrics_sink(sink.clone());
+        <dyn RouteMetricsSink>::install(sink.clone());
         let key = ObjectKey::new("batch-marker-metric".to_string());
         let route = test_route(&key, 3);
         let mut table = LocalRouteTable::default();
@@ -2202,14 +2397,14 @@ mod tests {
     fn owner_route_page_clamps_requested_limit() {
         let owner = ClientRuntimeId::new("owner", ClientEpoch(1));
         let mut table = LocalRouteTable::default();
-        for index in 0..=DEFAULT_ROUTE_OWNER_PAGE_SIZE {
+        for index in 0..=RouteOwnerPage::DEFAULT_PAGE_SIZE {
             let key = ObjectKey::new(format!("route-{index:04}"));
             table.replace(&key, Some(&test_route(&key, 1)));
         }
 
         for limit in [0, usize::MAX] {
             let page = table.list_by_replica_owner_page(&owner, None, limit);
-            assert_eq!(page.routes.len(), DEFAULT_ROUTE_OWNER_PAGE_SIZE);
+            assert_eq!(page.routes.len(), RouteOwnerPage::DEFAULT_PAGE_SIZE);
             assert_eq!(
                 page.next_cursor.as_deref(),
                 page.routes.last().map(|route| route.key.0.as_str())

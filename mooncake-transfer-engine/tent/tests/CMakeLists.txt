@@ -364,6 +364,10 @@ target_link_libraries(tent_shm_transport_test PRIVATE gtest gtest_main
                                                       tent_link_group)
 target_include_directories(tent_shm_transport_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(tent_shm_transport_test PRIVATE "-Wl,--wrap=shm_unlink"
+                      "-Wl,--wrap=unlink" "-Wl,--wrap=munmap" "-Wl,--wrap=mmap")
+endif()
 add_test(NAME tent_shm_transport_test COMMAND tent_shm_transport_test)
 
 # io_uring transport tests. No special hardware needed; only built when liburing
@@ -806,6 +810,18 @@ target_include_directories(causal_chain_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME causal_chain_test COMMAND causal_chain_test)
 
+# Segmented submit: a large direct-mode submit reaches the transport segment by
+# segment, with the same rejection and task-id behavior as a single submit.
+add_executable(submit_segment_test submit_segment_test.cpp)
+target_link_libraries(submit_segment_test PRIVATE gtest gtest_main
+                                                  tent_link_group)
+if(TARGET asio_shared)
+  target_link_libraries(submit_segment_test PRIVATE asio_shared)
+endif()
+target_include_directories(submit_segment_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME submit_segment_test COMMAND submit_segment_test)
+
 # TPU PJRT shim test: exercises the dlopen'd adapter ABI (device-pointer
 # classification, D2H/H2D copy, device topology) against an in-process mock
 # adapter, so it runs on any Linux host without TPU hardware or a PJRT runtime.
@@ -1142,6 +1158,10 @@ if(TARGET tent_xport_fabric)
                                                            tent_link_group)
   target_include_directories(tent_fabric_transport_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  add_test(NAME tent_fabric_buffer_lifetime_test
+           COMMAND tent_fabric_transport_test
+                   --gtest_filter=FabricBufferLifetimeTest.*)
+  set_tests_properties(tent_fabric_buffer_lifetime_test PROPERTIES TIMEOUT 60)
   foreach(
     case
     WriteThenRead
