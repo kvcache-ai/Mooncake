@@ -825,6 +825,152 @@ TEST(RdmaGidProbeTest, VanishedCursorVisitsAllFreshCandidatesOnce) {
         AutoGidDataPathAction::kExhausted);
 }
 
+// Regression tests for #7048: a GID that disappears and returns at the same
+// index before the next selection must not move an existing peer off it,
+// unless a failure or a peer advisory independently asked for an advance.
+
+TEST(RdmaGidProbeTest, RestoredGidCancelsAdvanceCausedOnlyByMissingGid) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    const std::vector<AutoGidSelection> up = {v4, ll};
+    auto before = peers.prepare("existing", v4);
+    EXPECT_EQ(before.selection.gid_index, 3);
+
+    EXPECT_EQ(peers.refreshCandidates({ll}),
+              std::vector<std::string>{"existing"});
+    EXPECT_TRUE(peers.refreshCandidates(up).empty());
+    EXPECT_FALSE(peers.needsCandidateScan("existing", v4));
+
+    auto existing = peers.needsCandidateScan("existing", v4)
+                        ? peers.prepare("existing", v4, up)
+                        : peers.prepare("existing", v4);
+    EXPECT_EQ(existing.selection.gid_index, 3);
+    EXPECT_EQ(existing.selection.gid, "v4");
+    EXPECT_FALSE(existing.observe_success);
+    auto fresh = peers.prepare("fresh", v4);
+    EXPECT_EQ(fresh.selection.gid_index, 3);
+
+    // The restored GID keeps its full fallback budget for a real failure.
+    peers.requestAdvance("existing", v4);
+    EXPECT_TRUE(peers.needsCandidateScan("existing", v4));
+    auto retry = peers.prepare("existing", v4, up);
+    EXPECT_EQ(retry.selection.gid_index, 1);
+    EXPECT_NE(retry.selection_epoch, existing.selection_epoch);
+}
+
+TEST(RdmaGidProbeTest, RestoredGidAtNewIndexCancelsMissingGidAdvance) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    peers.prepare("existing", v4);
+    peers.refreshCandidates({ll});
+    EXPECT_EQ(peers.refreshCandidates({{4, "v4"}, ll}),
+              std::vector<std::string>{"existing"});
+    EXPECT_FALSE(peers.needsCandidateScan("existing", v4));
+    auto restored = peers.prepare("existing", v4, {{4, "v4"}, ll});
+    EXPECT_EQ(restored.selection.gid, "v4");
+    EXPECT_EQ(restored.selection.gid_index, 4);
+}
+
+TEST(RdmaGidProbeTest, MissingGidStillAdvancesWhenItDoesNotReturn) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    peers.prepare("existing", v4);
+    peers.refreshCandidates({ll});
+    EXPECT_TRUE(peers.needsCandidateScan("existing", v4));
+    auto missing = peers.prepare("existing", v4, {ll});
+    EXPECT_EQ(missing.selection.gid_index, 1);
+
+    // Coming back after the peer already moved does not pull it back.
+    peers.refreshCandidates({v4, ll});
+    EXPECT_EQ(peers.prepare("existing", v4).selection.gid_index, 1);
+}
+
+TEST(RdmaGidProbeTest, HandshakeFailureWhileGidMissingSurvivesRestoration) {
+    for (const bool fail_before_missing : {false, true}) {
+        SCOPED_TRACE(fail_before_missing);
+        PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+        const AutoGidSelection v4{3, "v4"};
+        const AutoGidSelection ll{1, "link-local"};
+        const std::vector<AutoGidSelection> up = {v4, ll};
+        peers.prepare("existing", v4);
+        if (fail_before_missing) peers.requestAdvance("existing", v4);
+        peers.refreshCandidates({ll});
+        if (!fail_before_missing) peers.requestAdvance("existing", v4);
+        peers.refreshCandidates(up);
+
+        EXPECT_TRUE(peers.needsCandidateScan("existing", v4));
+        auto advanced = peers.prepare("existing", v4, up);
+        EXPECT_EQ(advanced.selection.gid_index, 1);
+    }
+}
+
+TEST(RdmaGidProbeTest, DataPathFailureWhileGidMissingSurvivesRestoration) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    const std::vector<AutoGidSelection> up = {v4, ll};
+    auto selected = peers.prepare("existing", v4);
+    peers.rememberPeerAdvertisedGid("existing", "remote-gid");
+    peers.refreshCandidates({ll});
+    auto missing = peers.prepare("existing", v4);
+    ASSERT_NE(missing.selection_epoch, selected.selection_epoch);
+
+    ASSERT_EQ(
+        peers.recordCompletion("existing", {1, missing.selection_epoch}, false),
+        AutoGidDataPathAction::kRetrySameGid);
+    ASSERT_EQ(
+        peers.recordCompletion("existing", {2, missing.selection_epoch}, false),
+        AutoGidDataPathAction::kAdvanceGid);
+    peers.refreshCandidates(up);
+
+    EXPECT_TRUE(peers.needsCandidateScan("existing", v4));
+    auto advanced = peers.prepare("existing", v4, up);
+    EXPECT_EQ(advanced.selection.gid_index, 1);
+    EXPECT_EQ(advanced.auto_gid_reprobe_from, "remote-gid");
+}
+
+TEST(RdmaGidProbeTest, SingleDataPathFailureWhileGidMissingKeepsRestoredGid) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    const std::vector<AutoGidSelection> up = {v4, ll};
+    peers.prepare("existing", v4);
+    peers.refreshCandidates({ll});
+    auto missing = peers.prepare("existing", v4);
+    ASSERT_EQ(
+        peers.recordCompletion("existing", {1, missing.selection_epoch}, false),
+        AutoGidDataPathAction::kRetrySameGid);
+    peers.refreshCandidates(up);
+
+    // A first data-path failure only retries the same GID.
+    EXPECT_FALSE(peers.needsCandidateScan("existing", v4));
+    auto restored = peers.prepare("existing", v4);
+    EXPECT_EQ(restored.selection.gid_index, 3);
+    EXPECT_EQ(restored.selection_epoch, missing.selection_epoch);
+    EXPECT_TRUE(restored.observe_success);
+    EXPECT_EQ(peers.recordCompletion("existing", {2, restored.selection_epoch},
+                                     false),
+              AutoGidDataPathAction::kAdvanceGid);
+    EXPECT_EQ(peers.prepare("existing", v4, up).selection.gid_index, 1);
+}
+
+TEST(RdmaGidProbeTest, PeerAdvisoryStillAdvancesAfterGidRestoration) {
+    PeerAutoGidStateTable peers(/*max_advances=*/2, /*enabled=*/true);
+    const AutoGidSelection v4{3, "v4"};
+    const AutoGidSelection ll{1, "link-local"};
+    const std::vector<AutoGidSelection> up = {v4, ll};
+    peers.prepare("existing", v4);
+    peers.refreshCandidates({ll});
+    peers.refreshCandidates(up);
+
+    EXPECT_TRUE(peers.needsCandidateScan("existing", v4, "v4"));
+    auto advanced = peers.prepare("existing", v4, up, "v4");
+    EXPECT_EQ(advanced.selection.gid_index, 1);
+}
+
 // Regression tests for #2729: a routable-fabric private-range IPv4 GID must
 // outrank a link-local IPv6 GID instead of tying with it in the degraded
 // tier (where the lowest-index tie-break used to pick fe80::).

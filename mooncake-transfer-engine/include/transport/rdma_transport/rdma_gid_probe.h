@@ -166,7 +166,7 @@ class PeerAutoGidStateTable {
         if (state.exhausted) {
             return AutoGidDataPathAction::kExhausted;
         }
-        if (state.advance_pending) {
+        if (state.advance_pending && !state.advance_pending_for_missing_gid) {
             return AutoGidDataPathAction::kIgnoreDuplicate;
         }
         if (state.first_failed_endpoint_id == 0) {
@@ -179,6 +179,7 @@ class PeerAutoGidStateTable {
         }
         state.advance_pending = true;
         state.advance_requested_locally = true;
+        state.advance_pending_for_missing_gid = false;
         return AutoGidDataPathAction::kAdvanceGid;
     }
 
@@ -189,11 +190,12 @@ class PeerAutoGidStateTable {
         auto iter = getOrCreate(peer, default_selection);
         State& state = iter->second;
         if (state.exhausted) return;
-        if (!state.advance_pending) {
-            state.advance_pending = true;
-            state.advance_requested_locally = true;
-            state.recovery_active = true;
-        }
+        // Record the failure even if a missing GID already made an advance
+        // pending, so restoring that GID cannot cancel this request.
+        state.advance_pending = true;
+        state.advance_requested_locally = true;
+        state.advance_pending_for_missing_gid = false;
+        state.recovery_active = true;
     }
 
     void rememberPeerAdvertisedGid(const std::string& peer,
@@ -223,7 +225,18 @@ class PeerAutoGidStateTable {
             }
             if (rebound) {
                 state.current = *rebound;
+                // The GID came back before the missing-GID advance was
+                // applied. Drop that advance unless a failure requested one.
+                if (state.advance_pending_for_missing_gid) {
+                    clearAdvanceRequest(state);
+                    if (state.first_failed_endpoint_id == 0) {
+                        state.recovery_active = false;
+                    }
+                }
             } else {
+                if (!state.advance_pending) {
+                    state.advance_pending_for_missing_gid = true;
+                }
                 state.advance_pending = true;
                 state.recovery_active = true;
             }
@@ -248,6 +261,10 @@ class PeerAutoGidStateTable {
         uint64_t first_failed_endpoint_id = 0;
         size_t remaining_advances = 0;
         bool advance_pending = false;
+        // True while advance_pending was set only because the current GID
+        // disappeared from the candidate table and no failure has requested
+        // an advance since then.
+        bool advance_pending_for_missing_gid = false;
         bool advance_requested_locally = false;
         bool recovery_active = false;
         bool exhausted = false;
@@ -276,6 +293,7 @@ class PeerAutoGidStateTable {
     void resetRecovery(State& state) {
         state.advance_pending = false;
         state.advance_requested_locally = false;
+        state.advance_pending_for_missing_gid = false;
         state.recovery_active = false;
         state.exhausted = false;
         state.first_failed_endpoint_id = 0;
@@ -286,6 +304,7 @@ class PeerAutoGidStateTable {
     static void clearAdvanceRequest(State& state) {
         state.advance_pending = false;
         state.advance_requested_locally = false;
+        state.advance_pending_for_missing_gid = false;
     }
 
     static const AutoGidSelection* findByGid(
