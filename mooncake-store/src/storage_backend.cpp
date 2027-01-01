@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cctype>
+#include <condition_variable>
 #include <optional>
 #include <regex>
 #include <string>
@@ -1770,6 +1771,93 @@ int64_t BucketIdGenerator::CurrentId() {
     return current_id_.load(std::memory_order_relaxed);
 }
 
+struct BucketStorageBackend::DiskIoControl {
+    std::mutex mutex;
+    std::condition_variable cv;
+    uint32_t readers = 0;
+    uint32_t writers = 0;
+    uint32_t waiting_writers = 0;
+
+    class ReadGuard {
+       public:
+        explicit ReadGuard(DiskIoControl* ctrl) : ctrl_(ctrl) {
+            if (!ctrl_) return;
+            std::lock_guard<std::mutex> lock(ctrl_->mutex);
+            ++ctrl_->readers;
+        }
+        ~ReadGuard() {
+            if (!ctrl_) return;
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(ctrl_->mutex);
+                notify = (--ctrl_->readers == 0 && ctrl_->waiting_writers > 0);
+            }
+            if (notify) ctrl_->cv.notify_all();
+        }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+
+       private:
+        DiskIoControl* ctrl_;
+    };
+
+    class WriteGuard {
+       public:
+        WriteGuard(DiskIoControl* ctrl, uint32_t limit)
+            : ctrl_(limit > 0 ? ctrl : nullptr), limit_(limit) {
+            if (!ctrl_) return;
+            std::unique_lock<std::mutex> lock(ctrl_->mutex);
+            if (ctrl_->readers > 0 && ctrl_->writers >= limit_) {
+                ++ctrl_->waiting_writers;
+                ctrl_->cv.wait(lock, [&] {
+                    return ctrl_->readers == 0 || ctrl_->writers < limit_;
+                });
+                --ctrl_->waiting_writers;
+            }
+            ++ctrl_->writers;
+        }
+        ~WriteGuard() {
+            if (!ctrl_) return;
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(ctrl_->mutex);
+                --ctrl_->writers;
+                notify = ctrl_->waiting_writers > 0 &&
+                         (ctrl_->readers == 0 || ctrl_->writers < limit_);
+            }
+            if (notify) ctrl_->cv.notify_one();
+        }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+
+       private:
+        DiskIoControl* ctrl_;
+        uint32_t limit_;
+    };
+};
+
+void BucketStorageBackend::SetDiskIoHooksForTest(
+    std::function<void(int)> on_read, std::function<void(int)> on_write) {
+    test_disk_read_hook_ = std::move(on_read);
+    test_disk_write_hook_ = std::move(on_write);
+}
+
+uint32_t BucketStorageBackend::GetWaitingWritersForTest(int disk_index) const {
+    auto* ctrl = GetDiskIoControl(disk_index);
+    if (!ctrl) return 0;
+    std::lock_guard<std::mutex> lock(ctrl->mutex);
+    return ctrl->waiting_writers;
+}
+
+BucketStorageBackend::DiskIoControl* BucketStorageBackend::GetDiskIoControl(
+    int disk_index) const {
+    if (disk_index < 0 ||
+        static_cast<size_t>(disk_index) >= disk_io_controls_.size()) {
+        return nullptr;
+    }
+    return disk_io_controls_[disk_index].get();
+}
+
 BucketStorageBackend::BucketStorageBackend(
     const FileStorageConfig& file_storage_config_,
     const BucketBackendConfig& bucket_backend_config_)
@@ -1798,6 +1886,12 @@ BucketStorageBackend::BucketStorageBackend(
     for (size_t i = 0; i < disks_.size(); ++i) {
         disks_[i].max_total_size =
             use_per_disk ? per_disk[i] : bucket_backend_config_.max_total_size;
+    }
+    if (bucket_backend_config_.max_concurrent_writes_per_disk_under_read > 0) {
+        disk_io_controls_.reserve(disk_paths_.size());
+        for (size_t i = 0; i < disk_paths_.size(); ++i) {
+            disk_io_controls_.push_back(std::make_unique<DiskIoControl>());
+        }
     }
 }
 
@@ -2437,6 +2531,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                              int disk_index,
                              const std::vector<DiskBucketEntry>& disk_buckets)
         -> tl::expected<void, ErrorCode> {
+        DiskIoControl::ReadGuard read_guard(GetDiskIoControl(disk_index));
+        if (test_disk_read_hook_) {
+            test_disk_read_hook_(disk_index);
+        }
         const auto log_incomplete = [](int64_t bucket_id,
                                        const PackedRead& read, size_t bytes,
                                        bool completed) {
@@ -3847,6 +3945,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     auto bucket_data_path = bucket_data_path_res.value();
+    DiskIoControl::WriteGuard write_guard(
+        GetDiskIoControl(disk_index),
+        bucket_backend_config_.max_concurrent_writes_per_disk_under_read);
+    if (test_disk_write_hook_) {
+        test_disk_write_hook_(disk_index);
+    }
     const bool direct_write =
         bucket_backend_config_.aligned_direct_write && !writer;
     auto open_file_result =

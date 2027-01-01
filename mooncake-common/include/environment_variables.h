@@ -76,6 +76,11 @@ struct BucketBackendEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS);
+    // Max new concurrent WriteBucket operations per storage root while reads
+    // are active on that root. 0 disables the limit (default); positive values
+    // bound admission.
+    MC_DEFINE_ENV_VAR(uint32_t,
+                      MOONCAKE_OFFLOAD_BUCKET_MAX_CONCURRENT_WRITES_UNDER_READ);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_BUCKET_EVICTION_POLICY);
 };
