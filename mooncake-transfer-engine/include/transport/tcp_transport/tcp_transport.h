@@ -32,6 +32,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -216,6 +217,9 @@ class TcpTransport : public Transport {
     const char *getName() const override { return "tcp"; }
 
    private:
+    friend class TransferEngineOperationState;
+    void cancelAndDrainBatch(BatchID batch_id);
+
     TcpContext *context_;
     std::atomic_bool running_;
     std::unique_ptr<TcpIoPool> io_pool_;
@@ -416,6 +420,10 @@ class TcpTransport : public Transport {
 
     struct ConnectionLaneState {
         std::mutex mutex;
+        // Guarded by mutex, including admission of scatter continuations.
+        std::unordered_set<BatchID> cancelling;
+        std::unordered_map<const Slice *, std::weak_ptr<ClientSession>>
+            one_shots;
         bool shutting_down = false;
         size_t lanes_per_peer = 4;
         size_t max_queued_transfers_per_peer = 1024;

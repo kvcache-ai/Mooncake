@@ -571,6 +571,10 @@ void TcpTransport::enqueuePooledTransfer(const std::string& logical_peer,
         if (state->shutting_down) {
             rejected.emplace(std::move(work));
             rejection_reason = WorkFailureReason::SHUTDOWN;
+        } else if (!state->cancelling.empty() &&
+                   state->cancelling.count(work.slice->task->batch_id)) {
+            rejected.emplace(std::move(work));
+            rejection_reason = WorkFailureReason::QUEUE_TIMEOUT;
         } else {
             auto runtime = state->runtime.lock();
             if (!runtime) {
@@ -726,6 +730,120 @@ void TcpTransport::enqueuePooledTransfer(const std::string& logical_peer,
         failWorkItem(std::move(*rejected), rejection_reason,
                      state->failure_counters);
     if (pump_epoch != 0) postGroupPump(group, pump_epoch);
+}
+
+// Called only by a Store waiter after submission. Keep the batch alive
+// until the normal completion handlers have relinquished every TCP buffer.
+void TcpTransport::cancelAndDrainBatch(BatchID batch_id) {
+    const auto& tasks = toBatchDesc(batch_id).task_list;
+    auto drained = [&] {
+        for (const auto& task : tasks) {
+            if (task.transport_ != this) continue;
+            const auto done =
+                __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE) +
+                __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+            if (done != task.slice_count) return false;
+        }
+        return true;
+    };
+    if (drained()) return;
+
+    auto state = lane_state_;
+    std::vector<std::shared_ptr<PeerConnectionGroup>> groups;
+    std::vector<std::shared_ptr<ClientSession>> sessions;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        // A grouped transfer can submit its next slice from a completion.
+        // Close admission before taking the snapshot, including retired peers.
+        state->cancelling.insert(batch_id);
+        groups = state->retiring_groups;
+        for (const auto& entry : state->groups) groups.push_back(entry.second);
+        for (const auto& [slice, weak] : state->one_shots) {
+            if (slice->task->batch_id != batch_id) continue;
+            if (auto session = weak.lock()) sessions.push_back(session);
+        }
+    }
+    for (const auto& session : sessions) {
+        // One-shot sockets are always created on the primary context.
+        asio::post(context_->io_context, [session] { session->expire(); });
+    }
+
+    for (const auto& group : groups) {
+        std::deque<TcpWorkItem> removed;
+        uint64_t pump = 0;
+        {
+            std::lock_guard<std::mutex> lock(group->mutex);
+            // Work items are move-constructible only. Preserve FIFO order
+            // and byte budgets for other batches sharing this peer.
+            auto detach = [&](std::deque<TcpWorkItem>& queue) {
+                if (std::none_of(
+                        queue.begin(), queue.end(), [&](const auto& work) {
+                            return work.slice->task->batch_id == batch_id;
+                        }))
+                    return;
+                for (size_t n = queue.size(); n > 0; --n) {
+                    auto& work = queue.front();
+                    if (work.slice->task->batch_id == batch_id) {
+                        removed.emplace_back(std::move(work));
+                    } else {
+                        queue.emplace_back(std::move(work));
+                    }
+                    queue.pop_front();
+                }
+            };
+            detach(group->queue);
+            detach(group->pending_admissions);
+            if (!removed.empty()) {
+                clearQueuedBytesLocked(*group);
+                for (const auto& item : group->queue)
+                    addQueuedBytesLocked(*group, item.slice->length);
+                recomputeAdmittedBytesLocked(*group);
+                promotePendingAdmissionsLocked(*group);
+                pump = requestGroupPumpLocked(*group);
+            }
+            for (const auto& lane : group->lanes) {
+                if (!lane->current ||
+                    lane->current->slice->task->batch_id != batch_id)
+                    continue;
+                const auto epoch = lane->operation_epoch;
+                asio::post(lane->executor, [group, lane, epoch] {
+                    std::shared_ptr<ClientSession> session;
+                    {
+                        std::lock_guard<std::mutex> lock(group->mutex);
+                        if (lane->operation_epoch != epoch || !lane->current)
+                            return;
+                        session = lane->session;
+                    }
+                    // The lane may have been assigned but not started yet.
+                    // Both initiation and cancellation run on its executor.
+                    if (session)
+                        session->expire();
+                    else
+                        handleLaneTerminal(group, lane, epoch, FAILED, false);
+                });
+            }
+        }
+        if (pump) postGroupPump(group, pump);
+        if (!removed.empty()) {
+            failWorkItems(std::move(removed), WorkFailureReason::QUEUE_TIMEOUT,
+                          group->failure_counters);
+            scheduleGroupRetirement(group);
+        }
+    }
+
+    // Closing the socket schedules a final callback. Even on timeout we
+    // cannot hand the destination back while that callback owns it.
+    auto next_log = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!drained()) {
+        if (std::chrono::steady_clock::now() >= next_log) {
+            LOG(WARNING) << "Still waiting for TCP buffers for batch "
+                         << batch_id;
+            next_log += std::chrono::seconds(10);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->cancelling.erase(batch_id);
 }
 
 void TcpTransport::postGroupPump(

@@ -1096,7 +1096,12 @@ void TcpTransport::startTransferWithSocket(
             std::make_shared<std::optional<TcpWorkItem>>(std::move(work));
         auto session = std::make_shared<ClientSession>(
             socket, terminal_work->value().use_v2,
-            [terminal_work, socket](TransferStatusEnum status, bool) noexcept {
+            [terminal_work, socket, state = lane_state_, slice](
+                TransferStatusEnum status, bool) noexcept {
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->one_shots.erase(slice);
+                }
                 closeSocketNoThrow(socket);
                 if (!terminal_work->has_value()) return;
                 auto completed = std::move(terminal_work->value());
@@ -1104,10 +1109,14 @@ void TcpTransport::startTransferWithSocket(
                 completeTerminalAction(
                     TerminalAction(std::move(completed), status, false));
             });
-        session->initiate(terminal_work->value().slice->source_addr,
-                          terminal_work->value().slice->tcp.dest_addr,
-                          terminal_work->value().slice->length,
-                          terminal_work->value().slice->opcode);
+        {
+            std::lock_guard<std::mutex> lock(lane_state_->mutex);
+            lane_state_->one_shots.emplace(slice, session);
+        }
+        // The header completion can run immediately on the I/O thread.
+        // Arm the progress timer there too, so the two cannot race.
+        asio::post(context_->io_context,
+                   [session, slice] { session->startOneShot(*slice); });
     } catch (const std::exception& e) {
         LOG(ERROR) << "TcpTransport::startTransfer encountered an exception. "
                       "Slice details - source_addr: "
@@ -1115,6 +1124,10 @@ void TcpTransport::startTransferWithSocket(
                    << ", opcode: " << (int)slice->opcode
                    << ", target_id: " << slice->target_id
                    << ". Exception: " << e.what();
+        {
+            std::lock_guard<std::mutex> lock(lane_state_->mutex);
+            lane_state_->one_shots.erase(slice);
+        }
         closeSocketNoThrow(socket);
         if (terminal_work && terminal_work->has_value()) {
             auto failed = std::move(terminal_work->value());
@@ -1131,6 +1144,10 @@ void TcpTransport::startTransferWithSocket(
                    << slice->source_addr << ", length: " << slice->length
                    << ", opcode: " << (int)slice->opcode
                    << ", target_id: " << slice->target_id;
+        {
+            std::lock_guard<std::mutex> lock(lane_state_->mutex);
+            lane_state_->one_shots.erase(slice);
+        }
         closeSocketNoThrow(socket);
         if (terminal_work && terminal_work->has_value()) {
             auto failed = std::move(terminal_work->value());

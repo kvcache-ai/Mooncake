@@ -4,6 +4,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#ifdef USE_TCP
+#include <asio/ip/tcp.hpp>
+#include <poll.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -72,6 +77,11 @@ class OffloadRangeGuardTestClient : public Client {
 
 class TransferTaskTest : public ::testing::Test {
    protected:
+#ifdef USE_TCP
+    static void checkTcpTimeout(size_t count, bool grouped, bool pooled,
+                                size_t rounds);
+#endif
+
     void SetUp() override {
         // Initialize glog for logging
         google::InitGoogleLogging("TransferTaskTest");
@@ -989,6 +999,117 @@ TEST_F(TransferTaskTest, RemoteTransferWaitCompletesCorrectly) {
     EXPECT_EQ(client.unregisterLocalMemory(local.data()), 0);
     EXPECT_EQ(server.unregisterLocalMemory(remote.data()), 0);
 }
+
+#ifdef USE_TCP
+void TransferTaskTest::checkTcpTimeout(size_t count, bool grouped, bool pooled,
+                                       size_t rounds) {
+    ScopedEnvVar pool("MC_TCP_ENABLE_CONNECTION_POOL", pooled ? "1" : "0");
+    ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
+    ScopedEnvVar protocol("MC_TCP_PROTO", "1");
+    ScopedEnvVar progress("MC_TCP_PROGRESS_TIMEOUT_SEC", "10");
+    ScopedEnvVar queue("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "2");
+    ScopedEnvVar pending("MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER", "64");
+    ScopedEnvVar bytes("MC_TCP_MAX_QUEUED_BYTES_PER_PEER", "50");
+    ScopedEnvVar threads("MC_NUM_TCP_IO_THREADS", "2");
+    using asio::ip::tcp;
+    asio::io_context io;
+    tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+    std::vector<char> data(count + 1);
+    TransferEngine engine(false);
+    if (engine.isUsingTent()) GTEST_SKIP() << "Requires classic TCP";
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0", "", 0), 0);
+    ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+    ASSERT_EQ(engine.registerLocalMemory(data.data(), data.size(), "cpu:0"), 0);
+    auto id = engine.openSegment(engine.getLocalIpAndPort());
+    auto desc = engine.getMetadata()->getSegmentDescByID(id);
+    ASSERT_NE(desc, nullptr);
+    desc->tcp_data_host = "127.0.0.1";
+    desc->tcp_data_port = listener.local_endpoint().port();
+
+    TransferRequest read{};
+    read.opcode = TransferRequest::READ;
+    read.target_id = id;
+    read.target_offset = reinterpret_cast<uintptr_t>(data.data());
+    read.length = 1;
+    std::vector<TransferRequest> reads(count, read);
+    for (size_t i = 0; i < count; ++i) {
+        reads[i].source = &data[i];
+        if (grouped) reads[i].task_group_id = 1;
+    }
+    read.source = &data.back();
+    auto readable = [](int fd) {
+        pollfd pfd{fd, POLLIN, 0};
+        return poll(&pfd, 1, 3000) == 1 && (pfd.revents & POLLIN);
+    };
+    for (size_t round = 0; round < rounds; ++round) {
+        SCOPED_TRACE(round);
+        std::fill(data.begin(), data.end(), 0);
+        auto batch = engine.allocateBatchID(count);
+        TransferEngineOperationState state(engine, batch, count);
+        ASSERT_TRUE(engine.submitTransfer(batch, reads).ok());
+
+        // Hold the first response. With one lane the remaining reads must
+        // stay queued, pending admission or waiting for a continuation.
+        ASSERT_TRUE(readable(listener.native_handle()));
+        auto peer = listener.accept();
+        ASSERT_TRUE(readable(peer.native_handle()));
+        auto other = engine.allocateBatchID(1);
+        TransferEngineOperationState survivor(engine, other, 1);
+        ASSERT_TRUE(engine.submitTransfer(other, {read}).ok());
+        for (size_t i = 0; i < count; ++i) {
+            TransferStatus status;
+            ASSERT_TRUE(engine.getTransferStatus(batch, i, status).ok());
+            ASSERT_EQ(status.s, TransferStatusEnum::WAITING);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        state.wait_for_completion_impl(-1);
+        EXPECT_LT(std::chrono::steady_clock::now() - start,
+                  std::chrono::seconds(3));
+        EXPECT_EQ(state.get_result(), ErrorCode::TRANSFER_FAIL);
+        for (size_t i = 0; i < count; ++i) {
+            TransferStatus status;
+            ASSERT_TRUE(engine.getTransferStatus(batch, i, status).ok());
+            EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+        }
+
+        // Attempt a late response after reusing the destination. The old
+        // socket may already be closed. Only the unrelated batch may run.
+        std::fill_n(data.begin(), count, 'x');
+        asio::error_code ec;
+        peer.send(asio::buffer("b", 1), 0, ec);
+        ASSERT_TRUE(readable(listener.native_handle()));
+        auto next = listener.accept();
+        ASSERT_TRUE(readable(next.native_handle()));
+        ASSERT_EQ(next.send(asio::buffer("a", 1)), 1u);
+        const auto until =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!survivor.is_completed() &&
+               std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        ASSERT_TRUE(survivor.is_completed());
+        EXPECT_EQ(survivor.get_result(), ErrorCode::OK);
+        EXPECT_EQ(std::string(data.begin(), data.end()),
+                  std::string(count, 'x') + "a");
+    }
+    EXPECT_EQ(engine.unregisterLocalMemory(data.data()), 0);
+}
+
+TEST_F(TransferTaskTest, TcpTimeoutReleasesActiveAndQueuedReads) {
+    checkTcpTimeout(2, false, true, 1);
+}
+
+TEST_F(TransferTaskTest, TcpTimeoutReleasesPendingAdmissionsRepeatedly) {
+    checkTcpTimeout(49, false, true, 12);
+}
+
+TEST_F(TransferTaskTest, TcpTimeoutStopsScatterContinuations) {
+    checkTcpTimeout(4, true, true, 4);
+}
+
+TEST_F(TransferTaskTest, TcpTimeoutReleasesUnpooledRead) {
+    checkTcpTimeout(1, false, false, 4);
+}
+#endif
 
 // Test TransferStrategy enum and stream operator
 TEST_F(TransferTaskTest, TransferStrategyEnum) {
